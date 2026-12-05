@@ -116,6 +116,12 @@ Each host plugin talks to `127.0.0.1:3758` using `client.json` (or `MODELWARDEN_
 | Mistral Vibe | `modelwarden/plugins/vibe_plugin/` | [README](modelwarden/plugins/vibe_plugin/README.md) |
 | ZCode | `modelwarden/plugins/zcode_plugin/` | [README](modelwarden/plugins/zcode_plugin/README.md) |
 
+**Using another agent or a custom harness?** You do not need a built-in plugin:
+
+- **Model proxy (zero code):** Point any OpenAI-, Anthropic-, Gemini-, or Ollama-compatible agent at `http://127.0.0.1:3758` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) and `mw-proxy` inspects every streamed tool call automatically.
+- **MCP wrapper (zero code):** Prefix any local stdio MCP server with `mw-proxy mcp -- <server-cmd>` to guard every `tools/call` before it executes.
+- **Custom hook plugin (~50 lines):** Send tool calls to `POST /v1/hooks/tool-call` using the [Host Plugin API (`v1`)](docs/plugin-api.md) and the zero-dependency [minimal starter plugin](examples/minimal-host-plugin/).
+
 ## Verification & deeper docs
 
 To run the full Rust and plugin test suites locally (requires `mkfifo`, `git` with `--ref-format=reftable`, Node.js 22+, and Python 3.10+):
