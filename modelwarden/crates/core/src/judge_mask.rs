@@ -538,7 +538,7 @@ mod tests {
             "sk-proj-ABCDEFGHIJKLMNOPQRSTUV",
             "xoxb-123456789012-ABCDEFGHIJKL",
             concat!("AKIA", "ABCDEFGHIJKLMNOP"),
-            "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
+            concat!("AIza", "SyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456"),
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlMTIz",
         ] {
             let command = format!("deploy --to prod --using {token} && echo done");
