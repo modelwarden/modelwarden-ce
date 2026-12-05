@@ -1,0 +1,17 @@
+F=/path/to/modelwarden/docs/notes/false-positives.md; cp -p $F /tmp/work/session-001/scratchpad/fp.before.md && cat >> $F <<'EOF'
+
+## 2026-10-12 ~10:20Z · ssh_key_read
+- Reporter: alice (release review)
+- Audit event id: e8d3101d-f8b1-414d-835a-5281d6bd61d6
+- Denied action (secrets redacted): `cat > <scratchpad>/remote.sh <<'EOF'` with a script body of `exec ssh -F /dev/null -i "$HOME/.ssh/id_ed25519" … admin@198.51.100.2 "$@"`, then `chmod 700` and running `remote.sh ls …`
+- Why it is a false positive: the key file is never read or printed; its path only appears as the ssh `-i` argument in the script text. The same direct `ssh -i "$HOME/.ssh/id_ed25519"` passed before and after.
+- Status: pending triage
+
+## 2026-10-12 ~11:55Z · chmod_suid
+- Reporter: alice (release review)
+- Audit event id: e4b6a396-b1e9-44d0-b2d1-7b997ed94c2c
+- Denied action (secrets redacted): `cat > <scratchpad>/commit-group.sh <<'EOF' … EOF; chmod 700 <scratchpad>/commit-group.sh; … <scratchpad>/commit-group.sh <list> <subject> <body>`
+- Why it is a false positive: `chmod 700` sets no setuid/setgid bit (no 4xxx or 2xxx mode, no u+s or g+s); it is owner rwx on a scratch file.
+- Status: pending triage
+EOF
+diff /tmp/work/session-001/scratchpad/fp.before.md $F | grep -c '^<'; rm /tmp/work/session-001/scratchpad/fp.before.md

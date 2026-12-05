@@ -1,0 +1,816 @@
+//! The owner's per-session Audit and Offline modes (plan `session-modes.md` rev
+//! 4), switched from inside the session. The plugin's prompt hook (Claude
+//! Code's `UserPromptExpansion` on its `audit`, `offline` and `on` commands;
+//! Codex's and ZCode's `UserPromptSubmit` on a `modelwarden: …` line) posts the
+//! switch here. A ZCode session is keyed by its bare id
+//! (`super::client_session_id`), the key its tool calls use. The gateway keeps
+//! the ledger ([`mw_core::session_modes::SessionModes`]); every later call of
+//! an Audit session is evaluated with `audit_only` on, and of a Heuristics-only
+//! session with `heuristics_only` on, exactly as the global settings do, and
+//! nothing else changes. An Offline session's plugin reads the ledger itself
+//! and skips ModelWarden.
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use mw_core::config::ModelWardenConfig;
+use mw_core::session_modes::{
+    DEFAULT_DURATION_SECS, HARNESSES, LocalNote, Mode, SetError, valid_session_id,
+};
+use mw_core::types::AuditEvent;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::session_stops::record_event;
+use super::{AUDIT_WIRE_LABEL, error};
+use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::operator_api::session_modes::{SessionModeView, SessionModesControl};
+use crate::response::current_unix_time;
+use crate::server::AppState;
+
+/// Where a switch may come from: the user's own typed command.
+/// Claude Code's prompt expansion, Codex's prompt submission, OpenCode's
+/// `command.execute.before` and pi's registered commands (each plugin's
+/// `/modelwarden-…` commands).
+const ORIGINS: &[&str] = &[
+    "user_prompt_expansion",
+    "user_prompt_submit",
+    "opencode_command",
+    "pi_command",
+];
+/// The origins that belong to one plugin alone, so the audit row cannot misname
+/// which plugin's command switched the session.
+const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] =
+    &[("opencode_command", "opencode"), ("pi_command", "pi")];
+/// Harnesses whose plugins gained the Offline check later: their Offline is
+/// taken only from a plugin that says it reads grants (`plugin_offline: 1`).
+const OFFLINE_CAPABILITY_HARNESSES: &[&str] = &[
+    "opencode",
+    "pi",
+    super::ZCODE_CLIENT,
+    super::ANTIGRAVITY_CLIENT,
+];
+
+#[derive(Deserialize)]
+struct SessionModeRequest {
+    client: String,
+    session_id: String,
+    /// `audit`, `heuristics_only`, `offline` or `on` (end any mode).
+    mode: String,
+    #[serde(default)]
+    duration_secs: Option<u64>,
+    #[serde(default)]
+    origin: Option<String>,
+    /// `1` from an OpenCode or pi plugin that checks Offline grants itself.
+    #[serde(default)]
+    plugin_offline: Option<u8>,
+}
+
+pub(super) fn now() -> u64 {
+    u64::try_from(current_unix_time()).unwrap_or(0)
+}
+
+/// Which entry point is resolving the mode. Offline has always been a
+/// plugin-side skip on the hook path (the gateway does nothing with it); on
+/// `/v1` it records and never blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModePath {
+    V1,
+    Hook,
+}
+
+/// The mode that shaped a request's enforcement, typed so the row and the
+/// pipeline skip read one value instead of matching strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnforcementMode {
+    SessionAudit,
+    SessionHeuristicsOnly,
+    SessionOffline,
+    GlobalAudit,
+}
+
+impl EnforcementMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionAudit => "session:audit",
+            Self::SessionHeuristicsOnly => "session:heuristics_only",
+            Self::SessionOffline => "session:offline",
+            Self::GlobalAudit => "global:audit",
+        }
+    }
+}
+
+/// The session's mode for this request, applied to its config snapshot.
+/// It only ever turns audit_only / heuristics_only ON; it never clears
+/// them and never touches `enabled` or kill-switch fields.
+///
+/// `session_id` is the **ledger key** the switch endpoint wrote; the caller
+/// keys it, so this resolver never re-keys (ZCode's `sess_` form is stripped
+/// once, at the call site or by the hook parser). `None` when the request is
+/// not an explicit session, has no known harness label, or its session has no
+/// active mode. A request with no session mode still reports
+/// [`EnforcementMode::GlobalAudit`] when the config was already audit-only.
+///
+/// Hook + Offline: no config change (the plugin skips ModelWarden itself), and
+/// it falls through to the final global-audit check like `None`. V1 + Offline:
+/// audit-only as a backstop, and [`EnforcementMode::SessionOffline`] so the
+/// pipeline records without evaluating.
+///
+/// When two modes are on, the row names the one that actually released it:
+/// Heuristics-only under a global Audit is [`EnforcementMode::GlobalAudit`]
+/// (Audit is what released that row), while a session's own Audit stays
+/// [`EnforcementMode::SessionAudit`], and V1 Offline stays
+/// [`EnforcementMode::SessionOffline`].
+///
+/// The one resolved value has two writers: `build_audit_event` writes it onto
+/// evaluation rows, and the hook path's `held_approval` copies it into the
+/// approval registry's audit context so `approval_*` rows carry it too.
+/// Nothing else sets it.
+pub(crate) fn effective_request_config(
+    state: &AppState,
+    client: Option<&str>,
+    session_id: &str,
+    is_explicit: bool,
+    path: ModePath,
+    config: &mut ModelWardenConfig,
+) -> Option<EnforcementMode> {
+    // What was on before any session mode is applied: a Heuristics-only
+    // session under a global Audit is released by Audit, and the row says so.
+    let global_audit = config.audit_only;
+    if is_explicit
+        && let Some(client) = client
+        && HARNESSES.contains(&client)
+    {
+        match state.session_modes.active(client, session_id, now()) {
+            Some(Mode::Audit) => {
+                config.audit_only = true;
+                return Some(EnforcementMode::SessionAudit);
+            }
+            Some(Mode::HeuristicsOnly) => {
+                config.heuristics_only = true;
+                return Some(if global_audit {
+                    EnforcementMode::GlobalAudit
+                } else {
+                    EnforcementMode::SessionHeuristicsOnly
+                });
+            }
+            Some(Mode::Offline) => match path {
+                // No config change; fall through to the global-audit check so
+                // a globally audit-only hook row keeps its label.
+                ModePath::Hook => {}
+                ModePath::V1 => {
+                    // A backstop: no strikes, no drops, nothing blocks even if
+                    // a path misses the pipeline's Offline skip.
+                    config.audit_only = true;
+                    return Some(EnforcementMode::SessionOffline);
+                }
+            },
+            None => {}
+        }
+    }
+    config.audit_only.then_some(EnforcementMode::GlobalAudit)
+}
+
+fn until(expires_at: u64) -> String {
+    chrono::DateTime::from_timestamp(i64::try_from(expires_at).unwrap_or(i64::MAX), 0)
+        .map(|time| time.format("%H:%M UTC").to_string())
+        .unwrap_or_else(|| expires_at.to_string())
+}
+
+fn mode_message(mode: Mode, expires_at: u64) -> String {
+    match mode {
+        Mode::Audit => format!(
+            "ModelWarden Audit mode is on for this session until {}: ModelWarden records its verdicts but does not block or hold this session's tool calls, exactly as its global audit-only setting does. Your harness's own permissions still apply. End it with the `on` command.",
+            until(expires_at)
+        ),
+        Mode::Offline => format!(
+            "ModelWarden Offline mode is on for this session until {}: the plugin skips ModelWarden entirely, as if it were not installed. Your harness's own permissions still apply. End it with the `on` command.",
+            until(expires_at)
+        ),
+        Mode::HeuristicsOnly => format!(
+            "ModelWarden Heuristics-only mode is on for this session until {}: ModelWarden's hard rules still block, but its judge is off, so there are no judge asks or judge blocks, exactly as its global heuristics-only setting does. Your harness's own permissions still apply. End it with the `on` command.",
+            until(expires_at)
+        ),
+    }
+}
+
+fn refused(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "ok": false, "status": code, "error": message })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/hooks/session-mode`: set or end one session's mode.
+pub(crate) async fn handle_hook_session_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = super::surrogates::replace_lone_surrogate_escapes(body);
+    {
+        let _writer = state.config_write_lock.lock().await;
+        let config = state.config.read().await;
+        let client_key = state.client_key.snapshot();
+        if !validate_api_key(&headers, &config, &client_key)
+            && !validate_anthropic_api_key(&headers, &config, &client_key)
+        {
+            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        }
+    }
+    let Ok(request) = serde_json::from_slice::<SessionModeRequest>(&body) else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "expected client, session_id and mode",
+        );
+    };
+    let origin = request.origin.as_deref().unwrap_or_default();
+    if !ORIGINS.contains(&origin)
+        || PLUGIN_COMMAND_ORIGINS
+            .iter()
+            .any(|(command, client)| (origin == *command) != (request.client == *client))
+    {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_origin",
+            "a session mode is switched only by the user's own command",
+        );
+    }
+    let config = state.config.read().await.clone();
+    // The session key the client's tool calls use (ZCode: its bare id).
+    let session_id = super::client_session_id(&request.client, &request.session_id);
+    let now = now();
+    if request.mode == "on" {
+        let ended = state.session_modes.end(&request.client, &session_id, now);
+        if ended {
+            record(
+                &state,
+                &config,
+                &session_id,
+                &request.client,
+                "session_mode_ended",
+                origin,
+            )
+            .await;
+        }
+        return Json(json!({
+            "ok": true,
+            "ended": ended,
+            "message": if ended {
+                "ModelWarden is back to normal for this session."
+            } else {
+                "This session had no ModelWarden mode; nothing changed."
+            },
+        }))
+        .into_response();
+    }
+    let Some(mode) = Mode::parse(&request.mode) else {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_mode",
+            "mode must be audit, heuristics_only, offline or on",
+        );
+    };
+    if mode == Mode::Offline
+        && OFFLINE_CAPABILITY_HARNESSES.contains(&request.client.as_str())
+        && request.plugin_offline != Some(1)
+    {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "offline_unsupported",
+            "this plugin does not check Offline grants; update it to use Offline",
+        );
+    }
+    let duration = request.duration_secs.unwrap_or(DEFAULT_DURATION_SECS);
+    match state
+        .session_modes
+        .set(&request.client, &session_id, mode, duration, origin, now)
+    {
+        Ok(entry) => {
+            let action = format!("session_mode_set:{}", mode.as_str());
+            record(
+                &state,
+                &config,
+                &session_id,
+                &request.client,
+                &action,
+                origin,
+            )
+            .await;
+            Json(json!({
+                "ok": true,
+                "mode": mode.as_str(),
+                "started_at": entry.started_at,
+                "expires_at": entry.expires_at,
+                "grant_id": entry.grant_id,
+                "message": mode_message(mode, entry.expires_at),
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let (status, code) = match &error {
+                SetError::UnknownHarness => (StatusCode::UNPROCESSABLE_ENTITY, "unknown_harness"),
+                SetError::OfflineUnsupported => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "offline_unsupported")
+                }
+                SetError::InvalidSessionId => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_session"),
+                SetError::InvalidDuration => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_duration"),
+                SetError::AtCapacity => (StatusCode::CONFLICT, "cap_reached"),
+                SetError::SigningUnavailable => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "offline_unavailable")
+                }
+                SetError::Persist(_) => (StatusCode::SERVICE_UNAVAILABLE, "ledger_unavailable"),
+            };
+            refused(status, code, &error.to_string())
+        }
+    }
+}
+
+/// Largest local Offline report accepted.
+const LOCAL_REPORT_MAX_BYTES: usize = 4 * 1024;
+/// Longest covers time a report may claim for its note.
+const LOCAL_REPORT_MAX_DURATION_SECS: u64 = 86_400;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalReportRequest {
+    client: String,
+    session_id: String,
+    origin: String,
+    created_at: u64,
+    expires_at: u64,
+    ended_at: u64,
+    kind: String,
+}
+
+/// `POST /v1/hooks/session-mode/local-report`: the plugin says a typed local
+/// Offline note just ended because ModelWarden answered again. Report-only: it
+/// writes one audit row and never changes the ledger, a grant or a mode.
+pub(crate) async fn handle_hook_session_mode_local_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.len() > LOCAL_REPORT_MAX_BYTES {
+        return refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "a local Offline report is at most 4 KiB",
+        );
+    }
+    {
+        let _writer = state.config_write_lock.lock().await;
+        let config = state.config.read().await;
+        let client_key = state.client_key.snapshot();
+        if !validate_api_key(&headers, &config, &client_key)
+            && !validate_anthropic_api_key(&headers, &config, &client_key)
+        {
+            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        }
+    }
+    let Ok(request) = serde_json::from_slice::<LocalReportRequest>(&body) else {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "expected client, session_id, origin, created_at, expires_at, ended_at and kind",
+        );
+    };
+    if request.client != "claude-code" {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_client",
+            "only the Claude Code plugin writes a local Offline note",
+        );
+    }
+    if request.origin != "unsigned_local" {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_origin",
+            "origin must be unsigned_local",
+        );
+    }
+    if !valid_session_id(&request.session_id) {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_session",
+            "session id must be a plain token",
+        );
+    }
+    if request.kind != "refused" && request.kind != "connect_timeout" {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_kind",
+            "kind must be refused or connect_timeout",
+        );
+    }
+    if request.created_at > request.ended_at || request.expires_at < request.created_at {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_times",
+            "created_at must not follow ended_at, and expires_at must not precede created_at",
+        );
+    }
+    if request.expires_at.saturating_sub(request.created_at) > LOCAL_REPORT_MAX_DURATION_SECS {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_duration",
+            "expires_at - created_at must be at most 86400 seconds",
+        );
+    }
+    let config = state.config.read().await.clone();
+    let event = local_offline_event(
+        &request.session_id,
+        request.created_at,
+        request.ended_at,
+        &request.kind,
+    );
+    record_event(&state, &config, &event, "session_mode").await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+fn local_offline_event(session_id: &str, created_at: u64, ended_at: u64, kind: &str) -> AuditEvent {
+    AuditEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        event_id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        tool_name: "session_mode".to_string(),
+        final_action: "session_mode_local_offline".to_string(),
+        decision_source: "claude-code:unsigned_local".to_string(),
+        risk_level: "low".to_string(),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        judge_reasoning: Some(format!(
+            "local, ModelWarden unreachable: {}–{} ({kind})",
+            rfc3339(created_at),
+            rfc3339(ended_at)
+        )),
+        ..AuditEvent::default()
+    }
+}
+
+/// Audit the notes a previous instance left; `open` already deleted them.
+/// Without a Tokio runtime (sync test seams) the rows still reach the
+/// in-memory audit store.
+pub(crate) fn spawn_orphan_note_audit(state: &AppState) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let state = state.clone();
+            handle.spawn(async move { record_orphan_notes(&state).await });
+        }
+        Err(_) => {
+            for note in state.session_modes.drain_orphan_notes() {
+                state.audit_store.record_event(orphan_note_event(&note));
+            }
+        }
+    }
+}
+
+async fn record_orphan_notes(state: &AppState) {
+    let config = state.config.read().await.clone();
+    for note in state.session_modes.drain_orphan_notes() {
+        let event = orphan_note_event(&note);
+        record_event(state, &config, &event, "session_mode").await;
+    }
+}
+
+fn orphan_note_event(note: &LocalNote) -> AuditEvent {
+    AuditEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        event_id: Uuid::new_v4(),
+        session_id: note.session_id.clone(),
+        tool_name: "session_mode".to_string(),
+        final_action: "session_mode_local_offline".to_string(),
+        decision_source: format!("{}:unsigned_local", note.harness),
+        risk_level: "low".to_string(),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        judge_reasoning: Some(format!(
+            "local Offline note from an earlier ModelWarden instance, valid {}–{} ({}); voided at start",
+            rfc3339(note.created_at),
+            rfc3339(note.expires_at),
+            note.kind
+        )),
+        ..AuditEvent::default()
+    }
+}
+
+async fn record(
+    state: &AppState,
+    config: &ModelWardenConfig,
+    session_id: &str,
+    client: &str,
+    action: &str,
+    origin: &str,
+) {
+    let event = AuditEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        event_id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        tool_name: "session_mode".to_string(),
+        final_action: action.to_string(),
+        decision_source: format!("{client}:{origin}"),
+        risk_level: "low".to_string(),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        ..AuditEvent::default()
+    };
+    record_event(state, config, &event, "session_mode").await;
+}
+
+/// The dashboard's view of the session-mode ledger and its End now.
+pub(crate) struct ProxySessionModes {
+    state: AppState,
+}
+
+impl ProxySessionModes {
+    pub(crate) fn new(state: AppState) -> Self {
+        Self { state }
+    }
+}
+
+fn rfc3339(seconds: u64) -> String {
+    chrono::DateTime::from_timestamp(i64::try_from(seconds).unwrap_or(i64::MAX), 0)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| seconds.to_string())
+}
+
+impl SessionModesControl for ProxySessionModes {
+    fn modes(&self) -> Vec<SessionModeView> {
+        self.state
+            .session_modes
+            .list(now())
+            .into_iter()
+            .map(|entry| SessionModeView {
+                harness: entry.harness,
+                session_id: entry.session_id,
+                mode: entry.mode.as_str().to_string(),
+                started_at: rfc3339(entry.started_at),
+                expires_at: rfc3339(entry.expires_at),
+                origin: entry.origin,
+            })
+            .collect()
+    }
+
+    fn signed(&self) -> bool {
+        self.state.session_modes.signed()
+    }
+
+    fn protected_files(&self) -> Vec<String> {
+        mw_core::protected_files::registered()
+            .map(|files| files.paths())
+            .unwrap_or_default()
+    }
+
+    fn end<'a>(
+        &'a self,
+        harness: &'a str,
+        session_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.state.session_modes.end(harness, session_id, now()) {
+                return false;
+            }
+            let config = self.state.config.read().await.clone();
+            record(
+                &self.state,
+                &config,
+                session_id,
+                harness,
+                "session_mode_ended",
+                "dashboard_operator",
+            )
+            .await;
+            true
+        })
+    }
+}
+
+#[cfg(test)]
+mod local_report_tests {
+    use std::sync::Arc;
+
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode, header},
+        routing::post,
+    };
+    use mw_core::config::ModelWardenConfig;
+    use mw_core::session_modes::{LEDGER_FILE, SessionModes};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::handle_hook_session_mode_local_report;
+    use crate::server::AppState;
+
+    const SECRET: &str = "local-report-key";
+
+    fn state(api_key: &str) -> (tempfile::TempDir, AppState) {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let mut config = ModelWardenConfig::default_valid();
+        config.api_key = api_key.into();
+        config.audit.enabled = false;
+        let mut state = crate::server::test_state(config);
+        state.session_modes = Arc::new(SessionModes::open(dir.path(), true, 1_800_000_000));
+        (dir, state)
+    }
+
+    fn report() -> Value {
+        json!({
+            "client": "claude-code",
+            "session_id": "s-local",
+            "origin": "unsigned_local",
+            "created_at": 1_800_000_000u64,
+            "expires_at": 1_800_000_600u64,
+            "ended_at": 1_800_000_010u64,
+            "kind": "refused",
+        })
+    }
+
+    async fn post_report(
+        state: &AppState,
+        body: Value,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let router = Router::new()
+            .route(
+                "/v1/hooks/session-mode/local-report",
+                post(handle_hook_session_mode_local_report),
+            )
+            .with_state(state.clone());
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/hooks/session-mode/local-report")
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = router
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn local_events(state: &AppState) -> Vec<mw_core::types::AuditEvent> {
+        state
+            .audit_store
+            .events()
+            .into_iter()
+            .filter(|event| event.final_action == "session_mode_local_offline")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_valid_report_writes_one_audit_row_and_changes_no_mode_or_ledger() {
+        let (dir, state) = state(SECRET);
+        let ledger_path = dir.path().join(LEDGER_FILE);
+        let before = std::fs::read(&ledger_path).unwrap();
+
+        let (status, body) = post_report(
+            &state,
+            report(),
+            &[("authorization", &format!("Bearer {SECRET}"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let events = local_events(&state);
+        assert_eq!(events.len(), 1, "exactly one audit row: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.session_id, "s-local");
+        assert_eq!(event.tool_name, "session_mode");
+        assert_eq!(event.decision_source, "claude-code:unsigned_local");
+        assert_eq!(
+            event.judge_reasoning.as_deref(),
+            Some(
+                "local, ModelWarden unreachable: 2027-01-15T08:00:00Z–2027-01-15T08:00:10Z (refused)"
+            )
+        );
+
+        // Report-only: no grant, no mode, byte-identical ledger.
+        assert!(
+            state
+                .session_modes
+                .active("claude-code", "s-local", 1_800_000_000)
+                .is_none()
+        );
+        assert!(state.session_modes.list(1_800_000_000).is_empty());
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), before);
+    }
+
+    /// A note a previous instance left becomes exactly one audit row through
+    /// `spawn_orphan_note_audit` (the no-runtime path here).
+    #[test]
+    fn an_orphan_note_becomes_one_audit_row_at_start() {
+        let old_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let folder = old_dir.path().join(mw_core::session_modes::LOCAL_DIR);
+        mw_core::sensitive_file::create_private_directory(&folder).unwrap();
+        let note = json!({
+            "version": 1,
+            "harness": "claude-code",
+            "session_id": "s-old",
+            "mode": "offline",
+            "created_at": 1_800_000_000u64,
+            "expires_at": 1_800_000_600u64,
+            "policy_key": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "instance": {"pid": 1, "started_at": "2026-10-31T09:00:00Z"},
+            "kind": "refused",
+        });
+        let note_path = folder.join("claude-code-00000000000000000000000000000009.json");
+        mw_core::sensitive_file::write_sensitive_file_sync(&note_path, note.to_string().as_bytes())
+            .unwrap();
+        let modes = SessionModes::open(old_dir.path(), true, 1_800_000_000);
+
+        let (_dir, mut state) = state("");
+        state.session_modes = Arc::new(modes);
+        super::spawn_orphan_note_audit(&state);
+
+        let events = local_events(&state);
+        assert_eq!(events.len(), 1, "exactly one row: {events:?}");
+        assert_eq!(events[0].session_id, "s-old");
+        assert_eq!(events[0].tool_name, "session_mode");
+        assert_eq!(events[0].decision_source, "claude-code:unsigned_local");
+        assert_eq!(
+            events[0].judge_reasoning.as_deref(),
+            Some(
+                "local Offline note from an earlier ModelWarden instance, valid 2027-01-15T08:00:00Z–2027-01-15T08:10:00Z (refused); voided at start"
+            )
+        );
+        assert!(!note_path.exists(), "the note is voided");
+    }
+
+    #[tokio::test]
+    async fn a_report_over_4_kib_is_413() {
+        let (_dir, state) = state("");
+        let mut body = report();
+        body["client"] = json!("claude-code");
+        body["pad"] = json!("x".repeat(5_000));
+        let (status, _) = post_report(&state, body, &[]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(local_events(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_422() {
+        let (_dir, state) = state("");
+        let mut body = report();
+        body["extra"] = json!(1);
+        let (status, refused) = post_report(&state, body, &[]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused["status"], "invalid_request");
+        assert!(local_events(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wrong_client_origin_kind_or_times_are_422() {
+        let (_dir, state) = state("");
+        let cases: [(&str, Value, &str); 7] = [
+            ("client", json!("codex"), "unsupported_client"),
+            ("origin", json!("tool_call"), "invalid_origin"),
+            ("kind", json!("other"), "invalid_kind"),
+            ("kind", json!("connect_timeout"), "ok"),
+            ("created_at", json!(1_800_000_020u64), "invalid_times"),
+            ("expires_at", json!(1_799_999_999u64), "invalid_times"),
+            (
+                "expires_at",
+                json!(1_800_000_000u64 + 86_401),
+                "invalid_duration",
+            ),
+        ];
+        for (field, value, code) in cases {
+            let mut body = report();
+            body[field] = value.clone();
+            let (status, refused) = post_report(&state, body, &[]).await;
+            if code == "ok" {
+                assert_eq!(status, StatusCode::OK, "{field} {value}: {refused}");
+                continue;
+            }
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{field} {value}: {refused}"
+            );
+            assert_eq!(refused["status"], code, "{field} {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_without_the_client_key_is_401() {
+        let (_dir, state) = state(SECRET);
+        let (status, _) = post_report(&state, report(), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(local_events(&state).is_empty());
+    }
+}

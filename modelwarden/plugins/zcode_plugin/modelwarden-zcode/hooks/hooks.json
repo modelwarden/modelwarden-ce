@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/sync-models.mjs\" || exit 0",
+            "timeoutMs": 15000,
+            "statusMessage": "ModelWarden: syncing your ModelWarden models"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/user-prompt-submit.mjs\" || exit 0",
+            "timeoutMs": 15000,
+            "statusMessage": "ModelWarden: reading your request for the safety check"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/pre-tool-use.mjs\" || exit 2",
+            "timeoutMs": 3600000,
+            "statusMessage": "ModelWarden: checking this tool call"
+          }
+        ]
+      }
+    ]
+  }
+}

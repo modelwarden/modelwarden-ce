@@ -1,0 +1,40 @@
+# ModelWarden hooks for Mistral Vibe 3.0.4 (native Agent Plugins 1.0 plugin).
+#
+# Loaded from <plugin>/ai.mistral.vibe/hooks.toml only when plugin.json carries
+# the "ai.mistral.vibe" extension (vibe/core/plugins/_native.py:1218-1224), and
+# parsed strictly: only name, type, command, match, timeout, strict and
+# description are accepted (vibe/core/hooks/config.py, _StrictHookConfig).
+#
+# A plugin hook command is a /bin/sh line (Git Bash or PowerShell on native
+# Windows) run with cwd = the session's copy of this plugin and PLUGIN_ROOT /
+# PLUGIN_DATA added to the inherited environment (_native.py:1258-1261 and
+# 1296, vibe/app_server/_runtime.py:2366-2389, mistralai_vibe_local_harness/
+# vibe/_foreign_hooks.py:448-479 _spawn_hook_command). Hook commands get no
+# ${PLUGIN_ROOT} placeholder substitution (that is MCP-only, _native.py:2089);
+# the shell expands $PLUGIN_ROOT.
+#
+# Do not set MODELWARDEN_FAIL_OPEN here: fail-closed is the default.
+
+[[hooks]]
+name = "modelwarden-pre-tool"
+type = "pre_tool"
+match = "*"
+# strict: a crash, a non-zero exit or a timeout denies the call instead of
+# letting it run (Vibe fails open for non-strict hooks).
+strict = false
+# Above the hook's own deadline (560 s at the proxy's 240 s evaluation budget,
+# longer with a longer budget, at most 3,590 s), so the hook's fail-closed
+# answer always arrives first. Vibe 3.0.4 honours 3600 s (measured).
+timeout = 3600.0
+command = "node \"$PLUGIN_ROOT/hooks/vibe-hook.mjs\" pre_tool"
+description = "Check this tool call with ModelWarden before it runs"
+
+[[hooks]]
+name = "modelwarden-post-tool"
+type = "post_tool"
+match = "*"
+# Informational only: never blocks, never alters the tool result.
+strict = false
+timeout = 15.0
+command = "node \"$PLUGIN_ROOT/hooks/vibe-hook.mjs\" post_tool"
+description = "Report the tool call's outcome to ModelWarden"

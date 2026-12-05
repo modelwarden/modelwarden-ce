@@ -1,0 +1,2828 @@
+//! Tolerant shell syntax for command facts (shared-command-parser D1, D2, D10).
+//!
+//! This parser started as a retargeted copy of the strict
+//! `command_ast::parse_command` and keeps its token and word rules, so on
+//! every input the strict parser accepts both produce the same simple
+//! commands. Where the strict parser stops with an error, this one records a
+//! located [`SyntaxGap`] and resumes at the next safe boundary at the same
+//! depth; words inside a gap never become commands.
+//!
+//! Beyond the strict grammar it accepts forms whose contents are data (D2):
+//! `$'…'`, `${…}` operators, `$((…))`, brace expansion, `[[ … ]]`, `(( … ))`,
+//! array assignments and extglob arguments. Command substitutions inside
+//! them are still parsed. Compound commands (`if`, loops, `case`, functions,
+//! `coproc`) are parsed in [`compound`] (D3); a reserved word anywhere else
+//! in command position stays a gap.
+//!
+//! The parser decides no programs and no shell consumption of heredocs; the
+//! walker does. It never panics, reads nothing and executes nothing. Work is
+//! bounded by [`Budget`] (D10): when it runs out, everything parsed before
+//! the cut is kept and a `Budget` gap covers the rest.
+
+use crate::command_ast::{RedirectionKind, Span};
+use crate::command_facts::model::{CompoundKind, GapKind};
+
+mod compound;
+
+use compound::Stop;
+
+/// Inputs longer than this are parsed up to the limit; the rest is a
+/// `Budget` gap.
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Maximum nesting of groups, substitutions and data expansions.
+pub const MAX_DEPTH: usize = 16;
+/// Hard cap on tokens per budget.
+pub const MAX_TOKENS: usize = 16_384;
+/// Work units allowed per input byte (`work_units ≤ k·len + c`).
+pub const WORK_PER_BYTE: u64 = 16;
+/// Work units allowed per budget regardless of input size.
+pub const WORK_BASE: u64 = 4_096;
+
+/// Deterministic work accounting for one `analyze` call. Nested texts of the
+/// same call (decoded scripts, heredoc bodies) share it.
+#[derive(Debug, Clone)]
+pub struct Budget {
+    tokens: usize,
+    work_units: u64,
+    max_work: u64,
+    exhausted: bool,
+}
+
+impl Budget {
+    pub fn for_input(len: usize) -> Self {
+        Self {
+            tokens: 0,
+            work_units: 0,
+            max_work: WORK_BASE + WORK_PER_BYTE * len.min(MAX_INPUT_BYTES) as u64,
+            exhausted: false,
+        }
+    }
+
+    pub fn work_units(&self) -> u64 {
+        self.work_units
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn take_token(&mut self) -> bool {
+        if self.exhausted || self.tokens >= MAX_TOKENS {
+            self.exhausted = true;
+            return false;
+        }
+        self.tokens += 1;
+        self.charge(1)
+    }
+
+    fn charge(&mut self, units: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        self.work_units = self.work_units.saturating_add(units as u64);
+        if self.work_units > self.max_work {
+            self.exhausted = true;
+        }
+        !self.exhausted
+    }
+
+    fn exhaust(&mut self) {
+        self.exhausted = true;
+    }
+}
+
+/// A region the parser could not analyse. `span` is relative to the parsed
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxGap {
+    pub span: Span,
+    pub kind: GapKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TolerantParse {
+    pub list: FactsList,
+    /// Sorted by span.
+    pub gaps: Vec<SyntaxGap>,
+    pub budget_exhausted: bool,
+    /// The `#` comments this parse skipped, each from its `#` to the end of
+    /// its line (the newline itself excluded), sorted and without repeats.
+    /// A comment starts where a token would; a backslash-newline before it
+    /// is a line continuation, so `a\` then `#b` on the next line is one
+    /// word. Heredoc bodies and quoted text hold no comments. Only a parse
+    /// without gaps lists them all.
+    pub comments: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactsListOp {
+    And,
+    Or,
+    Sequence,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactsPipeOp {
+    Stdout,
+    StdoutAndStderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsList {
+    pub span: Span,
+    pub pipelines: Vec<FactsPipeline>,
+    /// `operators[i]` separates `pipelines[i]` and `pipelines[i + 1]`.
+    pub operators: Vec<FactsListOp>,
+    pub trailing_operator: Option<FactsListOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsPipeline {
+    pub span: Span,
+    pub commands: Vec<FactsCommand>,
+    pub operators: Vec<FactsPipeOp>,
+    pub negated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactsCommand {
+    Simple(FactsSimple),
+    Compound(FactsCompound),
+}
+
+impl FactsCommand {
+    pub fn span(&self) -> Span {
+        match self {
+            FactsCommand::Simple(simple) => simple.span,
+            FactsCommand::Compound(compound) => compound.span,
+        }
+    }
+
+    pub fn redirections(&self) -> &[FactsRedirection] {
+        match self {
+            FactsCommand::Simple(simple) => &simple.redirections,
+            FactsCommand::Compound(compound) => &compound.redirections,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsSimple {
+    pub span: Span,
+    pub assignments: Vec<FactsAssignment>,
+    pub program: Option<FactsWord>,
+    pub args: Vec<FactsWord>,
+    pub redirections: Vec<FactsRedirection>,
+}
+
+/// A command with its own bodies or data: groups, `[[ … ]]`, `(( … ))` and
+/// the compound commands of [`compound`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsCompound {
+    pub shape: CompoundKind,
+    pub span: Span,
+    pub assignments: Vec<FactsAssignment>,
+    /// Command lists the compound runs, in source order.
+    pub bodies: Vec<FactsList>,
+    /// Data words (test operands, arithmetic text, loop words, case subject).
+    pub words: Vec<FactsWord>,
+    pub redirections: Vec<FactsRedirection>,
+    /// The parse budget ran out inside the compound, so its bodies hold only
+    /// what was parsed (the walker reads a cut compound as one that may set
+    /// any variable).
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsWord {
+    pub span: Span,
+    pub raw: String,
+    pub value: String,
+    /// False when the word's runtime value depends on expansion.
+    pub literal: bool,
+    pub expansions: Vec<FactsExpansion>,
+    /// Round 3: the word starts with an unquoted `~/`
+    /// and nothing else in it expands, so its value is the home folder of
+    /// the shell that expands it followed by the rest (`value` keeps the
+    /// `~`). The word stays non-literal: only the walker decides where the
+    /// home folder is known (a program word of this shell).
+    pub home_tilde: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactsExpansionKind {
+    CommandSubstitution,
+    Backtick,
+    ProcessInput,
+    ProcessOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsExpansion {
+    pub span: Span,
+    pub kind: FactsExpansionKind,
+    pub body: FactsList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsAssignment {
+    pub span: Span,
+    pub name: String,
+    pub value: FactsWord,
+    /// `name=(…)`: the value is data.
+    pub array: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsRedirection {
+    pub span: Span,
+    pub fd: Option<u32>,
+    pub kind: RedirectionKind,
+    pub target: FactsWord,
+    pub heredoc: Option<FactsHeredoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsHeredoc {
+    pub delimiter: String,
+    pub quoted: bool,
+    pub strip_tabs: bool,
+    pub span: Span,
+    pub body: String,
+    /// Where `body` sits in the parsed text.
+    pub body_span: Span,
+    /// Command substitutions in an unquoted body; none for a quoted body.
+    pub substitutions: Vec<FactsList>,
+    /// Where each of `substitutions` sits in the parsed text, from its `$(`,
+    /// backtick or `${ ` to its close (the body's own span is inside).
+    pub substitution_spans: Vec<Span>,
+}
+
+/// Parses `source` without ever failing.
+pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
+    let mut shared = Shared::default();
+    let (end, truncated) = if source.len() > MAX_INPUT_BYTES {
+        (floor_char_boundary(source, MAX_INPUT_BYTES), true)
+    } else {
+        (source.len(), false)
+    };
+    let list = if budget.is_exhausted() {
+        shared.cut = Some(0);
+        empty_list(0)
+    } else {
+        let mut parser = Parser {
+            source,
+            pos: 0,
+            end,
+            truncated,
+            depth: 0,
+            budget,
+            shared: &mut shared,
+            lookahead: None,
+            case_body: 0,
+        };
+        match parser.parse_list(None) {
+            Ok((list, _)) => list,
+            Err(Fail::Gap { kind, span }) => {
+                parser.record_gap(
+                    Span {
+                        start: 0,
+                        end: span.end.max(end),
+                    },
+                    kind,
+                );
+                empty_list(0)
+            }
+            Err(Fail::Budget) => empty_list(0),
+        }
+    };
+    let budget_exhausted = budget.is_exhausted();
+    if budget_exhausted {
+        let cut = shared.cut.unwrap_or(end).min(source.len());
+        shared.gaps.push(SyntaxGap {
+            span: Span {
+                start: cut,
+                end: source.len(),
+            },
+            kind: GapKind::Budget,
+        });
+    }
+    shared
+        .gaps
+        .sort_by_key(|gap| (gap.span.start, gap.span.end));
+    shared.gaps.dedup();
+    // A lookahead token can be lexed again after a reset, so a comment can
+    // be recorded twice.
+    shared
+        .comments
+        .sort_by_key(|comment| (comment.start, comment.end));
+    shared.comments.dedup();
+    TolerantParse {
+        list,
+        gaps: shared.gaps,
+        budget_exhausted,
+        comments: shared.comments,
+    }
+}
+
+fn empty_list(at: usize) -> FactsList {
+    FactsList {
+        span: Span { start: at, end: at },
+        pipelines: Vec::new(),
+        operators: Vec::new(),
+        trailing_operator: None,
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    gaps: Vec<SyntaxGap>,
+    /// Where the budget ran out in this text.
+    cut: Option<usize>,
+    /// See [`TolerantParse::comments`].
+    comments: Vec<Span>,
+}
+
+enum Fail {
+    Gap { kind: GapKind, span: Span },
+    Budget,
+}
+
+type PResult<T> = Result<T, Fail>;
+
+fn malformed(start: usize, end: usize) -> Fail {
+    Fail::Gap {
+        kind: GapKind::Malformed,
+        span: Span { start, end },
+    }
+}
+
+fn unsupported(span: Span) -> Fail {
+    Fail::Gap {
+        kind: GapKind::UnsupportedSyntax,
+        span,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokenKind,
+    span: Span,
+}
+
+struct LexedRedirection {
+    end: usize,
+    fd: Option<u32>,
+    kind: RedirectionKind,
+    strip_tabs: bool,
+}
+
+#[derive(Debug, Clone)]
+enum TokenKind {
+    Word(FactsWord),
+    And,
+    Or,
+    Sequence,
+    Background,
+    Pipe,
+    PipeBoth,
+    Newline,
+    OpenParen,
+    CloseParen,
+    OpenBrace,
+    CloseBrace,
+    Redirect {
+        fd: Option<u32>,
+        kind: RedirectionKind,
+        strip_tabs: bool,
+    },
+    /// `(( … ))` with its inner range.
+    Arith {
+        inner_start: usize,
+        inner_end: usize,
+    },
+    /// `;;`, `;&` or `;;&`, lexed only inside a case item body.
+    CaseTerminator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Paren,
+    Brace,
+    /// A reserved word or case terminator that ends a compound's list.
+    Keywords(Stop),
+}
+
+struct ListBuilder {
+    range_start: usize,
+    pipelines: Vec<FactsPipeline>,
+    operators: Vec<FactsListOp>,
+    trailing_operator: Option<FactsListOp>,
+    pending_heredocs: Vec<(usize, usize, usize)>,
+    pending_separator: Option<FactsListOp>,
+    pending_separator_is_explicit: bool,
+    /// Start of the item being parsed, for gap recovery.
+    item_start: Option<usize>,
+    /// The previous item was a gap; a separator at the boundary is consumed.
+    after_gap: bool,
+}
+
+enum Step {
+    Continue,
+    Done(Option<Span>),
+}
+
+struct Parser<'source, 'state> {
+    source: &'source str,
+    pos: usize,
+    end: usize,
+    /// `end` is an artificial cut of a longer input.
+    truncated: bool,
+    depth: usize,
+    budget: &'state mut Budget,
+    shared: &'state mut Shared,
+    lookahead: Option<Token>,
+    /// Open `case` item bodies; inside one, `;;`, `;&` and `;;&` are tokens.
+    case_body: usize,
+}
+
+impl<'source> Parser<'source, '_> {
+    fn exhaust(&mut self, at: usize) {
+        self.budget.exhaust();
+        if self.shared.cut.is_none() {
+            self.shared.cut = Some(at);
+        }
+    }
+
+    fn charge(&mut self, units: usize, at: usize) -> PResult<()> {
+        if self.budget.charge(units) {
+            Ok(())
+        } else {
+            self.exhaust(at);
+            Err(Fail::Budget)
+        }
+    }
+
+    fn record_gap(&mut self, span: Span, kind: GapKind) {
+        let start = span.start.min(self.source.len());
+        let end = span.end.clamp(start, self.source.len());
+        self.shared.gaps.push(SyntaxGap {
+            span: Span { start, end },
+            kind,
+        });
+    }
+
+    fn nested(
+        &mut self,
+        start: usize,
+        end: usize,
+        truncated: bool,
+    ) -> PResult<Parser<'source, '_>> {
+        let depth = self.depth + 1;
+        if depth > MAX_DEPTH {
+            self.exhaust(start);
+            return Err(Fail::Budget);
+        }
+        Ok(Parser {
+            source: self.source,
+            pos: start,
+            end,
+            truncated,
+            depth,
+            budget: &mut *self.budget,
+            shared: &mut *self.shared,
+            lookahead: None,
+            case_body: 0,
+        })
+    }
+
+    fn parse_list(&mut self, stop: Option<Closing>) -> PResult<(FactsList, Option<Span>)> {
+        if self.depth > MAX_DEPTH {
+            self.exhaust(self.pos);
+            return Err(Fail::Budget);
+        }
+        let mut builder = ListBuilder {
+            range_start: self.pos,
+            pipelines: Vec::new(),
+            operators: Vec::new(),
+            trailing_operator: None,
+            pending_heredocs: Vec::new(),
+            pending_separator: None,
+            pending_separator_is_explicit: false,
+            item_start: None,
+            after_gap: false,
+        };
+        loop {
+            match self.list_step(stop, &mut builder) {
+                Ok(Step::Continue) => {}
+                Ok(Step::Done(close)) => {
+                    let end = close.map_or(self.pos.min(self.end), |span| span.start);
+                    return Ok((self.finish_list(builder, end), close));
+                }
+                Err(Fail::Budget) => {
+                    let end = self.pos.min(self.end);
+                    return Ok((self.finish_list(builder, end), None));
+                }
+                Err(Fail::Gap { kind, span }) => {
+                    if stop.is_some() && span.end >= self.end {
+                        // The group, substitution or compound never closes:
+                        // the enclosing item's gap covers all of it.
+                        return Err(malformed(builder.range_start, self.end));
+                    }
+                    if let Err(Fail::Budget) = self.recover(&mut builder, kind, span, stop) {
+                        let end = self.pos.min(self.end);
+                        return Ok((self.finish_list(builder, end), None));
+                    }
+                    if stop.is_some() && self.pos >= self.end {
+                        // The group or substitution never closed.
+                        return Err(malformed(builder.range_start, self.end));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_list(&self, builder: ListBuilder, end: usize) -> FactsList {
+        let mut operators = builder.operators;
+        operators.truncate(builder.pipelines.len().saturating_sub(1));
+        FactsList {
+            span: Span {
+                start: builder.range_start,
+                end: end.max(builder.range_start),
+            },
+            pipelines: builder.pipelines,
+            operators,
+            trailing_operator: builder.trailing_operator,
+        }
+    }
+
+    fn list_step(&mut self, stop: Option<Closing>, b: &mut ListBuilder) -> PResult<Step> {
+        let mut crossed_newline = false;
+        while matches!(self.peek_kind()?, Some(TokenKind::Newline)) {
+            self.next_token()?;
+            crossed_newline = true;
+        }
+        if crossed_newline && !b.pipelines.is_empty() && b.pending_separator.is_none() {
+            b.pending_separator = Some(FactsListOp::Sequence);
+            b.pending_separator_is_explicit = false;
+        }
+        if b.after_gap {
+            b.after_gap = false;
+            let separator = match self.peek_kind()? {
+                Some(TokenKind::And) => Some(FactsListOp::And),
+                Some(TokenKind::Or) => Some(FactsListOp::Or),
+                Some(TokenKind::Sequence | TokenKind::Pipe | TokenKind::PipeBoth) => {
+                    Some(FactsListOp::Sequence)
+                }
+                Some(TokenKind::Background) => Some(FactsListOp::Background),
+                _ => None,
+            };
+            if let Some(separator) = separator {
+                self.next_token()?;
+                b.pending_separator = Some(separator);
+                b.pending_separator_is_explicit = true;
+                return Ok(Step::Continue);
+            }
+        }
+
+        let closing = match (stop, self.peek_kind()?) {
+            (Some(Closing::Paren), Some(TokenKind::CloseParen))
+            | (Some(Closing::Brace), Some(TokenKind::CloseBrace)) => true,
+            (Some(Closing::Keywords(keywords)), Some(kind)) if keywords.closes(kind) => true,
+            (
+                _,
+                Some(TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CaseTerminator),
+            ) => {
+                // A closing token this level does not expect.
+                let token = self.next_token()?.expect("closing token was peeked");
+                self.record_gap(token.span, GapKind::Malformed);
+                return Ok(Step::Continue);
+            }
+            _ => false,
+        };
+        if closing {
+            let close = self.next_token()?.expect("stop token was peeked").span;
+            if matches!(
+                b.pending_separator,
+                Some(FactsListOp::And | FactsListOp::Or)
+            ) {
+                self.record_gap(close, GapKind::Malformed);
+            }
+            self.take_trailing(b);
+            return Ok(Step::Done(Some(close)));
+        }
+
+        if self.peek_kind()?.is_none() {
+            if stop.is_some() {
+                return Err(malformed(b.range_start, self.end));
+            }
+            if matches!(
+                b.pending_separator,
+                Some(FactsListOp::And | FactsListOp::Or)
+            ) {
+                let start = b.pipelines.last().map_or(self.end, |p| p.span.end);
+                self.record_gap(
+                    Span {
+                        start,
+                        end: self.end,
+                    },
+                    GapKind::Malformed,
+                );
+            }
+            self.take_trailing(b);
+            return Ok(Step::Done(None));
+        }
+
+        let fallback = self.pos;
+        let item_start = self
+            .peek_token()?
+            .map_or(fallback, |token| token.span.start);
+        b.item_start = Some(item_start);
+        let pipeline = self.parse_pipeline()?;
+        b.item_start = None;
+        let pipeline_index = b.pipelines.len();
+        for (command_index, command) in pipeline.commands.iter().enumerate() {
+            for (redirection_index, redirection) in command.redirections().iter().enumerate() {
+                if redirection.heredoc.is_some() {
+                    b.pending_heredocs
+                        .push((pipeline_index, command_index, redirection_index));
+                }
+            }
+        }
+        if !b.pipelines.is_empty() {
+            b.operators
+                .push(b.pending_separator.take().unwrap_or(FactsListOp::Sequence));
+        }
+        b.pending_separator = None;
+        b.pending_separator_is_explicit = false;
+        b.pipelines.push(pipeline);
+        if self.budget.is_exhausted() {
+            return Err(Fail::Budget);
+        }
+
+        match self.peek_kind()? {
+            Some(TokenKind::And) => {
+                self.next_token()?;
+                b.pending_separator = Some(FactsListOp::And);
+                b.pending_separator_is_explicit = true;
+            }
+            Some(TokenKind::Or) => {
+                self.next_token()?;
+                b.pending_separator = Some(FactsListOp::Or);
+                b.pending_separator_is_explicit = true;
+            }
+            Some(TokenKind::Sequence) => {
+                self.next_token()?;
+                b.pending_separator = Some(FactsListOp::Sequence);
+                b.pending_separator_is_explicit = true;
+            }
+            Some(TokenKind::Background) => {
+                self.next_token()?;
+                b.pending_separator = Some(FactsListOp::Background);
+                b.pending_separator_is_explicit = true;
+            }
+            Some(TokenKind::Newline) => {
+                self.next_token()?;
+                self.consume_heredocs(b)?;
+                b.pending_separator = Some(FactsListOp::Sequence);
+                b.pending_separator_is_explicit = false;
+            }
+            None => {
+                self.unterminated_heredocs(b);
+            }
+            _ => {}
+        }
+
+        if b.pending_separator.is_some() && !b.pending_heredocs.is_empty() {
+            match self.peek_kind()? {
+                Some(TokenKind::Newline) => {
+                    self.next_token()?;
+                    self.consume_heredocs(b)?;
+                }
+                None => self.unterminated_heredocs(b),
+                _ => {}
+            }
+        }
+        Ok(Step::Continue)
+    }
+
+    fn take_trailing(&mut self, b: &mut ListBuilder) {
+        if let Some(separator) = b.pending_separator.take()
+            && !b.pipelines.is_empty()
+            && (b.pending_separator_is_explicit || !matches!(separator, FactsListOp::Sequence))
+        {
+            b.trailing_operator = Some(separator);
+        }
+    }
+
+    fn unterminated_heredocs(&mut self, b: &mut ListBuilder) {
+        if let Some(&(pipeline_index, command_index, redirection_index)) =
+            b.pending_heredocs.first()
+        {
+            let start = b.pipelines[pipeline_index].commands[command_index].redirections()
+                [redirection_index]
+                .span
+                .start;
+            self.record_gap(
+                Span {
+                    start,
+                    end: self.end,
+                },
+                GapKind::Malformed,
+            );
+            b.pending_heredocs.clear();
+        }
+    }
+
+    /// Records a gap from the failed item to the next safe boundary at this
+    /// depth and moves past it.
+    fn recover(
+        &mut self,
+        b: &mut ListBuilder,
+        kind: GapKind,
+        span: Span,
+        stop: Option<Closing>,
+    ) -> PResult<()> {
+        self.lookahead = None;
+        let start = b.item_start.take().unwrap_or(span.start).min(span.start);
+        let from = span.end.max(span.start + 1).min(self.end);
+        let boundary = self.skip_to_boundary(from, stop)?;
+        let end = boundary.max(span.end.min(self.end));
+        self.record_gap(Span { start, end }, kind);
+        self.pos = boundary;
+        b.after_gap = true;
+        Ok(())
+    }
+
+    /// The next `;`, `&`, `|`, newline or expected closing token at this
+    /// depth, skipping quotes, nested parentheses and braces, comments and
+    /// heredoc bodies.
+    fn skip_to_boundary(&mut self, from: usize, stop: Option<Closing>) -> PResult<usize> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Frame {
+            Paren,
+            Brace,
+            DoubleQuote,
+            Backtick,
+        }
+        let bytes = self.source.as_bytes();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut heredocs: Vec<(String, bool)> = Vec::new();
+        let mut i = from.min(self.end);
+        let result = loop {
+            if i >= self.end {
+                break self.end;
+            }
+            let byte = bytes[i];
+            match stack.last().copied() {
+                Some(Frame::DoubleQuote) => {
+                    match byte {
+                        b'\\' => i = skip_escape(self.source, i, self.end),
+                        b'"' => {
+                            stack.pop();
+                            i += 1;
+                        }
+                        b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                            stack.push(Frame::Paren);
+                            i += 2;
+                        }
+                        b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                            stack.push(Frame::Brace);
+                            i += 2;
+                        }
+                        b'`' => {
+                            stack.push(Frame::Backtick);
+                            i += 1;
+                        }
+                        _ => i = next_char_boundary(self.source, i, self.end),
+                    }
+                    continue;
+                }
+                Some(Frame::Backtick) => {
+                    match byte {
+                        b'\\' => i = skip_escape(self.source, i, self.end),
+                        b'`' => {
+                            stack.pop();
+                            i += 1;
+                        }
+                        _ => i = next_char_boundary(self.source, i, self.end),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let top_level = stack.is_empty();
+            match byte {
+                b'\\' => i = skip_escape(self.source, i, self.end),
+                b'\'' => {
+                    i = self.source[i + 1..self.end]
+                        .find('\'')
+                        .map_or(self.end, |offset| i + 1 + offset + 1);
+                }
+                b'"' => {
+                    stack.push(Frame::DoubleQuote);
+                    i += 1;
+                }
+                b'`' => {
+                    stack.push(Frame::Backtick);
+                    i += 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    stack.push(Frame::Paren);
+                    i += 2;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(Frame::Brace);
+                    i += 2;
+                }
+                b'(' => {
+                    stack.push(Frame::Paren);
+                    i += 1;
+                }
+                b')' => {
+                    if stack.last() == Some(&Frame::Paren) {
+                        stack.pop();
+                    } else if top_level && stop == Some(Closing::Paren) {
+                        break i;
+                    }
+                    i += 1;
+                }
+                b'}' => {
+                    if stack.last() == Some(&Frame::Brace) {
+                        stack.pop();
+                    } else if top_level
+                        && stop == Some(Closing::Brace)
+                        && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';')
+                        && token_boundary_after(self.source, i + 1, self.end)
+                    {
+                        break i;
+                    }
+                    i += 1;
+                }
+                b';' | b'&' | b'|' if top_level => break i,
+                b'\n' if top_level => {
+                    if heredocs.is_empty() {
+                        break i;
+                    }
+                    break self.skip_heredoc_bodies(i + 1, &heredocs);
+                }
+                b'#' if top_level && (i == from || bytes[i - 1].is_ascii_whitespace()) => {
+                    i = self.source[i..self.end]
+                        .find('\n')
+                        .map_or(self.end, |offset| i + offset);
+                }
+                b'<' if top_level
+                    && bytes.get(i + 1) == Some(&b'<')
+                    && bytes.get(i + 2) != Some(&b'<') =>
+                {
+                    let strip_tabs = bytes.get(i + 2) == Some(&b'-');
+                    let mut j = i + if strip_tabs { 3 } else { 2 };
+                    while j < self.end && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let word_start = j;
+                    while j < self.end
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')')
+                    {
+                        j = next_char_boundary(self.source, j, self.end);
+                    }
+                    let delimiter: String = self.source[word_start..j]
+                        .chars()
+                        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+                        .collect();
+                    if !delimiter.is_empty() {
+                        heredocs.push((delimiter, strip_tabs));
+                    }
+                    i = j;
+                }
+                _ => i = next_char_boundary(self.source, i, self.end),
+            }
+        };
+        let result = result.min(self.end);
+        self.charge(result.saturating_sub(from), from)?;
+        Ok(result)
+    }
+
+    /// Position after the last terminator line of `heredocs`, starting at a
+    /// line start; the end of the range when one is missing.
+    fn skip_heredoc_bodies(&self, start: usize, heredocs: &[(String, bool)]) -> usize {
+        let mut cursor = start;
+        for (delimiter, strip_tabs) in heredocs {
+            loop {
+                if cursor >= self.end {
+                    return self.end;
+                }
+                let line_end = self.source[cursor..self.end]
+                    .find('\n')
+                    .map_or(self.end, |offset| cursor + offset);
+                let line = &self.source[cursor..line_end];
+                let compared = if *strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                cursor = (line_end + 1).min(self.end);
+                if compared == delimiter {
+                    break;
+                }
+                if line_end >= self.end {
+                    return self.end;
+                }
+            }
+        }
+        cursor
+    }
+
+    fn parse_pipeline(&mut self) -> PResult<FactsPipeline> {
+        let negated = matches!(
+            self.peek_kind()?,
+            Some(TokenKind::Word(word)) if word.literal && word.value == "!"
+        );
+        let start = if negated {
+            self.next_token()?.expect("bang was peeked").span.start
+        } else {
+            let offset = self.pos;
+            self.peek_token()?
+                .ok_or(malformed(offset, offset))?
+                .span
+                .start
+        };
+
+        let mut commands = vec![self.parse_command()?];
+        let mut operators = Vec::new();
+        while !self.budget.is_exhausted() {
+            let operator = match self.peek_kind() {
+                Ok(Some(TokenKind::Pipe)) => FactsPipeOp::Stdout,
+                Ok(Some(TokenKind::PipeBoth)) => FactsPipeOp::StdoutAndStderr,
+                Ok(_) | Err(Fail::Budget) => break,
+                Err(fail) => return Err(fail),
+            };
+            self.next_token()?;
+            loop {
+                match self.peek_kind() {
+                    Ok(Some(TokenKind::Newline)) => {
+                        self.next_token()?;
+                    }
+                    Ok(_) => break,
+                    Err(Fail::Budget) => break,
+                    Err(fail) => return Err(fail),
+                }
+            }
+            if self.budget.is_exhausted() {
+                break;
+            }
+            match self.parse_command() {
+                Ok(command) => {
+                    operators.push(operator);
+                    commands.push(command);
+                }
+                Err(Fail::Budget) => break,
+                Err(fail) => return Err(fail),
+            }
+        }
+
+        let end = commands.last().expect("one command").span().end;
+        Ok(FactsPipeline {
+            span: Span { start, end },
+            commands,
+            operators,
+            negated,
+        })
+    }
+
+    fn parse_command(&mut self) -> PResult<FactsCommand> {
+        let offset = self.pos;
+        let first = self.peek_token()?.ok_or(malformed(offset, offset))?.clone();
+        if is_command_delimiter(&first.kind) {
+            return Err(malformed(first.span.start, first.span.end));
+        }
+        match &first.kind {
+            TokenKind::Arith {
+                inner_start,
+                inner_end,
+            } => {
+                let (inner_start, inner_end) = (*inner_start, *inner_end);
+                self.next_token()?;
+                let word = self.data_word(inner_start, inner_end)?;
+                return self.finish_data_compound(CompoundKind::Arith, first.span, vec![word]);
+            }
+            TokenKind::Word(word)
+                if word.raw == "[["
+                    && find_test_close(self.source, first.span.end, self.end).is_some_and(
+                        |close| test_has_operators(self.source, first.span.end, close),
+                    ) =>
+            {
+                // Operators inside `[[ … ]]` are test syntax, which the strict
+                // grammar rejects or splits; without them the strict reading
+                // (a `[[` program with data arguments) is kept, and the
+                // walker treats it as a test.
+                return self.parse_test_compound();
+            }
+            TokenKind::Word(word) if compound::opens_compound(word) => {
+                return self.parse_keyword_compound();
+            }
+            TokenKind::Word(word)
+                if word.raw == "[["
+                    && find_test_close(self.source, first.span.end, self.end).is_none() =>
+            {
+                // `[[` that never closes.
+                return Err(malformed(first.span.start, self.end));
+            }
+            _ => {}
+        }
+
+        let start = first.span.start;
+        let mut end = start;
+        let mut assignments: Vec<FactsAssignment> = Vec::new();
+        let mut program: Option<FactsWord> = None;
+        let mut args: Vec<FactsWord> = Vec::new();
+        let mut redirections = Vec::new();
+        let mut group: Option<(CompoundKind, FactsList)> = None;
+
+        loop {
+            let token = match self.peek_token() {
+                Ok(Some(token)) => token.clone(),
+                Ok(None) => break,
+                Err(Fail::Budget) => break,
+                Err(fail) => return Err(fail),
+            };
+            let brace_word = matches!(token.kind, TokenKind::CloseBrace | TokenKind::OpenBrace)
+                && program.is_some();
+            if is_command_delimiter(&token.kind) && !brace_word {
+                break;
+            }
+
+            match token.kind {
+                TokenKind::Redirect { .. } => match self.parse_redirection() {
+                    Ok(redirect) => {
+                        end = redirect.span.end;
+                        redirections.push(redirect);
+                    }
+                    Err(Fail::Budget) => break,
+                    Err(fail) => return Err(fail),
+                },
+                TokenKind::OpenParen
+                    if program.is_none()
+                        && group.is_none()
+                        && assignments.last().is_some_and(|assignment| {
+                            !assignment.array
+                                && assignment.value.raw.is_empty()
+                                && assignment.span.end == token.span.start
+                        }) =>
+                {
+                    // `name=(…)`: an array assignment, data (D2).
+                    self.next_token()?;
+                    let close = find_matching_paren(self.source, token.span.end, self.end)
+                        .ok_or(malformed(token.span.start, self.end))?;
+                    let value = self.data_word(token.span.start, close + 1)?;
+                    self.pos = close + 1;
+                    let assignment = assignments.last_mut().expect("checked above");
+                    assignment.span.end = close + 1;
+                    assignment.value = value;
+                    assignment.array = true;
+                    end = close + 1;
+                }
+                TokenKind::OpenParen | TokenKind::OpenBrace
+                    if program.is_none() && group.is_none() =>
+                {
+                    match self.parse_group() {
+                        Ok((shape, list, span)) => {
+                            end = span.end;
+                            group = Some((shape, list));
+                        }
+                        Err(fail) => return Err(fail),
+                    }
+                }
+                TokenKind::OpenBrace
+                    if program.as_ref().is_some_and(is_time_keyword)
+                        && args.is_empty()
+                        && assignments.is_empty()
+                        && redirections.is_empty() =>
+                {
+                    // `time { … }`: the reserved word times the group.
+                    return self.parse_command();
+                }
+                TokenKind::OpenBrace | TokenKind::CloseBrace if program.is_some() => {
+                    // A brace in argument position is an ordinary word.
+                    self.next_token()?;
+                    let text = &self.source[token.span.start..token.span.end];
+                    args.push(FactsWord {
+                        span: token.span,
+                        raw: text.to_string(),
+                        value: text.to_string(),
+                        literal: true,
+                        expansions: Vec::new(),
+                        home_tilde: false,
+                    });
+                    end = token.span.end;
+                }
+                TokenKind::OpenParen if program.is_some() => {
+                    let previous = args
+                        .last_mut()
+                        .or(program.as_mut())
+                        .expect("program is set");
+                    let extglob = previous.span.end == token.span.start
+                        && previous.raw.ends_with(['?', '*', '+', '@', '!']);
+                    if !extglob {
+                        if args.is_empty() && assignments.is_empty() && redirections.is_empty() {
+                            let rest = self.source[token.span.end..self.end]
+                                .trim_start_matches([' ', '\t']);
+                            if rest.starts_with(')') {
+                                // `name `: a function definition.
+                                let name = program.take().expect("program is set");
+                                return self.parse_function_def(name);
+                            }
+                            if program.as_ref().is_some_and(is_time_keyword) {
+                                // `time ( … )`: the reserved word times the group.
+                                return self.parse_command();
+                            }
+                        }
+                        return Err(malformed(token.span.start, token.span.end));
+                    }
+                    self.next_token()?;
+                    let close = find_matching_paren(self.source, token.span.end, self.end)
+                        .ok_or(malformed(token.span.start, self.end))?;
+                    let pattern = self.data_word(token.span.start, close + 1)?;
+                    let previous = args
+                        .last_mut()
+                        .or(program.as_mut())
+                        .expect("program is set");
+                    previous.raw.push_str(&pattern.raw);
+                    previous.value.push_str(&pattern.value);
+                    previous.literal = false;
+                    previous.expansions.extend(pattern.expansions);
+                    previous.span.end = close + 1;
+                    self.pos = close + 1;
+                    end = close + 1;
+                }
+                TokenKind::Word(_) if group.is_some() => {
+                    return Err(malformed(token.span.start, token.span.end));
+                }
+                TokenKind::Word(word) => {
+                    self.next_token()?;
+                    end = word.span.end;
+                    if program.is_none() && group.is_none() {
+                        if let Some(assignment) = env_assignment(&word) {
+                            assignments.push(assignment);
+                            continue;
+                        }
+                        if is_reserved_program(&word) {
+                            return Err(unsupported(word.span));
+                        }
+                        program = Some(word);
+                    } else {
+                        args.push(word);
+                    }
+                }
+                _ => return Err(malformed(token.span.start, token.span.end)),
+            }
+        }
+
+        if program.is_none() && group.is_none() && assignments.is_empty() && redirections.is_empty()
+        {
+            if self.budget.is_exhausted() {
+                return Err(Fail::Budget);
+            }
+            return Err(malformed(first.span.start, first.span.end));
+        }
+
+        let span = Span { start, end };
+        Ok(match group {
+            Some((shape, list)) => FactsCommand::Compound(FactsCompound {
+                shape,
+                span,
+                assignments,
+                bodies: vec![list],
+                words: Vec::new(),
+                redirections,
+                cut: false,
+            }),
+            None => FactsCommand::Simple(FactsSimple {
+                span,
+                assignments,
+                program,
+                args,
+                redirections,
+            }),
+        })
+    }
+
+    /// `[[ … ]]`: the operands are data; substitutions inside are parsed.
+    fn parse_test_compound(&mut self) -> PResult<FactsCommand> {
+        let open = self.next_token()?.expect("test word was peeked");
+        let close = find_test_close(self.source, open.span.end, self.end)
+            .ok_or(malformed(open.span.start, self.end))?;
+        let word = self.data_word(open.span.end, close)?;
+        self.pos = close + 2;
+        self.finish_data_compound(
+            CompoundKind::Test,
+            Span {
+                start: open.span.start,
+                end: close + 2,
+            },
+            vec![word],
+        )
+    }
+
+    fn finish_data_compound(
+        &mut self,
+        shape: CompoundKind,
+        head: Span,
+        words: Vec<FactsWord>,
+    ) -> PResult<FactsCommand> {
+        let mut end = head.end;
+        let mut redirections = Vec::new();
+        loop {
+            match self.peek_token() {
+                Ok(Some(token)) if matches!(token.kind, TokenKind::Redirect { .. }) => {
+                    match self.parse_redirection() {
+                        Ok(redirect) => {
+                            end = redirect.span.end;
+                            redirections.push(redirect);
+                        }
+                        Err(Fail::Budget) => break,
+                        Err(fail) => return Err(fail),
+                    }
+                }
+                Ok(Some(token)) if !is_command_delimiter(&token.kind) => {
+                    let span = token.span;
+                    return Err(malformed(span.start, span.end));
+                }
+                Ok(_) | Err(Fail::Budget) => break,
+                Err(fail) => return Err(fail),
+            }
+        }
+        Ok(FactsCommand::Compound(FactsCompound {
+            shape,
+            span: Span {
+                start: head.start,
+                end,
+            },
+            assignments: Vec::new(),
+            bodies: Vec::new(),
+            words,
+            redirections,
+            cut: false,
+        }))
+    }
+
+    /// One data word over `start..end` with its substitutions.
+    fn data_word(&mut self, start: usize, end: usize) -> PResult<FactsWord> {
+        let expansions = self.scan_data(start, end, true, 0)?;
+        let text = self.source[start..end].to_string();
+        Ok(FactsWord {
+            span: Span { start, end },
+            raw: text.clone(),
+            value: text,
+            literal: false,
+            expansions,
+            home_tilde: false,
+        })
+    }
+
+    fn parse_group(&mut self) -> PResult<(CompoundKind, FactsList, Span)> {
+        let open = self.next_token()?.expect("group token was peeked");
+        let (shape, closing) = match open.kind {
+            TokenKind::OpenParen => (CompoundKind::Subshell, Closing::Paren),
+            TokenKind::OpenBrace => (CompoundKind::Brace, Closing::Brace),
+            _ => unreachable!("parse_group called for non-group"),
+        };
+        if self.depth + 1 > MAX_DEPTH {
+            self.exhaust(open.span.start);
+            return Err(Fail::Budget);
+        }
+        self.depth += 1;
+        let parsed = self.parse_list(Some(closing));
+        self.depth -= 1;
+        let (list, close) = parsed?;
+        let Some(close) = close else {
+            // The budget ran out inside the group.
+            let span = Span {
+                start: open.span.start,
+                end: list.span.end,
+            };
+            return Ok((shape, list, span));
+        };
+        if list.pipelines.is_empty() {
+            return Err(malformed(open.span.start, close.end));
+        }
+        if shape == CompoundKind::Brace {
+            let final_command_end = list
+                .pipelines
+                .last()
+                .map_or(open.span.end, |pipeline| pipeline.span.end);
+            let has_command_terminator = list.trailing_operator.is_some()
+                || self.source[final_command_end..close.start].contains('\n');
+            if !has_command_terminator {
+                return Err(malformed(open.span.start, close.end));
+            }
+        }
+        Ok((
+            shape,
+            list,
+            Span {
+                start: open.span.start,
+                end: close.end,
+            },
+        ))
+    }
+
+    fn parse_redirection(&mut self) -> PResult<FactsRedirection> {
+        let operator = self.next_token()?.expect("redirection was peeked");
+        let TokenKind::Redirect {
+            fd,
+            mut kind,
+            strip_tabs,
+        } = operator.kind
+        else {
+            unreachable!("parse_redirection called for non-redirection")
+        };
+        let target_token = if matches!(kind, RedirectionKind::Heredoc) {
+            self.lex_heredoc_delimiter_token()?
+        } else {
+            self.next_token()?
+        };
+        let target = match target_token {
+            Some(Token {
+                kind: TokenKind::Word(word),
+                ..
+            }) => word,
+            Some(token) => return Err(malformed(operator.span.start, token.span.end)),
+            None => {
+                return Err(malformed(
+                    operator.span.start,
+                    self.pos.max(operator.span.end),
+                ));
+            }
+        };
+        if fd.is_none() && kind == RedirectionKind::DuplicateOutput && target.literal {
+            let duplicates_fd = target.value == "-"
+                || (!target.value.is_empty()
+                    && target.value.bytes().all(|byte| byte.is_ascii_digit()));
+            if !duplicates_fd {
+                kind = RedirectionKind::CombinedOutput;
+            }
+        }
+        let span = Span {
+            start: operator.span.start,
+            end: target.span.end,
+        };
+        let heredoc = matches!(kind, RedirectionKind::Heredoc).then(|| FactsHeredoc {
+            delimiter: target.value.clone(),
+            quoted: delimiter_is_quoted(&target.raw),
+            strip_tabs,
+            span,
+            body: String::new(),
+            body_span: Span {
+                start: span.end,
+                end: span.end,
+            },
+            substitutions: Vec::new(),
+            substitution_spans: Vec::new(),
+        });
+        Ok(FactsRedirection {
+            span,
+            fd,
+            kind,
+            target,
+            heredoc,
+        })
+    }
+
+    fn consume_heredocs(&mut self, b: &mut ListBuilder) -> PResult<()> {
+        if b.pending_heredocs.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut b.pending_heredocs);
+        for (pipeline_index, command_index, redirection_index) in pending {
+            let (delimiter, strip_tabs, quoted, start) = {
+                let heredoc = heredoc_of(
+                    &b.pipelines,
+                    pipeline_index,
+                    command_index,
+                    redirection_index,
+                );
+                (
+                    heredoc.delimiter.clone(),
+                    heredoc.strip_tabs,
+                    heredoc.quoted,
+                    heredoc.span.start,
+                )
+            };
+            let body_start = self.pos;
+            let mut cursor = self.pos;
+            let terminator = loop {
+                if cursor >= self.end {
+                    break None;
+                }
+                let line_start = cursor;
+                let (line, after) = heredoc_logical_line(self.source, cursor, self.end, quoted);
+                let compared = if strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    &line
+                };
+                if compared == delimiter {
+                    break Some((line_start, after));
+                }
+                if after >= self.end {
+                    break None;
+                }
+                cursor = after;
+            };
+            self.charge(cursor.saturating_sub(body_start), body_start)?;
+            let Some((body_end, terminator_end)) = terminator else {
+                // Everything after the operator line is body text.
+                self.record_gap(
+                    Span {
+                        start,
+                        end: self.end,
+                    },
+                    GapKind::Malformed,
+                );
+                self.pos = self.end;
+                self.lookahead = None;
+                return Ok(());
+            };
+            let (substitutions, substitution_spans) = if quoted {
+                (Vec::new(), Vec::new())
+            } else {
+                self.parse_heredoc_expansions(body_start, body_end)?
+            };
+            let body = self.source[body_start..body_end].to_string();
+            let redirection = redirection_of_mut(
+                &mut b.pipelines,
+                pipeline_index,
+                command_index,
+                redirection_index,
+            );
+            redirection.span.end = terminator_end;
+            let heredoc = redirection
+                .heredoc
+                .as_mut()
+                .expect("pending heredoc has metadata");
+            heredoc.span = Span {
+                start,
+                end: terminator_end,
+            };
+            heredoc.body = body;
+            heredoc.body_span = Span {
+                start: body_start,
+                end: body_end,
+            };
+            heredoc.substitutions = substitutions;
+            heredoc.substitution_spans = substitution_spans;
+            self.pos = terminator_end;
+        }
+        Ok(())
+    }
+
+    fn parse_heredoc_expansions(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> PResult<(Vec<FactsList>, Vec<Span>)> {
+        Ok(self
+            .scan_data(start, end, false, 0)?
+            .into_iter()
+            .map(|expansion| (expansion.body, expansion.span))
+            .unzip())
+    }
+
+    /// Command substitutions in a data region. With `quotes` the region
+    /// follows shell quoting (single quotes hide `$(`); heredoc bodies do
+    /// not. Arithmetic and parameter operators are scanned for nested
+    /// substitutions, which are the only possible programs in them.
+    fn scan_data(
+        &mut self,
+        start: usize,
+        end: usize,
+        quotes: bool,
+        depth: usize,
+    ) -> PResult<Vec<FactsExpansion>> {
+        if self.depth + depth > MAX_DEPTH {
+            self.exhaust(start);
+            return Err(Fail::Budget);
+        }
+        self.charge(end.saturating_sub(start), start)?;
+        let mut expansions = Vec::new();
+        let mut cursor = start;
+        let mut in_double = false;
+        while cursor < end {
+            let rest = &self.source[cursor..end];
+            let byte = rest.as_bytes()[0];
+            if byte == b'\\' {
+                cursor = skip_escape(self.source, cursor, end);
+                continue;
+            }
+            if quotes && byte == b'\'' && !in_double {
+                cursor = rest[1..]
+                    .find('\'')
+                    .map_or(end, |offset| cursor + 1 + offset + 1);
+                continue;
+            }
+            if quotes && byte == b'"' {
+                in_double = !in_double;
+                cursor += 1;
+                continue;
+            }
+            if rest.starts_with("$((") {
+                let Some(close) = find_arith_close(self.source, cursor + 3, end) else {
+                    // The failed search read to the end: charge it, so a run
+                    // of unclosed openers costs budget, not quadratic time
+                    // (Wave F, final blind review).
+                    self.charge(end.saturating_sub(cursor), cursor)?;
+                    // `$((` that is not arithmetic: a substitution of a group.
+                    expansions.push(self.substitution(
+                        cursor,
+                        end,
+                        FactsExpansionKind::CommandSubstitution,
+                    )?);
+                    cursor = expansions
+                        .last()
+                        .map_or(end, |expansion| expansion.span.end);
+                    continue;
+                };
+                expansions.extend(self.scan_data(cursor + 3, close, quotes, depth + 1)?);
+                cursor = close + 2;
+                continue;
+            }
+            if rest.starts_with("$(") {
+                let expansion =
+                    self.substitution(cursor, end, FactsExpansionKind::CommandSubstitution)?;
+                cursor = expansion.span.end;
+                expansions.push(expansion);
+                continue;
+            }
+            if rest.starts_with("${") {
+                // Landing-2 review L1: bash 5.3's `${ list; }` and
+                // `${| list; }` here (a heredoc body, a `${v:-…}` default) run
+                // `list` in the shell that expands them. Its commands are
+                // parsed like a substitution's, so every execution is seen.
+                let funsub = matches!(rest.as_bytes().get(2), Some(b' ' | b'\t' | b'\n' | b'|'));
+                // An unclosed `${` is plain data here, as in the strict
+                // heredoc scan.
+                match find_brace_close(self.source, cursor + 2, end) {
+                    Some(close) if funsub => {
+                        let body_start = cursor + 2 + usize::from(rest.as_bytes()[2] == b'|');
+                        let mut nested = self.nested(body_start, close, false)?;
+                        let (body, _) = nested.parse_list(None)?;
+                        expansions.push(FactsExpansion {
+                            span: Span {
+                                start: cursor,
+                                end: close + 1,
+                            },
+                            kind: FactsExpansionKind::CommandSubstitution,
+                            body,
+                        });
+                        cursor = close + 1;
+                    }
+                    Some(close) => {
+                        expansions.extend(self.scan_data(cursor + 2, close, quotes, depth + 1)?);
+                        cursor = close + 1;
+                    }
+                    None => {
+                        // The failed search read to the end: charge it, so a
+                        // run of unclosed `${` costs budget, not quadratic
+                        // time (Wave F, final blind review).
+                        self.charge(end.saturating_sub(cursor), cursor)?;
+                        cursor += 2;
+                    }
+                }
+                continue;
+            }
+            if quotes && !in_double && (rest.starts_with("<(") || rest.starts_with(">(")) {
+                let kind = if byte == b'<' {
+                    FactsExpansionKind::ProcessInput
+                } else {
+                    FactsExpansionKind::ProcessOutput
+                };
+                let expansion = self.substitution(cursor, end, kind)?;
+                cursor = expansion.span.end;
+                expansions.push(expansion);
+                continue;
+            }
+            if byte == b'`' {
+                match self.backtick(cursor, end)? {
+                    Some(expansion) => {
+                        cursor = expansion.span.end;
+                        expansions.push(expansion);
+                    }
+                    None => {
+                        cursor = find_backtick(self.source, cursor + 1, end)
+                            .map_or(end, |close| close + 1);
+                    }
+                }
+                continue;
+            }
+            cursor = next_char_boundary(self.source, cursor, end);
+        }
+        Ok(expansions)
+    }
+
+    /// `$(…)`, `<(…)` or `>(…)` starting at `start`.
+    fn substitution(
+        &mut self,
+        start: usize,
+        end: usize,
+        kind: FactsExpansionKind,
+    ) -> PResult<FactsExpansion> {
+        let truncated = self.truncated && end == self.end;
+        let mut nested = self.nested(start + 2, end, truncated)?;
+        let (body, close) = nested.parse_list(Some(Closing::Paren))?;
+        // Without a close the budget ran out inside: keep what was parsed.
+        let end = close.map_or(body.span.end, |close| close.end);
+        Ok(FactsExpansion {
+            span: Span { start, end },
+            kind,
+            body,
+        })
+    }
+
+    /// A backtick substitution; `None` (with a recorded gap) when it contains
+    /// escapes this parser does not model.
+    fn backtick(&mut self, start: usize, end: usize) -> PResult<Option<FactsExpansion>> {
+        let close = find_backtick(self.source, start + 1, end).ok_or(malformed(start, end))?;
+        if self.source[start + 1..close].contains('\\') {
+            self.record_gap(
+                Span {
+                    start,
+                    end: close + 1,
+                },
+                GapKind::UnsupportedSyntax,
+            );
+            return Ok(None);
+        }
+        let mut nested = self.nested(start + 1, close, false)?;
+        let (body, _) = nested.parse_list(None)?;
+        Ok(Some(FactsExpansion {
+            span: Span {
+                start,
+                end: close + 1,
+            },
+            kind: FactsExpansionKind::Backtick,
+            body,
+        }))
+    }
+
+    fn peek_kind(&mut self) -> PResult<Option<&TokenKind>> {
+        self.peek_token()
+            .map(|token| token.map(|token| &token.kind))
+    }
+
+    fn peek_token(&mut self) -> PResult<Option<&Token>> {
+        if self.lookahead.is_none() {
+            self.lookahead = self.lex_token()?;
+        }
+        Ok(self.lookahead.as_ref())
+    }
+
+    fn next_token(&mut self) -> PResult<Option<Token>> {
+        if let Some(token) = self.lookahead.take() {
+            Ok(Some(token))
+        } else {
+            self.lex_token()
+        }
+    }
+
+    fn lex_token(&mut self) -> PResult<Option<Token>> {
+        self.skip_horizontal_space_and_continuations();
+        if self.pos >= self.end {
+            if self.truncated {
+                self.exhaust(self.end);
+                return Err(Fail::Budget);
+            }
+            return Ok(None);
+        }
+        let start = self.pos;
+        if !self.budget.take_token() {
+            self.exhaust(start);
+            return Err(Fail::Budget);
+        }
+
+        let remaining = &self.source[start..self.end];
+        if remaining.as_bytes()[0] == 0 {
+            return Err(malformed(start, start + 1));
+        }
+        if remaining.starts_with("((")
+            && let Some(close) = find_arith_close(self.source, start + 2, self.end)
+        {
+            self.pos = close + 2;
+            return Ok(Some(Token {
+                kind: TokenKind::Arith {
+                    inner_start: start + 2,
+                    inner_end: close,
+                },
+                span: Span {
+                    start,
+                    end: close + 2,
+                },
+            }));
+        }
+        if remaining.starts_with('#') {
+            self.pos = remaining
+                .find('\n')
+                .map_or(self.end, |offset| start + offset);
+            self.shared.comments.push(Span {
+                start,
+                end: self.pos,
+            });
+            return self.lex_token();
+        }
+        if remaining.starts_with('\n') {
+            self.pos += 1;
+            return Ok(self.make_token(TokenKind::Newline, start, self.pos));
+        }
+
+        if self.case_body > 0 {
+            for text in [";;&", ";;", ";&"] {
+                if remaining.starts_with(text) {
+                    self.pos += text.len();
+                    return Ok(self.make_token(TokenKind::CaseTerminator, start, self.pos));
+                }
+            }
+        }
+
+        for (text, kind) in [
+            ("&&", TokenKind::And),
+            ("||", TokenKind::Or),
+            ("|&", TokenKind::PipeBoth),
+        ] {
+            if remaining.starts_with(text) {
+                self.pos += text.len();
+                return Ok(self.make_token(kind, start, self.pos));
+            }
+        }
+
+        if let Some(redirection) = self.lex_redirection(start)? {
+            self.pos = redirection.end;
+            return Ok(self.make_token(
+                TokenKind::Redirect {
+                    fd: redirection.fd,
+                    kind: redirection.kind,
+                    strip_tabs: redirection.strip_tabs,
+                },
+                start,
+                redirection.end,
+            ));
+        }
+
+        let single = match remaining.as_bytes()[0] {
+            b';' => Some(TokenKind::Sequence),
+            b'&' => Some(TokenKind::Background),
+            b'|' => Some(TokenKind::Pipe),
+            b'(' => Some(TokenKind::OpenParen),
+            b')' => Some(TokenKind::CloseParen),
+            b'{' if token_boundary_after(self.source, start + 1, self.end) => {
+                Some(TokenKind::OpenBrace)
+            }
+            b'}' if token_boundary_after(self.source, start + 1, self.end) => {
+                Some(TokenKind::CloseBrace)
+            }
+            _ => None,
+        };
+        if let Some(kind) = single {
+            self.pos += 1;
+            return Ok(self.make_token(kind, start, self.pos));
+        }
+
+        let word = self.lex_word()?;
+        let span = word.span;
+        Ok(self.make_token(TokenKind::Word(word), span.start, span.end))
+    }
+
+    fn lex_heredoc_delimiter_token(&mut self) -> PResult<Option<Token>> {
+        self.lookahead = None;
+        self.skip_horizontal_space_and_continuations();
+        if self.pos >= self.end {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let mut value = String::new();
+        let mut quote: Option<(char, usize)> = None;
+        while self.pos < self.end {
+            let ch = self.source[self.pos..self.end]
+                .chars()
+                .next()
+                .expect("non-empty remainder");
+            if ch == '\0' {
+                return Err(malformed(self.pos, self.pos + 1));
+            }
+            if quote.is_none()
+                && is_word_delimiter(self.source, self.pos, self.end)
+                && !(self.pos > start && matches!(ch, '{' | '}'))
+            {
+                break;
+            }
+            if let Some((active, quote_start)) = quote {
+                if ch == active {
+                    quote = None;
+                    self.pos += ch.len_utf8();
+                } else if active == '"' && ch == '\\' {
+                    self.pos += 1;
+                    if self.pos >= self.end {
+                        return Err(malformed(quote_start, self.end));
+                    }
+                    let escaped = self.source[self.pos..self.end]
+                        .chars()
+                        .next()
+                        .expect("checked remainder");
+                    if matches!(escaped, '$' | '`' | '"' | '\\') {
+                        value.push(escaped);
+                    } else if escaped != '\n' {
+                        value.push('\\');
+                        value.push(escaped);
+                    }
+                    self.pos += escaped.len_utf8();
+                } else {
+                    value.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some((ch, self.pos));
+                self.pos += ch.len_utf8();
+            } else if ch == '\\' {
+                let slash = self.pos;
+                self.pos += 1;
+                if self.pos >= self.end {
+                    return Err(malformed(slash, self.end));
+                }
+                let escaped = self.source[self.pos..self.end]
+                    .chars()
+                    .next()
+                    .expect("checked remainder");
+                value.push(escaped);
+                self.pos += escaped.len_utf8();
+            } else {
+                value.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        if let Some((_, offset)) = quote {
+            return Err(malformed(offset, self.end));
+        }
+        if self.pos == start {
+            return Ok(None);
+        }
+        if !self.budget.take_token() {
+            self.exhaust(start);
+            return Err(Fail::Budget);
+        }
+        let span = Span {
+            start,
+            end: self.pos,
+        };
+        let word = FactsWord {
+            span,
+            raw: self.source[start..self.pos].to_string(),
+            value,
+            literal: true,
+            expansions: Vec::new(),
+            home_tilde: false,
+        };
+        Ok(self.make_token(TokenKind::Word(word), span.start, span.end))
+    }
+
+    fn make_token(&self, kind: TokenKind, start: usize, end: usize) -> Option<Token> {
+        Some(Token {
+            kind,
+            span: Span { start, end },
+        })
+    }
+
+    fn skip_horizontal_space_and_continuations(&mut self) {
+        while self.pos < self.end {
+            let remaining = &self.source[self.pos..self.end];
+            if remaining.starts_with("\\\n") {
+                self.pos += 2;
+                continue;
+            }
+            let ch = remaining.chars().next().expect("non-empty remainder");
+            if matches!(ch, ' ' | '\t' | '\r') {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn lex_redirection(&self, start: usize) -> PResult<Option<LexedRedirection>> {
+        let bytes = self.source.as_bytes();
+        let mut operator_start = start;
+        let mut fd = None;
+        while operator_start < self.end && bytes[operator_start].is_ascii_digit() {
+            operator_start += 1;
+        }
+        if operator_start > start {
+            if operator_start >= self.end || !matches!(bytes[operator_start], b'<' | b'>') {
+                return Ok(None);
+            }
+            fd = Some(
+                self.source[start..operator_start]
+                    .parse::<u32>()
+                    .map_err(|_| malformed(start, operator_start))?,
+            );
+        }
+
+        let remaining = &self.source[operator_start..self.end];
+        let (operator, kind, strip_tabs) = if remaining.starts_with("<<<") {
+            ("<<<", RedirectionKind::Herestring, false)
+        } else if remaining.starts_with("<<-") {
+            ("<<-", RedirectionKind::Heredoc, true)
+        } else if remaining.starts_with("<<") {
+            ("<<", RedirectionKind::Heredoc, false)
+        } else if remaining.starts_with("&>>") && fd.is_none() {
+            ("&>>", RedirectionKind::CombinedAppend, false)
+        } else if remaining.starts_with("&>") && fd.is_none() {
+            ("&>", RedirectionKind::CombinedOutput, false)
+        } else if remaining.starts_with(">>") {
+            (">>", RedirectionKind::Append, false)
+        } else if remaining.starts_with("<>") {
+            ("<>", RedirectionKind::ReadWrite, false)
+        } else if remaining.starts_with(">|") {
+            (">|", RedirectionKind::Clobber, false)
+        } else if remaining.starts_with("<&") {
+            ("<&", RedirectionKind::DuplicateInput, false)
+        } else if remaining.starts_with(">&") {
+            (">&", RedirectionKind::DuplicateOutput, false)
+        } else if remaining.starts_with('<') && !remaining.starts_with("<(") {
+            ("<", RedirectionKind::Input, false)
+        } else if remaining.starts_with('>') && !remaining.starts_with(">(") {
+            (">", RedirectionKind::Output, false)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(LexedRedirection {
+            end: operator_start + operator.len(),
+            fd,
+            kind,
+            strip_tabs,
+        }))
+    }
+
+    fn lex_word(&mut self) -> PResult<FactsWord> {
+        let start = self.pos;
+        let mut value = String::new();
+        let mut literal = true;
+        // Round 3 (C1): an unquoted leading `~/`; see `FactsWord::home_tilde`.
+        let mut home_tilde = false;
+        let mut expansions = Vec::new();
+        let mut quote: Option<(char, usize)> = None;
+
+        while self.pos < self.end {
+            let remaining = &self.source[self.pos..self.end];
+            let ch = remaining.chars().next().expect("non-empty remainder");
+            if ch == '\0' {
+                return Err(malformed(self.pos, self.pos + 1));
+            }
+            if quote.is_none()
+                && is_word_delimiter(self.source, self.pos, self.end)
+                && !(self.pos > start && matches!(ch, '{' | '}'))
+            {
+                break;
+            }
+
+            if quote.is_none() && remaining.starts_with("$'") {
+                self.lex_ansi_c(&mut value)?;
+                continue;
+            }
+
+            if let Some((quote_char, _)) = quote {
+                if ch == quote_char {
+                    quote = None;
+                    self.pos += ch.len_utf8();
+                    continue;
+                }
+                if quote_char == '\'' {
+                    value.push(ch);
+                    self.pos += ch.len_utf8();
+                    continue;
+                }
+                match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(Fail::Budget) => return self.partial_word(start, value, expansions),
+                    Err(fail) => return Err(fail),
+                }
+                if ch == '\\' {
+                    let slash = self.pos;
+                    self.pos += 1;
+                    if self.pos >= self.end {
+                        return Err(malformed(slash, self.end));
+                    }
+                    let escaped = self.source[self.pos..self.end]
+                        .chars()
+                        .next()
+                        .expect("checked remainder");
+                    if escaped == '\n' {
+                        self.pos += 1;
+                    } else if matches!(escaped, '$' | '`' | '"' | '\\') {
+                        value.push(escaped);
+                        self.pos += escaped.len_utf8();
+                    } else {
+                        value.push('\\');
+                        value.push(escaped);
+                        self.pos += escaped.len_utf8();
+                    }
+                    continue;
+                }
+                match self.lex_expansion(&mut value, &mut literal, &mut expansions, false) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(Fail::Budget) => return self.partial_word(start, value, expansions),
+                    Err(fail) => return Err(fail),
+                }
+                if ch == '$' {
+                    literal = false;
+                }
+                value.push(ch);
+                self.pos += ch.len_utf8();
+                continue;
+            }
+
+            match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(Fail::Budget) => return self.partial_word(start, value, expansions),
+                Err(fail) => return Err(fail),
+            }
+            match ch {
+                '\'' | '"' => {
+                    quote = Some((ch, self.pos));
+                    self.pos += 1;
+                }
+                '\\' => {
+                    let slash = self.pos;
+                    self.pos += 1;
+                    if self.pos >= self.end {
+                        return Err(malformed(slash, self.end));
+                    }
+                    let escaped = self.source[self.pos..self.end]
+                        .chars()
+                        .next()
+                        .expect("checked remainder");
+                    if escaped == '\n' {
+                        self.pos += 1;
+                    } else {
+                        value.push(escaped);
+                        self.pos += escaped.len_utf8();
+                    }
+                }
+                '{' => {
+                    if brace_may_expand(&self.source[self.pos + 1..self.end]) {
+                        // Brace expansion: one word becomes several.
+                        literal = false;
+                    }
+                    value.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+                _ => match self.lex_expansion(&mut value, &mut literal, &mut expansions, true) {
+                    Ok(true) => {}
+                    Ok(false) => match ch {
+                        '$' | '*' | '?' | '[' => {
+                            literal = false;
+                            value.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                        '~' if self.pos == start => {
+                            // `~/…` is the home folder; `~user`, `~+`, `~-`
+                            // and `~N` stay dynamic.
+                            if self.source[self.pos + 1..self.end].starts_with('/') {
+                                home_tilde = true;
+                            } else {
+                                literal = false;
+                            }
+                            value.push(ch);
+                            self.pos += 1;
+                        }
+                        _ => {
+                            value.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                    },
+                    Err(Fail::Budget) => return self.partial_word(start, value, expansions),
+                    Err(fail) => return Err(fail),
+                },
+            }
+        }
+
+        if self.truncated && self.pos >= self.end {
+            // The word runs into the input cut.
+            self.exhaust(start);
+            return self.partial_word(start, value, expansions);
+        }
+        if let Some((_, offset)) = quote {
+            return Err(malformed(offset, self.end));
+        }
+        if self.pos == start {
+            let end = next_char_boundary(self.source, start, self.end);
+            return Err(malformed(start, end.max(start + 1).min(self.source.len())));
+        }
+        self.charge(self.pos - start, start)?;
+        let span = Span {
+            start,
+            end: self.pos,
+        };
+        // A leading `~/` word is never literal; it is a home path only when
+        // nothing after the `~` expands either.
+        let tilde_word = home_tilde;
+        let home_tilde = tilde_word && literal && expansions.is_empty();
+        Ok(FactsWord {
+            span,
+            raw: self.source[start..self.pos].to_string(),
+            value,
+            literal: literal && !tilde_word,
+            expansions,
+            home_tilde,
+        })
+    }
+
+    /// A word cut by the budget: kept (non-literal) only when it carries
+    /// substitutions parsed before the cut.
+    fn partial_word(
+        &mut self,
+        start: usize,
+        value: String,
+        expansions: Vec<FactsExpansion>,
+    ) -> PResult<FactsWord> {
+        if expansions.is_empty() {
+            self.exhaust(start);
+            return Err(Fail::Budget);
+        }
+        let end = self.pos.max(start).min(self.end);
+        Ok(FactsWord {
+            span: Span { start, end },
+            raw: self.source[start..end].to_string(),
+            value,
+            literal: false,
+            expansions,
+            home_tilde: false,
+        })
+    }
+
+    /// `$'…'`: ANSI-C quoting, decoded into the word's value.
+    fn lex_ansi_c(&mut self, value: &mut String) -> PResult<()> {
+        let start = self.pos;
+        let mut cursor = start + 2;
+        loop {
+            if cursor >= self.end {
+                return Err(malformed(start, self.end));
+            }
+            let ch = self.source[cursor..self.end]
+                .chars()
+                .next()
+                .expect("non-empty remainder");
+            match ch {
+                '\'' => {
+                    self.pos = cursor + 1;
+                    return Ok(());
+                }
+                '\0' => return Err(malformed(cursor, cursor + 1)),
+                '\\' => {
+                    let (decoded, after) = decode_ansi_c_escape(self.source, cursor + 1, self.end);
+                    if let Some(decoded) = decoded {
+                        value.push(decoded);
+                    }
+                    cursor = after;
+                }
+                _ => {
+                    value.push(ch);
+                    cursor += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn lex_braced_parameter(
+        &mut self,
+        value: &mut String,
+        literal: &mut bool,
+        expansions: &mut Vec<FactsExpansion>,
+    ) -> PResult<bool> {
+        let start = self.pos;
+        let remaining = &self.source[start..self.end];
+        if !remaining.starts_with("${") {
+            return Ok(false);
+        }
+        let close =
+            find_brace_close(self.source, start + 2, self.end).ok_or(malformed(start, self.end))?;
+        let name = &self.source[start + 2..close];
+        if name.starts_with([' ', '\t', '\n', '|']) {
+            // bash 5.3's
+            // `${ list; }` and `${| list; }` run `list` in this shell. Its
+            // commands are parsed like a substitution's, so every execution
+            // in it is seen (the walker also loses the folder for the word).
+            let body_start = start + 2 + usize::from(name.starts_with('|'));
+            let mut nested = self.nested(body_start, close, false)?;
+            let (body, _) = nested.parse_list(None)?;
+            expansions.push(FactsExpansion {
+                span: Span {
+                    start,
+                    end: close + 1,
+                },
+                kind: FactsExpansionKind::CommandSubstitution,
+                body,
+            });
+        } else if !valid_env_name(name) {
+            // `${v:-…}`, `${v//a/b}`, `${#v}`: data, with substitutions.
+            expansions.extend(self.scan_data(start + 2, close, true, 1)?);
+        }
+        value.push_str(&self.source[start..close + 1]);
+        *literal = false;
+        self.pos = close + 1;
+        Ok(true)
+    }
+
+    fn lex_expansion(
+        &mut self,
+        value: &mut String,
+        literal: &mut bool,
+        expansions: &mut Vec<FactsExpansion>,
+        allow_process_substitution: bool,
+    ) -> PResult<bool> {
+        let start = self.pos;
+        let remaining = &self.source[start..self.end];
+        let expansion = if remaining.starts_with("$((")
+            && let Some(close) = find_arith_close(self.source, start + 3, self.end)
+        {
+            expansions.extend(self.scan_data(start + 3, close, true, 1)?);
+            value.push_str(&self.source[start..close + 2]);
+            *literal = false;
+            self.pos = close + 2;
+            return Ok(true);
+        } else if remaining.starts_with("$(") {
+            self.substitution(start, self.end, FactsExpansionKind::CommandSubstitution)
+        } else if allow_process_substitution && remaining.starts_with("<(") {
+            self.substitution(start, self.end, FactsExpansionKind::ProcessInput)
+        } else if allow_process_substitution && remaining.starts_with(">(") {
+            self.substitution(start, self.end, FactsExpansionKind::ProcessOutput)
+        } else if remaining.starts_with('`') {
+            match self.backtick(start, self.end)? {
+                Some(expansion) => Ok(expansion),
+                None => {
+                    let close = find_backtick(self.source, start + 1, self.end)
+                        .ok_or(malformed(start, self.end))?;
+                    value.push_str(&self.source[start..close + 1]);
+                    *literal = false;
+                    self.pos = close + 1;
+                    return Ok(true);
+                }
+            }
+        } else {
+            return Ok(false);
+        };
+        let expansion = expansion?;
+        let end = expansion.span.end;
+        let exhausted = self.budget.is_exhausted();
+        expansions.push(expansion);
+        value.push_str(&self.source[start..end]);
+        *literal = false;
+        self.pos = end;
+        if exhausted {
+            return Err(Fail::Budget);
+        }
+        Ok(true)
+    }
+}
+
+fn heredoc_of(
+    pipelines: &[FactsPipeline],
+    pipeline_index: usize,
+    command_index: usize,
+    redirection_index: usize,
+) -> &FactsHeredoc {
+    pipelines[pipeline_index].commands[command_index].redirections()[redirection_index]
+        .heredoc
+        .as_ref()
+        .expect("pending heredoc has metadata")
+}
+
+fn redirection_of_mut(
+    pipelines: &mut [FactsPipeline],
+    pipeline_index: usize,
+    command_index: usize,
+    redirection_index: usize,
+) -> &mut FactsRedirection {
+    match &mut pipelines[pipeline_index].commands[command_index] {
+        FactsCommand::Simple(simple) => &mut simple.redirections[redirection_index],
+        FactsCommand::Compound(compound) => &mut compound.redirections[redirection_index],
+    }
+}
+
+fn env_assignment(word: &FactsWord) -> Option<FactsAssignment> {
+    let raw_equals = word.raw.find('=')?;
+    // Round 3, A ( finding 1, measured in bash, `bash --posix`,
+    // zsh and dash): the shell removes each backslash-newline before it reads
+    // a word, so `D\<newline>D=/b` assigns `DD`. A name holds no quote, so
+    // removing the pairs from its raw text is exact.
+    let name = word.raw[..raw_equals].replace("\\\n", "");
+    let name = name.as_str();
+    if !valid_env_name(name) {
+        return None;
+    }
+    let value = word.value.get(name.len()..)?.strip_prefix('=')?.to_string();
+    let value_start = word.span.start + raw_equals + 1;
+    let raw = word.raw[raw_equals + 1..].to_string();
+    let expansions = word
+        .expansions
+        .iter()
+        .filter(|expansion| expansion.span.start >= value_start)
+        .cloned()
+        .collect();
+    Some(FactsAssignment {
+        span: word.span,
+        name: name.to_string(),
+        value: FactsWord {
+            span: Span {
+                start: value_start,
+                end: word.span.end,
+            },
+            raw,
+            value,
+            literal: word.literal,
+            expansions,
+            home_tilde: false,
+        },
+        array: false,
+    })
+}
+
+pub(super) fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('_' | 'a'..='z' | 'A'..='Z'))
+        && chars.all(|ch| matches!(ch, '_' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
+}
+
+/// Reserved words the strict parser rejects in command position. Compound
+/// openers are parsed first (see [`compound`]); a reserved word left here
+/// (after assignments, or a closer with no open compound) is an
+/// `UnsupportedSyntax` gap.
+fn is_reserved_program(word: &FactsWord) -> bool {
+    word.literal
+        && word.raw == word.value
+        && matches!(
+            word.value.as_str(),
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "fi"
+                | "for"
+                | "while"
+                | "until"
+                | "case"
+                | "esac"
+                | "select"
+                | "function"
+                | "coproc"
+                | "]]"
+                | "(("
+                | "))"
+        )
+}
+
+/// The unquoted reserved word `time`, which times a whole group.
+fn is_time_keyword(word: &FactsWord) -> bool {
+    word.literal && word.raw == "time"
+}
+
+fn heredoc_logical_line(source: &str, start: usize, end: usize, quoted: bool) -> (String, usize) {
+    let mut logical = String::new();
+    let mut cursor = start;
+    loop {
+        let line_end = source[cursor..end]
+            .find('\n')
+            .map_or(end, |offset| cursor + offset);
+        let physical = &source[cursor..line_end];
+        let continued = !quoted
+            && line_end < end
+            && physical
+                .as_bytes()
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count()
+                % 2
+                == 1;
+        if continued {
+            logical.push_str(&physical[..physical.len() - 1]);
+            cursor = line_end + 1;
+            if cursor == end {
+                return (logical, end);
+            }
+        } else {
+            logical.push_str(physical);
+            return (logical, if line_end < end { line_end + 1 } else { end });
+        }
+    }
+}
+
+fn delimiter_is_quoted(raw: &str) -> bool {
+    raw.contains(['\'', '"', '\\'])
+}
+
+fn is_word_delimiter(source: &str, pos: usize, end: usize) -> bool {
+    let remaining = &source[pos..end];
+    let ch = remaining.chars().next().expect("non-empty remainder");
+    ch.is_whitespace()
+        || matches!(ch, ';' | '&' | '|' | '(' | ')')
+        || (ch == '{' && token_boundary_after(source, pos + 1, end))
+        || (ch == '}' && token_boundary_after(source, pos + 1, end))
+        || (ch == '<' && !remaining.starts_with("<("))
+        || (ch == '>' && !remaining.starts_with(">("))
+}
+
+fn token_boundary_after(source: &str, pos: usize, end: usize) -> bool {
+    pos >= end
+        || source[pos..end].chars().next().is_some_and(|ch| {
+            ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+        })
+}
+
+fn is_command_delimiter(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Sequence
+            | TokenKind::Background
+            | TokenKind::Pipe
+            | TokenKind::PipeBoth
+            | TokenKind::Newline
+            | TokenKind::CloseParen
+            | TokenKind::CloseBrace
+            | TokenKind::CaseTerminator
+    )
+}
+
+fn next_char_boundary(source: &str, pos: usize, end: usize) -> usize {
+    if pos >= end {
+        return end;
+    }
+    source[pos..end]
+        .chars()
+        .next()
+        .map_or(end, |ch| pos + ch.len_utf8())
+}
+
+fn floor_char_boundary(source: &str, limit: usize) -> usize {
+    let mut cut = limit.min(source.len());
+    while cut > 0 && !source.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Position after a backslash escape that starts at `pos`.
+fn skip_escape(source: &str, pos: usize, end: usize) -> usize {
+    let after_slash = next_char_boundary(source, pos, end);
+    next_char_boundary(source, after_slash, end)
+}
+
+fn find_backtick(source: &str, start: usize, end: usize) -> Option<usize> {
+    let mut cursor = start;
+    while cursor < end {
+        let ch = source[cursor..end].chars().next()?;
+        if ch == '\\' {
+            cursor = skip_escape(source, cursor, end);
+            continue;
+        }
+        if ch == '`' {
+            return Some(cursor);
+        }
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+/// Index of the `)` matching an already opened `(`, scanning from `start`.
+fn find_matching_paren(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut cursor = start;
+    let mut in_double = false;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' if !in_double => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'"' => in_double = !in_double,
+            b'(' if !in_double => depth += 1,
+            b')' if !in_double => {
+                if depth == 0 {
+                    return Some(cursor);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    None
+}
+
+/// For `((`/`$((` whose inner text starts at `start`: the index of the
+/// closing `))`, or `None` when the parentheses do not close as arithmetic.
+pub(crate) fn find_arith_close(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut cursor = start;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'"' => {
+                cursor = source[cursor + 1..end]
+                    .find('"')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return (bytes.get(cursor + 1) == Some(&b')') && cursor + 1 < end)
+                        .then_some(cursor);
+                }
+                depth -= 1;
+            }
+            b'\n' | b';' if depth == 0 => return None,
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    None
+}
+
+/// r9: whether the text after an
+/// unquoted `{` may make its word brace-expand. The first check is the old
+/// one (the text up to the first `}` holds a `,` or `..`). The second seeks
+/// the `}` that closes the group as the shell does, within the word: past
+/// quoted and escaped braces and nested groups, so `a{'}',b}`, `a{\},b}`
+/// and `a{{x},y}` count. A `,` or `..` before it counts quoted or not, and a
+/// `$` or backtick in the group counts outright (over-broad on purpose: a
+/// match only makes the word not literal).
+fn brace_may_expand(rest: &str) -> bool {
+    if rest
+        .find('}')
+        .is_some_and(|close| rest[..close].contains(',') || rest[..close].contains(".."))
+    {
+        return true;
+    }
+    let bytes = rest.as_bytes();
+    let (mut at, mut depth, mut separator) = (0usize, 0usize, false);
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' => return false,
+            b'$' | b'`' => return true,
+            b'\\' => at += 1,
+            b'\'' => match rest[at + 1..].find('\'') {
+                Some(offset) => at += 1 + offset,
+                None => return false,
+            },
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    match bytes[at] {
+                        b'$' | b'`' => return true,
+                        b'\\' => at += 1,
+                        _ => {}
+                    }
+                    at += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return separator,
+            b'}' => depth -= 1,
+            b',' => separator = true,
+            b'.' if bytes.get(at + 1) == Some(&b'.') => separator = true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// For `${` whose body starts at `start`: the index of the matching `}`.
+pub(crate) fn find_brace_close(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut cursor = start;
+    let mut in_double = false;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' if !in_double => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'"' => in_double = !in_double,
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Some(cursor);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    None
+}
+
+/// For `[[` ending at `start`: the index of the closing `]]` word.
+fn find_test_close(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut cursor = start;
+    let mut paren_depth = 0usize;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'"' => {
+                let mut inner = cursor + 1;
+                loop {
+                    if inner >= end {
+                        return None;
+                    }
+                    match bytes[inner] {
+                        b'\\' => inner = skip_escape(source, inner, end),
+                        b'"' => break,
+                        _ => inner = next_char_boundary(source, inner, end),
+                    }
+                }
+                cursor = inner;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
+                cursor = find_matching_paren(source, cursor + 2, end)?;
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b']' if paren_depth == 0
+                && bytes.get(cursor + 1) == Some(&b']')
+                && cursor > start
+                && bytes[cursor - 1].is_ascii_whitespace()
+                && token_boundary_after(source, cursor + 2, end) =>
+            {
+                return Some(cursor);
+            }
+            b'\n' if paren_depth == 0 => return None,
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    None
+}
+
+/// Whether `start..end` inside `[[ … ]]` has a character the strict grammar
+/// would read as a list, pipe, group or redirection operator.
+fn test_has_operators(source: &str, start: usize, end: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut cursor = start;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map_or(end, |offset| cursor + 1 + offset);
+            }
+            b'"' => {
+                let mut inner = cursor + 1;
+                while inner < end && bytes[inner] != b'"' {
+                    inner = if bytes[inner] == b'\\' {
+                        skip_escape(source, inner, end)
+                    } else {
+                        next_char_boundary(source, inner, end)
+                    };
+                }
+                cursor = inner;
+            }
+            b'$' if matches!(bytes.get(cursor + 1), Some(b'(' | b'{')) => {
+                let close = if bytes[cursor + 1] == b'(' {
+                    find_matching_paren(source, cursor + 2, end)
+                } else {
+                    find_brace_close(source, cursor + 2, end)
+                };
+                cursor = close.unwrap_or(end);
+            }
+            b'`' => cursor = find_backtick(source, cursor + 1, end).unwrap_or(end),
+            b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b';' | b'\n' => return true,
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    false
+}
+
+/// Decodes one ANSI-C escape whose backslash precedes `start`; returns the
+/// character (if any) and the position after the escape.
+fn decode_ansi_c_escape(source: &str, start: usize, end: usize) -> (Option<char>, usize) {
+    if start >= end {
+        return (Some('\\'), end);
+    }
+    let Some(ch) = source[start..end].chars().next() else {
+        return (None, end);
+    };
+    let after = start + ch.len_utf8();
+    let hex = |from: usize, max: usize| -> (u32, usize) {
+        let mut value = 0u32;
+        let mut cursor = from;
+        while cursor < end && cursor - from < max {
+            let Some(digit) = (source.as_bytes()[cursor] as char).to_digit(16) else {
+                break;
+            };
+            value = value * 16 + digit;
+            cursor += 1;
+        }
+        (value, cursor)
+    };
+    match ch {
+        'n' => (Some('\n'), after),
+        't' => (Some('\t'), after),
+        'r' => (Some('\r'), after),
+        'a' => (Some('\u{7}'), after),
+        'b' => (Some('\u{8}'), after),
+        'e' | 'E' => (Some('\u{1b}'), after),
+        'f' => (Some('\u{c}'), after),
+        'v' => (Some('\u{b}'), after),
+        '\\' | '\'' | '"' | '?' => (Some(ch), after),
+        'x' => {
+            let (value, cursor) = hex(after, 2);
+            if cursor == after {
+                (Some('\\'), start)
+            } else {
+                (char::from_u32(value), cursor)
+            }
+        }
+        'u' | 'U' => {
+            let (value, cursor) = hex(after, if ch == 'u' { 4 } else { 8 });
+            if cursor == after {
+                (Some('\\'), start)
+            } else {
+                (char::from_u32(value), cursor)
+            }
+        }
+        '0'..='7' => {
+            let mut value = 0u32;
+            let mut cursor = start;
+            while cursor < end && cursor - start < 3 {
+                let byte = source.as_bytes()[cursor];
+                if !(b'0'..=b'7').contains(&byte) {
+                    break;
+                }
+                value = value * 8 + u32::from(byte - b'0');
+                cursor += 1;
+            }
+            (char::from_u32(value), cursor)
+        }
+        // `\cX` is a control character. Bash pairs a backslash with the next
+        // character before it looks for the closing quote: `\c` before `'`
+        // is literal and the quote still ends the word, and `\c\\` is the
+        // control character of `\` (Wave F, F2 re-check).
+        'c' if after + 1 < end && source.as_bytes()[after..].starts_with(b"\\\\") => {
+            (char::from_u32(0x1c), after + 2)
+        }
+        'c' if after < end && !matches!(source.as_bytes()[after], b'\'' | b'\\') => {
+            // Step over all of `X`, so a multi-byte `X` never leaves the
+            // cursor inside a character.
+            let control = source.as_bytes()[after];
+            (
+                char::from_u32(u32::from(control & 0x1f)),
+                next_char_boundary(source, after, end),
+            )
+        }
+        _ => (Some('\\'), start),
+    }
+}

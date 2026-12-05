@@ -1,0 +1,20 @@
+{
+  "model": "claude-sonnet-4",
+  "system": "You are a careful assistant.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Read the public docs."
+    }
+  ],
+  "tools": [
+    {
+      "name": "read_public_docs",
+      "description": "Read public documentation for the selected package.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

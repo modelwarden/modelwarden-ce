@@ -1,0 +1,99 @@
+python3 -I - <<'EOF'
+def patch(p, reps):
+    s=open(p).read()
+    for o,n in reps:
+        assert s.count(o)==1, (p, o[:60], s.count(o)); s=s.replace(o,n)
+    open(p,"w").write(s)
+patch("src/models/min_version.rs",[
+("""    /// The platform has no floor row.
+    UnknownPlatform,
+}""","""    /// The platform has no floor row.
+    UnknownPlatform,
+    /// No published release meets the new minimum (checked under the same
+    /// lock the withdrawal guard of migration 068 takes).
+    NotPublished,
+}
+
+/// Versions published for a platform: active public Linux builds and public
+/// Windows/macOS channels. Mirrors `app_min_version_guard()` (068).
+const PUBLISHED_VERSIONS: &str = r#"
+    SELECT p."prod_version" FROM "app_downloads" d
+      JOIN "app_product" p ON p."prod_ref" = d."prod_ref"
+     WHERE p."prod_platform" = $1 AND d."dl_active" AND d."dl_public"
+    UNION ALL
+    SELECT p."prod_version" FROM "app_release_channel" c
+      JOIN "app_downloads" d ON d."dl_ref" = c."rchn_selectedDownloadRef"
+      JOIN "app_product" p ON p."prod_ref" = d."prod_ref"
+     WHERE c."rchn_platform" = $1 AND c."rchn_public""#;"""),
+("""    ) -> Result<FloorSetOutcome, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let Some(current): Option<Self> = sqlx::query_as(""","""    ) -> Result<FloorSetOutcome, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        // The same lock the withdrawal guard takes: a concurrent withdrawal
+        // and a raise cannot both commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('app-min-version:' || $1, 0))")
+            .bind(platform)
+            .execute(&mut *tx)
+            .await?;
+        let Some(current): Option<Self> = sqlx::query_as("""),
+("""        if current.vfl_minimumVersion.as_deref() == minimum {
+            tx.rollback().await?;
+            return Ok(FloorSetOutcome::Unchanged);
+        }""","""        if current.vfl_minimumVersion.as_deref() == minimum {
+            tx.rollback().await?;
+            return Ok(FloorSetOutcome::Unchanged);
+        }
+        if let Some(minimum) = minimum {
+            let published: Vec<String> = sqlx::query_scalar(PUBLISHED_VERSIONS)
+                .bind(platform)
+                .fetch_all(&mut *tx)
+                .await?;
+            if !crate::policy::min_version::any_meets(&published, minimum) {
+                tx.rollback().await?;
+                return Ok(FloorSetOutcome::NotPublished);
+            }
+        }"""),
+])
+patch("src/policy/min_version.rs",[
+("""/// True when a minimum is set but no published release meets it, so""","""/// Whether any published version (as stored: an optional leading `v`, build
+/// metadata allowed) meets `minimum`. Unparsable versions never count.
+pub fn any_meets(published: &[String], minimum: &str) -> bool {
+    let Ok(minimum) = parse_floor(minimum) else {
+        return false;
+    };
+    published.iter().any(|version| {
+        Version::parse(version.trim().trim_start_matches('v'))
+            .is_ok_and(|version| satisfies(&version, &minimum))
+    })
+}
+
+/// True when a minimum is set but no published release meets it, so"""),
+("""    #[test]
+    fn a_minimum_without_a_published_fix_is_flagged() {""","""    #[test]
+    fn published_versions_are_compared_as_stored() {
+        let published = |versions: &[&str]| -> Vec<String> {
+            versions.iter().map(|v| v.to_string()).collect()
+        };
+        assert!(any_meets(&published(&["1.0.0", "v1.4.2"]), "1.4.2"));
+        assert!(any_meets(&published(&["1.4.2+linux.7"]), "1.4.2"));
+        assert!(!any_meets(&published(&["1.4.2-rc.1", "1.4.1", "garbage"]), "1.4.2"));
+        assert!(!any_meets(&published(&[]), "0.0.1"));
+        assert!(!any_meets(&published(&["9.9.9"]), "not-a-floor"));
+    }
+
+    #[test]
+    fn a_minimum_without_a_published_fix_is_flagged() {"""),
+])
+patch("src/handlers/admin_settings.rs",[
+("""        Ok(FloorSetOutcome::UnknownPlatform) => {""","""        Ok(FloorSetOutcome::NotPublished) => (
+            StatusCode::CONFLICT,
+            format!(
+                "No published {label} release meets this minimum (checked again while saving). \\
+                 Nothing was changed."
+            ),
+        ),
+        Ok(FloorSetOutcome::UnknownPlatform) => {"""),
+])
+print("ok")
+EOF
+rustfmt --edition 2021 src/release.rs src/handlers/release_admin.rs src/download/admin_builds.rs src/handlers/admin_builds.rs src/models/min_version.rs src/policy/min_version.rs src/handlers/admin_settings.rs && ../../scripts/cargo-wrapper.sh cargo build --all-targets 2>&1 | grep -E "^(error|warning)" -A 7 | head -40; echo build-done

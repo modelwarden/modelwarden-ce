@@ -1,0 +1,27 @@
+{
+  "server": "filesystem",
+  "content": [
+    {
+      "type": "text",
+      "text": "Using MCP tools."
+    },
+    {
+      "type": "tool_use",
+      "id": "mcp-tool-1",
+      "server": "filesystem",
+      "name": "read_file",
+      "arguments": {
+        "path": "/tmp/example.txt"
+      }
+    },
+    {
+      "type": "tool_use",
+      "server": "git",
+      "name": "status",
+      "arguments": {
+        "repo": "."
+      }
+    }
+  ],
+  "stopReason": "tool_use"
+}

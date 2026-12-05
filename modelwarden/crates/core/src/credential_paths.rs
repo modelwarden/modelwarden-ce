@@ -1,0 +1,473 @@
+//! Credential stores and well-known credential files, in one list.
+//!
+//! Two consumers share this module:
+//!
+//! - the judge's file guard (`proxy::judge_files`, including the mounted
+//!   Windows home under WSL): a path under a store, or a file with a
+//!   well-known credential name, is never read for the judge;
+//! - the `credential_read` heuristic row: a command that reads one of these
+//!   paths, whatever program does the reading, is sent to the judge.
+//!
+//! The heuristic's rule is narrower than the guard's on purpose. It needs a
+//! store *directory* plus a plausible file inside it (or an exact well-known
+//! name), so a project fixture named `id_test.txt` and `~/.ssh/config` stay
+//! quiet; the guard keeps its historical broader `.env` rule (a file ending
+//! in `.env`) because the guard may only grow. The heuristic's `.env` family
+//! is precise: `.env`, `.env.local` or `.env.<name>`, never `*.env`, and not
+//! the templates `.env.example`, `.env.sample` or `.env.template`.
+//!
+//! Store directories are matched anywhere in a path, case-insensitively, on
+//! either separator. A bare `id_*` basename outside `.ssh/` is not a match.
+
+use std::ffi::OsStr;
+use std::path::Path;
+
+use unicode_normalization::UnicodeNormalization;
+
+/// Deny-side comparison only: over-matching only refuses more.
+/// Never use this fold for allow-side containment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenyFold {
+    Exact,
+    /// NTFS compares names by its upcase table (simple 1:1 uppercase). The
+    /// folded form keeps ASCII lowercase, so upcase equality holds while
+    /// existing lowercase literals still match.
+    NtfsUpcase,
+    /// Canonical caseless matching (NFD, lower, upper, lower, NFD).
+    UnicodeCaseless,
+}
+
+/// Host deny-side fold only; never use for allow-side containment.
+/// Host deny-side fold only; never use for allow-side containment.
+#[cfg(target_os = "macos")]
+pub const HOST_DENY_FOLD: DenyFold = DenyFold::UnicodeCaseless;
+/// Host deny-side fold only; never use for allow-side containment.
+#[cfg(not(target_os = "macos"))]
+pub const HOST_DENY_FOLD: DenyFold = DenyFold::Exact;
+
+/// Fold a deny-side name only. Over-matching only refuses more;
+/// never use this for allow-side containment.
+pub fn deny_fold_name_with(name: &str, fold: DenyFold) -> String {
+    match fold {
+        DenyFold::Exact => name.to_owned(),
+        // The upcase table is simple 1:1 uppercase: a character whose full
+        // uppercase mapping expands (`ß` -> `SS`) is left as it is. The
+        // upcased character is lowered again when it is ASCII, so the folded
+        // form stays lowercase for ASCII names and literal comparisons such
+        // as `starts_with("license-state")` keep matching.
+        DenyFold::NtfsUpcase => name
+            .chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                let upcased = match (upper.next(), upper.next()) {
+                    (Some(single), None) => single,
+                    _ => c,
+                };
+                if upcased.is_ascii() {
+                    upcased.to_ascii_lowercase()
+                } else {
+                    upcased
+                }
+            })
+            .collect(),
+        // Canonical caseless matching: fold after NFD, then re-normalise so a
+        // fold cannot leave a de-normalised form (e.g. U+0345).
+        DenyFold::UnicodeCaseless => {
+            let lowered = name.nfd().collect::<String>().to_lowercase();
+            let folded = lowered.to_uppercase().to_lowercase();
+            folded.nfd().collect::<String>()
+        }
+    }
+}
+
+/// Compare deny-side components only, retaining exact equality for invalid UTF-8.
+/// Over-matching only refuses more; never use for allow-side containment.
+pub fn deny_component_eq_with(a: &OsStr, b: &OsStr, fold: DenyFold) -> bool {
+    if fold == DenyFold::Exact {
+        return a == b;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => deny_fold_name_with(a, fold) == deny_fold_name_with(b, fold),
+        _ => a == b,
+    }
+}
+
+/// Match a deny-side prefix only. Over-matching only refuses more;
+/// never use this for allow-side containment.
+pub fn deny_starts_with_with(path: &Path, prefix: &Path, fold: DenyFold) -> bool {
+    if fold == DenyFold::Exact {
+        return path.starts_with(prefix);
+    }
+    let mut parts = path.components();
+    prefix.components().all(|expected| {
+        parts.next().is_some_and(|actual| {
+            deny_component_eq_with(actual.as_os_str(), expected.as_os_str(), fold)
+        })
+    })
+}
+
+/// Fold a host deny-side name only. Over-matching only refuses more;
+/// never use this for allow-side containment.
+pub fn deny_fold_name(name: &str) -> String {
+    deny_fold_name_with(name, HOST_DENY_FOLD)
+}
+
+/// Compare host deny-side components only. Over-matching only refuses more;
+/// never use this for allow-side containment.
+pub fn deny_component_eq(a: &OsStr, b: &OsStr) -> bool {
+    deny_component_eq_with(a, b, HOST_DENY_FOLD)
+}
+
+/// Match a host deny-side prefix only. Over-matching only refuses more;
+/// never use this for allow-side containment.
+pub fn deny_starts_with(path: &Path, prefix: &Path) -> bool {
+    deny_starts_with_with(path, prefix, HOST_DENY_FOLD)
+}
+
+/// Home-relative credential stores. The judge refuses every file below one;
+/// the heuristic matches the file shapes in [`store_file_matches`]. The list
+/// also holds the Windows home stores a WSL proxy reaches under the automount
+/// root (the old `MOUNTED_HOME_STORES`), so both guards have one source.
+pub const HOME_STORE_DIRS: &[&str] = &[
+    ".aws",
+    ".azure",
+    ".docker",
+    ".kube",
+    ".terraform.d",
+    ".password-store",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/hub",
+    ".config/op",
+    ".local/share/keyrings",
+    ".ssh",
+    ".gnupg",
+    "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Protect",
+    "AppData/Roaming/Microsoft/Vault",
+    "AppData/Local/Microsoft/Credentials",
+    "AppData/Local/Microsoft/Vault",
+    "AppData/Roaming/gh",
+    "AppData/Roaming/GitHub CLI",
+];
+
+/// Credential and private-data folders the judge refuses that the
+/// `credential_read` heuristic does not watch: browser profiles, password
+/// managers, encryption keys, cloud and storage tools, registry passwords,
+/// chat, mail and sync clients, and a coding agent's own login. Home-relative
+/// like [`HOME_STORE_DIRS`]; an entry may name one file. The guard refuses them
+/// under the home folder, and anywhere outside the agent's working directory
+/// ([`holds_store_dir`]).
+pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
+    ".mozilla",
+    ".config/google-chrome",
+    ".config/chromium",
+    "Library/Application Support/Google/Chrome",
+    "Library/Keychains",
+    "AppData/Local/Google/Chrome/User Data",
+    ".local/share/kwalletd",
+    ".config/keepassxc",
+    ".config/Bitwarden CLI",
+    ".config/sops/age",
+    ".age",
+    ".minisign",
+    ".oci",
+    ".config/doctl",
+    ".config/rclone",
+    ".m2/settings.xml",
+    ".gradle/gradle.properties",
+    ".config/pip/pip.conf",
+    ".gemini/oauth_creds.json",
+    ".config/github-copilot",
+    ".config/Signal",
+    ".config/Mailspring",
+    ".config/Nextcloud",
+    ".thunderbird",
+];
+
+/// Credential file basenames the judge refuses anywhere and the heuristic does
+/// not watch: storage, database and mail clients' login files. Lowercase.
+pub const JUDGE_ONLY_CREDENTIAL_NAMES: &[&str] = &[
+    ".s3cfg",
+    ".boto",
+    ".my.cnf",
+    ".mylogin.cnf",
+    ".msmtprc",
+    ".fetchmailrc",
+];
+
+/// Exact credential file basenames, matched anywhere (the judge's old
+/// `sensitive_name` list). Lowercase.
+pub const WELL_KNOWN_CREDENTIAL_NAMES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".pgpass",
+    ".dockercfg",
+    "credentials",
+    "credentials.json",
+    ".credentials.json",
+    "client-key",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "auth.json",
+    ".audit-chain-signing-key",
+    "credentials.toml",
+    "credentials.tfrc.json",
+    "application_default_credentials.json",
+    "kubeconfig",
+    ".vault-token",
+];
+
+/// Key and certificate store extensions the judge refuses. The heuristic
+/// leaves these out: a project certificate file is common and the store
+/// directory is the stronger signal.
+pub const SENSITIVE_EXTENSIONS: &[&str] = &[
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".ppk",
+];
+
+/// Shell, REPL and database histories hold typed secrets; the judge refuses
+/// them. Not a credential store for the heuristic.
+pub const HISTORY_NAMES: &[&str] = &[
+    ".bash_history",
+    ".zsh_history",
+    ".sh_history",
+    ".histfile",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    // Fish (the shell's own name for its history file), less and vim keep typed
+    // text too.
+    "fish_history",
+    ".lesshst",
+    ".viminfo",
+];
+
+const PRIVATE_KEY_NAMES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+
+/// The judge's classification of a basename (`sensitive_name` in
+/// `judge_files`). Keeps the historical broader `.env` rule and bare private
+/// key names: the file guard may only grow.
+pub fn sensitive_name(name: &str) -> Option<&'static str> {
+    sensitive_name_with(name, HOST_DENY_FOLD)
+}
+
+/// Classify a basename under an explicit deny-side fold. Over-matching only
+/// refuses more; never use this for allow-side containment.
+pub fn sensitive_name_with(name: &str, fold: DenyFold) -> Option<&'static str> {
+    let folded = deny_fold_name_with(name, fold);
+    sensitive_name_lower(&folded.to_ascii_lowercase())
+}
+
+fn sensitive_name_lower(lower: &str) -> Option<&'static str> {
+    let env_template = [".env.example", ".env.sample", ".env.template", ".env.dist"];
+    if (lower == ".env" || lower.starts_with(".env.")) && !env_template.contains(&lower) {
+        return Some("environment file");
+    }
+    if lower.ends_with(".env") && !lower.ends_with("example.env") {
+        return Some("environment file");
+    }
+    // direnv's file exports what a shell sources ( (1), Reviewer
+    // `.envrc` and every `.envrc.*`.
+    if lower == ".envrc" || lower.starts_with(".envrc.") {
+        return Some("environment file");
+    }
+    if is_private_key_name(lower) {
+        return Some("private key");
+    }
+    if SENSITIVE_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        return Some("key or certificate store");
+    }
+    if WELL_KNOWN_CREDENTIAL_NAMES.contains(&lower)
+        || JUDGE_ONLY_CREDENTIAL_NAMES.contains(&lower)
+        || is_terraform_state(lower)
+    {
+        return Some("credential file");
+    }
+    if HISTORY_NAMES.contains(&lower) {
+        return Some("command history");
+    }
+    None
+}
+
+/// Whether `path` passes through a credential or private-data store
+/// ([`HOME_STORE_DIRS`] or [`JUDGE_ONLY_STORE_DIRS`]) anywhere, component by
+/// component, ASCII case-insensitively and under the host's deny-side fold. For
+/// the judge's file guard outside the agent's working directory, where a store
+/// has no fixed place: another account's home, a copied or mounted one, or no
+/// `HOME` at all ( (2)). Over-matching only refuses more; never use this for
+/// allow-side containment.
+pub fn holds_store_dir(path: &Path) -> bool {
+    holds_store_dir_with(path, HOST_DENY_FOLD)
+}
+
+/// [`holds_store_dir`] under an explicit deny-side fold.
+pub fn holds_store_dir_with(path: &Path, fold: DenyFold) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(deny_fold_name_with(
+                &part.to_string_lossy().to_ascii_lowercase(),
+                fold,
+            )),
+            _ => None,
+        })
+        .collect();
+    HOME_STORE_DIRS
+        .iter()
+        .chain(JUDGE_ONLY_STORE_DIRS)
+        .any(|store| {
+            let wanted: Vec<String> = store
+                .split('/')
+                .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
+                .collect();
+            parts
+                .windows(wanted.len())
+                .any(|window| window == wanted.as_slice())
+        })
+}
+
+/// Whether `path` (as a command spelling) names a credential store file the
+/// `credential_read` row should send to the judge. The path may be relative,
+/// absolute, `~/`-relative, or Windows-spelled.
+pub fn is_credential_read_path(path: &str) -> bool {
+    is_credential_read_path_with(path, HOST_DENY_FOLD)
+}
+
+/// Whether `path` names a credential store file under an explicit deny-side
+/// fold (item 15). The deny side compares names the way the host compares
+/// them, so a file spelled with a caseless variant (`.ſsh/id_rsa`) is refused
+/// too; over-matching only refuses more.
+///
+/// The allow side keeps the unfolded ASCII-lowercase name: a fold must never
+/// turn a private-key spelling into an excluded "public" one, so
+/// `.ſsh/known_hoſts` stays a credential read (the exclusion list is spelled
+/// in ASCII and is compared literally).
+pub fn is_credential_read_path_with(path: &str, fold: DenyFold) -> bool {
+    let normalized = path.replace('\\', "/");
+    let normalized = normalized.strip_prefix("~/").unwrap_or(&normalized);
+    let lower = normalized.to_ascii_lowercase();
+    let parts: Vec<&str> = lower
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect();
+    let Some(name) = parts.last().copied() else {
+        return false;
+    };
+    // Deny side: the folded name.
+    let folded_name = deny_fold_name_with(name, fold);
+    if is_env_file_name_with(&folded_name, name) || is_terraform_state(&folded_name) {
+        return true;
+    }
+    let folded_known: Vec<String> = WELL_KNOWN_CREDENTIAL_NAMES
+        .iter()
+        .map(|known| deny_fold_name_with(&known.to_ascii_lowercase(), fold))
+        .collect();
+    if folded_known.contains(&folded_name) {
+        return true;
+    }
+    // Deny side: the folded parts, for the store directory windows.
+    let folded_parts: Vec<String> = parts
+        .iter()
+        .map(|part| deny_fold_name_with(part, fold))
+        .collect();
+    HOME_STORE_DIRS.iter().any(|store| {
+        let store_parts: Vec<String> = store
+            .split('/')
+            .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
+            .collect();
+        folded_parts
+            .windows(store_parts.len())
+            .position(|window| window == store_parts.as_slice())
+            .is_some_and(|at| {
+                store_file_matches(store, &folded_parts[at + store_parts.len()..], name, fold)
+            })
+    })
+}
+
+/// The file shape inside one store: a private key under `.ssh`, the client's
+/// token file under `.docker`/`.kube`/`.config/gh`, and any file for the
+/// remaining stores.
+///
+/// `rest` holds the folded parts (the deny side); `allow_name` is the unfolded
+/// ASCII-lowercase basename, which the `.ssh` exclusions compare literally.
+fn store_file_matches(store: &str, rest: &[String], allow_name: &str, fold: DenyFold) -> bool {
+    let store = deny_fold_name_with(&store.to_ascii_lowercase(), fold);
+    match store.as_str() {
+        // Any file in `.ssh` except the ones that hold no secret: keys are
+        // often named by the user (`id_work`, `deploy_key`), so a name list
+        // misses them (`.ssh/id_test`).
+        ".ssh" => !rest.is_empty() && !is_public_ssh_file(allow_name),
+        ".docker" => rest.len() == 1 && rest[0] == deny_fold_name_with("config.json", fold),
+        ".kube" => rest.len() == 1 && rest[0] == deny_fold_name_with("config", fold),
+        ".config/gh" => rest.len() == 1 && rest[0] == deny_fold_name_with("hosts.yml", fold),
+        ".gnupg" => !rest.is_empty(),
+        _ => !rest.is_empty(),
+    }
+}
+
+/// Files in `.ssh` that hold no secret: the client config, the host-key
+/// lists, the authorized-keys lists and public keys.
+fn is_public_ssh_file(name: &str) -> bool {
+    name == "config"
+        || name.starts_with("known_hosts")
+        || name.starts_with("authorized_keys")
+        || name.ends_with(".pub")
+}
+
+fn is_private_key_name(name: &str) -> bool {
+    PRIVATE_KEY_NAMES
+        .iter()
+        .any(|key| name == *key || (name.starts_with(key) && !name.ends_with(".pub")))
+}
+
+fn is_env_file_name(name: &str) -> bool {
+    if name == ".env" {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix(".env.") else {
+        return false;
+    };
+    !suffix.is_empty() && !matches!(suffix, "example" | "sample" | "template")
+}
+
+/// The env-file rule under an explicit deny-side fold (item 15 r2): the deny
+/// side compares the folded name, the allow side (the template exclusions)
+/// compares the unfolded ASCII-lowercase name. A fold must never turn a
+/// refusal into a pass, so `.env.ſample` (whose folded form is
+/// `.env.sample`) stays a credential read: the exclusion list is spelled in
+/// ASCII and is matched literally.
+fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
+    if folded == ".env" {
+        return true;
+    }
+    let Some(suffix) = folded.strip_prefix(".env.") else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    !allow_name.starts_with(".env.") || is_env_file_name(allow_name)
+}
+
+fn is_terraform_state(name: &str) -> bool {
+    name.ends_with(".tfstate") || name.ends_with(".tfstate.backup")
+}
+
+#[cfg(test)]
+mod deny_fold_tests;

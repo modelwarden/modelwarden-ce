@@ -1,0 +1,32 @@
+{
+  "id": "chatcmpl-openai-tool-calls",
+  "object": "chat.completion",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Preparing two shell checks.",
+        "tool_calls": [
+          {
+            "id": "call-openai-1",
+            "type": "function",
+            "function": {
+              "name": "bash",
+              "arguments": "{\"command\":\"ls -la\"}"
+            }
+          },
+          {
+            "id": "call-openai-2",
+            "type": "function",
+            "function": {
+              "name": "bash",
+              "arguments": "{\"command\":\"pwd\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ]
+}

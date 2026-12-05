@@ -1,0 +1,46 @@
+# Cargo outputs are rebuilt inside the container, and .modelwarden is local
+# runtime state (logs); none are build inputs. Keeping them out shrinks the
+# docker build context from ~1.8GB to under 100MB.
+# Source-control and local planning/runtime state are never build inputs.
+.git
+docs
+.modelwarden
+**/.modelwarden/
+.sisyphus
+.watchdog
+
+# Cargo outputs are rebuilt inside the builder cache mount.
+target
+target-*
+**/target
+
+# Local release outputs are never build inputs. Excluding them prevents a
+# generated Debian package or OCI archive from being copied back into a later
+# builder context and consuming the workspace disk twice.
+/deploy/apt/out/
+/deploy/docker/out/
+*.deb
+*.oci.tar
+
+# The Docker install directory holds operator-local .env files, licence and
+# credential secrets and TLS material; only the entrypoint is a build input.
+/deploy/docker/*
+!/deploy/docker/docker-entrypoint.sh
+
+# Operator-local runtime configuration, sample test configs, and recovery
+# material must not enter the release build context.
+/config.json
+/config.json.*
+/config.*.json
+/dev-config.json
+/test-config.json
+/config*.bak
+/config*.credentials
+/.env
+/.env.*
+/*.key
+/*.token
+/*.log
+
+# A historical accidental home-directory-shaped tree can exist locally.
+~

@@ -1,0 +1,83 @@
+{
+  "description": "ModelWarden checks each tool call with your local proxy, sends bounded terminal metadata reports, and switches this session's modes.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" pre-tool-use",
+            "statusMessage": "ModelWarden: checking this tool call",
+            "timeout": 3600,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" session-start",
+            "statusMessage": "ModelWarden: checking the connection to your proxy",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" tool-outcome",
+            "statusMessage": "ModelWarden: recording the tool result",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" tool-outcome",
+            "statusMessage": "ModelWarden: recording the tool result",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" tool-outcome",
+            "statusMessage": "ModelWarden: recording the tool result",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "^(modelwarden-cc:)?(audit|heuristics-only|offline|on|status)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" prompt-expansion",
+            "statusMessage": "ModelWarden: switching this session's mode",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

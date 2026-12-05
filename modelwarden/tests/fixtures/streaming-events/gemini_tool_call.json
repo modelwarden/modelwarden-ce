@@ -1,0 +1,1 @@
+data: {"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"Cargo.toml"}}}],"role":"model"},"finishReason":"STOP"}]}

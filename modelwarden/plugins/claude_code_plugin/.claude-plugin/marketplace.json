@@ -1,0 +1,14 @@
+{
+  "name": "modelwarden-cc-local",
+  "owner": {
+    "name": "ModelWarden"
+  },
+  "description": "ModelWarden plugins served by your local ModelWarden proxy.",
+  "plugins": [
+    {
+      "name": "modelwarden-cc",
+      "source": "./modelwarden-cc",
+      "description": "Checks every Claude Code tool call with your local ModelWarden proxy before it runs."
+    }
+  ]
+}

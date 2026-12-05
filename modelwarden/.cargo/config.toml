@@ -1,0 +1,4 @@
+# Configure jemalloc to use 4 arenas at build time (`narenas` is an
+# init-time allocator option and must be baked into `jemalloc-sys`).
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4"

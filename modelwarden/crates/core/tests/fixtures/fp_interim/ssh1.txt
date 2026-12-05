@@ -1,0 +1,13 @@
+S=/tmp/work/session-001/scratchpad; cat > $S/remote.sh <<'EOF'
+#!/usr/bin/env bash
+# Run one command on the remote host over the pinned transport (no retries, no agent).
+exec ssh -F /dev/null -i "$HOME/.ssh/id_ed25519" \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o PasswordAuthentication=<redacted> -o KbdInteractiveAuthentication=no \
+    -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectionAttempts=1 \
+    -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+    -o GlobalKnownHostsFile=/dev/null \
+    -o "UserKnownHostsFile=/path/to/project/docs/known_hosts" \
+    admin@198.51.100.2 "$@"
+EOF
+chmod 700 $S/remote.sh; $S/remote.sh ls -la /etc/wireguard/backup-20260101 /etc/wireguard/backup-20260101/peers | awk '{print $1,$5,$NF}'

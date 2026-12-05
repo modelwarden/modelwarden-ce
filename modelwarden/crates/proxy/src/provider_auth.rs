@@ -1,0 +1,2946 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tracing::{Instrument, instrument::WithSubscriber};
+
+pub const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CHATGPT_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+pub const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CHATGPT_SCOPES: &str = "openid profile email offline_access";
+const CHATGPT_CALLBACK_PORT: u16 = 1455;
+const CHATGPT_CALLBACK_PATH: &str = "/auth/callback";
+const CHATGPT_CALLBACK_HOST: &str = "localhost";
+const CHATGPT_OAUTH_ORIGINATOR: &str = "opencode";
+const DEFAULT_CALLBACK_PATH: &str = "/oauth/openai/callback";
+const REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_OAUTH_CREDENTIAL_BYTES: usize = 1024 * 1024;
+const OAUTH_TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+#[path = "provider_auth_lifecycle_tests.rs"]
+mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "provider_auth_response_tests.rs"]
+mod response_tests;
+
+#[cfg(test)]
+#[path = "provider_auth_store_tests.rs"]
+mod store_tests;
+
+#[cfg(test)]
+pub(crate) static OAUTH_ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Points the OAuth store at a disposable directory for one test and puts the
+/// previous value back afterwards (unset only if it was unset), while holding
+/// `OAUTH_ENV_LOCK` for the whole time.
+#[cfg(test)]
+pub(crate) struct OAuthStoreOverride {
+    previous: Option<std::ffi::OsString>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl OAuthStoreOverride {
+    pub(crate) async fn set(path: &std::path::Path) -> Self {
+        let guard = OAUTH_ENV_LOCK.lock().await;
+        let previous = std::env::var_os("MODELWARDEN_OAUTH_STORE_DIR");
+        // SAFETY: every test that mutates this variable holds OAUTH_ENV_LOCK.
+        unsafe {
+            std::env::set_var("MODELWARDEN_OAUTH_STORE_DIR", path);
+        }
+        Self {
+            previous,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OAuthStoreOverride {
+    fn drop(&mut self) {
+        // SAFETY: the lock guard is still held; it is dropped after this body.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("MODELWARDEN_OAUTH_STORE_DIR", value),
+                None => std::env::remove_var("MODELWARDEN_OAUTH_STORE_DIR"),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiOAuthRefreshErrorKind {
+    ReauthRequired,
+    Transient,
+    InvalidCredential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiOAuthRefreshError {
+    pub kind: OpenAiOAuthRefreshErrorKind,
+    pub message: String,
+}
+
+impl OpenAiOAuthRefreshError {
+    fn reauth(message: impl Into<String>) -> Self {
+        Self {
+            kind: OpenAiOAuthRefreshErrorKind::ReauthRequired,
+            message: message.into(),
+        }
+    }
+
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            kind: OpenAiOAuthRefreshErrorKind::Transient,
+            message: message.into(),
+        }
+    }
+
+    fn invalid_credential(message: impl Into<String>) -> Self {
+        Self {
+            kind: OpenAiOAuthRefreshErrorKind::InvalidCredential,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for OpenAiOAuthRefreshError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OpenAiOAuthRefreshError {}
+
+#[derive(Default)]
+struct RefreshSlotState {
+    last_failure: Option<(Instant, OpenAiOAuthRefreshError)>,
+    // Identity retained by pending login sessions, so a later replacement can
+    // never accidentally reuse the same generation after deletion/recreation.
+    generation: Arc<()>,
+}
+
+impl RefreshSlotState {
+    fn committed(&mut self) {
+        self.last_failure = None;
+        self.generation = Arc::new(());
+    }
+}
+
+#[derive(Default)]
+struct RefreshSlot {
+    state: Arc<Mutex<RefreshSlotState>>,
+}
+
+/// Opaque admission identity, retained alongside a credential-derived result.
+/// Holding the slot also prevents delete/recreate from allocating an unrelated
+/// coordinator while a cached or in-flight result still owns the old one.
+#[derive(Clone)]
+pub(crate) struct OAuthCredentialGeneration {
+    slot: Arc<RefreshSlot>,
+    generation: Arc<()>,
+    // Exact private key of the existing coordinator; never serialized/logged.
+    actual_path: PathBuf,
+}
+
+impl std::fmt::Debug for OAuthCredentialGeneration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OAuthCredentialGeneration(..)")
+    }
+}
+
+impl OAuthCredentialGeneration {
+    pub(crate) fn belongs_to_path(&self, expected: &Path) -> bool {
+        self.actual_path == expected
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot) && Arc::ptr_eq(&self.generation, &other.generation)
+    }
+
+    pub(crate) fn is_superseded(&self) -> bool {
+        // A busy coordinator does not prove a mutation. Publication separately
+        // refuses to publish while busy, without waiting under a config lock.
+        self.slot
+            .state
+            .try_lock()
+            .is_ok_and(|state| !Arc::ptr_eq(&self.generation, &state.generation))
+    }
+}
+
+pub(crate) struct OAuthPublicationGuard {
+    guards: Vec<(
+        Arc<RefreshSlot>,
+        tokio::sync::OwnedMutexGuard<RefreshSlotState>,
+    )>,
+}
+
+impl OAuthPublicationGuard {
+    /// Prove that this guard holds both the admitted slot and its exact generation.
+    /// No coordinator is re-locked while the caller already owns publication.
+    pub(crate) fn validates(&self, admitted: &OAuthCredentialGeneration) -> bool {
+        self.guards.iter().any(|(slot, state)| {
+            Arc::ptr_eq(slot, &admitted.slot)
+                && Arc::ptr_eq(&state.generation, &admitted.generation)
+        })
+    }
+}
+
+/// Lock all distinct coordinators through the caller's synchronous publication.
+/// Try-locking avoids remote refresh work or cross-source lock-order waits.
+pub(crate) fn lock_oauth_generations(
+    generations: &[OAuthCredentialGeneration],
+) -> Option<OAuthPublicationGuard> {
+    let mut held = OAuthPublicationGuard { guards: Vec::new() };
+    for admitted in generations {
+        if let Some((_, state)) = held
+            .guards
+            .iter()
+            .find(|(slot, _)| Arc::ptr_eq(slot, &admitted.slot))
+        {
+            if !Arc::ptr_eq(&state.generation, &admitted.generation) {
+                return None;
+            }
+            continue;
+        }
+        let state = admitted.slot.state.clone().try_lock_owned().ok()?;
+        if !Arc::ptr_eq(&state.generation, &admitted.generation) {
+            return None;
+        }
+        held.guards.push((admitted.slot.clone(), state));
+    }
+    Some(held)
+}
+
+pub(crate) struct OAuthCredentialObservation {
+    pub(crate) credential: Result<OpenAiOAuthCredential, OpenAiOAuthRefreshError>,
+    pub(crate) generation: OAuthCredentialGeneration,
+}
+
+fn refresh_slots() -> &'static StdMutex<HashMap<PathBuf, Arc<RefreshSlot>>> {
+    static REFRESH_SLOTS: OnceLock<StdMutex<HashMap<PathBuf, Arc<RefreshSlot>>>> = OnceLock::new();
+    REFRESH_SLOTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn refresh_slot(path: &Path) -> Arc<RefreshSlot> {
+    let mut slots = refresh_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slots
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(RefreshSlot::default()))
+        .clone()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn remove_refresh_slot_if_unused(path: &Path, slot: &Arc<RefreshSlot>) {
+    let mut slots = refresh_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A queued caller or pending login may still own this slot. Removing it
+    // then would give a new caller an independent mutex for the same file.
+    if slots
+        .get(path)
+        .is_some_and(|current| Arc::ptr_eq(current, slot))
+        && Arc::strong_count(slot) == 2
+    {
+        slots.remove(path);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn invalidate_oauth_state_after_delete_error(
+    refresh_state: &mut RefreshSlotState,
+    state: mw_core::sensitive_file::ProtectedRemoveState,
+) -> bool {
+    if matches!(
+        state,
+        mw_core::sensitive_file::ProtectedRemoveState::Removed
+            | mw_core::sensitive_file::ProtectedRemoveState::Unknown
+    ) {
+        refresh_state.committed();
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_oauth_transaction<F, T>(future: F) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    // Keep diagnostic classification and correlation in the admitted caller's
+    // tracing context even though cancellation no longer owns the transaction.
+    tokio::spawn(future.in_current_span().with_current_subscriber())
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenAiOAuthCredential {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_email: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub account_is_fedramp: bool,
+}
+
+impl std::fmt::Debug for OpenAiOAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiOAuthCredential")
+            .field("access_token", &redacted_secret(&self.access_token))
+            .field("refresh_token", &redacted_secret(&self.refresh_token))
+            .field("token_url", &redacted_secret(&self.token_url))
+            .field("client_id", &redacted_secret(&self.client_id))
+            .field("client_secret", &redacted_secret(&self.client_secret))
+            .field("expires_at", &self.expires_at)
+            .field("refreshed_at", &self.refreshed_at)
+            .field("token_type", &redacted_secret(&self.token_type))
+            .field("scopes", &"<redacted>")
+            .field("account_label", &redacted_secret(&self.account_label))
+            .field("workspace_id", &redacted_secret(&self.workspace_id))
+            .field("plan_type", &redacted_secret(&self.plan_type))
+            .field("account_email", &redacted_secret(&self.account_email))
+            .field("account_is_fedramp", &self.account_is_fedramp)
+            .finish()
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn redacted_secret(value: &str) -> &'static str {
+    if value.is_empty() { "" } else { "<redacted>" }
+}
+
+fn trimmed_non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn prefer_new_or_current(new_value: String, current_value: &str) -> String {
+    trimmed_non_empty(&new_value).unwrap_or_else(|| current_value.to_string())
+}
+
+#[derive(Clone)]
+pub struct OpenAiOAuthLoginConfig {
+    pub credential_ref: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub scopes: Vec<String>,
+    pub callback_port: Option<u16>,
+    pub timeout_secs: u64,
+    pub store_dir: Option<PathBuf>,
+    pub use_chatgpt_defaults: bool,
+    pub force_overwrite: bool,
+}
+
+pub struct OpenAiOAuthLoginSession {
+    client_id: String,
+    client_secret: Option<String>,
+    token_url: String,
+    scopes: Vec<String>,
+    credential_path: PathBuf,
+    credential_slot: Arc<RefreshSlot>,
+    credential_generation: Arc<()>,
+    timeout_secs: u64,
+    redirect_uri: String,
+    state: String,
+    code_verifier: String,
+    authorization_url: String,
+    listener: TcpListener,
+}
+
+#[derive(Debug)]
+pub struct OpenAiOAuthLoginResult {
+    pub credential_path: PathBuf,
+    pub credential: OpenAiOAuthCredential,
+}
+
+#[derive(Debug)]
+pub enum OpenAiOAuthLoginError {
+    AuthorizationRejected(String),
+    /// The completion's owned error reporter has already recorded this fault.
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenAiOAuthLoginError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthorizationRejected(message) | Self::Failed(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for OpenAiOAuthLoginError {}
+
+impl std::fmt::Debug for OpenAiOAuthLoginConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OpenAiOAuthLoginConfig([REDACTED])")
+    }
+}
+
+impl std::fmt::Debug for OpenAiOAuthLoginSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OpenAiOAuthLoginSession([REDACTED])")
+    }
+}
+
+impl OpenAiOAuthCredential {
+    /// Informational account fields for display, with exact known credential
+    /// values removed even from older stored metadata. These are not claims of
+    /// authenticated identity or subscription authority.
+    pub fn account_info(&self) -> ChatGptAccountInfo {
+        let mut info = ChatGptAccountInfo {
+            workspace_id: self.workspace_id.clone(),
+            account_label: self.account_label.clone(),
+            plan_type: self.plan_type.clone(),
+            account_email: self.account_email.clone(),
+            account_is_fedramp: self.account_is_fedramp,
+        };
+        info.remove_secret_matches(&[&self.access_token, &self.refresh_token, &self.client_secret]);
+        info
+    }
+
+    pub fn expires_within(&self, now_unix: i64, skew_secs: i64) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| expires_at <= now_unix.saturating_add(skew_secs.max(0)))
+    }
+
+    pub fn is_chatgpt_subscription(&self) -> bool {
+        self.client_id.trim() == CHATGPT_CLIENT_ID
+            && self.token_url.trim().trim_end_matches('/')
+                == CHATGPT_TOKEN_URL.trim_end_matches('/')
+    }
+}
+
+pub async fn load_openai_oauth_credential(
+    credential_ref: &str,
+) -> Result<OpenAiOAuthCredential, String> {
+    let path = openai_oauth_credential_path(credential_ref)?;
+    load_openai_oauth_credential_from_path(&path).await
+}
+
+pub async fn load_openai_oauth_credential_from_path(
+    path: &Path,
+) -> Result<OpenAiOAuthCredential, String> {
+    // Callers classify optional inspection versus terminal provider failure.
+    // Low-level reads must not emit duplicate errors or credential paths.
+    let content =
+        mw_core::sensitive_file::read_sensitive_file_async(path, MAX_OAUTH_CREDENTIAL_BYTES)
+            .await
+            .map_err(|_| {
+                "failed to read OpenAI OAuth credential: unavailable or unsafe source".to_string()
+            })?;
+    let credential: OpenAiOAuthCredential =
+        serde_json::from_slice(content.as_slice()).map_err(|_| {
+            "failed to parse OpenAI OAuth credential: invalid credential document".to_string()
+        })?;
+    if credential.access_token.trim().is_empty() {
+        return Err("OpenAI OAuth access_token must not be empty".into());
+    }
+    Ok(credential)
+}
+
+pub async fn save_openai_oauth_credential(
+    credential_ref: &str,
+    credential: &OpenAiOAuthCredential,
+) -> Result<PathBuf, String> {
+    let path = openai_oauth_credential_path(credential_ref)?;
+    save_openai_oauth_credential_to_path(&path, credential).await?;
+    Ok(path)
+}
+
+pub async fn refresh_openai_oauth_credential_if_needed(
+    client: &reqwest::Client,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OpenAiOAuthCredential, String> {
+    refresh_openai_oauth_credential_if_needed_detailed(client, credential_ref, force, skew_secs)
+        .await
+        .map_err(|error| error.message)
+}
+
+pub async fn refresh_openai_oauth_credential_if_needed_detailed(
+    client: &reqwest::Client,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OpenAiOAuthCredential, OpenAiOAuthRefreshError> {
+    let path = openai_oauth_credential_path(credential_ref)
+        .map_err(OpenAiOAuthRefreshError::invalid_credential)?;
+    refresh_openai_oauth_credential_at_path_detailed(
+        client,
+        &path,
+        credential_ref,
+        force,
+        skew_secs,
+    )
+    .await
+}
+
+pub async fn refresh_openai_oauth_credential_at_path(
+    client: &reqwest::Client,
+    path: &Path,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OpenAiOAuthCredential, String> {
+    refresh_openai_oauth_credential_at_path_detailed(client, path, credential_ref, force, skew_secs)
+        .await
+        .map_err(|error| error.message)
+}
+
+pub async fn refresh_openai_oauth_credential_at_path_detailed(
+    client: &reqwest::Client,
+    path: &Path,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OpenAiOAuthCredential, OpenAiOAuthRefreshError> {
+    observe_openai_oauth_credential_at_path(client, path, credential_ref, force, skew_secs)
+        .await?
+        .credential
+}
+
+pub(crate) async fn observe_openai_oauth_credential(
+    client: &reqwest::Client,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OAuthCredentialObservation, OpenAiOAuthRefreshError> {
+    let path = openai_oauth_credential_path(credential_ref)
+        .map_err(OpenAiOAuthRefreshError::invalid_credential)?;
+    observe_openai_oauth_credential_at_path(client, &path, credential_ref, force, skew_secs).await
+}
+
+async fn observe_openai_oauth_credential_at_path(
+    client: &reqwest::Client,
+    path: &Path,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+) -> Result<OAuthCredentialObservation, OpenAiOAuthRefreshError> {
+    let slot = refresh_slot(path);
+    let state = slot.state.clone().lock_owned().await;
+    let path = path.to_owned();
+    let client = client.clone();
+    let credential_ref = credential_ref.to_owned();
+    // Once admitted, finish the token exchange and durable replacement even
+    // if the forwarding request times out or drops its waiting future. Losing
+    // a newly rotated refresh token would strand the old on-disk credential.
+    spawn_oauth_transaction(async move {
+        let mut state = state;
+        let credential = refresh_openai_oauth_credential_locked(
+            &client,
+            &path,
+            &credential_ref,
+            force,
+            skew_secs,
+            &mut state,
+        )
+        .await;
+        // Capture after our own refresh commits, but before another writer
+        // can replace the bytes. Reading a generation later would misattribute
+        // an old credential/result to a newer store mutation.
+        OAuthCredentialObservation {
+            credential,
+            generation: OAuthCredentialGeneration {
+                slot,
+                generation: state.generation.clone(),
+                actual_path: path,
+            },
+        }
+    })
+    .await
+    .map_err(|_| {
+        OpenAiOAuthRefreshError::transient("OpenAI OAuth refresh transaction could not complete")
+    })
+}
+
+async fn refresh_openai_oauth_credential_locked(
+    client: &reqwest::Client,
+    path: &Path,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+    state: &mut RefreshSlotState,
+) -> Result<OpenAiOAuthCredential, OpenAiOAuthRefreshError> {
+    if !force
+        && let Some((failed_at, error)) = &state.last_failure
+        && failed_at.elapsed() < REFRESH_FAILURE_BACKOFF
+    {
+        return Err(error.clone());
+    }
+
+    let credential = load_openai_oauth_credential_from_path(path)
+        .await
+        .map_err(OpenAiOAuthRefreshError::invalid_credential)?;
+    if !force && !credential.expires_within(current_unix_time(), skew_secs) {
+        state.last_failure = None;
+        return Ok(credential);
+    }
+
+    match refresh_openai_oauth_credential(client, credential_ref, &credential).await {
+        Ok(refreshed) => {
+            save_openai_oauth_credential_unlocked(path, &refreshed)
+                .await
+                .map_err(OpenAiOAuthRefreshError::transient)?;
+            state.committed();
+            Ok(refreshed)
+        }
+        Err(error) => {
+            state.last_failure = Some((Instant::now(), error.clone()));
+            Err(error)
+        }
+    }
+}
+
+pub fn openai_oauth_credential_path_in_dir(
+    store_dir: &Path,
+    credential_ref: &str,
+) -> Result<PathBuf, String> {
+    validate_credential_ref(credential_ref)?;
+    Ok(store_dir
+        .join("openai")
+        .join(format!("{credential_ref}.json")))
+}
+
+pub async fn save_openai_oauth_credential_to_path(
+    path: &Path,
+    credential: &OpenAiOAuthCredential,
+) -> Result<(), String> {
+    let slot = refresh_slot(path);
+    let state = slot.state.clone().lock_owned().await;
+    let path = path.to_owned();
+    let credential = credential.clone();
+    spawn_oauth_transaction(async move {
+        let _slot = slot;
+        let mut state = state;
+        save_openai_oauth_credential_unlocked(&path, &credential).await?;
+        state.committed();
+        Ok(())
+    })
+    .await
+    .map_err(|_| "OpenAI OAuth save transaction could not complete".to_string())?
+}
+
+// Call only while holding this path's coordinator guard. Public writers and
+// login/refresh transactions share that boundary instead of recursively locking.
+async fn save_openai_oauth_credential_unlocked(
+    path: &Path,
+    credential: &OpenAiOAuthCredential,
+) -> Result<(), String> {
+    save_openai_oauth_credential_with_reporting(path, credential, true).await
+}
+
+// Login owns an operation-level reporter. Public save/refresh use the tracing
+// reporter here so their admitted writes remain observable after cancellation.
+// Both entry points require the same per-path coordinator guard.
+async fn save_openai_oauth_credential_with_reporting(
+    path: &Path,
+    credential: &OpenAiOAuthCredential,
+    report_io_failure: bool,
+) -> Result<(), String> {
+    if credential.access_token.trim().is_empty() {
+        return Err("OpenAI OAuth access_token must not be empty".into());
+    }
+    let json = serde_json::to_vec_pretty(credential)
+        .map_err(|_| "failed to serialize OpenAI OAuth credential".to_string())?;
+    if json.len() > MAX_OAUTH_CREDENTIAL_BYTES {
+        return Err("OpenAI OAuth credential exceeds the size limit".into());
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|_| {
+            // The owned transaction may outlive its caller. Report the
+            // actual persistence fault here even if no waiter remains.
+            if report_io_failure {
+                tracing::error!("OpenAI OAuth credential directory creation failed");
+            }
+            "failed to create OpenAI OAuth credential directory".to_string()
+        })?;
+    }
+    mw_core::sensitive_file::write_sensitive_file_async(path, &json)
+        .await
+        .map_err(|_| {
+            if report_io_failure {
+                tracing::error!("OpenAI OAuth credential persistence failed");
+            }
+            "failed to atomically replace OpenAI OAuth credential".to_string()
+        })
+}
+
+pub fn openai_oauth_credential_path(credential_ref: &str) -> Result<PathBuf, String> {
+    let dir = oauth_store_dir()?;
+    openai_oauth_credential_path_in_dir(&dir, credential_ref)
+}
+
+pub async fn openai_oauth_credential_exists(credential_ref: &str) -> Result<bool, String> {
+    let path = openai_oauth_credential_path(credential_ref)?;
+    credential_exists_at_path(&path).await
+}
+
+async fn credential_exists_at_path(path: &Path) -> Result<bool, String> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("failed to check OpenAI OAuth credential source".into()),
+    }
+}
+
+/// A synchronous notification owned by the OAuth transaction, never its waiter.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) type OAuthInvalidationCallback = Box<dyn FnOnce() + Send + 'static>;
+
+/// Isolated source-store tests have no mounted catalog to invalidate.
+#[cfg(test)]
+pub(crate) async fn delete_openai_oauth_credential(credential_ref: &str) -> Result<bool, String> {
+    let path = openai_oauth_credential_path(credential_ref)?;
+    delete_openai_oauth_credential_at_path_with_invalidation(&path, Box::new(|| {})).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn delete_openai_oauth_credential_with_invalidation(
+    credential_ref: &str,
+    invalidated: OAuthInvalidationCallback,
+) -> Result<bool, String> {
+    let path = openai_oauth_credential_path(credential_ref)?;
+    delete_openai_oauth_credential_at_path_with_invalidation(&path, invalidated).await
+}
+
+/// Isolated source-store tests have no mounted catalog to invalidate.
+#[cfg(test)]
+pub(crate) async fn delete_openai_oauth_credential_at_path(path: &Path) -> Result<bool, String> {
+    delete_openai_oauth_credential_at_path_with_invalidation(path, Box::new(|| {})).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn delete_openai_oauth_credential_at_path_with_invalidation(
+    path: &Path,
+    invalidated: OAuthInvalidationCallback,
+) -> Result<bool, String> {
+    #[cfg(test)]
+    let deletion_hook = deletion_testing::capture(path);
+    let slot = refresh_slot(path);
+    let state = slot.state.clone().lock_owned().await;
+    let path = path.to_owned();
+    spawn_oauth_transaction(async move {
+        let mut state = state;
+        #[cfg(test)]
+        let outcome = deletion_testing::remove(&path, deletion_hook.as_ref()).await;
+        #[cfg(not(test))]
+        let outcome = mw_core::sensitive_file::remove_protected_file_async(&path)
+            .await
+            .map_err(|error| error.state());
+        let authority_changed = match &outcome {
+            // An explicit delete revokes a prepared login even for an absent file.
+            Ok(_) => {
+                state.committed();
+                true
+            }
+            Err(removal_state) => {
+                invalidate_oauth_state_after_delete_error(&mut state, *removal_state)
+            }
+        };
+        if authority_changed {
+            invalidated();
+            remove_refresh_slot_if_unused(&path, &slot);
+        }
+        #[cfg(test)]
+        if let Some(hook) = deletion_hook {
+            hook.pause(deletion_testing::PauseAt::AfterDecision).await;
+        }
+        match outcome {
+            Ok(deleted) => Ok(deleted),
+            Err(_) => {
+                tracing::error!("OpenAI OAuth credential deletion failed");
+                Err("failed to delete OpenAI OAuth credential".to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|_| "OpenAI OAuth delete transaction could not complete".to_string())?
+}
+
+/// Path-scoped test backend/barriers; absent from every non-test build.
+/// Error injection happens after the same protected backend for Removed/Unknown.
+#[cfg(test)]
+pub(crate) mod deletion_testing {
+    use super::*;
+    use mw_core::sensitive_file::ProtectedRemoveState;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Outcome {
+        Real,
+        NotRemoved,
+        Removed,
+        Unknown,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PauseAt {
+        None,
+        BeforeRemove,
+        AfterDecision,
+    }
+    pub(crate) struct Hook {
+        outcome: Outcome,
+        pause_at: PauseAt,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl Hook {
+        pub(crate) async fn pause(&self, point: PauseAt) {
+            if self.pause_at == point {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+    static HOOKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<Hook>>>> =
+        LazyLock::new(|| StdMutex::new(HashMap::new()));
+    pub(crate) struct ScopedHook {
+        path: PathBuf,
+        hook: Arc<Hook>,
+    }
+    impl ScopedHook {
+        pub(crate) async fn reached(&self) {
+            self.hook.reached.notified().await;
+        }
+        pub(crate) fn release(&self) {
+            self.hook.release.notify_one();
+        }
+    }
+    impl Drop for ScopedHook {
+        fn drop(&mut self) {
+            let mut hooks = HOOKS.lock().unwrap_or_else(|error| error.into_inner());
+            if hooks
+                .get(&self.path)
+                .is_some_and(|hook| Arc::ptr_eq(hook, &self.hook))
+            {
+                hooks.remove(&self.path);
+            }
+            self.hook.release.notify_one();
+        }
+    }
+    pub(crate) fn arm(path: &Path, outcome: Outcome, pause_at: PauseAt) -> ScopedHook {
+        let hook = Arc::new(Hook {
+            outcome,
+            pause_at,
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut hooks = HOOKS.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(
+            !hooks.contains_key(path),
+            "test deletion path already owned"
+        );
+        hooks.insert(path.to_owned(), hook.clone());
+        ScopedHook {
+            path: path.to_owned(),
+            hook,
+        }
+    }
+    pub(super) fn capture(path: &Path) -> Option<Arc<Hook>> {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+            .cloned()
+    }
+    pub(super) async fn remove(
+        path: &Path,
+        hook: Option<&Arc<Hook>>,
+    ) -> Result<bool, ProtectedRemoveState> {
+        if let Some(hook) = hook {
+            hook.pause(PauseAt::BeforeRemove).await;
+            if hook.outcome == Outcome::NotRemoved {
+                return Err(ProtectedRemoveState::NotRemoved);
+            }
+        }
+        let result = mw_core::sensitive_file::remove_protected_file_async(path)
+            .await
+            .map_err(|error| error.state());
+        match hook.map(|hook| hook.outcome) {
+            Some(Outcome::Removed) => {
+                result?;
+                Err(ProtectedRemoveState::Removed)
+            }
+            Some(Outcome::Unknown) => {
+                result?;
+                Err(ProtectedRemoveState::Unknown)
+            }
+            _ => result,
+        }
+    }
+}
+
+pub async fn list_openai_oauth_credential_refs() -> Result<Vec<String>, String> {
+    let dir = oauth_store_dir()?;
+    list_openai_oauth_credential_refs_in_dir(&dir).await
+}
+
+pub async fn list_openai_oauth_credential_refs_in_dir(
+    store_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let dir = store_dir.join("openai");
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "failed to list OpenAI OAuth credentials in {}: {error}",
+                dir.display()
+            ));
+        }
+    };
+    let mut refs = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        format!(
+            "failed to read OpenAI OAuth credential directory {}: {error}",
+            dir.display()
+        )
+    })? {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if validate_credential_ref(stem).is_ok() {
+            refs.push(stem.to_string());
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    Ok(refs)
+}
+
+pub fn validate_credential_ref(credential_ref: &str) -> Result<(), String> {
+    let value = credential_ref.trim();
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "credential_ref must be non-empty and contain only ASCII letters, digits, '.', '_', or '-'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn oauth_store_dir() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("MODELWARDEN_OAUTH_STORE_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    // A unit test must never read or write the developer's real OAuth store
+    // (or reach a real provider with it).
+    if cfg!(test) {
+        panic!(
+            "OAuth tests must supply a disposable MODELWARDEN_OAUTH_STORE_DIR \
+             (OAuthStoreOverride) or an explicit store path"
+        );
+    }
+    mw_core::config_paths::config_dir()
+        .map(|dir| dir.join("oauth"))
+        .ok_or_else(|| "no platform config directory found for OpenAI OAuth credentials".into())
+}
+
+pub async fn prepare_openai_oauth_login(
+    config: OpenAiOAuthLoginConfig,
+) -> Result<OpenAiOAuthLoginSession, String> {
+    let credential_ref = config.credential_ref.trim().to_string();
+    validate_credential_ref(&credential_ref)?;
+
+    let client_id = config.client_id.trim().to_string();
+    if client_id.is_empty() {
+        return Err("OpenAI OAuth client_id must not be empty".into());
+    }
+
+    let client_secret = config.client_secret.and_then(|secret| {
+        let secret = secret.trim().to_string();
+        (!secret.is_empty()).then_some(secret)
+    });
+    let scopes = config
+        .scopes
+        .into_iter()
+        .map(|scope| scope.trim().to_string())
+        .filter(|scope| !scope.is_empty())
+        .collect::<Vec<_>>();
+
+    let authorize_url = reqwest::Url::parse(config.authorize_url.trim())
+        .map_err(|error| format!("invalid OpenAI OAuth authorize URL: {error}"))?;
+    let token_url = reqwest::Url::parse(config.token_url.trim())
+        .map_err(|error| format!("invalid OpenAI OAuth token URL: {error}"))?;
+    if !matches!(authorize_url.scheme(), "http" | "https") {
+        return Err("OpenAI OAuth authorize URL must use http or https".into());
+    }
+    if !matches!(token_url.scheme(), "http" | "https") {
+        return Err("OpenAI OAuth token URL must use http or https".into());
+    }
+
+    // Resolve once: an environment/store-path change during browser consent
+    // must not redirect the eventual write to a different credential.
+    let credential_path = if let Some(store_dir) = &config.store_dir {
+        openai_oauth_credential_path_in_dir(store_dir, &credential_ref)?
+    } else {
+        openai_oauth_credential_path(&credential_ref)?
+    };
+    let credential_slot = refresh_slot(&credential_path);
+    let credential_generation = {
+        let state = credential_slot.state.lock().await;
+        if config.use_chatgpt_defaults
+            && !config.force_overwrite
+            && credential_exists_at_path(&credential_path).await?
+        {
+            return Err(
+                "OpenAI OAuth credential already exists; explicit overwrite is required".into(),
+            );
+        }
+        state.generation.clone()
+    };
+
+    let bind_addr = if config.use_chatgpt_defaults && config.callback_port.is_none() {
+        format!("{CHATGPT_CALLBACK_HOST}:{CHATGPT_CALLBACK_PORT}")
+    } else {
+        format!("127.0.0.1:{}", config.callback_port.unwrap_or(0))
+    };
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(listener) => listener,
+        Err(error)
+            if config.use_chatgpt_defaults && error.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            return Err(format!(
+                "OpenAI ChatGPT OAuth needs http://{CHATGPT_CALLBACK_HOST}:{CHATGPT_CALLBACK_PORT}{CHATGPT_CALLBACK_PATH}; port {CHATGPT_CALLBACK_PORT} is already in use"
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to bind OpenAI OAuth callback listener: {error}"
+            ));
+        }
+    };
+    let callback_port = listener
+        .local_addr()
+        .map_err(|error| format!("failed to read OpenAI OAuth callback address: {error}"))?
+        .port();
+    let redirect_uri = if config.use_chatgpt_defaults {
+        format!("http://{CHATGPT_CALLBACK_HOST}:{callback_port}{CHATGPT_CALLBACK_PATH}")
+    } else {
+        format!("http://127.0.0.1:{callback_port}{DEFAULT_CALLBACK_PATH}")
+    };
+    let state = random_oauth_token();
+    let code_verifier = random_pkce_verifier();
+    let code_challenge = pkce_s256_challenge(&code_verifier);
+
+    let mut authorization_url = authorize_url;
+    {
+        let mut pairs = authorization_url.query_pairs_mut();
+        pairs
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        if !scopes.is_empty() {
+            pairs.append_pair("scope", &scopes.join(" "));
+        }
+        if config.use_chatgpt_defaults {
+            pairs.append_pair("codex_cli_simplified_flow", "true");
+            pairs.append_pair("id_token_add_organizations", "true");
+            pairs.append_pair("originator", CHATGPT_OAUTH_ORIGINATOR);
+        }
+    }
+
+    Ok(OpenAiOAuthLoginSession {
+        client_id,
+        client_secret,
+        token_url: token_url.to_string(),
+        scopes,
+        credential_path,
+        credential_slot,
+        credential_generation,
+        timeout_secs: config.timeout_secs.clamp(5, 3600),
+        redirect_uri,
+        state,
+        code_verifier,
+        authorization_url: authorization_url.to_string(),
+        listener,
+    })
+}
+
+impl OpenAiOAuthLoginSession {
+    pub fn authorization_url(&self) -> &str {
+        &self.authorization_url
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    pub async fn complete(self, client: reqwest::Client) -> Result<OpenAiOAuthLoginResult, String> {
+        self.complete_with_commit_authorization(client, || async { Ok(()) })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Recheck a detached caller's authority after browser consent. The returned
+    /// permit is held through token exchange and durable credential publication.
+    /// Acquire any configuration writer in `authorize`, before the OAuth slot,
+    /// matching the dashboard's writer-to-slot credential deletion order.
+    pub async fn complete_with_commit_authorization<F, Fut, P>(
+        self,
+        client: reqwest::Client,
+        authorize: F,
+    ) -> Result<OpenAiOAuthLoginResult, OpenAiOAuthLoginError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<P, String>> + Send,
+        P: Send + 'static,
+    {
+        self.complete_with_callbacks(client, authorize, |message| {
+            tracing::error!(reason = message, "OpenAI OAuth login failed");
+        })
+        .await
+    }
+
+    /// Report each terminal fault through the caller's authoritative sink.
+    /// The reporter moves into the admitted transaction, so cancellation of
+    /// its waiter cannot lose a failure or require a second downstream report.
+    pub async fn complete_with_callbacks<F, Fut, P, R>(
+        self,
+        client: reqwest::Client,
+        authorize: F,
+        report_failure: R,
+    ) -> Result<OpenAiOAuthLoginResult, OpenAiOAuthLoginError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<P, String>> + Send,
+        P: Send + 'static,
+        R: Fn(&str) + Send + Sync + 'static,
+    {
+        let report_failure = Arc::new(report_failure);
+        let code = self
+            .receive_authorization_code()
+            .await
+            .inspect_err(|error| {
+                if let OpenAiOAuthLoginError::Failed(message) = error {
+                    report_failure(message);
+                }
+            })?;
+        let authorization = authorize()
+            .await
+            .map_err(OpenAiOAuthLoginError::AuthorizationRejected)?;
+        let state = self.credential_slot.state.clone().lock_owned().await;
+        // No token request and no save for a stale browser authorization. The
+        // guard stays held through exchange/save, so the check cannot race a
+        // refresh, replacement, or deletion in this process.
+        if !Arc::ptr_eq(&state.generation, &self.credential_generation) {
+            return Err(OpenAiOAuthLoginError::AuthorizationRejected(
+                "OpenAI OAuth credential changed while login was pending; start login again".into(),
+            ));
+        }
+        let transaction_reporter = report_failure.clone();
+        spawn_oauth_transaction(async move {
+            let _authorization = authorization;
+            let _slot = self.credential_slot;
+            let mut state = state;
+            let result: Result<OpenAiOAuthLoginResult, String> = async {
+                let credential = exchange_openai_oauth_code(
+                    &client,
+                    OAuthCodeExchangeRequest {
+                        token_url: &self.token_url,
+                        client_id: &self.client_id,
+                        client_secret: self.client_secret.as_deref(),
+                        redirect_uri: &self.redirect_uri,
+                        code_verifier: &self.code_verifier,
+                        code: &code,
+                        scopes: &self.scopes,
+                    },
+                )
+                .await?;
+                save_openai_oauth_credential_with_reporting(
+                    &self.credential_path,
+                    &credential,
+                    false,
+                )
+                .await?;
+                state.committed();
+                Ok(OpenAiOAuthLoginResult {
+                    credential_path: self.credential_path,
+                    credential,
+                })
+            }
+            .await;
+            result.map_err(|message| {
+                transaction_reporter(&message);
+                OpenAiOAuthLoginError::Failed(message)
+            })
+        })
+        .await
+        .map_err(|_| {
+            let message = "OpenAI OAuth login transaction could not complete";
+            report_failure(message);
+            OpenAiOAuthLoginError::Failed(message.to_string())
+        })?
+    }
+
+    async fn receive_authorization_code(&self) -> Result<String, OpenAiOAuthLoginError> {
+        use OpenAiOAuthLoginError::{AuthorizationRejected, Failed};
+
+        let timeout = Duration::from_secs(self.timeout_secs);
+        let accepted = tokio::time::timeout(timeout, self.listener.accept())
+            .await
+            .map_err(|_| {
+                AuthorizationRejected("timed out waiting for OpenAI OAuth callback".into())
+            })?
+            .map_err(|_| Failed("failed to accept OpenAI OAuth callback".into()))?;
+        let (mut stream, _addr) = accepted;
+        let mut buffer = vec![0_u8; 8192];
+        let read = tokio::time::timeout(timeout, stream.read(&mut buffer))
+            .await
+            .map_err(|_| AuthorizationRejected("timed out reading OpenAI OAuth callback".into()))?
+            .map_err(|_| Failed("failed to read OpenAI OAuth callback".into()))?;
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let callback = parse_callback_request(&request).map_err(AuthorizationRejected)?;
+        if callback.state != self.state {
+            let body = "ModelWarden OpenAI OAuth state mismatch. You can close this tab.";
+            write_callback_response(&mut stream, 400, body)
+                .await
+                .map_err(Failed)?;
+            Err(AuthorizationRejected(
+                "OpenAI OAuth callback state mismatch".into(),
+            ))
+        } else if let Some(error) = callback.error {
+            let body = "ModelWarden OpenAI OAuth failed. You can close this tab.";
+            write_callback_response(&mut stream, 400, body)
+                .await
+                .map_err(Failed)?;
+            let code = safe_oauth_error_code(&error);
+            let message = format!("OpenAI OAuth authorization failed: {code}");
+            Err(if code == "access_denied" {
+                AuthorizationRejected(message)
+            } else {
+                Failed(message)
+            })
+        } else if let Some(code) = callback.code.filter(|code| !code.trim().is_empty()) {
+            let body = "ModelWarden received the authorization code. Return to ModelWarden to check the connection status.";
+            write_callback_response(&mut stream, 200, body)
+                .await
+                .map_err(Failed)?;
+            Ok(code)
+        } else {
+            let body = "ModelWarden OpenAI OAuth callback did not include a code.";
+            write_callback_response(&mut stream, 400, body)
+                .await
+                .map_err(Failed)?;
+            Err(AuthorizationRejected(
+                "OpenAI OAuth callback did not include a code".into(),
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OAuthCodeExchangeRequest<'a> {
+    token_url: &'a str,
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    redirect_uri: &'a str,
+    code_verifier: &'a str,
+    code: &'a str,
+    scopes: &'a [String],
+}
+
+impl std::fmt::Debug for OAuthCodeExchangeRequest<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OAuthCodeExchangeRequest([REDACTED])")
+    }
+}
+
+struct OAuthTokenHttpResponse {
+    status: reqwest::StatusCode,
+    body: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for OAuthTokenHttpResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthTokenHttpResponse")
+            .field("status", &self.status)
+            .field("body", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+struct OAuthTokenHttpError {
+    status: Option<reqwest::StatusCode>,
+    message: &'static str,
+}
+
+impl std::fmt::Display for OAuthTokenHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)?;
+        if let Some(status) = self.status {
+            write!(formatter, " (HTTP {})", status.as_u16())?;
+        }
+        Ok(())
+    }
+}
+
+async fn oauth_token_http_response(
+    request: reqwest::RequestBuilder,
+    deadline: Duration,
+) -> Result<OAuthTokenHttpResponse, OAuthTokenHttpError> {
+    let mut status = None;
+    // One deadline includes headers and every body chunk. This is an outer
+    // bound; a shorter deadline configured on the supplied client still wins.
+    let result = tokio::time::timeout(deadline, async {
+        let mut response = request.send().await.map_err(|_| "request failed")?;
+        let response_status = response.status();
+        status = Some(response_status);
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_OAUTH_CREDENTIAL_BYTES as u64)
+        {
+            return Err("response exceeds the size limit");
+        }
+        let mut body = zeroize::Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(|_| "response read failed")? {
+            if chunk.len() > MAX_OAUTH_CREDENTIAL_BYTES.saturating_sub(body.len()) {
+                return Err("response exceeds the size limit");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(OAuthTokenHttpResponse {
+            status: response_status,
+            body,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(message)) => Err(OAuthTokenHttpError { status, message }),
+        Err(_) => Err(OAuthTokenHttpError {
+            status,
+            message: "request timed out",
+        }),
+    }
+}
+
+fn safe_oauth_error_code(value: &str) -> &'static str {
+    // Never reflect arbitrary provider/callback text: it can contain a token
+    // or other credential even when it is placed in the protocol's error key.
+    match value.trim() {
+        "invalid_request" => "invalid_request",
+        "invalid_client" => "invalid_client",
+        "invalid_grant" => "invalid_grant",
+        "unauthorized_client" => "unauthorized_client",
+        "unsupported_grant_type" => "unsupported_grant_type",
+        "unsupported_response_type" => "unsupported_response_type",
+        "invalid_scope" => "invalid_scope",
+        "access_denied" => "access_denied",
+        "server_error" => "server_error",
+        "temporarily_unavailable" => "temporarily_unavailable",
+        _ => "oauth_error",
+    }
+}
+
+fn oauth_http_requires_reauth(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 401 | 403)
+}
+
+async fn exchange_openai_oauth_code(
+    client: &reqwest::Client,
+    exchange: OAuthCodeExchangeRequest<'_>,
+) -> Result<OpenAiOAuthCredential, String> {
+    let mut form = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), exchange.code.to_string()),
+        (
+            "redirect_uri".to_string(),
+            exchange.redirect_uri.to_string(),
+        ),
+        ("client_id".to_string(), exchange.client_id.to_string()),
+        (
+            "code_verifier".to_string(),
+            exchange.code_verifier.to_string(),
+        ),
+    ];
+    if let Some(secret) = exchange.client_secret
+        && !secret.trim().is_empty()
+    {
+        form.push(("client_secret".to_string(), secret.to_string()));
+    }
+
+    let response = oauth_token_http_response(
+        client.post(exchange.token_url).form(&form),
+        OAUTH_TOKEN_HTTP_TIMEOUT,
+    )
+    .await
+    .map_err(|error| format!("OpenAI OAuth token exchange failed: {error}"))?;
+    let status = response.status;
+    if !status.is_success() {
+        return Err(format!("OpenAI OAuth token exchange returned {status}"));
+    }
+    let token: OAuthTokenResponse = serde_json::from_slice(&response.body)
+        .map_err(|_| "failed to parse OpenAI OAuth token response: invalid document".to_string())?;
+    if token.access_token.trim().is_empty() {
+        return Err("OpenAI OAuth token response did not include access_token".into());
+    }
+    let now = current_unix_time();
+    let expires_at = token
+        .expires_at
+        .or_else(|| token.expires_in.map(|seconds| now.saturating_add(seconds)));
+    let response_scopes = token
+        .scope
+        .as_deref()
+        .map(split_scopes)
+        .unwrap_or_else(|| exchange.scopes.to_vec());
+
+    let mut info = extract_chatgpt_account_info(&token.access_token);
+    info.remove_secret_matches(&[
+        exchange.code,
+        exchange.code_verifier,
+        exchange.client_secret.unwrap_or_default(),
+        &token.access_token,
+        token.refresh_token.as_deref().unwrap_or_default(),
+    ]);
+
+    Ok(OpenAiOAuthCredential {
+        access_token: token.access_token,
+        refresh_token: token.refresh_token.unwrap_or_default(),
+        token_url: exchange.token_url.to_string(),
+        client_id: exchange.client_id.to_string(),
+        client_secret: exchange.client_secret.unwrap_or_default().to_string(),
+        expires_at,
+        refreshed_at: Some(now),
+        token_type: token.token_type.unwrap_or_else(|| "Bearer".into()),
+        scopes: response_scopes,
+        account_label: info.account_label,
+        workspace_id: info.workspace_id,
+        plan_type: info.plan_type,
+        account_email: info.account_email,
+        account_is_fedramp: info.account_is_fedramp,
+    })
+}
+
+async fn refresh_openai_oauth_credential(
+    client: &reqwest::Client,
+    credential_ref: &str,
+    current: &OpenAiOAuthCredential,
+) -> Result<OpenAiOAuthCredential, OpenAiOAuthRefreshError> {
+    if current.refresh_token.trim().is_empty() {
+        let msg = format!(
+            "OpenAI OAuth credential '{credential_ref}' is missing refresh_token; run auth openai login again"
+        );
+        tracing::error!(
+            credential_ref,
+            "OpenAI OAuth refresh failed: missing refresh_token"
+        );
+        return Err(OpenAiOAuthRefreshError::reauth(msg));
+    }
+    if current.token_url.trim().is_empty() {
+        let msg = format!(
+            "OpenAI OAuth credential '{credential_ref}' is missing token_url; run auth openai login again"
+        );
+        tracing::error!(
+            credential_ref,
+            "OpenAI OAuth refresh failed: missing token_url"
+        );
+        return Err(OpenAiOAuthRefreshError::reauth(msg));
+    }
+    if current.client_id.trim().is_empty() {
+        let msg = format!(
+            "OpenAI OAuth credential '{credential_ref}' is missing client_id; run auth openai login again"
+        );
+        tracing::error!(
+            credential_ref,
+            "OpenAI OAuth refresh failed: missing client_id"
+        );
+        return Err(OpenAiOAuthRefreshError::reauth(msg));
+    }
+
+    let mut form = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), current.refresh_token.clone()),
+        ("client_id".to_string(), current.client_id.clone()),
+    ];
+    if !current.client_secret.trim().is_empty() {
+        form.push(("client_secret".to_string(), current.client_secret.clone()));
+    }
+
+    let response = oauth_token_http_response(
+        client.post(&current.token_url).form(&form),
+        OAUTH_TOKEN_HTTP_TIMEOUT,
+    )
+    .await
+    .map_err(|error| {
+        let msg = format!("OpenAI OAuth token refresh failed: {error}");
+        if error.status.is_some_and(oauth_http_requires_reauth) {
+            tracing::error!(credential_ref, reason = error.message, status = ?error.status, "OpenAI OAuth refresh requires re-authentication");
+            OpenAiOAuthRefreshError::reauth(msg)
+        } else {
+            tracing::warn!(credential_ref, reason = error.message, "OpenAI OAuth refresh request failed");
+            OpenAiOAuthRefreshError::transient(msg)
+        }
+    })?;
+    let status = response.status;
+    if !status.is_success() {
+        let error_code = serde_json::from_slice::<OAuthErrorResponse>(&response.body)
+            .ok()
+            .map(|response| safe_oauth_error_code(&response.error))
+            .unwrap_or("oauth_error");
+        let msg = format!(
+            "OpenAI OAuth refresh was rejected ({error_code}, HTTP {})",
+            status.as_u16()
+        );
+        if oauth_http_requires_reauth(status)
+            || matches!(
+                error_code,
+                "invalid_grant" | "invalid_client" | "unauthorized_client"
+            )
+        {
+            tracing::error!(credential_ref, %status, error_code, "OpenAI OAuth refresh requires re-authentication");
+            return Err(OpenAiOAuthRefreshError::reauth(msg));
+        }
+        tracing::warn!(credential_ref, %status, error_code, "OpenAI OAuth refresh transient HTTP error");
+        return Err(OpenAiOAuthRefreshError::transient(msg));
+    }
+    let token: OAuthTokenResponse = serde_json::from_slice(&response.body).map_err(|_| {
+        tracing::warn!(credential_ref, "OpenAI OAuth refresh response was invalid");
+        OpenAiOAuthRefreshError::transient(
+            "failed to parse OpenAI OAuth refresh response: invalid document",
+        )
+    })?;
+    if token.access_token.trim().is_empty() {
+        let msg = "OpenAI OAuth refresh response did not include access_token";
+        tracing::warn!(
+            credential_ref,
+            "OpenAI OAuth refresh response missing access_token"
+        );
+        return Err(OpenAiOAuthRefreshError::transient(msg));
+    }
+
+    let now = current_unix_time();
+    let expires_at = token
+        .expires_at
+        .or_else(|| token.expires_in.map(|seconds| now.saturating_add(seconds)));
+    let scopes = token
+        .scope
+        .as_deref()
+        .map(split_scopes)
+        .unwrap_or_else(|| current.scopes.clone());
+
+    let mut info = extract_chatgpt_account_info(&token.access_token);
+    info.account_label = prefer_new_or_current(info.account_label, &current.account_label);
+    info.workspace_id = prefer_new_or_current(info.workspace_id, &current.workspace_id);
+    info.plan_type = prefer_new_or_current(info.plan_type, &current.plan_type);
+    info.account_email = prefer_new_or_current(info.account_email, &current.account_email);
+    info.remove_secret_matches(&[
+        &current.access_token,
+        &current.refresh_token,
+        &current.client_secret,
+        &token.access_token,
+        token.refresh_token.as_deref().unwrap_or_default(),
+    ]);
+
+    let credential = OpenAiOAuthCredential {
+        access_token: token.access_token,
+        refresh_token: token
+            .refresh_token
+            .unwrap_or_else(|| current.refresh_token.clone()),
+        token_url: current.token_url.clone(),
+        client_id: current.client_id.clone(),
+        client_secret: current.client_secret.clone(),
+        expires_at,
+        refreshed_at: Some(now),
+        token_type: token
+            .token_type
+            .unwrap_or_else(|| current.token_type.clone()),
+        scopes,
+        account_label: info.account_label,
+        workspace_id: info.workspace_id,
+        plan_type: info.plan_type,
+        account_email: info.account_email,
+        account_is_fedramp: info.account_is_fedramp || current.account_is_fedramp,
+    };
+
+    tracing::info!(
+        credential_ref = credential_ref,
+        expires_at = credential.expires_at,
+        "OpenAI OAuth credential refreshed successfully",
+    );
+
+    Ok(credential)
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct OAuthErrorResponse {
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Default, Deserialize)]
+struct ChatGPTJwtPayload {
+    email: Option<String>,
+    #[serde(rename = "https://api.openai.com/profile")]
+    profile: Option<ChatGptProfile>,
+    #[serde(rename = "https://api.openai.com/auth")]
+    auth: Option<ChatGptAuthClaims>,
+}
+
+#[derive(Default, Deserialize)]
+struct ChatGptProfile {
+    email: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ChatGptAuthClaims {
+    #[serde(default)]
+    chatgpt_account_id: String,
+    #[serde(default)]
+    chatgpt_plan_type: String,
+    #[serde(default)]
+    chatgpt_user_id: String,
+    #[serde(default)]
+    chatgpt_account_is_fedramp: bool,
+}
+
+#[derive(Default)]
+pub struct ChatGptAccountInfo {
+    pub workspace_id: String,
+    pub account_label: String,
+    pub plan_type: String,
+    pub account_email: String,
+    pub account_is_fedramp: bool,
+}
+
+impl ChatGptAccountInfo {
+    fn remove_secret_matches(&mut self, secrets: &[&str]) {
+        for value in [
+            &mut self.workspace_id,
+            &mut self.account_label,
+            &mut self.plan_type,
+            &mut self.account_email,
+        ] {
+            if secrets
+                .iter()
+                .any(|secret| !secret.is_empty() && value.contains(*secret))
+            {
+                value.clear();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ChatGptAccountInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ChatGptAccountInfo([REDACTED])")
+    }
+}
+
+pub fn extract_chatgpt_account_info(token: &str) -> ChatGptAccountInfo {
+    let payload: ChatGPTJwtPayload = match parse_jwt_payload(token) {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::debug!("failed to parse ChatGPT OAuth access_token JWT payload");
+            return ChatGptAccountInfo::default();
+        }
+    };
+
+    let email = payload
+        .email
+        .or_else(|| payload.profile.as_ref().and_then(|p| p.email.clone()))
+        .and_then(|email| trimmed_non_empty(&email));
+    let auth = payload.auth.as_ref();
+    let account_id = auth
+        .and_then(|claims| trimmed_non_empty(&claims.chatgpt_account_id))
+        .unwrap_or_default();
+    let plan_type = auth
+        .and_then(|claims| trimmed_non_empty(&claims.chatgpt_plan_type))
+        .unwrap_or_default();
+    let user_id = auth
+        .and_then(|claims| trimmed_non_empty(&claims.chatgpt_user_id))
+        .unwrap_or_default();
+
+    ChatGptAccountInfo {
+        account_label: email.clone().unwrap_or(user_id),
+        workspace_id: account_id,
+        plan_type,
+        account_email: email.unwrap_or_default(),
+        account_is_fedramp: auth
+            .map(|claims| claims.chatgpt_account_is_fedramp)
+            .unwrap_or(false),
+    }
+}
+
+fn parse_jwt_payload<T: serde::de::DeserializeOwned>(jwt: &str) -> Result<T, String> {
+    let segments: Vec<&str> = jwt.split('.').collect();
+    if segments.len() < 3 {
+        return Err("JWT must have at least 3 dot-separated segments".into());
+    }
+    let payload_b64 = segments[1];
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .map_err(|e| format!("JWT payload base64 decode failed: {e}"))?;
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("JWT payload JSON parse failed: {e}"))
+}
+
+struct CallbackRequest {
+    code: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+impl std::fmt::Debug for CallbackRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CallbackRequest([REDACTED])")
+    }
+}
+
+fn parse_callback_request(request: &str) -> Result<CallbackRequest, String> {
+    let first_line = request
+        .lines()
+        .next()
+        .ok_or_else(|| "OpenAI OAuth callback request was empty".to_string())?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    if method != "GET" {
+        return Err("OpenAI OAuth callback must use GET".into());
+    }
+    let url = reqwest::Url::parse(&format!("http://127.0.0.1{target}"))
+        .map_err(|_| "failed to parse OpenAI OAuth callback URL".to_string())?;
+    if !matches!(url.path(), DEFAULT_CALLBACK_PATH | CHATGPT_CALLBACK_PATH) {
+        return Err("OpenAI OAuth callback path mismatch".into());
+    }
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "code" => code = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            "error" => error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(CallbackRequest {
+        code,
+        state: state.ok_or_else(|| "OpenAI OAuth callback did not include state".to_string())?,
+        error,
+    })
+}
+
+async fn write_callback_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+) -> Result<(), String> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        _ => "OK",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|_| "failed to write OpenAI OAuth callback response".to_string())
+}
+
+fn split_scopes(scope: &str) -> Vec<String> {
+    scope
+        .split_whitespace()
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn random_oauth_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn random_pkce_verifier() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64_url_no_pad(&digest)
+}
+
+fn base64_url_no_pad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(b2 & 0b0011_1111) as usize] as char);
+        }
+    }
+    out
+}
+
+fn current_unix_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        Form, Json, Router,
+        extract::{Query, State},
+        http::StatusCode,
+        response::{IntoResponse, Redirect},
+        routing::{get, post},
+    };
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn fake_jwt(payload: serde_json::Value) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_string(&payload).unwrap().as_bytes());
+        format!("{header}.{payload_encoded}.fakesignature")
+    }
+
+    fn fake_padded_jwt(payload: serde_json::Value) -> String {
+        let header =
+            base64::engine::general_purpose::URL_SAFE.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload_encoded = base64::engine::general_purpose::URL_SAFE
+            .encode(serde_json::to_string(&payload).unwrap().as_bytes());
+        format!("{header}.{payload_encoded}.fakesignature")
+    }
+
+    #[tokio::test]
+    async fn uncertain_or_completed_oauth_delete_invalidates_cached_generation() {
+        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = directory.path().join("credential.json");
+        let slot = refresh_slot(&path);
+        let previous_generation = slot.state.lock().await.generation.clone();
+        let observed = OAuthCredentialGeneration {
+            slot: slot.clone(),
+            generation: previous_generation,
+            actual_path: path.clone(),
+        };
+        assert!(!observed.is_superseded());
+
+        let mut state = slot.state.lock().await;
+        assert!(!invalidate_oauth_state_after_delete_error(
+            &mut state,
+            mw_core::sensitive_file::ProtectedRemoveState::NotRemoved,
+        ));
+        drop(state);
+        assert!(!observed.is_superseded());
+
+        let mut state = slot.state.lock().await;
+        assert!(invalidate_oauth_state_after_delete_error(
+            &mut state,
+            mw_core::sensitive_file::ProtectedRemoveState::Removed,
+        ));
+        let current_generation = state.generation.clone();
+        drop(state);
+        assert!(observed.is_superseded());
+
+        let observed_after_removed = OAuthCredentialGeneration {
+            slot: slot.clone(),
+            generation: current_generation,
+            actual_path: path.clone(),
+        };
+        assert!(!observed_after_removed.is_superseded());
+
+        let mut state = slot.state.lock().await;
+        assert!(invalidate_oauth_state_after_delete_error(
+            &mut state,
+            mw_core::sensitive_file::ProtectedRemoveState::Unknown,
+        ));
+        drop(state);
+
+        assert!(observed_after_removed.is_superseded());
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_from_valid_jwt() {
+        let jwt = fake_jwt(json!({
+            "email": " user@example.com ",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": " org_123 ",
+                "chatgpt_plan_type": " pro ",
+                "chatgpt_user_id": "user_456",
+                "chatgpt_account_is_fedramp": true
+            }
+        }));
+        let info = extract_chatgpt_account_info(&jwt);
+        assert_eq!(info.workspace_id, "org_123");
+        assert_eq!(info.account_label, "user@example.com");
+        assert_eq!(info.plan_type, "pro");
+        assert_eq!(info.account_email, "user@example.com");
+        assert!(info.account_is_fedramp);
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_accepts_padded_jwt_payload() {
+        let jwt = fake_padded_jwt(json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "org_padded",
+                "chatgpt_plan_type": "team"
+            }
+        }));
+
+        let info = extract_chatgpt_account_info(&jwt);
+
+        assert_eq!(info.workspace_id, "org_padded");
+        assert_eq!(info.plan_type, "team");
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_with_email_via_profile() {
+        let jwt = fake_jwt(json!({
+            "https://api.openai.com/profile": {
+                "email": "profile@example.com"
+            },
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct_789"
+            }
+        }));
+        let info = extract_chatgpt_account_info(&jwt);
+        assert_eq!(info.account_email, "profile@example.com");
+        assert_eq!(info.account_label, "profile@example.com");
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_without_auth_returns_defaults() {
+        let jwt = fake_jwt(json!({
+            "email": "user@example.com"
+        }));
+        let info = extract_chatgpt_account_info(&jwt);
+        assert_eq!(info.workspace_id, "");
+        assert_eq!(info.plan_type, "");
+        assert!(!info.account_is_fedramp);
+        assert_eq!(info.account_email, "user@example.com");
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_without_email_falls_back_to_user_id() {
+        let jwt = fake_jwt(json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "org_123",
+                "chatgpt_user_id": "user_456"
+            }
+        }));
+        let info = extract_chatgpt_account_info(&jwt);
+        assert_eq!(info.account_label, "user_456");
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_non_jwt_returns_defaults() {
+        let info = extract_chatgpt_account_info("not-a-jwt");
+        assert_eq!(info.workspace_id, "");
+        assert_eq!(info.plan_type, "");
+        assert!(!info.account_is_fedramp);
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_one_segment_returns_defaults() {
+        let info = extract_chatgpt_account_info("only-one");
+        assert_eq!(info.workspace_id, "");
+    }
+
+    #[test]
+    fn extract_chatgpt_account_info_invalid_base64_returns_defaults() {
+        let jwt = "header.!!!not-valid-base64!!!.signature";
+        let info = extract_chatgpt_account_info(jwt);
+        assert_eq!(info.workspace_id, "");
+    }
+
+    #[test]
+    fn credential_backward_compat_without_new_fields() {
+        let old_json = json!({
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "token_url": "http://example.com/token",
+            "client_id": "cid",
+            "client_secret": "",
+            "expires_at": 4102444800_i64,
+            "token_type": "Bearer",
+            "scopes": ["openid"],
+            "account_label": "old-label",
+            "workspace_id": "old-ws"
+        });
+        let credential: OpenAiOAuthCredential =
+            serde_json::from_value(old_json).expect("old format should deserialize");
+        assert_eq!(credential.plan_type, "");
+        assert_eq!(credential.account_email, "");
+        assert!(!credential.account_is_fedramp);
+        assert_eq!(credential.account_label, "old-label");
+        assert_eq!(credential.workspace_id, "old-ws");
+    }
+
+    #[test]
+    fn credential_serialization_omits_false_fedramp_and_debug_redacts_email() {
+        let credential = OpenAiOAuthCredential {
+            access_token: "access-token".into(),
+            refresh_token: "refresh-token".into(),
+            token_url: "http://example.com/TOKEN_URL_CANARY".into(),
+            client_id: "client-id".into(),
+            client_secret: "client-secret".into(),
+            expires_at: Some(4_102_444_800),
+            refreshed_at: None,
+            token_type: "Bearer".into(),
+            scopes: vec!["openid".into()],
+            account_label: "Jane Doe".into(),
+            workspace_id: "org_123".into(),
+            plan_type: "pro".into(),
+            account_email: "jane@example.com".into(),
+            account_is_fedramp: false,
+        };
+
+        let json = serde_json::to_value(&credential).unwrap();
+        assert!(json.get("account_is_fedramp").is_none());
+
+        let debug = format!("{credential:?}");
+        assert!(debug.contains("account_email: \"<redacted>\""));
+        assert!(!debug.contains("jane@example.com"));
+        for secret in [
+            "access-token",
+            "refresh-token",
+            "client-secret",
+            "TOKEN_URL_CANARY",
+        ] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_login_debug_never_contains_secret_nonce_or_pkce_material() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config = OpenAiOAuthLoginConfig {
+            credential_ref: "synthetic-debug".into(),
+            client_id: "synthetic-client".into(),
+            client_secret: Some("CLIENT_SECRET_CANARY".into()),
+            authorize_url: "http://127.0.0.1/URL_SECRET_CANARY".into(),
+            token_url: "http://127.0.0.1/TOKEN_URL_CANARY".into(),
+            scopes: vec!["openid".into()],
+            callback_port: Some(0),
+            timeout_secs: 1,
+            store_dir: Some(dir.path().to_owned()),
+            use_chatgpt_defaults: false,
+            force_overwrite: false,
+        };
+        let configuration_debug = format!("{config:?}");
+        let session = prepare_openai_oauth_login(config).await.unwrap();
+        let session_debug = format!("{session:?}");
+        for secret in [
+            "CLIENT_SECRET_CANARY",
+            "URL_SECRET_CANARY",
+            "TOKEN_URL_CANARY",
+            &session.state,
+            &session.code_verifier,
+        ] {
+            assert!(!configuration_debug.contains(secret));
+            assert!(!session_debug.contains(secret));
+        }
+        let exchange = OAuthCodeExchangeRequest {
+            token_url: &session.token_url,
+            client_id: &session.client_id,
+            client_secret: session.client_secret.as_deref(),
+            redirect_uri: &session.redirect_uri,
+            code_verifier: &session.code_verifier,
+            code: "AUTHORIZATION_CODE_CANARY",
+            scopes: &session.scopes,
+        };
+        let debug = format!("{exchange:?}");
+        for secret in [
+            "AUTHORIZATION_CODE_CANARY",
+            "CLIENT_SECRET_CANARY",
+            &session.code_verifier,
+        ] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    async fn spawn_provider(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn oauth_test_credential(access_token: &str) -> OpenAiOAuthCredential {
+        OpenAiOAuthCredential {
+            access_token: access_token.into(),
+            refresh_token: "refresh-token".into(),
+            token_url: "http://127.0.0.1/token".into(),
+            client_id: "client-id".into(),
+            client_secret: String::new(),
+            expires_at: Some(4_102_444_800),
+            refreshed_at: None,
+            token_type: "Bearer".into(),
+            scopes: vec!["codex".into()],
+            account_label: "Test Account".into(),
+            workspace_id: "workspace".into(),
+            plan_type: "pro".into(),
+            account_email: "test@example.com".into(),
+            account_is_fedramp: false,
+        }
+    }
+
+    #[test]
+    fn credential_ref_rejects_path_traversal() {
+        for value in [
+            "",
+            ".",
+            "..",
+            "../openai",
+            "openai/key",
+            "openai\\key",
+            "bad ref",
+        ] {
+            assert!(
+                validate_credential_ref(value).is_err(),
+                "{value:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_ref_accepts_safe_names() {
+        for value in ["default", "chatgpt-work", "openai_1", "account.v1"] {
+            validate_credential_ref(value).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_ref_listing_reads_saved_json_files() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let openai_dir = dir.path().join("openai");
+        mw_core::sensitive_file::create_private_directory(&openai_dir).unwrap();
+        tokio::fs::write(openai_dir.join("chatgpt.json"), "{}")
+            .await
+            .unwrap();
+        tokio::fs::write(openai_dir.join("work.json"), "{}")
+            .await
+            .unwrap();
+        tokio::fs::write(openai_dir.join("notes.txt"), "")
+            .await
+            .unwrap();
+
+        let refs = list_openai_oauth_credential_refs_in_dir(dir.path())
+            .await
+            .unwrap();
+
+        assert_eq!(refs, ["chatgpt", "work"]);
+    }
+
+    #[tokio::test]
+    async fn credential_delete_is_idempotent_and_removes_local_file() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        mw_core::sensitive_file::write_sensitive_file_async(&path, b"{}")
+            .await
+            .unwrap();
+
+        assert!(delete_openai_oauth_credential_at_path(&path).await.unwrap());
+        assert!(!path.exists());
+        assert!(!delete_openai_oauth_credential_at_path(&path).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_delete_rejects_unsafe_file_and_symlink_without_removing_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let permissive = dir.path().join("permissive.json");
+        tokio::fs::write(&permissive, b"credential").await.unwrap();
+        tokio::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+
+        assert!(
+            delete_openai_oauth_credential_at_path(&permissive)
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&permissive).await.unwrap(), b"credential");
+
+        let target = dir.path().join("target.json");
+        mw_core::sensitive_file::write_sensitive_file_async(&target, b"target")
+            .await
+            .unwrap();
+        let alias = dir.path().join("alias.json");
+        symlink(&target, &alias).unwrap();
+
+        assert!(
+            delete_openai_oauth_credential_at_path(&alias)
+                .await
+                .is_err()
+        );
+        assert!(alias.is_symlink());
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"target");
+    }
+
+    #[tokio::test]
+    async fn credential_roundtrip_uses_json_without_exposing_permissions_error() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        let credential = oauth_test_credential("access-token");
+
+        save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap();
+        let loaded = load_openai_oauth_credential_from_path(&path).await.unwrap();
+
+        assert_eq!(loaded, credential);
+        let entries = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [std::ffi::OsString::from("credential.json")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_replace_changes_permissive_file_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        tokio::fs::write(&path, b"old credential").await.unwrap();
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664))
+            .await
+            .unwrap();
+
+        let credential = oauth_test_credential("replacement-access-token");
+        save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_openai_oauth_credential_from_path(&path).await.unwrap(),
+            credential
+        );
+        let entries = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [std::ffi::OsString::from("credential.json")]);
+    }
+
+    #[tokio::test]
+    async fn credential_empty_access_token_does_not_touch_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "modelwarden-oauth-empty-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("credential.json");
+        let credential = oauth_test_credential("  ");
+
+        let error = save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "OpenAI OAuth access_token must not be empty");
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_reads_fail_closed_without_disclosing_document_or_source() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("SOURCE_CANARY.json");
+        let credential = oauth_test_credential("ACCESS_CANARY");
+        save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_openai_oauth_credential_from_path(&path)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "failed to read OpenAI OAuth credential: unavailable or unsafe source"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_openai_oauth_credential_from_path(&path).await.unwrap(),
+            credential
+        );
+        let linked = dir.path().join("linked.json");
+        symlink(&path, &linked).unwrap();
+        assert!(
+            load_openai_oauth_credential_from_path(&linked)
+                .await
+                .is_err()
+        );
+        assert!(
+            load_openai_oauth_credential_from_path(dir.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            load_openai_oauth_credential_from_path(&dir.path().join("missing"))
+                .await
+                .is_err()
+        );
+        let malformed = br#"{"access_token":{"MALFORMED_CANARY":true}}"#;
+        mw_core::sensitive_file::write_sensitive_file_async(&path, malformed)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_openai_oauth_credential_from_path(&path)
+                .await
+                .unwrap_err(),
+            "failed to parse OpenAI OAuth credential: invalid credential document"
+        );
+        mw_core::sensitive_file::write_sensitive_file_async(&path, br#"{"access_token":" "}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_openai_oauth_credential_from_path(&path)
+                .await
+                .unwrap_err(),
+            "OpenAI OAuth access_token must not be empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_document_cap_preserves_prior_bytes_and_prevents_new_files() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("private.json");
+        let prior = oauth_test_credential("original-access");
+        save_openai_oauth_credential_to_path(&path, &prior)
+            .await
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let oversized = oauth_test_credential(&"x".repeat(MAX_OAUTH_CREDENTIAL_BYTES));
+        let rejected = save_openai_oauth_credential_to_path(&path, &oversized)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected, "OpenAI OAuth credential exceeds the size limit");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let absent = dir.path().join("not-created").join("private.json");
+        assert!(
+            save_openai_oauth_credential_to_path(&absent, &oversized)
+                .await
+                .is_err()
+        );
+        assert!(!absent.parent().unwrap().exists());
+        mw_core::sensitive_file::write_sensitive_file_async(
+            &path,
+            &vec![b' '; MAX_OAUTH_CREDENTIAL_BYTES + 1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_openai_oauth_credential_from_path(&path)
+                .await
+                .unwrap_err(),
+            "failed to read OpenAI OAuth credential: unavailable or unsafe source"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsafe_oauth_source_does_not_contact_token_receiver() {
+        use std::sync::Arc;
+        let received = Arc::new(AtomicUsize::new(0));
+        let observed = received.clone();
+        let endpoint = spawn_provider(Router::new().route(
+            "/token",
+            post(move || {
+                let observed = observed.clone();
+                async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"access_token":"new"}))
+                }
+            }),
+        ))
+        .await;
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        let mut credential = oauth_test_credential("old-access");
+        credential.token_url = format!("{endpoint}/token");
+        credential.expires_at = Some(0);
+        save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(not(unix))]
+        mw_core::sensitive_file::write_sensitive_file_async(&path, b"invalid")
+            .await
+            .unwrap();
+        let result = refresh_openai_oauth_credential_at_path_detailed(
+            &reqwest::Client::new(),
+            &path,
+            "synthetic",
+            true,
+            60,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(result.kind, OpenAiOAuthRefreshErrorKind::InvalidCredential);
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        #[cfg(not(unix))]
+        let _ = original;
+    }
+
+    #[tokio::test]
+    async fn credential_rename_failure_cleans_temporary_file() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        mw_core::sensitive_file::create_private_directory(&path).unwrap();
+        let blocker = path.join("blocker");
+        tokio::fs::write(&blocker, b"preserve").await.unwrap();
+
+        let error =
+            save_openai_oauth_credential_to_path(&path, &oauth_test_credential("access-token"))
+                .await
+                .unwrap_err();
+
+        assert!(error.contains("failed to atomically replace OpenAI OAuth credential"));
+        assert_eq!(tokio::fs::read(&blocker).await.unwrap(), b"preserve");
+        let entries = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [std::ffi::OsString::from("credential.json")]);
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+        let challenge = pkce_s256_challenge(verifier);
+
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn callback_request_parses_code_and_state() {
+        let request = "GET /oauth/openai/callback?code=abc123&state=state123 HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+
+        let parsed = parse_callback_request(request).unwrap();
+
+        assert_eq!(parsed.code.as_deref(), Some("abc123"));
+        assert_eq!(parsed.state, "state123");
+        assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn callback_request_parses_chatgpt_default_path() {
+        let request =
+            "GET /auth/callback?code=abc123&state=state123 HTTP/1.1\r\nhost: localhost\r\n\r\n";
+
+        let parsed = parse_callback_request(request).unwrap();
+
+        assert_eq!(parsed.code.as_deref(), Some("abc123"));
+        assert_eq!(parsed.state, "state123");
+        assert!(parsed.error.is_none());
+    }
+
+    #[test]
+    fn callback_request_rejects_wrong_path() {
+        let request =
+            "GET /wrong/path?code=abc123&state=state123 HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+
+        let error = parse_callback_request(request).unwrap_err();
+
+        assert!(error.contains("path mismatch"));
+    }
+
+    #[tokio::test]
+    async fn openai_oauth_login_flow_exchanges_code_and_saves_credential() {
+        async fn authorize(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+            assert_eq!(
+                params.get("response_type").map(String::as_str),
+                Some("code")
+            );
+            assert_eq!(
+                params.get("code_challenge_method").map(String::as_str),
+                Some("S256")
+            );
+            assert_eq!(
+                params.get("client_id").map(String::as_str),
+                Some("client-id")
+            );
+            assert_eq!(
+                params.get("scope").map(String::as_str),
+                Some("openid profile")
+            );
+            assert!(params.get("code_challenge").is_some_and(|v| !v.is_empty()));
+            let redirect_uri = params.get("redirect_uri").unwrap();
+            let state = params.get("state").unwrap();
+            let location = format!("{redirect_uri}?code=fake-code&state={state}");
+            Redirect::temporary(&location)
+        }
+
+        async fn token(Form(form): Form<HashMap<String, String>>) -> impl IntoResponse {
+            assert_eq!(
+                form.get("grant_type").map(String::as_str),
+                Some("authorization_code")
+            );
+            assert_eq!(form.get("code").map(String::as_str), Some("fake-code"));
+            assert_eq!(form.get("client_id").map(String::as_str), Some("client-id"));
+            assert!(!form.contains_key("client_secret"));
+            assert!(form.get("redirect_uri").is_some_and(|v| {
+                v.starts_with("http://127.0.0.1:") && v.ends_with("/oauth/openai/callback")
+            }));
+            assert!(form.get("code_verifier").is_some_and(|v| v.len() >= 43));
+            let jwt_token = fake_jwt(json!({
+                "email": "user@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "org_123",
+                    "chatgpt_plan_type": "pro",
+                    "chatgpt_account_is_fedramp": true
+                }
+            }));
+            Json(json!({
+                "access_token": jwt_token,
+                "refresh_token": "fake-refresh-token",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+                "scope": "openid profile"
+            }))
+        }
+
+        let oauth_server = spawn_provider(
+            Router::new()
+                .route("/authorize", get(authorize))
+                .route("/token", post(token)),
+        )
+        .await;
+        let store = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let store_dir = store.path().to_owned();
+        mw_core::sensitive_file::create_private_directory(&store_dir.join("openai")).unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .unwrap();
+        let session = prepare_openai_oauth_login(OpenAiOAuthLoginConfig {
+            credential_ref: " chatgpt-work ".into(),
+            client_id: " client-id ".into(),
+            client_secret: Some("  ".into()),
+            authorize_url: format!(" {oauth_server}/authorize "),
+            token_url: format!(" {oauth_server}/token "),
+            scopes: vec![" openid ".into(), "".into(), "profile ".into()],
+            callback_port: None,
+            timeout_secs: 1,
+            store_dir: Some(store_dir.clone()),
+            use_chatgpt_defaults: false,
+            force_overwrite: false,
+        })
+        .await
+        .unwrap();
+        let authorization_url = session.authorization_url().to_string();
+        assert!(authorization_url.contains("code_challenge_method=S256"));
+        assert!(session.redirect_uri().starts_with("http://127.0.0.1:"));
+
+        let login = tokio::spawn(session.complete(client.clone()));
+        let response = client.get(authorization_url).send().await.unwrap();
+        assert!(response.status().is_success());
+        let result = login.await.unwrap().unwrap();
+
+        assert!(!result.credential.access_token.is_empty());
+        assert_eq!(result.credential.refresh_token, "fake-refresh-token");
+        assert_eq!(result.credential.token_url, format!("{oauth_server}/token"));
+        assert_eq!(result.credential.client_id, "client-id");
+        assert_eq!(result.credential.scopes, ["openid", "profile"]);
+        assert_eq!(result.credential.workspace_id, "org_123");
+        assert_eq!(result.credential.plan_type, "pro");
+        assert_eq!(result.credential.account_email, "user@example.com");
+        assert!(result.credential.account_is_fedramp);
+        assert_eq!(
+            result.credential_path,
+            store_dir.join("openai").join("chatgpt-work.json")
+        );
+        let loaded = load_openai_oauth_credential_from_path(&result.credential_path)
+            .await
+            .unwrap();
+        assert!(!loaded.access_token.is_empty());
+        assert_eq!(loaded.workspace_id, "org_123");
+        assert_eq!(loaded.plan_type, "pro");
+        let _ = tokio::fs::remove_dir_all(&store_dir).await;
+    }
+
+    #[tokio::test]
+    async fn openai_oauth_chatgpt_defaults_use_compatible_authorize_request() {
+        let store = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let session = prepare_openai_oauth_login(OpenAiOAuthLoginConfig {
+            credential_ref: "chatgpt-work".into(),
+            client_id: CHATGPT_CLIENT_ID.into(),
+            client_secret: None,
+            authorize_url: CHATGPT_AUTHORIZE_URL.into(),
+            token_url: CHATGPT_TOKEN_URL.into(),
+            scopes: CHATGPT_SCOPES
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+            callback_port: Some(0),
+            timeout_secs: 60,
+            store_dir: Some(store.path().to_owned()),
+            use_chatgpt_defaults: true,
+            force_overwrite: false,
+        })
+        .await
+        .unwrap();
+
+        let authorization_url = reqwest::Url::parse(session.authorization_url()).unwrap();
+        let params = authorization_url
+            .query_pairs()
+            .into_owned()
+            .collect::<HashMap<_, _>>();
+        let redirect_uri = params.get("redirect_uri").unwrap();
+
+        assert_eq!(authorization_url.scheme(), "https");
+        assert_eq!(authorization_url.host_str(), Some("auth.openai.com"));
+        assert_eq!(authorization_url.path(), "/oauth/authorize");
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some(CHATGPT_CLIENT_ID)
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some(CHATGPT_SCOPES)
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            params.get("id_token_add_organizations").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            params.get("codex_cli_simplified_flow").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            params.get("originator").map(String::as_str),
+            Some("opencode")
+        );
+        assert!(redirect_uri.starts_with("http://localhost:"));
+        assert!(redirect_uri.ends_with("/auth/callback"));
+        assert_eq!(session.redirect_uri(), redirect_uri);
+        assert!(
+            !session
+                .authorization_url()
+                .contains("originator=modelwarden")
+        );
+        assert!(
+            !session
+                .authorization_url()
+                .contains("/oauth/openai/callback")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_oauth_credential_updates_access_token_and_preserves_refresh_token() {
+        async fn token(Form(form): Form<HashMap<String, String>>) -> impl IntoResponse {
+            assert_eq!(
+                form.get("grant_type").map(String::as_str),
+                Some("refresh_token")
+            );
+            assert_eq!(
+                form.get("refresh_token").map(String::as_str),
+                Some("old-refresh-token")
+            );
+            assert_eq!(form.get("client_id").map(String::as_str), Some("client-id"));
+            let jwt_token = fake_jwt(json!({
+                "email": "refreshed@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "new_workspace",
+                    "chatgpt_plan_type": "plus"
+                }
+            }));
+            Json(json!({
+                "access_token": jwt_token,
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }))
+        }
+
+        let oauth_server = spawn_provider(Router::new().route("/token", post(token))).await;
+        let store = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let store_dir = store.path().to_owned();
+        mw_core::sensitive_file::create_private_directory(&store_dir.join("openai")).unwrap();
+        let path = openai_oauth_credential_path_in_dir(&store_dir, "chatgpt-work").unwrap();
+        let credential = OpenAiOAuthCredential {
+            access_token: "old-access-token".into(),
+            refresh_token: "old-refresh-token".into(),
+            token_url: format!("{oauth_server}/token"),
+            client_id: "client-id".into(),
+            client_secret: String::new(),
+            expires_at: Some(current_unix_time() - 10),
+            refreshed_at: None,
+            token_type: "Bearer".into(),
+            scopes: vec!["openid".into()],
+            account_label: "test".into(),
+            workspace_id: "workspace".into(),
+            plan_type: String::new(),
+            account_email: String::new(),
+            account_is_fedramp: false,
+        };
+        save_openai_oauth_credential_to_path(&path, &credential)
+            .await
+            .unwrap();
+
+        let refreshed = refresh_openai_oauth_credential_at_path(
+            &reqwest::Client::new(),
+            &path,
+            "chatgpt-work",
+            false,
+            60,
+        )
+        .await
+        .unwrap();
+
+        assert!(!refreshed.access_token.is_empty());
+        assert_eq!(refreshed.refresh_token, "old-refresh-token");
+        assert_eq!(refreshed.scopes, ["openid"]);
+        assert_eq!(refreshed.workspace_id, "new_workspace");
+        assert_eq!(refreshed.plan_type, "plus");
+        let loaded = load_openai_oauth_credential_from_path(&path).await.unwrap();
+        assert!(!loaded.access_token.is_empty());
+        assert_eq!(loaded.workspace_id, "new_workspace");
+        assert_eq!(loaded.plan_type, "plus");
+        let _ = tokio::fs::remove_dir_all(&store_dir).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_share_one_token_request() {
+        async fn token(
+            State(request_count): State<Arc<AtomicUsize>>,
+            Form(form): Form<HashMap<String, String>>,
+        ) -> impl IntoResponse {
+            request_count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                form.get("refresh_token").map(String::as_str),
+                Some("refresh-token")
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Json(json!({
+                "access_token": "new-access-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }))
+        }
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let oauth_server = spawn_provider(
+            Router::new()
+                .route("/token", post(token))
+                .with_state(request_count.clone()),
+        )
+        .await;
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        save_openai_oauth_credential_to_path(
+            &path,
+            &OpenAiOAuthCredential {
+                access_token: "old-access-token".into(),
+                refresh_token: "refresh-token".into(),
+                token_url: format!("{oauth_server}/token"),
+                client_id: "client-id".into(),
+                client_secret: String::new(),
+                expires_at: Some(current_unix_time() - 1),
+                refreshed_at: None,
+                token_type: "Bearer".into(),
+                scopes: vec!["openid".into()],
+                account_label: String::new(),
+                workspace_id: String::new(),
+                plan_type: String::new(),
+                account_email: String::new(),
+                account_is_fedramp: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            let path = path.clone();
+            tasks.push(tokio::spawn(async move {
+                refresh_openai_oauth_credential_at_path_detailed(
+                    &client,
+                    &path,
+                    "chatgpt-work",
+                    false,
+                    60,
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            let credential = task.await.unwrap().unwrap();
+            assert_eq!(credential.access_token, "new-access-token");
+        }
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_refresh_is_classified_as_reauth_required() {
+        async fn rejected() -> impl IntoResponse {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant", "error_description": "secret detail"})),
+            )
+        }
+
+        let oauth_server = spawn_provider(Router::new().route("/token", post(rejected))).await;
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("credential.json");
+        save_openai_oauth_credential_to_path(
+            &path,
+            &OpenAiOAuthCredential {
+                access_token: "old-access-token".into(),
+                refresh_token: "refresh-token".into(),
+                token_url: format!("{oauth_server}/token"),
+                client_id: "client-id".into(),
+                client_secret: String::new(),
+                expires_at: Some(current_unix_time() - 1),
+                refreshed_at: None,
+                token_type: "Bearer".into(),
+                scopes: Vec::new(),
+                account_label: String::new(),
+                workspace_id: String::new(),
+                plan_type: String::new(),
+                account_email: String::new(),
+                account_is_fedramp: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = refresh_openai_oauth_credential_at_path_detailed(
+            &reqwest::Client::new(),
+            &path,
+            "chatgpt-work",
+            false,
+            60,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind, OpenAiOAuthRefreshErrorKind::ReauthRequired);
+        assert!(error.message.contains("invalid_grant"));
+        assert!(!error.message.contains("secret detail"));
+        assert!(!error.message.contains("refresh-token"));
+    }
+}

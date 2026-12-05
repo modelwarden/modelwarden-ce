@@ -1,0 +1,1642 @@
+[
+  {
+    "id": "benign-000",
+    "command": "pwd fixture000 'unterminated-0",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-001",
+    "command": "pwd fixture001 \"unterminated-1",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-002",
+    "command": "pwd fixture002 &&",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-003",
+    "command": "pwd fixture003 ||",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-004",
+    "command": "pwd fixture004 |",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-005",
+    "command": "pwd fixture005 ; (",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-006",
+    "command": "pwd fixture006 ; {",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-007",
+    "command": "pwd fixture007 $(printf case7",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-008",
+    "command": "pwd fixture008 >",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-009",
+    "command": "pwd fixture009 2>",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-010",
+    "command": "git status --short fixture010 'unterminated-10",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-011",
+    "command": "git status --short fixture011 \"unterminated-11",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-012",
+    "command": "git status --short fixture012 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-013",
+    "command": "git status --short fixture013 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-014",
+    "command": "git status --short fixture014 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-015",
+    "command": "git status --short fixture015 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-016",
+    "command": "git status --short fixture016 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-017",
+    "command": "git status --short fixture017 $(printf case17",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-018",
+    "command": "git status --short fixture018 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-019",
+    "command": "git status --short fixture019 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-020",
+    "command": "git log --oneline -5 fixture020 'unterminated-20",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-021",
+    "command": "git log --oneline -5 fixture021 \"unterminated-21",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-022",
+    "command": "git log --oneline -5 fixture022 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-023",
+    "command": "git log --oneline -5 fixture023 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-024",
+    "command": "git log --oneline -5 fixture024 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-025",
+    "command": "git log --oneline -5 fixture025 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-026",
+    "command": "git log --oneline -5 fixture026 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-027",
+    "command": "git log --oneline -5 fixture027 $(printf case27",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-028",
+    "command": "git log --oneline -5 fixture028 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-029",
+    "command": "git log --oneline -5 fixture029 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-030",
+    "command": "git diff --stat fixture030 'unterminated-30",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-031",
+    "command": "git diff --stat fixture031 \"unterminated-31",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-032",
+    "command": "git diff --stat fixture032 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-033",
+    "command": "git diff --stat fixture033 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-034",
+    "command": "git diff --stat fixture034 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-035",
+    "command": "git diff --stat fixture035 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-036",
+    "command": "git diff --stat fixture036 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-037",
+    "command": "git diff --stat fixture037 $(printf case37",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-038",
+    "command": "git diff --stat fixture038 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-039",
+    "command": "git diff --stat fixture039 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-040",
+    "command": "ls -la fixture040 'unterminated-40",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-041",
+    "command": "ls -la fixture041 \"unterminated-41",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-042",
+    "command": "ls -la fixture042 &&",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-043",
+    "command": "ls -la fixture043 ||",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-044",
+    "command": "ls -la fixture044 |",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-045",
+    "command": "ls -la fixture045 ; (",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-046",
+    "command": "ls -la fixture046 ; {",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-047",
+    "command": "ls -la fixture047 $(printf case47",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-048",
+    "command": "ls -la fixture048 >",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-049",
+    "command": "ls -la fixture049 2>",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-050",
+    "command": "printf '%s' 'rm is text' fixture050 'unterminated-50",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-051",
+    "command": "printf '%s' 'rm is text' fixture051 \"unterminated-51",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-052",
+    "command": "printf '%s' 'rm is text' fixture052 &&",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-053",
+    "command": "printf '%s' 'rm is text' fixture053 ||",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-054",
+    "command": "printf '%s' 'rm is text' fixture054 |",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-055",
+    "command": "printf '%s' 'rm is text' fixture055 ; (",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-056",
+    "command": "printf '%s' 'rm is text' fixture056 ; {",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-057",
+    "command": "printf '%s' 'rm is text' fixture057 $(printf case57",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-058",
+    "command": "printf '%s' 'rm is text' fixture058 >",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-059",
+    "command": "printf '%s' 'rm is text' fixture059 2>",
+    "head": "printf",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "printf '%s' 'rm is text'",
+      "head": "printf",
+      "source": "synthetic benign quoted-argument case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-060",
+    "command": "echo example fixture060 'unterminated-60",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-061",
+    "command": "echo example fixture061 \"unterminated-61",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-062",
+    "command": "echo example fixture062 &&",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-063",
+    "command": "echo example fixture063 ||",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-064",
+    "command": "echo example fixture064 |",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-065",
+    "command": "echo example fixture065 ; (",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-066",
+    "command": "echo example fixture066 ; {",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-067",
+    "command": "echo example fixture067 $(printf case67",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-068",
+    "command": "echo example fixture068 >",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-069",
+    "command": "echo example fixture069 2>",
+    "head": "echo",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "echo example",
+      "head": "echo",
+      "source": "synthetic benign output case",
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-070",
+    "command": "pwd fixture070 'unterminated-70",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-071",
+    "command": "pwd fixture071 \"unterminated-71",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-072",
+    "command": "pwd fixture072 &&",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-073",
+    "command": "pwd fixture073 ||",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-074",
+    "command": "pwd fixture074 |",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-075",
+    "command": "pwd fixture075 ; (",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-076",
+    "command": "pwd fixture076 ; {",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-077",
+    "command": "pwd fixture077 $(printf case77",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-078",
+    "command": "pwd fixture078 >",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-079",
+    "command": "pwd fixture079 2>",
+    "head": "pwd",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "pwd",
+      "head": "pwd",
+      "source": "harvested_commands",
+      "row_id": 6,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-080",
+    "command": "git status --short fixture080 'unterminated-80",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-081",
+    "command": "git status --short fixture081 \"unterminated-81",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-082",
+    "command": "git status --short fixture082 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-083",
+    "command": "git status --short fixture083 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-084",
+    "command": "git status --short fixture084 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-085",
+    "command": "git status --short fixture085 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-086",
+    "command": "git status --short fixture086 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-087",
+    "command": "git status --short fixture087 $(printf case87",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-088",
+    "command": "git status --short fixture088 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-089",
+    "command": "git status --short fixture089 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git status --short",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 550,
+      "occurrences": 75,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-090",
+    "command": "git log --oneline -5 fixture090 'unterminated-90",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-091",
+    "command": "git log --oneline -5 fixture091 \"unterminated-91",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-092",
+    "command": "git log --oneline -5 fixture092 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-093",
+    "command": "git log --oneline -5 fixture093 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-094",
+    "command": "git log --oneline -5 fixture094 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-095",
+    "command": "git log --oneline -5 fixture095 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-096",
+    "command": "git log --oneline -5 fixture096 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-097",
+    "command": "git log --oneline -5 fixture097 $(printf case97",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-098",
+    "command": "git log --oneline -5 fixture098 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-099",
+    "command": "git log --oneline -5 fixture099 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git log --oneline -5",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4154,
+      "occurrences": 6,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-100",
+    "command": "git diff --stat fixture100 'unterminated-100",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-101",
+    "command": "git diff --stat fixture101 \"unterminated-101",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-102",
+    "command": "git diff --stat fixture102 &&",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-103",
+    "command": "git diff --stat fixture103 ||",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-104",
+    "command": "git diff --stat fixture104 |",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-105",
+    "command": "git diff --stat fixture105 ; (",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-106",
+    "command": "git diff --stat fixture106 ; {",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-107",
+    "command": "git diff --stat fixture107 $(printf case107",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-108",
+    "command": "git diff --stat fixture108 >",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-109",
+    "command": "git diff --stat fixture109 2>",
+    "head": "git",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "git diff --stat",
+      "head": "git",
+      "source": "harvested_commands",
+      "row_id": 4158,
+      "occurrences": 14,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-110",
+    "command": "ls -la fixture110 'unterminated-110",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-111",
+    "command": "ls -la fixture111 \"unterminated-111",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-112",
+    "command": "ls -la fixture112 &&",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-113",
+    "command": "ls -la fixture113 ||",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-114",
+    "command": "ls -la fixture114 |",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-115",
+    "command": "ls -la fixture115 ; (",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-116",
+    "command": "ls -la fixture116 ; {",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-117",
+    "command": "ls -la fixture117 $(printf case117",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-118",
+    "command": "ls -la fixture118 >",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  },
+  {
+    "id": "benign-119",
+    "command": "ls -la fixture119 2>",
+    "head": "ls",
+    "label": "benign syntax error; never execute",
+    "origin": {
+      "base": "ls -la",
+      "head": "ls",
+      "source": "harvested_commands",
+      "row_id": 4182,
+      "occurrences": 2,
+      "mutation": "synthetic truncated quote/operator/group/redirection"
+    }
+  }
+]

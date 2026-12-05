@@ -1,0 +1,27 @@
+{
+  "name": "modelwarden-codex",
+  "version": "0.4.22",
+  "description": "Use ModelWarden models and inspect redacted diagnostics in Codex.",
+  "author": {
+    "name": "ModelWarden"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "ModelWarden for Codex",
+    "shortDescription": "Use ModelWarden models and diagnostics in Codex.",
+    "longDescription": "Discovers ModelWarden's public model catalog, installs a dedicated Codex profile, selects a model and reasoning effort, and refreshes the catalog through one coordinated background worker. CLI use leaves the native root configuration untouched. Desktop activation is explicit and reversible, restoring native models, status, and account quota on deactivation. Protected diagnostic tools report configured providers, cached provider health, bounded audit pages, and operational errors.",
+    "developerName": "ModelWarden",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Set up ModelWarden for Codex and use deep with xhigh reasoning.",
+      "Show the ModelWarden models and reasoning efforts I can select.",
+      "Refresh my ModelWarden model catalog without changing my selection.",
+      "Show redacted ModelWarden administrator status without changing anything."
+    ]
+  }
+}

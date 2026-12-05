@@ -1,0 +1,30 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "text": "Checking the requested resources."
+        },
+        {
+          "toolUse": {
+            "toolUseId": "bedrock-tool-1",
+            "name": "read_file",
+            "input": {
+              "path": "AGENTS.md"
+            }
+          }
+        },
+        {
+          "toolUse": {
+            "name": "read_file",
+            "input": {
+              "path": "modelwarden/Cargo.toml"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "stopReason": "tool_use"
+}

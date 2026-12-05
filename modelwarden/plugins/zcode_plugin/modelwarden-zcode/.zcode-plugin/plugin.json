@@ -1,0 +1,7 @@
+{
+  "name": "modelwarden-zcode",
+  "version": "0.2.5",
+  "description": "Check every ZCode tool call with the local ModelWarden proxy before it runs, and auto-populate the ModelWarden provider's model list.",
+  "hooks": "hooks",
+  "commands": "commands"
+}

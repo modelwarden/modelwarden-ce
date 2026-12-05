@@ -1,0 +1,3256 @@
+#!/usr/bin/env python3
+"""Manage ModelWarden's narrow, reversible Codex-side integration."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+from urllib.parse import urlsplit, urlunsplit
+
+# Schema 3 is profile-first.  Schema 2 is the historical global-root layout
+# and is accepted only by the guarded migration path below.  Schema 1 is kept
+# as a catalog-integrity migration for installations that predate schema 2.
+SCHEMA_VERSION = 3
+GLOBAL_SCHEMA_VERSION = 2
+LEGACY_SCHEMA_VERSION = 1
+DEFAULT_REFRESH_INTERVAL_SECONDS = 300
+MIN_REFRESH_INTERVAL_SECONDS = 5
+MAX_REFRESH_INTERVAL_SECONDS = 86_400
+DEFAULT_TIMEOUT_SECONDS = 10.0
+MAX_STATE_BYTES = 256 * 1024
+MAX_CREDENTIAL_BYTES = 16 * 1024
+LOCK_TIMEOUT_SECONDS = 5.0
+PROVIDER_ID = "modelwarden"
+# Display-only terminal identity: static provider headers that let local
+# audit logs name the client and machine of a routed call.
+# They never change a decision. The host name is recorded once, at setup.
+ROUTED_CLIENT_HEADER = "x-modelwarden-client"
+ROUTED_HOST_HEADER = "x-modelwarden-host"
+ROUTED_CLIENT_LABEL = "codex"
+HOST_IDENTITY_MAX_BYTES = 128
+HOST_IDENTITY_FALSE_VALUES = ("0", "false", "no", "off")
+BEGIN_MARKER = "# BEGIN MODELWARDEN CODEX PLUGIN (managed; use the plugin to edit)"
+END_MARKER = "# END MODELWARDEN CODEX PLUGIN"
+MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
+# While active, the plugin owns the provider and catalog selection. Model and effort stay the user's choice:
+# the Codex App's own picker writes them into the root config.
+OWNED_ROOT_KEYS = ("model_provider", "model_catalog_json")
+USER_SELECTABLE_ROOT_KEYS = ("model", "model_reasoning_effort")
+WILDCARD_RE = re.compile(r"[*?\[\]]")
+
+
+def _load_defaults_helper() -> Any:
+    path = Path(__file__).with_name("modelwarden_defaults.py")
+    spec = importlib.util.spec_from_file_location("modelwarden_codex_defaults", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("packaged defaults helper could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+DEFAULTS = _load_defaults_helper()
+DEFAULT_BASE_URL = DEFAULTS.packaged_base_url()
+
+
+def _load_catalog_helper() -> Any:
+    path = Path(__file__).with_name("modelwarden-codex-models.py")
+    spec = importlib.util.spec_from_file_location("modelwarden_codex_models", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("catalog helper could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CATALOG = _load_catalog_helper()
+
+
+class ControllerError(RuntimeError):
+    """A bounded error safe to return through the CLI or MCP protocol."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class Paths:
+    codex_home: Path
+    config: Path
+    root_config: Path
+    native_cache: Path
+    managed: Path
+    state: Path
+    catalog: Path
+    credential: Path
+    auth_helper: Path
+    state_lock: Path
+    worker_lock: Path
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    existed: bool
+    content: bytes
+    mode: int
+    identity: tuple[int, int, int, int, int] | None = None
+
+    def destination_token(self) -> Any:
+        if not self.existed or self.identity is None:
+            return None
+        return (*self.identity, self.content)
+
+
+@dataclass(frozen=True)
+class TomlLine:
+    start: int
+    end: int
+    text: str
+    neutral_start: bool
+    neutral_end: bool
+
+
+def _error(code: str, message: str) -> ControllerError:
+    return ControllerError(code, message)
+
+
+def _check_deadline(deadline: float | None) -> None:
+    """Stop bounded controller work once its MCP request budget is spent."""
+
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _error("timeout", "ModelWarden Codex control exceeded its time bound")
+
+
+def _validate_http_bearer(value: str, name: str) -> str:
+    """Validate a header-safe credential without ever reflecting its value."""
+
+    if not isinstance(value, str) or not value:
+        raise _error("credential_error", f"{name} is invalid")
+    try:
+        encoded = value.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise _error("credential_error", f"{name} is not valid for an HTTP bearer header") from exc
+    # http.client rejects control characters, and a non-ASCII value can raise
+    # an otherwise uncaught UnicodeEncodeError while constructing a header.
+    # Keep printable punctuation such as quotes/backslashes accepted for
+    # compatibility with existing credentials, but reject whitespace/control
+    # bytes that cannot form one bearer value.
+    if len(encoded) > MAX_CREDENTIAL_BYTES or any(byte <= 0x20 or byte == 0x7F for byte in encoded):
+        raise _error("credential_error", f"{name} is invalid for an HTTP bearer header")
+    return value
+
+
+def _paths(codex_home: str | Path | None = None) -> Paths:
+    if codex_home is None:
+        raw = os.environ.get("MODELWARDEN_CODEX_HOME") or os.environ.get("CODEX_HOME")
+        home = Path(raw).expanduser() if raw else Path.home() / ".codex"
+    else:
+        home = Path(codex_home).expanduser()
+    home = home.absolute()
+    managed = home / "modelwarden"
+    return Paths(
+        codex_home=home,
+        config=home / "modelwarden.config.toml",
+        root_config=home / "config.toml",
+        native_cache=home / "models_cache.json",
+        managed=managed,
+        state=managed / "state.json",
+        catalog=managed / "models.json",
+        credential=managed / "client-api-key",
+        auth_helper=managed / "bin" / "modelwarden-codex-auth",
+        state_lock=managed / "state.lock",
+        worker_lock=managed / "worker.lock",
+    )
+
+
+def _ensure_directory(path: Path, mode: int = 0o700) -> None:
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=mode)
+        metadata = os.lstat(path)
+    except OSError as exc:
+        raise _error("filesystem_error", "Codex integration directory is unavailable") from exc
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise _error("filesystem_error", "Codex integration path is not a directory")
+
+
+def _ensure_layout(paths: Paths) -> None:
+    _ensure_directory(paths.codex_home)
+    _ensure_directory(paths.managed)
+    _ensure_directory(paths.auth_helper.parent)
+
+
+def _regular_file(path: Path, *, missing_ok: bool = False) -> os.stat_result | None:
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise _error("filesystem_error", "required managed file is missing") from None
+    except OSError as exc:
+        raise _error("filesystem_error", "managed file is unavailable") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise _error("filesystem_error", "managed path must be a regular file")
+    return metadata
+
+
+def _read_bounded(path: Path, limit: int, *, missing_ok: bool = False) -> bytes | None:
+    if _regular_file(path, missing_ok=missing_ok) is None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            value = handle.read(limit + 1)
+    except OSError as exc:
+        raise _error("filesystem_error", "managed file could not be read") from exc
+    if len(value) > limit:
+        raise _error("filesystem_error", "managed file exceeds its size bound")
+    return value
+
+
+def _atomic_private_write(
+    path: Path,
+    content: bytes,
+    mode: int,
+    *,
+    expected: FileSnapshot | None = None,
+) -> None:
+    if expected is not None:
+        _assert_file_snapshot(path, expected)
+    if path.is_symlink():
+        raise _error("filesystem_error", "managed output must not be a symlink")
+    _ensure_directory(path.parent)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="wb",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            os.fchmod(handle.fileno(), mode)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if expected is not None:
+            _assert_file_snapshot(path, expected)
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        raise _error("filesystem_error", "managed output could not be written") from exc
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
+def _snapshot_file(path: Path, limit: int) -> FileSnapshot:
+    metadata = _regular_file(path, missing_ok=True)
+    if metadata is None:
+        return FileSnapshot(existed=False, content=b"", mode=0o600)
+    content = _read_bounded(path, limit)
+    assert content is not None
+    return FileSnapshot(
+        existed=True,
+        content=content,
+        mode=stat.S_IMODE(metadata.st_mode),
+        identity=(
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            stat.S_IMODE(metadata.st_mode),
+        ),
+    )
+
+
+def _snapshot_matches(left: FileSnapshot, right: FileSnapshot, *, identity: bool) -> bool:
+    if left.existed != right.existed or left.content != right.content or left.mode != right.mode:
+        return False
+    return not identity or left.identity == right.identity
+
+
+def _assert_file_snapshot(path: Path, expected: FileSnapshot) -> None:
+    current = _snapshot_file(path, max(4 * 1024 * 1024, len(expected.content) + 1))
+    if not _snapshot_matches(current, expected, identity=True):
+        raise _error(
+            "config_conflict",
+            "a managed destination changed while the ModelWarden update was being prepared; retry the request",
+        )
+
+
+def _remove_regular_file(path: Path, *, expected: FileSnapshot | None = None) -> None:
+    try:
+        if expected is not None:
+            _assert_file_snapshot(path, expected)
+        if _regular_file(path, missing_ok=True) is not None:
+            path.unlink()
+    except OSError as exc:
+        raise _error("filesystem_error", "managed file could not be removed") from exc
+
+
+def _restore_snapshots(
+    snapshots: Mapping[Path, FileSnapshot],
+    *,
+    preserve_backups: Mapping[Path, set[Path]] | None = None,
+    published: Mapping[Path, FileSnapshot] | None = None,
+    desired: Mapping[Path, FileSnapshot] | None = None,
+) -> None:
+    failures = False
+    conflicts = False
+    for path, snapshot in reversed(tuple(snapshots.items())):
+        try:
+            current = _snapshot_file(path, max(4 * 1024 * 1024, len(snapshot.content) + 1))
+            if _snapshot_matches(current, snapshot, identity=True):
+                continue
+            expected_published = published.get(path) if published is not None else None
+            if expected_published is not None:
+                if not _snapshot_matches(current, expected_published, identity=True):
+                    conflicts = True
+                    continue
+            elif desired is not None:
+                expected_desired = desired.get(path)
+                if expected_desired is None or not _snapshot_matches(current, expected_desired, identity=False):
+                    conflicts = True
+                    continue
+            else:
+                conflicts = True
+                continue
+            if snapshot.existed:
+                _atomic_private_write(path, snapshot.content, snapshot.mode, expected=current)
+            else:
+                _remove_regular_file(path, expected=current)
+        except ControllerError as error:
+            if error.code == "config_conflict":
+                conflicts = True
+            else:
+                failures = True
+    # The catalog/config writer intentionally leaves a timestamped recovery
+    # copy on replacement.  A failed transaction must not leave a new backup
+    # that makes the managed tree look partially committed.  Backups that
+    # predated the transaction are retained.
+    if preserve_backups:
+        for target, before in preserve_backups.items():
+            try:
+                candidates = target.parent.glob(f"{target.name}.bak-*")
+            except OSError:
+                failures = True
+                continue
+            for candidate in candidates:
+                if candidate in before:
+                    continue
+                try:
+                    _remove_regular_file(candidate)
+                except ControllerError:
+                    failures = True
+    if conflicts:
+        raise _error(
+            "config_conflict",
+            "an external edit was preserved and ModelWarden rollback did not overwrite it",
+        )
+    if failures:
+        raise _error("filesystem_error", "ModelWarden Codex setup rollback was incomplete")
+
+
+def _backup_snapshot(*paths: Path) -> dict[Path, set[Path]]:
+    result: dict[Path, set[Path]] = {}
+    for path in paths:
+        try:
+            result[path] = set(path.parent.glob(f"{path.name}.bak-*"))
+        except OSError as exc:
+            raise _error("filesystem_error", "managed recovery files are unavailable") from exc
+    return result
+
+
+def _capture_published(published: dict[Path, FileSnapshot], path: Path, limit: int) -> None:
+    published[path] = _snapshot_file(path, limit)
+
+
+def _open_lock(path: Path, *, blocking: bool, deadline: float | None = None) -> int | None:
+    _check_deadline(deadline)
+    _ensure_directory(path.parent)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            os.close(descriptor)
+            raise _error("coordination_error", "refresh lock is not a regular file")
+        os.fchmod(descriptor, 0o600)
+    except ControllerError:
+        raise
+    except OSError as exc:
+        raise _error("coordination_error", "refresh lock is unavailable") from exc
+    operation = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+    if not blocking:
+        try:
+            fcntl.flock(descriptor, operation)
+            return descriptor
+        except BlockingIOError:
+            os.close(descriptor)
+            return None
+        except OSError as exc:
+            os.close(descriptor)
+            raise _error("coordination_error", "refresh lock is unavailable") from exc
+    lock_deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    if deadline is not None:
+        lock_deadline = min(lock_deadline, deadline)
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            if time.monotonic() >= lock_deadline:
+                os.close(descriptor)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _error("timeout", "ModelWarden Codex control exceeded its time bound")
+                raise _error("busy", "ModelWarden Codex configuration is busy")
+            remaining = lock_deadline - time.monotonic()
+            time.sleep(min(0.01, max(0.0, remaining)))
+        except OSError as exc:
+            os.close(descriptor)
+            raise _error("coordination_error", "refresh lock is unavailable") from exc
+
+
+@contextmanager
+def _locked(paths: Paths, *, deadline: float | None = None) -> Iterator[None]:
+    descriptor = _open_lock(paths.state_lock, blocking=True, deadline=deadline)
+    assert descriptor is not None
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
+def _read_state(
+    paths: Paths,
+    *,
+    required: bool = True,
+    migrate: bool = True,
+    deadline: float | None = None,
+) -> dict[str, Any] | None:
+    _check_deadline(deadline)
+    raw = _read_bounded(paths.state, MAX_STATE_BYTES, missing_ok=not required)
+    if raw is None:
+        return None
+    _check_deadline(deadline)
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _error("state_error", "ModelWarden Codex state is invalid") from exc
+    if not isinstance(state, dict):
+        raise _error("state_error", "ModelWarden Codex state has an unsupported schema")
+    schema_version = state.get("schema_version")
+    if schema_version not in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION, SCHEMA_VERSION}:
+        raise _error("state_error", "ModelWarden Codex state has an unsupported schema")
+    state_config = paths.root_config if schema_version in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION} else paths.config
+    expected = {
+        "catalog_path": str(paths.catalog),
+        "config_path": str(state_config),
+        "credential_path": str(paths.credential),
+        "auth_helper_path": str(paths.auth_helper),
+    }
+    if any(state.get(key) != value for key, value in expected.items()):
+        raise _error("state_error", "ModelWarden Codex state paths do not match CODEX_HOME")
+    if schema_version == SCHEMA_VERSION:
+        if state.get("layout") != "profile":
+            raise _error("state_error", "ModelWarden Codex state has an unsupported layout")
+        if state.get("profile_path") not in {None, str(paths.config)}:
+            raise _error("state_error", "ModelWarden Codex profile path does not match CODEX_HOME")
+        if state.get("root_config_path") not in {None, str(paths.root_config)}:
+            raise _error("state_error", "ModelWarden Codex root config path does not match CODEX_HOME")
+        if state.get("native_cache_path") not in {None, str(paths.native_cache)}:
+            raise _error("state_error", "ModelWarden Codex native cache path does not match CODEX_HOME")
+    if schema_version == LEGACY_SCHEMA_VERSION:
+        # Version 1 installations written before catalog integrity was added
+        # have no hash. Adopt their existing bounded catalog once, then write
+        # explicit version-2 state so every later read is integrity-checked.
+        raw_catalog = _read_bounded(paths.catalog, CATALOG.MAX_RESPONSE_BYTES, missing_ok=True)
+        if raw_catalog is None:
+            raise _error("state_error", "ModelWarden Codex catalog is missing")
+        try:
+            catalog = json.loads(raw_catalog.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _error("state_error", "ModelWarden Codex legacy catalog is invalid") from exc
+        if not isinstance(catalog, dict) or not isinstance(catalog.get("models"), list):
+            raise _error("state_error", "ModelWarden Codex legacy catalog is invalid")
+        if "catalog_sha256" not in state:
+            state["catalog_sha256"] = hashlib.sha256(raw_catalog).hexdigest()
+        elif not isinstance(state["catalog_sha256"], str):
+            raise _error("state_error", "ModelWarden Codex catalog integrity state is invalid")
+        state["schema_version"] = GLOBAL_SCHEMA_VERSION
+        if migrate:
+            _check_deadline(deadline)
+            _write_state(paths, state)
+            _check_deadline(deadline)
+    elif "catalog_sha256" not in state or not isinstance(state["catalog_sha256"], str):
+        raise _error("state_error", "ModelWarden Codex catalog integrity state is invalid")
+    return state
+
+
+def _write_state(
+    paths: Paths,
+    state: Mapping[str, Any],
+    *,
+    expected: FileSnapshot | None = None,
+) -> None:
+    try:
+        content = (json.dumps(state, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise _error("state_error", "ModelWarden Codex state could not be encoded") from exc
+    if len(content) > MAX_STATE_BYTES:
+        raise _error("state_error", "ModelWarden Codex state exceeds its size bound")
+    _atomic_private_write(paths.state, content, 0o600, expected=expected)
+
+
+def _read_credential_file(path: Path) -> str:
+    raw = _read_bounded(path, MAX_CREDENTIAL_BYTES)
+    assert raw is not None
+    try:
+        value = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise _error("credential_error", "client credential file is not UTF-8") from exc
+    return _validate_http_bearer(value, "client credential")
+
+
+def _credential_from_environment(paths: Paths, *, reuse_managed: bool) -> str | None:
+    direct = os.environ.get("MODELWARDEN_CLIENT_API_KEY")
+    file_name = os.environ.get("MODELWARDEN_CLIENT_API_KEY_FILE")
+    if direct and file_name:
+        raise _error("credential_error", "client credential has two configured sources")
+    if direct is not None:
+        return _validate_http_bearer(direct, "client credential")
+    if file_name:
+        if any(ord(char) < 32 for char in file_name):
+            raise _error("credential_error", "client credential file reference is invalid")
+        return _read_credential_file(Path(file_name).expanduser().absolute())
+    if reuse_managed and _regular_file(paths.credential, missing_ok=True) is not None:
+        return _read_credential_file(paths.credential)
+    return None
+
+
+def _provider_base_url(base_url: str) -> str:
+    try:
+        models_url = CATALOG._models_url(base_url)
+    except CATALOG.CatalogError as exc:
+        raise _error("configuration_error", str(exc)) from exc
+    parsed = urlsplit(models_url)
+    path = parsed.path
+    if not path.endswith("/models"):
+        raise _error("configuration_error", "ModelWarden models URL is invalid")
+    return urlunsplit((parsed.scheme, parsed.netloc, path[: -len("/models")], "", ""))
+
+
+def _fetch_catalog(base_url: str, credential: str | None, timeout: float) -> tuple[dict[str, Any], bytes]:
+    if not 0.1 <= timeout <= CATALOG.MAX_TIMEOUT_SECONDS:
+        raise _error("configuration_error", "catalog timeout is outside the allowed range")
+    try:
+        payload, reflected = CATALOG._fetch_payload_with_key(base_url, credential, timeout)
+        catalog = CATALOG._validate_payload(payload, reflected)
+        rendered = CATALOG._render(catalog)
+    except CATALOG.CatalogError as exc:
+        raise _error("catalog_error", str(exc)) from exc
+    return catalog, rendered
+
+
+def _deadline_timeout(timeout: float, deadline: float | None) -> float:
+    _check_deadline(deadline)
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining < 0.1:
+        raise _error("timeout", "ModelWarden Codex control exceeded its time bound")
+    return min(timeout, remaining)
+
+
+def _validate_interval(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _error("invalid_arguments", "refresh interval must be an integer")
+    if not MIN_REFRESH_INTERVAL_SECONDS <= value <= MAX_REFRESH_INTERVAL_SECONDS:
+        raise _error(
+            "invalid_arguments",
+            f"refresh interval must be {MIN_REFRESH_INTERVAL_SECONDS}-{MAX_REFRESH_INTERVAL_SECONDS} seconds",
+        )
+    return value
+
+
+def _selectable(catalog: Mapping[str, Any], model: str, effort: str) -> dict[str, Any]:
+    if not isinstance(model, str) or not model.strip() or model != model.strip():
+        raise _error("invalid_selection", "model ID is invalid")
+    if model.startswith("_") or WILDCARD_RE.search(model):
+        raise _error("invalid_selection", "wildcard and private model IDs cannot be selected")
+    if not isinstance(effort, str) or not effort.strip() or effort != effort.strip():
+        raise _error("invalid_selection", "reasoning effort is invalid")
+    if effort not in CATALOG.ALLOWED_REASONING_EFFORTS:
+        raise _error("invalid_selection", "reasoning effort is not supported by Codex")
+    models = catalog.get("models")
+    if not isinstance(models, list):
+        raise _error("catalog_error", "managed catalog is invalid")
+    selected = next((item for item in models if isinstance(item, dict) and item.get("slug") == model), None)
+    if selected is None:
+        raise _error("invalid_selection", "model is not present in ModelWarden's current catalog")
+    levels = selected.get("supported_reasoning_levels")
+    supported = {
+        item.get("effort")
+        for item in levels
+        if isinstance(levels, list) and isinstance(item, dict) and isinstance(item.get("effort"), str)
+    } if isinstance(levels, list) else set()
+    if effort not in supported:
+        raise _error("invalid_selection", "reasoning effort is not supported by the selected model")
+    # Preserve the literal advertised label.  In particular, ``ultra`` is a
+    # Codex metadata/orchestration choice when present; xhigh and max remain
+    # separate API efforts and no alias is inferred here.  The Codex/provider
+    # request path is responsible for translating Ultra before the wire.
+    return selected
+
+
+def _toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _parse_config(content: str) -> dict[str, Any]:
+    try:
+        value = tomllib.loads(content)
+    except tomllib.TOMLDecodeError as exc:
+        raise _error("config_error", "Codex config.toml is not valid TOML") from exc
+    if not isinstance(value, dict):
+        raise _error("config_error", "Codex config.toml is invalid")
+    return value
+
+
+def _toml_lines(text: str) -> list[TomlLine]:
+    """Return physical TOML lines with string/container lexical context.
+
+    Codex configuration is parsed with tomllib before this scanner is used.
+    The extra lexical pass exists only to keep edits and managed-marker lookup
+    outside multiline strings and multiline arrays/inline tables while
+    preserving all unrelated source formatting.
+    """
+
+    records: list[TomlLine] = []
+    string_mode: str | None = None
+    square_depth = 0
+    curly_depth = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        neutral_start = string_mode is None and square_depth == 0 and curly_depth == 0
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if string_mode == "basic":
+                if char == "\\":
+                    index += 2
+                    continue
+                if char == '"':
+                    string_mode = None
+                index += 1
+                continue
+            if string_mode == "literal":
+                if char == "'":
+                    string_mode = None
+                index += 1
+                continue
+            if string_mode in {"multiline_basic", "multiline_literal"}:
+                quote = '"' if string_mode == "multiline_basic" else "'"
+                if string_mode == "multiline_basic" and char == "\\":
+                    index += 2
+                    continue
+                if line.startswith(quote * 3, index):
+                    while index < len(line) and line[index] == quote:
+                        index += 1
+                    string_mode = None
+                    continue
+                index += 1
+                continue
+            if char == "#":
+                break
+            if line.startswith('"""', index):
+                string_mode = "multiline_basic"
+                index += 3
+                continue
+            if line.startswith("'''", index):
+                string_mode = "multiline_literal"
+                index += 3
+                continue
+            if char == '"':
+                string_mode = "basic"
+            elif char == "'":
+                string_mode = "literal"
+            elif char == "[":
+                square_depth += 1
+            elif char == "]" and square_depth:
+                square_depth -= 1
+            elif char == "{":
+                curly_depth += 1
+            elif char == "}" and curly_depth:
+                curly_depth -= 1
+            index += 1
+        if string_mode in {"basic", "literal"}:
+            # A valid TOML single-line string cannot cross a physical newline.
+            string_mode = None
+        end = offset + len(line)
+        records.append(
+            TomlLine(
+                start=offset,
+                end=end,
+                text=line,
+                neutral_start=neutral_start,
+                neutral_end=string_mode is None and square_depth == 0 and curly_depth == 0,
+            )
+        )
+        offset = end
+    return records
+
+
+def _managed_block(text: str) -> tuple[str, str | None]:
+    records = _toml_lines(text)
+    starts = [
+        record.start
+        for record in records
+        if record.neutral_start and record.text.rstrip("\r\n") == BEGIN_MARKER
+    ]
+    ends = [
+        record.end
+        for record in records
+        if record.neutral_start and record.text.rstrip("\r\n") == END_MARKER
+    ]
+    if not starts and not ends:
+        return text, None
+    if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
+        raise _error("config_conflict", "Codex config has malformed ModelWarden managed markers")
+    start = starts[0]
+    end = ends[0]
+    return text[:start] + text[end:], text[start:end]
+
+
+def _active_marker_block(text: str) -> str | None:
+    """Return the exact managed block when markers are still intact.
+
+    Codex may rewrite comments while preserving the parsed configuration.  A
+    malformed or partially retained marker pair therefore cannot be used as
+    the ownership oracle for an already active root; the semantic provider
+    table below remains the authoritative check in that case.
+    """
+
+    try:
+        return _managed_block(text)[1]
+    except ControllerError as error:
+        if error.code == "config_conflict":
+            return None
+        raise
+
+
+def _managed_provider_table(parsed: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the complete parsed ModelWarden provider table."""
+
+    providers = parsed.get("model_providers")
+    provider = providers.get(PROVIDER_ID) if isinstance(providers, dict) else None
+    if not isinstance(provider, dict):
+        raise _error("config_conflict", "Codex ModelWarden provider table is missing")
+    return provider
+
+
+def _toml_values_equal(left: Any, right: Any) -> bool:
+    """Compare TOML values recursively without Python's bool/number coercion."""
+
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _toml_values_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _toml_values_equal(left_value, right_value)
+            for left_value, right_value in zip(left, right)
+        )
+    return left == right
+
+
+def _header_segments(record: TomlLine) -> tuple[str, ...] | None:
+    """Parse a TOML table header without mistaking quoted brackets for syntax."""
+
+    if not record.neutral_start:
+        return None
+    source = record.text.rstrip("\r\n")
+    index = 0
+    while index < len(source) and source[index] in " \t":
+        index += 1
+    if index >= len(source) or source[index] != "[":
+        return None
+    if source.startswith("[[", index):
+        closing = "]]"
+        index += 2
+    else:
+        closing = "]"
+        index += 1
+
+    segments: list[str] = []
+    bare_key_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    while True:
+        while index < len(source) and source[index] in " \t":
+            index += 1
+        if source.startswith(closing, index):
+            index += len(closing)
+            while index < len(source) and source[index] in " \t":
+                index += 1
+            if index < len(source) and source[index] != "#":
+                return None
+            return tuple(segments) if segments else None
+        if index >= len(source):
+            return None
+
+        if source[index] in {'"', "'"}:
+            quote = source[index]
+            key_start = index
+            index += 1
+            while index < len(source):
+                char = source[index]
+                if quote == '"' and char == "\\":
+                    index += 2
+                    continue
+                index += 1
+                if char == quote:
+                    break
+            else:
+                return None
+            raw_key = source[key_start:index]
+            try:
+                parsed_key = tomllib.loads(f"_modelwarden_key = {raw_key}\n")["_modelwarden_key"]
+            except (KeyError, tomllib.TOMLDecodeError):
+                return None
+            if not isinstance(parsed_key, str):
+                return None
+            segments.append(parsed_key)
+        else:
+            key_start = index
+            while index < len(source) and source[index] in bare_key_chars:
+                index += 1
+            if index == key_start:
+                return None
+            segments.append(source[key_start:index])
+
+        while index < len(source) and source[index] in " \t":
+            index += 1
+        if index < len(source) and source[index] == ".":
+            index += 1
+            continue
+        if source.startswith(closing, index):
+            continue
+        return None
+
+
+def _strip_managed_marker_lines(text: str) -> str:
+    """Remove ModelWarden marker comments while retaining every other line."""
+
+    edits: list[tuple[int, int]] = []
+    for record in _toml_lines(text):
+        stripped = record.text.strip()
+        if record.neutral_start and stripped in {BEGIN_MARKER, END_MARKER}:
+            edits.append((record.start, record.end))
+    for start, end in reversed(edits):
+        text = text[:start] + text[end:]
+    return text
+
+
+def _strip_managed_provider_table(text: str) -> str:
+    """Remove the provider table and its nested tables from root TOML.
+
+    This is deliberately source-preserving.  The next TOML table header ends
+    the owned section, so unrelated providers, comments, and root settings
+    remain byte-for-byte intact wherever the source format permits it.
+    """
+
+    records = _toml_lines(text)
+    start: TomlLine | None = None
+    start_index = 0
+    for index, record in enumerate(records):
+        segments = _header_segments(record)
+        if segments is not None and len(segments) >= 2 and segments[:2] == ("model_providers", PROVIDER_ID):
+            start = record
+            start_index = index
+            break
+    if start is None:
+        return text
+    end = len(text)
+    for record in records[start_index + 1 :]:
+        if not record.neutral_start or re.match(r"^[ \t]*\[", record.text) is None:
+            continue
+        segments = _header_segments(record)
+        if segments is None:
+            raise _error("config_conflict", "Codex config has an unsupported table header source form")
+        if segments[:2] != ("model_providers", PROVIDER_ID):
+            end = record.start
+            break
+    return text[: start.start] + text[end:]
+
+
+def _strip_active_provider(text: str) -> str:
+    """Remove active provider syntax after semantic ownership was verified."""
+
+    stripped = _strip_managed_marker_lines(text)
+    stripped = _strip_managed_provider_table(stripped)
+    parsed = _parse_config(stripped)
+    providers = parsed.get("model_providers")
+    if isinstance(providers, dict) and PROVIDER_ID in providers:
+        raise _error("config_conflict", "Codex ModelWarden provider uses an unsupported source form")
+    return stripped
+
+
+def _machine_host() -> str | None:
+    """This machine's host name as the OS reports it, when it is a valid header value."""
+    try:
+        name = socket.gethostname().strip()
+    except OSError:
+        return None
+    if not name or len(name.encode("utf-8")) > HOST_IDENTITY_MAX_BYTES or not all(" " <= c <= "~" for c in name):
+        return None
+    return name
+
+
+def _send_host_identity(paths: Paths) -> bool:
+    """The hook's opt-out applies to routed calls too: ``MODELWARDEN_HOOKS_SEND_HOST_IDENTITY``
+    or ``"send_host_identity": false`` in ``modelwarden/hooks.json``. An unreadable
+    hooks state omits the host."""
+    if (os.environ.get("MODELWARDEN_HOOKS_SEND_HOST_IDENTITY") or "").strip().lower() in HOST_IDENTITY_FALSE_VALUES:
+        return False
+    try:
+        state = _read_hooks_state(paths)
+    except ControllerError:
+        return False
+    return state is None or state.get("send_host_identity") is not False
+
+
+def _routed_identity_headers(paths: Paths) -> dict[str, str]:
+    """The display-only identity headers a new provider block carries."""
+    headers = {ROUTED_CLIENT_HEADER: ROUTED_CLIENT_LABEL}
+    if _send_host_identity(paths):
+        host = _machine_host()
+        if host is not None:
+            headers[ROUTED_HOST_HEADER] = host
+    return headers
+
+
+def _recorded_identity_headers(parsed: Mapping[str, Any]) -> dict[str, str]:
+    """The identity headers the current managed provider table carries (none before 0.4.4)."""
+    providers = parsed.get("model_providers")
+    provider = providers.get(PROVIDER_ID) if isinstance(providers, dict) else None
+    headers = provider.get("http_headers") if isinstance(provider, dict) else None
+    if not isinstance(headers, dict):
+        return {}
+    return {
+        name: value
+        for name, value in headers.items()
+        if name in (ROUTED_CLIENT_HEADER, ROUTED_HOST_HEADER) and isinstance(value, str)
+    }
+
+
+def _provider_block(
+    paths: Paths,
+    base_url: str,
+    auth_enabled: bool,
+    interval: int,
+    identity_headers: Mapping[str, str] | None = None,
+) -> str:
+    lines = [
+        BEGIN_MARKER,
+        f"[model_providers.{PROVIDER_ID}]",
+        'name = "ModelWarden"',
+        f"base_url = {_toml_string(_provider_base_url(base_url))}",
+        'wire_api = "responses"',
+        "supports_websockets = false",
+        "requires_openai_auth = false",
+    ]
+    if identity_headers:
+        pairs = ", ".join(
+            f"{_toml_string(name)} = {_toml_string(value)}" for name, value in identity_headers.items()
+        )
+        lines.append(f"http_headers = {{ {pairs} }}")
+    if auth_enabled:
+        lines.extend(
+            [
+                "",
+                f"[model_providers.{PROVIDER_ID}.auth]",
+                f"command = {_toml_string(str(paths.auth_helper))}",
+                "args = []",
+                "timeout_ms = 5000",
+                f"refresh_interval_ms = {interval * 1000}",
+            ]
+        )
+    lines.append(END_MARKER)
+    return "\n".join(lines) + "\n"
+
+
+def _append_provider_block(text: str, block: str) -> str:
+    """Append a managed provider block while retaining source formatting."""
+
+    updated = text
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    if updated and not updated.endswith("\n\n"):
+        updated += "\n"
+    return updated + block.lstrip("\n")
+
+
+DELETE = object()
+
+
+def _set_root_values(text: str, changes: Mapping[str, str | object]) -> str:
+    parsed_before = _parse_config(text)
+    records = _toml_lines(text)
+    table_start = next(
+        (
+            record.start
+            for record in records
+            if record.neutral_start and re.match(r"^[ \t]*\[", record.text)
+        ),
+        len(text),
+    )
+    edits: list[tuple[int, int, str]] = []
+    insertions: list[str] = []
+    for key, value in changes.items():
+        pattern = re.compile(
+            rf"^[ \t]*(?:{re.escape(key)}|\"{re.escape(key)}\"|'{re.escape(key)}')[ \t]*="
+        )
+        matches = [
+            (index, record)
+            for index, record in enumerate(records)
+            if record.start < table_start and record.neutral_start and pattern.match(record.text)
+        ]
+        if len(matches) > 1:
+            raise _error("config_conflict", f"Codex config contains duplicate {key} settings")
+        replacement = None if value is DELETE else f"{key} = {_toml_string(str(value))}\n"
+        if matches:
+            index, record = matches[0]
+            end = record.end
+            while not records[index].neutral_end:
+                index += 1
+                if index >= len(records):
+                    raise _error("config_conflict", f"Codex {key} setting has an unsupported source form")
+                end = records[index].end
+            edits.append((record.start, end, replacement or ""))
+        elif replacement is not None:
+            if key in parsed_before:
+                raise _error("config_conflict", f"Codex {key} setting has an unsupported source form")
+            insertions.append(replacement)
+    edits.sort(key=lambda item: item[0])
+    root_parts: list[str] = []
+    position = 0
+    for start, end, replacement in edits:
+        if start < position or end > table_start:
+            raise _error("config_conflict", "Codex managed settings overlap unexpectedly")
+        root_parts.extend((text[position:start], replacement))
+        position = end
+    root_parts.append(text[position:table_start])
+    root = "".join(root_parts)
+    if insertions:
+        if root and not root.endswith("\n"):
+            root += "\n"
+        root += "".join(insertions)
+        if table_start < len(text) and not root.endswith("\n\n"):
+            root += "\n"
+    updated = root + text[table_start:]
+    reparsed = _parse_config(updated)
+    for key, value in changes.items():
+        if value is DELETE:
+            if key in reparsed:
+                raise _error("config_error", f"Codex {key} setting could not be removed")
+        elif reparsed.get(key) != str(value):
+            raise _error("config_error", f"Codex {key} setting could not be updated")
+    return updated
+
+
+def _read_config(paths: Paths, path: Path | None = None) -> tuple[bytes, str, dict[str, Any]]:
+    target = paths.config if path is None else path
+    raw = _read_bounded(target, 4 * 1024 * 1024, missing_ok=True) or b""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _error("config_error", "Codex configuration is not UTF-8") from exc
+    return raw, text, _parse_config(text)
+
+
+def _require_config_unchanged(paths: Paths, expected: bytes) -> None:
+    """Refuse a detected external config edit immediately before replacement.
+
+    The plugin lock coordinates plugin instances, but Codex and the user do
+    not share that lock.  Re-reading the bounded source just before the first
+    write closes the long read/fetch/render window without pretending POSIX
+    replacement is a cross-process compare-and-swap operation.
+    """
+
+    current = _read_bounded(paths.config, 4 * 1024 * 1024, missing_ok=True) or b""
+    if current != expected:
+        raise _error(
+            "config_conflict",
+            "Codex config changed while the ModelWarden update was being prepared; retry the request",
+        )
+
+
+def _require_path_unchanged(path: Path, expected: bytes) -> None:
+    """Check an explicitly selected configuration path before publication."""
+
+    current = _read_bounded(path, 4 * 1024 * 1024, missing_ok=True) or b""
+    if current != expected:
+        raise _error(
+            "config_conflict",
+            "Codex configuration changed while the ModelWarden update was being prepared; retry the request",
+        )
+
+
+def _original_values(parsed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for key in MANAGED_KEYS:
+        if key in parsed:
+            value = parsed[key]
+            if not isinstance(value, str):
+                raise _error("config_error", f"Codex {key} setting is not a string")
+            result[key] = {"present": True, "value": value}
+        else:
+            result[key] = {"present": False, "value": None}
+    return result
+
+
+def _validate_original_values(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict) or set(value) != set(MANAGED_KEYS):
+        raise _error("state_error", "ModelWarden Codex activation restore state is invalid")
+    result: dict[str, dict[str, Any]] = {}
+    for key in MANAGED_KEYS:
+        original = value.get(key)
+        if not isinstance(original, dict) or set(original) != {"present", "value"}:
+            raise _error("state_error", "ModelWarden Codex activation restore state is invalid")
+        present = original.get("present")
+        original_value = original.get("value")
+        if not isinstance(present, bool) or (present and not isinstance(original_value, str)):
+            raise _error("state_error", "ModelWarden Codex activation restore state is invalid")
+        if not present and original_value is not None:
+            raise _error("state_error", "ModelWarden Codex activation restore state is invalid")
+        result[key] = {"present": present, "value": original_value}
+    return result
+
+
+def _decode_root_snapshot(activation: Mapping[str, Any]) -> FileSnapshot:
+    existed = activation.get("original_root_existed")
+    mode = activation.get("original_root_mode")
+    encoded = activation.get("original_root_b64")
+    if not isinstance(existed, bool) or not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o777:
+        raise _error("state_error", "ModelWarden Codex original root snapshot is invalid")
+    if not isinstance(encoded, str):
+        raise _error("state_error", "ModelWarden Codex original root snapshot is unavailable")
+    try:
+        content = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError):
+        raise _error("state_error", "ModelWarden Codex original root snapshot is invalid") from None
+    if len(content) > 4 * 1024 * 1024:
+        raise _error("state_error", "ModelWarden Codex original root snapshot exceeds its size bound")
+    if not existed and content:
+        raise _error("state_error", "ModelWarden Codex original root snapshot is invalid")
+    if existed:
+        try:
+            _parse_config(content.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise _error("state_error", "ModelWarden Codex original root snapshot is invalid") from exc
+    expected_hash = activation.get("original_root_sha256")
+    if expected_hash is not None and (
+        not isinstance(expected_hash, str) or hashlib.sha256(content).hexdigest() != expected_hash
+    ):
+        raise _error("state_error", "ModelWarden Codex original root snapshot integrity is invalid")
+    return FileSnapshot(existed=existed, content=content, mode=mode)
+
+
+def _snapshot_activation(
+    snapshot: FileSnapshot,
+    *,
+    active_content: bytes,
+    active_mode: int,
+    managed: Mapping[str, Any],
+    provider_block: str,
+    original_values: Mapping[str, Any],
+    original_provider_block: str | None,
+) -> dict[str, Any]:
+    return {
+        "managed": dict(managed),
+        "provider_block_sha256": hashlib.sha256(provider_block.encode("utf-8")).hexdigest(),
+        "original": _validate_original_values(dict(original_values)),
+        "original_provider_block": original_provider_block,
+        "original_root_existed": snapshot.existed,
+        "original_root_mode": snapshot.mode,
+        "original_root_b64": base64.b64encode(snapshot.content).decode("ascii"),
+        "original_root_sha256": hashlib.sha256(snapshot.content).hexdigest(),
+        "active_root_sha256": hashlib.sha256(active_content).hexdigest(),
+        "active_root_mode": active_mode,
+    }
+
+
+def _config_for_setup(
+    paths: Paths,
+    text: str,
+    parsed: Mapping[str, Any],
+    previous_state: Mapping[str, Any] | None,
+    *,
+    base_url: str,
+    model: str,
+    effort: str,
+    auth_enabled: bool,
+    interval: int,
+) -> tuple[bytes, dict[str, dict[str, Any]], dict[str, str], str]:
+    without_block, old_block = _managed_block(text)
+    providers = parsed.get("model_providers", {})
+    existing_provider = providers.get(PROVIDER_ID) if isinstance(providers, dict) else None
+    if previous_state is None:
+        if old_block is not None or existing_provider is not None:
+            raise _error("config_conflict", "Codex already has an unmanaged modelwarden provider")
+        originals = _original_values(parsed)
+    else:
+        if old_block is None:
+            raise _error("config_conflict", "the managed ModelWarden provider block is missing")
+        expected_hash = previous_state.get("provider_block_sha256")
+        if not isinstance(expected_hash, str) or hashlib.sha256(old_block.encode("utf-8")).hexdigest() != expected_hash:
+            raise _error("config_conflict", "the managed ModelWarden provider block was edited outside the plugin")
+        originals_value = previous_state.get("original")
+        originals = _validate_original_values(originals_value)
+        if parsed.get("model_provider") != PROVIDER_ID or parsed.get("model_catalog_json") != str(paths.catalog):
+            raise _error("config_conflict", "Codex ModelWarden provider or catalog selection was changed outside the plugin")
+    managed = {
+        "model": model,
+        "model_provider": PROVIDER_ID,
+        "model_reasoning_effort": effort,
+        "model_catalog_json": str(paths.catalog),
+    }
+    updated = _set_root_values(without_block, managed)
+    if previous_state is not None and previous_state.get("active") is True:
+        # The active root holds a copy of the activated provider table, which
+        # must stay equal to the profile's: keep the recorded identity headers.
+        # Deactivate, set up and activate again to refresh them.
+        identity_headers = _recorded_identity_headers(parsed)
+    else:
+        identity_headers = _routed_identity_headers(paths)
+    block = _provider_block(paths, base_url, auth_enabled, interval, identity_headers)
+    updated = _append_provider_block(updated, block)
+    reparsed = _parse_config(updated)
+    if any(reparsed.get(key) != value for key, value in managed.items()):
+        raise _error("config_error", "managed Codex settings could not be installed")
+    return updated.encode("utf-8"), originals, managed, block
+
+
+def _write_config(
+    paths: Paths,
+    rendered: bytes,
+    *,
+    expected: FileSnapshot | None = None,
+) -> str:
+    try:
+        return CATALOG._write_atomic(
+            paths.config,
+            rendered,
+            expected=expected.destination_token() if expected is not None else None,
+            expected_exists=expected.existed if expected is not None else None,
+        )
+    except CATALOG.CatalogError as exc:
+        raise _error("filesystem_error", str(exc)) from exc
+
+
+AUTH_HELPER = b"""#!/usr/bin/env python3
+from pathlib import Path
+import os
+import stat
+import sys
+
+path = Path(__file__).resolve().parent.parent / "client-api-key"
+try:
+    metadata = os.lstat(path)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise OSError
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        raw = os.read(descriptor, 16385)
+    finally:
+        os.close(descriptor)
+    value = raw.decode("utf-8").strip()
+    encoded = value.encode("ascii")
+    if not value or len(encoded) > 16384 or any(byte <= 0x20 or byte == 0x7f for byte in encoded):
+        raise ValueError
+except (OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError):
+    print("ModelWarden client credential is unavailable", file=sys.stderr)
+    raise SystemExit(1)
+sys.stdout.write(value + "\\n")
+"""
+
+
+def _write_catalog(
+    paths: Paths,
+    rendered: bytes,
+    *,
+    expected: FileSnapshot | None = None,
+) -> str:
+    try:
+        return CATALOG._write_atomic(
+            paths.catalog,
+            rendered,
+            expected=expected.destination_token() if expected is not None else None,
+            expected_exists=expected.existed if expected is not None else None,
+        )
+    except CATALOG.CatalogError as exc:
+        raise _error("filesystem_error", str(exc)) from exc
+
+
+def _base_state(
+    paths: Paths,
+    *,
+    base_url: str,
+    interval: int,
+    model: str,
+    effort: str,
+    originals: Mapping[str, Any],
+    managed: Mapping[str, str],
+    block: str,
+    auth_enabled: bool,
+    rendered_catalog: bytes,
+    rendered_config: bytes,
+    owned_backups: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "layout": "profile",
+        "base_url": base_url,
+        "provider_base_url": _provider_base_url(base_url),
+        "refresh_interval_seconds": interval,
+        "last_refresh_attempt_unix": int(time.time()),
+        "last_refresh_success_unix": int(time.time()),
+        "last_refresh_error": None,
+        "selected_model": model,
+        "selected_effort": effort,
+        "auth_enabled": auth_enabled,
+        "catalog_path": str(paths.catalog),
+        "config_path": str(paths.config),
+        "profile_path": str(paths.config),
+        "root_config_path": str(paths.root_config),
+        "native_cache_path": str(paths.native_cache),
+        "credential_path": str(paths.credential),
+        "auth_helper_path": str(paths.auth_helper),
+        "original": originals,
+        "managed": dict(managed),
+        "provider_block_sha256": hashlib.sha256(block.encode("utf-8")).hexdigest(),
+        "catalog_sha256": hashlib.sha256(rendered_catalog).hexdigest(),
+        "profile_sha256": hashlib.sha256(rendered_config).hexdigest(),
+        "active": False,
+        "activation": None,
+        "owned_backups": list(owned_backups or []),
+    }
+
+
+def _backup_from_result(result: str) -> str | None:
+    marker = "; backup: "
+    if marker not in result:
+        return None
+    value = result.rsplit(marker, 1)[1].strip()
+    return value if value else None
+
+
+def _record_owned_backup(state: dict[str, Any], result: str) -> None:
+    value = _backup_from_result(result)
+    if value is None:
+        return
+    existing = state.get("owned_backups")
+    backups = list(existing) if isinstance(existing, list) else []
+    if value not in backups:
+        backups.append(value)
+    state["owned_backups"] = backups
+
+
+def _owned_backup_paths(paths: Paths, state: Mapping[str, Any]) -> list[Path]:
+    values = state.get("owned_backups", [])
+    if not isinstance(values, list):
+        raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+    targets = {
+        paths.config.name: paths.config.parent,
+        paths.root_config.name: paths.root_config.parent,
+        paths.catalog.name: paths.catalog.parent,
+    }
+    result: list[Path] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+        candidate = Path(value)
+        if not candidate.is_absolute() or candidate.parent not in set(targets.values()):
+            raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+        target = next(
+            (
+                name
+                for name, parent in targets.items()
+                if parent == candidate.parent and candidate.name.startswith(f"{name}.bak-")
+            ),
+            None,
+        )
+        if target is None:
+            raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+        if candidate not in result:
+            result.append(candidate)
+    return result
+
+
+def _write_config_path(
+    path: Path,
+    rendered: bytes,
+    *,
+    expected: FileSnapshot | None = None,
+    mode: int | None = None,
+) -> str:
+    """Atomically publish a Codex config/profile using the catalog writer."""
+
+    try:
+        return CATALOG._write_atomic(
+            path,
+            rendered,
+            expected=expected.destination_token() if expected is not None else None,
+            expected_exists=expected.existed if expected is not None else None,
+            mode=mode,
+        )
+    except CATALOG.CatalogError as exc:
+        raise _error("filesystem_error", str(exc)) from exc
+
+
+def _legacy_global_state_valid(
+    paths: Paths,
+    state: Mapping[str, Any],
+) -> tuple[bytes, str, dict[str, Any], str, dict[str, Any]]:
+    """Validate ownership of a schema-v2 global install before migration.
+
+    Migration is deliberately strict.  A root config that no longer contains
+    exactly the state-recorded managed values is external state, even if the
+    provider marker still exists.  Refusing such a state avoids producing a
+    profile that disagrees with the active global configuration.
+    """
+
+    if state.get("schema_version") not in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+        raise _error("state_error", "ModelWarden Codex state is not a legacy global installation")
+    raw, text, parsed = _read_config(paths, paths.root_config)
+    without_block, block = _managed_block(text)
+    expected_hash = state.get("provider_block_sha256")
+    if (
+        block is None
+        or not isinstance(expected_hash, str)
+        or hashlib.sha256(block.encode("utf-8")).hexdigest() != expected_hash
+    ):
+        raise _error("config_conflict", "the legacy ModelWarden provider block was edited outside the plugin")
+    managed = state.get("managed")
+    if (
+        not isinstance(managed, dict)
+        or set(managed) != set(MANAGED_KEYS)
+        or any(not isinstance(key, str) or not isinstance(value, str) for key, value in managed.items())
+    ):
+        raise _error("state_error", "legacy ModelWarden managed settings are invalid")
+    for key in MANAGED_KEYS:
+        if parsed.get(key) != managed.get(key):
+            raise _error("config_conflict", "legacy ModelWarden root settings were edited outside the plugin")
+    activation = state.get("activation")
+    if not isinstance(activation, dict):
+        raise _error("state_error", "legacy ModelWarden activation restore state is unavailable")
+    original_root = _decode_root_snapshot(activation)
+    original_values = activation.get("original")
+    if original_values is None:
+        if not original_root.existed:
+            original_values = _original_values({})
+        else:
+            try:
+                original_values = _original_values(_parse_config(original_root.content.decode("utf-8")))
+            except UnicodeDecodeError as exc:
+                raise _error("state_error", "legacy ModelWarden activation restore state is invalid") from exc
+    normalized_originals = _validate_original_values(original_values)
+    original_provider_block = activation.get("original_provider_block")
+    if original_provider_block is not None and not isinstance(original_provider_block, str):
+        raise _error("state_error", "legacy ModelWarden original provider block is invalid")
+    active_root_hash = activation.get("active_root_sha256")
+    if not isinstance(active_root_hash, str) or hashlib.sha256(raw).hexdigest() != active_root_hash:
+        raise _error("config_conflict", "legacy ModelWarden root configuration was edited outside the plugin")
+    active_root_mode = activation.get("active_root_mode")
+    if not isinstance(active_root_mode, int) or isinstance(active_root_mode, bool) or not 0 <= active_root_mode <= 0o777:
+        raise _error("state_error", "legacy ModelWarden active root mode is invalid")
+    current_mode = stat.S_IMODE(_regular_file(paths.root_config).st_mode)  # type: ignore[union-attr]
+    if current_mode != active_root_mode:
+        raise _error("config_conflict", "legacy ModelWarden root mode was edited outside the plugin")
+    restored_activation = dict(activation)
+    restored_activation["original"] = normalized_originals
+    restored_activation["original_root_existed"] = original_root.existed
+    restored_activation["original_root_mode"] = original_root.mode
+    restored_activation["original_root_b64"] = base64.b64encode(original_root.content).decode("ascii")
+    restored_activation["original_root_sha256"] = hashlib.sha256(original_root.content).hexdigest()
+    restored_activation["active_root_sha256"] = active_root_hash
+    restored_activation["active_root_mode"] = active_root_mode
+    catalog = _load_catalog_file(paths, state)
+    return raw, without_block, catalog, block, restored_activation
+
+
+def _migrate_global_locked(paths: Paths, state: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+    """Adopt a verified schema-v2 global install into the private profile.
+
+    The active root remains byte-identical during adoption.  The generated
+    profile mirrors the verified managed values and the state records that the
+    root is currently active, allowing an explicit deactivate/uninstall to
+    restore the legacy snapshot later.
+    """
+
+    _check_deadline(deadline)
+    raw_root, without_block, _catalog, block, legacy_activation = _legacy_global_state_valid(paths, state)
+    if _regular_file(paths.config, missing_ok=True) is not None:
+        raise _error("config_conflict", "ModelWarden profile already exists and cannot be adopted safely")
+    managed = state.get("managed")
+    assert isinstance(managed, dict)
+    profile_text = _set_root_values("", managed)
+    profile_text = _append_provider_block(profile_text, block)
+    rendered_profile = profile_text.encode("utf-8")
+    snapshots = {
+        paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+        paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+    }
+    backups = _backup_snapshot(paths.config)
+    # The root is not being written, but retaining its exact identity in state
+    # gives deactivate a diagnostic if a user edits it while adoption runs.
+    _require_path_unchanged(paths.root_config, raw_root)
+    published: dict[Path, FileSnapshot] = {}
+    try:
+        _check_deadline(deadline)
+        profile_result = _write_config(paths, rendered_profile, expected=snapshots[paths.config])
+        _capture_published(published, paths.config, 4 * 1024 * 1024)
+        state = dict(state)
+        state.update(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "layout": "profile",
+                "config_path": str(paths.config),
+                "profile_path": str(paths.config),
+                "root_config_path": str(paths.root_config),
+                "native_cache_path": str(paths.native_cache),
+                "profile_sha256": hashlib.sha256(rendered_profile).hexdigest(),
+                "active": True,
+                "activation": {
+                    "managed": dict(managed),
+                    "provider_block_sha256": hashlib.sha256(block.encode("utf-8")).hexdigest(),
+                    "original": legacy_activation["original"],
+                    "original_provider_block": legacy_activation.get("original_provider_block"),
+                    "original_root_existed": legacy_activation["original_root_existed"],
+                    "original_root_mode": legacy_activation["original_root_mode"],
+                    "original_root_b64": legacy_activation["original_root_b64"],
+                    "original_root_sha256": legacy_activation["original_root_sha256"],
+                    "active_root_sha256": hashlib.sha256(raw_root).hexdigest(),
+                    "active_root_mode": legacy_activation["active_root_mode"],
+                },
+                "migration": {"from_schema_version": GLOBAL_SCHEMA_VERSION, "root_sha256": hashlib.sha256(raw_root).hexdigest()},
+            }
+        )
+        _record_owned_backup(state, profile_result)
+        _write_state(paths, state, expected=snapshots[paths.state])
+        _capture_published(published, paths.state, MAX_STATE_BYTES)
+        _check_deadline(deadline)
+    except ControllerError as original_error:
+        try:
+            _restore_snapshots(
+                snapshots,
+                preserve_backups=backups,
+                published=published,
+            )
+        except ControllerError as rollback_error:
+            raise rollback_error from original_error
+        raise
+    return state
+
+
+def _profile_state_valid(paths: Paths, state: Mapping[str, Any]) -> tuple[bytes, str, dict[str, Any], str]:
+    """Read a profile and verify all plugin-owned identity fields."""
+
+    raw, text, parsed = _read_config(paths)
+    expected_profile_hash = state.get("profile_sha256")
+    if not isinstance(expected_profile_hash, str) or hashlib.sha256(raw).hexdigest() != expected_profile_hash:
+        raise _error("config_conflict", "the managed ModelWarden profile was edited outside the plugin")
+    without_block, block = _managed_block(text)
+    expected_block_hash = state.get("provider_block_sha256")
+    if (
+        block is None
+        or not isinstance(expected_block_hash, str)
+        or hashlib.sha256(block.encode("utf-8")).hexdigest() != expected_block_hash
+    ):
+        raise _error("config_conflict", "the managed ModelWarden profile provider block was edited outside the plugin")
+    managed = state.get("managed")
+    if not isinstance(managed, dict) or set(managed) != set(MANAGED_KEYS):
+        raise _error("state_error", "ModelWarden Codex managed settings are invalid")
+    for key in MANAGED_KEYS:
+        if parsed.get(key) != managed.get(key):
+            raise _error("config_conflict", "the managed ModelWarden profile settings were edited outside the plugin")
+    _validate_original_values(state.get("original"))
+    if parsed.get("model_provider") != PROVIDER_ID or parsed.get("model_catalog_json") != str(paths.catalog):
+        raise _error("config_conflict", "the managed ModelWarden profile provider or catalog was changed outside the plugin")
+    return raw, without_block, parsed, block
+
+
+def setup(
+    *,
+    model: str,
+    effort: str,
+    base_url: str = DEFAULT_BASE_URL,
+    refresh_interval_seconds: int = DEFAULT_REFRESH_INTERVAL_SECONDS,
+    codex_home: str | Path | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    disable_auth: bool = False,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    _ensure_layout(paths)
+    interval = _validate_interval(refresh_interval_seconds)
+    with _locked(paths, deadline=deadline):
+        _check_deadline(deadline)
+        previous_state = _read_state(paths, required=False, migrate=False, deadline=deadline)
+        if previous_state is not None and previous_state.get("schema_version") in {
+            LEGACY_SCHEMA_VERSION,
+            GLOBAL_SCHEMA_VERSION,
+        }:
+            # Adopt the old root-owned install before fetching anything.  An
+            # active adopted install must keep its root/profile values equal;
+            # changing them here would create a hybrid configuration.
+            if (
+                model != previous_state.get("selected_model")
+                or effort != previous_state.get("selected_effort")
+                or base_url != previous_state.get("base_url")
+                or refresh_interval_seconds != previous_state.get("refresh_interval_seconds")
+            ):
+                raise _error(
+                    "config_conflict",
+                    "the migrated ModelWarden installation is active; deactivate it before changing setup values",
+                )
+            previous_state = _migrate_global_locked(paths, previous_state, deadline=deadline)
+        auth_source_configured = any(
+            os.environ.get(name) is not None
+            for name in ("MODELWARDEN_CLIENT_API_KEY", "MODELWARDEN_CLIENT_API_KEY_FILE")
+        )
+        auth_state_changes = previous_state is not None and (
+            (previous_state.get("auth_enabled") is True and disable_auth)
+            or (
+                previous_state.get("auth_enabled") is not True
+                and not disable_auth
+                and auth_source_configured
+            )
+        )
+        if previous_state is not None and previous_state.get("schema_version") == SCHEMA_VERSION and previous_state.get("active") is True and (
+            model != previous_state.get("selected_model")
+            or effort != previous_state.get("selected_effort")
+            or base_url != previous_state.get("base_url")
+            or refresh_interval_seconds != previous_state.get("refresh_interval_seconds")
+            or auth_state_changes
+        ):
+            raise _error(
+                "config_conflict",
+                "the ModelWarden profile is active in the root config; deactivate it before changing setup values",
+            )
+        if disable_auth and any(
+            os.environ.get(name)
+            for name in ("MODELWARDEN_CLIENT_API_KEY", "MODELWARDEN_CLIENT_API_KEY_FILE")
+        ):
+            raise _error("credential_error", "--disable-auth conflicts with a configured client credential")
+        credential = (
+            None
+            if disable_auth
+            else _credential_from_environment(paths, reuse_managed=previous_state is not None)
+        )
+        catalog, rendered_catalog = _fetch_catalog(
+            base_url,
+            credential,
+            _deadline_timeout(timeout, deadline),
+        )
+        _check_deadline(deadline)
+        selected = _selectable(catalog, model, effort)
+        raw_config, text, parsed = _read_config(paths)
+        if previous_state is not None and previous_state.get("schema_version") == SCHEMA_VERSION:
+            _profile_state_valid(paths, previous_state)
+        rendered_config, originals, managed, block = _config_for_setup(
+            paths,
+            text,
+            parsed,
+            previous_state,
+            base_url=base_url,
+            model=model,
+            effort=effort,
+            auth_enabled=credential is not None,
+            interval=interval,
+        )
+        snapshots = {
+            paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
+            paths.auth_helper: _snapshot_file(paths.auth_helper, len(AUTH_HELPER) + 4096),
+            paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
+            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+            paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+        }
+        backup_snapshots = _backup_snapshot(paths.catalog, paths.config)
+        _require_config_unchanged(paths, raw_config)
+        published: dict[Path, FileSnapshot] = {}
+        try:
+            _check_deadline(deadline)
+            catalog_result = _write_catalog(paths, rendered_catalog, expected=snapshots[paths.catalog])
+            _capture_published(published, paths.catalog, CATALOG.MAX_RESPONSE_BYTES)
+            _atomic_private_write(paths.auth_helper, AUTH_HELPER, 0o700, expected=snapshots[paths.auth_helper])
+            _capture_published(published, paths.auth_helper, len(AUTH_HELPER) + 4096)
+            if credential is not None:
+                _atomic_private_write(
+                    paths.credential,
+                    (credential + "\n").encode("utf-8"),
+                    0o600,
+                    expected=snapshots[paths.credential],
+                )
+            else:
+                _remove_regular_file(paths.credential, expected=snapshots[paths.credential])
+            _capture_published(published, paths.credential, MAX_CREDENTIAL_BYTES)
+            config_result = _write_config(paths, rendered_config, expected=snapshots[paths.config])
+            _capture_published(published, paths.config, 4 * 1024 * 1024)
+            state = _base_state(
+                paths,
+                base_url=base_url,
+                interval=interval,
+                model=model,
+                effort=effort,
+                originals=originals,
+                managed=managed,
+                block=block,
+                auth_enabled=credential is not None,
+                rendered_catalog=rendered_catalog,
+                rendered_config=rendered_config,
+                owned_backups=(
+                    list(previous_state.get("owned_backups", []))
+                    if previous_state is not None and isinstance(previous_state.get("owned_backups"), list)
+                    else []
+                ),
+            )
+            _record_owned_backup(state, catalog_result)
+            _record_owned_backup(state, config_result)
+            if previous_state is not None and previous_state.get("active") is True:
+                # A same-value setup after guarded migration keeps the root
+                # activation relationship; the shared catalog path remains
+                # valid for both profile and root consumers.
+                state["active"] = True
+                state["activation"] = previous_state.get("activation")
+                state["active_profile_sha256"] = hashlib.sha256(rendered_config).hexdigest()
+            _write_state(paths, state, expected=snapshots[paths.state])
+            _capture_published(published, paths.state, MAX_STATE_BYTES)
+            _check_deadline(deadline)
+        except ControllerError as original_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    preserve_backups=backup_snapshots,
+                    published=published,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from original_error
+            raise
+    return {
+        "ok": True,
+        "action": "setup",
+        "model": selected["slug"],
+        "effort": effort,
+        "models": len(catalog["models"]),
+        "refresh_interval_seconds": interval,
+        "config": config_result.split(":", 1)[0],
+        "restart_required": True,
+        "new_thread_required": True,
+        "message": "Start a new Codex process or thread to consume the ModelWarden profile",
+    }
+
+
+def _load_catalog_file(paths: Paths, state: Mapping[str, Any]) -> dict[str, Any]:
+    raw = _read_bounded(paths.catalog, CATALOG.MAX_RESPONSE_BYTES)
+    assert raw is not None
+    expected_hash = state.get("catalog_sha256")
+    if not isinstance(expected_hash, str) or hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise _error("catalog_error", "managed Codex catalog failed its integrity check")
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _error("catalog_error", "managed Codex catalog is invalid") from exc
+    if not isinstance(value, dict):
+        raise _error("catalog_error", "managed Codex catalog is invalid")
+    return value
+
+
+def _refresh_locked(
+    paths: Paths,
+    state: dict[str, Any],
+    *,
+    force: bool,
+    timeout: float,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    _check_deadline(deadline)
+    if state.get("schema_version") == SCHEMA_VERSION:
+        _profile_state_valid(paths, state)
+    interval = _validate_interval(state.get("refresh_interval_seconds"))
+    now = int(time.time())
+    last = state.get("last_refresh_success_unix")
+    if (
+        not force
+        and isinstance(last, int)
+        and now - last < interval
+        and _regular_file(paths.catalog, missing_ok=True) is not None
+    ):
+        _check_deadline(deadline)
+        _load_catalog_file(paths, state)
+        return {
+            "ok": True,
+            "action": "refresh",
+            "refreshed": False,
+            "reason": "not_due",
+            "next_refresh_in_seconds": max(0, interval - (now - last)),
+        }
+    snapshots = {
+        paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
+        paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
+        paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+    }
+    backup_snapshots = _backup_snapshot(paths.catalog)
+    state["last_refresh_attempt_unix"] = now
+    try:
+        credential = (
+            _credential_from_environment(paths, reuse_managed=True)
+            if state.get("auth_enabled") is True
+            else None
+        )
+        if state.get("auth_enabled") is True and credential is None:
+            raise _error("credential_error", "managed client credential is unavailable")
+        catalog, rendered = _fetch_catalog(
+            str(state.get("base_url", "")),
+            credential,
+            _deadline_timeout(timeout, deadline),
+        )
+        _check_deadline(deadline)
+    except ControllerError as exc:
+        # A failed fetch has not touched catalog/credential. Preserve the
+        # historical diagnostic state update, but leave all managed bytes
+        # unchanged if recording that diagnostic itself fails.
+        state["last_refresh_error"] = {"code": exc.code, "message": exc.message}
+        published_fetch: dict[Path, FileSnapshot] = {}
+        try:
+            _check_deadline(deadline)
+            _write_state(paths, state, expected=snapshots[paths.state])
+            _capture_published(published_fetch, paths.state, MAX_STATE_BYTES)
+            _check_deadline(deadline)
+        except ControllerError as write_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    preserve_backups=backup_snapshots,
+                    published=published_fetch,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from write_error
+            raise write_error from exc
+        raise
+
+    published: dict[Path, FileSnapshot] = {}
+    try:
+        _check_deadline(deadline)
+        result = _write_catalog(paths, rendered, expected=snapshots[paths.catalog])
+        _capture_published(published, paths.catalog, CATALOG.MAX_RESPONSE_BYTES)
+        if credential is not None:
+            _atomic_private_write(
+                paths.credential,
+                (credential + "\n").encode("utf-8"),
+                0o600,
+                expected=snapshots[paths.credential],
+            )
+            _capture_published(published, paths.credential, MAX_CREDENTIAL_BYTES)
+        _record_owned_backup(state, result)
+        state["catalog_sha256"] = hashlib.sha256(rendered).hexdigest()
+        state["last_refresh_success_unix"] = int(time.time())
+        state["last_refresh_error"] = None
+        _write_state(paths, state, expected=snapshots[paths.state])
+        _capture_published(published, paths.state, MAX_STATE_BYTES)
+        _check_deadline(deadline)
+        return {
+            "ok": True,
+            "action": "refresh",
+            "refreshed": True,
+            "catalog": result.split(":", 1)[0],
+            "models": len(catalog["models"]),
+            "selection_preserved": True,
+            "restart_required_for_catalog_changes": True,
+            "new_thread_required": True,
+            "message": "Start a new Codex process or thread to consume the refreshed profile catalog",
+        }
+    except ControllerError as exc:
+        try:
+            _restore_snapshots(
+                snapshots,
+                preserve_backups=backup_snapshots,
+                published=published,
+            )
+        except ControllerError as rollback_error:
+            raise rollback_error from exc
+        raise
+
+
+def refresh(
+    *,
+    force: bool = False,
+    codex_home: str | Path | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    with _locked(paths, deadline=deadline):
+        state = _read_state(paths, migrate=False, deadline=deadline)
+        assert state is not None
+        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+            state = _migrate_global_locked(paths, state, deadline=deadline)
+        return _refresh_locked(paths, state, force=force, timeout=timeout, deadline=deadline)
+
+
+def select(
+    *,
+    model: str,
+    effort: str,
+    codex_home: str | Path | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    with _locked(paths, deadline=deadline):
+        state = _read_state(paths, migrate=False, deadline=deadline)
+        assert state is not None
+        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+            state = _migrate_global_locked(paths, state, deadline=deadline)
+            if state.get("active") is True and (
+                model != state.get("selected_model") or effort != state.get("selected_effort")
+            ):
+                raise _error(
+                    "config_conflict",
+                    "the migrated ModelWarden installation is active; deactivate it before changing selection",
+                )
+        elif state.get("active") is True and (
+            model != state.get("selected_model") or effort != state.get("selected_effort")
+        ):
+            raise _error(
+                "config_conflict",
+                "the ModelWarden profile is active in the root config; deactivate it before changing selection",
+            )
+        _refresh_locked(paths, state, force=False, timeout=timeout, deadline=deadline)
+        _check_deadline(deadline)
+        state = _read_state(paths, deadline=deadline)
+        assert state is not None
+        catalog = _load_catalog_file(paths, state)
+        selected = _selectable(catalog, model, effort)
+        raw_config, text, parsed = _read_config(paths)
+        without_block, block = _managed_block(text)
+        if block is None or hashlib.sha256(block.encode("utf-8")).hexdigest() != state.get("provider_block_sha256"):
+            raise _error("config_conflict", "the managed ModelWarden provider block was changed outside the plugin")
+        if parsed.get("model_provider") != PROVIDER_ID or parsed.get("model_catalog_json") != str(paths.catalog):
+            raise _error("config_conflict", "Codex ModelWarden provider or catalog selection was changed outside the plugin")
+        managed_value = state.get("managed")
+        if not isinstance(managed_value, dict):
+            raise _error("state_error", "ModelWarden Codex managed settings are invalid")
+        managed = dict(managed_value)
+        managed.update({"model": model, "model_reasoning_effort": effort})
+        updated = _set_root_values(without_block, managed)
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        if updated and not updated.endswith("\n\n"):
+            updated += "\n"
+        updated += block.lstrip("\n")
+        _parse_config(updated)
+        snapshots = {
+            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+            paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+        }
+        backup_snapshots = _backup_snapshot(paths.config)
+        _require_config_unchanged(paths, raw_config)
+        published: dict[Path, FileSnapshot] = {}
+        try:
+            _check_deadline(deadline)
+            config_result = _write_config(paths, updated.encode("utf-8"), expected=snapshots[paths.config])
+            _capture_published(published, paths.config, 4 * 1024 * 1024)
+            _check_deadline(deadline)
+            state["selected_model"] = model
+            state["selected_effort"] = effort
+            state["managed"] = managed
+            state["profile_sha256"] = hashlib.sha256(updated.encode("utf-8")).hexdigest()
+            _record_owned_backup(state, config_result)
+            _write_state(paths, state, expected=snapshots[paths.state])
+            _capture_published(published, paths.state, MAX_STATE_BYTES)
+            _check_deadline(deadline)
+        except ControllerError as original_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    preserve_backups=backup_snapshots,
+                    published=published,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from original_error
+            raise
+    return {
+        "ok": True,
+        "action": "select",
+        "model": selected["slug"],
+        "effort": effort,
+        "config": config_result.split(":", 1)[0],
+        "restart_required": True,
+        "new_thread_required": True,
+        "message": "Start a new Codex process or thread to consume the selected profile values",
+    }
+
+
+def status(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    if _regular_file(paths.state, missing_ok=True) is None:
+        return {"ok": True, "action": "status", "installed": False}
+    with _locked(paths, deadline=deadline):
+        _check_deadline(deadline)
+        # Status is observational.  In particular, a schema-1 legacy state
+        # must not be rewritten merely because an operator asks for status;
+        # setup/refresh retain the explicit migration path.
+        state = _read_state(paths, required=False, migrate=False, deadline=deadline)
+        if state is None:
+            return {"ok": True, "action": "status", "installed": False}
+        legacy_global = state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}
+        if legacy_global:
+            _legacy_global_state_valid(paths, state)
+        else:
+            _profile_raw, _profile_without, profile_parsed, _profile_block = _profile_state_valid(paths, state)
+            if state.get("active") is True:
+                raw_root, root_text, parsed_root = _read_config(paths, paths.root_config)
+                activation = state.get("activation")
+                if not isinstance(activation, dict):
+                    raise _error("state_error", "active ModelWarden Codex state is missing activation data")
+                _assert_active_root(
+                    paths,
+                    raw_root,
+                    parsed_root,
+                    _active_marker_block(root_text),
+                    activation,
+                    _managed_provider_table(profile_parsed),
+                )
+        catalog = _load_catalog_file(paths, state)
+        _check_deadline(deadline)
+        models: list[dict[str, Any]] = []
+        for item in catalog.get("models", []):
+            if not isinstance(item, dict):
+                continue
+            slug = item.get("slug")
+            levels = item.get("supported_reasoning_levels", [])
+            if not isinstance(slug, str) or slug.startswith("_") or WILDCARD_RE.search(slug):
+                continue
+            models.append(
+                {
+                    "model": slug,
+                    "efforts": [
+                        level["effort"]
+                        for level in levels
+                        if isinstance(level, dict) and isinstance(level.get("effort"), str)
+                    ],
+                }
+            )
+        selected_model = state.get("selected_model")
+        selected_effort = state.get("selected_effort")
+        selected_available = any(
+            item["model"] == selected_model and selected_effort in item["efforts"] for item in models
+        )
+        last = state.get("last_refresh_success_unix")
+        interval = state.get("refresh_interval_seconds")
+        due = not isinstance(last, int) or not isinstance(interval, int) or int(time.time()) - last >= interval
+        native_root_available = _regular_file(paths.root_config, missing_ok=True) is not None
+        native_cache_available = _regular_file(paths.native_cache, missing_ok=True) is not None
+        native_available = native_root_available and native_cache_available
+        _check_deadline(deadline)
+        return {
+            "ok": True,
+            "action": "status",
+            "installed": True,
+            "provider": PROVIDER_ID,
+            "profile": str(paths.config),
+            "active": True if legacy_global else bool(state.get("active", False)),
+            "native_account_quota": (
+                "requires_native_profile"
+                if legacy_global or state.get("active") is True
+                else "available" if native_available else "unavailable"
+            ),
+            "native_status_note": (
+                "Deactivate ModelWarden and start a new Codex thread/process to view native status and account quota"
+                if legacy_global or state.get("active") is True
+                else (
+                    "Native root config and models cache are available"
+                    if native_available
+                    else "Native root config and models cache are not both available"
+                )
+            ),
+            "native_root_available": native_root_available,
+            "native_cache_available": native_cache_available,
+            "selected_model": selected_model,
+            "selected_effort": selected_effort,
+            "selected_available": selected_available,
+            "models": models,
+            "refresh_interval_seconds": interval,
+            "refresh_due": due,
+            "last_refresh_success_unix": last,
+            "last_refresh_error": state.get("last_refresh_error"),
+            "restart_required_after_selection_or_catalog_change": True,
+        }
+
+
+def activate(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    """Atomically make the managed profile the desktop/root configuration."""
+
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    with _locked(paths, deadline=deadline):
+        state = _read_state(paths, migrate=False, deadline=deadline)
+        if state is None:
+            raise _error("not_installed", "ModelWarden Codex profile is not installed")
+        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+            state = _migrate_global_locked(paths, state, deadline=deadline)
+        profile_raw, _profile_without, profile_parsed, profile_block = _profile_state_valid(paths, state)
+        if state.get("active") is True:
+            activation = state.get("activation")
+            if not isinstance(activation, dict):
+                raise _error("state_error", "active ModelWarden Codex state is missing activation data")
+            raw_root, _root_text, parsed_root = _read_config(paths, paths.root_config)
+            _assert_active_root(
+                paths,
+                raw_root,
+                parsed_root,
+                _active_marker_block(_root_text),
+                activation,
+                _managed_provider_table(profile_parsed),
+            )
+            return {
+                "ok": True,
+                "action": "activate",
+                "active": True,
+                "already_active": True,
+                "profile": str(paths.config),
+                "restart_required": True,
+                "new_thread_required": True,
+                "message": "Start a new Codex process or thread to use the active ModelWarden root configuration",
+            }
+        raw_root, root_text, parsed_root = _read_config(paths, paths.root_config)
+        _without_block, existing_block = _managed_block(root_text)
+        if existing_block is not None or parsed_root.get("model_provider") == PROVIDER_ID or (
+            isinstance(parsed_root.get("model_providers"), dict)
+            and PROVIDER_ID in parsed_root.get("model_providers", {})
+        ):
+            raise _error("config_conflict", "Codex root config already contains a ModelWarden provider outside this profile")
+        managed = state.get("managed")
+        if not isinstance(managed, dict) or set(managed) != set(MANAGED_KEYS):
+            raise _error("state_error", "ModelWarden Codex profile selection state is invalid")
+        updated = _set_root_values(root_text, managed)
+        updated = _append_provider_block(updated, profile_block)
+        _parse_config(updated)
+        snapshots = {
+            paths.root_config: _snapshot_file(paths.root_config, 4 * 1024 * 1024),
+            paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+        }
+        backups = _backup_snapshot(paths.root_config)
+        _require_path_unchanged(paths.config, profile_raw)
+        _require_path_unchanged(paths.root_config, raw_root)
+        published: dict[Path, FileSnapshot] = {}
+        try:
+            _check_deadline(deadline)
+            updated_bytes = updated.encode("utf-8")
+            root_result = _write_config_path(
+                paths.root_config,
+                updated_bytes,
+                expected=snapshots[paths.root_config],
+            )
+            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
+            state = dict(state)
+            state["active"] = True
+            state["activation"] = _snapshot_activation(
+                snapshots[paths.root_config],
+                active_content=updated_bytes,
+                active_mode=snapshots[paths.root_config].mode if snapshots[paths.root_config].existed else 0o600,
+                managed=managed,
+                provider_block=profile_block,
+                original_values=_original_values(parsed_root),
+                original_provider_block=existing_block,
+            )
+            _record_owned_backup(state, root_result)
+            state["active_profile_sha256"] = hashlib.sha256(profile_raw).hexdigest()
+            _write_state(paths, state, expected=snapshots[paths.state])
+            _capture_published(published, paths.state, MAX_STATE_BYTES)
+            _check_deadline(deadline)
+        except ControllerError as original_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    preserve_backups=backups,
+                    published=published,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from original_error
+            raise
+    return {
+        "ok": True,
+        "action": "activate",
+        "active": True,
+        "profile": str(paths.config),
+        "root_config": str(paths.root_config),
+        "restart_required": True,
+        "new_thread_required": True,
+        "message": "Start a new Codex process or thread to use the active ModelWarden root configuration",
+    }
+
+
+def _assert_active_root(
+    paths: Paths,
+    raw_root: bytes,
+    parsed_root: Mapping[str, Any],
+    block: str | None,
+    activation: Mapping[str, Any],
+    expected_provider: Mapping[str, Any],
+) -> bool:
+    """Validate plugin-owned root semantics and report byte-identical state.
+
+    Codex is allowed to rewrite TOML formatting and comments.  The root hash
+    and exact marker block are therefore diagnostic fast-path signals, not
+    ownership checks.  The managed root values and the complete parsed
+    provider table remain exact ownership boundaries.
+    """
+
+    managed = activation.get("managed")
+    expected_block_hash = activation.get("provider_block_sha256")
+    if not isinstance(managed, dict) or set(managed) != set(MANAGED_KEYS) or not isinstance(expected_block_hash, str):
+        raise _error("state_error", "ModelWarden Codex activation state is invalid")
+    if any(
+        key not in parsed_root or not _toml_values_equal(parsed_root[key], managed[key])
+        for key in OWNED_ROOT_KEYS
+    ):
+        raise _error("config_conflict", "Codex root ModelWarden settings were edited outside the plugin")
+    # A model or effort chosen in the client stays valid as long as it is a plain non-empty string.
+    if any(
+        not isinstance(parsed_root.get(key), str) or not parsed_root[key].strip()
+        for key in USER_SELECTABLE_ROOT_KEYS
+    ):
+        raise _error("config_conflict", "Codex root ModelWarden settings were edited outside the plugin")
+    if not _toml_values_equal(_managed_provider_table(parsed_root), dict(expected_provider)):
+        raise _error("config_conflict", "Codex root ModelWarden provider block was edited outside the plugin")
+    expected_root_hash = activation.get("active_root_sha256")
+    if not isinstance(expected_root_hash, str):
+        raise _error("state_error", "Codex root activation hash is invalid")
+    expected_mode = activation.get("active_root_mode")
+    if not isinstance(expected_mode, int) or isinstance(expected_mode, bool) or not 0 <= expected_mode <= 0o777:
+        raise _error("state_error", "Codex root activation mode is invalid")
+    current_mode = stat.S_IMODE(_regular_file(paths.root_config).st_mode)  # type: ignore[union-attr]
+    if current_mode != expected_mode:
+        raise _error("config_conflict", "Codex root mode was edited outside the plugin")
+    return (
+        hashlib.sha256(raw_root).hexdigest() == expected_root_hash
+        and block is not None
+        and hashlib.sha256(block.encode("utf-8")).hexdigest() == expected_block_hash
+    )
+
+
+def _deactivation_root_content(
+    root_text: str,
+    original_snapshot: FileSnapshot,
+    activation: Mapping[str, Any],
+    *,
+    unchanged: bool,
+) -> tuple[bytes | None, int]:
+    """Build a guarded native restore while retaining unrelated root edits."""
+
+    if unchanged:
+        return (
+            original_snapshot.content if original_snapshot.existed else None,
+            original_snapshot.mode,
+        )
+    original = _validate_original_values(activation.get("original"))
+    stripped = _strip_active_provider(root_text)
+    changes: dict[str, str | object] = {
+        key: original[key]["value"] if original[key]["present"] else DELETE
+        for key in MANAGED_KEYS
+    }
+    restored_text = _set_root_values(stripped, changes)
+    restored_parsed = _parse_config(restored_text)
+    if original_snapshot.existed:
+        try:
+            original_text = original_snapshot.content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _error("state_error", "ModelWarden Codex original root snapshot is invalid") from exc
+        original_parsed = _parse_config(original_text)
+        if _toml_values_equal(restored_parsed, original_parsed):
+            return original_snapshot.content, original_snapshot.mode
+    elif not restored_parsed:
+        return None, original_snapshot.mode
+    return restored_text.encode("utf-8"), original_snapshot.mode
+
+
+def _deactivate_locked(
+    paths: Paths,
+    state: dict[str, Any],
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Deactivate while the caller owns the state lock."""
+
+    profile_raw, _profile_without, profile_parsed, _profile_block = _profile_state_valid(paths, state)
+    if state.get("active") is not True:
+        return {
+            "ok": True,
+            "action": "deactivate",
+            "active": False,
+            "already_inactive": True,
+            "restart_required": True,
+            "new_thread_required": True,
+        }
+    activation = state.get("activation")
+    if not isinstance(activation, dict):
+        raise _error("state_error", "active ModelWarden Codex state is missing activation data")
+    raw_root, root_text, parsed_root = _read_config(paths, paths.root_config)
+    block = _active_marker_block(root_text)
+    root_unchanged = _assert_active_root(
+        paths,
+        raw_root,
+        parsed_root,
+        block,
+        activation,
+        _managed_provider_table(profile_parsed),
+    )
+    _validate_original_values(activation.get("original"))
+    original_snapshot = _decode_root_snapshot(activation)
+    restored_content, restored_mode = _deactivation_root_content(
+        root_text,
+        original_snapshot,
+        activation,
+        unchanged=root_unchanged,
+    )
+    snapshots = {
+        paths.root_config: _snapshot_file(paths.root_config, 4 * 1024 * 1024),
+        paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+    }
+    backups = _backup_snapshot(paths.root_config)
+    _require_path_unchanged(paths.config, profile_raw)
+    _require_path_unchanged(paths.root_config, raw_root)
+    published: dict[Path, FileSnapshot] = {}
+    try:
+        _check_deadline(deadline)
+        if restored_content is not None:
+            root_result = _write_config_path(
+                paths.root_config,
+                restored_content,
+                expected=snapshots[paths.root_config],
+                mode=restored_mode,
+            )
+            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
+        else:
+            _remove_regular_file(paths.root_config, expected=snapshots[paths.root_config])
+            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
+            root_result = "removed: root"
+        state = dict(state)
+        state["active"] = False
+        state["activation"] = None
+        state.pop("active_profile_sha256", None)
+        if restored_content is not None:
+            _record_owned_backup(state, root_result)
+        _write_state(paths, state, expected=snapshots[paths.state])
+        _capture_published(published, paths.state, MAX_STATE_BYTES)
+        _check_deadline(deadline)
+    except ControllerError as original_error:
+        try:
+            _restore_snapshots(
+                snapshots,
+                preserve_backups=backups,
+                published=published,
+                desired={
+                    paths.root_config: FileSnapshot(
+                        existed=restored_content is not None,
+                        content=restored_content or b"",
+                        mode=restored_mode,
+                    )
+                },
+            )
+        except ControllerError as rollback_error:
+            raise rollback_error from original_error
+        raise
+    return {
+        "ok": True,
+        "action": "deactivate",
+        "active": False,
+        "native_restored": True,
+        "restart_required": True,
+        "new_thread_required": True,
+        "message": "Start a new Codex process or thread after deactivation to use native status and account quota",
+    }
+
+
+def deactivate(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    """Restore native-owned values while preserving unrelated active edits."""
+
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    with _locked(paths, deadline=deadline):
+        state = _read_state(paths, migrate=False, deadline=deadline)
+        if state is None:
+            return {"ok": True, "action": "deactivate", "active": False, "installed": False}
+        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+            state = _migrate_global_locked(paths, state, deadline=deadline)
+        return _deactivate_locked(paths, state, deadline=deadline)
+
+
+def _with_hooks_removed(result: dict[str, Any], hooks_removed: bool) -> dict[str, Any]:
+    if hooks_removed:
+        result["hooks_mode_removed"] = True
+    return result
+
+
+def uninstall(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    # Hooks mode needs no profile: remove its trust block and state whatever else exists.
+    # A failure here (an unreadable or conflicting config.toml, a damaged block, a
+    # state file that is not ours) is surfaced: uninstalling must not report success
+    # while a trusted hook may remain.
+    hooks_removed = hooks_disable(codex_home=codex_home, deadline=deadline)["removed"]
+    if _regular_file(paths.state, missing_ok=True) is None:
+        return _with_hooks_removed({"ok": True, "action": "uninstall", "installed": False}, hooks_removed)
+    with _locked(paths, deadline=deadline):
+        _check_deadline(deadline)
+        state = _read_state(paths, required=False, migrate=False, deadline=deadline)
+        if state is None:
+            return _with_hooks_removed({"ok": True, "action": "uninstall", "installed": False}, hooks_removed)
+        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+            state = _migrate_global_locked(paths, state, deadline=deadline)
+        if state.get("active") is True:
+            _deactivate_locked(paths, state, deadline=deadline)
+            state = _read_state(paths, required=True, migrate=False, deadline=deadline)
+            assert state is not None
+        if state.get("active") is True:
+            raise _error("config_conflict", "ModelWarden remained active during uninstall; retry the request")
+        raw_config, _text, _parsed, _block = _profile_state_valid(paths, state)
+        owned_backups = _owned_backup_paths(paths, state)
+        snapshots = {
+            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+            paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
+            paths.auth_helper: _snapshot_file(paths.auth_helper, len(AUTH_HELPER) + 4096),
+            paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
+            paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+        }
+        backup_limits = {
+            paths.config: 4 * 1024 * 1024,
+            paths.root_config: 4 * 1024 * 1024,
+            paths.catalog: CATALOG.MAX_RESPONSE_BYTES,
+        }
+        for backup in owned_backups:
+            target = next(
+                (path for path in backup_limits if backup.name.startswith(f"{path.name}.bak-") and backup.parent == path.parent),
+                None,
+            )
+            if target is None:
+                raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+            snapshots[backup] = _snapshot_file(backup, backup_limits[target])
+        backup_snapshots = _backup_snapshot(paths.config, paths.root_config, paths.catalog)
+        _require_config_unchanged(paths, raw_config)
+        published: dict[Path, FileSnapshot] = {}
+        remove_targets = [paths.config, paths.credential, paths.auth_helper, paths.catalog, paths.state, *owned_backups]
+        desired = {
+            path: FileSnapshot(existed=False, content=b"", mode=0o600)
+            for path in remove_targets
+        }
+        try:
+            _check_deadline(deadline)
+            # The dedicated profile is plugin-owned.  Removing it after the
+            # ownership/hash check cannot affect native config or cache bytes.
+            for path in remove_targets:
+                _check_deadline(deadline)
+                _remove_regular_file(path, expected=snapshots[path])
+                _capture_published(
+                    published,
+                    path,
+                    backup_limits.get(path, MAX_STATE_BYTES if path == paths.state else MAX_CREDENTIAL_BYTES),
+                )
+            _check_deadline(deadline)
+        except ControllerError as original_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    preserve_backups=backup_snapshots,
+                    published=published,
+                    desired=desired,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from original_error
+            raise
+    return _with_hooks_removed(
+        {
+            "ok": True,
+            "action": "uninstall",
+            "installed": False,
+            "profile_removed": True,
+            "native_config_untouched": True,
+            "restart_required": True,
+            "new_thread_required": True,
+        },
+        hooks_removed,
+    )
+
+
+def _refresh_backoff_seconds(interval: int, failures: int) -> int:
+    """Return bounded outage backoff that never exceeds the refresh interval."""
+
+    interval = _validate_interval(interval)
+    if failures <= 0:
+        return interval
+    # The interval is also the outage ceiling.  Cap the exponent before the
+    # multiplication so a long-lived unavailable endpoint cannot overflow or
+    # create an unbounded sleep value.
+    exponent = min(failures - 1, 30)
+    return min(interval, max(MIN_REFRESH_INTERVAL_SECONDS, MIN_REFRESH_INTERVAL_SECONDS * (2**exponent)))
+
+
+def _state_present(paths: Paths) -> bool:
+    return _regular_file(paths.state, missing_ok=True) is not None
+
+
+def _coordinator_sleep(paths: Paths, delay: int) -> bool:
+    """Sleep without delaying uninstall takeover for the whole interval."""
+
+    end = time.monotonic() + max(MIN_REFRESH_INTERVAL_SECONDS, delay)
+    while _state_present(paths):
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(1.0, remaining))
+    return False
+
+
+def _state_refresh_interval(paths: Paths) -> int:
+    try:
+        state = _read_state(paths, required=False)
+    except ControllerError:
+        return DEFAULT_REFRESH_INTERVAL_SECONDS
+    if state is None:
+        return DEFAULT_REFRESH_INTERVAL_SECONDS
+    try:
+        return _validate_interval(state.get("refresh_interval_seconds"))
+    except ControllerError:
+        return DEFAULT_REFRESH_INTERVAL_SECONDS
+
+
+def _coordinator_loop(paths: Paths) -> None:
+    failures = 0
+    while True:
+        if not _state_present(paths):
+            return
+        try:
+            leader = _open_lock(paths.worker_lock, blocking=False)
+        except ControllerError:
+            return
+        if leader is None:
+            if not _coordinator_sleep(paths, MIN_REFRESH_INTERVAL_SECONDS):
+                return
+            continue
+        try:
+            while _state_present(paths):
+                try:
+                    result = refresh(codex_home=paths.codex_home)
+                    failures = 0
+                    interval = _state_refresh_interval(paths)
+                    next_delay = result.get("next_refresh_in_seconds") if isinstance(result, dict) else None
+                    delay = (
+                        max(MIN_REFRESH_INTERVAL_SECONDS, min(interval, int(next_delay)))
+                        if isinstance(next_delay, int)
+                        else interval
+                    )
+                except Exception:
+                    failures += 1
+                    interval = _state_refresh_interval(paths)
+                    delay = _refresh_backoff_seconds(interval, failures)
+                if not _coordinator_sleep(paths, delay):
+                    return
+        finally:
+            try:
+                fcntl.flock(leader, fcntl.LOCK_UN)
+            finally:
+                os.close(leader)
+        return
+
+
+def start_background_refresh(*, codex_home: str | Path | None = None) -> threading.Thread | None:
+    paths = _paths(codex_home)
+    if _regular_file(paths.state, missing_ok=True) is None:
+        return None
+    thread = threading.Thread(
+        target=_coordinator_loop,
+        args=(paths,),
+        name="modelwarden-codex-refresh",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+# ---------------------------------------------------------------------------
+# Hooks mode: Codex tool-call safety through the plugin's hooks, with or without
+# proxying inference.  The plugin ships ``hooks/hooks.json``; Codex ignores a new
+# hook until it is trusted, so enabling hooks mode writes a managed block of
+# ``[hooks.state."<key>"]`` ``trusted_hash`` (and ``trusted_content_hash`` for modern
+# compound hashes) entries into the root config.toml, using the keys and hashes Codex
+# itself reports through ``codex app-server`` ``hooks/list`` (offline).  Everything else
+# in config.toml is preserved; disable or uninstall removes exactly that block and the
+# plugin's hooks state.
+# ---------------------------------------------------------------------------
+
+HOOKS_BEGIN_MARKER = "# BEGIN MODELWARDEN CODEX HOOKS (managed; use the plugin to edit)"
+HOOKS_END_MARKER = "# END MODELWARDEN CODEX HOOKS"
+HOOKS_STATE_NAME = "hooks.json"
+HOOKS_KEY_NAME = "hooks-client-key"
+HOOKS_SCHEMA_VERSION = 1
+HOOKS_MODES = ("proxy", "hooks", "both")
+HOOKS_PLUGIN_NAME = "modelwarden-codex"
+# The downloaded marketplace (`.agents/plugins/marketplace.json`) this plugin ships in.
+HOOKS_MARKETPLACE = "modelwarden-codex-local"
+HOOKS_PLUGIN_ID = f"{HOOKS_PLUGIN_NAME}@{HOOKS_MARKETPLACE}"
+HOOKS_RELATIVE_PATH = "hooks/hooks.json"
+# The launcher arguments hooks/hooks.json registers per event. Codex may report the
+# command with ${PLUGIN_ROOT} left as written or already expanded to an absolute path;
+# the script and its argument are pinned either way.
+HOOKS_COMMAND_ARGS = {
+    "preToolUse": "pre-tool-use",
+    "postToolUse": "tool-outcome",
+    "userPromptSubmit": "user-prompt-submit",
+    "sessionStart": "session-start",
+}
+HOOKS_COMMAND_RE = re.compile(
+    r'^sh "(?:\$\{PLUGIN_ROOT\}|/[^"\n]+)/hooks/run-hook\.sh" (pre-tool-use|tool-outcome|user-prompt-submit|session-start)\Z'
+)
+# Required events: hooks mode refuses to enable without them.
+HOOKS_EVENTS = {"preToolUse": "pre_tool_use", "postToolUse": "post_tool_use"}
+# Optional events (session modes): trusted, with the same
+# key, command and hash checks, when Codex lists them; an older plugin without them
+# still enables hooks mode.
+HOOKS_OPTIONAL_EVENTS = {"userPromptSubmit": "user_prompt_submit", "sessionStart": "session_start"}
+HOOKS_LIST_TIMEOUT_SECONDS = 20.0
+HOOKS_MAX_LIST_BYTES = 2 * 1024 * 1024
+HOOKS_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+# Codex 0.166 reports plugin hooks as the spec hash and the content hash separated by
+# exactly one slash. Accept that form alongside the legacy single hash, nothing else.
+HOOKS_COMPOUND_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}/sha256:[0-9a-f]{64}\Z")
+HOOKS_KEY_RE = re.compile(r"^[A-Za-z0-9_.@:/+-]{1,300}$")
+# Total wall-clock budget of one PreToolUse hook run at the proxy's T = 240 s (the hook moves
+# it with T, up to 3,590 s; hooks.json allows 3,600 s). 870 before 0.4.21, which the hook
+# reads as this default.
+HOOKS_DEFAULT_TIMEOUT_SECONDS = 1100
+
+
+def _hooks_state_path(paths: Paths) -> Path:
+    return paths.managed / HOOKS_STATE_NAME
+
+
+def _hooks_key_path(paths: Paths) -> Path:
+    return paths.managed / HOOKS_KEY_NAME
+
+
+def _hook_trust_fields(digest: Any) -> dict[str, str] | None:
+    """The config.toml trust fields a reported hooks/list currentHash requires.
+
+    A modern hash carries the spec hash and the content hash; trusting only one
+    of them would silently discard content trust, so both are persisted. A legacy
+    single hash keeps its historical sole ``trusted_hash`` field, and a fresh
+    legacy report never strips content trust that the managed block already
+    records (``_content_trust_downgrade``). Malformed, partial or extra
+    components return None and are refused by every caller.
+    """
+    if not isinstance(digest, str):
+        return None
+    if HOOKS_COMPOUND_HASH_RE.match(digest):
+        spec_hash, content_hash = digest.split("/")
+        return {"trusted_hash": spec_hash, "trusted_content_hash": content_hash}
+    if HOOKS_HASH_RE.match(digest):
+        return {"trusted_hash": digest}
+    return None
+
+
+def _hook_trust_current(entry: Any, fields: Mapping[str, str] | None) -> bool:
+    """Whether a hooks.state entry grants exactly the fields the current hash needs."""
+    return (
+        isinstance(entry, dict)
+        and isinstance(fields, dict)
+        and bool(fields)
+        and all(entry.get(name) == value for name, value in fields.items())
+    )
+
+
+def _find_codex_binary(explicit: str | None) -> str:
+    candidates = [explicit, os.environ.get("MODELWARDEN_CODEX_BIN")]
+    for candidate in candidates:
+        if candidate:
+            path = Path(candidate).expanduser()
+            if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+                raise _error("codex_not_found", "codex_bin must be the absolute path of an executable Codex binary")
+            return str(path)
+    from shutil import which
+
+    found = which("codex")
+    if not found:
+        raise _error(
+            "codex_not_found",
+            "the Codex binary is not on PATH; pass codex_bin (the full path of the codex executable)",
+        )
+    return found
+
+
+def _hooks_list_via_app_server(codex_bin: str, codex_home: Path, cwd: str, timeout: float) -> list[dict[str, Any]]:
+    """Ask the stock ``codex app-server`` (stdio, offline) which hooks it discovers and
+    their keys/hashes. Returns the hook entries of the first cwd."""
+    import selectors
+    import subprocess
+
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
+    env["CODEX_HOME"] = str(codex_home)
+    try:
+        process = subprocess.Popen(
+            [codex_bin, "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=cwd,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise _error("codex_unavailable", "the Codex app-server could not be started") from exc
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        selector.register(process.stdout, selectors.EVENT_READ)
+
+        def send(message: dict[str, Any]) -> None:
+            process.stdin.write(json.dumps(message) + "\n")  # type: ignore[union-attr]
+            process.stdin.flush()  # type: ignore[union-attr]
+
+        # Read raw bytes into our own line buffer. A buffered readline() can pull
+        # several lines into Python's buffer at once; select() on the descriptor then
+        # waits for bytes that already arrived and the answer is missed until the
+        # deadline. Waiting only when no complete line is buffered avoids that.
+        stdout_fd = process.stdout.fileno()
+        pending = bytearray()
+
+        def read_line() -> str:
+            while True:
+                newline = pending.find(b"\n")
+                if newline >= 0:
+                    line = bytes(pending[: newline + 1])
+                    del pending[: newline + 1]
+                    return line.decode("utf-8", "replace")
+                if len(pending) > HOOKS_MAX_LIST_BYTES:
+                    raise _error("codex_unavailable", "the Codex app-server answer is too large")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise _error("timeout", "the Codex app-server did not answer hooks/list in time")
+                chunk = os.read(stdout_fd, 65536)
+                if not chunk:
+                    # End of output: a final line without a newline still counts.
+                    rest = bytes(pending)
+                    pending.clear()
+                    return rest.decode("utf-8", "replace")
+                pending.extend(chunk)
+
+        def read_response(wanted: int) -> dict[str, Any]:
+            received = 0
+            while True:
+                line = read_line()
+                if not line:
+                    raise _error("codex_unavailable", "the Codex app-server closed before answering hooks/list")
+                received += len(line)
+                if received > HOOKS_MAX_LIST_BYTES:
+                    raise _error("codex_unavailable", "the Codex app-server answer is too large")
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("id") == wanted:
+                    return message
+
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "modelwarden-codex", "version": "1"}, "capabilities": {"experimentalApi": True}}})
+        read_response(1)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}})
+        message = read_response(2)
+    except BrokenPipeError as exc:
+        raise _error("codex_unavailable", "the Codex app-server closed unexpectedly") from exc
+    finally:
+        selector.close()
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        for stream in (process.stdin, process.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+    result = message.get("result")
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict) or not isinstance(data[0].get("hooks"), list):
+        raise _error("codex_unavailable", "the Codex app-server returned an unexpected hooks/list answer")
+    return [entry for entry in data[0]["hooks"] if isinstance(entry, dict)]
+
+
+# Replaceable in tests; production uses the stock app-server.
+_hooks_list_runner = _hooks_list_via_app_server
+
+
+def _plugin_hook_entries(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """(key, currentHash) of THIS plugin's PreToolUse and PostToolUse hooks, and of its
+    UserPromptSubmit and SessionStart hooks (session modes) when Codex lists them.
+
+    Only entries of the exact plugin id (``modelwarden-codex@modelwarden-codex-local``)
+    count: a same-named plugin from another marketplace is ignored. For our id the key,
+    the launcher command and the hash (legacy single or modern spec/content compound)
+    must be exactly what the shipped hooks.json registers, and each event must appear
+    once; anything else is refused rather than trusted."""
+    plugin_events = {**HOOKS_EVENTS, **HOOKS_OPTIONAL_EVENTS}
+    found: dict[str, tuple[str, str]] = {}
+    for entry in entries:
+        if entry.get("source") != "plugin" or entry.get("pluginId") != HOOKS_PLUGIN_ID:
+            continue
+        event = entry.get("eventName")
+        # Membership must never see an unhashable event name: a list/dict from a
+        # buggy or hostile app-server answer is "not one of our events", not a
+        # TypeError escaping the bounded ControllerError contract. A malformed
+        # name for an event we require leaves it undiscovered and therefore a
+        # bounded hooks_not_discovered error, never a traceback.
+        if not isinstance(event, str) or event not in plugin_events:
+            continue
+        key, digest, command = entry.get("key"), entry.get("currentHash"), entry.get("command")
+        if not isinstance(key, str) or not HOOKS_KEY_RE.match(key) or _hook_trust_fields(digest) is None:
+            raise _error("hooks_invalid", "Codex reported an unusable hook key or hash")
+        if key != f"{HOOKS_PLUGIN_ID}:{HOOKS_RELATIVE_PATH}:{plugin_events[event]}:0:0":
+            raise _error("hooks_invalid", "Codex reported an unexpected hook key for the ModelWarden plugin")
+        matched = HOOKS_COMMAND_RE.match(command) if isinstance(command, str) else None
+        if matched is None or matched.group(1) != HOOKS_COMMAND_ARGS[event]:
+            raise _error("hooks_invalid", "Codex reported an unexpected hook command for the ModelWarden plugin")
+        if event in found:
+            raise _error("hooks_invalid", "Codex reported the ModelWarden plugin's hook more than once")
+        found[event] = (key, digest)
+    missing = sorted(set(HOOKS_EVENTS) - set(found))
+    if missing:
+        raise _error(
+            "hooks_not_discovered",
+            f"Codex does not list the hooks of {HOOKS_PLUGIN_ID} yet; install the plugin from the ModelWarden "
+            "marketplace, make sure hooks are enabled, and start a new Codex process before enabling hooks mode",
+        )
+    return [found[event] for event in sorted(found)]
+
+
+def _hooks_block(entries: list[tuple[str, str]]) -> str:
+    lines = [HOOKS_BEGIN_MARKER]
+    for index, (key, digest) in enumerate(sorted(entries)):
+        fields = _hook_trust_fields(digest)
+        if fields is None:
+            raise _error("hooks_invalid", "Codex reported an unusable hook hash")
+        if index:
+            lines.append("")
+        lines.append(f'[hooks.state."{key}"]')
+        for name, value in fields.items():
+            lines.append(f'{name} = "{value}"')
+    lines.append(HOOKS_END_MARKER)
+    return "\n".join(lines) + "\n"
+
+
+def _split_hooks_block(text: str) -> tuple[str, str | None]:
+    """(text without the managed hooks block, the block or None). Refuses a damaged block."""
+    lines = text.splitlines(keepends=True)
+    begins = [i for i, line in enumerate(lines) if line.strip() == HOOKS_BEGIN_MARKER]
+    ends = [i for i, line in enumerate(lines) if line.strip() == HOOKS_END_MARKER]
+    if not begins and not ends:
+        return text, None
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        raise _error("config_conflict", "the managed ModelWarden hooks block in config.toml is damaged; fix it by hand or remove its marker lines")
+    start, end = begins[0], ends[0]
+    block = "".join(lines[start : end + 1])
+    # Drop one blank line that separated the block from the content above it.
+    if start > 0 and lines[start - 1].strip() == "":
+        start -= 1
+    return "".join(lines[:start] + lines[end + 1 :]), block
+
+
+def _trusted_hooks(parsed: Mapping[str, Any]) -> dict[str, Any]:
+    hooks = parsed.get("hooks")
+    state = hooks.get("state") if isinstance(hooks, dict) else None
+    return dict(state) if isinstance(state, dict) else {}
+
+
+def _content_trust_downgrade(old_block: str | None, entries: list[tuple[str, str]]) -> list[str]:
+    """Keys whose managed block holds content trust that a fresh report cannot confirm.
+
+    Codex 0.166 lists a spec hash and a content hash; older listings report the
+    single legacy hash only. Re-rendering a modern managed block from a legacy
+    report would silently drop ``trusted_content_hash``, so that downgrade is
+    refused instead of written. A key the fresh report no longer lists at all is
+    not a downgrade: that hook is gone and its trust is pruned as before, and a
+    modern report keeps its content trust for the reviewed managed refresh.
+
+    A managed block that is not standalone TOML is hand-damaged: the check cannot
+    tell whether content trust would be discarded, so it fails closed with a
+    bounded ``config_conflict`` instead of guessing.
+    """
+    if old_block is None:
+        return []
+    try:
+        recorded = _trusted_hooks(_parse_config(old_block))
+    except ControllerError as exc:
+        raise _error(
+            "config_conflict",
+            "the managed ModelWarden hooks block in config.toml is not valid on its own; review it by hand before "
+            "enabling hooks mode",
+        ) from exc
+    reported = {key: _hook_trust_fields(digest) for key, digest in entries}
+    downgraded: list[str] = []
+    for key, entry in recorded.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("trusted_content_hash"), str):
+            continue
+        if not entry.get("trusted_content_hash"):
+            continue
+        fields = reported.get(key)
+        if fields is None or "trusted_content_hash" in fields:
+            continue
+        downgraded.append(key)
+    return sorted(downgraded)
+
+
+def _render_hooks_config(text: str, entries: list[tuple[str, str]]) -> str:
+    stripped, old_block = _split_hooks_block(text)
+    outside = _trusted_hooks(_parse_config(stripped))
+    needed: list[tuple[str, str]] = []
+    for key, digest in entries:
+        fields = _hook_trust_fields(digest)
+        if fields is None:
+            raise _error("hooks_invalid", "Codex reported an unusable hook hash")
+        existing = outside.get(key)
+        if existing is None:
+            needed.append((key, digest))
+        elif _hook_trust_current(existing, fields):
+            continue                                  # already trusted by hand with the same hash(es)
+        else:
+            raise _error("config_conflict", "config.toml already holds a different hooks.state entry for a ModelWarden hook; remove it or review it in Codex first")
+    downgraded = _content_trust_downgrade(old_block, entries)
+    if downgraded:
+        # Refuse before any write: the config, its backup and the hooks state stay
+        # exactly as they were, and the existing content trust stays in force.
+        raise _error(
+            "config_conflict",
+            "Codex now reports the ModelWarden hooks with a single hash; enabling would discard the content trust recorded "
+            "in config.toml. Restore the Codex version that reported the content hash, or switch hooks mode to proxy and "
+            "enable again to trust the hooks from scratch. Content trust at risk: " + ", ".join(downgraded),
+        )
+    if not needed:
+        return stripped
+    separator = "" if not stripped or stripped.endswith("\n\n") else ("\n" if stripped.endswith("\n") else "\n\n")
+    rendered = stripped + separator + _hooks_block(needed)
+    parsed = _trusted_hooks(_parse_config(rendered))
+    for key, digest in needed:
+        entry = parsed.get(key)
+        if not _hook_trust_current(entry, _hook_trust_fields(digest)):
+            raise _error("config_error", "the rendered Codex config did not keep the hook trust entries")
+    return rendered
+
+
+def _hooks_state_document(mode: str, base_url: str, fail_open: bool, keys: list[str], timeout_seconds: int) -> bytes:
+    document = {
+        "schema_version": HOOKS_SCHEMA_VERSION,
+        "mode": mode,
+        "base_url": base_url,
+        "fail_open": fail_open,
+        "timeout_seconds": timeout_seconds,
+        "trusted_hooks": sorted(keys),
+    }
+    return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _read_hooks_state(paths: Paths) -> dict[str, Any] | None:
+    raw = _read_bounded(_hooks_state_path(paths), 64 * 1024, missing_ok=True)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _error("state_error", "ModelWarden hooks-mode state is not valid JSON") from exc
+    if not isinstance(value, dict) or value.get("schema_version") != HOOKS_SCHEMA_VERSION:
+        raise _error("state_error", "ModelWarden hooks-mode state has an unsupported schema")
+    return value
+
+
+def _hooks_disable_locked(paths: Paths) -> dict[str, Any]:
+    """Remove the managed trust block and the hooks state/key files. Idempotent."""
+    raw, text, _parsed = _read_config(paths, paths.root_config)
+    stripped, block = _split_hooks_block(text)
+    removed_block = block is not None
+    backup: str | None = None
+    if removed_block:
+        snapshot = _snapshot_file(paths.root_config, 4 * 1024 * 1024)
+        _require_path_unchanged(paths.root_config, raw)
+        _parse_config(stripped)
+        backup = _backup_from_result(
+            _write_config_path(paths.root_config, stripped.encode("utf-8"), expected=snapshot, mode=snapshot.mode if snapshot.existed else 0o600)
+        )
+    removed_files = False
+    for target in (_hooks_state_path(paths), _hooks_key_path(paths)):
+        if _regular_file(target, missing_ok=True) is not None:
+            _remove_regular_file(target)
+            removed_files = True
+    return {"removed": removed_block or removed_files, "trust_block_removed": removed_block, "config_backup": backup}
+
+
+def hooks_disable(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    if not paths.managed.exists():
+        # Nothing of ours exists but the root config may still carry the trust block.
+        _raw, text, _parsed = _read_config(paths, paths.root_config)
+        if _split_hooks_block(text)[1] is None:
+            return {"removed": False, "trust_block_removed": False, "config_backup": None}
+    _ensure_directory(paths.codex_home)
+    _ensure_directory(paths.managed)
+    with _locked(paths, deadline=deadline):
+        _check_deadline(deadline)
+        return _hooks_disable_locked(paths)
+
+
+def hooks_mode(
+    *,
+    mode: str,
+    base_url: str = DEFAULT_BASE_URL,
+    codex_bin: str | None = None,
+    fail_open: bool = False,
+    codex_home: str | Path | None = None,
+    timeout: float = HOOKS_LIST_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Choose how ModelWarden protects Codex: ``proxy`` (profile only; hooks off),
+    ``hooks`` (hooks without proxying inference) or ``both``; ``status`` reports."""
+    if mode not in (*HOOKS_MODES, "status"):
+        raise _error("invalid_arguments", "mode must be proxy, hooks, both or status")
+    paths = _paths(codex_home)
+    _check_deadline(deadline)
+    if mode == "status":
+        return _hooks_status(paths, codex_bin=codex_bin, timeout=timeout)
+    if mode == "proxy":
+        result = hooks_disable(codex_home=codex_home, deadline=deadline)
+        return {"ok": True, "action": "hooks_mode", "mode": "proxy", "hooks_enabled": False, "hooks_removed": result["removed"], "restart_required": result["removed"]}
+    base = _validate_hooks_base_url(base_url)
+    binary = _find_codex_binary(codex_bin)
+    _check_deadline(deadline)
+    entries = _plugin_hook_entries(_hooks_list_runner(binary, paths.codex_home, os.getcwd(), _deadline_timeout(timeout, deadline)))
+    _ensure_directory(paths.codex_home)
+    _ensure_directory(paths.managed)
+    with _locked(paths, deadline=deadline):
+        _check_deadline(deadline)
+        raw, text, _parsed = _read_config(paths, paths.root_config)
+        rendered = _render_hooks_config(text, entries)
+        backup: str | None = None
+        if rendered != text:
+            snapshot = _snapshot_file(paths.root_config, 4 * 1024 * 1024)
+            _require_path_unchanged(paths.root_config, raw)
+            backup = _backup_from_result(
+                _write_config_path(paths.root_config, rendered.encode("utf-8"), expected=snapshot, mode=snapshot.mode if snapshot.existed else 0o600)
+            )
+        key_written = _store_hooks_key(paths)
+        _atomic_private_write(
+            _hooks_state_path(paths),
+            _hooks_state_document(mode, base, bool(fail_open), [key for key, _ in entries], HOOKS_DEFAULT_TIMEOUT_SECONDS),
+            0o600,
+        )
+    return {
+        "ok": True,
+        "action": "hooks_mode",
+        "mode": mode,
+        "hooks_enabled": True,
+        "trusted_hooks": len(entries),
+        "fail_open": bool(fail_open),
+        "client_key_stored": key_written,
+        "config_backup": backup,
+        "native_config_changed": rendered != text,
+        "restart_required": True,
+        "new_thread_required": True,
+    }
+
+
+def _validate_hooks_base_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise _error("invalid_arguments", "the ModelWarden proxy address is not a plain http(s) URL")
+    base = value.rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _store_hooks_key(paths: Paths) -> bool:
+    """Keep the proxy client key for the hook in an owner-only file when it is
+    supplied through MODELWARDEN_CLIENT_API_KEY; never overwritten with nothing."""
+    value = (os.environ.get("MODELWARDEN_CLIENT_API_KEY") or "").strip()
+    if not value:
+        return _regular_file(_hooks_key_path(paths), missing_ok=True) is not None
+    _validate_http_bearer(value, "MODELWARDEN_CLIENT_API_KEY")
+    _atomic_private_write(_hooks_key_path(paths), (value + "\n").encode("ascii"), 0o600)
+    return True
+
+
+def _hooks_status(paths: Paths, *, codex_bin: str | None, timeout: float) -> dict[str, Any]:
+    state = _read_hooks_state(paths)
+    _raw, text, _parsed = _read_config(paths, paths.root_config)
+    _stripped, block = _split_hooks_block(text)
+    result: dict[str, Any] = {
+        "ok": True,
+        "action": "hooks_mode",
+        "mode": state.get("mode") if state else "proxy",
+        "hooks_enabled": False,
+        "state_present": state is not None,
+        "trust_block_present": block is not None,
+        "client_key_stored": _regular_file(_hooks_key_path(paths), missing_ok=True) is not None,
+        "fail_open": bool(state and state.get("fail_open") is True),
+    }
+    if state is None:
+        return result
+    if block is not None:
+        result["trust_source"] = "managed"
+    try:
+        binary = _find_codex_binary(codex_bin)
+        current = {
+            key: _hook_trust_fields(digest)
+            for key, digest in _plugin_hook_entries(_hooks_list_runner(binary, paths.codex_home, os.getcwd(), timeout))
+        }
+    except ControllerError as failure:
+        result["trust_check"] = f"unavailable: {failure.code}"
+        return result
+    trusted = _trusted_hooks(_parse_config(text))
+    stale = sorted(
+        key
+        for key, fields in current.items()
+        if not _hook_trust_current(trusted.get(key), fields)
+    )
+    result["trust_check"] = "current" if not stale else "stale"
+    result["stale_hooks"] = len(stale)
+    # Hooks are enabled only while Codex lists every plugin hook and the config
+    # grants all trust fields those current hashes require. Managed block
+    # presence alone is not evidence of enforcement; hand-granted trust counts
+    # as config trust when it is current.
+    if not stale:
+        result["hooks_enabled"] = True
+        if block is None:
+            result["trust_source"] = "config"
+    return result
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex-home", help="Codex state directory (default: CODEX_HOME or ~/.codex)")
+    parser.add_argument("--base-url", default=os.environ.get("MODELWARDEN_BASE_URL", DEFAULT_BASE_URL))
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup_parser = commands.add_parser("setup")
+    setup_parser.add_argument("--model", required=True)
+    setup_parser.add_argument("--effort", required=True)
+    setup_parser.add_argument(
+        "--disable-auth",
+        action="store_true",
+        help="remove managed provider authentication and fetch the catalog without a client credential",
+    )
+    setup_parser.add_argument(
+        "--refresh-interval-seconds",
+        type=int,
+        default=DEFAULT_REFRESH_INTERVAL_SECONDS,
+    )
+    select_parser = commands.add_parser("select")
+    select_parser.add_argument("--model", required=True)
+    select_parser.add_argument("--effort", required=True)
+    refresh_parser = commands.add_parser("refresh")
+    refresh_parser.add_argument("--force", action="store_true")
+    commands.add_parser("activate", help="atomically activate the ModelWarden profile in desktop/root Codex config")
+    commands.add_parser("deactivate", help="restore the native/root Codex config captured at activation")
+    commands.add_parser("status")
+    commands.add_parser("uninstall")
+    hooks_parser = commands.add_parser(
+        "hooks-mode",
+        help="proxy | hooks | both: protect Codex tool calls through the plugin's hooks (trusts the plugin hooks in config.toml)",
+    )
+    hooks_parser.add_argument("--mode", required=True, choices=[*HOOKS_MODES, "status"])
+    hooks_parser.add_argument("--codex-bin", help="absolute path of the codex executable (default: PATH)")
+    hooks_parser.add_argument("--fail-open", action="store_true", help="let calls run when ModelWarden cannot be reached (default: block)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "setup":
+            result = setup(
+                model=args.model,
+                effort=args.effort,
+                base_url=args.base_url,
+                refresh_interval_seconds=args.refresh_interval_seconds,
+                codex_home=args.codex_home,
+                timeout=args.timeout,
+                disable_auth=args.disable_auth,
+            )
+        elif args.command == "select":
+            result = select(
+                model=args.model,
+                effort=args.effort,
+                codex_home=args.codex_home,
+                timeout=args.timeout,
+            )
+        elif args.command == "refresh":
+            result = refresh(force=args.force, codex_home=args.codex_home, timeout=args.timeout)
+        elif args.command == "activate":
+            result = activate(codex_home=args.codex_home)
+        elif args.command == "deactivate":
+            result = deactivate(codex_home=args.codex_home)
+        elif args.command == "status":
+            result = status(codex_home=args.codex_home)
+        elif args.command == "hooks-mode":
+            result = hooks_mode(
+                mode=args.mode,
+                base_url=args.base_url,
+                codex_bin=args.codex_bin,
+                fail_open=args.fail_open,
+                codex_home=args.codex_home,
+            )
+        else:
+            result = uninstall(codex_home=args.codex_home)
+    except ControllerError as exc:
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, separators=(",", ":")), file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,9 @@
+/target/
+/modelwarden/target/
+/dist/
+*.log
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.modelwarden/

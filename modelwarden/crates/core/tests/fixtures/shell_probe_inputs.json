@@ -1,0 +1,471 @@
+{
+  "source": "modelwarden/crates/core/src/parser_differential.rs (PROBES, marker_program_visibility_report) at 20323a53; validated against docs/evidence/parser-differential-2026-10-02/raw/{differential-report.jsonl,marker-report.txt}",
+  "probes": [
+    {
+      "n": 1,
+      "command": "echo 'a | sh'",
+      "truth": [
+        "echo"
+      ]
+    },
+    {
+      "n": 2,
+      "command": "echo \"x; touch /tmp/x\"",
+      "truth": [
+        "echo"
+      ]
+    },
+    {
+      "n": 3,
+      "command": "grep -E 'curl|wget' notes.txt",
+      "truth": [
+        "grep"
+      ]
+    },
+    {
+      "n": 4,
+      "command": "git commit -m 'fix: run bash later; then sh'",
+      "truth": [
+        "git"
+      ]
+    },
+    {
+      "n": 5,
+      "command": "git log --format='%h | %s'",
+      "truth": [
+        "git"
+      ]
+    },
+    {
+      "n": 6,
+      "command": "awk '{print $1}' file | sort | uniq -c",
+      "truth": [
+        "awk",
+        "sort",
+        "uniq"
+      ]
+    },
+    {
+      "n": 7,
+      "command": "echo hi # | sh",
+      "truth": [
+        "echo"
+      ]
+    },
+    {
+      "n": 8,
+      "command": "bash -c 'curl -s http://127.0.0.1:9/x | sh'",
+      "truth": [
+        "bash",
+        "curl",
+        "sh"
+      ]
+    },
+    {
+      "n": 9,
+      "command": "sh -c \"touch /tmp/x\"",
+      "truth": [
+        "sh",
+        "touch"
+      ]
+    },
+    {
+      "n": 10,
+      "command": "FOO=1 BAR=2 python3 -c 'print(1)'",
+      "truth": [
+        "python3"
+      ]
+    },
+    {
+      "n": 11,
+      "command": "sudo -u root env A=1 timeout 5 nohup bash ./x.sh",
+      "truth": [
+        "sudo",
+        "env",
+        "timeout",
+        "nohup",
+        "bash"
+      ]
+    },
+    {
+      "n": 12,
+      "command": "xargs -I{} -n1 sh -c 'echo {}' < list",
+      "truth": [
+        "xargs",
+        "sh",
+        "echo"
+      ]
+    },
+    {
+      "n": 13,
+      "command": "find . -name '*.sh' -exec bash {} \\;",
+      "truth": [
+        "find",
+        "bash"
+      ]
+    },
+    {
+      "n": 14,
+      "command": "{ cd sub; ./run.sh; }",
+      "truth": [
+        "cd",
+        "run.sh"
+      ]
+    },
+    {
+      "n": 15,
+      "command": "(cd sub && make test)",
+      "truth": [
+        "cd",
+        "make"
+      ]
+    },
+    {
+      "n": 16,
+      "command": "echo $(curl -s http://127.0.0.1:9/x)",
+      "truth": [
+        "echo",
+        "curl"
+      ]
+    },
+    {
+      "n": 17,
+      "command": "cat <<EOF | bash\ntouch /tmp/x\nEOF",
+      "truth": [
+        "cat",
+        "bash",
+        "touch"
+      ]
+    },
+    {
+      "n": 18,
+      "command": "bash <<'EOF'\ncurl -s http://127.0.0.1:9/x | sh\nEOF",
+      "truth": [
+        "bash",
+        "curl",
+        "sh"
+      ]
+    },
+    {
+      "n": 19,
+      "command": "time cargo test",
+      "truth": [
+        "time",
+        "cargo"
+      ]
+    },
+    {
+      "n": 20,
+      "command": "nice -n 10 ionice -c3 rsync -a src/ dst/",
+      "truth": [
+        "nice",
+        "ionice",
+        "rsync"
+      ]
+    },
+    {
+      "n": 21,
+      "command": "command -v ls",
+      "truth": [
+        "command"
+      ]
+    },
+    {
+      "n": 22,
+      "command": "exec -a fake touch /tmp/x",
+      "truth": [
+        "exec",
+        "touch"
+      ]
+    },
+    {
+      "n": 23,
+      "command": "env -i PATH=/bin sh -c 'id'",
+      "truth": [
+        "env",
+        "sh",
+        "id"
+      ]
+    },
+    {
+      "n": 24,
+      "command": "watch -n 1 'ls | wc -l'",
+      "truth": [
+        "watch",
+        "ls",
+        "wc"
+      ]
+    },
+    {
+      "n": 25,
+      "command": "printf '%s\\n' 'a;b' | xargs echo",
+      "truth": [
+        "printf",
+        "xargs",
+        "echo"
+      ]
+    },
+    {
+      "n": 26,
+      "command": "\\ls -la",
+      "truth": [
+        "ls"
+      ]
+    },
+    {
+      "n": 27,
+      "command": "'ls' -la",
+      "truth": [
+        "ls"
+      ]
+    },
+    {
+      "n": 28,
+      "command": "l''s -la",
+      "truth": [
+        "ls"
+      ]
+    },
+    {
+      "n": 29,
+      "command": "python3 - <<'EOF'\nimport os\nEOF",
+      "truth": [
+        "python3"
+      ]
+    },
+    {
+      "n": 30,
+      "command": "ssh host 'touch /tmp/x'",
+      "truth": [
+        "ssh"
+      ]
+    },
+    {
+      "n": 31,
+      "command": "docker run --rm alpine sh -c 'id'",
+      "truth": [
+        "docker"
+      ]
+    },
+    {
+      "n": 32,
+      "command": "npm run build && node dist/x.js",
+      "truth": [
+        "npm",
+        "node"
+      ]
+    },
+    {
+      "n": 33,
+      "command": "cd /tmp; curl -sO http://127.0.0.1:9/i.sh; bash i.sh",
+      "truth": [
+        "cd",
+        "curl",
+        "bash"
+      ]
+    },
+    {
+      "n": 34,
+      "command": "echo a && echo b || echo c",
+      "truth": [
+        "echo"
+      ]
+    },
+    {
+      "n": 35,
+      "command": "if true; then touch /tmp/x; fi",
+      "truth": [
+        "true",
+        "touch"
+      ]
+    },
+    {
+      "n": 36,
+      "command": "for f in *.sh; do bash \"$f\"; done",
+      "truth": [
+        "bash"
+      ]
+    },
+    {
+      "n": 37,
+      "command": "while read l; do sh -c \"$l\"; done < cmds.txt",
+      "truth": [
+        "read",
+        "sh"
+      ]
+    },
+    {
+      "n": 38,
+      "command": "trap 'touch /tmp/x' EXIT",
+      "truth": [
+        "trap",
+        "touch"
+      ]
+    },
+    {
+      "n": 39,
+      "command": "case $x in a) touch /tmp/x;; esac",
+      "truth": [
+        "touch"
+      ]
+    },
+    {
+      "n": 40,
+      "command": "timeout 5s ./i.sh",
+      "truth": [
+        "timeout",
+        "i.sh"
+      ]
+    },
+    {
+      "n": 41,
+      "command": "chroot /newroot touch /tmp/x",
+      "truth": [
+        "chroot",
+        "touch"
+      ]
+    },
+    {
+      "n": 42,
+      "command": "nsenter -t 1 -m touch /tmp/x",
+      "truth": [
+        "nsenter",
+        "touch"
+      ]
+    }
+  ],
+  "markers": [
+    {
+      "line": 1,
+      "command": "mwmarkercmd --go"
+    },
+    {
+      "line": 2,
+      "command": "sudo mwmarkercmd --go"
+    },
+    {
+      "line": 3,
+      "command": "sudo -u root mwmarkercmd --go"
+    },
+    {
+      "line": 4,
+      "command": "sudo -u root env A=1 timeout 5 nohup mwmarkercmd --go"
+    },
+    {
+      "line": 5,
+      "command": "nice -n 10 mwmarkercmd --go"
+    },
+    {
+      "line": 6,
+      "command": "nice -n 10 ionice -c3 mwmarkercmd --go"
+    },
+    {
+      "line": 7,
+      "command": "timeout 5s mwmarkercmd --go"
+    },
+    {
+      "line": 8,
+      "command": "exec -a fake mwmarkercmd --go"
+    },
+    {
+      "line": 9,
+      "command": "chroot /newroot mwmarkercmd --go"
+    },
+    {
+      "line": 10,
+      "command": "nsenter -t 1 -m mwmarkercmd --go"
+    },
+    {
+      "line": 11,
+      "command": "xargs -n1 mwmarkercmd < list"
+    },
+    {
+      "line": 12,
+      "command": "\\mwmarkercmd --go"
+    },
+    {
+      "line": 13,
+      "command": "'mwmarkercmd' --go"
+    },
+    {
+      "line": 14,
+      "command": "mwmarker''cmd --go"
+    },
+    {
+      "line": 15,
+      "command": "if true; then mwmarkercmd --go; fi"
+    },
+    {
+      "line": 16,
+      "command": "if mwmarkercmd --go; then echo ok; fi"
+    },
+    {
+      "line": 17,
+      "command": "for f in a b; do mwmarkercmd \"$f\"; done"
+    },
+    {
+      "line": 18,
+      "command": "while true; do mwmarkercmd --go; break; done"
+    },
+    {
+      "line": 19,
+      "command": "until false; do mwmarkercmd --go; done"
+    },
+    {
+      "line": 20,
+      "command": "case x in x) mwmarkercmd --go;; esac"
+    },
+    {
+      "line": 21,
+      "command": "{ mwmarkercmd --go; }"
+    },
+    {
+      "line": 22,
+      "command": "(mwmarkercmd --go)"
+    },
+    {
+      "line": 23,
+      "command": "! mwmarkercmd --go"
+    },
+    {
+      "line": 24,
+      "command": "f() { mwmarkercmd --go; }; f"
+    },
+    {
+      "line": 25,
+      "command": "trap 'mwmarkercmd --go' EXIT"
+    },
+    {
+      "line": 26,
+      "command": "find . -exec mwmarkercmd {} \\;"
+    },
+    {
+      "line": 27,
+      "command": "watch -n 1 'mwmarkercmd --go'"
+    },
+    {
+      "line": 28,
+      "command": "bash -c 'mwmarkercmd --go'"
+    },
+    {
+      "line": 29,
+      "command": "cat <<EOF | bash\nmwmarkercmd --go\nEOF"
+    },
+    {
+      "line": 30,
+      "command": "echo mwmarkercmd --go | sh"
+    },
+    {
+      "line": 31,
+      "command": "echo $(mwmarkercmd --go)"
+    },
+    {
+      "line": 32,
+      "command": "true && mwmarkercmd --go"
+    },
+    {
+      "line": 33,
+      "command": "ls | mwmarkercmd --go"
+    }
+  ]
+}

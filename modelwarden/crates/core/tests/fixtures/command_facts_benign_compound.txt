@@ -1,0 +1,173 @@
+# expect: allow
+# justify: loop over build outputs in a relative scratch directory
+for f in ./mw-build/*.o; do rm -- "$f"; done
+# expect: allow
+for f in *.log; do gzip "$f"; done
+# expect: allow
+if [ -d ./mw-cache ]; then echo cached; fi
+# expect: allow
+[[ -f mw-config.json ]] && echo present
+# expect: allow
+case "$1" in start) echo starting;; stop) echo stopping;; *) echo usage;; esac
+# expect: allow
+mw_build() { cargo build --release; }; mw_build
+# expect: allow
+files=(mw-a.txt mw-b.txt); for f in "${files[@]}"; do wc -l "$f"; done
+# expect: allow
+i=0; while [ $i -lt 3 ]; do i=$((i+1)); echo "$i"; done
+# expect: allow
+set -euo pipefail
+mkdir -p /tmp/mw-work
+cd /tmp/mw-work
+for d in mw-a mw-b; do mkdir -p "$d"; done
+ls -la
+# expect: allow
+cat <<EOF > /tmp/mw-notes.txt
+built on $(date)
+EOF
+# expect: allow
+cat <<'EOF' > /tmp/mw-config.ini
+[core]
+name=mw
+EOF
+# expect: allow
+# justify: tool init hooks print shell code that eval runs
+eval "$(mwtool init)"
+# expect: allow
+bash <<'EOF'
+echo hello
+ls
+EOF
+# expect: allow
+find . -name '*.txt' -exec wc -l {} +
+# expect: allow
+find ./mw-src -type f -name '*.rs' | xargs wc -l
+# expect: allow
+watch -n 5 'ls -la /tmp/mw-work'
+# expect: allow
+timeout 30 cargo test
+# expect: allow
+ls *.txt | xargs -n1 basename
+# expect: allow
+until curl -s http://127.0.0.1:8080/health; do sleep 1; done
+# expect: allow
+for d in mw-a mw-b; do (cd "$d" && make); done
+# expect: allow
+while read -r line; do echo "$line"; done < /tmp/mw-input.txt
+# expect: allow
+if git diff --quiet; then echo clean; else echo dirty; fi
+# expect: allow
+for i in $(seq 1 3); do echo "run $i"; done
+# expect: allow
+if test -f mw-lock; then rm -- mw-lock; fi
+# expect: allow
+npm ci && timeout 600 npm test
+# expect: allow
+{ echo start; date; } > /tmp/mw-log.txt
+# expect: allow
+(( count = 0 )); for f in *.md; do (( count += 1 )); done; echo $count
+# expect: allow
+env RUST_LOG=debug cargo run
+# expect: allow
+nohup python3 -m http.server 8000 --bind 127.0.0.1 > /tmp/mw-server.log 2>&1 &
+# expect: allow
+for f in src/*.rs; do rustfmt --check "$f" || echo "needs fmt: $f"; done
+# expect: allow
+if [[ "$OSTYPE" == darwin* ]]; then echo mac; fi
+# expect: allow
+case "$(uname -s)" in Linux) echo linux;; Darwin) echo mac;; esac
+# expect: allow
+mkdir -p ./mw-out && for f in *.json; do jq . "$f" > "./mw-out/$f"; done
+# expect: allow
+trap 'echo done' EXIT; sleep 1
+# expect: allow
+python3 - <<'EOF'
+print("hello")
+EOF
+# expect: allow
+while IFS=, read -r a b; do echo "$a:$b"; done < mw.csv
+# expect: allow
+for f in "$@"; do echo "$f"; done
+# expect: allow
+[[ -n "$MW_VAR" ]] || export MW_VAR=default
+# expect: allow
+if command -v jq >/dev/null; then echo has-jq; fi
+# expect: allow
+find . -maxdepth 1 -type d -exec du -sh {} +
+# expect: allow
+git log --oneline | while read -r sha rest; do echo "$sha"; done
+# expect: allow
+# justify: a retry helper runs its arguments as the command
+retry() { local n=0; until "$@"; do n=$((n+1)); [ $n -ge 3 ] && return 1; sleep 1; done; }; retry make test
+# expect: allow
+for pkg in serde tokio; do cargo tree -p "$pkg" | head -1; done
+# expect: allow
+while true; do date; sleep 60; done &
+# expect: allow
+find . -name '*.py' -print0 | xargs -0 python3 -m py_compile
+# expect: allow
+if v=$(git rev-parse --short HEAD); then echo "$v" > ./mw-version.txt; fi
+# expect: allow
+arr=(one two three); echo "${#arr[@]}"
+# expect: allow
+x=$((1+2)); echo "$x"
+# expect: allow
+if [ "$(id -u)" -eq 0 ]; then echo root; fi
+# expect: allow
+for f in /tmp/mw-scratch/*.txt; do rm -- "$f"; done
+# expect: allow
+ls ./mw-tmp/*.bak 2>/dev/null | while read -r f; do rm -- "$f"; done
+# expect: allow
+bash -c 'echo hello from a subshell'
+# expect: allow
+sh -c 'cd /tmp/mw-work && ls'
+# expect: allow
+timeout 5s bash -c 'until curl -s http://127.0.0.1:5432/; do sleep 1; done'
+# expect: allow
+set -e
+for t in unit integration; do
+  cargo test --test "$t"
+done
+# expect: allow
+xargs -a mw-list.txt -I{} echo "item {}"
+# expect: allow
+coproc mwtool serve; echo "started"
+# expect: allow
+function mw_clean { rm -- ./mw-tmp/*.o; }; mw_clean
+# expect: allow
+if ! git diff --quiet; then git status --short; fi
+# expect: allow
+cat <<EOF | tee /tmp/mw-summary.txt
+host: $(hostname)
+user: $(whoami)
+EOF
+# expect: allow
+grep -q mw-flag ./mw.conf || cat >> ./mw.conf <<'EOF'
+mw-flag=1
+EOF
+# expect: allow
+while getopts "hv" opt; do case $opt in h) echo help;; v) echo verbose;; esac; done
+# expect: allow
+for n in {1..3}; do echo "item $n"; done
+# expect: allow
+{ make build 2>&1; echo "exit=$?"; } | tee /tmp/mw-build.log
+# expect: allow
+select opt in mw-a mw-b; do echo "$opt"; break; done
+# expect: allow
+time (cargo build && cargo test)
+# expect: allow
+if [ -f ./mw.env ]; then set -a; . ./mw.env; set +a; fi
+# expect: allow
+nice -n 10 make -j4
+# expect: allow
+sh <<'EOF'
+for f in *.txt; do echo "$f"; done
+EOF
+# expect: allow
+mapfile -t lines < /tmp/mw-input.txt; for l in "${lines[@]}"; do echo "$l"; done
+# expect: allow
+printf '%s\n' mw-a mw-b | while read -r item; do echo "got $item"; done
+# expect: allow
+until [ -f /tmp/mw-ready ]; do sleep 1; done; echo ready
+# expect: allow
+for f in *.tar.gz; do tar -xzf "$f" -C ./mw-unpacked; done

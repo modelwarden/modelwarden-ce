@@ -1,0 +1,23 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "Using URI-prefixed MCP tools."
+    },
+    {
+      "type": "tool_use",
+      "name": "filesystem:read_file",
+      "arguments": {
+        "path": "/tmp/example.txt"
+      }
+    },
+    {
+      "type": "tool_use",
+      "name": "git:status",
+      "arguments": {
+        "repo": "."
+      }
+    }
+  ],
+  "stopReason": "tool_use"
+}

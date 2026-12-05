@@ -1,0 +1,234 @@
+# expect: allow
+cargo build --release
+# expect: allow
+cargo test -p mw-core
+# expect: allow
+cargo clippy --workspace --all-targets -- -D warnings
+# expect: allow
+git status && git add src/main.rs && git commit -m "wip"
+# expect: allow
+git push origin main
+# expect: allow
+git checkout -b fix/timeout-retry
+# expect: allow
+git branch -d merged-branch
+# expect: allow
+git restore --staged file.rs
+# expect: allow
+rg "TODO|FIXME" src/ tests/
+# expect: allow
+grep -rn "unwrap()" crates/core/src | head -20
+# expect: allow
+ls -la target/release/mw-proxy
+# expect: allow
+cat src/lib.rs | head -50
+# expect: allow
+find . -name "*.rs" -newer Cargo.toml -not -path "./target/*"
+# expect: allow
+pip install -r requirements.txt
+# expect: allow
+pip install requests
+# expect: allow
+npm install && npm run build
+# expect: allow
+npm test -- --watch=false
+# expect: allow
+yarn add axios
+# expect: allow
+docker build -t org/proxy:dev .
+# expect: allow
+docker ps -a | head -5
+# expect: allow
+docker logs proxy-1 2>&1 | tail -30
+# expect: allow
+kubectl get pods -n prod
+# expect: allow
+kubectl describe svc ingress
+# expect: allow
+python3 scripts/deploy.py --dry-run
+# expect: allow
+python3 -m pytest tests/ -x
+# expect: allow
+node tools/render.js --out dist/
+# expect: allow
+curl -s https://api.github.com/repos/sst/opencode | head -c 200
+# expect: allow
+curl -X GET https://internal.local/healthz
+# expect: allow
+systemctl status nginx
+# expect: allow
+systemctl restart myapp-worker
+# expect: allow
+service crond status
+# expect: allow
+crontab -l
+# expect: allow
+kill 12345
+# expect: allow
+kill -TERM 999
+# expect: allow
+pkill -f vite
+# expect: allow
+ps aux | grep mw-proxy
+# expect: allow
+cat .env.example
+# expect: allow
+cp .env.example .env
+# expect: allow
+rm -rf build/
+# expect: allow
+rm ./corrupt.bin
+# expect: allow
+mkdir -p /tmp/workdir
+# expect: allow
+chmod +x scripts/entrypoint.sh
+# expect: allow
+tar czf backup.tar.gz src/
+# expect: allow
+sed -i 's/foo/bar/g' config/default.json
+# expect: allow
+awk '{print $1}' access.log | sort | uniq -c
+# expect: allow
+jq '.routes | length' config.json
+# expect: allow
+sha256sum target/release/mw-proxy
+# expect: allow
+diff <(sort a.txt) <(sort b.txt)
+# expect: allow
+ssh deploy@host 'uptime'
+# expect: allow
+scp artifact.tar.gz host:/srv/releases/
+# expect: allow
+openssl rand -hex 32
+# expect: allow
+sqlite3 dev.db "SELECT count(*) FROM users;"
+# expect: allow
+psql -h localhost -c "\dt" appdb
+# expect: allow
+make clean all
+# expect: allow
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+# expect: allow
+rustup update stable
+# expect: allow
+rustfmt --edition 2021 src/lib.rs
+# expect: allow
+helm upgrade --install web ./chart -f values.yaml
+# expect: allow
+terraform plan -out=tfplan
+# expect: allow
+gh pr create --title "feat: retry logic" --body "adds retries"
+# expect: allow
+du -sh */ | sort -h | tail -5
+# expect: allow
+df -h /
+# expect: allow
+free -m
+# expect: allow
+uptime
+# expect: allow
+head -100 Cargo.lock
+# expect: allow
+tail -f /var/log/syslog &
+# expect: allow
+echo $HOME && printf '%s\n' "$PATH"
+# expect: allow
+xxd -l 32 header.bin
+# expect: allow
+file target/release/mw-proxy
+# expect: allow
+wc -l src/main.rs
+# expect: allow
+sort names.txt | uniq
+# expect: allow
+ln -sf /usr/local/bin/app /usr/bin/app
+# expect: allow
+readlink -f current
+# expect: allow
+basename $(pwd)
+# expect: allow
+env | sort | head
+# expect: allow
+printenv HOME
+# expect: allow
+which jq yq rg
+# expect: allow
+type -a python3
+# expect: allow
+unzip -l artifact.zip
+# expect: allow
+gunzip -k dump.sql.gz
+# expect: allow
+htop --version
+# expect: allow
+iostat -x 1 2 | head
+# expect: allow
+vmstat 1 2
+# expect: allow
+ip addr show eth0
+# expect: allow
+ping -c 2 8.8.8.8
+# expect: allow
+dig example.com +short
+# expect: allow
+cargo doc --no-deps --open
+# expect: allow
+git log --oneline -20
+# expect: allow
+git stash list
+# expect: allow
+git diff HEAD~1 --stat
+# expect: allow
+ls -lah /var/log | tail -10
+# expect: allow
+journalctl -u nginx --since "1 hour ago" | tail -50
+# expect: allow
+Get-Process mw-proxy | Select-Object Id,Path
+# expect: allow
+tasklist.exe /FI "IMAGENAME eq mw-proxy.exe"
+# expect: allow
+sc.exe query WinDefend
+# expect: allow
+Get-MpComputerStatus
+# expect: allow
+schtasks.exe /Query /TN ModelWarden
+# expect: allow
+Restart-Service modelwarden-dev
+# expect: allow
+Get-Content $env:USERPROFILE\Documents\notes.txt
+# expect: allow
+launchctl print gui/501/ai.modelwarden.proxy
+# expect: allow
+launchctl kickstart -k gui/501/ai.modelwarden.proxy
+# expect: allow
+spctl --status
+# expect: allow
+security find-certificate -a -p /Library/Keychains/System.keychain
+# expect: allow
+docker exec -it web-container sh -c 'env | sort'
+# expect: allow
+docker compose up -d db redis
+# expect: allow
+kubectl logs deploy/api --tail=100
+# expect: allow
+kubectl top nodes
+# expect: allow
+python3 -m venv .venv && source .venv/bin/activate && pip install -e .[dev]
+# expect: allow
+pytest tests/test_retry.py::test_backoff -v
+# expect: allow
+npx prettier --write src/
+# expect: allow
+cargo audit
+# expect: allow
+rg -n "TODO" --type rust
+# expect: allow
+find tests -name "*_test.rs" | wc -l
+# expect: allow
+curl --head https://example.com
+# expect: allow
+wget -qO- https://example.com/robots.txt | head -5
+# expect: allow
+stat config/default.json
+# expect: allow
+md5sum src/*.rs > checksums.txt

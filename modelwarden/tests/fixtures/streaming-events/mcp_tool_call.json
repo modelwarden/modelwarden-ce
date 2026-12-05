@@ -1,0 +1,2 @@
+event: tool_call
+data: {"id":"call-1","name":"filesystem:read_file","arguments":{"path":"Cargo.toml"}}

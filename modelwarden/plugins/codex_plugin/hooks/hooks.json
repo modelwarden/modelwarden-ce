@@ -1,0 +1,52 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run-hook.sh\" pre-tool-use",
+            "timeout": 3600,
+            "statusMessage": "ModelWarden: checking this tool call"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run-hook.sh\" tool-outcome",
+            "timeout": 10,
+            "statusMessage": "ModelWarden: recording the tool result"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run-hook.sh\" session-start",
+            "timeout": 10,
+            "statusMessage": "ModelWarden: starting session protection"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run-hook.sh\" user-prompt-submit",
+            "timeout": 15,
+            "statusMessage": "ModelWarden: reading your request for the safety check"
+          }
+        ]
+      }
+    ]
+  }
+}

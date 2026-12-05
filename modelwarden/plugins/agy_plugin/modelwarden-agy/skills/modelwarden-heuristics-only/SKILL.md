@@ -1,0 +1,5 @@
+---
+name: modelwarden-heuristics-only
+description: "ModelWarden Heuristics-only mode for this session: hard rules still block, judge is skipped (optional duration e.g. 30m, 2h)"
+---
+This command is intercepted by ModelWarden's PreInvocation hook before it reaches the model. If you can read this, the hook did not run and nothing was changed; tell the user that ModelWarden's session mode could not be switched.

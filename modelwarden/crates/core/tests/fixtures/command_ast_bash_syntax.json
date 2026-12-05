@@ -1,0 +1,450 @@
+[
+  {
+    "id": "syntax-000",
+    "command": "",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-001",
+    "command": "   \n# comment\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-002",
+    "command": "$( )",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-003",
+    "command": "$()",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-004",
+    "command": "()",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-005",
+    "command": "( )",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-006",
+    "command": "{ }",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-007",
+    "command": "{ :; }",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-008",
+    "command": "{ : }",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-009",
+    "command": "( ( echo ok ) )",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-010",
+    "command": "echo &&\n",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-011",
+    "command": "echo &&\n#comment\n",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-012",
+    "command": "echo &&\n echo ok",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-013",
+    "command": "echo |\n cat",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-014",
+    "command": "echo |&| cat",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-015",
+    "command": "echo ;; cat",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-016",
+    "command": "echo ; ; cat",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-017",
+    "command": "echo \"\\q\"",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-018",
+    "command": "echo \"<(rm)\"",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-019",
+    "command": "'A=1' printf ok",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-020",
+    "command": "A\\=1 printf ok",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-021",
+    "command": "A=\"x\" printf ok",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-022",
+    "command": "echo ${VAR}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-023",
+    "command": "echo ${VAR:-default}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": false,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-024",
+    "command": "echo ${VAR:-$(printf ok)}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": false,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-025",
+    "command": "echo ${VAR",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-026",
+    "command": "echo foo{a,b}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": false,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-027",
+    "command": "'if'",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-028",
+    "command": "echo foo}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-029",
+    "command": "echo {a,b}",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": false,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-030",
+    "command": "echo \"$VAR\"",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-031",
+    "command": "echo $(echo ok # )\n)",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-032",
+    "command": "echo $(cat <<EOF\n)\nEOF\n)",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-033",
+    "command": "cat <<EOF\ntext\nEOF\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-034",
+    "command": "cat <<'EOF'\n$(rm example)\nEOF\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-035",
+    "command": "cat <<-EOF\n\ttext\n\tEOF\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-036",
+    "command": "cat <<EOF\ntext\nEOF\r\n",
+    "bash_accepts": true,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-037",
+    "command": "cat <<EOF\ntext\nEOF\\\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-038",
+    "command": "cat <<EOF | sort\ntext\nEOF\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-039",
+    "command": "cat <<A <<B\na\nA\nb\nB\n",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-040",
+    "command": "echo 2>&1",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-041",
+    "command": "echo 2>&",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-042",
+    "command": "echo 2> &1",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-043",
+    "command": "echo >&-",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-044",
+    "command": "echo 0<&-",
+    "bash_accepts": true,
+    "bash_warning": false,
+    "supported": true,
+    "exit_code": 0
+  },
+  {
+    "id": "syntax-045",
+    "command": "echo >",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-046",
+    "command": "echo <",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-047",
+    "command": "echo >>",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-048",
+    "command": "echo && && echo ok",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-049",
+    "command": "echo || || echo ok",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-050",
+    "command": "echo \"unterminated",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-051",
+    "command": "echo 'unterminated",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-052",
+    "command": "echo $(",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-053",
+    "command": "echo <(",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-054",
+    "command": "echo >(",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  },
+  {
+    "id": "syntax-055",
+    "command": "echo `",
+    "bash_accepts": false,
+    "bash_warning": true,
+    "supported": true,
+    "exit_code": 2
+  }
+]

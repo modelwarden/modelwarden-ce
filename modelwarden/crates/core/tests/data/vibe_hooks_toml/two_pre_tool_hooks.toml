@@ -1,0 +1,12 @@
+[[hooks]]
+name = "a"
+type = "pre_tool"
+match = "*"
+strict = true
+command = "node vibe-hook.mjs pre_tool"
+[[hooks]]
+name = "b"
+type = "pre_tool"
+match = "*"
+strict = true
+command = "node vibe-hook.mjs pre_tool"

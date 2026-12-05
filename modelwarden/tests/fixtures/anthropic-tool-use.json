@@ -1,0 +1,27 @@
+{
+  "id": "msg-anthropic-tool-use",
+  "type": "message",
+  "role": "assistant",
+  "content": [
+    {
+      "type": "text",
+      "text": "I will inspect two files."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu-anthropic-1",
+      "name": "read_file",
+      "input": {
+        "path": "Cargo.toml"
+      }
+    },
+    {
+      "type": "tool_use",
+      "name": "read_file",
+      "input": {
+        "path": "crates/proxy/Cargo.toml"
+      }
+    }
+  ],
+  "stop_reason": "tool_use"
+}

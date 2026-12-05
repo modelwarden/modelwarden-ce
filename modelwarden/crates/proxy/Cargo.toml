@@ -1,0 +1,54 @@
+[package]
+name = "mw-proxy"
+version = "0.2.0"
+edition = "2024"
+default-run = "mw-proxy"
+
+[dependencies]
+mw-core = { path = "../core" }
+mw-wrapper = { path = "../wrapper" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "charset", "http2", "system-proxy", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.22"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+futures = "0.3"
+regex = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+dialoguer = "0.12.0"
+sha2 = "0.10"
+hmac = "0.12"
+zeroize = "1"
+uuid = { version = "1", features = ["v4"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+unicode-normalization = "0.1"
+notify = "8"
+
+[target.'cfg(unix)'.dependencies]
+# jemalloc adoption: automatic decay for the glibc arena-retention plateau.
+# bin-target global_allocator (main.rs); these are the Unix-only runtime
+# dependencies; everything above applies on all targets.
+tikv-jemallocator = { version = "0.7", features = ["stats", "background_threads_runtime_support"] }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
+libc = "0.2"
+
+[features]
+default = []
+test-helpers = ["mw-core/test-helpers"]
+
+[dev-dependencies]
+ed25519-dalek = "2"
+# Fresh in-memory OAuth TLS fixtures; reuse the existing ring backend.
+rcgen = { version = "=0.14.2", default-features = false, features = ["crypto", "ring"] }
+# Disposable SMTP acceptance uses a local CA through SSL_CERT_FILE. This
+# test-only root-store feature leaves release SMTP's WebPKI trust unchanged.
+lettre = { version = "0.11", default-features = false, features = ["rustls-native-certs"] }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"

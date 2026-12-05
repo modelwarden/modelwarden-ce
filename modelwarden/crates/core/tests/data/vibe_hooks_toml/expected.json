@@ -1,0 +1,17 @@
+{
+  "_source": "Each verdict is Vibe 3.0.4's own parser: /home/user/.local/share/uv/tools/mistral-vibe/bin/python -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], \"rb\"))' <file>, exit 0 = accepts. Produced once, 2026-10-31, by the DV2 worker; regenerate only when a case is added.",
+  "_cases": "Keys are file names in this folder. The oversized (>64 KiB) and deep-nesting cases are generated in the Rust test, not committed.",
+  "_rechecked": "2026-11-26: shipped.toml and shipped_strict_false.toml took the 0.2.0 hooks.toml bytes (timeout 3600.0); all twelve cases re-run with the same command under Vibe 3.0.4, every verdict unchanged.",
+  "bad_escape.toml": "reject",
+  "control_character.toml": "reject",
+  "duplicate_key.toml": "reject",
+  "duplicate_table.toml": "reject",
+  "empty.toml": "accept",
+  "inline_table.toml": "accept",
+  "leading_zero.toml": "reject",
+  "lone_carriage_return.toml": "reject",
+  "redefined_array_table.toml": "reject",
+  "shipped.toml": "accept",
+  "shipped_strict_false.toml": "accept",
+  "two_pre_tool_hooks.toml": "accept"
+}

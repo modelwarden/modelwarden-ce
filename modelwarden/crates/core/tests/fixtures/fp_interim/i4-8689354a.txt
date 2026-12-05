@@ -1,0 +1,324 @@
+cd /home/user/projects/workspace/worktrees/attention/persistent/tests && python3 - <<'EOF'
+p='attn_probe.py'
+s=open(p).read()
+s=s.replace('''            tab, tabpx = tab_class(base, img, box) if base is not None else ("n/a", 0)''','''            tab, tabpx = tab_class(base, img, (box[0], box[1], box[2], TAB_H)) if base is not None else ("n/a", 0)''')
+s=s.replace('''TOL = 20
+''','''TOL = 20
+TAB_H = int(os.environ.get("TAB_H", "40"))  # height of the tab strip at the top of the region
+''',1)
+s=s.replace('import sys\nimport time','import os\nimport sys\nimport time',1)
+s=s.replace('''    tab:  with a BASELINE, the hue class of the pixels that differ from it in the
+          region (a tab filled''','''    tab:  with a BASELINE, the hue class of the pixels that differ from it in the
+          top TAB_H (40) rows of the region (a tab filled''')
+open(p,'w').write(s)
+EOF
+cat > m8_gate16_attention.sh <<'EOF'
+#!/bin/bash
+# M8 gate 16 (X11, Xvfb): the attention alarm ("car alarm"). A terminal that
+# rings its bell, sends a desktop notification (OSC 777) or is flagged by an
+# agent (the control op `attention`) flashes until the person looks at it: its
+# title bar and a border over the terminal, its tab and the window's task bar
+# entry blink amber and red. A stand-in window manager (wm_observer.py, with
+# WM_APPLY_STATE=1) keeps _NET_WM_STATE like a real one, so xprop shows
+# _NET_WM_STATE_DEMANDS_ATTENTION; real XTEST input is used. Screenshots of the
+# blinking terminal are taken without waiting for a stable image.
+#  a. a bell in a pane of a background tab of a window that is not the active
+#     one: its tab alternates amber/red and the window demands attention;
+#     then its tab is selected (the window is still not active): its title bar
+#     and border alternate amber/red;
+#  b. the window gets the focus and a click in the pane: the colours are
+#     steady (gone) and the demand is gone;
+#  c. the control op `attention` with a reason, on a pane of a second window:
+#     it flashes, the reason is in the title bar's tooltip, typing in another
+#     window does not stop it, and focusing the window and typing there does;
+#  f. an OSC 777 notification alarms the same way (the title is the reason);
+#  e. control checks: no input/layout grant -> denied, a second request for the
+#     pane within 10 s -> conflict, a bad reason -> invalid, a pane outside the
+#     grant's scope -> not_found; the audit log holds no reason text;
+#  d. the setting off (AttentionAlarm=false): a bell causes no flashing and no
+#     demand.
+#
+#   m8_gate16_attention.sh BUILD_DIR EVIDENCE_DIR
+set -euo pipefail
+. "$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/gatelib.sh"
+: "${TMPDIR:=/tmp}"
+export TMPDIR
+gate_setup m8gate16 "$1" "$2"
+gate_run() {
+    env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+        HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
+        XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache" \
+        XDG_RUNTIME_DIR="$work/runtime" WORKSPACE_PERSISTENT_SOCKET="$sockdir/s" WORKSPACE_PERSISTENT_CONTROL_SOCKET="$sockdir/c" \
+        BUILD="$build" EVIDENCE="$evidence" HERE="$here" WORK="$work" GATE="$gname" \
+        xvfb-run $(xvfb_display) -s "-screen 0 1900x1000x24 -nolisten tcp" \
+        dbus-run-session -- /bin/bash "$work/inner.sh" 2>"$evidence/session-stderr.log"
+}
+
+cat >"$work/inner.sh" <<'INNER'
+set -eo pipefail
+. "$HERE/gatelib.sh"
+export WORKSPACE_PERSISTENT=1 SHELL=/usr/bin/bash
+export QT_LOGGING_RULES="workspace.attention.debug=true"
+xi() { python3 "$HERE/xinput.py" "$@"; }
+probe() { python3 "$HERE/attn_probe.py" "$@"; }
+grab() { python3 "$HERE/grab_compare.py" grab "$DISPLAY" "$EVIDENCE/$1.png" --stable-ms 300 >/dev/null 2>&1 || true; }
+q() { qdbus6 "$SVC" "$@"; }
+act() { q "/workspace/MainWindow_$2" org.kde.KMainWindow.activateAction "$1" >/dev/null; }
+xid() { q "/workspace/MainWindow_$1" org.kde.KMainWindow.winId; }
+mainwindows() { q | grep -E '^/workspace/MainWindow_[0-9]+$' | sed 's|.*_||' | sort -n; }
+geom() { xi windows | awk -v id="$1" '$1==id{print $2, $3, $4, $5}'; } # X Y W H of an X window
+ws() { ctl workspace; }
+wsq() { ws | python3 -c '
+import json, sys
+w = json.load(sys.stdin)
+panes = {p["logicalId"]: p for p in w["panes"]}
+def leaves(n):
+    if "Widgets" not in n:
+        return [n.get("Pane", "")]
+    return [x for c in n["Widgets"] for x in leaves(c)]
+def home(p):
+    for x in w["windows"]:
+        for i, t in enumerate(x["tabs"]):
+            if p in leaves(t["root"]):
+                return x, i
+    return None, -1
+print(eval(sys.argv[1]))' "$1"; }
+paneid() { ctl list | awk -F'\t' -v l="$1" '$1=="PANE" && $8==l{print $2}'; }
+konsole_up() { # NAME
+    "$BUILD/bin/workspace" -qwindowgeometry 900x600+0+0 >"$EVIDENCE/$1.log" 2>&1 &
+    KP=$!
+    SVC="org.kde.workspace-$KP"
+    for _ in $(seq 1 100); do q /Windows/1 org.kde.konsole.Window.sessionCount >/dev/null 2>&1 && break; sleep 0.1; done
+    sleep 2.5
+}
+konsole_quit() {
+    q /MainApplication org.qtproject.Qt.QCoreApplication.quit >/dev/null 2>&1 || true
+    for _ in $(seq 1 150); do kill -0 "$KP" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$KP" 2>/dev/null; then
+        check FAIL "Workspace $KP did not quit when asked"
+        return 1
+    fi
+    wait "$KP" 2>/dev/null || true
+}
+focus_window() { xi focus-window "$(xid "$1")"; sleep 0.6; }
+tab() { act "switch-to-tab-$2" "$1"; sleep 1; }
+demand() { xprop -id "$1" _NET_WM_STATE 2>/dev/null | grep -c DEMANDS_ATTENTION || true; } # 1 while the window demands attention
+bell() { ctl send-text "$(paneid "$1")" 'printf "\\007"\n' >/dev/null; }
+# Samples the region of window $2 (name $1) and prints the frames; sets $FRAMES.
+# usage: sample NAME "X Y W H" [BASELINE]
+sample() {
+    FRAMES=$(probe sample "$DISPLAY" "$EVIDENCE/$1" 14 170 $2 ${3:-} | tee "$EVIDENCE/$1-frames.txt")
+}
+# kinds FIELD: the sequence of values of FIELD (band, edge, tab) over the frames
+kinds() { printf '%s\n' "$FRAMES" | sed -n "s/.* $1=\([a-z/]*\).*/\1/p" | tr '\n' ' '; }
+alternates() { # FIELD: both amber and red were seen, and it changed colour at least twice
+    local k n
+    k=$(kinds "$1")
+    n=$(printf '%s\n' $k | uniq | wc -l)
+    [[ " $k " == *" amber "* && " $k " == *" red "* && $n -ge 3 ]]
+}
+steady() { # FIELD: none of the frames shows amber or red
+    local k
+    k=$(kinds "$1")
+    [[ " $k " != *" amber "* && " $k " != *" red "* ]]
+}
+
+mkdir -p "$XDG_DATA_HOME/knotifications6"
+cp -- "$HERE/../../desktop/workspace.notifyrc" "$XDG_DATA_HOME/knotifications6/"
+python3 "$HERE/fake_notifications.py" >"$EVIDENCE/notifications.log" 2>&1 &
+WM_APPLY_STATE=1 python3 "$HERE/wm_observer.py" >"$EVIDENCE/wm-observer.log" 2>&1 &
+wait_for "$EVIDENCE/notifications.log" '^READY' 10 >/dev/null || check FAIL "the stand-in notification server did not start"
+wait_for "$EVIDENCE/wm-observer.log" '^READY' 10 >/dev/null || check FAIL "the stand-in window manager did not start"
+
+ctl control enable >/dev/null || true
+# ---- window 1: tabs A (in use) and B; window 2 beside it ----
+konsole_up k1
+act new-tab 1
+sleep 1.5
+tab 1 0
+read -r A B < <(wsq "' '.join(leaves(t['root'])[0] for t in w['windows'][0]['tabs'])")
+before=$(mainwindows | tr '\n' ' ')
+act new-window 1
+sleep 3
+N2=$(mainwindows | grep -vxF -f <(printf '%s\n' $before) | head -1 || true)
+W1=$(xid 1)
+W2=$(xid "$N2")
+xi move-window "$W2" 920 0
+D=$(wsq "[leaves(t['root'])[0] for x in w['windows'] for t in x['tabs'] if leaves(t['root'])[0] not in ('$A', '$B')][0]")
+sleep 0.5
+read -r X1 Y1 WW1 HH1 < <(geom "$W1")
+read -r X2 Y2 WW2 HH2 < <(geom "$W2")
+log "window 1: X $W1 at $X1,$Y1 ${WW1}x${HH1}; window 2: MainWindow_$N2 X $W2 at $X2,$Y2 ${WW2}x${HH2}; panes A=${A:0:8} B=${B:0:8} D=${D:0:8}"
+[ -n "$A" ] && [ -n "$B" ] && [ -n "$D" ] && [ -n "$WW1" ] && [ -n "$WW2" ] && check PASS "two windows: window 1 with tabs A and B, window 2 with pane D" || check FAIL "setup: A=$A B=$B D=$D"
+R1="$X1 $Y1 $WW1 $HH1"
+R2="$X2 $Y2 $WW2 $HH2"
+
+# ---- a. a bell in a background tab of a window that is not active ----
+focus_window "$N2"
+sleep 0.5
+grab a-baseline
+probe sample "$DISPLAY" "$EVIDENCE/a-base" 1 100 $R1 >/dev/null
+cp -- "$EVIDENCE/a-base-0.png" "$EVIDENCE/a-baseline-w1.png"
+[ "$(demand "$W1")" = 0 ] && check PASS "a: window 1 does not demand attention before the bell" || check FAIL "a: window 1 demanded attention before the bell"
+bell "$B"
+sleep 0.7
+sample a-tab "$R1" "$EVIDENCE/a-baseline-w1.png"
+alternates tab && check PASS "a: the tab of B alternates amber/red ($(kinds tab))" || check FAIL "a: tab colours: $(kinds tab)"
+n=0
+for _ in $(seq 1 20); do n=$(demand "$W1"); [ "$n" = 1 ] && break; sleep 0.2; done
+[ "$n" = 1 ] && check PASS "a: window 1 demands attention (_NET_WM_STATE_DEMANDS_ATTENTION) while window 2 is active" || check FAIL "a: no demand on window 1: $(xprop -id "$W1" _NET_WM_STATE)"
+grep -q "CLIENTMSG $W1 _NET_WM_STATE add _NET_WM_STATE_DEMANDS_ATTENTION" "$EVIDENCE/wm-observer.log" && check PASS "a: the stand-in window manager received the request for window 1" || check FAIL "a: no _NET_WM_STATE add request for window 1"
+tab 1 1 # B is shown; window 1 is still not the active window
+sleep 0.5
+sample a-header "$R1"
+alternates band && check PASS "a: B's title bar alternates amber/red ($(kinds band))" || check FAIL "a: title bar colours: $(kinds band)"
+alternates edge && check PASS "a: the border over B alternates amber/red ($(kinds edge))" || check FAIL "a: border colours: $(kinds edge)"
+grab a-flashing
+
+# ---- b. the person looks: the window gets the focus, a click in the pane ----
+focus_window 1
+xi click $((X1 + WW1 / 2)) $((Y1 + HH1 / 2))
+sleep 1
+sample b-steady "$R1" "$EVIDENCE/a-baseline-w1.png"
+steady band && steady edge && check PASS "b: after focusing and clicking in B the title bar and border are steady ($(kinds band) / $(kinds edge))" || check FAIL "b: still flashing: band $(kinds band), edge $(kinds edge)"
+[ "$(demand "$W1")" = 0 ] && check PASS "b: window 1 no longer demands attention" || check FAIL "b: window 1 still demands attention: $(xprop -id "$W1" _NET_WM_STATE)"
+grep -q "CLIENTMSG $W1 _NET_WM_STATE remove _NET_WM_STATE_DEMANDS_ATTENTION" "$EVIDENCE/wm-observer.log" && log "b: the request to remove the demand reached the window manager"
+tab 1 0
+sleep 0.5
+sample b-tab "$R1" "$EVIDENCE/a-baseline-w1.png"
+steady tab && check PASS "b: the tab of B is steady ($(kinds tab))" || check FAIL "b: the tab of B still flashes: $(kinds tab)"
+grab b-steady
+
+# ---- c. an agent's request (control op) on the pane of the second window ----
+KEY_INPUT="$XDG_CONFIG_HOME/workspace/clients/att-input.key"
+ctl control grant att-input --cap observe --cap input >/dev/null
+ctl control grant att-observe --cap observe >/dev/null
+ctl control grant att-layout --cap observe --cap layout >/dev/null
+export KEY_INPUT
+attention() { # GRANT PANE REASON -> prints the result or the error code
+    GRANT="$1" PANE="$2" REASON="$3" python3 - <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["HERE"])
+from control_client import ControlError, connect, default_socket
+key = os.path.join(os.environ["XDG_CONFIG_HOME"], "workspace", "clients", os.environ["GRANT"] + ".key")
+c = connect(default_socket(), key, version=2)
+try:
+    print("OK", c.call("attention", pane=os.environ["PANE"], reason=os.environ["REASON"]))
+except ControlError as e:
+    print("ERR", e.code)
+PY
+}
+focus_window 1
+grab c-baseline
+probe sample "$DISPLAY" "$EVIDENCE/c-base" 1 100 $R2 >/dev/null
+cp -- "$EVIDENCE/c-base-0.png" "$EVIDENCE/c-baseline-w2.png"
+reason="Deploy needs your decision"
+res=$(attention att-input "$D" "$reason")
+log "c: attention -> $res"
+[[ "$res" == "OK {'alarmed': True, 'shownBy': 1}" ]] && check PASS "c: attention answers {alarmed: true, shownBy: 1}" || check FAIL "c: attention answered: $res"
+sleep 0.7
+sample c-header "$R2" "$EVIDENCE/c-baseline-w2.png"
+alternates band && alternates edge && check PASS "c: D's title bar and border alternate amber/red ($(kinds band))" || check FAIL "c: colours: band $(kinds band), edge $(kinds edge)"
+alternates tab && log "c: D's tab alternates too" || log "c: D's tab: $(kinds tab) (a window with one tab shows no tab bar)"
+[ "$(demand "$W2")" = 1 ] && check PASS "c: window 2 demands attention" || check FAIL "c: window 2 does not demand attention"
+# the reason is in the title bar's tooltip: hover it
+band=$(probe shape "$EVIDENCE/c-header-3.png" $R2)
+log "c: $band"
+by=$(printf '%s' "$band" | sed -n 's/.*rows \([0-9]*\)-\([0-9]*\).*/\1 \2/p')
+hy=$(( ($(echo "$by" | cut -d' ' -f1) + $(echo "$by" | cut -d' ' -f2)) / 2 ))
+wins0=$(xi windows | wc -l)
+xi move $((X2 + WW2 / 3)) "$hy"
+sleep 0.3
+xi move $((X2 + WW2 / 3 + 4)) "$hy"
+sleep 2
+grab c-tooltip
+wins1=$(xi windows | wc -l)
+tip=$(grep -c "ATTENTION update\|ATTENTION start alarm $reason" "$EVIDENCE/k1.log" || true)
+[ "$wins1" -gt "$wins0" ] && check PASS "c: hovering the title bar shows a tooltip window" || check FAIL "c: no tooltip window ($wins0 -> $wins1)"
+grep -q "ATTENTION start alarm \"$reason\"" "$EVIDENCE/k1.log" && check PASS "c: the alarm carries the reason" || check FAIL "c: no alarm start with the reason in the log"
+if command -v tesseract >/dev/null 2>&1; then
+    tesseract "$EVIDENCE/c-tooltip.png" - 2>/dev/null | grep -qi "decision" && log "c: the tooltip image reads \"...decision\"" || log "c: tooltip OCR did not read the reason"
+fi
+xi move 5 995
+# typing in the other window does not stop it
+focus_window 1
+xi key a
+sleep 0.7
+sample c-typing-elsewhere "$R2" "$EVIDENCE/c-baseline-w2.png"
+alternates band && check PASS "c: typing in window 1 does not stop D's alarm" || check FAIL "c: D stopped by typing elsewhere: $(kinds band)"
+focus_window "$N2"
+xi key a
+sleep 1
+sample c-stopped "$R2" "$EVIDENCE/c-baseline-w2.png"
+steady band && steady edge && check PASS "c: focusing window 2 and typing there stops it" || check FAIL "c: still flashing: band $(kinds band), edge $(kinds edge)"
+[ "$(demand "$W2")" = 0 ] && check PASS "c: window 2 no longer demands attention" || check FAIL "c: window 2 still demands attention"
+
+# ---- f. an OSC 777 desktop notification ----
+focus_window "$N2"
+sleep 0.5
+ctl send-text "$(paneid "$B")" 'printf "\\033]777;notify;Build finished;all green\\007"\n' >/dev/null
+tab 1 1
+focus_window "$N2"
+sleep 0.7
+sample f-osc "$R1"
+alternates band && check PASS "f: an OSC 777 notification in B flashes it ($(kinds band))" || check FAIL "f: OSC 777 colours: $(kinds band)"
+grep -q 'ATTENTION start alarm "Build finished"' "$EVIDENCE/k1.log" && check PASS "f: the alarm's reason is the notification's title" || check FAIL "f: no alarm with the notification's title in the log"
+focus_window 1
+xi click $((X1 + WW1 / 2)) $((Y1 + HH1 / 2))
+sleep 1
+
+# ---- e. control checks ----
+focus_window 1
+E=$(wsq "[p for p in panes if p not in ('$A', '$B', '$D')][0] if [p for p in panes if p not in ('$A', '$B', '$D')] else ''")
+ctl create --program /usr/bin/bash --cwd "$HOME" >/dev/null
+sleep 2
+E=$(wsq "[p for p in panes if p not in ('$A', '$B', '$D')][0]")
+r=$(attention att-observe "$E" "x"); [ "$r" = "ERR denied" ] && check PASS "e: attention without input/layout -> denied" || check FAIL "e: observe-only grant: $r"
+r=$(attention att-layout "$E" "from layout"); [[ "$r" == OK* ]] && check PASS "e: a layout grant may ask (alarmed)" || check FAIL "e: layout grant: $r"
+r=$(attention att-layout "$E" "again at once"); [ "$r" = "ERR conflict" ] && check PASS "e: a second request for the pane within 10 s -> conflict" || check FAIL "e: second request: $r"
+r=$(attention att-input "$E" "other client, same pane"); [[ "$r" == OK* ]] && check PASS "e: the limit is per client (another client may ask)" || check FAIL "e: other client: $r"
+r=$(attention att-input "$A" $'two\nlines'); [ "$r" = "ERR invalid" ] && check PASS "e: a reason with a newline -> invalid" || check FAIL "e: newline: $r"
+r=$(attention att-input "$A" "$(printf 'x%.0s' $(seq 1 201))"); [ "$r" = "ERR invalid" ] && check PASS "e: a reason of 201 characters -> invalid" || check FAIL "e: long reason: $r"
+r=$(attention att-input "$A" $'tab\there'); [ "$r" = "ERR invalid" ] && check PASS "e: a reason with a control character -> invalid" || check FAIL "e: control char: $r"
+r=$(attention att-input "$A" ""); [[ "$r" == OK* ]] && check PASS "e: an empty reason is allowed (a request without a reason)" || check FAIL "e: empty reason: $r"
+r=$(attention att-input "00000000-0000-4000-8000-000000000000" "x"); [ "$r" = "ERR not_found" ] && check PASS "e: an unknown pane -> not_found" || check FAIL "e: unknown pane: $r"
+audit=$(find "$XDG_STATE_HOME" -name audit.log | head -1)
+if [ -n "$audit" ] && grep -q ' attention ' "$audit" && ! grep -q "Deploy needs\|from layout\|other client" "$audit"; then
+    check PASS "e: the audit log records the requests without the reason text ($(grep -c ' attention ' "$audit") lines)"
+else
+    check FAIL "e: audit log: ${audit:-none}"
+fi
+cp -- "$audit" "$EVIDENCE/audit.log" 2>/dev/null || true
+konsole_quit
+
+# ---- d. the setting off ----
+printf '[KonsoleWindow]\nShowSessionSidebar=false\nAttentionAlarm=false\n' >"$XDG_CONFIG_HOME/workspacerc"
+konsole_up k2
+W1=$(xid 1)
+other=$(mainwindows | grep -vx 1 | head -1)
+W2=$(xid "$other")
+xi move-window "$W2" 920 0
+sleep 0.5
+read -r X1 Y1 WW1 HH1 < <(geom "$W1")
+R1="$X1 $Y1 $WW1 $HH1"
+focus_window "$other"
+probe sample "$DISPLAY" "$EVIDENCE/d-base" 1 100 $R1 >/dev/null
+cp -- "$EVIDENCE/d-base-0.png" "$EVIDENCE/d-baseline-w1.png"
+tab 1 1
+tab 1 0
+tab 1 1
+P=$(wsq "[leaves(t['root'])[0] for t in w['windows'][0]['tabs']][1]")
+bell "$P"
+sleep 0.7
+sample d-off "$R1" "$EVIDENCE/d-baseline-w1.png"
+steady band && steady edge && steady tab && check PASS "d: with the setting off a bell causes no flashing" || check FAIL "d: flashing with the setting off: band $(kinds band), edge $(kinds edge), tab $(kinds tab)"
+[ "$(demand "$W1")" = 0 ] && check PASS "d: and no demand for attention" || check FAIL "d: window 1 demands attention with the setting off"
+grab d-off
+konsole_quit || true
+if [ "$gate_status" -eq 0 ]; then log "M8GATE16 PASS"; else log "M8GATE16 FAIL"; fi
+exit "$gate_status"
+INNER
+
+gate_run
+EOF
+echo written

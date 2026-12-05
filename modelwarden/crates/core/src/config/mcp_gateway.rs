@@ -1,0 +1,316 @@
+use crate::credentials::SecretReference;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Per-server entry for the MCP stdio gateway.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// Logical server name. Surfaced as the ToolCall provider `mcp:{name}`
+    /// and in the qualified tool name `{name}:{tool}`.
+    pub name: String,
+
+    /// Child argv. `command[0]` is the executable; the rest are arguments.
+    pub command: Vec<String>,
+
+    /// External values for selected argv indices. Referenced positions in
+    /// `command` must contain an empty placeholder. Applied at child startup.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_refs: BTreeMap<usize, SecretReference>,
+
+    /// Explicit environment allowlist passed to the child on top of a
+    /// minimal PATH/HOME base. The child NEVER inherits the gateway's full
+    /// environment (no `MW_*` or license state leakage).
+    pub env: BTreeMap<String, String>,
+
+    /// External environment values. A key must not also occur in `env`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_refs: BTreeMap<String, SecretReference>,
+
+    /// Tool name denylist for this server (denylist wildcard style: `*` is
+    /// a wildcard segment, everything else is a literal match). Denied
+    /// tools are hidden from `tools/list` projections and rejected at
+    /// `tools/call` time.
+    pub tools_deny: Vec<String>,
+
+    /// Evaluation mode. MVP frozen surface: only `"pipeline"` (route
+    /// synthesized tool calls through the standard heuristic → judge →
+    /// arbitration pipeline).
+    pub evaluate: String,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field("command", &"[REDACTED]")
+            .field("command_refs", &"[REFERENCES]")
+            .field("env", &"[REDACTED]")
+            .field("env_refs", &"[REFERENCES]")
+            .field("tools_deny", &self.tools_deny)
+            .field("evaluate", &self.evaluate)
+            .finish()
+    }
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: Vec::new(),
+            command_refs: BTreeMap::new(),
+            env: BTreeMap::new(),
+            env_refs: BTreeMap::new(),
+            tools_deny: Vec::new(),
+            evaluate: "pipeline".to_string(),
+        }
+    }
+}
+
+/// MCP stdio gateway configuration.
+///
+/// # Reload semantics
+///
+/// Child processes are NOT hot-reloaded. A running `mw-proxy mcp` session
+/// keeps the server entry (command, env, tools_deny) it was started with;
+/// config edits are picked up by the NEXT gateway connection (the stdio
+/// subcommand is one client per process, so restarting `mw-proxy mcp`
+/// applies the new configuration). This mirrors the MVP decision that the
+/// gateway supervises exactly one child per process.
+///
+/// # `enabled: false`
+///
+/// Fully inert: the gateway runs as a transparent passthrough (framing and
+/// forwarding only — no tools_deny projection, no pipeline evaluation, no
+/// audit). Per the workspace decision that a disabled feature never
+/// changes default behavior.
+///
+/// # `on_error`
+///
+/// Gateway-infrastructure failures (child spawn, per-request timeout,
+/// child transport EOF). `"deny"` (default, fail closed) surfaces a
+/// `tools/call` JSON-RPC result with `isError: true`; `"allow"` (fail
+/// transparent) surfaces a JSON-RPC error object describing the transport
+/// failure instead. Neither path ever crashes the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpGatewayConfig {
+    /// Master switch. When false, the gateway is transparent passthrough.
+    pub enabled: bool,
+
+    /// Fail-open (`allow`) vs fail-closed (`deny`) for gateway
+    /// infrastructure errors. Default deny.
+    pub on_error: String,
+
+    /// Configured MCP stdio servers.
+    pub servers: Vec<McpServerConfig>,
+
+    /// Per-request timeout for child round-trips (tools/list, tools/call,
+    /// initialize forwarding). Default 60 seconds.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for McpGatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            on_error: "deny".to_string(),
+            servers: Vec::new(),
+            request_timeout_secs: 60,
+        }
+    }
+}
+
+impl McpGatewayConfig {
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !matches!(self.on_error.as_str(), "allow" | "deny") {
+            errors.push("mcp_gateway.on_error must be 'allow' or 'deny'".to_string());
+        }
+        if self.request_timeout_secs == 0 {
+            errors.push("mcp_gateway.request_timeout_secs must be greater than 0".to_string());
+        }
+        let mut seen_names = std::collections::BTreeSet::new();
+        for (index, server) in self.servers.iter().enumerate() {
+            let prefix = format!("mcp_gateway.servers[{index}]");
+            if server.name.trim().is_empty() {
+                errors.push(format!("{prefix}.name must be set"));
+            } else if !seen_names.insert(server.name.clone()) {
+                errors.push(format!(
+                    "mcp_gateway server name '{}' is duplicated; server names must be unique",
+                    server.name
+                ));
+            }
+            errors.extend(
+                server
+                    .validate_launch()
+                    .into_iter()
+                    .map(|error| format!("{prefix}.{error}")),
+            );
+            for (entry_index, pattern) in server.tools_deny.iter().enumerate() {
+                if pattern.trim().is_empty() {
+                    errors.push(format!(
+                        "{prefix}.tools_deny[{entry_index}] must not be empty"
+                    ));
+                }
+            }
+            if server.evaluate != "pipeline" {
+                errors.push(format!(
+                    "{prefix}.evaluate must be \"pipeline\" (the only supported mode)"
+                ));
+            }
+        }
+        errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_disabled_with_deny_and_empty_servers() {
+        let config = McpGatewayConfig::default();
+        assert!(!config.enabled, "gateway must be opt-in by default");
+        assert_eq!(config.on_error, "deny");
+        assert!(config.servers.is_empty());
+        assert_eq!(config.request_timeout_secs, 60);
+    }
+
+    #[test]
+    fn server_defaults_use_pipeline_evaluation() {
+        let server = McpServerConfig::default();
+        assert_eq!(server.evaluate, "pipeline");
+        assert!(server.command.is_empty());
+        assert!(server.env.is_empty());
+        assert!(server.tools_deny.is_empty());
+    }
+
+    #[test]
+    fn missing_fields_use_defaults() {
+        let config: McpGatewayConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.on_error, "deny");
+        assert_eq!(config.request_timeout_secs, 60);
+    }
+
+    #[test]
+    fn deserializes_full_server_entry() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "on_error": "allow",
+                "servers": [{
+                    "name": "filesystem",
+                    "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                    "env": {"NODE_ENV": "production"},
+                    "tools_deny": ["rm*", "write_*"],
+                    "evaluate": "pipeline"
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.servers.len(), 1);
+        let server = &config.servers[0];
+        assert_eq!(server.name, "filesystem");
+        assert_eq!(server.command[0], "npx");
+        assert_eq!(
+            server.env.get("NODE_ENV").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(server.tools_deny, vec!["rm*", "write_*"]);
+        assert_eq!(server.evaluate, "pipeline");
+    }
+
+    #[test]
+    fn roundtrip_preserves_values() {
+        let original = McpGatewayConfig {
+            enabled: true,
+            on_error: "allow".into(),
+            servers: vec![McpServerConfig {
+                name: "fake".into(),
+                command: vec!["/bin/echo".into()],
+                env: [("KEY".to_string(), "value".to_string())]
+                    .into_iter()
+                    .collect(),
+                tools_deny: vec!["danger*".into()],
+                evaluate: "pipeline".into(),
+                ..Default::default()
+            }],
+            request_timeout_secs: 30,
+        };
+        let serialized = serde_json::to_string(&original).unwrap();
+        let deserialized: McpGatewayConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, original);
+    }
+
+    #[test]
+    fn validate_rejects_empty_command_bad_on_error_and_zero_timeout() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "on_error": "maybe",
+                "request_timeout_secs": 0,
+                "servers": [{"name": "x", "command": [], "tools_deny": ["", "ok"], "evaluate": "yolo"}]
+            }"#,
+        )
+        .unwrap();
+        let errors = config.validate();
+        let joined = errors.join("\n");
+        assert!(
+            joined.contains("on_error must be 'allow' or 'deny'"),
+            "{joined}"
+        );
+        assert!(joined.contains("request_timeout_secs"), "{joined}");
+        assert!(joined.contains("command must list"), "{joined}");
+        assert!(
+            joined.contains("tools_deny[0] must not be empty"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("tools_deny[1]"),
+            "valid entry must pass: {joined}"
+        );
+        assert!(joined.contains("evaluate must be"), "{joined}");
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_and_missing_server_names() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "servers": [
+                    {"name": "dup", "command": ["a"]},
+                    {"name": "dup", "command": ["b"]},
+                    {"name": "  ", "command": ["c"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let errors = config.validate();
+        let joined = errors.join("\n");
+        assert!(joined.contains("duplicated"), "{joined}");
+        assert!(joined.contains(".name must be set"), "{joined}");
+    }
+
+    #[test]
+    fn validate_passes_for_valid_config() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "servers": [{"name": "fs", "command": ["server"], "tools_deny": ["*"], "evaluate": "pipeline"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_empty(), "{:?}", config.validate());
+    }
+
+    #[test]
+    fn bare_wildcard_is_a_valid_deny_pattern() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{"enabled": true, "servers": [{"name": "x", "command": ["a"], "tools_deny": ["*"]}]}"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_empty());
+    }
+}

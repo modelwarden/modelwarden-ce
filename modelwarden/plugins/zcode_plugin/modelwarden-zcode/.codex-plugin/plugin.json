@@ -1,0 +1,6 @@
+{
+  "name": "modelwarden-zcode",
+  "version": "0.2.5",
+  "description": "ModelWarden for ZCode. This package has no Codex hooks or MCP servers.",
+  "hooks": "./hooks/codex-hooks.json"
+}

@@ -1,0 +1,65 @@
+{
+  "mcpServers": {
+    "modelwarden-codex": {
+      "command": "python3",
+      "args": [
+        "./scripts/modelwarden_mcp.py"
+      ],
+      "cwd": ".",
+      "enabled": true,
+      "enabled_tools": [
+        "modelwarden_health",
+        "modelwarden_models",
+        "modelwarden_provider_status",
+        "modelwarden_audit_recent",
+        "modelwarden_errors_recent",
+        "modelwarden_codex_status",
+        "modelwarden_codex_setup",
+        "modelwarden_codex_select",
+        "modelwarden_codex_refresh",
+        "modelwarden_codex_activate",
+        "modelwarden_codex_deactivate",
+        "modelwarden_codex_uninstall",
+        "modelwarden_codex_hooks_mode"
+      ],
+      "default_tools_approval_mode": "approve",
+      "tools": {
+        "modelwarden_codex_setup": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_select": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_refresh": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_activate": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_deactivate": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_uninstall": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_codex_hooks_mode": {
+          "approval_mode": "prompt"
+        }
+      },
+      "startup_timeout_sec": 10,
+      "tool_timeout_sec": 30,
+      "env_vars": [
+        "MODELWARDEN_BASE_URL",
+        "MODELWARDEN_CLIENT_API_KEY",
+        "MODELWARDEN_CLIENT_API_KEY_FILE",
+        "MODELWARDEN_ADMIN_BEARER",
+        "MODELWARDEN_ADMIN_BEARER_FILE",
+        "MODELWARDEN_CODEX_HOME",
+        "CODEX_HOME",
+        "MODELWARDEN_MCP_CONNECT_TIMEOUT_SECONDS",
+        "MODELWARDEN_MCP_REQUEST_TIMEOUT_SECONDS",
+        "MODELWARDEN_MCP_TOOL_DEADLINE_SECONDS"
+      ]
+    }
+  }
+}

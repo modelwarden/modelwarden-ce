@@ -1,0 +1,842 @@
+//! Derived facts (shared-command-parser T7.1): the scripts a command
+//! executes, the files it reads, its redirect targets and its network
+//! programs. The walker reports what it sees through [`Collector`]; this
+//! module holds the tables and the rules. Descriptions only, never verdicts,
+//! and nothing is read from disk.
+//!
+//! - Scripts are `cd`-aware: a literal `cd DIR` earlier in the same
+//!   sequential list prefixes later relative scripts. The walker never lets
+//!   a `cd` leak out of a subshell, a compound, a pipeline stage or a
+//!   re-parsed text.
+//! - Files read are the literal file operands of the reader programs, plus
+//!   literal `<` targets. Like the legacy judge-context extraction, they are
+//!   not `cd`-adjusted.
+
+use crate::command_ast::RedirectionKind;
+
+use super::model::{DerivedFacts, RedirectTarget};
+
+/// Programs whose operands are files they read: the judge context
+/// `READERS` (`proxy/src/judge_context.rs`, `files_read_by_command`) and
+/// the readers of the strict analysis `FILE_READERS`
+/// (`command_ast/analysis.rs`). `tee` (it writes its operands), `tr`
+/// (character sets) and `read` (variable names) are left out, and the
+/// copiers count only their sources (Wave F, F2 M1).
+const FILE_READERS: &[&str] = &[
+    // judge_context READERS
+    "cat", "head", "tail", "less", "more", "bat", "nl", "source", ".", "wc",
+    // command_ast FILE_READERS that read their operands (`tar` and `zip` are
+    // left out: an operand may be the archive they write; Wave F, F2
+    // re-check). `openssl` reads `-in`/operand files, `xxd` and `strings`
+    // read their operand (J3-5).
+    "grep", "rg", "sed", "awk", "base64", "gzip", "sort", "cut", "xxd", "strings", "openssl",
+    // Copiers: their sources (see `reader_operands`).
+    "cp", "mv", "dd",
+];
+
+/// Readers whose last operand is the destination, unless a target directory
+/// was given by option.
+const COPIERS: &[&str] = &["cp", "mv"];
+
+/// Options that name a copier's target directory.
+const TARGET_OPTIONS: &[&str] = &["-t", "--target-directory"];
+
+/// Readers whose first operand is a pattern or program text, unless a
+/// pattern or script was given by option.
+const PATTERN_FIRST: &[&str] = &["grep", "rg", "sed", "awk"];
+
+/// Options whose next word is a value, not a file, per reader (legacy
+/// `files_read_by_command` for the rest), and the options among them that
+/// supply the pattern or script of a [`PATTERN_FIRST`] reader.
+fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match program {
+        "grep" | "rg" => (
+            &[
+                "-e",
+                "-f",
+                "-m",
+                "-A",
+                "-B",
+                "-C",
+                "--regexp",
+                "--file",
+                "--max-count",
+            ],
+            &["-e", "-f", "--regexp", "--file"],
+        ),
+        "sed" => (
+            &["-e", "-f", "--expression", "--file"],
+            &["-e", "-f", "--expression", "--file"],
+        ),
+        "awk" => (&["-f", "-v", "-F"], &["-f"]),
+        "cp" | "mv" => (&["-t", "--target-directory", "-S", "--suffix"], &[]),
+        // `-o FILE` is the output (Wave F, F2 re-check).
+        "sort" => (
+            &[
+                "-o",
+                "--output",
+                "-k",
+                "--key",
+                "-t",
+                "--field-separator",
+                "-S",
+                "-T",
+            ],
+            &[],
+        ),
+        "base64" => (&["-o", "--output", "-w", "--wrap"], &[]),
+        _ => (&["-n", "-c", "--lines", "--bytes"], &[]),
+    }
+}
+
+/// Script file extensions (`judge_context::hydrate_invoked_scripts`).
+const SCRIPT_EXTENSIONS: &[&str] = &[".sh", ".bash", ".py", ".rb", ".pl", ".lua", ".ps1"];
+
+/// Extended script file extensions including Node/TS scripts, used for
+/// detecting unplaced script operands after a non-literal option word.
+const ANY_SCRIPT_EXTENSIONS: &[&str] = &[
+    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".lua", ".ps1", ".js", ".mjs", ".cjs", ".ts",
+];
+
+/// Interpreters that run a script file named by their first operand
+/// (`judge_context::hydrate_invoked_scripts` runners that are not shells;
+/// shells and `source` are resolved by the wrapper registry).
+const INTERPRETERS: &[&str] = &["python", "python3", "perl", "ruby", "node", "lua", "pwsh"];
+
+/// Versioned or suffixed Python interpreters (`python`, `python3`,
+/// `python3.12`, `python3.14t`, `pythonw`, `pypy3`, `pypy3.10`), already
+/// normalized (lower-case basename, `.exe` stripped). Excludes non-interpreters
+/// like `python3-config` and scripts like `python_helper.sh`.
+pub fn is_python_interpreter(program: &str) -> bool {
+    let Some(rest) = program
+        .strip_prefix("python")
+        .or_else(|| program.strip_prefix("pypy"))
+    else {
+        return false;
+    };
+    if matches!(rest, "" | "w") {
+        return true;
+    }
+    let rest = rest.trim_end_matches(['t', 'w']);
+    !rest.is_empty()
+        && rest.as_bytes()[0].is_ascii_digit()
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !rest.ends_with('.')
+        && !rest.contains("..")
+}
+
+fn is_interpreter(program: &str) -> bool {
+    INTERPRETERS.contains(&program) || is_python_interpreter(program)
+}
+
+/// Options that make an interpreter run inline text, not a file.
+const INLINE_OPTIONS: &[&str] = &["-c", "-e", "-m", "--eval", "-Command", "-EncodedCommand"];
+
+/// Network programs: `PatternType::NetworkDetect` in `heuristic.rs` and the
+/// chains `NETWORK` list in `tool_chains.rs` (a subset).
+const NETWORK_PROGRAMS: &[&str] = &[
+    "curl", "wget", "nc", "ncat", "aria2c", "fetch", "httpie", "socat", "tftp", "telnet", "ftp",
+    "ssh",
+];
+
+/// A word usable as a path: non-empty, not an option, and with no
+/// expansion, glob or shell punctuation (legacy `files_read_by_command`).
+pub(crate) fn literal_path(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && !word.contains([
+            '$', '`', '*', '?', '(', ')', '{', '}', '<', '>', '|', '&', ';', '~', '[',
+        ])
+}
+
+/// R53: a redirect target the parser
+/// already reads as literal keeps its text as a path, so an 8.3 profile path
+/// (`C:\Users\MWQUAL~1\…`) and `C:\Program Files (x86)\…` are recorded. In
+/// a literal word, `~ { } &;` are plain text: an unquoted leading `~`
+/// or a brace list makes the word non-literal, and unquoted operators end
+/// it. Only `=~` and `:~` in the raw word still disqualify it (bash expands
+/// a tilde there in assignment-like words). Expansion and glob characters
+/// stay excluded, as in [`literal_path`].
+pub(crate) fn literal_target_path(raw: &str, value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains(['$', '`', '*', '?', '<', '>', '|', '['])
+        && !raw.contains("=~")
+        && !raw.contains(":~")
+}
+
+/// judge-glob-redirect-state: whether a write redirect target
+/// that [`literal_target_path`] refuses still has known text, and how to read
+/// it. `Some(None)`: a name only, the value as written (a literal word, or an
+/// unquoted one whose glob characters are all quoted). `Some(Some(pattern))`:
+/// an unquoted glob with nothing else that expands, read as [`glob_pattern`]
+/// and as its own name. `None` otherwise: an expansion, a substitution, a
+/// tilde or brace expansion, an option-like or empty word, or a tilde in an
+/// assignment-like word, all of which stay with the judge as before.
+pub(crate) fn unlisted_target_reading(
+    raw: &str,
+    value: &str,
+    literal: bool,
+    plain: bool,
+) -> Option<Option<String>> {
+    if value.is_empty() || value.starts_with('-') || raw.contains("=~") || raw.contains(":~") {
+        return None;
+    }
+    if literal {
+        return Some(None);
+    }
+    if !plain {
+        return None;
+    }
+    match glob_pattern(raw, value) {
+        GlobWord::Dynamic => None,
+        GlobWord::Read {
+            pattern,
+            active: true,
+        } => Some(Some(pattern)),
+        GlobWord::Read { active: false, .. } => Some(None),
+        // A word this lexer does not read back to its value keeps r2's
+        // reading: the whole value as the pattern, when nothing in it expands.
+        GlobWord::Unread => (!raw.contains(['$', '`', '{', '}'])
+            && !value.contains(['$', '`', '<', '>', '|', '{', '}'])
+            && value.contains(['*', '?', '[']))
+        .then(|| Some(value.to_string())),
+    }
+}
+
+/// How [`glob_pattern`] reads an unquoted word with no substitution.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GlobWord {
+    /// Something in it expands: an unquoted or double-quoted `$` or backtick,
+    /// an unquoted brace, or a leading unquoted `~`.
+    Dynamic,
+    /// The word does not read back to its value here.
+    Unread,
+    /// The pattern bash matches, and whether any glob character is active.
+    Read { pattern: String, active: bool },
+}
+
+/// the pattern an
+/// unquoted word makes (`raw` as written, `value` with quotes removed). An
+/// unquoted `*`, `?` or `[` stays active; a single- or double-quoted or
+/// backslash-escaped one is written as a one-character class (`[*]`, `[?]`,
+/// `[[]`), and a quoted `$` is an ordinary character. An active class (`[`
+/// to the first active `]` that is not its first member, as bash reads it)
+/// holding a quoted member (a quoted `!` is a member, not a negation) has no
+/// exact spelling in the matcher, so it becomes `?`: one character, as the
+/// class is (the matcher reads a `?` as one byte or one whole multibyte
+/// character), so the rest of the name still counts as
+/// evidence. A `[` with no
+/// closing `]` in its path component is literal, as in bash.
+pub(crate) fn glob_pattern(raw: &str, value: &str) -> GlobWord {
+    #[derive(PartialEq)]
+    enum Quote {
+        Outside,
+        Single,
+        Double,
+    }
+    if raw.starts_with('~') {
+        return GlobWord::Dynamic;
+    }
+    let mut quote = Quote::Outside;
+    let mut dequoted = String::new();
+    let (mut components, mut current) = (Vec::new(), String::new());
+    let mut active_glob = false;
+    // The open class's characters as (character, active), after its `[`.
+    let mut class: Option<Vec<(char, bool)>> = None;
+    // One character outside a class, written as the matcher reads it.
+    fn outside(current: &mut String, active_glob: &mut bool, ch: char, active: bool) {
+        match (ch, active) {
+            ('*' | '?', true) => {
+                *active_glob = true;
+                current.push(ch);
+            }
+            ('*', false) => current.push_str("[*]"),
+            ('?', false) => current.push_str("[?]"),
+            ('[', _) => current.push_str("[[]"),
+            _ => current.push(ch),
+        }
+    }
+    // A `[` whose class never closed is literal, and so is what followed it
+    // (no active `]` came, so no later `[` closes either).
+    fn unclosed(current: &mut String, active_glob: &mut bool, members: Vec<(char, bool)>) {
+        current.push_str("[[]");
+        for (ch, active) in members {
+            outside(current, active_glob, ch, active);
+        }
+    }
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let (ch, active) = match (&quote, ch) {
+            (Quote::Outside, '\'') => {
+                quote = Quote::Single;
+                continue;
+            }
+            (Quote::Outside, '"') => {
+                quote = Quote::Double;
+                continue;
+            }
+            (Quote::Outside, '\\') => match chars.next() {
+                Some(next) => (next, false),
+                None => return GlobWord::Unread,
+            },
+            (Quote::Outside | Quote::Double, '$' | '`') | (Quote::Outside, '{' | '}') => {
+                return GlobWord::Dynamic;
+            }
+            (Quote::Outside, ch) => (ch, true),
+            (Quote::Single, '\'') | (Quote::Double, '"') => {
+                quote = Quote::Outside;
+                continue;
+            }
+            (Quote::Double, '\\') => match chars.peek() {
+                Some(&next @ ('"' | '\\' | '$' | '`')) => {
+                    chars.next();
+                    (next, false)
+                }
+                _ => ('\\', false),
+            },
+            (_, ch) => (ch, false),
+        };
+        dequoted.push(ch);
+        if ch == '/' {
+            if let Some(members) = class.take() {
+                unclosed(&mut current, &mut active_glob, members);
+            }
+            components.push(std::mem::take(&mut current));
+            continue;
+        }
+        if let Some(members) = class.as_mut() {
+            let negation = usize::from(matches!(members.first(), Some(('!' | '^', true))));
+            if ch == ']' && active && members.len() > negation {
+                let members = class.take().unwrap_or_default();
+                active_glob = true;
+                if members.iter().any(|(_, active)| !active) {
+                    current.push('?');
+                } else {
+                    current.push('[');
+                    current.extend(members.iter().map(|(ch, _)| ch));
+                    current.push(']');
+                }
+            } else {
+                members.push((ch, active));
+            }
+            continue;
+        }
+        if ch == '[' && active {
+            class = Some(Vec::new());
+            continue;
+        }
+        outside(&mut current, &mut active_glob, ch, active);
+    }
+    if quote != Quote::Outside || dequoted != value {
+        return GlobWord::Unread;
+    }
+    if let Some(members) = class.take() {
+        unclosed(&mut current, &mut active_glob, members);
+    }
+    components.push(current);
+    GlobWord::Read {
+        pattern: components.join("/"),
+        active: active_glob,
+    }
+}
+
+pub(crate) fn has_script_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && SCRIPT_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+pub(crate) fn has_any_script_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && ANY_SCRIPT_EXTENSIONS
+            .iter()
+            .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+/// `path` as seen from the literal directory `cwd` (absolute paths stay).
+pub(crate) fn in_directory(cwd: Option<&str>, path: &str) -> String {
+    match cwd {
+        Some(dir) if !path.starts_with('/') => {
+            let mut relative = path;
+            while let Some(rest) = relative.strip_prefix("./") {
+                relative = rest;
+            }
+            format!("{}/{relative}", dir.trim_end_matches('/'))
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// The directory a `cd` with these (all literal) operands moves to, joined
+/// to the current one. `None` when it cannot be known (`cd`, `cd -`, an
+/// option or a non-path operand). Accepts POSIX `--` before the directory.
+pub(crate) fn cd_target(cwd: Option<&str>, args: &[&str]) -> Option<String> {
+    match args {
+        [dir] | ["--", dir] if literal_path(dir) => Some(in_directory(cwd, dir)),
+        _ => None,
+    }
+}
+
+/// Whether `program` is one of the readers whose literal operands are facts.
+pub(crate) fn is_file_reader(program: &str) -> bool {
+    FILE_READERS.contains(&program)
+}
+
+/// The file operands a reader program reads. Empty for other programs.
+pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    if !FILE_READERS.contains(&program) {
+        return Vec::new();
+    }
+    if program == "openssl" {
+        // `-in`/`-inkey` name the input, and a subcommand such as `dgst`
+        // may take one operand file. Output and parameter options are not
+        // reads; the first non-option after the subcommand is the operand.
+        let mut files = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            if *arg == "-in" || *arg == "-inkey" {
+                if let Some(value) = args.get(index + 1)
+                    && literal_path(value)
+                {
+                    files.push(*value);
+                }
+            } else if let Some(value) = arg
+                .strip_prefix("-in=")
+                .or_else(|| arg.strip_prefix("-inkey="))
+                && literal_path(value)
+            {
+                files.push(value);
+            }
+        }
+        if files.is_empty() && args.len() > 1 {
+            let mut skip_value = false;
+            for arg in &args[1..] {
+                if skip_value {
+                    skip_value = false;
+                    continue;
+                }
+                if matches!(
+                    *arg,
+                    "-out" | "-keyout" | "-signature" | "-passin" | "-passout" | "-pubout"
+                ) {
+                    skip_value = true;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if literal_path(arg) {
+                    files.push(*arg);
+                }
+                break;
+            }
+        }
+        return files;
+    }
+    if program == "dd" {
+        // `dd` reads only its `if=` file.
+        return args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("if="))
+            .filter(|path| literal_path(path))
+            .collect();
+    }
+    let (valued, pattern_options) = value_options(program);
+    let pattern_by_option = args.iter().any(|arg| pattern_options.contains(arg));
+    let mut skip_pattern = PATTERN_FIRST.contains(&program) && !pattern_by_option;
+    // A copier's short-option cluster ending in `t` (`-rt DIR`) takes the
+    // target directory as its value.
+    let target_cluster = |arg: &str| {
+        COPIERS.contains(&program)
+            && arg.len() > 2
+            && arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.ends_with('t')
+    };
+    let mut skip_value = false;
+    let mut files = Vec::new();
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if valued.contains(arg) || target_cluster(arg) {
+            skip_value = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if skip_pattern {
+            skip_pattern = false;
+            continue;
+        }
+        files.push(*arg);
+    }
+    if COPIERS.contains(&program)
+        && !args.iter().any(|arg| {
+            TARGET_OPTIONS.contains(arg)
+                || arg.starts_with("--target-directory=")
+                || target_cluster(arg)
+        })
+    {
+        // The last operand is the destination; one operand copies nothing.
+        if files.len() < 2 {
+            return Vec::new();
+        }
+        files.pop();
+    }
+    files.retain(|arg| literal_path(arg));
+    files
+}
+
+/// The script file an interpreter runs: its first operand, when that is a
+/// literal path with a script extension and no inline-code option came first.
+pub(crate) fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<&'a str> {
+    if !is_interpreter(program) {
+        return None;
+    }
+    for arg in args {
+        if INLINE_OPTIONS.contains(arg) {
+            return None;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return (literal_path(arg) && has_script_extension(arg)).then_some(*arg);
+    }
+    None
+}
+
+/// A positional script with unambiguous option arity. Unlike the legacy
+/// hydration hints, these facts can authorize inspection outside a workspace.
+/// Unknown options intentionally produce no executable-file fact.
+pub(crate) fn exact_interpreter_script<'a>(
+    program: &str,
+    args: &[&'a str],
+    total_args: usize,
+) -> Option<&'a str> {
+    if !is_interpreter(program) {
+        return None;
+    }
+    let python = is_python_interpreter(program);
+    let mut node_test = false;
+    let mut index = 0;
+    while let Some(&arg) = args.get(index) {
+        if arg == "--" {
+            let pos = index + 1;
+            // Under `node --test`, Node executes every positional operand as a
+            // test file; only return a sole script when nothing follows it.
+            if node_test && pos + 1 != total_args {
+                return None;
+            }
+            return args.get(pos).copied().filter(|path| literal_path(path));
+        }
+        if !arg.starts_with('-') {
+            if node_test && index + 1 != total_args {
+                return None;
+            }
+            return literal_path(arg).then_some(arg);
+        }
+        if arg == "-" {
+            return None;
+        }
+        let (valued, flags): (&[&str], &[&str]) = match program {
+            _ if python => {
+                if arg.starts_with("-c") || arg.starts_with("-m") {
+                    return None;
+                }
+                (
+                    &["-W", "-X"],
+                    &[
+                        "-b", "-B", "-d", "-E", "-i", "-I", "-O", "-OO", "-P", "-q", "-s", "-S",
+                        "-u", "-v", "-x",
+                    ],
+                )
+            }
+            "node" => {
+                if arg == "--eval"
+                    || arg.starts_with("--eval=")
+                    || arg == "--print"
+                    || arg.starts_with("--print=")
+                    || arg.starts_with("-e")
+                    || arg.starts_with("-p")
+                {
+                    return None;
+                }
+                if arg == "--test" {
+                    node_test = true;
+                }
+                (
+                    &[
+                        "--require",
+                        "-r",
+                        "--import",
+                        "--loader",
+                        "--experimental-loader",
+                        "--conditions",
+                        "-C",
+                        "--env-file",
+                        "--env-file-if-exists",
+                        "--max-old-space-size",
+                        "--test-name-pattern",
+                        "--test-reporter",
+                        "--test-reporter-destination",
+                    ],
+                    &[
+                        "--no-warnings",
+                        "--trace-warnings",
+                        "--use-strict",
+                        "--experimental-strip-types",
+                        "--no-experimental-strip-types",
+                        "--test",
+                        "--no-deprecation",
+                        "--throw-deprecation",
+                        "--trace-deprecation",
+                        "--enable-source-maps",
+                        "--experimental-vm-modules",
+                        "--preserve-symlinks",
+                        "--preserve-symlinks-main",
+                    ],
+                )
+            }
+            "ruby" => (&["-I", "-r"], &["-w", "-W0", "-W1", "-W2"]),
+            "perl" => (&["-I", "-M", "-m"], &["-w", "-W", "-T", "-t"]),
+            "lua" => (&["-l"], &["-i", "-v"]),
+            "pwsh" if arg.eq_ignore_ascii_case("-File") => {
+                return args
+                    .get(index + 1)
+                    .copied()
+                    .filter(|path| literal_path(path));
+            }
+            _ => return None,
+        };
+        if valued.contains(&arg) {
+            args.get(index + 1)?;
+            index += 2;
+        } else if flags.contains(&arg)
+            || valued.iter().any(|option| {
+                if option.starts_with("--") {
+                    arg.strip_prefix(option)
+                        .is_some_and(|rest| rest.starts_with('='))
+                } else {
+                    arg.starts_with(option) && arg.len() > option.len()
+                }
+            })
+        {
+            index += 1;
+        } else if python {
+            match python_option_cluster(arg) {
+                PythonCluster::Flags => index += 1,
+                PythonCluster::ValueNext => {
+                    args.get(index + 1)?;
+                    index += 2;
+                }
+                PythonCluster::NoScript => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// What a Python short-option cluster leaves for the script word.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PythonCluster {
+    /// Only flags (`-IB`), or a valued letter with its value attached
+    /// (`-IWerror`): the next word may be the script.
+    Flags,
+    /// Ends in a valued letter (`-IW error`): the next word is its value.
+    ValueNext,
+    /// `c` or `m` (code or a module, never a script file), a help or version
+    /// letter, or a letter CPython rejects: no script runs.
+    NoScript,
+}
+
+/// CPython reads `-IB` as `-I -B`,
+/// letter by letter, as the local-module rule already does
+/// (`heuristic/python_local_module.rs`, `python_code`). The script was
+/// unplaced only because this reader knew one flag per word.
+pub(crate) fn python_option_cluster(arg: &str) -> PythonCluster {
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return PythonCluster::NoScript;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return PythonCluster::NoScript;
+    }
+    for (at, letter) in cluster.char_indices() {
+        match letter {
+            'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 'R' | 's' | 'S' | 'u' | 'v'
+            | 'x' => {}
+            // ASCII letters, so `at + 1` is a char boundary. `-Q` is Python 2's
+            // division flag (Python 3 rejects it outright, so treating it as
+            // valued is harmless).
+            'W' | 'X' | 'Q' => {
+                return if at + 1 == cluster.len() {
+                    PythonCluster::ValueNext
+                } else {
+                    PythonCluster::Flags
+                };
+            }
+            _ => return PythonCluster::NoScript,
+        }
+    }
+    PythonCluster::Flags
+}
+
+pub(crate) fn is_network_program(program: &str) -> bool {
+    NETWORK_PROGRAMS.contains(&program)
+}
+
+/// Collects derived facts during one walk, de-duplicated, in walk order.
+/// Collects derived facts in discovery order. Each list is deduplicated
+/// through a hash set, so collecting stays linear (Wave F, final blind
+/// review).
+#[derive(Default)]
+pub(crate) struct Collector {
+    facts: DerivedFacts,
+    scripts: std::collections::HashSet<String>,
+    script_words: std::collections::HashSet<String>,
+    script_words_run: std::collections::HashSet<String>,
+    local_files: std::collections::HashSet<String>,
+    local_runs: std::collections::HashSet<(String, super::model::ScriptRun)>,
+    files: std::collections::HashSet<String>,
+    redirects: std::collections::HashSet<String>,
+    networks: std::collections::HashSet<String>,
+}
+
+impl Collector {
+    pub(crate) fn local_file(&mut self, path: String, run: super::model::ScriptRun) {
+        if self.local_runs.insert((path.clone(), run)) {
+            self.facts.local_executed_runs.push((path.clone(), run));
+        }
+        if self.local_files.insert(path.clone()) {
+            self.facts.local_executed_files.push(path);
+        }
+    }
+
+    pub(crate) fn local_start(&mut self, start: super::model::LocalStart) {
+        if !self.facts.local_executed_starts.contains(&start) {
+            self.facts.local_executed_starts.push(start);
+        }
+    }
+
+    pub(crate) fn local_assumed_start(&mut self, start: super::model::LocalStart) {
+        if !self.facts.local_assumed_starts.contains(&start) {
+            self.facts.local_assumed_starts.push(start);
+        }
+    }
+
+    /// Round 3: a file that may run.
+    pub(crate) fn local_may_run_start(&mut self, start: super::model::LocalStart) {
+        if !self.facts.local_may_run_starts.contains(&start) {
+            self.facts.local_may_run_starts.push(start);
+        }
+    }
+
+    /// Option A1: record a script run that could
+    /// not be proven to execute the on-disk bytes for one of the four security
+    /// causes.
+    pub(crate) fn unplaced_run(
+        &mut self,
+        path: String,
+        joined: Option<String>,
+        cause: super::model::UnplacedRunCause,
+        prior_writer: Option<super::model::PriorWriterDetail>,
+    ) {
+        let entry = super::model::UnplacedRun {
+            path,
+            joined,
+            cause,
+            prior_writer,
+        };
+        if !self.facts.unplaced_runs.contains(&entry) {
+            self.facts.unplaced_runs.push(entry);
+        }
+    }
+
+    pub(crate) fn may_run_len(&self) -> usize {
+        self.facts.local_may_run_starts.len()
+    }
+
+    /// D-10 for a file that may run: a loop whose body changes the folder
+    /// runs its later rounds somewhere else.
+    pub(crate) fn may_run_bases_unknown_from(&mut self, from: usize) {
+        for start in self.facts.local_may_run_starts.iter_mut().skip(from) {
+            start.base = super::model::CdBase::Unknown;
+        }
+    }
+
+    pub(crate) fn script(&mut self, path: String) {
+        if self.scripts.insert(path.clone()) {
+            self.facts.script_files_executed.push(path);
+        }
+    }
+
+    /// An executed script as the command spells it (D-10).
+    /// `parse_only`: this use only parses the file (`bash -n F`); the word
+    /// is still read, but is a run only if another use runs it.
+    pub(crate) fn script_word(&mut self, word: &str, parse_only: bool) {
+        if self.script_words.insert(word.to_string()) {
+            self.facts.script_words_executed.push(word.to_string());
+        }
+        if !parse_only && self.script_words_run.insert(word.to_string()) {
+            self.facts.script_words_run.push(word.to_string());
+        }
+    }
+
+    pub(crate) fn file_read(&mut self, path: &str) {
+        if self.files.insert(path.to_string()) {
+            self.facts.files_read.push(path.to_string());
+        }
+    }
+
+    pub(crate) fn redirect(&mut self, kind: RedirectionKind, target: &str) {
+        if self.redirects.insert(format!("{kind:?}\0{target}")) {
+            self.facts.redirect_targets.push(RedirectTarget {
+                kind,
+                target: target.to_string(),
+            });
+        }
+    }
+
+    /// judge-glob-redirect-state: see [`DerivedFacts::unlisted_write_targets`].
+    pub(crate) fn unlisted_write(
+        &mut self,
+        kind: RedirectionKind,
+        value: &str,
+        pattern: Option<String>,
+    ) {
+        if self.redirects.insert(format!(
+            "{kind:?}\0{}\0{value}\0unlisted",
+            pattern.as_deref().unwrap_or("")
+        )) {
+            self.facts
+                .unlisted_write_targets
+                .push(crate::command_facts::UnlistedWriteTarget {
+                    kind,
+                    value: value.to_string(),
+                    pattern,
+                });
+        }
+    }
+
+    pub(crate) fn network(&mut self, program: &str) {
+        if is_network_program(program) && self.networks.insert(program.to_string()) {
+            self.facts.network_programs.push(program.to_string());
+        }
+    }
+
+    /// see [`DerivedFacts::unparsed_zsh_qualifier`].
+    pub(crate) fn zsh_qualifier_code(&mut self) {
+        self.facts.unparsed_zsh_qualifier = true;
+    }
+
+    pub(crate) fn finish(self) -> DerivedFacts {
+        self.facts
+    }
+}

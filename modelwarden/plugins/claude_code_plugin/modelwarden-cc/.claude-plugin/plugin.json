@@ -1,0 +1,57 @@
+{
+  "name": "modelwarden-cc",
+  "displayName": "ModelWarden",
+  "version": "0.3.32",
+  "description": "Checks every Claude Code tool call with your local ModelWarden proxy before it runs. Claude Code's own model traffic and sign-in are not touched.",
+  "author": {
+    "name": "ModelWarden"
+  },
+  "keywords": [
+    "safety",
+    "security",
+    "hooks",
+    "modelwarden"
+  ],
+  "userConfig": {
+    "proxy_url": {
+      "type": "string",
+      "title": "ModelWarden proxy address",
+      "description": "Leave empty to use the ModelWarden proxy running on this computer (found automatically). Set it only for a proxy elsewhere, for example https://modelwarden.internal:3758."
+    },
+    "client_api_key": {
+      "type": "string",
+      "title": "ModelWarden client key",
+      "description": "Leave empty when the local proxy can be found automatically or a key helper is set. Stored in the system keychain.",
+      "sensitive": true
+    },
+    "client_key_helper": {
+      "type": "string",
+      "title": "Client key helper command",
+      "description": "Optional command that prints a short-lived ModelWarden client key on its first output line, for keys issued by your organisation's secret store."
+    },
+    "client_key_helper_ttl_seconds": {
+      "type": "number",
+      "title": "Client key helper cache time (seconds)",
+      "description": "How long a key from the helper is reused before the helper runs again. 0 runs it for every tool call.",
+      "default": 300
+    },
+    "send_context": {
+      "type": "boolean",
+      "title": "Send recent conversation to ModelWarden",
+      "description": "On (default): the last few messages of the conversation are sent with each tool call so ModelWarden's judge knows what you asked for. Tool output is never sent. Off: only the tool call is sent.",
+      "default": true
+    },
+    "send_host_identity": {
+      "type": "boolean",
+      "title": "Send this computer's name and the project folder",
+      "description": "On (default): each tool call also carries this computer's host name and Claude Code's project folder, so ModelWarden's Audit and Logs pages can tell your terminals and machines apart. They are shown there only and never change a decision. Off: neither is sent; the working directory and session are still sent.",
+      "default": true
+    },
+    "fail_open": {
+      "type": "boolean",
+      "title": "Allow tool calls when ModelWarden is unreachable",
+      "description": "Off (default): tool calls are blocked while ModelWarden cannot be reached. On: they run unchecked.",
+      "default": false
+    }
+  }
+}

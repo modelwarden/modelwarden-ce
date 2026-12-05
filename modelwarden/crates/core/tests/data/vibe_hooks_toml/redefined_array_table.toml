@@ -1,0 +1,6 @@
+[[hooks]]
+name = "a"
+[[hooks]]
+name = "b"
+[hooks]
+name = "c"

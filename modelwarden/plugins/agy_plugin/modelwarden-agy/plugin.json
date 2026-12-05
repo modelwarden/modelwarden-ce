@@ -1,0 +1,12 @@
+{
+  "name": "modelwarden-agy",
+  "version": "0.1.1",
+  "description": "Check every Antigravity tool call with your local ModelWarden proxy before it runs, record tool outcomes, and manage per-session safety modes.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "ModelWarden",
+    "url": "https://modelwarden.ai"
+  },
+  "homepage": "https://modelwarden.ai",
+  "repository": "https://github.com/modelwarden/modelwarden-ce"
+}

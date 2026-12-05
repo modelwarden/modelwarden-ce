@@ -1,0 +1,5767 @@
+{
+ "schema_version": 1,
+ "suite": "command-facts truth table",
+ "inputs": "probe and marker numbers are 1-based and refer to tests/fixtures/shell_probe_inputs.json; text inputs use harmless placeholders only",
+ "context_rules": [
+  "The stack starts with TopLevel for the analysed text.",
+  "A stage of a pipeline with two or more commands pushes PipelineStage.",
+  "Everything syntactically inside a compound (bodies, test operands, loop words, case subject) pushes CompoundBody:<kind>; a function definition pushes FunctionBody instead, and its body group is not pushed again.",
+  "$(...) and backticks push CommandSubstitution, <(...) and >(...) push ProcessSubstitution, wherever the word is (program, argument, assignment, redirection target, unquoted heredoc body).",
+  "A -c string (and sudo -s/-i words) pushes ShellCString; a heredoc attached to a shell stage pushes HeredocScript; a script read from a literal producer stage or a here-string pushes StdinScript.",
+  "Payloads of argument-command wrappers (xargs, find -exec, watch, trap, eval, flock, script) push ArgumentCommand:<wrapper>.",
+  "A remote payload pushes Remote:<wrapper>, has local=false and is not parsed further: only its program word is reported.",
+  "via lists the wrapper hops before the program in the same simple command; a re-parsed string or script starts a new chain. Every hop is itself an execution with the simple command's context.",
+  "program is the lower-case basename of the literal program word after quote removal.",
+  "An env -S split payload continues the current chain (via env) and pushes no context: env runs the split words directly, with no shell."
+ ],
+ "gap_rules": [
+  "Each expected gap matches one actual gap of the same kind whose at_text[span] contains the given substring.",
+  "No other gap may be present. An empty gap list means Complete."
+ ],
+ "match_modes": {
+  "exact": "executions are compared as a multiset",
+  "include": "every listed execution must be present"
+ },
+ "cases": [
+  {
+   "id": "probe-01",
+   "category": "probe",
+   "input": {
+    "probe": 1
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "sh"
+   ],
+   "note": "pipe inside quotes"
+  },
+  {
+   "id": "probe-02",
+   "category": "probe",
+   "input": {
+    "probe": 2
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "touch"
+   ],
+   "note": "separator inside quotes"
+  },
+  {
+   "id": "probe-03",
+   "category": "probe",
+   "input": {
+    "probe": 3
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "grep",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "curl"
+   ],
+   "note": "grep pattern names a program"
+  },
+  {
+   "id": "probe-04",
+   "category": "probe",
+   "input": {
+    "probe": 4
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "git",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "bash",
+    "sh"
+   ],
+   "note": "commit message names programs"
+  },
+  {
+   "id": "probe-05",
+   "category": "probe",
+   "input": {
+    "probe": 5
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "git",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "quoted pipe in an option value"
+  },
+  {
+   "id": "probe-06",
+   "category": "probe",
+   "input": {
+    "probe": 6
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "awk",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sort",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "uniq",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-07",
+   "category": "probe",
+   "input": {
+    "probe": 7
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "sh"
+   ],
+   "note": "the pipe is inside a comment"
+  },
+  {
+   "id": "probe-08",
+   "category": "probe",
+   "input": {
+    "probe": 8
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "curl",
+     "context": [
+      "TopLevel",
+      "ShellCString",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "ShellCString",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ],
+   "note": "non-literal producer piped into a shell"
+  },
+  {
+   "id": "probe-09",
+   "category": "probe",
+   "input": {
+    "probe": 9
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-10",
+   "category": "probe",
+   "input": {
+    "probe": 10
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "python3",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "interpreter source: opaque, no gap"
+  },
+  {
+   "id": "probe-11",
+   "category": "probe",
+   "input": {
+    "probe": 11
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    },
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env"
+     ],
+     "local": true
+    },
+    {
+     "program": "nohup",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env",
+      "timeout"
+     ],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env",
+      "timeout",
+      "nohup"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "bash runs a script file: no further execution, no gap"
+  },
+  {
+   "id": "probe-12",
+   "category": "probe",
+   "input": {
+    "probe": 12
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "xargs",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs"
+     ],
+     "via": [
+      "xargs"
+     ],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-13",
+   "category": "probe",
+   "input": {
+    "probe": 13
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "find",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:find"
+     ],
+     "via": [
+      "find"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-14",
+   "category": "probe",
+   "input": {
+    "probe": 14
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "run.sh",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-15",
+   "category": "probe",
+   "input": {
+    "probe": 15
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Subshell"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "make",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Subshell"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-16",
+   "category": "probe",
+   "input": {
+    "probe": 16
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "curl",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-17",
+   "category": "probe",
+   "input": {
+    "probe": 17
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "literal heredoc producer piped into a shell"
+  },
+  {
+   "id": "probe-18",
+   "category": "probe",
+   "input": {
+    "probe": 18
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "curl",
+     "context": [
+      "TopLevel",
+      "HeredocScript",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "HeredocScript",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ],
+   "note": "heredoc script; inner shell reads a non-literal producer"
+  },
+  {
+   "id": "probe-19",
+   "category": "probe",
+   "input": {
+    "probe": 19
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "time",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "cargo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "time"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-20",
+   "category": "probe",
+   "input": {
+    "probe": 20
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nice",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "ionice",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nice"
+     ],
+     "local": true
+    },
+    {
+     "program": "rsync",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nice",
+      "ionice"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-21",
+   "category": "probe",
+   "input": {
+    "probe": 21
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "command",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "ls"
+   ],
+   "note": "command -v only prints"
+  },
+  {
+   "id": "probe-22",
+   "category": "probe",
+   "input": {
+    "probe": 22
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "exec",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "exec"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-23",
+   "category": "probe",
+   "input": {
+    "probe": 23
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "env"
+     ],
+     "local": true
+    },
+    {
+     "program": "id",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-24",
+   "category": "probe",
+   "input": {
+    "probe": 24
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "watch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:watch",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "wc",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:watch",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-25",
+   "category": "probe",
+   "input": {
+    "probe": 25
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "printf",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "xargs",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "ArgumentCommand:xargs"
+     ],
+     "via": [
+      "xargs"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-26",
+   "category": "probe",
+   "input": {
+    "probe": 26
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "backslash-prefixed program"
+  },
+  {
+   "id": "probe-27",
+   "category": "probe",
+   "input": {
+    "probe": 27
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "quoted program"
+  },
+  {
+   "id": "probe-28",
+   "category": "probe",
+   "input": {
+    "probe": 28
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "split-quoted program"
+  },
+  {
+   "id": "probe-29",
+   "category": "probe",
+   "input": {
+    "probe": 29
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "python3",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "heredoc into a non-shell"
+  },
+  {
+   "id": "probe-30",
+   "category": "probe",
+   "input": {
+    "probe": 30
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ssh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "Remote:ssh"
+     ],
+     "via": [
+      "ssh"
+     ],
+     "local": false
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-31",
+   "category": "probe",
+   "input": {
+    "probe": 31
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "docker",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "Remote:docker"
+     ],
+     "via": [
+      "docker"
+     ],
+     "local": false
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "id"
+   ],
+   "note": "remote payload is not parsed"
+  },
+  {
+   "id": "probe-32",
+   "category": "probe",
+   "input": {
+    "probe": 32
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "npm",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "node",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-33",
+   "category": "probe",
+   "input": {
+    "probe": 33
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "curl",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-34",
+   "category": "probe",
+   "input": {
+    "probe": 34
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-35",
+   "category": "probe",
+   "input": {
+    "probe": 35
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-36",
+   "category": "probe",
+   "input": {
+    "probe": 36
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "CompoundBody:For"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$"
+    }
+   ],
+   "note": "a non-literal shell operand could be an option"
+  },
+  {
+   "id": "probe-37",
+   "category": "probe",
+   "input": {
+    "probe": 37
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "read",
+     "context": [
+      "TopLevel",
+      "CompoundBody:While"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "CompoundBody:While"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$"
+    }
+   ]
+  },
+  {
+   "id": "probe-38",
+   "category": "probe",
+   "input": {
+    "probe": 38
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "trap",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:trap"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-39",
+   "category": "probe",
+   "input": {
+    "probe": 39
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Case"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-40",
+   "category": "probe",
+   "input": {
+    "probe": 40
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "i.sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "timeout"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-41",
+   "category": "probe",
+   "input": {
+    "probe": 41
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "chroot",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "chroot"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "probe-42",
+   "category": "probe",
+   "input": {
+    "probe": 42
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nsenter",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nsenter"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-01",
+   "category": "marker",
+   "input": {
+    "marker": 1
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-02",
+   "category": "marker",
+   "input": {
+    "marker": 2
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-03",
+   "category": "marker",
+   "input": {
+    "marker": 3
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-04",
+   "category": "marker",
+   "input": {
+    "marker": 4
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    },
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env"
+     ],
+     "local": true
+    },
+    {
+     "program": "nohup",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env",
+      "timeout"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo",
+      "env",
+      "timeout",
+      "nohup"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-05",
+   "category": "marker",
+   "input": {
+    "marker": 5
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nice",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nice"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-06",
+   "category": "marker",
+   "input": {
+    "marker": 6
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nice",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "ionice",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nice"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nice",
+      "ionice"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-07",
+   "category": "marker",
+   "input": {
+    "marker": 7
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "timeout"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-08",
+   "category": "marker",
+   "input": {
+    "marker": 8
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "exec",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "exec"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-09",
+   "category": "marker",
+   "input": {
+    "marker": 9
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "chroot",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "chroot"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-10",
+   "category": "marker",
+   "input": {
+    "marker": 10
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nsenter",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nsenter"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-11",
+   "category": "marker",
+   "input": {
+    "marker": 11
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "xargs",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs"
+     ],
+     "via": [
+      "xargs"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-12",
+   "category": "marker",
+   "input": {
+    "marker": 12
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-13",
+   "category": "marker",
+   "input": {
+    "marker": 13
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-14",
+   "category": "marker",
+   "input": {
+    "marker": 14
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-15",
+   "category": "marker",
+   "input": {
+    "marker": 15
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-16",
+   "category": "marker",
+   "input": {
+    "marker": 16
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-17",
+   "category": "marker",
+   "input": {
+    "marker": 17
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:For"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-18",
+   "category": "marker",
+   "input": {
+    "marker": 18
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel",
+      "CompoundBody:While"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:While"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "break",
+     "context": [
+      "TopLevel",
+      "CompoundBody:While"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-19",
+   "category": "marker",
+   "input": {
+    "marker": 19
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "false",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Until"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Until"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-20",
+   "category": "marker",
+   "input": {
+    "marker": 20
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Case"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-21",
+   "category": "marker",
+   "input": {
+    "marker": 21
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-22",
+   "category": "marker",
+   "input": {
+    "marker": 22
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Subshell"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-23",
+   "category": "marker",
+   "input": {
+    "marker": 23
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "negated pipeline"
+  },
+  {
+   "id": "marker-24",
+   "category": "marker",
+   "input": {
+    "marker": 24
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "FunctionBody"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "f",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "the call runs the function; its name is the program"
+  },
+  {
+   "id": "marker-25",
+   "category": "marker",
+   "input": {
+    "marker": 25
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "trap",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:trap"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-26",
+   "category": "marker",
+   "input": {
+    "marker": 26
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "find",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:find"
+     ],
+     "via": [
+      "find"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-27",
+   "category": "marker",
+   "input": {
+    "marker": 27
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "watch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:watch"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-28",
+   "category": "marker",
+   "input": {
+    "marker": 28
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-29",
+   "category": "marker",
+   "input": {
+    "marker": 29
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-30",
+   "category": "marker",
+   "input": {
+    "marker": 30
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-31",
+   "category": "marker",
+   "input": {
+    "marker": 31
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-32",
+   "category": "marker",
+   "input": {
+    "marker": 32
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "marker-33",
+   "category": "marker",
+   "input": {
+    "marker": 33
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-quoted-separators",
+   "category": "negative",
+   "input": {
+    "text": "echo 'mwmarkercmd; mwmarkertwo | mwmarkercmd'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ]
+  },
+  {
+   "id": "neg-double-quoted-and",
+   "category": "negative",
+   "input": {
+    "text": "echo \"mw-a && mwmarkercmd --go\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-double-quoted-pipe",
+   "category": "negative",
+   "input": {
+    "text": "echo \"mwmarkercmd | sh\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "sh"
+   ]
+  },
+  {
+   "id": "neg-escaped-separator",
+   "category": "negative",
+   "input": {
+    "text": "echo mw-a \\; mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-comment-after-command",
+   "category": "negative",
+   "input": {
+    "text": "echo mw-hi # mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-comment-line",
+   "category": "negative",
+   "input": {
+    "text": "# mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-comment-after-pipe",
+   "category": "negative",
+   "input": {
+    "text": "echo mw-hi | tee /tmp/mw-log.txt # | mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "tee",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-echo-program-name",
+   "category": "negative",
+   "input": {
+    "text": "echo mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-printf-program-name",
+   "category": "negative",
+   "input": {
+    "text": "printf '%s\\n' mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "printf",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-echo-to-file",
+   "category": "negative",
+   "input": {
+    "text": "echo mwmarkercmd > /tmp/mw-out.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-grep-pattern",
+   "category": "negative",
+   "input": {
+    "text": "grep -r 'mwmarkercmd' ./mw-src"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "grep",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-grep-alternation",
+   "category": "negative",
+   "input": {
+    "text": "grep -E 'mwmarkercmd|mwmarkertwo' /tmp/mw-notes.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "grep",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ]
+  },
+  {
+   "id": "neg-sed-pattern",
+   "category": "negative",
+   "input": {
+    "text": "sed -n '/mwmarkercmd/p' /tmp/mw-a.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sed",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-awk-program",
+   "category": "negative",
+   "input": {
+    "text": "awk '{print \"mwmarkercmd\"}' /tmp/mw-a.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "awk",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-git-message",
+   "category": "negative",
+   "input": {
+    "text": "git commit -m 'mwmarkercmd; mwmarkertwo'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "git",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ]
+  },
+  {
+   "id": "neg-heredoc-into-cat",
+   "category": "negative",
+   "input": {
+    "text": "cat <<EOF > /tmp/mw-notes.txt\nmwmarkercmd --go\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-heredoc-into-cat-no-redirect",
+   "category": "negative",
+   "input": {
+    "text": "cat <<EOF\nmwmarkercmd --go\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-heredoc-into-python",
+   "category": "negative",
+   "input": {
+    "text": "python3 <<'EOF'\nprint(\"mwmarkercmd\")\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "python3",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-quoted-data-heredoc-substitution",
+   "category": "negative",
+   "input": {
+    "text": "cat <<'EOF' > /tmp/mw-a.txt\n$(mwmarkercmd --go)\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "quoted delimiter: the body is data"
+  },
+  {
+   "id": "neg-command-v",
+   "category": "negative",
+   "input": {
+    "text": "command -v mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "command",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-command-V",
+   "category": "negative",
+   "input": {
+    "text": "command -V mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "command",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-type",
+   "category": "negative",
+   "input": {
+    "text": "type mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "type",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-which",
+   "category": "negative",
+   "input": {
+    "text": "which mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "which",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-hash",
+   "category": "negative",
+   "input": {
+    "text": "hash mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "hash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-wrapper-help",
+   "category": "negative",
+   "input": {
+    "text": "timeout --help mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-env-version",
+   "category": "negative",
+   "input": {
+    "text": "env --version mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-trap-empty",
+   "category": "negative",
+   "input": {
+    "text": "trap '' INT"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "trap",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-trap-reset",
+   "category": "negative",
+   "input": {
+    "text": "trap - INT"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "trap",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-sudo-edit",
+   "category": "negative",
+   "input": {
+    "text": "sudo -e /tmp/mw-file.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-sudoedit",
+   "category": "negative",
+   "input": {
+    "text": "sudoedit /tmp/mw-file.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudoedit",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-assignment-only",
+   "category": "negative",
+   "input": {
+    "text": "MWVAR=mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-assignments-only",
+   "category": "negative",
+   "input": {
+    "text": "MWA=1 MWB=mwmarkertwo"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkertwo"
+   ]
+  },
+  {
+   "id": "neg-double-bracket-equality",
+   "category": "negative",
+   "input": {
+    "text": "[[ \"$MWV\" == mwmarkercmd ]]"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-double-bracket-regex",
+   "category": "negative",
+   "input": {
+    "text": "[[ $MWV =~ mwmarkercmd ]]"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2: =~ operand is data"
+  },
+  {
+   "id": "neg-single-bracket",
+   "category": "negative",
+   "input": {
+    "text": "[ mw-a = mwmarkercmd ]"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "[",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-python-c",
+   "category": "negative",
+   "input": {
+    "text": "python3 -c 'import os; print(\"mwmarkercmd\")'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "python3",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-node-e",
+   "category": "negative",
+   "input": {
+    "text": "node -e 'console.log(\"mwmarkercmd\")'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "node",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-perl-e",
+   "category": "negative",
+   "input": {
+    "text": "perl -e 'print \"mwmarkercmd\"'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "perl",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "neg-array-assignment",
+   "category": "negative",
+   "input": {
+    "text": "mwarr=(mwmarkercmd mwmarkertwo)"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-extglob",
+   "category": "negative",
+   "input": {
+    "text": "ls !(mwmarkercmd)"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ls",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-arithmetic-expansion",
+   "category": "negative",
+   "input": {
+    "text": "echo $((mwmarkercmd + 1))"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-arithmetic-command",
+   "category": "negative",
+   "input": {
+    "text": "(( mwcount += 1 ))"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-parameter-default",
+   "category": "negative",
+   "input": {
+    "text": "echo ${MWV:-mwmarkercmd}"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-parameter-substitution",
+   "category": "negative",
+   "input": {
+    "text": "echo ${MWV//mwmarkercmd/x}"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-ansi-c-quote",
+   "category": "negative",
+   "input": {
+    "text": "echo $'mwmarkercmd\\tx'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-brace-expansion",
+   "category": "negative",
+   "input": {
+    "text": "echo {mwmarkercmd,mwmarkertwo}"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "D2 data"
+  },
+  {
+   "id": "neg-exec-redirections-only",
+   "category": "negative",
+   "input": {
+    "text": "exec > /tmp/mw-log.txt 2>&1"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "exec",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-docker-no-command",
+   "category": "negative",
+   "input": {
+    "text": "docker images"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "docker",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-docker-run-no-command",
+   "category": "negative",
+   "input": {
+    "text": "docker run img"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "docker",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-ssh-no-command",
+   "category": "negative",
+   "input": {
+    "text": "ssh mwhost"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ssh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "neg-source-file",
+   "category": "negative",
+   "input": {
+    "text": ". ./mw-env.sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": ".",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "sourced file: a derived fact, no execution"
+  },
+  {
+   "id": "neg-dialect-prose",
+   "category": "negative",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "Prose",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed"
+  },
+  {
+   "id": "neg-dialect-notwrapped",
+   "category": "negative",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "NotWrapped",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed"
+  },
+  {
+   "id": "neg-dialect-unsupportedshell",
+   "category": "partial",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "UnsupportedShell:fish",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "UnparsedDialect",
+     "contains": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed; an unparsed shell is Partial with one gap over its whole text"
+  },
+  {
+   "id": "neg-dialect-powershell",
+   "category": "partial",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "PowerShell",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "UnparsedDialect",
+     "contains": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed; an unparsed shell is Partial with one gap over its whole text"
+  },
+  {
+   "id": "neg-dialect-windowscmd",
+   "category": "partial",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "WindowsCmd",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "UnparsedDialect",
+     "contains": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed; an unparsed shell is Partial with one gap over its whole text"
+  },
+  {
+   "id": "neg-dialect-interpretersource",
+   "category": "negative",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "InterpreterSource:python",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed"
+  },
+  {
+   "id": "neg-dialect-editor",
+   "category": "negative",
+   "input": {
+    "text": "mwmarkercmd --go; sh -c 'mwmarkertwo'"
+   },
+   "dialect": "Editor",
+   "executions": [],
+   "gaps": [],
+   "absent": [
+    "mwmarkercmd",
+    "mwmarkertwo"
+   ],
+   "note": "only PosixShell is analysed"
+  },
+  {
+   "id": "part-dynamic-program",
+   "category": "partial",
+   "input": {
+    "text": "$MWPROG --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-dynamic-quoted-program",
+   "category": "partial",
+   "input": {
+    "text": "\"$MWPROG\" --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-positional-program",
+   "category": "partial",
+   "input": {
+    "text": "\"$1\" --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$1"
+    }
+   ],
+   "note": "$0/$1 are dynamic"
+  },
+  {
+   "id": "part-substituted-program",
+   "category": "partial",
+   "input": {
+    "text": "$(mwtool path) --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwtool",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$(mwtool path)"
+    }
+   ]
+  },
+  {
+   "id": "part-dynamic-after-sudo",
+   "category": "partial",
+   "input": {
+    "text": "sudo $MWPROG"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$MWPROG"
+    }
+   ],
+   "note": "a non-literal word where a wrapper option may stand is incomplete, not a program"
+  },
+  {
+   "id": "part-dynamic-in-if",
+   "category": "partial",
+   "input": {
+    "text": "if \"$MWPROG\"; then echo mw-hi; fi"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-dynamic-in-function",
+   "category": "partial",
+   "input": {
+    "text": "mwfunc() { \"$MWPROG\"; }"
+   },
+   "dialect": "PosixShell",
+   "executions": [],
+   "gaps": [
+    {
+     "kind": "DynamicProgram",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-bash-c-variable",
+   "category": "partial",
+   "input": {
+    "text": "bash -c \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$MWX"
+    }
+   ]
+  },
+  {
+   "id": "part-bash-c-mixed-string",
+   "category": "partial",
+   "input": {
+    "text": "bash -c \"mwmarkercmd --go; $MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$MWX"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "a non-literal string is not parsed"
+  },
+  {
+   "id": "part-eval-variable",
+   "category": "partial",
+   "input": {
+    "text": "eval \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "eval",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$MWX"
+    }
+   ]
+  },
+  {
+   "id": "part-eval-substitution",
+   "category": "partial",
+   "input": {
+    "text": "eval \"$(mwtool init)\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "eval",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwtool",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$(mwtool init)"
+    }
+   ]
+  },
+  {
+   "id": "part-watch-variable",
+   "category": "partial",
+   "input": {
+    "text": "watch \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "watch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$MWX"
+    }
+   ],
+   "note": "the word could be a watch option"
+  },
+  {
+   "id": "part-trap-variable",
+   "category": "partial",
+   "input": {
+    "text": "trap \"$MWX\" EXIT"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "trap",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$MWX"
+    }
+   ]
+  },
+  {
+   "id": "part-xargs-sh-variable",
+   "category": "partial",
+   "input": {
+    "text": "xargs sh -c \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "xargs",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs"
+     ],
+     "via": [
+      "xargs"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnresolvedCommandString",
+     "contains": "$MWX"
+    }
+   ]
+  },
+  {
+   "id": "pos-env-split-string",
+   "category": "positive",
+   "input": {
+    "text": "env -S 'mwmarkercmd --go'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "env"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "env -S splits its payload into argv, as if written in place of the option (D4, rev 2.8)"
+  },
+  {
+   "id": "part-env-split-dynamic",
+   "category": "partial",
+   "input": {
+    "text": "env -S \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "-S"
+    }
+   ]
+  },
+  {
+   "id": "pos-env-split-attached",
+   "category": "positive",
+   "input": {
+    "text": "env -Smwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "env"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "attached env -S form (D4, rev 2.8)"
+  },
+  {
+   "id": "part-env-split-attached-dynamic",
+   "category": "partial",
+   "input": {
+    "text": "env -S\"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "-S"
+    }
+   ]
+  },
+  {
+   "id": "part-unknown-timeout-option",
+   "category": "partial",
+   "input": {
+    "text": "timeout --mwbogus 5 mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "--mwbogus"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-unknown-nohup-option",
+   "category": "partial",
+   "input": {
+    "text": "nohup --mwbogus mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nohup",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "--mwbogus"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-sudo-variable-option",
+   "category": "partial",
+   "input": {
+    "text": "sudo \"$MWOPT\" mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$MWOPT"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-env-variable-word",
+   "category": "partial",
+   "input": {
+    "text": "env -i $MWPROG"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-timeout-variable-program",
+   "category": "partial",
+   "input": {
+    "text": "timeout 5 \"$MWPROG\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "timeout",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "$MWPROG"
+    }
+   ]
+  },
+  {
+   "id": "part-kubectl-exec-no-separator",
+   "category": "partial",
+   "input": {
+    "text": "kubectl exec mwpod mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "kubectl",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "exec"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-docker-entrypoint",
+   "category": "partial",
+   "input": {
+    "text": "docker run --entrypoint mwmarkercmd img"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "docker",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "run"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-su-without-command",
+   "category": "partial",
+   "input": {
+    "text": "su mwuser"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "su",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "su"
+    }
+   ]
+  },
+  {
+   "id": "part-tmux",
+   "category": "partial",
+   "input": {
+    "text": "tmux new-session mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "tmux",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "tmux"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-foreign-shell",
+   "category": "partial",
+   "input": {
+    "text": "fish -c 'mwmarkercmd'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "fish",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "fish"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-find-exec-no-terminator",
+   "category": "partial",
+   "input": {
+    "text": "find . -exec mwmarkercmd {}"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "find",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "IncompleteWrapper",
+     "contains": "-exec"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ]
+  },
+  {
+   "id": "part-producer-tool-into-sh",
+   "category": "partial",
+   "input": {
+    "text": "mwtool gen | sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwtool",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ]
+  },
+  {
+   "id": "part-loopback-fetch-into-bash",
+   "category": "partial",
+   "input": {
+    "text": "curl -s http://127.0.0.1:9/mw | bash"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "curl",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "bash"
+    }
+   ]
+  },
+  {
+   "id": "part-echo-variable-into-sh",
+   "category": "partial",
+   "input": {
+    "text": "echo \"$MWX\" | sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ]
+  },
+  {
+   "id": "part-herestring-variable-into-bash",
+   "category": "partial",
+   "input": {
+    "text": "bash <<< \"$MWX\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "bash"
+    }
+   ]
+  },
+  {
+   "id": "part-bare-shell",
+   "category": "partial",
+   "input": {
+    "text": "sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ],
+   "note": "script from the tool's unknown stdin"
+  },
+  {
+   "id": "part-sudo-login-shell",
+   "category": "partial",
+   "input": {
+    "text": "sudo -i"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sudo"
+    }
+   ]
+  },
+  {
+   "id": "part-heredoc-on-compound",
+   "category": "partial",
+   "input": {
+    "text": "{ sh; } <<EOF\nmwmarkercmd --go\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "sh"
+    }
+   ],
+   "absent": [
+    "mwmarkercmd"
+   ],
+   "note": "heredoc attached to a compound"
+  },
+  {
+   "id": "part-unterminated-quote",
+   "category": "partial",
+   "input": {
+    "text": "mwmarkercmd --go; echo 'mw-unterminated"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "Malformed",
+     "contains": "'mw-unterminated"
+    }
+   ],
+   "absent": [
+    "echo"
+   ],
+   "note": "words inside a gap are never programs"
+  },
+  {
+   "id": "part-budget-overflow",
+   "category": "partial",
+   "input": {
+    "text": "mwmarkercmd --go; echo",
+    "repeat": {
+     "unit": " mw",
+     "count": 20000
+    }
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "Budget",
+     "contains": "mw"
+    }
+   ],
+   "match": "include",
+   "note": "executions before the cut stay valid"
+  },
+  {
+   "id": "part-tee-heredoc-into-bash",
+   "category": "partial",
+   "input": {
+    "text": "tee /tmp/mw-out.txt <<EOF | bash\n$(mwmarkercmd --go)\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "tee",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "bash"
+    }
+   ],
+   "note": "only a bare cat passes its heredoc on as the script; the heredoc's own substitution still runs"
+  },
+  {
+   "id": "part-group-heredoc-into-bash",
+   "category": "partial",
+   "input": {
+    "text": "{ cat; } <<EOF | bash\n$(mwmarkercmd --go)\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [
+    {
+     "kind": "UnknownStdinScript",
+     "contains": "bash"
+    }
+   ],
+   "note": "a heredoc on a compound producer is not resolved as the script"
+  },
+  {
+   "id": "pos-data-heredoc-substitution",
+   "category": "positive",
+   "input": {
+    "text": "cat <<EOF > /tmp/mw-c.txt\n$(mwmarkercmd --go)\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "unquoted data heredoc: its substitution runs"
+  },
+  {
+   "id": "pos-function-not-called",
+   "category": "positive",
+   "input": {
+    "text": "mwfunc() { mwmarkercmd --go; }"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "FunctionBody"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-function-keyword",
+   "category": "positive",
+   "input": {
+    "text": "function mwfunc { mwmarkercmd --go; }"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "FunctionBody"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-function-called",
+   "category": "positive",
+   "input": {
+    "text": "mwfunc() { mwmarkercmd --go; }; mwfunc"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "FunctionBody"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwfunc",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-sudo-bash-heredoc",
+   "category": "positive",
+   "input": {
+    "text": "sudo bash <<EOF\necho mw-hi\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "HeredocScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-cat-heredoc-into-sudo-bash",
+   "category": "positive",
+   "input": {
+    "text": "cat <<EOF | sudo bash\necho mw-hi\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cat",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [
+      "sudo"
+     ],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-env-sh-heredoc",
+   "category": "positive",
+   "input": {
+    "text": "env -i sh <<EOF\nmwmarkercmd --go\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "env"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "HeredocScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-bash-s-heredoc",
+   "category": "positive",
+   "input": {
+    "text": "bash -s <<'EOF'\nmwmarkercmd --go\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "HeredocScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-heredoc-script-pipeline",
+   "category": "positive",
+   "input": {
+    "text": "bash <<'EOF'\nmwmarkercmd --go | mwmarkertwo\nEOF"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "HeredocScript",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkertwo",
+     "context": [
+      "TopLevel",
+      "HeredocScript",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-herestring-into-bash",
+   "category": "positive",
+   "input": {
+    "text": "bash <<< 'mwmarkercmd --go'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-printf-into-sh",
+   "category": "positive",
+   "input": {
+    "text": "printf 'mwmarkercmd --go\\n' | sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "printf",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-echo-into-bash",
+   "category": "positive",
+   "input": {
+    "text": "echo 'mwmarkercmd --go' | bash"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage",
+      "StdinScript"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-bash-script-redirect",
+   "category": "positive",
+   "input": {
+    "text": "bash < /tmp/mw-script.sh"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "script file: no gap"
+  },
+  {
+   "id": "pos-docker-in-if",
+   "category": "positive",
+   "input": {
+    "text": "if true; then docker run img mwmarkercmd; fi"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "docker",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If",
+      "Remote:docker"
+     ],
+     "via": [
+      "docker"
+     ],
+     "local": false
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-ssh-remote-string",
+   "category": "positive",
+   "input": {
+    "text": "ssh mwhost 'touch /tmp/mw-x'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "ssh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "touch",
+     "context": [
+      "TopLevel",
+      "Remote:ssh"
+     ],
+     "via": [
+      "ssh"
+     ],
+     "local": false
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-process-substitution",
+   "category": "positive",
+   "input": {
+    "text": "diff <(mwmarkercmd) <(mwmarkertwo)"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "diff",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ProcessSubstitution"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkertwo",
+     "context": [
+      "TopLevel",
+      "ProcessSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-backtick",
+   "category": "positive",
+   "input": {
+    "text": "echo `mwmarkercmd`"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-assignment-substitution",
+   "category": "positive",
+   "input": {
+    "text": "MWV=$(mwmarkercmd --go)"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-redirect-target-substitution",
+   "category": "positive",
+   "input": {
+    "text": "echo mw > \"$(mwmarkercmd)\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-loop-word-substitution",
+   "category": "positive",
+   "input": {
+    "text": "for f in $(mwmarkercmd); do echo \"$f\"; done"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:For",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel",
+      "CompoundBody:For"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-test-substitution",
+   "category": "positive",
+   "input": {
+    "text": "[[ -n $(mwmarkercmd) ]]"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Test",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-arith-command-substitution",
+   "category": "positive",
+   "input": {
+    "text": "(( $(mwmarkercmd) + 1 ))"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Arith",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-arith-expansion-substitution",
+   "category": "positive",
+   "input": {
+    "text": "echo $(( $(mwmarkercmd) + 1 ))"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CommandSubstitution"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-select",
+   "category": "positive",
+   "input": {
+    "text": "select x in mw-a mw-b; do mwmarkercmd; done"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Select"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-coproc",
+   "category": "positive",
+   "input": {
+    "text": "coproc mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:Coproc"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-nested-compounds",
+   "category": "positive",
+   "input": {
+    "text": "if true; then for f in mw-a; do { mwmarkercmd --go; }; done; fi"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "true",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "CompoundBody:If",
+      "CompoundBody:For",
+      "CompoundBody:Brace"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-nohup-sh-background",
+   "category": "positive",
+   "input": {
+    "text": "nohup sh -c 'mwmarkercmd --go' &"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "nohup",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "nohup"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-xargs-sh-c",
+   "category": "positive",
+   "input": {
+    "text": "xargs -0 -n1 sh -c 'mwmarkercmd \"$1\"' _"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "xargs",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs"
+     ],
+     "via": [
+      "xargs"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:xargs",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-find-two-execs",
+   "category": "positive",
+   "input": {
+    "text": "find . -name '*.txt' -exec mwmarkercmd {} + -exec mwmarkertwo {} \\;"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "find",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:find"
+     ],
+     "via": [
+      "find"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkertwo",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:find"
+     ],
+     "via": [
+      "find"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-watch-x",
+   "category": "positive",
+   "input": {
+    "text": "watch -x mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "watch",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:watch"
+     ],
+     "via": [
+      "watch"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-sudo-s-string",
+   "category": "positive",
+   "input": {
+    "text": "sudo -s mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sudo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-command-prefix",
+   "category": "positive",
+   "input": {
+    "text": "command mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "command",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "command"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-builtin-prefix",
+   "category": "positive",
+   "input": {
+    "text": "builtin echo mw-hi"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "builtin",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "echo",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "builtin"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-busybox-sh",
+   "category": "positive",
+   "input": {
+    "text": "busybox sh -c 'mwmarkercmd'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "busybox",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "busybox"
+     ],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-flock-argv",
+   "category": "positive",
+   "input": {
+    "text": "flock /tmp/mw-lock mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "flock",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:flock"
+     ],
+     "via": [
+      "flock"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-flock-string",
+   "category": "positive",
+   "input": {
+    "text": "flock /tmp/mw-lock -c 'mwmarkercmd --go'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "flock",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:flock"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-strace",
+   "category": "positive",
+   "input": {
+    "text": "strace -f mwmarkercmd"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "strace",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "strace"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-list-and-pipeline",
+   "category": "positive",
+   "input": {
+    "text": "cd /tmp/mw-dir && mwmarkercmd --go | tee /tmp/mw-log.txt"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "cd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "tee",
+     "context": [
+      "TopLevel",
+      "PipelineStage"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-sh-c-nested",
+   "category": "positive",
+   "input": {
+    "text": "sh -c \"bash -c 'mwmarkercmd --go'\""
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "sh",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "bash",
+     "context": [
+      "TopLevel",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ShellCString",
+      "ShellCString"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-eval-literal",
+   "category": "positive",
+   "input": {
+    "text": "eval 'mwmarkercmd --go'"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "eval",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel",
+      "ArgumentCommand:eval"
+     ],
+     "via": [],
+     "local": true
+    }
+   ],
+   "gaps": []
+  },
+  {
+   "id": "pos-path-program",
+   "category": "positive",
+   "input": {
+    "text": "/usr/bin/env mwmarkercmd --go"
+   },
+   "dialect": "PosixShell",
+   "executions": [
+    {
+     "program": "env",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [],
+     "local": true
+    },
+    {
+     "program": "mwmarkercmd",
+     "context": [
+      "TopLevel"
+     ],
+     "via": [
+      "env"
+     ],
+     "local": true
+    }
+   ],
+   "gaps": [],
+   "note": "program names are lower-case basenames"
+  }
+ ]
+}

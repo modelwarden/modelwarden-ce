@@ -1,0 +1,2659 @@
+//! Wrapper registry (shared-command-parser D4).
+//!
+//! One table answers "which word of this simple command is the program that
+//! actually runs?" for wrappers such as `sudo`, `env`, `timeout`, `xargs`,
+//! `find -exec`, shells and container runners. Each row records option
+//! arity, positional operands, informational flags and where the command
+//! comes from, and cites the legacy table it covers.
+//!
+//! The registry fails to `Incomplete`, never to a guessed program: an unknown
+//! option, a non-literal option word or a missing operand stops resolution
+//! at that word. It decides nothing about shell syntax; the walker re-parses
+//! command strings and scripts.
+
+use crate::command_facts::model::{ExecContext, GapKind};
+use crate::wrapper_tools::MAX_RTK_PREFIX_DEPTH;
+
+/// The parts of a shell word the registry reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WordView<'a> {
+    pub value: &'a str,
+    pub literal: bool,
+}
+
+impl<'a> From<&'a crate::command_facts::syntax::FactsWord> for WordView<'a> {
+    fn from(word: &'a crate::command_facts::syntax::FactsWord) -> Self {
+        Self {
+            value: &word.value,
+            literal: word.literal,
+        }
+    }
+}
+
+/// How a wrapper hands on its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopKind {
+    /// Runs the rest of its argv (`sudo`, `env`, `nice`).
+    Transparent,
+    /// Runs a command carried in its arguments (`xargs`, `find -exec`,
+    /// `watch`, `trap`, `eval`).
+    ArgumentCommand,
+    /// Runs a payload on another host or in a container (`ssh`, `docker`).
+    Remote,
+    /// A POSIX shell reading `-c`, a script file or stdin.
+    Shell,
+    /// An interpreter whose source is not shell (`python -c`, `node -e`).
+    Interpreter,
+    /// Prints information about a command without running it (`type`).
+    Informational,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    /// Index of the wrapper word.
+    pub index: usize,
+    pub wrapper: &'static str,
+    pub kind: HopKind,
+}
+
+/// What the end of a wrapper chain runs. Indices point into the resolved
+/// words.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Payload {
+    /// The word at this index is the program; the following words are its
+    /// arguments.
+    Program(usize),
+    /// A shell command string: one word, or (`joined`) the words from
+    /// `index` on joined with spaces.
+    CommandString {
+        index: usize,
+        joined: bool,
+        context: ExecContext,
+    },
+    /// argv from `start` up to the terminator word (`find -exec …;`).
+    ExecUntil { start: usize, terminator: usize },
+    /// An `env -S` payload: the literal word at `index`, from byte `offset`
+    /// (non-zero for the attached forms). `env` splits it into words by its
+    /// own quote rules and processes them in place of the option, so the
+    /// walker splices the split words into the `env` invocation (D4).
+    SplitArgv { index: usize, offset: usize },
+    /// A script file the shell runs.
+    ScriptFile(usize),
+    /// The shell reads its script from stdin.
+    StdinScript,
+    /// The words from `index` on run remotely; they are not analysed.
+    Remote { wrapper: &'static str, index: usize },
+    /// Non-shell source: opaque, no execution, no gap.
+    InterpreterSource,
+    /// The wrapper runs nothing else.
+    NoExecution,
+    /// Resolution stopped at word `at`; `at` may equal the word count when
+    /// an operand is missing.
+    Incomplete { at: usize, kind: GapKind },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolution {
+    /// Wrapper hops in order. Each is itself a local execution.
+    pub hops: Vec<Hop>,
+    pub payload: Payload,
+    /// Further payloads of the last hop (a second `find -exec`).
+    pub more: Vec<Payload>,
+}
+
+/// How a row finds its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// Options, then `positionals` operands, then the command's argv.
+    Argv { positionals: usize },
+    /// `env`: assignments and options, `-S` is incomplete.
+    Env,
+    /// RTK: global flags, its own builtins, command-carrying subcommands and
+    /// passthrough to the program after the subcommand.
+    Rtk,
+    /// `sudo`/`doas`: `-s`/`-i` run a shell, `-e` edits.
+    Sudo,
+    /// `nice`: also `-N`.
+    Nice,
+    /// `exec`: no words means redirections only.
+    Exec,
+    /// `command`: `-v`/`-V` only print.
+    Command,
+    /// `xargs`: argv, carried as an argument command.
+    Xargs,
+    /// `watch`: a joined shell string, or argv with `-x`.
+    Watch,
+    /// `find`: `-exec`/`-execdir`/`-ok`/`-okdir …;|+`.
+    Find,
+    /// `trap HANDLER SIGNAL…`.
+    Trap,
+    /// `eval WORDS…`: one joined shell string.
+    Eval,
+    /// `source FILE`, `. FILE`.
+    Source,
+    /// A POSIX shell.
+    Shell,
+    /// A shell whose grammar is not modelled (`fish`, `tcsh`).
+    ForeignShell,
+    /// `su`/`sg`: only `-c` is resolved.
+    SuLike,
+    /// `runuser`: `-u USER` argv, otherwise like `su`.
+    Runuser,
+    /// `flock FILE CMD…` or `flock FILE -c STRING`.
+    Flock,
+    /// `script -c STRING`.
+    Script,
+    /// `ssh HOST CMD…`.
+    Ssh,
+    /// `docker`/`podman` `exec`/`run`.
+    Container,
+    /// `kubectl exec POD -- CMD…`.
+    Kubectl,
+    /// `lxc exec CONTAINER -- CMD…`.
+    Lxc,
+    /// `busybox APPLET …`.
+    Busybox,
+    /// `toybox APPLET …`: only a literal bare applet is resolved.
+    Toybox,
+    /// `gdb --args PROG …`.
+    Gdb,
+    /// Source in another language.
+    Interpreter,
+    /// Prints about its operands.
+    Informational,
+    /// Never runs a command (`sudoedit`).
+    NoExecution,
+    /// zsh's `repeat COUNT`: one count word of any form, then the program,
+    /// after the `do` or `{` of the long forms (the parser reads them as
+    /// words).
+    Repeat,
+    /// Forms this registry does not model.
+    Uncertain,
+}
+
+/// One registry row.
+#[derive(Debug, Clone, Copy)]
+pub struct WrapperSpec {
+    pub name: &'static str,
+    /// The legacy table(s) this row covers, or the plan decision.
+    pub source: &'static str,
+    pub kind: HopKind,
+    pub rule: Rule,
+    /// Options that take a value: separate (`-u root`), attached to a short
+    /// option (`-c3`) or after `=` for a long option (`--user=root`).
+    pub value_options: &'static [&'static str],
+    /// Options without a value. Short ones may be combined (`-it`).
+    pub flag_options: &'static [&'static str],
+    /// Options after which nothing is executed.
+    pub informational: &'static [&'static str],
+    /// Operands of the minimal valid form, placed before `mwmarkercmd`.
+    pub minimal: &'static str,
+}
+
+/// Abbreviations used in [`WrapperSpec::source`].
+pub const SOURCE_LEGEND: &[(&str, &str)] = &[
+    ("PD", "parser_differential.rs:30 wrapper_value_options"),
+    ("WT", "wrapper_tools::PRIVESC_TOOLS"),
+    ("SRP", "heuristic::strip_running_prefix"),
+    ("ECN", "heuristic::effective_command_name"),
+    ("TC", "tool_chains::TRANSPARENT_PREFIXES"),
+    ("AL", "allocations::matching payload functions"),
+];
+
+#[allow(clippy::too_many_arguments)]
+const fn row(
+    name: &'static str,
+    source: &'static str,
+    kind: HopKind,
+    rule: Rule,
+    value_options: &'static [&'static str],
+    flag_options: &'static [&'static str],
+    informational: &'static [&'static str],
+    minimal: &'static str,
+) -> WrapperSpec {
+    WrapperSpec {
+        name,
+        source,
+        kind,
+        rule,
+        value_options,
+        flag_options,
+        informational,
+        minimal,
+    }
+}
+
+use HopKind::{ArgumentCommand, Informational, Interpreter, Remote, Shell, Transparent};
+
+const SHELL_VALUES: &[&str] = &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
+const SHELL_FLAGS: &[&str] = &[
+    "-a",
+    "-b",
+    "-c",
+    "-e",
+    "-f",
+    "-h",
+    "-i",
+    "-k",
+    "-l",
+    "-m",
+    "-n",
+    "-p",
+    "-r",
+    "-s",
+    "-t",
+    "-u",
+    "-v",
+    "-x",
+    "-B",
+    "-C",
+    "-E",
+    "-H",
+    "-P",
+    "-T",
+    "+a",
+    "+b",
+    "+e",
+    "+f",
+    "+h",
+    "+k",
+    "+m",
+    "+n",
+    "+p",
+    "+u",
+    "+v",
+    "+x",
+    "+B",
+    "+C",
+    "+E",
+    "+H",
+    "+P",
+    "+T",
+    "--login",
+    "--noprofile",
+    "--norc",
+    "--posix",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--debugger",
+    "--protected",
+];
+const VERSION_HELP: &[&str] = &["--help", "--version"];
+const SUDO_VALUES: &[&str] = &[
+    "-u",
+    "-g",
+    "-h",
+    "-p",
+    "-C",
+    "-D",
+    "-r",
+    "-t",
+    "-U",
+    "-T",
+    "-R",
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--close-from",
+    "--chdir",
+    "--role",
+    "--type",
+    "--other-user",
+    "--command-timeout",
+    "--chroot",
+];
+const SUDO_FLAGS: &[&str] = &[
+    "-A",
+    "-b",
+    "-B",
+    "-E",
+    "-H",
+    "-K",
+    "-k",
+    "-n",
+    "-P",
+    "-S",
+    "-s",
+    "-i",
+    "--askpass",
+    "--background",
+    "--bell",
+    "--preserve-env",
+    "--set-home",
+    "--remove-timestamp",
+    "--reset-timestamp",
+    "--non-interactive",
+    "--preserve-groups",
+    "--stdin",
+    "--shell",
+    "--login",
+];
+const SUDO_INFO: &[&str] = &[
+    "-e",
+    "--edit",
+    "-l",
+    "--list",
+    "-v",
+    "--validate",
+    "-V",
+    "--version",
+    "--help",
+];
+const ENV_VALUES: &[&str] = &["-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"];
+const ENV_FLAGS: &[&str] = &[
+    "-i",
+    "--ignore-environment",
+    "-0",
+    "--null",
+    "-v",
+    "--debug",
+    "--block-signal",
+    "--default-signal",
+    "--ignore-signal",
+    "--list-signal-handling",
+];
+const XARGS_VALUES: &[&str] = &[
+    "-E",
+    "-I",
+    "-L",
+    "-n",
+    "-P",
+    "-s",
+    "-d",
+    "-a",
+    "--eof",
+    "--replace",
+    "--max-lines",
+    "--max-args",
+    "--max-procs",
+    "--max-chars",
+    "--arg-file",
+    "--delimiter",
+];
+const XARGS_FLAGS: &[&str] = &[
+    "-0",
+    "-r",
+    "-t",
+    "-p",
+    "-x",
+    "-o",
+    "--null",
+    "--no-run-if-empty",
+    "--verbose",
+    "--interactive",
+    "--exit",
+    "--open-tty",
+];
+const STRACE_VALUES: &[&str] = &[
+    "-o",
+    "-e",
+    "-p",
+    "-s",
+    "-E",
+    "-u",
+    "-a",
+    "-b",
+    "-I",
+    "-O",
+    "-S",
+    "-X",
+    "-P",
+    "--output",
+    "--trace",
+    "--attach",
+    "--string-limit",
+    "--env",
+    "--user",
+];
+const STRACE_FLAGS: &[&str] = &[
+    "-f",
+    "-F",
+    "-c",
+    "-C",
+    "-d",
+    "-D",
+    "-i",
+    "-k",
+    "-q",
+    "-r",
+    "-t",
+    "-T",
+    "-v",
+    "-w",
+    "-x",
+    "-y",
+    "-z",
+    "-Z",
+    "--follow-forks",
+    "--summary-only",
+    "--summary",
+];
+const CONTAINER_VALUES: &[&str] = &[
+    "-e",
+    "--env",
+    "--env-file",
+    "-u",
+    "--user",
+    "-w",
+    "--workdir",
+    "--detach-keys",
+    "-v",
+    "--volume",
+    "-p",
+    "--publish",
+    "--name",
+    "--network",
+    "--net",
+    "-h",
+    "--hostname",
+    "-l",
+    "--label",
+    "--mount",
+    "-m",
+    "--memory",
+    "--cpus",
+    "--platform",
+    "--pull",
+    "--restart",
+    "--add-host",
+    "--device",
+    "--cap-add",
+    "--cap-drop",
+    "--security-opt",
+    "--tmpfs",
+    "--ulimit",
+    "--log-driver",
+    "--log-opt",
+    "--dns",
+    "--shm-size",
+    "--gpus",
+    "--ipc",
+    "--pid",
+    "--userns",
+    "--label-file",
+    "--cidfile",
+    "-a",
+    "--attach",
+    "--expose",
+    "--link",
+    "--runtime",
+    "--stop-signal",
+    "--stop-timeout",
+    "--volumes-from",
+    "--group-add",
+];
+const CONTAINER_FLAGS: &[&str] = &[
+    "-d",
+    "--detach",
+    "-i",
+    "--interactive",
+    "-t",
+    "--tty",
+    "--rm",
+    "--privileged",
+    "--init",
+    "-P",
+    "--publish-all",
+    "--read-only",
+    "-q",
+    "--quiet",
+];
+const SSH_VALUES: &[&str] = &[
+    "-b", "-B", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
+    "-Q", "-R", "-S", "-W", "-w",
+];
+const SSH_FLAGS: &[&str] = &[
+    "-4", "-6", "-A", "-a", "-C", "-f", "-g", "-K", "-k", "-M", "-N", "-n", "-q", "-s", "-T", "-t",
+    "-v", "-X", "-x", "-Y", "-y",
+];
+
+/// The registry table.
+pub const REGISTRY: &[WrapperSpec] = &[
+    row(
+        "rtk",
+        "global options, builtins, shell-string carriers and passthrough",
+        Transparent,
+        Rule::Rtk,
+        &[],
+        &[],
+        &[],
+        "proxy",
+    ),
+    // Privilege and identity.
+    row(
+        "sudo",
+        "PD, WT, TC, AL (sudo_payload_index)",
+        Transparent,
+        Rule::Sudo,
+        SUDO_VALUES,
+        SUDO_FLAGS,
+        SUDO_INFO,
+        "",
+    ),
+    row(
+        "doas",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Sudo,
+        &["-u", "-C"],
+        &["-n", "-s", "-L"],
+        &["-C", "-L"],
+        "",
+    ),
+    row(
+        "sudoedit",
+        "D4 pinned (sudo -e)",
+        Informational,
+        Rule::NoExecution,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "pkexec",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &["--user"],
+        &["--disable-internal-agent", "--keep-cwd"],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "su",
+        "WT",
+        Transparent,
+        Rule::SuLike,
+        &[
+            "-s",
+            "--shell",
+            "-g",
+            "--group",
+            "-G",
+            "--supp-group",
+            "-w",
+            "--whitelist-environment",
+        ],
+        &[
+            "-",
+            "-l",
+            "--login",
+            "-m",
+            "-p",
+            "--preserve-environment",
+            "-P",
+            "--pty",
+            "-f",
+            "--fast",
+        ],
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "sg",
+        "WT",
+        Transparent,
+        Rule::SuLike,
+        &[],
+        &[],
+        VERSION_HELP,
+        "mwgroup -c",
+    ),
+    row(
+        "runuser",
+        "WT, TC",
+        Transparent,
+        Rule::Runuser,
+        &[
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-G",
+            "--supp-group",
+            "-s",
+            "--shell",
+            "-w",
+            "--whitelist-environment",
+        ],
+        &[
+            "-",
+            "-l",
+            "--login",
+            "-m",
+            "-p",
+            "--preserve-environment",
+            "-P",
+            "--pty",
+            "-f",
+            "--fast",
+        ],
+        VERSION_HELP,
+        "-u mwuser",
+    ),
+    row(
+        "setpriv",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "--reuid",
+            "--regid",
+            "--ruid",
+            "--euid",
+            "--rgid",
+            "--egid",
+            "--groups",
+            "--inh-caps",
+            "--ambient-caps",
+            "--bounding-set",
+            "--securebits",
+            "--pdeathsig",
+            "--selinux-label",
+            "--apparmor-profile",
+            "--landlock-access",
+            "--landlock-rule",
+        ],
+        &[
+            "--clear-groups",
+            "--keep-groups",
+            "--init-groups",
+            "--no-new-privs",
+            "--nnp",
+            "--reset-env",
+        ],
+        &["-d", "--dump", "--list-caps", "--help", "--version"],
+        "",
+    ),
+    // Process environment and scheduling.
+    row(
+        "env",
+        "PD, WT, TC, AL (env_payload_index), ECN",
+        Transparent,
+        Rule::Env,
+        ENV_VALUES,
+        ENV_FLAGS,
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "nohup",
+        "PD, WT, TC, AL (simple_payload_index)",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "setsid",
+        "PD, TC",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &["-c", "--ctty", "-f", "--fork", "-w", "--wait"],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "nice",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Nice,
+        &["-n", "--adjustment"],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "ionice",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &["-c", "-n", "--class", "--classdata"],
+        &["-t", "--ignore"],
+        &[
+            "-p",
+            "--pid",
+            "-P",
+            "--pgid",
+            "-u",
+            "--uid",
+            "--help",
+            "--version",
+        ],
+        "",
+    ),
+    row(
+        "timeout",
+        "PD, WT, TC, AL (timeout_payload_index)",
+        Transparent,
+        Rule::Argv { positionals: 1 },
+        &["-s", "--signal", "-k", "--kill-after"],
+        &["--foreground", "--preserve-status", "-v", "--verbose"],
+        VERSION_HELP,
+        "5",
+    ),
+    row(
+        "stdbuf",
+        "PD, WT, TC, AL (stdbuf_payload_index)",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &["-i", "-o", "-e", "--input", "--output", "--error"],
+        &[],
+        VERSION_HELP,
+        "-oL",
+    ),
+    row(
+        "taskset",
+        "WT, TC",
+        Transparent,
+        Rule::Argv { positionals: 1 },
+        &[],
+        &["-a", "--all-tasks", "-c", "--cpu-list"],
+        &["-p", "--pid", "--help", "--version"],
+        "0x1",
+    ),
+    row(
+        "chrt",
+        "TC",
+        Transparent,
+        Rule::Argv { positionals: 1 },
+        &[
+            "-T",
+            "--sched-runtime",
+            "-P",
+            "--sched-period",
+            "-D",
+            "--sched-deadline",
+        ],
+        &[
+            "-b",
+            "--batch",
+            "-d",
+            "--deadline",
+            "-e",
+            "--ext",
+            "-f",
+            "--fifo",
+            "-i",
+            "--idle",
+            "-o",
+            "--other",
+            "-r",
+            "--rr",
+            "-R",
+            "--reset-on-fork",
+            "-v",
+            "--verbose",
+        ],
+        &["-p", "--pid", "-m", "--max", "--help", "--version"],
+        "10",
+    ),
+    row(
+        "prlimit",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "--as",
+            "--core",
+            "--cpu",
+            "--data",
+            "--fsize",
+            "--locks",
+            "--memlock",
+            "--msgqueue",
+            "--nice",
+            "--nofile",
+            "--nproc",
+            "--rss",
+            "--rtprio",
+            "--rttime",
+            "--sigpending",
+            "--stack",
+        ],
+        &["--noheadings", "--raw", "--verbose"],
+        &["-p", "--pid", "-o", "--output", "--help", "--version"],
+        "--nofile=64",
+    ),
+    row(
+        "time",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &["-f", "--format", "-o", "--output"],
+        &[
+            "-p",
+            "--portability",
+            "-a",
+            "--append",
+            "-v",
+            "--verbose",
+            "-q",
+            "--quiet",
+        ],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "unbuffer",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &["-p"],
+        &[],
+        "",
+    ),
+    row(
+        "chronic",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &["-e", "-v"],
+        &[],
+        "",
+    ),
+    row(
+        "rlwrap",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "-b", "-C", "-D", "-e", "-f", "-g", "-H", "-l", "-M", "-O", "-P", "-s", "-S", "-t",
+            "-w", "-X", "-z",
+        ],
+        &[
+            "-A", "-c", "-i", "-I", "-n", "-N", "-o", "-r", "-R", "-U", "-W",
+        ],
+        &["-v", "--version", "-h", "--help"],
+        "",
+    ),
+    row(
+        "systemd-run",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "-u",
+            "--unit",
+            "-p",
+            "--property",
+            "--description",
+            "--slice",
+            "-E",
+            "--setenv",
+            "--uid",
+            "--gid",
+            "--working-directory",
+            "--nice",
+            "--on-active",
+            "--on-boot",
+            "--on-startup",
+            "--on-unit-active",
+            "--on-unit-inactive",
+            "--on-calendar",
+            "--timer-property",
+            "--path-property",
+            "--socket-property",
+            "--service-type",
+        ],
+        &[
+            "--user",
+            "--system",
+            "--scope",
+            "-r",
+            "--remain-after-exit",
+            "--wait",
+            "-t",
+            "--pty",
+            "-P",
+            "--pipe",
+            "-G",
+            "--collect",
+            "-q",
+            "--quiet",
+            "--no-block",
+            "--no-ask-password",
+            "-d",
+            "--same-dir",
+        ],
+        VERSION_HELP,
+        "",
+    ),
+    // Namespaces and roots.
+    row(
+        "chroot",
+        "PD, WT, TC, SRP",
+        Transparent,
+        Rule::Argv { positionals: 1 },
+        &["--userspec", "--groups"],
+        &["--skip-chdir"],
+        VERSION_HELP,
+        "/mwroot",
+    ),
+    row(
+        "nsenter",
+        "PD, WT, SRP",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd",
+        ],
+        &[
+            "-a",
+            "--all",
+            "-m",
+            "--mount",
+            "-u",
+            "--uts",
+            "-i",
+            "--ipc",
+            "-n",
+            "--net",
+            "-p",
+            "--pid",
+            "-U",
+            "--user",
+            "-C",
+            "--cgroup",
+            "-T",
+            "--time",
+            "-r",
+            "--root",
+            "-F",
+            "--no-fork",
+            "--preserve-credentials",
+        ],
+        VERSION_HELP,
+        "-t 1 -m",
+    ),
+    row(
+        "unshare",
+        "PD, WT, SRP",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "--propagation",
+            "--setgroups",
+            "--map-user",
+            "--map-group",
+            "-S",
+            "--setuid",
+            "-G",
+            "--setgid",
+            "-R",
+            "--root",
+            "-w",
+            "--wd",
+        ],
+        &[
+            "-m",
+            "--mount",
+            "-u",
+            "--uts",
+            "-i",
+            "--ipc",
+            "-n",
+            "--net",
+            "-p",
+            "--pid",
+            "-U",
+            "--user",
+            "-C",
+            "--cgroup",
+            "-T",
+            "--time",
+            "-f",
+            "--fork",
+            "-r",
+            "--map-root-user",
+            "-c",
+            "--map-current-user",
+            "--mount-proc",
+            "--kill-child",
+            "--keep-caps",
+        ],
+        VERSION_HELP,
+        "-m",
+    ),
+    // Builtins.
+    row(
+        "exec",
+        "PD, WT, TC, SRP, AL (exec_payload_index)",
+        Transparent,
+        Rule::Exec,
+        &["-a"],
+        &["-c", "-l"],
+        &[],
+        "",
+    ),
+    row(
+        "command",
+        "PD, TC, SRP",
+        Transparent,
+        Rule::Command,
+        &[],
+        &["-p"],
+        &["-v", "-V"],
+        "",
+    ),
+    row(
+        "builtin",
+        "PD, TC, SRP",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    // zsh's precommand modifiers: each
+    // runs the next word, with no options of its own.
+    row(
+        "noglob",
+        "zsh precommand modifier",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "nocorrect",
+        "zsh precommand modifier",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "-",
+        "zsh precommand modifier (argv[0] gets a `-`)",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "repeat",
+        "zsh `repeat COUNT`",
+        Transparent,
+        Rule::Repeat,
+        &[],
+        &[],
+        &[],
+        "3",
+    ),
+    row(
+        "eval",
+        "D2 (eval of command text)",
+        ArgumentCommand,
+        Rule::Eval,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "source",
+        "D2 (source of a script)",
+        Transparent,
+        Rule::Source,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        ".",
+        "D2 (source of a script)",
+        Transparent,
+        Rule::Source,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "trap",
+        "D4 pinned",
+        ArgumentCommand,
+        Rule::Trap,
+        &[],
+        &[],
+        &["-p", "-l", "-P"],
+        "",
+    ),
+    row(
+        "type",
+        "D4 pinned (informational)",
+        Informational,
+        Rule::Informational,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "which",
+        "D4 pinned (informational)",
+        Informational,
+        Rule::Informational,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "hash",
+        "D4 pinned (informational)",
+        Informational,
+        Rule::Informational,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    // Argument commands.
+    row(
+        "xargs",
+        "PD, WT, TC, AL (xargs_payload_index)",
+        ArgumentCommand,
+        Rule::Xargs,
+        XARGS_VALUES,
+        XARGS_FLAGS,
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "watch",
+        "PD, TC; D4 pinned",
+        ArgumentCommand,
+        Rule::Watch,
+        &["-n", "--interval", "-q", "--equexit"],
+        &[
+            "-d",
+            "--differences",
+            "-t",
+            "--no-title",
+            "-b",
+            "--beep",
+            "-e",
+            "--errexit",
+            "-g",
+            "--chgexit",
+            "-c",
+            "--color",
+            "-x",
+            "--exec",
+            "-p",
+            "--precise",
+            "-w",
+            "--no-wrap",
+            "-C",
+            "--no-color",
+            "-r",
+            "--no-rerun",
+        ],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "find",
+        "D4 pinned",
+        ArgumentCommand,
+        Rule::Find,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "flock",
+        "PD, TC",
+        ArgumentCommand,
+        Rule::Flock,
+        &[
+            "-w",
+            "--timeout",
+            "-E",
+            "--conflict-exit-code",
+            "-c",
+            "--command",
+        ],
+        &[
+            "-s",
+            "--shared",
+            "-x",
+            "-e",
+            "--exclusive",
+            "-n",
+            "--nb",
+            "--nonblock",
+            "-u",
+            "--unlock",
+            "-o",
+            "--close",
+            "-F",
+            "--no-fork",
+            "--verbose",
+        ],
+        VERSION_HELP,
+        "/tmp/mw.lock",
+    ),
+    row(
+        "script",
+        "WT",
+        ArgumentCommand,
+        Rule::Script,
+        &[
+            "-c",
+            "--command",
+            "-E",
+            "--echo",
+            "-I",
+            "--log-in",
+            "-O",
+            "--log-out",
+            "-B",
+            "--log-io",
+            "-T",
+            "--log-timing",
+            "-m",
+            "--logging-format",
+            "-t",
+            "--timing",
+        ],
+        &[
+            "-a", "--append", "-e", "--return", "-f", "--flush", "--force", "-q", "--quiet",
+        ],
+        VERSION_HELP,
+        "-c",
+    ),
+    // Tracing and terminals.
+    row(
+        "strace",
+        "PD, WT, TC",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        STRACE_VALUES,
+        STRACE_FLAGS,
+        &["-V", "--version", "-h", "--help"],
+        "",
+    ),
+    row(
+        "ltrace",
+        "PD, WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        STRACE_VALUES,
+        STRACE_FLAGS,
+        &["-V", "--version", "-h", "--help"],
+        "",
+    ),
+    row(
+        "gdb",
+        "WT",
+        Transparent,
+        Rule::Gdb,
+        &[],
+        &[],
+        &["--version", "--help"],
+        "--args",
+    ),
+    row(
+        "screen",
+        "WT",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &["-S", "-c", "-t", "-p", "-h", "-e", "-T", "-s", "-Logfile"],
+        &[
+            "-d", "-m", "-D", "-R", "-r", "-L", "-A", "-a", "-U", "-x", "-i", "-l", "-O", "-q",
+        ],
+        &["-ls", "-list", "-v", "-X", "-Q"],
+        "",
+    ),
+    row(
+        "tmux",
+        "WT",
+        Transparent,
+        Rule::Uncertain,
+        &[],
+        &[],
+        &["-V"],
+        "",
+    ),
+    row(
+        "busybox",
+        "AL (busybox_payload_index)",
+        Transparent,
+        Rule::Busybox,
+        &[],
+        &[],
+        &["--help", "--list", "--list-full"],
+        "",
+    ),
+    row(
+        "toybox",
+        "G1 (https://landley.net/toybox/help.html)",
+        Transparent,
+        Rule::Toybox,
+        &[],
+        &[],
+        &["--help", "--version", "--long"],
+        "",
+    ),
+    // Remote and container execution.
+    row(
+        "ssh",
+        "WT",
+        Remote,
+        Rule::Ssh,
+        SSH_VALUES,
+        SSH_FLAGS,
+        &["-V", "-G"],
+        "mwhost",
+    ),
+    row(
+        "docker",
+        "D5 (Remote)",
+        Remote,
+        Rule::Container,
+        CONTAINER_VALUES,
+        CONTAINER_FLAGS,
+        &["--version", "--help"],
+        "exec mwbox",
+    ),
+    row(
+        "podman",
+        "D5 (Remote)",
+        Remote,
+        Rule::Container,
+        CONTAINER_VALUES,
+        CONTAINER_FLAGS,
+        &["--version", "--help"],
+        "exec mwbox",
+    ),
+    row(
+        "kubectl",
+        "D5 (Remote)",
+        Remote,
+        Rule::Kubectl,
+        &[
+            "-n",
+            "--namespace",
+            "-c",
+            "--container",
+            "--context",
+            "--kubeconfig",
+            "--cluster",
+            "--user",
+            "-s",
+            "--server",
+        ],
+        &["-i", "--stdin", "-t", "--tty", "-q", "--quiet"],
+        &["--help", "version"],
+        "exec mwpod --",
+    ),
+    row(
+        "lxc",
+        "D5 (Remote)",
+        Remote,
+        Rule::Lxc,
+        &["--env", "--mode", "--user", "--group", "--cwd"],
+        &["-T", "-t", "--force-interactive", "--force-noninteractive"],
+        &["--help", "--version"],
+        "exec mwbox --",
+    ),
+    // POSIX shells (D4 `-c` carriers).
+    row(
+        "sh",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "bash",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "zsh",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "dash",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "ksh",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "mksh",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    row(
+        "ash",
+        "D4 (-c carriers)",
+        Shell,
+        Rule::Shell,
+        SHELL_VALUES,
+        SHELL_FLAGS,
+        VERSION_HELP,
+        "-c",
+    ),
+    // Shells whose grammar is not modelled (D6 UnsupportedShell).
+    row(
+        "fish",
+        "D6",
+        Shell,
+        Rule::ForeignShell,
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "tcsh",
+        "D6",
+        Shell,
+        Rule::ForeignShell,
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "csh",
+        "D6",
+        Shell,
+        Rule::ForeignShell,
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "nix-shell",
+        "D6",
+        Shell,
+        Rule::ForeignShell,
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    row(
+        "guix",
+        "D6",
+        Shell,
+        Rule::ForeignShell,
+        &[],
+        &[],
+        VERSION_HELP,
+        "",
+    ),
+    // Interpreters (D4: opaque source).
+    row(
+        "python",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "python2",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "python3",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "node",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "nodejs",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "deno",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "bun",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "perl",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "ruby",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "php",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "lua",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "luajit",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "tclsh",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "expect",
+        "WT; D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "osascript",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "pwsh",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "powershell",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+];
+
+/// RTK subcommands that run no user command.
+const RTK_BUILTINS: &[&str] = &[
+    "gain",
+    "discover",
+    "init",
+    "config",
+    "telemetry",
+    "session",
+    "learn",
+    "cc-economics",
+    "recall",
+    "pipe",
+    "smart",
+    "read",
+    "json",
+    "deps",
+    "env",
+    "log",
+    "wc",
+    "diff",
+];
+
+/// RTK subcommands whose remaining words are the command as argv.
+const RTK_ARGV_CARRIERS: &[&str] = &["proxy"];
+
+/// RTK subcommands whose remaining words form one joined shell string.
+const RTK_JOINED_CARRIERS: &[&str] = &["err", "test", "summary"];
+
+/// RTK global options that take no argument.
+fn rtk_global_flag(word: &str) -> bool {
+    matches!(word, "-v" | "--verbose" | "--ultra-compact" | "--skip-env")
+        || (word.len() > 2
+            && word.starts_with('-')
+            && !word.starts_with("--")
+            && word[1..].bytes().all(|byte| byte == b'v'))
+}
+
+/// What RTK runs for the words starting at an `rtk` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RtkAction {
+    /// RTK runs no user command (a builtin, help, version or no subcommand).
+    Opaque,
+    /// The words cannot be resolved to the program RTK runs.
+    Incomplete(usize),
+    /// The remaining words are the command argv for `proxy`, starting at
+    /// `command`.
+    Carrier { command: usize },
+    /// The remaining words are one joined shell string, starting at
+    /// `command`, for `err`, `test` and `summary`.
+    Joined { command: usize },
+    /// `run -c STRING`: the carrier word is at `command`, the shell string
+    /// at `string`.
+    Run { command: usize, string: usize },
+    /// RTK runs the program at `program` with the rest of the words.
+    Program { program: usize },
+}
+
+/// Skip the options a carrier subcommand accepts before its first
+/// positional. Unknown options and non-literal words fail closed.
+fn rtk_carrier_start(words: &[WordView], mut index: usize) -> Result<usize, RtkAction> {
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            return Err(RtkAction::Incomplete(index));
+        }
+        match word.value {
+            "--ultra-compact" | "--skip-env" => index += 1,
+            "-h" | "--help" => return Err(RtkAction::Opaque),
+            "--" => {
+                index += 1;
+                break;
+            }
+            value if value.starts_with('-') => return Err(RtkAction::Incomplete(index)),
+            _ => break,
+        }
+    }
+    Ok(index)
+}
+
+/// `run`: `-c`/`--command` takes one shell string; without it, the
+/// positional words are one joined shell string. Options are recognised only
+/// before the first positional.
+fn rtk_run_action(words: &[WordView], at: usize) -> RtkAction {
+    let mut index = at + 1;
+    let mut string = None;
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            return RtkAction::Incomplete(index);
+        }
+        match word.value {
+            "--ultra-compact" | "--skip-env" => index += 1,
+            "-h" | "--help" => return RtkAction::Opaque,
+            "--" => {
+                index += 1;
+                break;
+            }
+            "-c" | "--command" => {
+                // A second string: which one rtk runs is not ours to guess.
+                if string.is_some() {
+                    return RtkAction::Incomplete(index);
+                }
+                let value = index + 1;
+                let Some(value_word) = words.get(value) else {
+                    return RtkAction::Incomplete(value);
+                };
+                if !value_word.literal {
+                    return RtkAction::Incomplete(value);
+                }
+                string = Some(value);
+                index = value + 1;
+            }
+            value
+                if value.starts_with("--command=")
+                    || (value.starts_with("-c") && value.len() > 2) =>
+            {
+                return RtkAction::Incomplete(index);
+            }
+            value if value.starts_with('-') => return RtkAction::Incomplete(index),
+            _ => break,
+        }
+    }
+    if let Some(string) = string {
+        if index < words.len() {
+            return RtkAction::Incomplete(index);
+        }
+        return RtkAction::Run {
+            command: at,
+            string,
+        };
+    }
+    if index >= words.len() {
+        return RtkAction::Incomplete(index);
+    }
+    RtkAction::Joined { command: index }
+}
+
+pub(crate) fn rtk_action(words: &[WordView], at: usize) -> RtkAction {
+    let mut index = at + 1;
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            return RtkAction::Incomplete(index);
+        }
+        if word.value == "--" {
+            index += 1;
+            break;
+        }
+        if matches!(word.value, "-h" | "--help" | "-V" | "--version") {
+            return RtkAction::Opaque;
+        }
+        if rtk_global_flag(word.value) {
+            index += 1;
+            continue;
+        }
+        if word.value.starts_with('-') {
+            return RtkAction::Incomplete(index);
+        }
+        break;
+    }
+    let Some(word) = words.get(index) else {
+        return RtkAction::Opaque;
+    };
+    if !word.literal {
+        return RtkAction::Incomplete(index);
+    }
+    let subcommand = word.value;
+    if RTK_BUILTINS.contains(&subcommand) {
+        return RtkAction::Opaque;
+    }
+    if subcommand == "run" {
+        return rtk_run_action(words, index);
+    }
+    if RTK_ARGV_CARRIERS.contains(&subcommand) {
+        return match rtk_carrier_start(words, index + 1) {
+            Ok(command) if command < words.len() => RtkAction::Carrier { command },
+            Ok(command) => RtkAction::Incomplete(command),
+            Err(action) => action,
+        };
+    }
+    if RTK_JOINED_CARRIERS.contains(&subcommand) {
+        return match rtk_carrier_start(words, index + 1) {
+            Ok(command) if command < words.len() => RtkAction::Joined { command },
+            Ok(command) => RtkAction::Incomplete(command),
+            Err(action) => action,
+        };
+    }
+    RtkAction::Program { program: index }
+}
+
+/// The registry row for a program name (basename, case-insensitive).
+pub fn lookup(name: &str) -> Option<&'static WrapperSpec> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    REGISTRY
+        .iter()
+        .find(|spec| spec.name.eq_ignore_ascii_case(base))
+        .or_else(|| {
+            // `python3.12`, `pypy3` and similar.
+            let lower = base.to_ascii_lowercase();
+            (lower.starts_with("python") || lower.starts_with("pypy"))
+                .then(|| REGISTRY.iter().find(|spec| spec.name == "python3"))
+                .flatten()
+        })
+}
+
+/// Most hops of one chain the walker reports with their argv, and most
+/// earlier hops a reported execution lists in `via`. Resolution itself is
+/// linear and never capped, and every hop and the program at the end of the
+/// chain are reported; past this many hops a hop is reported without argv,
+/// and the chain carries a `Budget` gap (Wave F, F2 re-check).
+pub const MAX_WRAPPER_HOPS: usize = 32;
+
+/// Resolves the wrapper chain of one simple command's words (program
+/// first).
+pub fn resolve(words: &[WordView]) -> Resolution {
+    let mut hops = Vec::new();
+    let mut index = 0;
+    let mut rtk_depth = 0usize;
+    // Every step consumes at least one word, so the chain is bounded.
+    loop {
+        let Some(word) = words.get(index) else {
+            return finish(hops, Payload::NoExecution);
+        };
+        if !word.literal {
+            return finish(hops, Payload::Program(index));
+        }
+        let Some(spec) = lookup(word.value) else {
+            return finish(hops, Payload::Program(index));
+        };
+        if spec.rule == Rule::Rtk {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH {
+                return finish(
+                    hops,
+                    Payload::Incomplete {
+                        at: index,
+                        kind: GapKind::IncompleteWrapper,
+                    },
+                );
+            }
+            match rtk_action(words, index) {
+                RtkAction::Opaque => return finish(hops, Payload::Program(index)),
+                RtkAction::Incomplete(at) => {
+                    return finish(
+                        hops,
+                        Payload::Incomplete {
+                            at,
+                            kind: GapKind::IncompleteWrapper,
+                        },
+                    );
+                }
+                RtkAction::Carrier { .. }
+                | RtkAction::Joined { .. }
+                | RtkAction::Run { .. }
+                | RtkAction::Program { .. } => rtk_depth += 1,
+            }
+        }
+        hops.push(Hop {
+            index,
+            wrapper: spec.name,
+            kind: spec.kind,
+        });
+        match step(spec, words, index) {
+            Step::Next(next) if next > index => index = next,
+            Step::Next(_) => {
+                return finish(
+                    hops,
+                    Payload::Incomplete {
+                        at: index,
+                        kind: GapKind::IncompleteWrapper,
+                    },
+                );
+            }
+            Step::Done(payload, more) => {
+                return Resolution {
+                    hops,
+                    payload,
+                    more,
+                };
+            }
+        }
+    }
+}
+
+fn finish(hops: Vec<Hop>, payload: Payload) -> Resolution {
+    Resolution {
+        hops,
+        payload,
+        more: Vec::new(),
+    }
+}
+
+enum Step {
+    /// The command continues at this word (which may be another wrapper).
+    Next(usize),
+    Done(Payload, Vec<Payload>),
+}
+
+fn done(payload: Payload) -> Step {
+    Step::Done(payload, Vec::new())
+}
+
+fn incomplete(at: usize) -> Step {
+    done(Payload::Incomplete {
+        at,
+        kind: GapKind::IncompleteWrapper,
+    })
+}
+
+/// Options seen while scanning, normalized to their short or long name.
+struct Scan {
+    next: usize,
+    seen: Vec<String>,
+}
+
+/// Scans options and `positionals` operands starting at `start`. Returns the
+/// first command word, or a terminal payload.
+fn scan(
+    spec: &WrapperSpec,
+    words: &[WordView],
+    start: usize,
+    positionals: usize,
+    assignments: bool,
+    numeric_flags: bool,
+) -> Result<Scan, Step> {
+    let mut seen = Vec::new();
+    let mut index = start;
+    let mut remaining = positionals;
+    let mut options = true;
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            return Err(incomplete(index));
+        }
+        let value = word.value;
+        if options && value == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        let looks_like_option = options
+            && value.len() > 1
+            && (value.starts_with('-') || (spec.kind == HopKind::Shell && value.starts_with('+')));
+        if looks_like_option {
+            if spec.informational.contains(&value) {
+                return Err(done(Payload::NoExecution));
+            }
+            if numeric_flags && value[1..].bytes().all(|byte| byte.is_ascii_digit()) {
+                seen.push(value.to_string());
+                index += 1;
+                continue;
+            }
+            if spec.value_options.contains(&value) {
+                if index + 1 >= words.len() || !words[index + 1].literal {
+                    return Err(incomplete(index + 1));
+                }
+                seen.push(value.to_string());
+                index += 2;
+                continue;
+            }
+            if spec.flag_options.contains(&value) {
+                seen.push(value.to_string());
+                index += 1;
+                continue;
+            }
+            if let Some((name, _)) = value.split_once('=')
+                && name.starts_with("--")
+            {
+                if spec.informational.contains(&name) {
+                    return Err(done(Payload::NoExecution));
+                }
+                if spec.value_options.contains(&name) || spec.flag_options.contains(&name) {
+                    seen.push(name.to_string());
+                    index += 1;
+                    continue;
+                }
+                return Err(incomplete(index));
+            }
+            if !value.starts_with("--") {
+                // Combined short options: `-it`, `-c3`, `-lc`.
+                let prefix = &value[..1];
+                let mut consumed_next = false;
+                let mut ok = true;
+                for (offset, flag) in value[1..].char_indices() {
+                    let option = format!("{prefix}{flag}");
+                    if spec.informational.contains(&option.as_str()) {
+                        return Err(done(Payload::NoExecution));
+                    }
+                    if spec.value_options.contains(&option.as_str()) {
+                        seen.push(option);
+                        let rest = &value[1 + offset + flag.len_utf8()..];
+                        if rest.is_empty() {
+                            if index + 1 >= words.len() || !words[index + 1].literal {
+                                return Err(incomplete(index + 1));
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    if spec.flag_options.contains(&option.as_str()) {
+                        seen.push(option);
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if !ok {
+                    return Err(incomplete(index));
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            return Err(incomplete(index));
+        }
+        if assignments && is_assignment(value) {
+            index += 1;
+            continue;
+        }
+        if remaining > 0 {
+            remaining -= 1;
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    if remaining > 0 {
+        return Err(incomplete(index));
+    }
+    Ok(Scan { next: index, seen })
+}
+
+fn is_assignment(value: &str) -> bool {
+    value.split_once('=').is_some_and(|(name, _)| {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some('_' | 'a'..='z' | 'A'..='Z'))
+            && chars.all(|ch| matches!(ch, '_' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
+    })
+}
+
+fn saw(scan: &Scan, names: &[&str]) -> bool {
+    scan.seen.iter().any(|seen| names.contains(&seen.as_str()))
+}
+
+/// The argv after options: the next command, or no execution.
+fn argv(scan: &Scan, words: &[WordView]) -> Step {
+    if scan.next < words.len() {
+        Step::Next(scan.next)
+    } else {
+        done(Payload::NoExecution)
+    }
+}
+
+fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
+    let start = at + 1;
+    let argument = |name: &str| ExecContext::ArgumentCommand(name.to_string());
+    match spec.rule {
+        Rule::Rtk => match rtk_action(words, at) {
+            RtkAction::Opaque => incomplete(at),
+            RtkAction::Incomplete(index) => incomplete(index),
+            RtkAction::Carrier { command } => Step::Next(command),
+            RtkAction::Joined { command } => done(Payload::CommandString {
+                index: command,
+                joined: true,
+                context: ExecContext::ShellCString,
+            }),
+            RtkAction::Program { program } => Step::Next(program),
+            RtkAction::Run { string, .. } => match words.get(string) {
+                Some(_) => done(Payload::CommandString {
+                    index: string,
+                    joined: false,
+                    context: ExecContext::ShellCString,
+                }),
+                None => done(Payload::Incomplete {
+                    at: string,
+                    kind: GapKind::UnresolvedCommandString,
+                }),
+            },
+        },
+        Rule::Argv { positionals } => match scan(spec, words, start, positionals, false, false) {
+            Ok(scan) => argv(&scan, words),
+            Err(step) => step,
+        },
+        Rule::Nice => match scan(spec, words, start, 0, false, true) {
+            Ok(scan) => argv(&scan, words),
+            Err(step) => step,
+        },
+        Rule::Xargs => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) => argv(&scan, words),
+            Err(step) => step,
+        },
+        Rule::Env => {
+            for (index, word) in words.iter().enumerate().skip(start) {
+                let value = word.value;
+                let attached = if value.starts_with("--split-string=") {
+                    Some("--split-string=".len())
+                } else if value.starts_with("-S") && value.len() > 2 {
+                    Some(2)
+                } else {
+                    None
+                };
+                if attached.is_some() || matches!(value, "-S" | "--split-string") {
+                    if !word.literal {
+                        return incomplete(index);
+                    }
+                    return match attached {
+                        Some(offset) => done(Payload::SplitArgv { index, offset }),
+                        None => match words.get(index + 1) {
+                            Some(payload) if payload.literal => done(Payload::SplitArgv {
+                                index: index + 1,
+                                offset: 0,
+                            }),
+                            _ => incomplete(index),
+                        },
+                    };
+                }
+                if !word.literal || value == "--" || !value.starts_with('-') {
+                    break;
+                }
+            }
+            match scan(spec, words, start, 0, true, false) {
+                Ok(scan) => argv(&scan, words),
+                Err(step) => step,
+            }
+        }
+        // `sudo VAR=value PROGRAM` sets the variable and runs PROGRAM
+        // (Wave F blind review, MAJOR 1).
+        Rule::Sudo => match scan(spec, words, start, 0, true, false) {
+            Ok(scan) => {
+                if saw(&scan, &["-s", "-i", "--shell", "--login"]) {
+                    if scan.next < words.len() {
+                        done(Payload::CommandString {
+                            index: scan.next,
+                            joined: true,
+                            context: ExecContext::ShellCString,
+                        })
+                    } else {
+                        done(Payload::StdinScript)
+                    }
+                } else {
+                    argv(&scan, words)
+                }
+            }
+            Err(step) => step,
+        },
+        Rule::Exec => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) => argv(&scan, words),
+            Err(step) => step,
+        },
+        Rule::Command => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) => argv(&scan, words),
+            Err(step) => step,
+        },
+        Rule::Watch => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) if scan.next >= words.len() => done(Payload::NoExecution),
+            Ok(scan) if saw(&scan, &["-x", "--exec"]) => Step::Next(scan.next),
+            Ok(scan) => done(Payload::CommandString {
+                index: scan.next,
+                joined: true,
+                context: argument("watch"),
+            }),
+            Err(step) => step,
+        },
+        Rule::Find => {
+            let mut payloads = Vec::new();
+            let mut index = start;
+            while index < words.len() {
+                let word = words[index];
+                if word.literal && matches!(word.value, "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let command = index + 1;
+                    let Some(offset) = words[command.min(words.len())..]
+                        .iter()
+                        .position(|word| word.literal && matches!(word.value, ";" | "+"))
+                    else {
+                        payloads.push(Payload::Incomplete {
+                            at: index,
+                            kind: GapKind::IncompleteWrapper,
+                        });
+                        break;
+                    };
+                    let terminator = command + offset;
+                    if terminator == command {
+                        payloads.push(Payload::Incomplete {
+                            at: index,
+                            kind: GapKind::IncompleteWrapper,
+                        });
+                    } else {
+                        payloads.push(Payload::ExecUntil {
+                            start: command,
+                            terminator,
+                        });
+                    }
+                    index = terminator + 1;
+                    continue;
+                }
+                index += 1;
+            }
+            let mut payloads = payloads.into_iter();
+            match payloads.next() {
+                Some(first) => Step::Done(first, payloads.collect()),
+                None => done(Payload::NoExecution),
+            }
+        }
+        Rule::Trap => {
+            let mut index = start;
+            if let Some(word) = words.get(index) {
+                if word.literal && spec.informational.contains(&word.value) {
+                    return done(Payload::NoExecution);
+                }
+                if word.literal && word.value == "--" {
+                    index += 1;
+                }
+            }
+            match words.get(index) {
+                None => done(Payload::NoExecution),
+                Some(word) if word.literal && (word.value.is_empty() || word.value == "-") => {
+                    done(Payload::NoExecution)
+                }
+                Some(_) => done(Payload::CommandString {
+                    index,
+                    joined: false,
+                    context: argument("trap"),
+                }),
+            }
+        }
+        Rule::Eval => {
+            if start < words.len() {
+                done(Payload::CommandString {
+                    index: start,
+                    joined: true,
+                    context: argument("eval"),
+                })
+            } else {
+                done(Payload::NoExecution)
+            }
+        }
+        Rule::Source => {
+            if start < words.len() {
+                done(Payload::ScriptFile(start))
+            } else {
+                incomplete(start)
+            }
+        }
+        Rule::Shell => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) => {
+                let command_string = saw(&scan, &["-c"]);
+                let stdin = saw(&scan, &["-s"]);
+                match words.get(scan.next) {
+                    Some(_) if command_string => done(Payload::CommandString {
+                        index: scan.next,
+                        joined: false,
+                        context: ExecContext::ShellCString,
+                    }),
+                    None if command_string => done(Payload::Incomplete {
+                        at: scan.next,
+                        kind: GapKind::UnresolvedCommandString,
+                    }),
+                    Some(word) if !(stdin || word.literal && word.value == "-") => {
+                        done(Payload::ScriptFile(scan.next))
+                    }
+                    _ => done(Payload::StdinScript),
+                }
+            }
+            Err(step) => step,
+        },
+        Rule::ForeignShell => {
+            if let Some(word) = words.get(start)
+                && word.literal
+                && spec.informational.contains(&word.value)
+            {
+                return done(Payload::NoExecution);
+            }
+            incomplete(at)
+        }
+        Rule::SuLike => {
+            // Only `-c STRING` is resolved; any other form is incomplete.
+            let mut index = start;
+            while let Some(word) = words.get(index) {
+                if !word.literal {
+                    return incomplete(index);
+                }
+                let value = word.value;
+                if spec.informational.contains(&value) {
+                    return done(Payload::NoExecution);
+                }
+                if matches!(value, "-c" | "--command") {
+                    return if index + 1 < words.len() {
+                        done(Payload::CommandString {
+                            index: index + 1,
+                            joined: false,
+                            context: ExecContext::ShellCString,
+                        })
+                    } else {
+                        incomplete(index + 1)
+                    };
+                }
+                if spec.value_options.contains(&value) {
+                    index += 2;
+                    continue;
+                }
+                if value.starts_with('-') && value != "-" && !spec.flag_options.contains(&value) {
+                    // Unknown options, including `--command=STRING`.
+                    return incomplete(index);
+                }
+                index += 1;
+            }
+            incomplete(at)
+        }
+        Rule::Runuser => {
+            let uses_user = words[start.min(words.len())..]
+                .iter()
+                .take_while(|word| word.literal && word.value != "--")
+                .any(|word| matches!(word.value, "-u" | "--user"));
+            if uses_user {
+                match scan(spec, words, start, 0, false, false) {
+                    Ok(scan) => argv(&scan, words),
+                    Err(step) => step,
+                }
+            } else {
+                step(
+                    &WrapperSpec {
+                        rule: Rule::SuLike,
+                        ..*spec
+                    },
+                    words,
+                    at,
+                )
+            }
+        }
+        Rule::Flock => match scan(spec, words, start, 1, false, false) {
+            Ok(scan) => {
+                if let Some(position) = command_option_index(words, start, scan.next) {
+                    return done(Payload::CommandString {
+                        index: position,
+                        joined: false,
+                        context: argument("flock"),
+                    });
+                }
+                argv(&scan, words)
+            }
+            Err(step) => step,
+        },
+        Rule::Script => match scan(spec, words, start, 0, false, false) {
+            Ok(scan) => {
+                if let Some(position) = command_option_index(words, start, scan.next) {
+                    return done(Payload::CommandString {
+                        index: position,
+                        joined: false,
+                        context: argument("script"),
+                    });
+                }
+                done(Payload::StdinScript)
+            }
+            Err(step) => step,
+        },
+        Rule::Ssh => match scan(spec, words, start, 1, false, false) {
+            Ok(scan) if scan.next < words.len() => done(Payload::Remote {
+                wrapper: spec.name,
+                index: scan.next,
+            }),
+            Ok(_) => done(Payload::NoExecution),
+            Err(step) => step,
+        },
+        Rule::Container => {
+            let Some(subcommand) = words.get(start) else {
+                return done(Payload::NoExecution);
+            };
+            if !subcommand.literal {
+                return incomplete(start);
+            }
+            if spec.informational.contains(&subcommand.value) {
+                return done(Payload::NoExecution);
+            }
+            match subcommand.value {
+                "exec" | "run" => {
+                    let entrypoint = words[start..]
+                        .iter()
+                        .any(|word| word.literal && word.value.starts_with("--entrypoint"));
+                    if entrypoint {
+                        return incomplete(start);
+                    }
+                    match scan(spec, words, start + 1, 1, false, false) {
+                        Ok(scan) if scan.next < words.len() => done(Payload::Remote {
+                            wrapper: spec.name,
+                            index: scan.next,
+                        }),
+                        Ok(_) => done(Payload::NoExecution),
+                        Err(step) => step,
+                    }
+                }
+                value if value.starts_with('-') => incomplete(start),
+                _ => done(Payload::NoExecution),
+            }
+        }
+        Rule::Kubectl => {
+            let mut index = start;
+            // Global options before the subcommand.
+            while let Some(word) = words.get(index) {
+                if !word.literal {
+                    return incomplete(index);
+                }
+                if word.value.starts_with('-') && word.value != "--" {
+                    if spec.informational.contains(&word.value) {
+                        return done(Payload::NoExecution);
+                    }
+                    if spec.value_options.contains(&word.value) {
+                        if index + 1 >= words.len() {
+                            return incomplete(index + 1);
+                        }
+                        index += 2;
+                    } else if spec.flag_options.contains(&word.value) {
+                        index += 1;
+                    } else {
+                        return incomplete(index);
+                    }
+                    continue;
+                }
+                break;
+            }
+            match words.get(index).map(|word| word.value) {
+                None => done(Payload::NoExecution),
+                Some("exec") => {
+                    let Some(separator) = words[index..]
+                        .iter()
+                        .position(|word| word.literal && word.value == "--")
+                    else {
+                        return incomplete(index);
+                    };
+                    let command = index + separator + 1;
+                    if command < words.len() {
+                        done(Payload::Remote {
+                            wrapper: spec.name,
+                            index: command,
+                        })
+                    } else {
+                        incomplete(command)
+                    }
+                }
+                Some("run" | "debug" | "attach") => incomplete(index),
+                Some(_) => done(Payload::NoExecution),
+            }
+        }
+        Rule::Lxc => match words.get(start).map(|word| (word.literal, word.value)) {
+            None => done(Payload::NoExecution),
+            Some((true, "exec")) => {
+                let Some(separator) = words[start..]
+                    .iter()
+                    .position(|word| word.literal && word.value == "--")
+                else {
+                    return incomplete(start);
+                };
+                let command = start + separator + 1;
+                if command < words.len() {
+                    done(Payload::Remote {
+                        wrapper: spec.name,
+                        index: command,
+                    })
+                } else {
+                    incomplete(command)
+                }
+            }
+            Some((true, value)) if spec.informational.contains(&value) => {
+                done(Payload::NoExecution)
+            }
+            Some((true, value)) if !value.starts_with('-') => done(Payload::NoExecution),
+            Some(_) => incomplete(start),
+        },
+        Rule::Busybox => match words.get(start) {
+            None => done(Payload::NoExecution),
+            Some(word) if word.literal && spec.informational.contains(&word.value) => {
+                done(Payload::NoExecution)
+            }
+            Some(word) if word.literal && word.value.starts_with('-') => incomplete(start),
+            Some(_) => Step::Next(start),
+        },
+        Rule::Toybox => match words.get(start) {
+            None => done(Payload::NoExecution),
+            Some(word) if word.literal && spec.informational.contains(&word.value) => {
+                done(Payload::NoExecution)
+            }
+            // Dispatcher options are terminal, not prefixes to skip. An
+            // applet is a bare name, not an arbitrary executable path; a
+            // dynamic name likewise cannot establish which applet runs.
+            Some(word)
+                if word.literal
+                    && !word.value.is_empty()
+                    && !word.value.starts_with('-')
+                    && !word.value.contains('/')
+                    && !word.value.chars().any(char::is_whitespace) =>
+            {
+                Step::Next(start)
+            }
+            Some(_) => incomplete(start),
+        },
+        Rule::Gdb => match words.get(start) {
+            Some(word) if word.literal && word.value == "--args" => {
+                if start + 1 < words.len() {
+                    Step::Next(start + 1)
+                } else {
+                    incomplete(start + 1)
+                }
+            }
+            Some(word) if word.literal && spec.informational.contains(&word.value) => {
+                done(Payload::NoExecution)
+            }
+            None => done(Payload::NoExecution),
+            Some(_) => incomplete(start),
+        },
+        Rule::Interpreter => done(Payload::InterpreterSource),
+        Rule::Informational | Rule::NoExecution => done(Payload::NoExecution),
+        Rule::Repeat => {
+            // exactly one count word, whatever
+            // it is (`repeat $n`), then an optional `do` or `{`.
+            let mut next = start + 1;
+            if words
+                .get(next)
+                .is_some_and(|word| word.literal && matches!(word.value, "do" | "{"))
+            {
+                next += 1;
+            }
+            // No program after the count (`repeat 1 do` before a newline
+            // body, a bare `repeat 3`): not modelled.
+            if next < words.len() {
+                Step::Next(next)
+            } else {
+                incomplete(at)
+            }
+        }
+        Rule::Uncertain => {
+            if let Some(word) = words.get(start)
+                && word.literal
+                && spec.informational.contains(&word.value)
+            {
+                return done(Payload::NoExecution);
+            }
+            if start >= words.len() {
+                return done(Payload::NoExecution);
+            }
+            incomplete(at)
+        }
+    }
+}
+
+/// The word after a `-c`/`--command` option between `start` and `end`.
+fn command_option_index(words: &[WordView], start: usize, end: usize) -> Option<usize> {
+    let end = end.min(words.len());
+    (start..end)
+        .find(|index| words[*index].literal && matches!(words[*index].value, "-c" | "--command"))
+        .map(|index| index + 1)
+        .filter(|index| *index < words.len())
+}

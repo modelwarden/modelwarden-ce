@@ -1,0 +1,32 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "I will query the filesystem."
+          },
+          {
+            "functionCall": {
+              "name": "list_directory",
+              "args": {
+                "path": "."
+              }
+            }
+          },
+          {
+            "functionCall": {
+              "id": "gemini-native-2",
+              "name": "list_directory",
+              "args": {
+                "path": "crates"
+              }
+            }
+          }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ]
+}

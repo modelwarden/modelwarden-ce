@@ -1,0 +1,16 @@
+cd /path/to/modelwarden && bash -c '
+set -e
+FILES="$(awk "{print \$2}" /var/tmp/release-check/final-sha256.txt) modelwarden/docs/threat-model.md modelwarden/crates/proxy/tests/audit_crosscheck_fixture.rs"
+echo "paths: $(echo $FILES | wc -w)"
+touch $FILES
+NEW=""
+for f in $FILES; do git ls-files --error-unmatch "$f" >/dev/null 2>&1 || NEW="$NEW $f"; done
+echo "new files:$NEW"
+E=docs/evidence/audit-crosscheck-20261014
+git add -N $NEW
+git diff --no-renames -- $FILES > $E/crosscheck.patch
+git reset -q -- $NEW
+test -z "$(git diff --cached --name-only)"
+echo "patch files: $(grep -c "^diff --git" $E/crosscheck.patch)"; sha256sum $E/crosscheck.patch | cut -c1-16
+git apply --check -R $E/crosscheck.patch && echo reverse-ok
+'

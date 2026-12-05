@@ -1,0 +1,35 @@
+P=(modelwarden/crates/core/src/heuristic.rs modelwarden/crates/core/src/python_hazards.rs modelwarden/crates/core/src/wrapper_tools.rs modelwarden/crates/core/tests/heuristic_fp_chmod_loop_test.rs modelwarden/crates/core/tests/heuristic_fp_i1_test.rs modelwarden/crates/core/tests/heuristic_fp_i2_chmod_test.rs modelwarden/crates/core/tests/heuristic_fp_i4_test.rs modelwarden/crates/core/tests/heuristic_fp_positive_test.rs modelwarden/crates/core/tests/fixtures/fp_interim docs/evidence/fp-interim); git add -- $P && git commit -q -F - -- $P <<'EOF'
+fix(heuristics): interim false-positive fixes I1, I2, I4 and bare chmod
+
+Implemented narrow scoping clear-cases for known false positives.
+
+Clearances, each a narrow proof that otherwise keeps the old verdict:
+- I1 (dd1): the legacy token scanner keeps each token's source spelling, so
+  a quoted '(…)' or "(…)" is data, never a subshell. (…), $(…), "$(…)",
+  bash -c '(…)' and eval '(…)' are still scanned.
+- I2 (ssh2/ssh3): ssh_key_read is skipped only when every match lies in a
+  quoted heredoc body that cat writes to a file, the parse is complete,
+  nothing is executed or sourced, and only cat/cp/diff/grep/rm/tail/cut run.
+  The exact ssh1 shape (a script written, then run) stays blocked.
+- I4 (8689354a, ff001953): the escaped-rm rule needs a real execution
+  candidate. Its ingredients split across separate harmless scopes, or
+  "alarm"-like words in a written quoted body, no longer combine into a
+  phantom rm -rf /. Any gap, script, unknown program, nested heredoc or
+  non-stdin interpreter keeps the Block.
+- Bare chmod (a8902c04): chmod with no operands cannot set a bit. Python
+  on stdin is allowed beside it only as a bounded text edit
+  (python_is_bounded_text_edit).
+
+New detections for inherited misses, found by the positive controls:
+- find …/.ssh -name X -exec cat {}, and ssh HOST cat <private key>.
+  Narrowed to id_* private keys; authorized_keys and .pub are
+  routine admin reads.
+- dd output targets split by quotes; a written script run by sh.
+- Numeric chmod literal loops.
+
+Exemptions apply only to the unchanged built-in rows, so custom rows are
+untouched. Focused: 44/44 in the five heuristic_fp_* targets.
+
+Signed-off-by: Maintainer <dev@example.com>
+EOF
+git log --oneline -1; git status --porcelain | head -3

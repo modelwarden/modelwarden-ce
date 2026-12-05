@@ -1,0 +1,469 @@
+//! SSE (Server-Sent Events) framing utilities.
+//!
+//! Extracted from `streaming.rs` during module refactoring — parses raw SSE
+//! byte streams into events and drains complete frames from a buffer.
+
+#[derive(Debug)]
+pub(crate) struct SseEvent {
+    pub(crate) event: Option<String>,
+    pub(crate) data: String,
+}
+
+/// Parse a single raw SSE byte slice into an `SseEvent`.
+///
+/// Returns `None` when there is no data line, which makes the event a no-op.
+pub(crate) fn parse_sse(raw_event: &[u8]) -> Option<SseEvent> {
+    let text = std::str::from_utf8(raw_event).ok()?;
+    let mut event = None;
+    let mut data_lines = Vec::new();
+
+    for line in sse_lines(text) {
+        if let Some(rest) = line.strip_prefix("event:") {
+            event = Some(strip_one_space(rest).to_owned());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(strip_one_space(rest).to_owned());
+        }
+    }
+
+    if data_lines.is_empty() {
+        return None;
+    }
+
+    Some(SseEvent {
+        event,
+        data: data_lines.join("\n"),
+    })
+}
+
+fn strip_one_space(value: &str) -> &str {
+    value.strip_prefix(' ').unwrap_or(value)
+}
+
+/// The lines of SSE text: CRLF, LF and a lone CR each end a line (SSE
+/// specification), as `str::lines` does for the first two only. Every reader of
+/// an event's lines goes through this: a reader that misses the lone CR reads a
+/// whole event as one line and passes its `data:` on unread.
+/// Like `str::lines`, a final terminator yields no empty last line.
+pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(at) = rest.find(['\r', '\n']) else {
+            return Some(std::mem::take(&mut rest));
+        };
+        let line = &rest[..at];
+        let width = if rest[at..].starts_with("\r\n") { 2 } else { 1 };
+        rest = &rest[at + width..];
+        Some(line)
+    })
+}
+
+/// Drain all complete SSE events from `buffer`, leaving any trailing
+/// incomplete event data in place for the next call.
+pub(crate) fn drain_complete_sse_events(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut events = Vec::new();
+
+    while let Some(event) = drain_next_complete_sse_event(buffer) {
+        events.push(event);
+    }
+
+    events
+}
+
+/// Drain one complete SSE event from `buffer`, leaving all later events and
+/// any trailing incomplete event in place. Streaming callers can use this to
+/// avoid retaining every event from a large transport chunk at once.
+pub(crate) fn drain_next_complete_sse_event(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let (end, delimiter_len) = next_sse_delimiter(buffer, Input::Live)?;
+    Some(buffer.drain(..end + delimiter_len).collect())
+}
+
+/// Return the byte bounds of the next complete event at or after `start`.
+///
+/// Streaming callers that need to process many events incrementally can use
+/// these bounds to copy one frame at a time and advance a cursor, compacting
+/// the backing buffer only occasionally.  That avoids repeatedly draining the
+/// front of a large `Vec`, which otherwise turns a burst of frames into an
+/// O(n²) sequence of memmoves.
+pub(crate) fn next_complete_sse_event_bounds(
+    buffer: &[u8],
+    start: usize,
+) -> Option<(usize, usize)> {
+    event_bounds(buffer, start, Input::Live)
+}
+
+/// [`next_complete_sse_event_bounds`] for closed input: an event already cut
+/// out by the framer, or a body whose end is the stream's end. A CR as the last
+/// byte ends its line there, because no byte can follow it; on live input it
+/// waits, so re-framing an already cut `\r\r`, `\n\r` or `\r\n\r` event with
+/// the live form finds no event at all.
+pub(crate) fn next_closed_sse_event_bounds(buffer: &[u8], start: usize) -> Option<(usize, usize)> {
+    event_bounds(buffer, start, Input::Closed)
+}
+
+/// Whether `raw_event` is exactly one complete event, read as closed input.
+pub(crate) fn is_one_complete_sse_event(raw_event: &[u8]) -> bool {
+    next_closed_sse_event_bounds(raw_event, 0)
+        .is_some_and(|(start, end)| start == 0 && end == raw_event.len())
+}
+
+/// Every complete event of a closed input, in order; a final unterminated
+/// fragment is left out.
+pub(crate) fn closed_sse_events(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let (start, end) = next_closed_sse_event_bounds(buffer, offset)?;
+        offset = end;
+        Some(&buffer[start..end])
+    })
+}
+
+/// For a consumer that frames one byte at a time: the end of the event in
+/// `buffer`, given that it held no complete event before its last byte was
+/// pushed. By the live rule of [`next_complete_sse_event_bounds`], only the last
+/// six bytes can hold the blank line that byte completed (a blank line is at
+/// most four bytes, and a final lone CR is decided by the byte after it). When
+/// that byte decided a lone CR, it is not part of the event: it opens the next
+/// one, so the end is short of the buffer's.
+pub(crate) fn event_end_after_push(buffer: &[u8]) -> Option<usize> {
+    let from = buffer.len().saturating_sub(6);
+    let (start, len) = next_sse_delimiter(&buffer[from..], Input::Live)?;
+    Some(from + start + len)
+}
+
+/// Whether more bytes may still follow the buffer's last one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Live,
+    Closed,
+}
+
+fn event_bounds(buffer: &[u8], start: usize, input: Input) -> Option<(usize, usize)> {
+    if start > buffer.len() {
+        return None;
+    }
+    let (end, delimiter_len) = next_sse_delimiter(&buffer[start..], input)?;
+    let event_end = start.checked_add(end)?.checked_add(delimiter_len)?;
+    Some((start, event_end))
+}
+
+/// A line terminator at `at`: its length, or `None` when `at` holds no
+/// terminator, or holds a CR as the last byte of live input (it may be the
+/// first half of a CRLF, so its length is not known yet).
+fn line_terminator_len(buffer: &[u8], at: usize, input: Input) -> Option<usize> {
+    match buffer.get(at)? {
+        b'\n' => Some(1),
+        b'\r' => match buffer.get(at + 1) {
+            Some(b'\n') => Some(2),
+            Some(_) => Some(1),
+            None if input == Input::Closed => Some(1),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first blank line: an event ends where a line terminator (CRLF, LF or a
+/// lone CR, as the SSE specification defines them) is followed by another.
+/// Returns the first terminator's index and the length of both. Clients parse
+/// every one of these forms, so a form missed here would let a tool call reach
+/// the client inside a frame read as unparsed passthrough.
+///
+/// A CR as the last byte of live input waits for the next one, so an event's
+/// end never depends on where the transport split the stream. One pass over the
+/// bytes: separate searches per delimiter form would rescan the whole tail for
+/// every event in a burst.
+fn next_sse_delimiter(buffer: &[u8], input: Input) -> Option<(usize, usize)> {
+    let mut index = 0;
+    while index < buffer.len() {
+        if !matches!(buffer[index], b'\n' | b'\r') {
+            index += 1;
+            continue;
+        }
+        let first = line_terminator_len(buffer, index, input)?;
+        let next = index + first;
+        if next == buffer.len() {
+            return None;
+        }
+        if matches!(buffer[next], b'\n' | b'\r') {
+            let second = line_terminator_len(buffer, next, input)?;
+            return Some((index, first + second));
+        }
+        index = next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_complete_sse_event_bounds;
+
+    #[test]
+    fn complete_event_bounds_wait_for_fragmented_delimiter() {
+        let mut buffer = b"data: one\n".to_vec();
+        assert!(next_complete_sse_event_bounds(&buffer, 0).is_none());
+
+        buffer.extend_from_slice(b"\ndata: two\n\n");
+        let (first_start, first_end) = next_complete_sse_event_bounds(&buffer, 0).unwrap();
+        assert_eq!(&buffer[first_start..first_end], b"data: one\n\n");
+        let (second_start, second_end) =
+            next_complete_sse_event_bounds(&buffer, first_end).unwrap();
+        assert_eq!(&buffer[second_start..second_end], b"data: two\n\n");
+    }
+
+    #[test]
+    fn output_leakage_native_limits_shared_sse_delimiters_keep_first_event() {
+        for (buffer, ends) in [
+            (b"a\n\nb\r\n\r\nc".as_slice(), [3, 8]),
+            (b"a\r\n\r\nb\n\nc".as_slice(), [5, 8]),
+            (b"a\r\n\r\n\n\nc".as_slice(), [5, 7]),
+        ] {
+            assert_eq!(
+                next_complete_sse_event_bounds(buffer, 0),
+                Some((0, ends[0]))
+            );
+            assert_eq!(
+                next_complete_sse_event_bounds(buffer, ends[0]),
+                Some((ends[0], ends[1]))
+            );
+            assert_eq!(next_complete_sse_event_bounds(buffer, ends[1]), None);
+        }
+        for incomplete in [b"".as_slice(), b"a\n", b"a\r\n\r"] {
+            assert_eq!(next_complete_sse_event_bounds(incomplete, 0), None);
+        }
+    }
+
+    /// Every blank-line form the SSE specification gives an event's end: a line
+    /// terminator (CRLF, LF or a lone CR) followed by another, in any mix.
+    #[test]
+    fn every_blank_line_form_ends_an_event_and_a_trailing_cr_waits() {
+        for (delimiter, end) in [
+            ("\n\n", 3),
+            ("\r\r", 3),
+            ("\r\n\r\n", 5),
+            ("\n\r\n", 4),
+            ("\r\n\n", 4),
+            ("\n\r", 3),
+            ("\r\n\r", 4),
+            ("\r\r\n", 4),
+        ] {
+            let buffer = format!("a{delimiter}b");
+            assert_eq!(
+                next_complete_sse_event_bounds(buffer.as_bytes(), 0),
+                Some((0, end)),
+                "{delimiter:?}"
+            );
+            // Cut right after the delimiter: a trailing CR may be half a CRLF on live
+            // input, and ends its line on closed input (an event already cut out).
+            let cut = &buffer.as_bytes()[..end];
+            let expected = (!delimiter.ends_with('\r')).then_some((0, end));
+            assert_eq!(
+                next_complete_sse_event_bounds(cut, 0),
+                expected,
+                "{delimiter:?} at the end of the buffer"
+            );
+            assert_eq!(
+                super::next_closed_sse_event_bounds(cut, 0),
+                Some((0, end)),
+                "{delimiter:?} at the end of closed input"
+            );
+            assert!(super::is_one_complete_sse_event(cut), "{delimiter:?}");
+        }
+        for incomplete in [b"a\r".as_slice(), b"a\rb\r", b"a\nb\r\n", b"a\r\n"] {
+            assert_eq!(super::next_closed_sse_event_bounds(incomplete, 0), None);
+        }
+        for incomplete in [b"a\r".as_slice(), b"a\rb\r", b"a\nb\r\n"] {
+            assert_eq!(next_complete_sse_event_bounds(incomplete, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_lone_cr_ends_a_line_inside_an_event() {
+        let event = super::parse_sse(b"event: x\rdata: one\rdata: two\r\n\r\n").unwrap();
+        assert_eq!(event.event.as_deref(), Some("x"));
+        assert_eq!(event.data, "one\ntwo");
+        let lines: Vec<&str> = super::sse_lines("a\r\nb\nc\rd\r\r\ne\r").collect();
+        assert_eq!(lines, ["a", "b", "c", "d", "", "e"]);
+        assert_eq!(super::sse_lines("").count(), 0);
+    }
+
+    /// `str::lines` on the text with every lone CR made an LF: the reference
+    /// model for [`super::sse_lines`].
+    fn reference_lines(text: &str) -> Vec<String> {
+        let mut lf = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            lf.push(if c == '\r' && chars.peek() != Some(&'\n') {
+                '\n'
+            } else {
+                c
+            });
+        }
+        lf.lines().map(str::to_owned).collect()
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Frames as a streaming consumer cuts them: append each chunk, take every
+    /// complete event from a cursor, compact. Returns the frames and what is left.
+    fn frames_by_chunks(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let mut buffer = Vec::new();
+        let mut frames = Vec::new();
+        for chunk in chunks {
+            buffer.extend_from_slice(chunk);
+            let mut cursor = 0;
+            while let Some((start, end)) = next_complete_sse_event_bounds(&buffer, cursor) {
+                assert!(start == cursor && end > start && end <= buffer.len());
+                frames.push(buffer[start..end].to_vec());
+                cursor = end;
+            }
+            buffer.drain(..cursor);
+        }
+        (frames, buffer)
+    }
+
+    /// Seeded (`MW_SWEEP_SEED`, `MW_SWEEP_CASES`): where the transport splits a
+    /// stream never moves an event's end. Streams of lines with every
+    /// terminator, blank lines of every form, bytes of multi-byte UTF-8 and
+    /// stray separators, cut into random chunks (one byte included), give the
+    /// frames the whole stream gives; the frames and the remainder are the
+    /// input; every frame but the remainder ends in a blank line, and none holds
+    /// one before its end.
+    #[test]
+    fn sweep_frames_do_not_depend_on_where_the_transport_splits() {
+        const PIECES: [&[u8]; 14] = [
+            b"data: x",
+            b"event: e",
+            b": c",
+            b"data:",
+            "é漢😀".as_bytes(),
+            b"\n",
+            b"\r",
+            b"\r\n",
+            b"\n\n",
+            b"\r\r",
+            b"\r\n\r\n",
+            b"\n\r\n",
+            b"\r\n\r",
+            b"id: 7",
+        ];
+        let setting = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let seed = setting("MW_SWEEP_SEED", 26391);
+        let cases = setting("MW_SWEEP_CASES", 3000);
+        let mut rng = SplitMix64(seed);
+        let mut split_framed = 0;
+        for case in 0..cases {
+            let stream: Vec<u8> = (0..1 + rng.below(12))
+                .flat_map(|_| PIECES[rng.below(PIECES.len())].iter().copied())
+                .collect();
+            let (whole, whole_rest) = frames_by_chunks(&[&stream]);
+            let mut sizes = Vec::new();
+            let mut left = stream.len();
+            while left > 0 {
+                let width = if rng.below(2) == 0 { 2 } else { 8 };
+                let size = (1 + rng.below(width)).min(left);
+                sizes.push(size);
+                left -= size;
+            }
+            let mut at = 0;
+            let chunks: Vec<&[u8]> = sizes
+                .iter()
+                .map(|size| {
+                    at += size;
+                    &stream[at - size..at]
+                })
+                .collect();
+            let (chunked, chunked_rest) = frames_by_chunks(&chunks);
+            let shown = format!(
+                "seed={seed} case={case} stream={:?} sizes={sizes:?}",
+                String::from_utf8_lossy(&stream)
+            );
+            assert_eq!(
+                (&chunked, &chunked_rest),
+                (&whole, &whole_rest),
+                "{shown}: the chunked frames differ"
+            );
+            let joined: Vec<u8> = whole.iter().flatten().chain(&whole_rest).copied().collect();
+            assert_eq!(
+                joined, stream,
+                "{shown}: frames and remainder are not the input"
+            );
+            for frame in &whole {
+                // A frame ending in a lone CR was decided by the byte after it, so the
+                // check reads the frame short of its last byte: no blank line may
+                // complete there.
+                assert!(
+                    matches!(frame.last(), Some(b'\n' | b'\r'))
+                        && super::next_sse_delimiter(&frame[..frame.len() - 1], super::Input::Live)
+                            .is_none(),
+                    "{shown}: a frame holds a blank line before its end: {:?}",
+                    String::from_utf8_lossy(frame)
+                );
+                // A consumer reading a frame already cut out reads it as closed input:
+                // it is exactly one complete event there, whatever its blank line.
+                assert!(
+                    super::is_one_complete_sse_event(frame),
+                    "{shown}: a frame is not one event read as closed input: {:?}",
+                    String::from_utf8_lossy(frame)
+                );
+            }
+            // Closed input: the live frames, then the remainder only when its last CR
+            // was all that kept it from being an event.
+            let closed: Vec<Vec<u8>> = super::closed_sse_events(&stream)
+                .map(<[u8]>::to_vec)
+                .collect();
+            let mut expected = whole.clone();
+            if super::is_one_complete_sse_event(&whole_rest) {
+                expected.push(whole_rest.clone());
+            }
+            assert_eq!(closed, expected, "{shown}: closed input frames differ");
+            // A consumer framing one byte at a time (pass-through stream monitor)
+            // cuts the same frames and keeps the same remainder.
+            let mut by_bytes = Vec::new();
+            let mut pending = Vec::new();
+            for byte in &stream {
+                pending.push(*byte);
+                if let Some(end) = super::event_end_after_push(&pending) {
+                    let rest = pending.split_off(end);
+                    by_bytes.push(std::mem::replace(&mut pending, rest));
+                }
+            }
+            assert_eq!(
+                (&by_bytes, &pending),
+                (&whole, &whole_rest),
+                "{shown}: byte-at-a-time frames differ"
+            );
+            let text = std::str::from_utf8(&stream).expect("the pieces are UTF-8");
+            let lines: Vec<String> = super::sse_lines(text).map(str::to_owned).collect();
+            assert_eq!(lines, reference_lines(text), "{shown}: sse_lines differs");
+            if whole.len() > 1 && sizes.len() > 1 {
+                split_framed += 1;
+            }
+        }
+        assert!(
+            split_framed > cases / 4,
+            "seed={seed}: only {split_framed} cases framed several events across chunks"
+        );
+    }
+}
