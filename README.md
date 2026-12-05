@@ -2,7 +2,7 @@
 
 Coding agents run shell commands, edit config files, and invoke MCP tools faster than anyone can review them. Relying on the model's system prompt or an in-harness confirmation box puts the safety check inside the same process you are trying to constrain.
 
-**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless local safety proxy for Linux and macOS (Apple Silicon and Intel) that sits between your coding CLI and the outside world, inspects every tool call before it executes, and stops destructive commands, credential exfiltration, and config tampering before they land.
+**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel). It does not matter which coding agent you use, which model backend it talks to, or how many agents you run in parallel — one proxy enforces the same inspection, secret redaction, and fail-closed boundary across all of them.
 
 No license key, no telemetry, no web server — just one Rust binary and a local JSON file.
 
@@ -102,9 +102,9 @@ curl -s http://127.0.0.1:3758/health
 
 Point any OpenAI-compatible client at `http://127.0.0.1:3758/v1` with your top-level `api_key`. Config edits hot-reload automatically (listener host, port, and TLS changes require a restart). Other useful entry points: `mw-proxy --init`, `mw-proxy --tui`, `mw-proxy mcp -- <cmd>`, and `mw-proxy --check-allocation "<cmd>"`.
 
-## Connect your coding agent
+## Connect any coding agent (or many at once)
 
-Each host plugin talks to `127.0.0.1:3758` using `client.json` (or `MODELWARDEN_API_KEY`) and fails closed if the proxy is unreachable:
+ModelWarden is harness-agnostic: run one CLI or mix several agents at the same time behind the same `127.0.0.1:3758` proxy. Ready-to-use host plugins ship under `modelwarden/plugins/` and fail closed if the proxy is unreachable:
 
 | Agent | Directory | Setup |
 | --- | --- | --- |
