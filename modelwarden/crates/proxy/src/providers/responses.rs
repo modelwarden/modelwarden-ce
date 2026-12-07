@@ -256,7 +256,7 @@ mod tests {
             parsed.tool_calls[0].arguments,
             Value::String(freeform.into())
         );
-        // S2: Codex's `apply_patch` keeps its text as the first view
+        // S2 (OQ11): Codex's `apply_patch` keeps its text as the first view
         // (the call itself), followed by one view per file.
         assert_eq!(parsed.tool_calls.len(), 3);
         assert_eq!(parsed.tool_calls[1].call_id, "custom_call_2");

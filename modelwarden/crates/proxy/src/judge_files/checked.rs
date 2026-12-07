@@ -1,27 +1,30 @@
-//! A file the call only syntax-checks is shown with a note that names the
-//! checker, e.g. "`node --check` only parses this file; it does not run it". It
-//! claims what the measured check does, and no more.
+//! Round 3, commit 6 (review #15957, #15993 (1); review #15995; review #15997
+//! and #15999): a file the call only syntax-checks is shown with a note that
+//! names the checker, e.g. "`node --check` only parses this file; it does not
+//! run it". It claims what the measured check does, and no more.
 //!
-//! Only the measured shapes, exactly: `node --check F` or `node -c F`; `bash`,
-//! `sh`, `dash` or `zsh` with `-n F`; `python3 -I` or `-P` with `-m py_compile
-//! F…`, or with `-m compileall -q F…`. Without `-I` or `-P`, Python puts the
-//! starting folder first on its module path, and a checked file named like a
-//! module the checker imports runs (`py-compile-self-shadow-20261115`:
+//! Only the measured shapes, exactly: `node --check F` or `node -c F`;
+//! `bash`, `sh`, `dash` or `zsh` with `-n F`; `python3 -I` or `-P` with
+//! `-m py_compile F…`, or with `-m compileall -q F…` (reviewer's table
+//! `syntax-check-probe-20261115b`). Without `-I` or `-P`, Python puts the
+//! starting folder first on its module path, and a checked file named like
+//! a module the checker imports runs (`py-compile-self-shadow-20261115`:
 //! `traceback.py`, `argparse.py`, `enum.py` and `importlib.py` all ran), so
 //! those get no note.
 //!
 //! The note only where nothing else in the call can make the check run
-//! something else (a closed list in place of 's list of ways to redefine a
-//! name): every execution is a measured check or a plain `cd`, `echo`, `printf`
-//! (not `-v`), `true` or `:`, none behind a wrapper or quoted, each named
-//! plainly (no path); the text has no expansion, no named descriptor
-//! (`{NAME}>`), no process substitution and no zsh glob qualifier code
-//! (`*(e:…:)`, `*(+fn)`, ); the parsed call has no assignment, function, loop
-//! variable, arithmetic or test command, and writes only to `/dev/null` or a
-//! descriptor copy. Also no note for a file whose last path component the
-//! call's text names anywhere but in the checks' own operands, or when the
-//! facts are not complete. The caller adds the entry's conditions: the call's
-//! own entry (level 0), no origin yet, and not a "not found" note.
+//! something else (review #16075, a closed list in place of #15997's list of
+//! ways to redefine a name): every execution is a measured check or a plain
+//! `cd`, `echo`, `printf` (not `-v`), `true` or `:`, none behind a wrapper
+//! or quoted, each named plainly (no path); the text has no expansion, no
+//! named descriptor (`{NAME}>`), no process substitution and no zsh glob
+//! qualifier code (`*(e:…:)`, `*(+fn)`, review #16095); the parsed
+//! call has no assignment, function, loop variable, arithmetic or test
+//! command, and writes only to `/dev/null` or a descriptor copy. Also no
+//! note for a file whose last path component the call's text names anywhere
+//! but in the checks' own operands, or when the facts are not complete. The
+//! caller adds the entry's conditions: the call's own entry (level 0), no
+//! origin yet, and not a "not found" note.
 
 use mw_core::command_ast::RedirectionKind;
 use mw_core::command_facts::syntax::{
@@ -29,13 +32,13 @@ use mw_core::command_facts::syntax::{
 };
 use mw_core::command_facts::{CommandFacts, Completeness, CompoundKind, Execution};
 
-/// The programs that may stand beside a check, each plain (no wrapper, no
-/// quoting), and nothing else in the call: a `cd`, `echo`, `printf` (never
-/// `-v`, which assigns), `true` or `:`. A closed list of harmless companions,
-/// in place of a list of the ways three shells give a command name another
-/// meaning (a quoted `"source"`, `\.`, `e\val`, `"hash" -p`, `"alias"`, zsh's
-/// `functions[bash]=`, `FPATH` with `autoload`, `path=(…)`), which keeps
-/// growing.
+/// review #16075: the programs that may stand beside a check, each plain (no
+/// wrapper, no quoting), and nothing else in the call: a `cd`, `echo`,
+/// `printf` (never `-v`, which assigns), `true` or `:`. A closed list of
+/// harmless companions, in place of a list of the ways three shells give a
+/// command name another meaning (a quoted `"source"`, `\.`, `e\val`,
+/// `"hash" -p`, `"alias"`, zsh's `functions[bash]=`, `FPATH` with
+/// `autoload`, `path=(…)`), which keeps growing.
 const COMPANIONS: [&str; 5] = ["cd", "echo", "printf", "true", ":"];
 
 /// The programs of the measured checks ([`shape`]).
@@ -53,40 +56,41 @@ pub(super) struct Checked {
 
 /// The operands of this call's checks that may carry the note.
 pub(super) fn checked(text: &str, facts: &CommandFacts) -> Vec<Checked> {
-    // The note only where every execution is a measured check or a plain
-    // companion, and the call can change no name or file the check uses. No
-    // expansion at all (`${X:=…}` and `$((X=…))` assign, and a substitution
-    // runs code); no assignment, function, loop variable, arithmetic or test
-    // command (`[[ 1 -eq X=2 ]]` assigns); every write redirection to
-    // `/dev/null` or a descriptor copy (a `>` could replace a program the check
-    // finds on `PATH`). A `trap`, `source`, `eval`, `alias`, `hash`, `enable`,
-    // `autoload`, `command`, `builtin` or a `-c` string is no companion,
-    // however it is spelled.: a named descriptor (`{PATH}>/dev/null`, any
-    // operator) stores the descriptor's number in that variable in bash and
-    // zsh, so a `}` right before `<` or `>` gives no note either.: nor a
-    // process substitution (`<(…)`, `>(…)`, zsh's `=(…)`), whose commands sit
-    // inside a word, where the syntax pass does not look.: nor zsh
-    // glob-qualifier code in any word (`echo *(e:'. ./p.??':)` runs its code in
-    // zsh), which the walker flags and the facts keep complete.
+    // review #16075: the note only where every execution is a measured check
+    // or a plain companion, and the call can change no name or file the
+    // check uses. No expansion at all (`${X:=…}` and `$((X=…))` assign, and
+    // a substitution runs code); no assignment, function, loop variable,
+    // arithmetic or test command (`[[ 1 -eq X=2 ]]` assigns); every write
+    // redirection to `/dev/null` or a descriptor copy (a `>` could replace
+    // a program the check finds on `PATH`). A `trap`, `source`, `eval`,
+    // `alias`, `hash`, `enable`, `autoload`, `command`, `builtin` or a `-c`
+    // string is no companion, however it is spelled.
+    // review #16080: a named descriptor (`{PATH}>/dev/null`, any operator)
+    // stores the descriptor's number in that variable in bash and zsh, so a
+    // `}` right before `<` or `>` gives no note either. review #16085: nor a
+    // process substitution (`<(…)`, `>(…)`, zsh's `=(…)`), whose commands
+    // sit inside a word, where the syntax pass does not look. review #16095:
+    // nor zsh glob-qualifier code in any word (`echo *(e:'. ./p.??':)` runs
+    // its code in zsh), which the walker flags and the facts keep complete.
+    let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
     if facts.completeness != Completeness::Complete
         || facts.derived.unparsed_zsh_qualifier
-        || text.contains(['$', '`'])
-        || text.contains("}>")
-        || text.contains("}<")
-        || ["<(", ">(", "=("].iter().any(|form| text.contains(form))
+        || has_active_shell_meta(text)
         || !facts.executions.iter().all(|execution| {
             execution.via.is_empty()
                 && plain_program(execution)
                 && (shape(execution).is_some() || companion(execution))
         })
-        || !harmless_syntax(text)
+        || parsed.budget_exhausted
+        || !parsed.gaps.is_empty()
+        || !harmless_list(&parsed.list)
     {
         return Vec::new();
     }
     let mut found: Vec<Checked> = Vec::new();
     // Every execution is plain and unwrapped (the test above).
     for execution in &facts.executions {
-        if execution.root_span.is_none() || !no_prefix(text, execution) {
+        if execution.root_span.is_none() || !no_prefix(&parsed.list, text, execution) {
             continue;
         }
         if let Some((checker, operands, verb)) = shape(execution) {
@@ -114,20 +118,83 @@ pub(super) fn checked(text: &str, facts: &CommandFacts) -> Vec<Checked> {
         .collect()
 }
 
-/// A plain companion; `printf -v` assigns a variable.
+/// Shell-quote and comment-aware check for active expansions (`$`, `` ` ``),
+/// named descriptors (`}>`, `}<`), and process substitutions (`<(`, `>(`, `=(`).
+/// Ignores `#` comments and single-quoted literals (Bug 14), while keeping
+/// unescaped `$`/`` ` `` inside double quotes active.
+fn has_active_shell_meta(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_word_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+                at_word_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'$' || b == b'`' {
+                return true;
+            }
+            if b == b'"' {
+                in_double = false;
+                at_word_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                at_word_start = false;
+                i += 2;
+            }
+            b'\'' => {
+                in_single = true;
+                at_word_start = false;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                at_word_start = false;
+                i += 1;
+            }
+            b'#' if at_word_start => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                at_word_start = true;
+            }
+            b'$' | b'`' => return true,
+            b'}' if matches!(bytes.get(i + 1), Some(b'>' | b'<')) => return true,
+            b'<' | b'>' | b'=' if bytes.get(i + 1) == Some(&b'(') => return true,
+            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
+                at_word_start = true;
+                i += 1;
+            }
+            _ => {
+                at_word_start = false;
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// A plain companion (review #16075); `printf -v` assigns a variable.
 fn companion(execution: &Execution) -> bool {
     let program = execution.program.normalized.as_str();
     COMPANIONS.contains(&program)
         && !(program == "printf" && execution.argv.iter().any(|word| word.starts_with("-v")))
-}
-
-/// The parsed call changes no name or file the check uses: no assignment,
-/// no function definition, no loop variable (`for`, `select`), no arithmetic
-/// or test command, no coprocess; every write redirection goes to
-/// `/dev/null` or copies a descriptor.
-fn harmless_syntax(text: &str) -> bool {
-    let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
-    !parsed.budget_exhausted && parsed.gaps.is_empty() && harmless_list(&parsed.list)
 }
 
 fn harmless_list(list: &FactsList) -> bool {
@@ -179,19 +246,24 @@ fn harmless_redirection(redirection: &FactsRedirection) -> bool {
     }
 }
 
-/// The program word is its plain name, so `PATH` decides what runs (Maintainer
-/// Never a path, absolute or local, which may name any file of that name.
+/// The program word is its plain name, so `PATH` decides what runs (Reviewer
+/// #16085): never a path, absolute or local, which may name any file of
+/// that name.
 fn plain_program(execution: &Execution) -> bool {
     let program = &execution.program;
     program.literal && program.raw == program.normalized
 }
 
-/// Nothing but keywords stands between the start of the check's part of the
-/// call and its program word (no `NAME=value` before it).
-fn no_prefix(text: &str, execution: &Execution) -> bool {
+/// Nothing but keywords stands before the check's program word (no
+/// `NAME=value` prefix assignment), checked directly from the parsed AST
+/// when matched and falling back to shell keywords otherwise (Bug 14).
+fn no_prefix(list: &FactsList, text: &str, execution: &Execution) -> bool {
     let Some(span) = execution.program.span else {
         return false;
     };
+    if let Some(simple) = super::configured::simple_at(list, span.start) {
+        return simple.assignments.is_empty();
+    }
     let Some(before) = text.get(..span.start) else {
         return false;
     };

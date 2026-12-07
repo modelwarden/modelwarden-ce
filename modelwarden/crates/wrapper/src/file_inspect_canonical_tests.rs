@@ -42,14 +42,14 @@ async fn default_canonical_read_fails_closed_without_calling_ordinary_read() {
     assert_eq!(wrapper.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn allow_fixture_reads(workspace: &Path) -> LoopbackWrapper {
     LoopbackWrapper::with_config(
         WrapperConfig::for_workspace(workspace).with_blocked_prefixes(Vec::new()),
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn canonical_read_uses_exact_outside_file_without_workspace_or_memory_rebinding() {
     let root = tempfile::tempdir().unwrap();
@@ -67,7 +67,7 @@ async fn canonical_read_uses_exact_outside_file_without_workspace_or_memory_rebi
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn canonical_read_retains_wrapper_blocked_prefix_policy() {
     let root = tempfile::tempdir().unwrap();
@@ -103,7 +103,7 @@ async fn canonical_read_retains_wrapper_blocked_prefix_policy() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn canonical_read_preserves_line_and_utf8_byte_caps() {
     let root = tempfile::tempdir().unwrap();
@@ -123,7 +123,7 @@ async fn canonical_read_preserves_line_and_utf8_byte_caps() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn canonical_read_refuses_relative_paths_and_non_files() {
     let root = tempfile::tempdir().unwrap();

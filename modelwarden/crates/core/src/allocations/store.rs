@@ -42,6 +42,30 @@ pub struct AllocationObservation {
     observed_at: DateTime<Utc>,
 }
 
+/// Opaque authority to re-judge one captured, unpinned live Allow grant. The
+/// command and session data are intentionally omitted from Debug and wire forms.
+pub struct AllocationRejudgeTarget {
+    origin: Arc<RwLock<State>>,
+    generation: u64,
+    configuration_generation: u64,
+    semantic_version: u64,
+    id: String,
+    canonical_command: String,
+    tool_name: String,
+    route_scope: Option<String>,
+    context_scope: Option<String>,
+}
+
+impl std::fmt::Debug for AllocationRejudgeTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AllocationRejudgeTarget")
+            .field("id", &self.id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AllocationObservation {
     pub fn matched(&self) -> &AllocationMatch {
         &self.matched
@@ -124,6 +148,45 @@ impl AllocationLookupSnapshot {
             configuration_generation: self.state.configuration_generation,
             matched,
             observed_at,
+        }))
+    }
+
+    /// Capture authority to re-judge only the exact unpinned live Allow which
+    /// wins this immutable request view. Other allocation classes never yield a
+    /// target and therefore cannot be deleted or downgraded by judge learning.
+    pub fn lookup_rejudge_target(
+        &self,
+        query: AllocationQuery<'_>,
+    ) -> Result<Option<AllocationRejudgeTarget>, AllocationError> {
+        let canonical_command = canonicalize_command(query.command)?;
+        let tool_name = query.tool_name.to_string();
+        let route_scope = query.route_scope.map(str::to_string);
+        let context_scope = query.context_scope.map(str::to_string);
+        let Some(matched) = self.lookup(query)? else {
+            return Ok(None);
+        };
+        if matched.verdict != AllocationVerdict::Allow
+            || matched.kind != AllocationKind::Exact
+            || matched.pinned
+            || matched.provenance != AllocationProvenance::LiveJudge
+        {
+            return Ok(None);
+        }
+        let generation = *self
+            .state
+            .entry_generations
+            .get(&matched.id)
+            .ok_or(AllocationError::InvalidEntry)?;
+        Ok(Some(AllocationRejudgeTarget {
+            origin: self.origin.clone(),
+            generation,
+            configuration_generation: self.state.configuration_generation,
+            semantic_version: self.state.semantic_version,
+            id: matched.id,
+            canonical_command,
+            tool_name,
+            route_scope,
+            context_scope,
         }))
     }
 }
@@ -245,6 +308,206 @@ impl AllocationStore {
         entry.expires_at = expires_at;
         state.version = version;
         Ok(AllocationObservationResult::Applied { version })
+    }
+
+    /// Atomically apply one real-judge learning result against the immutable
+    /// allocation view admitted with that request. Tier and smart-mode
+    /// eligibility are caller-owned; this layer enforces the storage invariants.
+    pub fn learn_from_judge(
+        &self,
+        view: &AllocationLookupSnapshot,
+        input: AllocationLearningInput<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<AllocationLearningResult, AllocationError> {
+        if !Arc::ptr_eq(&self.inner, &view.origin) {
+            return Err(AllocationError::InvalidEntry);
+        }
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if state.config != view.state.config
+            || state.configuration_generation != view.state.configuration_generation
+            || state.semantic_version != view.state.semantic_version
+        {
+            return Ok(learning_result(
+                state.version,
+                false,
+                AllocationLearningOutcome::Retired,
+                None,
+            ));
+        }
+        if !state.config.enabled || !state.config.learn_from_judge {
+            return Ok(learning_result(
+                state.version,
+                false,
+                AllocationLearningOutcome::Ignored,
+                None,
+            ));
+        }
+        validate_learning_input(&input)?;
+        let canonical = canonicalize_command(input.command)?;
+        let id = allocation_id(
+            &canonical,
+            input.tool_name,
+            input.route_scope,
+            input.context_scope,
+        );
+
+        if let Some(target) = input.rejudge.as_ref() {
+            if !Arc::ptr_eq(&self.inner, &target.origin) {
+                return Err(AllocationError::InvalidEntry);
+            }
+            if target.configuration_generation != state.configuration_generation
+                || target.semantic_version != state.semantic_version
+                || target.canonical_command != canonical
+                || target.tool_name != input.tool_name
+                || target.route_scope.as_deref() != input.route_scope
+                || target.context_scope.as_deref() != input.context_scope
+                || target.id != id
+                || state.entry_generations.get(&target.id) != Some(&target.generation)
+            {
+                return Ok(learning_result(
+                    state.version,
+                    false,
+                    AllocationLearningOutcome::Retired,
+                    Some(target.id.clone()),
+                ));
+            }
+            return rejudge_live_entry(&mut state, target.id.clone(), &input, now);
+        }
+
+        // A fallback session cannot supply the independent-session authority
+        // needed to create, promote, downgrade, or revoke a learned grant.
+        // It may only refresh occurrence history which already exists.
+        if input.header_session_id.is_none() {
+            return learn_headerless(&mut state, &id, now);
+        }
+
+        match input.verdict {
+            AllocationVerdict::Deny => {
+                let Some(index) = find_learning_candidate(&state.document, &id) else {
+                    return Ok(learning_result(
+                        state.version,
+                        false,
+                        AllocationLearningOutcome::Ignored,
+                        None,
+                    ));
+                };
+                let mut document = state.document.clone();
+                document.learning_candidates.remove(index);
+                commit_learning_document(
+                    &mut state,
+                    document,
+                    AllocationLearningOutcome::CandidateDropped,
+                    Some(id),
+                )
+            }
+            AllocationVerdict::Ask => {
+                if input.confidence < state.config.min_confidence {
+                    return Ok(learning_result(
+                        state.version,
+                        false,
+                        AllocationLearningOutcome::Ignored,
+                        None,
+                    ));
+                }
+                if state.document.entries.iter().any(|entry| entry.id == id) {
+                    return Ok(learning_result(
+                        state.version,
+                        false,
+                        AllocationLearningOutcome::Ignored,
+                        Some(id),
+                    ));
+                }
+                let mut document = state.document.clone();
+                document
+                    .learning_candidates
+                    .retain(|candidate| candidate.id != id);
+                let entry = learned_entry(
+                    input.command.to_owned(),
+                    input.tool_name,
+                    input.route_scope,
+                    input.context_scope,
+                    AllocationVerdict::Ask,
+                    input.confidence,
+                    input.risk_tier,
+                    AllocationCounts {
+                        seen: 1,
+                        ..AllocationCounts::default()
+                    },
+                    None,
+                    now,
+                    now,
+                    state.config.ttl_days,
+                )?;
+                document.entries.push(entry);
+                commit_learning_document(
+                    &mut state,
+                    document,
+                    AllocationLearningOutcome::AskStored,
+                    Some(id),
+                )
+            }
+            AllocationVerdict::Allow => learn_allow(&mut state, &input, id, now),
+        }
+    }
+
+    /// Clear expired live-learning streaks without deleting their entries.
+    ///
+    /// This is an in-place maintenance operation for the runtime persistence
+    /// loop. It leaves disabled stores, pinned entries, current entries, and
+    /// entries without a streak untouched. One checked revision covers the
+    /// whole sweep so a version overflow cannot partially clear the document.
+    pub fn expire_learning_streaks(&self, now: DateTime<Utc>) -> Result<usize, AllocationError> {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !state.config.enabled {
+            return Ok(0);
+        }
+        let expired: Vec<usize> = state
+            .document
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                (entry.dual_gate.is_some() && is_expired(entry, now, state.config.ttl_days))
+                    .then_some(index)
+            })
+            .collect();
+        let expired_candidates: Vec<usize> = state
+            .document
+            .learning_candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| {
+                (!candidate.dual_gate.session_ids.is_empty() && candidate.expires_at <= now)
+                    .then_some(index)
+            })
+            .collect();
+        if expired.is_empty() && expired_candidates.is_empty() {
+            return Ok(0);
+        }
+        let expired_count = expired
+            .len()
+            .checked_add(expired_candidates.len())
+            .ok_or(AllocationError::BoundExceeded)?;
+        let next = next_version(state.version)?;
+        for index in &expired {
+            let id = {
+                let entry = &mut state.document.entries[*index];
+                entry.dual_gate = None;
+                entry.id.clone()
+            };
+            state.entry_generations.insert(id, next);
+        }
+        for index in &expired_candidates {
+            let candidate = &mut state.document.learning_candidates[*index];
+            candidate.dual_gate.session_ids.clear();
+            candidate.dual_gate.distinct_sessions = 0;
+            candidate.dual_gate.first_seen = candidate.last_seen_at;
+        }
+        state.version = next;
+        if !expired.is_empty() {
+            state.semantic_version = next;
+        }
+        Ok(expired_count)
     }
 
     pub fn snapshot(&self) -> AllocationSnapshot {
@@ -401,11 +664,17 @@ impl AllocationStore {
                 let entry = admit(entry, state.config.ttl_days)?;
                 ids.push(entry.id.clone());
                 candidate.entries.remove(index);
+                candidate
+                    .learning_candidates
+                    .retain(|learning| learning.id != id && learning.id != entry.id);
                 merge(&mut candidate, entry)?;
             }
             AllocationMutation::Delete { id } => {
                 let index = find_entry(&candidate, &id)?;
                 candidate.entries.remove(index);
+                candidate
+                    .learning_candidates
+                    .retain(|learning| learning.id != id);
                 ids.push(id);
             }
             AllocationMutation::Approve {
@@ -424,6 +693,9 @@ impl AllocationStore {
                         entry.pinned = true;
                     }
                     candidate.entries[index] = admit(entry, state.config.ttl_days)?;
+                    candidate
+                        .learning_candidates
+                        .retain(|learning| learning.id != id);
                     ids.push(id);
                 }
             }
@@ -439,6 +711,9 @@ impl AllocationStore {
                 }
                 entry.pinned = pinned;
                 candidate.entries[index] = admit(entry, state.config.ttl_days)?;
+                candidate
+                    .learning_candidates
+                    .retain(|learning| learning.id != id);
                 ids.push(id);
             }
             AllocationMutation::Import { document } => {
@@ -449,6 +724,9 @@ impl AllocationStore {
                     imported_rows
                 } else {
                     let decoded = envelope(&document)?;
+                    if !decoded.learning_candidates.is_empty() {
+                        return Err(AllocationError::InvalidDocument);
+                    }
                     decoded.entries
                 };
                 if rows.len() > state.config.max_entries {
@@ -491,6 +769,13 @@ impl AllocationStore {
                 for entry in &mut candidate.entries {
                     if is_expired(entry, now, state.config.ttl_days) {
                         entry.dual_gate = None;
+                    }
+                }
+                for learning in &mut candidate.learning_candidates {
+                    if learning.expires_at <= now {
+                        learning.dual_gate.distinct_sessions = 0;
+                        learning.dual_gate.session_ids.clear();
+                        learning.dual_gate.first_seen = learning.last_seen_at;
                     }
                 }
             }
@@ -539,6 +824,7 @@ impl AllocationStore {
             normalizer,
             entries: rows,
             quarantine,
+            learning_candidates,
         } = envelope(&raw)?;
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
         check_revision(&state, expected)?;
@@ -549,7 +835,9 @@ impl AllocationStore {
         // entry is retired below. Bound each input collection before parsing,
         // then apply the combined capacity limit after those collisions have
         // been removed so a dormant candidate never consumes a second slot.
-        if rows.len() > state.config.max_entries {
+        if rows.len() > state.config.max_entries
+            || learning_candidates.len() > state.config.max_entries
+        {
             return Err(AllocationError::Capacity);
         }
         let mut document = AllocationDocument {
@@ -601,7 +889,38 @@ impl AllocationStore {
                 }
             }
         }
+        if !migrating {
+            let mut candidate_ids = BTreeSet::new();
+            for candidate in learning_candidates {
+                match validate_learning_candidate(candidate, state.config.ttl_days) {
+                    Ok(mut candidate) => {
+                        if !candidate_ids.insert(candidate.id.clone()) {
+                            return Err(AllocationError::InvalidDocument);
+                        }
+                        if candidate.expires_at <= now {
+                            candidate.dual_gate.distinct_sessions = 0;
+                            candidate.dual_gate.session_ids.clear();
+                            candidate.dual_gate.first_seen = candidate.last_seen_at;
+                        }
+                        if !document
+                            .entries
+                            .iter()
+                            .any(|entry| entry.id == candidate.id)
+                        {
+                            document.learning_candidates.push(candidate);
+                        }
+                    }
+                    Err(_) => return Err(AllocationError::InvalidDocument),
+                }
+            }
+        } else {
+            report.dropped_relearnable = report
+                .dropped_relearnable
+                .checked_add(learning_candidates.len())
+                .ok_or(AllocationError::BoundExceeded)?;
+        }
         document.entries.sort_by(|a, b| a.id.cmp(&b.id));
+        document.learning_candidates.sort_by(|a, b| a.id.cmp(&b.id));
         check_capacity(&document, &state.config)?;
         report.loaded = document.entries.len();
         report.quarantined = document.quarantine.len();
@@ -696,6 +1015,7 @@ fn same_observation_identity(left: &AllocationEntry, right: &AllocationEntry) ->
         && left.dual_gate == right.dual_gate
         && left.first_seen_at == right.first_seen_at
         && left.route_scope == right.route_scope
+        && left.context_scope == right.context_scope
         && left.hard_safety_floor == right.hard_safety_floor
 }
 
@@ -709,13 +1029,16 @@ fn lookup_state(
     }
     let canonical = canonicalize_command(query.command)?;
     let mut query_floor = None;
-    let mut best: Option<(&AllocationEntry, (AllocationVerdict, bool, bool))> = None;
+    type LookupRank = (AllocationVerdict, bool, bool, bool);
+    let mut best: Option<(&AllocationEntry, LookupRank)> = None;
     for entry in &state.document.entries {
         if kind.is_some_and(|kind| entry.kind != kind)
             || entry.status != AllocationStatus::Approved
             || entry.tool_name != query.tool_name
             || is_expired(entry, query.now, state.config.ttl_days)
             || (entry.route_scope.is_some() && entry.route_scope.as_deref() != query.route_scope)
+            || (entry.context_scope.is_some()
+                && entry.context_scope.as_deref() != query.context_scope)
         {
             continue;
         }
@@ -723,7 +1046,15 @@ fn lookup_state(
             if entry.kind == AllocationKind::Template && !entry.pinned {
                 continue;
             }
-            if entry.provenance == AllocationProvenance::LiveJudge && !entry.pinned {
+            if entry.provenance == AllocationProvenance::LiveJudge
+                && !entry.pinned
+                && !(query.allow_live_judge
+                    && entry.confidence >= 95
+                    && entry
+                        .dual_gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.distinct_sessions >= 5))
+            {
                 continue;
             }
             // Defense in depth; admission is not the future runtime oracle.
@@ -759,6 +1090,7 @@ fn lookup_state(
         let rank = (
             entry.verdict,
             entry.route_scope.is_some(),
+            entry.context_scope.is_some(),
             entry.kind == AllocationKind::Exact,
         );
         if best.is_none_or(|(_, old_rank)| rank > old_rank) {
@@ -776,14 +1108,513 @@ fn lookup_state(
     }))
 }
 
-fn allocation_id(pattern: &str, tool_name: &str, route_scope: Option<&str>) -> String {
+fn learning_result(
+    version: u64,
+    changed: bool,
+    outcome: AllocationLearningOutcome,
+    id: Option<String>,
+) -> AllocationLearningResult {
+    AllocationLearningResult {
+        version,
+        changed,
+        outcome,
+        id,
+    }
+}
+
+fn validate_learning_input(input: &AllocationLearningInput<'_>) -> Result<(), AllocationError> {
+    if input.command.len() > MAX_ALLOCATION_PATTERN_BYTES
+        || input.tool_name.is_empty()
+        || input.tool_name.len() > 256
+        || input.tool_name.chars().any(char::is_control)
+        || input.confidence > 100
+        || input.risk_tier > 3
+        || input.route_scope.is_some_and(|scope| {
+            scope.is_empty()
+                || scope.len() > 256
+                || scope.trim() != scope
+                || scope.chars().any(char::is_control)
+        })
+        || input.context_scope.is_some_and(|scope| {
+            scope.is_empty()
+                || scope.len() > 1024
+                || scope.trim() != scope
+                || scope.chars().any(char::is_control)
+        })
+        || input.header_session_id.is_some_and(|session| {
+            session.is_empty() || session.len() > 4096 || session.chars().any(char::is_control)
+        })
+    {
+        return Err(AllocationError::InvalidEntry);
+    }
+    Ok(())
+}
+
+fn allocation_id(
+    pattern: &str,
+    tool_name: &str,
+    route_scope: Option<&str>,
+    context_scope: Option<&str>,
+) -> String {
     let mut digest = Sha256::new();
     digest.update(pattern.as_bytes());
     digest.update([0]);
     digest.update(tool_name.as_bytes());
     digest.update([0]);
     digest.update(route_scope.unwrap_or("").as_bytes());
+    if let Some(ctx) = context_scope {
+        digest.update([0]);
+        digest.update(ctx.as_bytes());
+    }
     format!("{:x}", digest.finalize())
+}
+
+fn session_hash(session_id: &str) -> String {
+    format!("{:x}", Sha256::digest(session_id.as_bytes()))
+}
+
+fn find_learning_candidate(document: &AllocationDocument, id: &str) -> Option<usize> {
+    document
+        .learning_candidates
+        .iter()
+        .position(|candidate| candidate.id == id)
+}
+
+fn learn_allow(
+    state: &mut State,
+    input: &AllocationLearningInput<'_>,
+    id: String,
+    now: DateTime<Utc>,
+) -> Result<AllocationLearningResult, AllocationError> {
+    if input.confidence < 95 {
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Ignored,
+            None,
+        ));
+    }
+    if hard_safety_floor(input.command, AllocationKind::Exact)? {
+        let Some(index) = find_learning_candidate(&state.document, &id) else {
+            return Ok(learning_result(
+                state.version,
+                false,
+                AllocationLearningOutcome::FloorBlocked,
+                Some(id),
+            ));
+        };
+        let mut document = state.document.clone();
+        document.learning_candidates.remove(index);
+        return commit_learning_document(
+            state,
+            document,
+            AllocationLearningOutcome::FloorBlocked,
+            Some(id),
+        );
+    }
+    if let Some(index) = state
+        .document
+        .entries
+        .iter()
+        .position(|entry| entry.id == id)
+    {
+        if relearnable_live_allow(&state.document.entries[index], now, state.config.ttl_days) {
+            return relearn_live_allow(state, index, input, id, now);
+        }
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Ignored,
+            Some(id),
+        ));
+    }
+
+    let mut document = state.document.clone();
+    let index = find_learning_candidate(&document, &id);
+    let ttl_days = state.config.ttl_days;
+    let mut candidate = match index {
+        Some(index) => document.learning_candidates.remove(index),
+        None => AllocationLearningCandidate {
+            id: id.clone(),
+            tool_name: input.tool_name.to_string(),
+            pattern: input.command.to_owned(),
+            confidence: input.confidence,
+            risk_tier: input.risk_tier,
+            seen: 0,
+            first_seen_at: now,
+            last_seen_at: now,
+            expires_at: expiry(now, ttl_days)?,
+            dual_gate: AllocationDualGate {
+                distinct_sessions: 0,
+                session_ids: Vec::new(),
+                first_seen: now,
+            },
+            route_scope: input.route_scope.map(str::to_string),
+            context_scope: input.context_scope.map(str::to_string),
+        },
+    };
+    if candidate.expires_at <= now {
+        candidate.dual_gate.distinct_sessions = 0;
+        candidate.dual_gate.session_ids.clear();
+        candidate.dual_gate.first_seen = now;
+    }
+    candidate.seen = candidate
+        .seen
+        .checked_add(1)
+        .ok_or(AllocationError::CounterExhausted)?;
+    candidate.confidence = input.confidence;
+    candidate.risk_tier = input.risk_tier;
+    candidate.last_seen_at = candidate.last_seen_at.max(now);
+    candidate.expires_at = expiry(candidate.last_seen_at, ttl_days)?;
+    let session_id = input
+        .header_session_id
+        .ok_or(AllocationError::InvalidEntry)?;
+    let hash = session_hash(session_id);
+    if !candidate.dual_gate.session_ids.contains(&hash) {
+        if candidate.dual_gate.session_ids.len() >= MAX_ALLOCATION_SESSION_IDS {
+            return Err(AllocationError::Capacity);
+        }
+        candidate.dual_gate.session_ids.push(hash);
+        candidate.dual_gate.session_ids.sort();
+        candidate.dual_gate.distinct_sessions = candidate.dual_gate.session_ids.len();
+    }
+
+    if candidate.dual_gate.distinct_sessions >= 5 {
+        let gate = candidate.dual_gate.clone();
+        let entry = learned_entry(
+            candidate.pattern.clone(),
+            input.tool_name,
+            input.route_scope,
+            input.context_scope,
+            AllocationVerdict::Allow,
+            candidate.confidence,
+            candidate.risk_tier,
+            AllocationCounts {
+                seen: candidate.seen,
+                ..AllocationCounts::default()
+            },
+            Some(gate),
+            candidate.first_seen_at,
+            candidate.last_seen_at,
+            ttl_days,
+        )?;
+        document.entries.push(entry);
+        commit_learning_document(
+            state,
+            document,
+            AllocationLearningOutcome::Promoted,
+            Some(id),
+        )
+    } else {
+        document.learning_candidates.push(candidate);
+        commit_learning_document(
+            state,
+            document,
+            AllocationLearningOutcome::CandidateUpdated,
+            Some(id),
+        )
+    }
+}
+
+fn learn_headerless(
+    state: &mut State,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<AllocationLearningResult, AllocationError> {
+    let mut document = state.document.clone();
+    if let Some(index) = find_learning_candidate(&document, id) {
+        let candidate = &mut document.learning_candidates[index];
+        if candidate.expires_at <= now {
+            candidate.dual_gate.session_ids.clear();
+            candidate.dual_gate.distinct_sessions = 0;
+            candidate.dual_gate.first_seen = now;
+        }
+        candidate.seen = candidate
+            .seen
+            .checked_add(1)
+            .ok_or(AllocationError::CounterExhausted)?;
+        candidate.last_seen_at = candidate.last_seen_at.max(now);
+        candidate.expires_at = expiry(candidate.last_seen_at, state.config.ttl_days)?;
+        return commit_learning_document(
+            state,
+            document,
+            AllocationLearningOutcome::ExistingSeen,
+            Some(id.to_string()),
+        );
+    }
+    let Some(index) = document.entries.iter().position(|entry| entry.id == id) else {
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Ignored,
+            None,
+        ));
+    };
+    let entry = &mut document.entries[index];
+    if entry.kind != AllocationKind::Exact
+        || entry.verdict != AllocationVerdict::Allow
+        || entry.pinned
+        || entry.provenance != AllocationProvenance::LiveJudge
+    {
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Ignored,
+            Some(id.to_string()),
+        ));
+    }
+    if is_expired(entry, now, state.config.ttl_days) {
+        entry.dual_gate = None;
+    }
+    entry.counts.seen = entry
+        .counts
+        .seen
+        .checked_add(1)
+        .ok_or(AllocationError::CounterExhausted)?;
+    entry.last_seen_at = entry.last_seen_at.max(now);
+    let validated = admit(entry.clone(), state.config.ttl_days)?;
+    document.entries[index] = validated;
+    commit_learning_document(
+        state,
+        document,
+        AllocationLearningOutcome::ExistingSeen,
+        Some(id.to_string()),
+    )
+}
+
+fn relearnable_live_allow(entry: &AllocationEntry, now: DateTime<Utc>, ttl_days: u32) -> bool {
+    entry.kind == AllocationKind::Exact
+        && entry.verdict == AllocationVerdict::Allow
+        && !entry.pinned
+        && entry.provenance == AllocationProvenance::LiveJudge
+        && (entry.confidence < 95
+            || entry
+                .dual_gate
+                .as_ref()
+                .is_none_or(|gate| gate.distinct_sessions < 5)
+            || is_expired(entry, now, ttl_days))
+}
+
+fn relearn_live_allow(
+    state: &mut State,
+    index: usize,
+    input: &AllocationLearningInput<'_>,
+    id: String,
+    now: DateTime<Utc>,
+) -> Result<AllocationLearningResult, AllocationError> {
+    let mut document = state.document.clone();
+    let entry = &mut document.entries[index];
+    let reset_gate = is_expired(entry, now, state.config.ttl_days)
+        || entry.confidence < 95
+        || entry.dual_gate.is_none();
+    if reset_gate {
+        entry.dual_gate = Some(AllocationDualGate {
+            distinct_sessions: 0,
+            session_ids: Vec::new(),
+            first_seen: now,
+        });
+    }
+    let session_id = input
+        .header_session_id
+        .ok_or(AllocationError::InvalidEntry)?;
+    let hash = session_hash(session_id);
+    let promoted = {
+        let gate = entry
+            .dual_gate
+            .as_mut()
+            .ok_or(AllocationError::InvalidEntry)?;
+        if !gate.session_ids.contains(&hash) {
+            if gate.session_ids.len() >= MAX_ALLOCATION_SESSION_IDS {
+                return Err(AllocationError::Capacity);
+            }
+            gate.session_ids.push(hash);
+            gate.session_ids.sort();
+            gate.distinct_sessions = gate.session_ids.len();
+        }
+        gate.distinct_sessions >= 5
+    };
+    entry.counts.seen = entry
+        .counts
+        .seen
+        .checked_add(1)
+        .ok_or(AllocationError::CounterExhausted)?;
+    entry.confidence = input.confidence;
+    entry.risk_tier = input.risk_tier;
+    entry.last_seen_at = entry.last_seen_at.max(now);
+    let validated = admit(entry.clone(), state.config.ttl_days)?;
+    document.entries[index] = validated;
+    commit_learning_document(
+        state,
+        document,
+        if promoted {
+            AllocationLearningOutcome::Promoted
+        } else {
+            AllocationLearningOutcome::CandidateUpdated
+        },
+        Some(id),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validated learned entry wire fields"
+)]
+fn learned_entry(
+    pattern: String,
+    tool_name: &str,
+    route_scope: Option<&str>,
+    context_scope: Option<&str>,
+    verdict: AllocationVerdict,
+    confidence: u8,
+    risk_tier: u8,
+    counts: AllocationCounts,
+    dual_gate: Option<AllocationDualGate>,
+    first_seen_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    ttl_days: u32,
+) -> Result<AllocationEntry, AllocationError> {
+    admit(
+        AllocationEntry {
+            id: String::new(),
+            tool_name: tool_name.to_string(),
+            kind: AllocationKind::Exact,
+            pattern,
+            verdict,
+            status: AllocationStatus::Approved,
+            confidence,
+            risk_tier,
+            source: AllocationSource::Judge,
+            provenance: AllocationProvenance::LiveJudge,
+            pinned: false,
+            expires_at: None,
+            dual_gate,
+            counts,
+            first_seen_at,
+            last_seen_at,
+            lineage: Vec::new(),
+            route_scope: route_scope.map(str::to_string),
+            context_scope: context_scope.map(str::to_string),
+            hard_safety_floor: false,
+            flag_hits: 0,
+        },
+        ttl_days,
+    )
+}
+
+fn rejudge_live_entry(
+    state: &mut State,
+    id: String,
+    input: &AllocationLearningInput<'_>,
+    now: DateTime<Utc>,
+) -> Result<AllocationLearningResult, AllocationError> {
+    let Some(index) = state
+        .document
+        .entries
+        .iter()
+        .position(|entry| entry.id == id)
+    else {
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Retired,
+            Some(id),
+        ));
+    };
+    let current = &state.document.entries[index];
+    if current.kind != AllocationKind::Exact
+        || current.verdict != AllocationVerdict::Allow
+        || current.pinned
+        || current.provenance != AllocationProvenance::LiveJudge
+    {
+        return Ok(learning_result(
+            state.version,
+            false,
+            AllocationLearningOutcome::Retired,
+            Some(id),
+        ));
+    }
+    let mut document = state.document.clone();
+    match input.verdict {
+        AllocationVerdict::Deny => {
+            document.entries.remove(index);
+            commit_learning_document(
+                state,
+                document,
+                AllocationLearningOutcome::RejudgedDeleted,
+                Some(id),
+            )
+        }
+        AllocationVerdict::Ask => {
+            let entry = &mut document.entries[index];
+            entry.verdict = AllocationVerdict::Ask;
+            entry.confidence = input.confidence;
+            entry.risk_tier = input.risk_tier;
+            entry.dual_gate = None;
+            entry.last_seen_at = entry.last_seen_at.max(now);
+            entry.expires_at = Some(expiry(entry.last_seen_at, state.config.ttl_days)?);
+            let validated = admit(entry.clone(), state.config.ttl_days)?;
+            document.entries[index] = validated;
+            commit_learning_document(
+                state,
+                document,
+                AllocationLearningOutcome::RejudgedAsk,
+                Some(id),
+            )
+        }
+        AllocationVerdict::Allow => {
+            let entry = &mut document.entries[index];
+            entry.confidence = input.confidence;
+            entry.risk_tier = input.risk_tier;
+            entry.counts.seen = entry
+                .counts
+                .seen
+                .checked_add(1)
+                .ok_or(AllocationError::CounterExhausted)?;
+            entry.last_seen_at = entry.last_seen_at.max(now);
+            entry.expires_at = Some(expiry(entry.last_seen_at, state.config.ttl_days)?);
+            let validated = admit(entry.clone(), state.config.ttl_days)?;
+            document.entries[index] = validated;
+            commit_learning_document(
+                state,
+                document,
+                AllocationLearningOutcome::RejudgedAllow,
+                Some(id),
+            )
+        }
+    }
+}
+
+fn commit_learning_document(
+    state: &mut State,
+    mut document: AllocationDocument,
+    outcome: AllocationLearningOutcome,
+    id: Option<String>,
+) -> Result<AllocationLearningResult, AllocationError> {
+    document
+        .entries
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    document
+        .learning_candidates
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    check_capacity(&document, &state.config)?;
+    if document == state.document {
+        return Ok(learning_result(state.version, false, outcome, id));
+    }
+    let next = next_version(state.version)?;
+    let semantic_change = document.entries.len() != state.document.entries.len()
+        || document
+            .entries
+            .iter()
+            .zip(&state.document.entries)
+            .any(|(next, previous)| !same_observation_identity(previous, next));
+    let generations = next_entry_generations(state, &document, next);
+    state.document = document;
+    state.entry_generations = generations;
+    state.version = next;
+    if semantic_change {
+        state.semantic_version = next;
+    }
+    Ok(learning_result(next, true, outcome, id))
 }
 
 fn valid_config(config: &AllocationsConfig) -> Result<(), AllocationError> {
@@ -850,6 +1681,7 @@ fn manual_entry(
             last_seen_at: now,
             lineage: Vec::new(),
             route_scope: draft.route_scope,
+            context_scope: None,
             hard_safety_floor: false,
             flag_hits: 0,
         },
@@ -875,6 +1707,12 @@ pub(super) fn admit(
         || entry.route_scope.as_ref().is_some_and(|scope| {
             scope.is_empty()
                 || scope.len() > 256
+                || scope.trim() != scope
+                || scope.chars().any(char::is_control)
+        })
+        || entry.context_scope.as_ref().is_some_and(|scope| {
+            scope.is_empty()
+                || scope.len() > 1024
                 || scope.trim() != scope
                 || scope.chars().any(char::is_control)
         })
@@ -930,7 +1768,12 @@ pub(super) fn admit(
         return Err(AllocationError::HardSafetyFloor);
     }
     let canonical = canonicalize_pattern(&entry.pattern, entry.kind)?;
-    entry.id = allocation_id(&canonical, &entry.tool_name, entry.route_scope.as_deref());
+    entry.id = allocation_id(
+        &canonical,
+        &entry.tool_name,
+        entry.route_scope.as_deref(),
+        entry.context_scope.as_deref(),
+    );
     let ttl_expiry = expiry(entry.last_seen_at, ttl_days)?;
     entry.expires_at = if entry.pinned { None } else { Some(ttl_expiry) };
     Ok(entry)
@@ -950,11 +1793,65 @@ fn import_entry(raw: serde_json::Value, ttl_days: u32) -> Result<AllocationEntry
     admit(entry, ttl_days)
 }
 
+fn validate_learning_candidate(
+    mut candidate: AllocationLearningCandidate,
+    ttl_days: u32,
+) -> Result<AllocationLearningCandidate, AllocationError> {
+    if candidate.pattern.len() > MAX_ALLOCATION_PATTERN_BYTES
+        || candidate.tool_name.is_empty()
+        || candidate.tool_name.len() > 256
+        || candidate.tool_name.chars().any(char::is_control)
+        || candidate.confidence < 95
+        || candidate.confidence > 100
+        || candidate.risk_tier > 3
+        || candidate.seen < candidate.dual_gate.distinct_sessions as u64
+        || candidate.first_seen_at > candidate.last_seen_at
+        || candidate.dual_gate.first_seen > candidate.last_seen_at
+        || candidate.dual_gate.distinct_sessions >= 5
+        || candidate.dual_gate.session_ids.len() > MAX_ALLOCATION_SESSION_IDS
+        || candidate.route_scope.as_ref().is_some_and(|scope| {
+            scope.is_empty()
+                || scope.len() > 256
+                || scope.trim() != scope
+                || scope.chars().any(char::is_control)
+        })
+        || candidate.context_scope.as_ref().is_some_and(|scope| {
+            scope.is_empty()
+                || scope.len() > 1024
+                || scope.trim() != scope
+                || scope.chars().any(char::is_control)
+        })
+    {
+        return Err(AllocationError::InvalidEntry);
+    }
+    let unique: BTreeSet<_> = candidate.dual_gate.session_ids.iter().collect();
+    if unique.len() != candidate.dual_gate.session_ids.len()
+        || candidate.dual_gate.distinct_sessions != unique.len()
+        || candidate
+            .dual_gate
+            .session_ids
+            .iter()
+            .any(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || hard_safety_floor(&candidate.pattern, AllocationKind::Exact)?
+        || allocation_id(
+            &canonicalize_command(&candidate.pattern)?,
+            &candidate.tool_name,
+            candidate.route_scope.as_deref(),
+            candidate.context_scope.as_deref(),
+        ) != candidate.id
+    {
+        return Err(AllocationError::InvalidEntry);
+    }
+    candidate.expires_at = expiry(candidate.last_seen_at, ttl_days)?;
+    Ok(candidate)
+}
+
 struct DecodedEnvelope<'a> {
     schema_version: u32,
     normalizer: u32,
     entries: &'a Vec<serde_json::Value>,
     quarantine: Vec<QuarantinedAllocation>,
+    learning_candidates: Vec<AllocationLearningCandidate>,
 }
 
 fn envelope(value: &serde_json::Value) -> Result<DecodedEnvelope<'_>, AllocationError> {
@@ -972,7 +1869,7 @@ fn envelope(value: &serde_json::Value) -> Result<DecodedEnvelope<'_>, Allocation
         matches!(
             key,
             "schema_version" | "normalizer_version" | "entries" | "quarantine"
-        )
+        ) || (schema_version == ALLOCATION_SCHEMA_VERSION && key == "learning_candidates")
     };
     if object.keys().any(|key| !allowed_key(key)) {
         return Err(AllocationError::InvalidDocument);
@@ -993,11 +1890,18 @@ fn envelope(value: &serde_json::Value) -> Result<DecodedEnvelope<'_>, Allocation
         .transpose()
         .map_err(|_| AllocationError::InvalidDocument)?
         .unwrap_or_default();
+    let learning_candidates = object
+        .get("learning_candidates")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|_| AllocationError::InvalidDocument)?
+        .unwrap_or_default();
     Ok(DecodedEnvelope {
         schema_version,
         normalizer,
         entries,
         quarantine,
+        learning_candidates,
     })
 }
 
@@ -1005,13 +1909,23 @@ fn merge(
     document: &mut AllocationDocument,
     entry: AllocationEntry,
 ) -> Result<bool, AllocationError> {
+    let removed_candidate = if let Some(index) = document
+        .learning_candidates
+        .iter()
+        .position(|candidate| candidate.id == entry.id)
+    {
+        document.learning_candidates.remove(index);
+        true
+    } else {
+        false
+    };
     let Some(index) = document.entries.iter().position(|old| old.id == entry.id) else {
         document.entries.push(entry);
         return Ok(true);
     };
     let old = &document.entries[index];
     if same_grant(old, &entry) {
-        return Ok(false);
+        return Ok(removed_candidate);
     }
     let (winner, loser) = if merge_rank(&entry) > merge_rank(old) {
         (entry, old.clone())
@@ -1022,7 +1936,7 @@ fn merge(
     let changed = document.entries[index] != winner;
     document.entries[index] = winner;
     let quarantined = quarantine_row(document, value, QuarantineReason::MergeConflict);
-    Ok(changed || quarantined)
+    Ok(changed || quarantined || removed_candidate)
 }
 fn same_grant(a: &AllocationEntry, b: &AllocationEntry) -> bool {
     a.id == b.id
@@ -1065,7 +1979,11 @@ fn check_capacity(
     document: &AllocationDocument,
     config: &AllocationsConfig,
 ) -> Result<(), AllocationError> {
-    if document.entries.len() > config.max_entries
+    if document
+        .entries
+        .len()
+        .checked_add(document.learning_candidates.len())
+        .is_none_or(|count| count > config.max_entries)
         || document.quarantine.len() > MAX_ALLOCATION_ENTRIES
     {
         return Err(AllocationError::Capacity);
@@ -1092,6 +2010,122 @@ pub(super) fn bounded_json(value: &impl Serialize) -> Result<(), AllocationError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn atomic_learning_input(session: &str) -> AllocationLearningInput<'_> {
+        AllocationLearningInput {
+            command: "echo atomic-learning",
+            tool_name: "shell",
+            route_scope: None,
+            context_scope: None,
+            verdict: AllocationVerdict::Allow,
+            confidence: 99,
+            risk_tier: 0,
+            header_session_id: Some(session),
+            rejudge: None,
+        }
+    }
+
+    #[test]
+    fn learning_version_overflow_preserves_the_entire_document() {
+        let store = AllocationStore::new(AllocationsConfig {
+            enabled: true,
+            ..AllocationsConfig::default()
+        })
+        .unwrap();
+        let view = store.lookup_snapshot();
+        store.inner.write().unwrap().version = u64::MAX;
+        let before = store.snapshot();
+        assert_eq!(
+            store.learn_from_judge(&view, atomic_learning_input("version-boundary"), Utc::now()),
+            Err(AllocationError::VersionExhausted)
+        );
+        assert_eq!(store.snapshot(), before);
+    }
+
+    #[test]
+    fn learning_seen_overflow_preserves_streak_and_revision() {
+        let store = AllocationStore::new(AllocationsConfig {
+            enabled: true,
+            ..AllocationsConfig::default()
+        })
+        .unwrap();
+        store
+            .learn_from_judge(
+                &store.lookup_snapshot(),
+                atomic_learning_input("first-session"),
+                Utc::now(),
+            )
+            .unwrap();
+        store.inner.write().unwrap().document.learning_candidates[0].seen = u64::MAX;
+        let before = store.snapshot();
+        assert_eq!(
+            store.learn_from_judge(
+                &store.lookup_snapshot(),
+                atomic_learning_input("second-session"),
+                Utc::now()
+            ),
+            Err(AllocationError::CounterExhausted)
+        );
+        assert_eq!(store.snapshot(), before);
+    }
+
+    #[test]
+    fn expiry_sweep_version_overflow_is_atomic() {
+        let now: DateTime<Utc> = "2026-09-12T12:00:00Z".parse().unwrap();
+        let store = AllocationStore::new(AllocationsConfig {
+            enabled: true,
+            ..AllocationsConfig::default()
+        })
+        .unwrap();
+        let id = store
+            .apply(
+                0,
+                AllocationMutation::AddManual(AllocationDraft {
+                    tool_name: "bash".into(),
+                    kind: AllocationKind::Exact,
+                    pattern: "echo expiry-overflow".into(),
+                    verdict: AllocationVerdict::Allow,
+                    confidence: 99,
+                    risk_tier: 0,
+                    pinned: false,
+                    route_scope: None,
+                }),
+                now - TimeDelta::days(31),
+            )
+            .unwrap()
+            .ids[0]
+            .clone();
+        {
+            let mut state = store.inner.write().unwrap();
+            let entry = state
+                .document
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .unwrap();
+            entry.source = AllocationSource::Judge;
+            entry.provenance = AllocationProvenance::LiveJudge;
+            entry.dual_gate = Some(AllocationDualGate {
+                distinct_sessions: 1,
+                session_ids: vec![format!("{:064x}", 1)],
+                first_seen: entry.last_seen_at,
+            });
+            state.version = u64::MAX;
+            state.semantic_version = u64::MAX;
+        }
+        let before = store.snapshot();
+        assert_eq!(
+            store.expire_learning_streaks(now),
+            Err(AllocationError::VersionExhausted)
+        );
+        assert_eq!(store.snapshot(), before);
+        assert_eq!(
+            store.lookup_snapshot().semantic_version(),
+            u64::MAX,
+            "failed sweep must not change the semantic epoch"
+        );
+    }
+
     #[test]
     fn approve_and_pin_recheck_floor_even_if_at_rest_state_was_injected() {
         let now: DateTime<Utc> = "2026-09-12T12:00:00Z".parse().unwrap();

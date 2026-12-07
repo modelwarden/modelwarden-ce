@@ -1,6 +1,7 @@
-//! The reduced inert P3 pin. A call that writes a script with a quoted heredoc
-//! whose body holds a four-digit number (`2026`), then `chmod 755 $S` (an
-//! expansion operand), then `bash $S`.
+//! Item 14: the reduced inert P3 pin (audit `397f9434`, Worker, and `06332856`,
+//! Worker). A call that writes a script with a quoted heredoc whose body holds a
+//! four-digit number (`2026`), then `chmod 755 $S` (an expansion operand), then
+//! `bash $S`.
 //!
 //! Today that is `Block("chmod_suid")` by design: the owner-reviewed P3 keeps
 //! the whole-text match when a `chmod` operand is an expansion, because an

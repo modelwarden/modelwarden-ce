@@ -279,15 +279,32 @@ async fn invalid_exchange_documents_do_not_disclose_tokens_in_returned_or_captur
         assert_eq!(records.len(), index + 1);
         assert!(!format!("{:?}", records.all(0, usize::MAX)).contains(CANARY));
     }
-    // A rejected local URI tests reqwest's URL-bearing failure without DNS or
-    // contacting any host. Its diagnostic must not escape the static mapping.
-    let error = exchange_openai_oauth_code(
-        &reqwest::Client::new(),
+    // Non-HTTP(S) schemes are refused before reqwest ever runs, without echoing the URI.
+    let refused = exchange_openai_oauth_code(
+        &OAuthTokenClient::default_no_redirect(),
         exchange(&format!("file:///{CANARY}")),
     )
     .await
     .unwrap_err();
+    assert!(
+        refused.starts_with("OpenAI OAuth token URL refused:"),
+        "{refused}"
+    );
+    assert!(!refused.contains(CANARY));
+
+    // A closed loopback port tests reqwest's URL-bearing failure without DNS or
+    // contacting any remote host. Its diagnostic must not escape the static mapping.
+    let closed_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let error = exchange_openai_oauth_code(
+        &OAuthTokenClient::default_no_redirect(),
+        exchange(&format!("http://{closed_addr}/token/{CANARY}")),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error, "OpenAI OAuth token exchange failed: request failed");
+    assert!(!error.contains(CANARY));
 }
 
 #[derive(Clone, Default)]

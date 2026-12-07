@@ -1,4 +1,4 @@
-//! OpenCode 2 Code Mode: the `execute` tool runs
+//! OpenCode 2 Code Mode (S6a, 2026-10-18): the `execute` tool runs
 //! model-written JavaScript, `{"code": …}`, that can call every other tool,
 //! the network and the file system from inside the one call. The heuristics
 //! read that code as a shell command, so code that also reads as a complete

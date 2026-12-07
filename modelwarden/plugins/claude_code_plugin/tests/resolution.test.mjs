@@ -269,7 +269,7 @@ describe("discovery file validation", () => {
 
 describe("address resolution order", () => {
   const packaged = scratch("packaged");
-  writeFileSync(path.join(packaged, "defaults.json"), JSON.stringify({ proxy_url: "http://198.51.100.3:4000" }));
+  writeFileSync(path.join(packaged, "defaults.json"), JSON.stringify({ proxy_url: "http://10.1.2.3:4000" }));
   const discovery = writeDiscovery(scratch("disc"), discoveryDoc({ base_url: "http://127.0.0.1:4666" }));
   const full = {
     MODELWARDEN_BASE_URL: "http://127.0.0.1:4001",
@@ -292,7 +292,7 @@ describe("address resolution order", () => {
   });
   test("4. packaged defaults.json", () => {
     const s = resolve({ MODELWARDEN_DISCOVERY_FILE: "/nonexistent/client.json" });
-    assert.deepEqual([s.baseUrl, s.addressSource], ["http://198.51.100.3:4000", "packaged default"]);
+    assert.deepEqual([s.baseUrl, s.addressSource], ["http://10.1.2.3:4000", "packaged default"]);
   });
   test("5. built-in default", () => {
     const s = resolve({ MODELWARDEN_DISCOVERY_FILE: "/nonexistent/client.json" }, NO_PACKAGED_DEFAULTS);

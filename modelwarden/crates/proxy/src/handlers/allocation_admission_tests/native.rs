@@ -235,7 +235,10 @@ async fn native_ollama_saved_ask_without_approvals_is_safely_disarmed() {
         for stream in [false, true] {
             eprintln!("native Ask: client={wire:?} stream={stream}");
             let fixture =
-                fixture_with_receiver(native_reply(COMMAND, stream), true, true, |_| {}).await;
+                fixture_with_receiver(native_reply(COMMAND, stream), true, true, |config| {
+                    config.approvals.mode = mw_core::config::ApprovalsMode::Off
+                })
+                .await;
             let id = add_allocation(&fixture, COMMAND, AllocationVerdict::Ask).await;
 
             let tools = response_tools(
@@ -269,8 +272,8 @@ async fn native_ollama_saved_ask_without_approvals_is_safely_disarmed() {
             assert_eq!(audit.len(), 1);
             assert_eq!(audit[0].decision_source, "allocation");
             assert_eq!(audit[0].tool_args_redacted["command"], COMMAND);
-            // Free refuses the Ask on every native and bridged path. The
-            // audit records both the verdict and the enforced block.
+            // Approvals are off, so every native and bridged path refuses the
+            // Ask; the audit records the verdict and the enforced block.
             assert_eq!(audit[0].final_action, "Ask");
             assert_eq!(
                 audit[0].enforced_outcome,

@@ -1,15 +1,16 @@
-//! A heredoc Python script that runs a command the analysis cannot read is
-//! reviewed. Before, an unread list element (`['sh', '-c', open(f).read()]`), a
-//! whole unread command, an interpreter running a file, a wrapper's unread
-//! program, a second command after a newline or inside `{ …; }`, a code-loading
-//! assignment, `find
+//! U25-R5 (review #13527/#13591/#13631, review #13576/#13605/#13615, Reviewer
+//! drafts, Coordinator #13559/#13607/#13613): a heredoc Python script that
+//! runs a command the analysis cannot read is reviewed. Before, an unread
+//! list element (`['sh', '-c', open(f).read()]`), a whole unread command, an
+//! interpreter running a file, a wrapper's unread program, a second command
+//! after a newline or inside `{ …; }`, a code-loading assignment, `find
 //! -exec`, an unread `sed`/`awk` script or `executable=` was analysis Safe
 //! and a heredoc Allow, with no judge call under `flagged_only`.
 //!
-//! Every row comes from Verifier's measured probe (HEAD `3b0783e2` against).
-//! Each is checked twice: the analysis status (and its reason), then the engine
-//! verdict on the `python3 -I -` heredoc, separately. Sources are inert data:
-//! marker paths under `/var/tmp/mwfp`, the protected marker
+//! Every row comes from reviewer's measured probe (HEAD `3b0783e2` against R5
+//! v5). Each is checked twice: the analysis status (and its reason), then
+//! the engine verdict on the `python3 -I -` heredoc, separately. Sources are
+//! inert data: marker paths under `/var/tmp/mwfp`, the protected marker
 //! `/etc/modelwarden-example` with `rmdir` only, and nothing is executed.
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::python_hazards::{PythonAnalysisStatus, analyze_python_source};
@@ -100,8 +101,8 @@ fn an_unread_list_element_that_could_be_code_is_reviewed() {
     ]);
 }
 
-/// An ordinary tool with an unread operand stays Clear (option injection there
-/// is the recorded residual), and literal commands stay Clear.
+/// An ordinary tool with an unread operand stays Clear (option injection
+/// there is the recorded residual R6), and literal commands stay Clear.
 #[test]
 fn an_ordinary_tool_and_literal_commands_stay_clear() {
     check(&[
@@ -132,9 +133,9 @@ fn an_ordinary_tool_and_literal_commands_stay_clear() {
     ]);
 }
 
-/// Code the analysis does not see: a shell, an interpreter or a script file as
-/// the program, Windows `cmd`, an awk or sed program from a file or an unread
-/// operand. A literal inline awk/sed program stays Clear.
+/// Code the analysis does not see: a shell, an interpreter or a script file
+/// as the program, Windows `cmd`, an awk or sed program from a file or an
+/// unread operand. A literal inline awk/sed program stays Clear (R6b).
 #[test]
 fn an_interpreter_running_unseen_code_is_reviewed() {
     check(&[
@@ -178,7 +179,7 @@ fn an_interpreter_running_unseen_code_is_reviewed() {
 
 /// A wrapper's program: an unread one, or an option value read as the
 /// program, is reviewed when option arity cannot be proved (Coordinator
-/// accepted the changed `timeout 5 git log x` control).
+/// #13607 accepted the changed `timeout 5 git log x` control).
 #[test]
 fn a_wrapper_with_an_unread_program_is_reviewed() {
     check(&[
@@ -235,9 +236,9 @@ fn executable_and_shell_options_are_read() {
     ]);
 }
 
-/// Shell text: a partly unread string is unread shell text; a fully literal one
-/// is read, and a second command it hides behind a newline, grouping, a heredoc
-/// or a shell builtin is reviewed.
+/// Shell text (Coordinator #13559): a partly unread string is unread shell
+/// text; a fully literal one is read, and a second command it hides behind a
+/// newline, grouping, a heredoc or a shell builtin is reviewed.
 #[test]
 fn shell_text_hiding_a_command_is_reviewed() {
     check(&[
@@ -279,8 +280,8 @@ const HIDDEN_SHELL_TEXT: &[(&str, Expect)] = &[
     ),
 ];
 
-/// Quoted newlines stay data, a backslash-newline joins lines, and ordinary
-/// shell structure stays Clear.
+/// review #13595: quoted newlines stay data, a backslash-newline joins lines,
+/// and ordinary shell structure stays Clear.
 const ORDINARY_SHELL_TEXT: &[(&str, Expect)] = &[
     ("'ls -la'", Clear),
     ("'echo \"a\\nb\"'", Clear),
@@ -313,14 +314,15 @@ fn ordinary_shell_text_stays_clear() {
     check(&through_os_system(ORDINARY_SHELL_TEXT));
 }
 
-/// The same literal text reads the same whether `os.system` or `sh -c` runs it.
+/// Coordinator #13607 (F3 shared): the same literal text reads the same
+/// whether `os.system` or `sh -c` runs it.
 #[test]
 fn shell_text_reads_the_same_through_sh_c() {
     check(&through_sh_c(HIDDEN_SHELL_TEXT));
     check(&through_sh_c(ORDINARY_SHELL_TEXT));
 }
 
-/// An assignment that loads code into the next program.
+/// review #13605 M1: an assignment that loads code into the next program.
 #[test]
 fn a_code_loading_assignment_is_reviewed() {
     check(&[
@@ -352,7 +354,7 @@ fn a_code_loading_assignment_is_reviewed() {
     ]);
 }
 
-/// `find` runs and deletes.
+/// review #13605 M2 and #13615 R1: `find` runs and deletes.
 #[test]
 fn find_execution_and_deletion_are_read() {
     check(&[

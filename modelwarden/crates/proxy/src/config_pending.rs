@@ -18,7 +18,7 @@ use std::{
 
 use futures::FutureExt;
 use mw_core::{
-    config::{ModelWardenConfig, retired_judge::normalized_pending_document},
+    config::ModelWardenConfig,
     sensitive_file::{
         MAX_TRACKED_CONFIG_BYTES, SensitiveFileSnapshot, SensitiveFileWriteReceipt,
         complete_current_sensitive_file_write, pending_sensitive_file_write_is_current,
@@ -173,20 +173,6 @@ pub(crate) async fn adopt_pending_config(
                 &report,
             )
         })?;
-    // Pending bytes cannot authorize changes to their own retired settings.
-    // The caller continues to hold the shared writer around this read.
-    let retired_errors = state
-        .config
-        .read()
-        .await
-        .judge
-        .compatibility_metadata()
-        .mutation_errors(raw.judge.compatibility_metadata());
-    if !retired_errors.is_empty() {
-        return Err(PendingConfigError::Preparation(
-            ConfigApplyError::Validation(retired_errors),
-        ));
-    }
     let prepared = prepare(state, baseline, raw.clone(), Default::default())
         .await
         .map_err(PendingConfigError::Preparation)?;
@@ -197,8 +183,6 @@ pub(crate) async fn adopt_pending_config(
             #[cfg(test)]
             path,
             receipt,
-            warning_logger: Arc::clone(&state.component_logger),
-            warning_alerts: Arc::clone(&state.alert_store),
         },
         raw,
         revision,
@@ -219,8 +203,6 @@ enum PendingConfigOperation {
         #[cfg(test)]
         path: PathBuf,
         receipt: SensitiveFileWriteReceipt,
-        warning_logger: Arc<mw_core::ComponentLogger>,
-        warning_alerts: Arc<std::sync::RwLock<mw_core::observability::AlertStore>>,
     },
 }
 
@@ -247,13 +229,13 @@ async fn run_pending_config(
                 PendingConfigOperation::Adopt { path, .. } => Some(path.clone()),
                 PendingConfigOperation::Replace { .. } => None,
             };
-            let (receipt, warning_state) = match operation {
+            let receipt = match operation {
                 PendingConfigOperation::Replace {
                     path,
                     bytes,
                     expected_saved_document_revision,
                 } => {
-                    let receipt = if let Some(expected) = expected_saved_document_revision {
+                    if let Some(expected) = expected_saved_document_revision {
                         persist_config_pending(&path, &bytes, &expected)
                             .await
                             .map_err(|error| match error {
@@ -268,15 +250,9 @@ async fn run_pending_config(
                             .map_err(|_| {
                                 PendingConfigError::Failed(PendingConfigFailure::Persist)
                             })?
-                    };
-                    (receipt, None)
+                    }
                 }
-                PendingConfigOperation::Adopt {
-                    receipt,
-                    warning_logger,
-                    warning_alerts,
-                    ..
-                } => (receipt, Some((warning_logger, warning_alerts))),
+                PendingConfigOperation::Adopt { receipt, .. } => receipt,
             };
             #[cfg(test)]
             if let Some(path) = &adoption_path {
@@ -299,12 +275,6 @@ async fn run_pending_config(
                 .ok()
                 .flatten()
                 .ok_or(PendingConfigError::Failed(PendingConfigFailure::Completion))?;
-            if let Some((logger, alerts)) = warning_state {
-                logger.publish_retired_judge_warnings(
-                    raw.judge.compatibility_metadata(),
-                    Some(alerts.as_ref()),
-                );
-            }
             Ok(CompletedPendingConfig {
                 raw,
                 byte_hash,
@@ -361,8 +331,7 @@ fn report_failure(
 fn observed_document_revision(bytes: &[u8], config: &ModelWardenConfig) -> Option<String> {
     let document: Value = serde_json::from_slice(bytes).ok()?;
     let typed = serde_json::to_value(config).ok()?;
-    (normalized_pending_document(&document) == normalized_pending_document(&typed))
-        .then(|| config_document_revision(&document))
+    (document == typed).then(|| config_document_revision(&document))
 }
 
 /// A freshly serialized replacement must round-trip without any discarded

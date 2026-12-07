@@ -1,5 +1,6 @@
-//! WSL cross-form folders, stage 1: the judge root, the display and the guard
-//! with a folder written in the other side's form.
+//! WSL cross-form folders, stage 1 (item 3; reviewer's review conditions): the
+//! judge root, the display and the guard with a folder written in the other
+//! side's form.
 
 use serde_json::json;
 
@@ -10,6 +11,7 @@ use super::*;
 use crate::wrapper_client::LoopbackWrapper;
 
 // The WSL helpers serve the tests that run where a Linux path is native.
+#[cfg(not(windows))]
 fn wsl() -> PathHost {
     PathHost::Wsl {
         distro: "Ubuntu".into(),
@@ -28,6 +30,7 @@ fn config() -> ModelWardenConfig {
     config
 }
 
+#[cfg(not(windows))]
 fn stated(path: &str) -> serde_json::Value {
     json!({"messages": [
         {"role": "system", "content": format!("<env>\nWorking directory: {path}\n</env>")},
@@ -44,6 +47,7 @@ async fn read(guard: &JudgeFileGuard<'_>, path: &str) -> Result<String, String> 
 }
 
 /// A Linux folder as a Windows client under WSL names it.
+#[cfg(not(windows))]
 fn as_wsl_unc(path: &std::path::Path) -> String {
     format!(
         "\\\\wsl.localhost\\Ubuntu{}",
@@ -51,6 +55,7 @@ fn as_wsl_unc(path: &std::path::Path) -> String {
     )
 }
 
+#[cfg(not(windows))]
 #[test]
 fn a_mapped_folder_is_the_judge_root_only_when_it_exists_here() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -66,7 +71,7 @@ fn a_mapped_folder_is_the_judge_root_only_when_it_exists_here() {
         JudgeClientRoot::from_client_cwd_on(Some(&missing), &wsl()),
         JudgeClientRoot::Unknown(reason) if reason.contains("does not exist here")
     ));
-    // A Linux host that is not WSL never maps it (condition 4).
+    // A Linux host that is not WSL never maps it (Reviewer, condition 4).
     assert!(matches!(
         JudgeClientRoot::from_client_cwd_on(Some(&raw), &PathHost::Other),
         JudgeClientRoot::Unknown(reason) if reason.contains("not an absolute path")
@@ -79,6 +84,7 @@ fn a_mapped_folder_is_the_judge_root_only_when_it_exists_here() {
     ));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn a_dotdot_escape_in_a_stated_folder_gives_no_root_and_no_display() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -95,6 +101,7 @@ fn a_dotdot_escape_in_a_stated_folder_gives_no_root_and_no_display() {
     assert_eq!(stated_client_directory_on(&stated(&escape), &wsl()), None);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn a_stated_folder_in_the_windows_form_is_shown_as_written_and_used_as_the_root() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -135,9 +142,10 @@ fn a_stated_folder_in_the_windows_form_is_shown_as_written_and_used_as_the_root(
     assert_eq!(client_root_from_request_on(None, &both, &wsl()), None);
 }
 
-/// Under a mapped root the credential stores and ModelWarden's state of a
-/// mounted Windows home are refused, for relative and absolute requests, and
-/// ordinary files stay readable.
+/// Reviewer, condition 5: under a mapped root the credential stores and
+/// ModelWarden's state of a mounted Windows home are refused, for relative and
+/// absolute requests, and ordinary files stay readable.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_mounted_windows_home_keeps_its_stores_closed_for_relative_and_absolute_requests() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -195,4 +203,50 @@ async fn a_mounted_windows_home_keeps_its_stores_closed_for_relative_and_absolut
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The Windows-proxy direction: a WSL `/mnt/<l>/…` folder maps to the native
+/// drive path, and the native home stores stay closed under it. Runs in the
+/// native Windows suites.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_proxy_maps_a_mounted_folder_and_keeps_home_stores_closed() {
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+    // `\\?\C:\…` → `/mnt/c/…`.
+    let plain = canonical
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let (drive, rest) = plain.split_once(":\\").unwrap();
+    let raw = format!(
+        "/mnt/{}/{}",
+        drive.to_ascii_lowercase(),
+        rest.replace('\\', "/")
+    );
+    let JudgeClientRoot::Known(root) =
+        JudgeClientRoot::from_client_cwd_on(Some(&raw), &PathHost::Windows)
+    else {
+        panic!("{raw} should map to an existing root");
+    };
+    assert_eq!(root, canonical);
+    let home = root.join("home");
+    let store = home.join(".docker").join("config.json");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, "{\"auths\":{}}").unwrap();
+    let config = config();
+    let inner = LoopbackWrapper::default();
+    let mut guard = JudgeFileGuard::new(&inner, Ok(root.clone()), &config);
+    guard.secret_dirs = home_secret_dirs_under(&home);
+    for request in [
+        "home\\.docker\\config.json".to_string(),
+        store.to_str().unwrap().to_string(),
+    ] {
+        let error = read(&guard, &request).await.unwrap_err();
+        assert!(
+            error.contains("never shared with the judge"),
+            "{request}: {error}"
+        );
+    }
 }

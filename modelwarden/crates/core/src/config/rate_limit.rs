@@ -27,6 +27,14 @@ impl RateLimitSettings {
             judge_calls_per_minute: self.judge_calls_per_minute,
         }
     }
+
+    pub fn limits_for_default_tier(&self) -> RateLimitConfig {
+        self.limits()
+    }
+
+    pub fn limits_for_tier(&self, _tier: &str) -> RateLimitConfig {
+        self.limits()
+    }
 }
 
 // Read-only compatibility shape for old Free rate-limit objects. Its missing

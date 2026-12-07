@@ -1,10 +1,11 @@
-//! An executed file outside the root is read through the canonical executed
-//! path even when one other part of the command (a `$VAR` program word, an
-//! unknown runner, an unresolved command string) leaves the command's facts
-//! incomplete. Before this, any such part dropped every grant for the whole
-//! command. The grant stays narrow: the same argv-mapping test in a gap-free
-//! parse, literal absolute paths only, no relative path, no passed script, no
-//! remote execution, the block-list first.
+//! Reviewer, PLAN judge-e2e §0a step 4 (W-21): an executed file outside the root
+//! is read through the canonical executed path even when one other part of
+//! the command (a `$VAR` program word, an unknown runner, an unresolved
+//! command string) leaves the command's facts incomplete. Before this, any
+//! such part dropped every grant for the whole command. The grant stays
+//! narrow (Coordinator #13135): the same argv-mapping test in a gap-free
+//! parse, literal absolute paths only, no relative path, no passed script,
+//! no remote execution, the block-list first.
 use serde_json::json;
 
 use super::*;
@@ -19,7 +20,7 @@ fn config() -> ModelWardenConfig {
     }))
     .unwrap();
     config.judge.share_file_contents = true;
-    config.judge.blocked_prefixes.clear();
+    config.judge.read_lists.host_mut().blocked_prefixes.clear();
     config
 }
 
@@ -83,6 +84,10 @@ async fn read(guard: &JudgeFileGuard<'_>, path: &str) -> Result<String, String> 
         .map_err(|error| error.to_string())
 }
 
+/// Whether the call's scope grants `path` as a file it runs. Root condition
+/// (review #16280, #16297): the judge may read any file outside the root as
+/// data, the block-list the only limit, so these rows pin the grant itself:
+/// an incomplete command grants nothing it can't prove.
 fn granted(guard: &JudgeFileGuard<'_>, path: &str) -> bool {
     guard
         .candidate(path)
@@ -136,7 +141,8 @@ async fn an_absolute_script_is_read_in_an_incomplete_command() {
 }
 
 /// A relative script is not granted in an incomplete command: its cwd is not
-/// proved there. Complete commands keep today's relative grant.
+/// proved there (Coordinator #13135; step 9 carries the base). Complete
+/// commands keep today's relative grant.
 #[tokio::test]
 async fn a_relative_script_is_not_granted_in_an_incomplete_command() {
     let tree = Tree::new();
@@ -148,8 +154,7 @@ async fn a_relative_script_is_not_granted_in_an_incomplete_command() {
         .chain(incomplete(relative))
     {
         let guard = scoped(&inner, &tree, &config, &command);
-        let error = read(&guard, relative).await.unwrap_err();
-        assert!(!error.contains("mw-incomplete"), "{command}: {error}");
+        assert!(!granted(&guard, relative), "{command}");
     }
     let guard = scoped(&inner, &tree, &config, &format!("bash {relative}"));
     assert!(
@@ -187,8 +192,14 @@ async fn the_fallback_grants_nothing_else() {
         ),
     ] {
         let guard = scoped(&inner, &tree, &config, &command);
-        let error = read(&guard, target).await.unwrap_err();
-        assert!(!error.contains("mw-incomplete"), "{command}: {error}");
+        // A script on the block-list may be granted as run by the fallback;
+        // its read stays refused, which is what this row pins.
+        if target == &secret {
+            let error = read(&guard, target).await.unwrap_err();
+            assert!(!error.contains("mw-incomplete"), "{command}: {error}");
+        } else {
+            assert!(!granted(&guard, target), "{command}");
+        }
     }
 }
 
@@ -208,14 +219,15 @@ async fn a_complete_command_reads_as_before() {
     );
 }
 
-/// An execution that may not run here and now gets nothing, whatever its
-/// program: a function body, a wrapper's argument command.
+/// review #13137 (i): an execution that may not run here and now gets nothing,
+/// whatever its program: a function body, a wrapper's argument command.
 #[tokio::test]
 async fn an_execution_in_another_context_is_not_granted() {
     let tree = Tree::new();
     let config = config();
     let inner = LoopbackWrapper::default();
     let script = tree.script();
+    let mut wrong = Vec::new();
     for command in [
         format!("$CMD --version; f() {{ {script}; }}"),
         format!("$CMD --version; f() {{ bash {script}; }}; f"),
@@ -223,14 +235,23 @@ async fn an_execution_in_another_context_is_not_granted() {
         format!("$CMD --version; find . -exec {script} {{}} \\;"),
     ] {
         let guard = scoped(&inner, &tree, &config, &command);
-        let error = read(&guard, &script).await.unwrap_err();
-        assert!(!error.contains("mw-incomplete"), "{command}: {error}");
+        if granted(&guard, &script) {
+            wrong.push(format!(
+                "{command}: granted by {:?}",
+                guard
+                    .command_scope
+                    .as_ref()
+                    .map(super::executed::scope_files)
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A compiled program in an incomplete command gets the same treatment as in a
-/// complete command (not-text refusal), and a `$VAR` program word with no
-/// literal assignment gets nothing new.
+/// review #13138: a compiled program in an incomplete command gets exactly
+/// what it gets in a complete one (here the not-text refusal; step 6's facts
+/// after that rebase), and a `$VAR` program word with no literal assignment
+/// gets nothing new.
 #[tokio::test]
 async fn a_binary_reads_the_same_as_in_a_complete_command() {
     let tree = Tree::new();
@@ -259,11 +280,12 @@ async fn a_binary_reads_the_same_as_in_a_complete_command() {
     assert!(read(&guard, &tool).await.is_err());
 }
 
-/// Never wider than a complete command: what the walker refuses to record for a
-/// complete command (a run after a function that may shadow the program) is
-/// refused here too, in both forms. Round 3: an absolute file in a loop or
-/// branch body is one a complete command may run, and is shown there; this
-/// route reads only complete facts, so the incomplete form still refuses it.
+/// Never wider than a complete command: what the walker refuses to record
+/// for a complete command (a run after a function that may shadow the
+/// program) is refused here too, in both forms. Round 3 (review #15745): an
+/// absolute file in a loop or branch body is one a complete command may
+/// run, and is shown there; this route reads only complete facts, so the
+/// incomplete form still refuses it.
 #[tokio::test]
 async fn what_a_complete_command_refuses_is_refused_here_too() {
     let tree = Tree::new();
@@ -276,24 +298,18 @@ async fn what_a_complete_command_refuses_is_refused_here_too() {
         (format!("bash() {{ :; }}; bash {script}"), false),
     ] {
         let guard = scoped(&inner, &tree, &config, &rest);
-        let complete = read(&guard, &script).await;
-        assert_eq!(
-            complete
-                .as_ref()
-                .is_ok_and(|text| text.contains("mw-incomplete")),
-            complete_shows,
-            "{rest}: {complete:?}"
-        );
+        assert_eq!(granted(&guard, &script), complete_shows, "{rest}");
         let command = format!("$CMD --version; {rest}");
         let guard = scoped(&inner, &tree, &config, &command);
-        let error = read(&guard, &script).await.unwrap_err();
-        assert!(!error.contains("mw-incomplete"), "{command}: {error}");
+        assert!(!granted(&guard, &script), "{command}");
     }
 }
 
-/// An interpreter's literal absolute script operand is granted in an
-/// incomplete command, bare or through runners (`setsid`, `nohup`) and behind
-/// a test guard, so whole-script hydration runs instead of snippet truncation.
+/// review #23511 (review #23518, #23523): an interpreter's literal absolute
+/// script operand is granted in an incomplete command, bare or through
+/// runners (`setsid`, `nohup`) and behind a test guard, as reviewer's restart
+/// pre-check spelled it. Before this only a shell operand or a program path
+/// was, so the operand kept its 8 KiB snippet and the cut-script cap asked.
 #[tokio::test]
 async fn an_interpreter_script_operand_is_granted_in_an_incomplete_command() {
     let tree = Tree::new();
@@ -319,10 +335,10 @@ async fn an_interpreter_script_operand_is_granted_in_an_incomplete_command() {
     assert!(wrong.is_empty(), "not granted: {wrong:#?}");
 }
 
-/// Controls for the interpreter operand: words the interpreter does not run
-/// (`-c` code, `-m` module, a data file passed to the script, an echoed path),
-/// remote runs, and relative operands stay ungranted; block-listed scripts
-/// stay unread.
+/// Controls for the interpreter operand: a word the interpreter does not run
+/// (`-c` code's argument, a `-m` module's argument, a data file passed to
+/// the script, an `echo`ed path), a remote run and a relative operand stay
+/// ungranted; a block-listed script stays unread.
 #[tokio::test]
 async fn an_incomplete_command_grants_no_other_interpreter_word() {
     let tree = Tree::new();

@@ -1,7 +1,8 @@
-//! Whether the proxy sends a Python chmod-family call to the judge, by review
-//! policy. The real heuristic engine decides the verdict; a counting fake judge
-//! records each call it receives. No provider is contacted and nothing is
-//! executed: the commands are inert data with marker paths.
+//! U25-R2 (Coordinator #13489, review #13498): whether the proxy sends a
+//! Python chmod-family call to the judge, by review policy. The real
+//! heuristic engine decides the verdict; a counting fake judge records each
+//! call it receives. No provider is contacted and nothing is executed: the
+//! commands are inert data with marker paths.
 //!
 //! - `flagged_only` (the default): a set-id mode is flagged and judged; a
 //!   literal mode without set-id bits is allowed unjudged (intended: no
@@ -39,6 +40,7 @@ impl JudgeEvaluator for CountingJudge {
                 suggestions: vec![],
                 tier: "llm".into(),
                 judge_model: None,
+                verdict_floors: Default::default(),
             }),
             salvage_source: None,
         }

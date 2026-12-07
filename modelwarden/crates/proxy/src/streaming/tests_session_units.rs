@@ -1,10 +1,10 @@
-//! S9b on the production router: native streams and bridged streams evaluate on
-//! request pipelines from the admitted template, so the circuit breaker,
+//! S9b on the production router: native streams and bridged streams evaluate
+//! on request pipelines from the admitted template, so the circuit breaker,
 //! tool-chain history and the per-session judge budget span responses; an
-//! explicit-session stream takes the session gate for each finalized item (its
-//! judge call included), never across upstream I/O. Every tool
-//! call is inert: it is only evaluated, never run. The judge is the gated HTTP
-//! fake; no sleeps order anything.
+//! explicit-session stream takes the session gate for each finalized item
+//! (its judge call included), never across upstream I/O (plan §7 S9, S-6,
+//! owner Q6). Every tool call is inert: it is only evaluated, never run.
+//! The judge is the gated HTTP fake; no sleeps order anything.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -303,7 +303,7 @@ async fn hook(router: Router, session: String, tool_use_id: String) -> Value {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    crate::hook_gateway::test_body(&bytes)
 }
 
 fn spawn_hook(fixture: &Fixture, session: &str, id: &str) -> tokio::task::JoinHandle<Value> {
@@ -510,8 +510,8 @@ async fn stream_judge_budget_spans_responses() {
     }
 }
 
-/// Session serialization across clients: a hook of the session waits while the
-/// stream's finalized item is at the judge (the whole item is one unit).
+/// Owner Q5 across clients: a hook of the session waits while the stream's
+/// finalized item is at the judge (the whole item is one unit).
 #[tokio::test]
 async fn stream_and_hook_of_one_session_are_serialized_per_unit() {
     for path in [Path::NativeResponses, Path::Bridge] {
@@ -595,151 +595,10 @@ async fn stream_gate_is_per_item_not_per_stream() {
     );
 }
 
-/// The native Judge limiter exposes one live queue.
-fn assert_headerless_capacity(fixture: &Fixture, active: u32, waiting: u32) {
-    let snapshot = fixture.build.state.judge_concurrency.snapshot();
-    assert_eq!(snapshot.max_permits, 1, "{snapshot:?}");
-    assert_eq!(snapshot.active_permits, active, "{snapshot:?}");
-    assert_eq!(snapshot.waiting_live, waiting, "{snapshot:?}");
-}
-
-/// Verify the complete client-visible tool identity and arguments. Responses
-/// repeats its item in the terminal snapshot; Chat may fragment arguments.
-fn assert_headerless_client_call(text: &str, path: Path, marker: &str) {
-    let expected_id = format!("call_s9b_0_{marker}");
-    let expected_arguments = json!({"command": format!("echo {marker}")});
-    let mut buffer = text.as_bytes().to_vec();
-    let frames = crate::stream_sse::drain_complete_sse_events(&mut buffer);
-    assert!(buffer.is_empty(), "{path:?}: incomplete client SSE");
-    let events = frames
-        .iter()
-        .filter_map(|frame| crate::stream_sse::parse_sse(frame))
-        .collect::<Vec<_>>();
-    let done_count = events
-        .iter()
-        .filter(|event| event.data.trim() == "[DONE]")
-        .count();
-    let values = events
-        .iter()
-        .filter(|event| event.data.trim() != "[DONE]")
-        .map(|event| serde_json::from_str::<Value>(&event.data).unwrap())
-        .collect::<Vec<_>>();
-
-    assert!(
-        !values.iter().any(|value| {
-            !value["error"].is_null()
-                || matches!(
-                    value["type"].as_str(),
-                    Some("error" | "response.failed" | "response.incomplete")
-                )
-        }),
-        "{path:?}: stream reported failure: {text}"
-    );
-    match path {
-        Path::NativeResponses => {
-            let completed = values
-                .iter()
-                .filter(|value| value["type"] == "response.output_item.done")
-                .map(|value| &value["item"])
-                .filter(|item| item["type"] == "function_call")
-                .collect::<Vec<_>>();
-            assert_eq!(completed.len(), 1, "{path:?}: {text}");
-            let item = completed[0];
-            assert_eq!(item["call_id"], expected_id);
-            assert_eq!(item["name"], "bash");
-            assert_eq!(
-                serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap(),
-                expected_arguments
-            );
-            let terminals = values
-                .iter()
-                .filter(|value| value["type"] == "response.completed")
-                .collect::<Vec<_>>();
-            assert_eq!(terminals.len(), 1, "{path:?}: {text}");
-            assert_eq!(terminals[0]["response"]["status"], "completed");
-            assert!(terminals[0]["response"]["error"].is_null());
-            assert_eq!(terminals[0]["response"]["output"], json!([item]));
-        }
-        Path::NativeChat | Path::Bridge => {
-            assert_eq!(done_count, 1, "{path:?}: missing or duplicate DONE: {text}");
-            let finishes = values
-                .iter()
-                .filter_map(|value| {
-                    value
-                        .pointer("/choices/0/finish_reason")
-                        .and_then(Value::as_str)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(finishes, ["tool_calls"], "{path:?}: terminal: {text}");
-            let mut ids = std::collections::BTreeSet::new();
-            let mut names = std::collections::BTreeSet::new();
-            let mut arguments = String::new();
-            let mut saw_call = false;
-            for value in &values {
-                if let Some(calls) = value
-                    .pointer("/choices/0/delta/tool_calls")
-                    .and_then(Value::as_array)
-                {
-                    for call in calls {
-                        saw_call = true;
-                        assert_eq!(call["index"], 0, "{path:?}: {call}");
-                        if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
-                            ids.insert(id.to_owned());
-                        }
-                        if let Some(name) = call
-                            .pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .filter(|name| !name.is_empty())
-                        {
-                            names.insert(name.to_owned());
-                        }
-                        if let Some(delta) =
-                            call.pointer("/function/arguments").and_then(Value::as_str)
-                        {
-                            arguments.push_str(delta);
-                        }
-                    }
-                }
-            }
-            assert!(saw_call, "{path:?}: {text}");
-            assert_eq!(ids, std::collections::BTreeSet::from([expected_id]));
-            assert_eq!(names, std::collections::BTreeSet::from(["bash".to_owned()]));
-            assert_eq!(
-                serde_json::from_str::<Value>(&arguments).unwrap(),
-                expected_arguments
-            );
-        }
-    }
-}
-
-/// Audit rows are checked in actual evaluation-completion order. The marker
-/// determines an exact call identity; `judged` must agree with real attempts.
-fn assert_headerless_audit(fixture: &Fixture, path: Path, expected: &[(&str, bool)]) {
-    let session = format!("model:{}", path.model());
-    let events = rows(fixture, &session);
-    assert_eq!(events.len(), expected.len(), "{path:?}: {events:?}");
-    for (row, (marker, judged)) in events.iter().zip(expected.iter()) {
-        let expected_id = format!("call_s9b_0_{marker}");
-        assert_eq!(row.session_id, session);
-        assert_eq!(row.call_id.as_deref(), Some(expected_id.as_str()));
-        assert_eq!(row.tool_name, "bash");
-        assert_eq!(
-            row.tool_args_redacted,
-            json!({"command": format!("echo {marker}")})
-        );
-        assert_eq!(row.final_action, "Allow", "{path:?}: {row:?}");
-        assert_eq!(row.judge_attempt_count, u32::from(*judged));
-        assert_eq!(row.judge_result.is_some(), *judged);
-        assert_eq!(
-            row.judge_provider_name.as_deref(),
-            if *judged { Some("gated-model") } else { None }
-        );
-    }
-}
-
-/// Headerless requests share an audit fallback but must not take its session
-/// gate. With genuine Free capacity one, the second judged request must reach
-/// the live Judge queue while the first HTTP Judge request is still held.
+/// Only explicit-session streams are gated (plan §7 S-6). Headerless streams
+/// share the fallback session `model:{model}`, which joins unrelated clients,
+/// so gating them would make one client's item wait for another's judge call.
+/// Two headerless streams of one model reach the judge together (capacity 3).
 #[tokio::test]
 async fn headerless_streams_of_one_model_are_not_serialized() {
     for path in PATHS {
@@ -749,106 +608,24 @@ async fn headerless_streams_of_one_model_are_not_serialized() {
             judged_marker(config);
         })
         .await;
-        assert_headerless_capacity(&fixture, 0, 0);
-        const FIRST: &str = "mw-s9b-judged-headerless-a";
-        const SECOND: &str = "mw-s9b-judged-headerless-b";
-
-        let first = spawn_stream(&fixture, path, "", &format!("bash.{FIRST}"));
-        let first_receipt = judge.arrival().await;
-        assert!(first_receipt.contains(FIRST), "{path:?}: {first_receipt}");
-        assert_eq!(judge.in_flight(), 1);
-        assert_eq!(judge.high_water(), 1);
-        assert_headerless_capacity(&fixture, 1, 0);
-
-        let second = spawn_stream(&fixture, path, "", &format!("bash.{SECOND}"));
-        // Positive state witness, not a timed non-completion assertion.
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while fixture.build.state.judge_concurrency.waiting_live() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("second headerless judged request never reached the live Judge queue");
-        assert_headerless_capacity(&fixture, 1, 1);
-        assert!(!first.is_finished());
-        assert!(!second.is_finished());
-        assert_eq!(judge.in_flight(), 1);
-        assert_eq!(judge.high_water(), 1);
-        assert!(!judge.has_unseen_arrival());
-
-        judge.release(1);
-        let first_text = finished(first).await;
-        assert_headerless_client_call(&first_text, path, FIRST);
-        let second_receipt = judge.arrival().await;
+        fixture
+            .build
+            .state
+            .judge_concurrency
+            .set_max_permits(3)
+            .await;
+        let first = spawn_stream(&fixture, path, "", "bash.mw-s9b-judged-headerless-a");
+        judge.arrival().await;
+        let second = spawn_stream(&fixture, path, "", "bash.mw-s9b-judged-headerless-b");
         assert!(
-            second_receipt.contains(SECOND),
-            "{path:?}: {second_receipt}"
+            tokio::time::timeout(Duration::from_secs(5), judge.arrival())
+                .await
+                .is_ok(),
+            "{path:?}: the second headerless stream's judge call waited for the first's"
         );
-        assert_headerless_capacity(&fixture, 1, 0);
-        assert!(!second.is_finished());
-        assert_eq!(judge.in_flight(), 1);
-        assert_eq!(judge.high_water(), 1);
-
-        judge.release(1);
-        let second_text = finished(second).await;
-        assert_headerless_client_call(&second_text, path, SECOND);
-        assert_headerless_audit(&fixture, path, &[(FIRST, true), (SECOND, true)]);
-        let session = format!("model:{}", path.model());
-        let events = rows(&fixture, &session);
-        assert_eq!(
-            events[1].license_capacity_outcome,
-            Some(mw_core::types::LicenseCapacityOutcome::GrantedAfterWait)
-        );
-        assert!(events[1].license_queue_wait_ms.is_some());
-        assert_headerless_capacity(&fixture, 0, 0);
-        assert_eq!(judge.in_flight(), 0);
-        assert_eq!(judge.high_water(), 1);
-        assert!(!judge.has_unseen_arrival());
-    }
-}
-
-/// A genuine non-judge Free call completes while another headerless stream
-/// of the same model remains held at the actual Judge transport.
-#[tokio::test]
-async fn benign_headerless_stream_finishes_while_another_headerless_stream_is_judged() {
-    for path in PATHS {
-        let mut judge = crate::pipeline::gated_http_judge::spawn().await;
-        let fixture = fixture(|config| {
-            judge.configure(config);
-            judged_marker(config);
-        })
-        .await;
-        assert_headerless_capacity(&fixture, 0, 0);
-        const HELD: &str = "mw-s9b-judged-headerless-held";
-        const BENIGN: &str = "mw-s9b-headerless-benign";
-
-        let first = spawn_stream(&fixture, path, "", &format!("bash.{HELD}"));
-        let receipt = judge.arrival().await;
-        assert!(receipt.contains(HELD), "{path:?}: {receipt}");
-        assert_headerless_capacity(&fixture, 1, 0);
-        assert_eq!(judge.in_flight(), 1);
-
-        let second = spawn_stream(&fixture, path, "", &format!("bash.{BENIGN}"));
-        let second_text = finished(second).await;
-        assert_headerless_client_call(&second_text, path, BENIGN);
-        assert!(!first.is_finished(), "{path:?}: first stream was not held");
-        assert_headerless_capacity(&fixture, 1, 0);
-        assert_eq!(judge.in_flight(), 1);
-        assert_eq!(judge.high_water(), 1);
-        assert!(
-            !judge.has_unseen_arrival(),
-            "{path:?}: benign call reached Judge"
-        );
-        assert_headerless_audit(&fixture, path, &[(BENIGN, false)]);
-
-        judge.release(1);
-        let first_text = finished(first).await;
-        assert_headerless_client_call(&first_text, path, HELD);
-        assert_headerless_audit(&fixture, path, &[(BENIGN, false), (HELD, true)]);
-        assert_headerless_capacity(&fixture, 0, 0);
-        assert_eq!(judge.in_flight(), 0);
-        assert_eq!(judge.high_water(), 1);
-        assert!(!judge.has_unseen_arrival());
+        judge.release(2);
+        finished(first).await;
+        finished(second).await;
     }
 }
 

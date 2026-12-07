@@ -23,6 +23,8 @@ pub struct NotificationCredentialReferences {
     pub headers: BTreeMap<String, SecretReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smtp_password: Option<SecretReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_key: Option<SecretReference>,
 }
 
 impl fmt::Debug for NotificationCredentialReferences {
@@ -39,6 +41,7 @@ impl NotificationCredentialReferences {
             .iter_mut()
             .chain(value.headers.values_mut())
             .chain(value.smtp_password.iter_mut())
+            .chain(value.routing_key.iter_mut())
         {
             match reference {
                 SecretReference::File { path } => *path = "<redacted>".into(),
@@ -49,7 +52,10 @@ impl NotificationCredentialReferences {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.endpoint.is_none() && self.headers.is_empty() && self.smtp_password.is_none()
+        self.endpoint.is_none()
+            && self.headers.is_empty()
+            && self.smtp_password.is_none()
+            && self.routing_key.is_none()
     }
 
     fn references(&self) -> impl Iterator<Item = &SecretReference> {
@@ -57,6 +63,7 @@ impl NotificationCredentialReferences {
             .iter()
             .chain(self.headers.values())
             .chain(self.smtp_password.iter())
+            .chain(self.routing_key.iter())
     }
 }
 
@@ -66,8 +73,18 @@ impl NotificationChannelConfig {
         if (refs.endpoint.is_some() && !self.endpoint.is_empty())
             || (refs.smtp_password.is_some()
                 && self.smtp_password.as_ref().is_some_and(|v| !v.is_empty()))
+            || (refs.routing_key.is_some()
+                && self.routing_key.as_ref().is_some_and(|v| !v.is_empty()))
             || (refs.smtp_password.is_some() && self.kind != AlertChannel::Email)
-            || (!refs.headers.is_empty() && !matches!(self.kind, AlertChannel::Webhook))
+            || (refs.routing_key.is_some() && self.kind != AlertChannel::PagerDuty)
+            || (!refs.headers.is_empty()
+                && !matches!(
+                    self.kind,
+                    AlertChannel::Webhook
+                        | AlertChannel::Slack
+                        | AlertChannel::Discord
+                        | AlertChannel::PagerDuty
+                ))
         {
             return Err(CredentialError::InvalidReference);
         }
@@ -354,7 +371,9 @@ fn resolve_channel(
     if let Some(reference) = &refs.smtp_password {
         resolved.smtp_password = Some(get(reference)?);
     }
-
+    if let Some(reference) = &refs.routing_key {
+        resolved.routing_key = Some(get(reference)?);
+    }
     for (name, reference) in &refs.headers {
         resolved.headers.insert(name.clone(), get(reference)?);
     }

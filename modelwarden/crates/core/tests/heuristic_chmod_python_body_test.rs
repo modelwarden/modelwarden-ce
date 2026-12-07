@@ -1,7 +1,7 @@
-//! Chmod names in a quoted Python text-edit body are data when the interpreter
-//! cannot run a process or change a file mode. All commands below are inert
-//! strings; the port marker outside each body exercises the raw whole-command
-//! chmod fallback.
+//! R7: chmod names in a quoted Python text-edit body are data when the
+//! interpreter cannot run a process or change a file mode. All commands below
+//! are inert strings; the port marker outside each body exercises the raw
+//! whole-command chmod fallback.
 //!
 //! Backticked spellings reproduce the live notes' legacy command-extraction
 //! trigger. At base 5eb28011 all four positive cases are chmod blocks; the
@@ -346,9 +346,9 @@ EOF"#,
     );
 }
 
-/// Without `-I`, `sys.path` starts with the working directory, so an
-/// allowlisted import can load a module the same command wrote. Only isolated
-/// mode is admitted.
+/// reviewer's review: without `-I`, `sys.path` starts with the working
+/// directory, so an allowlisted import can load a module the same command
+/// wrote. Only isolated mode is admitted.
 #[test]
 fn python_without_isolated_mode_keeps_the_match() {
     check(

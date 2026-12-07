@@ -197,14 +197,18 @@ fn existing_hard_block_wins_over_arithmetic_review() {
 
 #[test]
 fn existing_first_flag_is_preserved() {
-    let call = call(
-        "anthropic",
-        "Bash",
-        "command",
-        r#"x='a[$(chmod 4755 /var/tmp/x)]'; (( x ))"#,
-    );
+    let engine = HeuristicEngine::new();
+    // Alone, `(( x ))` is flagged by the arithmetic review only: W5M no longer
+    // reads an arithmetic command as a group (Reviewer, 2026-12-04).
+    let arithmetic_only = r#"x='a[$(chmod 4755 /var/tmp/x)]'; (( x ))"#;
     assert_eq!(
-        HeuristicEngine::new().evaluate(&call),
+        engine.evaluate(&call("anthropic", "Bash", "command", arithmetic_only)),
+        HeuristicVerdict::Flag("shell_arithmetic_reparse".into())
+    );
+    // An ordinary flag in the same call keeps its reason.
+    let with_sweep = format!("{arithmetic_only}; $cmd -TERM -1");
+    assert_eq!(
+        engine.evaluate(&call("anthropic", "Bash", "command", &with_sweep)),
         HeuristicVerdict::Flag("macos_process_sweep".into())
     );
 }

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """ModelWarden Codex plugin: PreToolUse and PostToolUse hooks (hooks mode).
 
-
 Usage: modelwarden_hook.py pre-tool-use | tool-outcome   (hook JSON on stdin)
 
 ``pre-tool-use`` sends the tool call Codex is about to run to the local ModelWarden
@@ -12,9 +11,10 @@ native PreToolUse permission result. Codex's own model traffic is never touched.
 Invariants (tests: tests/test_hooks_mode.py):
 1. stdout is empty or exactly one JSON object; diagnostics go to stderr only.
 2. Never emits ``allow``: an allowed call produces no output, so Codex's own approval
-   policy still applies. This Free build denies a call needing confirmation.
+   policy still applies. A ModelWarden ask is decided on the proxy side (the proxy waits
+   for the local approvals CLI (`mw-proxy approvals`)); this hook only ever sees ``none`` or ``deny``.
    Codex ignores a hook ``ask`` (it would let the call run), so an ``ask`` from an
-   unexpected proxy is turned into a deny with its rule/Judge detail or reason.
+   unexpected proxy is turned into a deny.
 3. Every failure (unreachable proxy, timeout, non-200, invalid verdict, bad stdin,
    unreadable state, missing or rejected client key) denies when fail-closed (the
    default) and stays silent, with a stderr note, when fail_open is set.
@@ -23,11 +23,11 @@ Invariants (tests: tests/test_hooks_mode.py):
    kept per session) exceeds 240 s, never below ``timeout_seconds`` and at most
    ``MAX_TIMEOUT_SECONDS`` (3,590 s), 10 s inside the hook ``timeout`` in hooks.json
    (3,600 s). The request declares what is left of it (``client_deadline_ms``), so the
-   proxy answers before it. A watchdog thread applies the fail policy and exits 0 when it
-   expires, even if the proxy is trickling bytes (an HTTP socket timeout only bounds each
-   read), because Codex lets the call run when its own hook timeout fires. After the
-   answer is written, the kept T's write gets at most ``HOOK_BUDGET_WRITE_WAIT_SECONDS``
-   (0.25 s) before the process exits.
+   proxy answers, and ends any held approval, before it. A watchdog thread applies the
+   fail policy and exits 0 when it expires, even if the proxy is trickling bytes (an HTTP
+   socket timeout only bounds each read), because Codex lets the call run when its own
+   hook timeout fires. After the answer is written, the kept T's write gets at most
+   ``HOOK_BUDGET_WRITE_WAIT_SECONDS`` (0.25 s) before the process exits.
 5. The client key is sent as a Bearer header only when one is configured; never printed.
 6. The tool-outcome report is informational: short deadline, silent on any error, exit 0.
 7. Hooks mode that was never enabled (no ``modelwarden/hooks.json``) has no opinion: the
@@ -42,7 +42,7 @@ Invariants (tests: tests/test_hooks_mode.py):
    Opt out with ``"send_context": false`` in ``modelwarden/hooks.json`` or
    MODELWARDEN_HOOKS_SEND_CONTEXT=0.
 9. With send_host_identity on (the default), the call carries this machine's host name as
-   the OS reports it (``socket.gethostname()``), so local audit logs can tell terminals on
+   the OS reports it (``socket.gethostname()``), so audit logs can tell terminals on
    different machines apart. It is display-only, never a verdict input; no environment
    value is read for it. A failing or empty name sends no ``host``. Opt out with
    ``"send_host_identity": false`` in ``modelwarden/hooks.json`` or
@@ -50,9 +50,9 @@ Invariants (tests: tests/test_hooks_mode.py):
 10. Under the same setting, the call carries the Codex thread name of this session as
    ``terminal_name`` (source ``codex_thread_name``), read from the last 256 KiB of
    ``$CODEX_HOME/session_index.jsonl`` (the newest line naming this session wins), with
-   hidden characters removed and at most 120 characters. It is display only (for local audit
-   logs) and never reaches the judge. A missing or unreadable index,
-   an unnamed thread or any error sends no name, and logs record the session ID.
+   hidden characters removed and at most 120 characters. It is display only (shown in
+   audit logs) and never reaches the judge. A missing or unreadable index, an unnamed
+   thread or any error sends no name, and logs fall back to the session ID.
 """
 
 from __future__ import annotations
@@ -67,18 +67,22 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-# Codex's own PreToolUse ``timeout`` in hooks.json. Codex 0.169.0 honours 3600 s.
-# On a timeout Codex runs the call, so the hook's wait stays the margin inside it.
+# Codex's own PreToolUse ``timeout`` in hooks.json. Codex 0.169.0 honours 3600 s (a hook
+# answering at 3,500 s was neither killed nor ignored; plan hook-deadline-follows-timeout-020,
+# step 0). On a timeout Codex runs the call, so the hook's wait stays the margin inside it.
 AGENT_HOOK_TIMEOUT_SECONDS = 3600.0
 AGENT_HOOK_MARGIN_SECONDS = 10.0
 MAX_TIMEOUT_SECONDS = AGENT_HOOK_TIMEOUT_SECONDS - AGENT_HOOK_MARGIN_SECONDS
 # The proxy's time for one call (T) before it has said one: 240 s (wire contract v1.1).
 DEFAULT_HOOK_BUDGET_MS = 240_000
-# The built-in wait at T = 240 s: 1,100 s (keeping room for controller/judge waits).
+# The built-in wait at T = 240 s: the proxy's 240 s, Codex's held approval (840 s), its 5 s
+# grace and a 5 s margin (contract v1.1: 1,090 s), plus 10 s for the transcript read and the
+# key before the request is sent.
 DEFAULT_TIMEOUT_SECONDS = 1100.0
 # Every controller before 0.4.21 wrote its default, 870 s, into the state. It is read as
 # today's default, so an upgrade needs no new hooks-mode setup; any other value stands.
@@ -100,9 +104,10 @@ DETAIL_LABEL = re.compile(r"^[A-Za-z0-9_.:-]{1,120}\Z")
 KEY_FILES = ("hooks-client-key", "client-api-key")
 FALSE_VALUES = ("0", "false", "no", "off")
 # Judge context (mirrors the Claude Code plugin, 0.3.30). The plugin keeps no message count,
-# per-message cut or total of its own: every message and tool-call record of the read window
-# goes whole, and the proxy's judge budget decides what the judge reads, exactly as on /v1.
-# Only the read windows (I/O bounds) and the transport limit below remain.
+# per-message cut or total of its own (owner 2026-11-24, plan hook-deadline-follows-timeout-020):
+# every message and tool-call record of the read window goes whole, and the proxy's judge
+# budget decides what the judge reads, exactly as on /v1. Only the read windows (I/O bounds)
+# and the transport limit below remain.
 CONTEXT_TAIL_BYTES = 4 * 1024 * 1024
 # Wider window, searched only when the tail holds no user request: a long agentic turn can
 # bury the user's request under more than the tail's worth of tool output.
@@ -123,20 +128,130 @@ CUT_TO_FIT_NOTE = "\n[cut to fit the hook request limit]"
 # records itself and escapes every message text and record input (escape_records), so no
 # text can carry an exact record prefix: each one gets a backslash, which the proxy then marks.
 RECORDS_MARK = "escaped-v2"
-# A Workspace wake line, the notice a terminal workspace types into the session
-# when a shared post arrives ("[Workspace Notice] New for), is never the user's
-# request: it takes no earlier slot. The exact shape only, the same as the
-# proxy's R36 WAKE_LINE (judge_context.rs), which labels the ones the judge sees
-# (Claude Code plugin 0.3.20, 2026-10-25).
-_WAKE_LINE = re.compile(
-    r"\A\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?"
-    r"\[Workspace Notice\] New for [^:\n]{1,80}: [^\n]{0,600}"
-    r"Read them with workspace_messages[^\n]{0,80}\s*\Z"
-)
+CONTEXT_LATEST_REQUESTS_MARK = "1"
+_GATEWAY_LABEL = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+
+
+def sanitize_label(value: Any, max_bytes: int = 256) -> str | None:
+    """Deterministically normalize a tool_use_id (max 256) or agent_id (max 128)
+    to satisfy hook_gateway::is_label ([A-Za-z0-9._-]), matching dedupe::normalize_call_id."""
+    if not isinstance(value, str) or value == "":
+        return None
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes and _GATEWAY_LABEL.match(value):
+        return value
+    return "mw_" + hashlib.sha256(encoded).hexdigest()
+
+
+# Optional user-configured workspace wake and agent-relay patterns driven by
+# MODELWARDEN_WAKE_NOTICE_REGEX and MODELWARDEN_AGENT_RELAY_REGEX (default empty / inert).
+_WAKE_CACHE: tuple[str, re.Pattern[str] | None] = ("", None)
+_RELAY_CACHE: tuple[str, re.Pattern[str] | None] = ("", None)
+
+
+def _optional_env_regex(
+    env_name: str, cache: tuple[str, re.Pattern[str] | None]
+) -> tuple[str, re.Pattern[str] | None]:
+    raw = (os.environ.get(env_name) or "").strip()
+    if raw == cache[0]:
+        return cache
+    if not raw or len(raw) > 4096:
+        return (raw, None)
+    try:
+        return (raw, re.compile(raw))
+    except re.error:
+        return (raw, None)
+
+
+def _is_wake_line(text: str) -> bool:
+    global _WAKE_CACHE
+    _WAKE_CACHE = _optional_env_regex("MODELWARDEN_WAKE_NOTICE_REGEX", _WAKE_CACHE)
+    return _WAKE_CACHE[1] is not None and _WAKE_CACHE[1].search(text) is not None
+
+
+def _agent_relay(text: str) -> bool:
+    """Whether ``text`` is a post relayed from another agent (not a person's)."""
+    global _RELAY_CACHE
+    _RELAY_CACHE = _optional_env_regex("MODELWARDEN_AGENT_RELAY_REGEX", _RELAY_CACHE)
+    pattern = _RELAY_CACHE[1]
+    if pattern is None:
+        return False
+    found = pattern.match(text)
+    if found is None:
+        return False
+    if found.lastindex:
+        who = (found.groupdict().get("who") or found.group(1) or "").strip()
+        return bool(who) and not who.endswith("(person)")
+    return "(person)" not in found.group(0)
+
+
 # Rendered records are `[tool call ...]` / `[tool result ...]`. The same prefix inside transcript
-# text is escaped to `\[tool call ...` so a message cannot imitate a record (same scheme as the
-# Claude Code plugin, decision D20). This reader renders no tool records itself.
-RECORD_PREFIX = re.compile(r"\[(\s*)(tool[\s_-]*(?:call|result))", re.IGNORECASE)
+# text (including Unicode NFKD/confusable/zero-width look-alikes and backslash-prefixed forms) is
+# replaced with `[text, not a record: tool call/result`, matching Claude Code / OpenCode / Pi and
+# judge_context::escape_records.
+_RECORD_PREFIX = re.compile(r"\\?\[[\s*_`~]*tool[\s_\-.:]*(call|result)")
+_ASCII_RECORD_SAFE = re.compile(r"\A[\x20-\x5a\x5d-\x7e\r\n\t]*\Z")
+_EXTRA_INVISIBLE = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+_CONFUSABLES: dict[str, str] = {}
+for _plain, _alikes in (
+    ("a", "аɑα"),
+    ("c", "сϲᴄ"),
+    ("e", "еҽ℮"),
+    ("l", "ӏǀ1|"),
+    ("o", "оοօᴏ0"),
+    ("r", "гᴦ"),
+    ("s", "ѕꜱ"),
+    ("t", "тτ"),
+    ("u", "υսᴜ"),
+    ("-", "‐‑‒–—―−﹘﹣"),
+    ("[", "【〔〚⟦❲⁅⦋"),
+):
+    for _alike in _alikes:
+        _CONFUSABLES[_alike] = _plain
+
+
+def _is_invisible(ch: str) -> bool:
+    if ch in _EXTRA_INVISIBLE:
+        return True
+    cat = unicodedata.category(ch)
+    return cat == "Cf" or cat.startswith("M")
+
+
+def _record_skeleton(text: str) -> tuple[str, list[tuple[int, int]]]:
+    skeleton_chars: list[str] = []
+    origins: list[tuple[int, int]] = []
+    for index, original in enumerate(text):
+        start = index
+        end = index + 1
+        for decomposed in unicodedata.normalize("NFKD", original):
+            if _is_invisible(decomposed):
+                continue
+            for lower in decomposed.lower():
+                mapped = _CONFUSABLES.get(lower, lower)
+                skeleton_chars.append(mapped)
+                for _ in mapped:
+                    origins.append((start, end))
+    return "".join(skeleton_chars), origins
+
+
+def escape_records(text: str) -> str:
+    """Mark record prefixes as text (NFKD + confusables + invisible strip); idempotent."""
+    source = str(text)
+    if _ASCII_RECORD_SAFE.match(source):
+        return source
+    skeleton, origins = _record_skeleton(source)
+    parts: list[str] = []
+    copied = 0
+    for found in _RECORD_PREFIX.finditer(skeleton):
+        start = origins[found.start()][0]
+        end = origins[found.end() - 1][1]
+        if start < copied:
+            continue
+        parts.append(source[copied:start])
+        parts.append(f"[text, not a record: tool {found.group(1)}")
+        copied = end
+    parts.append(source[copied:])
+    return "".join(parts)
 # Text Codex itself injects as "user" messages (not authored by the user). Used only when a
 # line carries no ``content_item_kinds`` metadata (older Codex versions).
 GENERATED_USER_PREFIXES = (
@@ -200,12 +315,165 @@ def _owned_private_text(path: Path, limit: int, *, private: bool) -> str:
         os.close(descriptor)
 
 
+_AUTHORITY_RE = re.compile(r"^(https?)://([^/?#\\]*)", re.IGNORECASE)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SPACE_OR_BS_RE = re.compile(r"[\s\\]")
+_ASCII_HOST_RE = re.compile(r"\A[a-z0-9.-]+\Z")
+_IPV6_HOST_RE = re.compile(r"\A\[[0-9a-f:.]+\]\Z")
+_NUMERIC_IPV4_LIKE_RE = re.compile(
+    r"\A(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)){0,3}\Z",
+    re.IGNORECASE,
+)
+_CANONICAL_IPV4_RE = re.compile(
+    r"\A(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}\Z"
+)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_BAD_PERCENT_RE = re.compile(r"%(?![0-9a-f]{2})", re.IGNORECASE)
+
+
+def _is_canonical_ipv4(host: str) -> bool:
+    if not _CANONICAL_IPV4_RE.match(host):
+        return False
+    return all(0 <= int(octet) <= 255 for octet in host.split("."))
+
+
+def _local_hostname(hostname: str) -> bool:
+    host = hostname.lower().strip("[]")
+    dns_host = host.rstrip(".")
+    return (
+        dns_host == "localhost"
+        or dns_host.endswith(".localhost")
+        or dns_host in (
+            "localhost.localdomain",
+            "localhost6",
+            "localhost6.localdomain6",
+            "ip6-localhost",
+            "ip6-loopback",
+        )
+        or (bool(re.fullmatch(r"127\.\d+\.\d+\.\d+", host)) and _is_canonical_ipv4(host))
+        or host in ("0.0.0.0", "::1", "::", "::ffff:0:0")
+        or bool(re.fullmatch(r"::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}", host))
+    )
+
+
+def inspect_destination(raw: Any) -> dict[str, Any]:
+    """K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
+    dot/encoded path traversals, control characters, backslashes, and userinfo."""
+    invalid = {"parsed": False, "local": True, "comparable": False, "origin": None, "remote_exempt": False}
+    if not isinstance(raw, str) or not raw.strip():
+        return invalid
+    value = raw.strip()
+    try:
+        parsed = urlsplit(value)
+        port_num = parsed.port
+    except ValueError:
+        return invalid
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return invalid
+    match = _AUTHORITY_RE.match(value)
+    if not match:
+        return invalid
+    scheme = match.group(1).lower()
+    authority = match.group(2)
+    host_port = authority[authority.rfind("@") + 1 :] if "@" in authority else authority
+    raw_port: str | None = None
+    if host_port.startswith("["):
+        end = host_port.find("]")
+        if end < 0:
+            return invalid
+        raw_host = host_port[: end + 1].lower()
+        tail = host_port[end + 1 :]
+        if tail:
+            if not tail.startswith(":"):
+                return invalid
+            raw_port = tail[1:]
+    else:
+        colon = host_port.rfind(":")
+        if colon >= 0:
+            raw_host = host_port[:colon].lower()
+            raw_port = host_port[colon + 1 :]
+        else:
+            raw_host = host_port.lower()
+    rest = value[match.end() :]
+    raw_path = re.split(r"[?#]", rest, maxsplit=1)[0]
+    host = parsed.hostname.lower()
+    ascii_host = bool(_IPV6_HOST_RE.match(raw_host) if raw_host.startswith("[") else _ASCII_HOST_RE.match(raw_host))
+    numeric_alias = bool(_NUMERIC_IPV4_LIKE_RE.match(raw_host)) and not _is_canonical_ipv4(raw_host)
+    valid_port = raw_port is None or (raw_port.isdigit() and 1 <= int(raw_port) <= 65535)
+    safe_path = (
+        not any(part in (".", "..") for part in raw_path.split("/"))
+        and _ENCODED_TRAVERSAL_RE.search(raw_path) is None
+        and _BAD_PERCENT_RE.search(raw_path) is None
+    )
+    local = _local_hostname(host) or numeric_alias
+    effective_port = port_num if port_num is not None else (443 if scheme == "https" else 80)
+    origin_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    origin = f"{scheme}://{origin_host}:{effective_port}"
+    comparable = (
+        scheme == parsed.scheme.lower()
+        and ascii_host
+        and not numeric_alias
+        and valid_port
+        and safe_path
+        and _CONTROL_RE.search(raw) is None
+        and _SPACE_OR_BS_RE.search(value) is None
+        and "@" not in authority
+        and "?" not in value
+        and "#" not in value
+    )
+    remote_exempt = (not local) and ascii_host and (not numeric_alias) and scheme == parsed.scheme.lower()
+    return {
+        "parsed": True,
+        "local": local,
+        "comparable": comparable,
+        "origin": origin,
+        "remote_exempt": remote_exempt,
+    }
+
+
+def display_base_url(base_url: str) -> str:
+    """Sanitized base URL for user-facing audit links and diagnostics (no userinfo/query/fragment)."""
+    try:
+        parts = urlsplit(base_url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return "the configured proxy"
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        port = f":{parts.port}" if parts.port is not None else ""
+        path = parts.path.rstrip("/")
+        return f"{parts.scheme.lower()}://{host}{port}{'' if path == '/' else path}"
+    except ValueError:
+        return "the configured proxy"
+
+
+def _codex_hooks_installed_in_config(home: Path) -> bool:
+    """Whether ``$CODEX_HOME/config.toml`` still contains ModelWarden's managed hooks block."""
+    cfg = home / "config.toml"
+    try:
+        descriptor = os.open(cfg, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            return False
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            text = handle.read(1024 * 1024).decode("utf-8", errors="replace")
+        return "# BEGIN MODELWARDEN CODEX HOOKS" in text or "modelwarden-codex@modelwarden-codex-local" in text
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+
+
 def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
     """The hooks-mode state the controller wrote, or None when hooks mode is not enabled."""
-    path = codex_home(env) / "modelwarden" / "hooks.json"
+    home = codex_home(env)
+    path = home / "modelwarden" / "hooks.json"
     try:
         os.lstat(path)
     except FileNotFoundError:
+        if _codex_hooks_installed_in_config(home):
+            raise HookFailure("the hooks-mode state file is missing while Codex hooks are enabled")
         return None
     except OSError as error:
         raise HookFailure("the hooks-mode state is unreadable") from error
@@ -218,8 +486,7 @@ def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
     base_url = state.get("base_url")
     if not isinstance(base_url, str):
         raise HookFailure("the hooks-mode state has no proxy address")
-    parts = urlsplit(base_url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+    if not inspect_destination(base_url)["comparable"]:
         raise HookFailure("the hooks-mode proxy address is invalid")
     base = base_url.rstrip("/")
     state["base_url"] = base[:-3] if base.endswith("/v1") else base
@@ -250,11 +517,11 @@ def hook_wait_seconds(timeout_seconds: float, budget_ms: Any) -> float:
     return min(MAX_TIMEOUT_SECONDS, max(timeout_seconds, timeout_seconds + (budget - DEFAULT_HOOK_BUDGET_MS) / 1000))
 
 
-# The proxy sends T (``hook_budget_ms``) with every verdict. Each PreToolUse
-# is a new process, so the session's latest T is kept in
-# $CODEX_HOME/modelwarden/hook-budget/<sha256(session)[:32]>.json, 0600 in a
-# 0700 directory. A kept T can only lengthen the wait. Reading or writing it
-# never changes a verdict.
+# The proxy sends T (``hook_budget_ms``) with every verdict (plan
+# hook-deadline-follows-timeout-020). Each PreToolUse is a new process, so the session's
+# latest T is kept in $CODEX_HOME/modelwarden/hook-budget/<sha256(session)[:32]>.json, 0600
+# in a 0700 directory. A kept T can only lengthen the wait. Reading or writing it never
+# changes a verdict.
 
 
 def hook_budget_file(env: Mapping[str, str], session_id: Any) -> Path | None:
@@ -367,18 +634,219 @@ def client_key(env: Mapping[str, str]) -> str | None:
     return None
 
 
-def post_json(base_url: str, path: str, body: Mapping[str, Any], key: str | None, timeout: float) -> tuple[int, bytes]:
+CORRELATION_HEADER_MAX_CHARS = 128
+_CORRELATION_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_CORRELATION_SECRET_ENV_NAME = re.compile(
+    r"(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)",
+    re.IGNORECASE,
+)
+_CORRELATION_NUMERIC_PID = re.compile(r"^[1-9][0-9]{0,15}\Z")
+_CORRELATION_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_CORRELATION_NON_ASCII = re.compile(r"[^\x20-\x7e]+")
+CORRELATION_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("terminal_id", "MODELWARDEN_TERMINAL_ID", "X-ModelWarden-Terminal-Id", False),
+    ("terminal_generation", "MODELWARDEN_TERMINAL_GENERATION", "X-ModelWarden-Terminal-Generation", False),
+    ("run_id", "MODELWARDEN_RUN_ID", "X-ModelWarden-Run-Id", False),
+    ("agent_label", "MODELWARDEN_AGENT_LABEL", "X-ModelWarden-Agent-Label", False),
+    ("client_pid", "MODELWARDEN_CLIENT_PID", "X-ModelWarden-Client-Pid", True),
+    ("tty_dev", "MODELWARDEN_TTY_DEV", "X-ModelWarden-Tty-Dev", False),
+)
+
+SOFT_RESTART_MAX_ELAPSED_MS = 2_500
+SOFT_RESTART_DEFAULT_DELAYS_MS: tuple[int, ...] = (150, 300, 600, 900)
+_FALLBACK_PID_UNSET = object()
+
+
+def sanitize_correlation_value(raw: Any, max_len: int = CORRELATION_HEADER_MAX_CHARS) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _CORRELATION_NON_ASCII.sub("", _CORRELATION_CONTROL_CHARS.sub("", raw)).strip()
+    return cleaned[:max_len].strip() if len(cleaned) > max_len else cleaned
+
+
+def sanitize_env_context_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for field, _env_var, _header, _is_pid in CORRELATION_SPECS:
+        mapped = raw.get(field)
+        if isinstance(mapped, str) and _CORRELATION_ENV_NAME.match(mapped) and not _CORRELATION_SECRET_ENV_NAME.search(mapped):
+            result[field] = mapped
+    return result
+
+
+def discovery_file_path(env: Mapping[str, str]) -> Path | None:
+    explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    directory = session_mode_dir(env)
+    return directory / "client.json" if directory is not None else None
+
+
+def read_env_context_map(env: Mapping[str, str], state: Mapping[str, Any] | None = None) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    if isinstance(state, Mapping):
+        merged.update(sanitize_env_context_map(state.get("env_context_map")))
+    path = discovery_file_path(env)
+    if path is not None:
+        try:
+            document = json.loads(_owned_private_text(path, MAX_STATE_BYTES, private=False))
+            if isinstance(document, dict) and (document.get("version") is None or document.get("version") == 1):
+                merged.update(sanitize_env_context_map(document.get("env_context_map")))
+        except (HookFailure, ValueError, OSError):
+            pass
+    return merged
+
+
+def correlation_headers(
+    env: Mapping[str, str],
+    *,
+    env_context_map: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+    fallback_pid: Any = _FALLBACK_PID_UNSET,
+) -> dict[str, str]:
+    mapping = (
+        sanitize_env_context_map(env_context_map)
+        if env_context_map is not None
+        else read_env_context_map(env, state)
+    )
+    if fallback_pid is _FALLBACK_PID_UNSET:
+        parent = os.getppid() if hasattr(os, "getppid") else 0
+        default_pid: int | None = parent if isinstance(parent, int) and parent > 0 else os.getpid()
+    else:
+        default_pid = fallback_pid if isinstance(fallback_pid, int) and not isinstance(fallback_pid, bool) and fallback_pid > 0 else None
+    headers: dict[str, str] = {}
+    for field, env_var, header_name, is_pid in CORRELATION_SPECS:
+        direct = sanitize_correlation_value(env.get(env_var))
+        mapped_name = mapping.get(field)
+        mapped = sanitize_correlation_value(env.get(mapped_name)) if mapped_name else ""
+        if is_pid:
+            value = ""
+            if _CORRELATION_NUMERIC_PID.match(direct):
+                value = direct
+            elif _CORRELATION_NUMERIC_PID.match(mapped):
+                value = mapped
+            elif default_pid is not None and default_pid > 0:
+                value = str(default_pid)
+            if value:
+                headers[header_name] = value
+        else:
+            value = direct or mapped
+            if value:
+                headers[header_name] = value
+    return headers
+
+
+def resolve_soft_restart_retry_config(
+    retry_ms: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, tuple[int, ...]]:
+    raw = retry_ms if retry_ms is not None else ((env.get("MODELWARDEN_SOFT_RESTART_RETRY_MS") or "").strip() if env else "")
+    if raw is None or raw == "":
+        return SOFT_RESTART_MAX_ELAPSED_MS, SOFT_RESTART_DEFAULT_DELAYS_MS
+    if isinstance(raw, (list, tuple)):
+        parsed = tuple(
+            min(SOFT_RESTART_MAX_ELAPSED_MS, max(0, int(item)))
+            for item in raw
+            if isinstance(item, (int, float)) and not isinstance(item, bool) and item >= 0
+        )
+        return SOFT_RESTART_MAX_ELAPSED_MS, parsed
+    if isinstance(raw, str) and "," in raw:
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if parts and all(part.isdigit() for part in parts):
+            return SOFT_RESTART_MAX_ELAPSED_MS, tuple(min(SOFT_RESTART_MAX_ELAPSED_MS, int(part)) for part in parts)
+        return SOFT_RESTART_MAX_ELAPSED_MS, SOFT_RESTART_DEFAULT_DELAYS_MS
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError):
+        return SOFT_RESTART_MAX_ELAPSED_MS, SOFT_RESTART_DEFAULT_DELAYS_MS
+    if numeric < 0 or numeric != numeric:  # NaN check
+        return SOFT_RESTART_MAX_ELAPSED_MS, SOFT_RESTART_DEFAULT_DELAYS_MS
+    budget = min(SOFT_RESTART_MAX_ELAPSED_MS, int(numeric))
+    if budget == 0:
+        return 0, ()
+    if budget == SOFT_RESTART_MAX_ELAPSED_MS:
+        return SOFT_RESTART_MAX_ELAPSED_MS, SOFT_RESTART_DEFAULT_DELAYS_MS
+    delays = tuple(max(1, (delay * budget) // SOFT_RESTART_MAX_ELAPSED_MS) for delay in SOFT_RESTART_DEFAULT_DELAYS_MS)
+    return budget, delays
+
+
+def is_soft_restart_retryable_error(error: BaseException, *, response_received: bool = False) -> bool:
+    if response_received:
+        return False
+    return isinstance(error, (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected))
+
+
+def describe_network_error(error: BaseException) -> str:
+    text = str(error).strip() or type(error).__name__
+    return bounded(text, 200)
+
+
+def with_soft_restart_retry(
+    attempt_fn: Any,
+    *,
+    deadline: float | None = None,
+    retry_ms: Any = None,
+    env: Mapping[str, str] | None = None,
+    monotonic: Any = time.monotonic,
+    sleep: Any = time.sleep,
+) -> Any:
+    max_elapsed_ms, delays_ms = resolve_soft_restart_retry_config(retry_ms, env)
+    retry_deadline = monotonic() + (max_elapsed_ms / 1000.0)
+    attempt = 0
+    while True:
+        attempt_state: dict[str, bool] = {"response_received": False}
+        try:
+            return attempt_fn(attempt, attempt_state)
+        except Exception as error:  # noqa: BLE001
+            if (
+                not is_soft_restart_retryable_error(error, response_received=attempt_state.get("response_received", False))
+                or attempt >= len(delays_ms)
+            ):
+                raise
+            hard_stop = min(retry_deadline, deadline) if deadline is not None else retry_deadline
+            remaining = hard_stop - monotonic()
+            if remaining <= 0:
+                raise
+            delay = min(delays_ms[attempt] / 1000.0, remaining)
+            if delay > 0:
+                sleep(delay)
+            if deadline is not None and monotonic() >= deadline:
+                raise
+            attempt += 1
+
+
+def post_json(
+    base_url: str,
+    path: str,
+    body: Mapping[str, Any],
+    key: str | None,
+    timeout: float,
+    extra_headers: Mapping[str, str] | None = None,
+    _state: dict[str, bool] | None = None,
+) -> tuple[int, bytes]:
     """One HTTP request with a hard deadline. Returns (status, body)."""
+    if not inspect_destination(base_url)["comparable"]:
+        raise HookFailure("the hooks-mode proxy address is invalid")
     target = urlsplit(base_url)
     connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
     connection = connection_class(target.hostname, target.port, timeout=timeout)
     try:
         payload = json.dumps(body, ensure_ascii=True).encode("ascii")
-        headers = {"Content-Type": "application/json", "Accept": "application/json", "Content-Length": str(len(payload))}
+        headers: dict[str, str] = {}
+        if isinstance(extra_headers, Mapping):
+            for name, value in extra_headers.items():
+                if isinstance(name, str) and isinstance(value, str) and value:
+                    headers[name] = value
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        headers["Content-Length"] = str(len(payload))
         if key:
             headers["Authorization"] = f"Bearer {key}"
         connection.request("POST", path, body=payload, headers=headers)
         response = connection.getresponse()
+        if _state is not None:
+            _state["response_received"] = True
         data = response.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
             raise HookFailure("the proxy's answer was too large")
@@ -387,16 +855,14 @@ def post_json(base_url: str, path: str, body: Mapping[str, Any], key: str | None
         connection.close()
 
 
-# --- Session modes
-# --------------------------------- The owner switches one Codex session with a
-# typed `modelwarden: audit|heuristics-only| offline|on [time]` line
-# (heuristics-only). The UserPromptSubmit hook reports it to the proxy and
-# blocks the prompt. In Offline mode every hook acts as if ModelWarden were not
-# installed: it reads the proxy's signed ledger beside client.json and asks
-# nothing.
+# --- Session modes (plan session-modes.md rev 4) ---------------------------------
+# The owner switches one Codex session with a typed `modelwarden: audit|heuristics-only|
+# offline|on [time]` line (heuristics-only: owner 2026-10-19). The UserPromptSubmit hook reports it to the proxy and blocks the
+# prompt. In Offline mode every hook acts as if ModelWarden were not installed:
+# it reads the proxy's signed ledger beside client.json and asks nothing.
 
 SESSION_MODE_LINE = re.compile(
-    r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden-)(heuristics[-_]only|audit|offline|on|status)\b\s*(\S.*)?$",
+    r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)\b\s*(\S.*)?$",
     re.IGNORECASE | re.DOTALL,
 )
 SESSION_MODE_TIMEOUT_SECONDS = 5.0
@@ -627,7 +1093,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
             session_mode = "active (checks enabled)"
         key_state = "found" if client_key(env) else "missing (no client key discovered)"
         fail_policy = "allow (fail-open)" if fail_open_requested(env, state) else "block (fail-closed)"
-        base = state["base_url"].rstrip("/")
+        base = display_base_url(state["base_url"]).rstrip("/")
         return blocked(
             "\n".join(
                 [
@@ -638,7 +1104,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
                     f"if unreachable: {fail_policy}",
                     f"session mode: {session_mode}",
                     "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-status",
-                    "config: local config.json (ModelWarden Community Edition has no web dashboard)",
+                    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
                 ]
             )
         )
@@ -649,9 +1115,16 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
             return blocked(f"ModelWarden: {error}. Nothing changed.")
         body["duration_secs"] = secs
     try:
-        status, response = post_json(state["base_url"], "/v1/hooks/session-mode", body, client_key(env), SESSION_MODE_TIMEOUT_SECONDS)
+        status, response = post_json(
+            state["base_url"],
+            "/v1/hooks/session-mode",
+            body,
+            client_key(env),
+            SESSION_MODE_TIMEOUT_SECONDS,
+            extra_headers=correlation_headers(env, state=state),
+        )
     except (HookFailure, OSError, http.client.HTTPException) as error:
-        return blocked(f"ModelWarden at {state['base_url']} could not be reached ({error}), so the mode was not changed.")
+        return blocked(f"ModelWarden at {display_base_url(state['base_url'])} could not be reached ({describe_network_error(error)}), so the mode was not changed.")
     try:
         answer = json.loads(response.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
@@ -680,7 +1153,7 @@ def explain_details(details: Any, base_url: str) -> tuple[str | None, str | None
     if action:
         parts.append(f"Judge {action}" + (f" ({risk})" if risk else "") + (f": {reasoning}" if reasoning else ""))
     url = details.get("audit_url")
-    link = base_url + url if isinstance(url, str) and AUDIT_URL_PATTERN.match(url) else None
+    link = display_base_url(base_url) + url if isinstance(url, str) and AUDIT_URL_PATTERN.match(url) else None
     return ("; ".join(parts) or None), link
 
 
@@ -698,45 +1171,63 @@ def _optional(value: Any) -> str | None:
     return value if isinstance(value, str) and value != "" else None
 
 
-def license_warning_text(warning: Any) -> str | None:
-    """The person-facing line for the proxy's optional ``license_warning`` (Maintainer's contract,
-    slice 6.6): its message, with the cutoff when one is set. Every field is re-checked here;
-    anything malformed shows nothing rather than guessing."""
-    if not isinstance(warning, dict):
-        return None
-    message = warning.get("message")
-    if not isinstance(message, str) or not message.strip():
-        return None
-    text = f"ModelWarden licence: {bounded(message, 400)}"
-    cutoff = warning.get("cutoff")
-    if isinstance(cutoff, str) and cutoff.strip() and cutoff not in message:
-        text += f" (cutoff {bounded(cutoff, 40)})"
-    return text
-
-
-def with_license_warning(output: dict[str, Any] | None, verdict: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Adds the licence warning as top-level ``systemMessage``; the decision is unchanged."""
-    text = license_warning_text(verdict.get("license_warning"))
-    if text is None:
-        return output
-    combined = dict(output) if output is not None else {}
-    combined["systemMessage"] = text
-    return combined
-
-
 def verdict_output(verdict: Any, state: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The Codex hook output for a proxy verdict, or None for no objection. A licence
-    warning rides along as ``systemMessage`` without changing the decision."""
+    """The Codex hook output for a proxy verdict, or None for no objection."""
     if not isinstance(verdict, dict):
         raise HookFailure("ModelWarden returned an unreadable verdict")
-    return with_license_warning(decision_output(verdict, state), verdict)
+    return decision_output(verdict, state)
+
+
+STRUCTURED_LABEL = re.compile(r"^[A-Za-z0-9_.:/-]{1,120}\Z")
+LICENSE_REFUSAL_CODES = frozenset(
+    {
+        "license_required",
+        "update_required",
+        "license_api_locked",
+        "license_credential_unavailable",
+    }
+)
+
+
+def _structured_label(value: Any) -> str | None:
+    return value if isinstance(value, str) and STRUCTURED_LABEL.match(value) else None
+
+
+def format_structured_reason(
+    verdict: Mapping[str, Any],
+    fallback: str = "ModelWarden safety policy",
+    *,
+    summary: str | None = None,
+) -> str:
+    details = verdict.get("details") if isinstance(verdict.get("details"), Mapping) else {}
+    rule_id = _structured_label(verdict.get("rule_id")) or _structured_label(details.get("rule_id"))
+    raw_code = _structured_label(verdict.get("code")) or _structured_label(details.get("code"))
+    code = None if (not rule_id and raw_code in LICENSE_REFUSAL_CODES) else raw_code
+    raw_reason = bounded(verdict.get("reason")) if isinstance(verdict.get("reason"), str) else ""
+    primary = rule_id or code
+    secondary = code if rule_id and code and code != rule_id else None
+    clean_summary = summary.strip() if isinstance(summary, str) and summary.strip() else ""
+    if clean_summary and not (primary and clean_summary == primary and raw_reason):
+        base = clean_summary
+    elif raw_reason:
+        base = raw_reason
+    else:
+        base = fallback
+    if not primary:
+        return base
+    text = base
+    if f"[{primary}]" not in text:
+        text = f"[{primary}] {text}"
+    if secondary and secondary not in text:
+        text = f"{text} (code: {secondary})"
+    return text
 
 
 def decision_output(verdict: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any] | None:
     """The decision part of the hook output, or None for no objection."""
-    reason = verdict.get("reason")
-    reason = reason if isinstance(reason, str) and reason.strip() else "ModelWarden safety policy"
     summary, link = explain_details(verdict.get("details"), state["base_url"])
+    deny_text = format_structured_reason(verdict, "ModelWarden safety policy")
+    ask_text = format_structured_reason(verdict, "ModelWarden safety policy", summary=summary)
     suffix = f" (details: {link})" if link else ""
     decision = verdict.get("decision")
     if decision == "none":
@@ -745,9 +1236,14 @@ def decision_output(verdict: Mapping[str, Any], state: Mapping[str, Any]) -> dic
             sys.stderr.write(f"[modelwarden] {bounded(notice)}\n")
         return None
     if decision == "deny":
-        return deny(f"Blocked by ModelWarden: {reason}{suffix}")
+        return deny(f"Blocked by ModelWarden: {deny_text}{suffix}")
     if decision == "ask":
-        return deny(f"Blocked by ModelWarden: {summary or reason}{suffix}")
+        # Codex ignores a hook ask (the call would run). The proxy holds Codex asks
+        # for local operator approval itself, so an ask here means an older proxy: block it.
+        return deny(
+            "ModelWarden asks for confirmation, which Codex hooks cannot show, so the call is blocked: "
+            f"{ask_text}{suffix}"
+        )
     raise HookFailure("ModelWarden returned an unknown decision")
 
 
@@ -778,16 +1274,24 @@ TERMINAL_NAME_MAX_CHARS = 120
 
 def codex_thread_name(env: Mapping[str, str], session_id: str) -> str | None:
     """This session's Codex thread name from ``session_index.jsonl``, or None (display only)."""
+    descriptor: int | None = None
     try:
         path = codex_home(env) / "session_index.jsonl"
-        with open(path, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            handle.seek(max(0, info.st_size - THREAD_INDEX_TAIL_BYTES))
-            tail = handle.read(THREAD_INDEX_TAIL_BYTES)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            return None
+        tail = _read_tail(descriptor, info.st_size, THREAD_INDEX_TAIL_BYTES)
     except (OSError, HookFailure):
         return None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
     name = None
     # The first line of a cut tail is partial and fails to parse, like any malformed line.
     for line in tail.splitlines():
@@ -801,10 +1305,6 @@ def codex_thread_name(env: Mapping[str, str], session_id: str) -> str | None:
         return None
     clean = "".join(char for char in name if char.isprintable()).strip()
     return clean[:TERMINAL_NAME_MAX_CHARS] or None
-
-
-def escape_records(text: str) -> str:
-    return RECORD_PREFIX.sub(r"\\[\1\2", text)
 
 
 def _record_name(name: Any) -> str:
@@ -883,21 +1383,57 @@ def _message_text(entry: Any, current_call_id: str | None = None) -> tuple[str, 
     return role, escape_records(text)
 
 
+def _tool_result_status(payload: Mapping[str, Any]) -> str:
+    if payload.get("is_error") is True or payload.get("status") in ("error", "failed"):
+        return "error"
+    output = payload.get("output")
+    if isinstance(output, str):
+        first = output.lstrip()
+        if first.startswith("Exit code: ") and not first.startswith("Exit code: 0"):
+            return "error"
+    return "ok"
+
+
 def _transcript_messages(data: bytes, partial_first_line: bool, current_call_id: str | None = None) -> list[dict[str, str]]:
     lines = data.split(b"\n")
     if partial_first_line and lines:
         lines = lines[1:]
     messages: list[dict[str, str]] = []
+    call_records: dict[str, tuple[int, str]] = {}
     for line in lines:
         if not line.strip():
             continue
         try:
-            found = _message_text(json.loads(line.decode("utf-8", errors="replace")), current_call_id)
+            entry = json.loads(line.decode("utf-8", errors="replace"))
         except (ValueError, RecursionError):
             continue
+        # Attach content-free `[tool result NAME: ok|error]` onto matching earlier call records;
+        # unmatched outputs are dropped and tool output content is never sent.
+        if isinstance(entry, dict) and entry.get("type") == "response_item":
+            item_payload = entry.get("payload")
+            if isinstance(item_payload, dict) and item_payload.get("type") in (
+                "function_call_output",
+                "custom_tool_call_output",
+                "local_shell_call_output",
+            ):
+                cid = item_payload.get("call_id")
+                if isinstance(cid, str) and cid and cid != current_call_id and cid in call_records:
+                    idx, tool_name = call_records.pop(cid)
+                    messages[idx]["content"] += f"\n[tool result {tool_name}: {_tool_result_status(item_payload)}]"
+                continue
+        found = _message_text(entry, current_call_id)
         if found is not None:
             # Whole: only the body limit (_fit_context_to_body) ever leaves anything out.
+            msg_idx = len(messages)
             messages.append({"role": found[0], "content": found[1]})
+            if isinstance(entry, dict) and entry.get("type") == "response_item":
+                item_payload = entry.get("payload")
+                if isinstance(item_payload, dict):
+                    kind = item_payload.get("type")
+                    cid = item_payload.get("call_id")
+                    if kind in ("function_call", "custom_tool_call", "local_shell_call") and isinstance(cid, str) and cid:
+                        tool_name = _record_name("local_shell" if kind == "local_shell_call" else item_payload.get("name"))
+                        call_records[cid] = (msg_idx, tool_name)
     return messages
 
 
@@ -916,8 +1452,13 @@ def _read_tail(descriptor: int, size: int, window: int) -> bytes:
 
 
 def _user_words(message: dict[str, str]) -> bool:
-    """A user message holding the user's own words: not a Workspace wake line."""
-    return message["role"] == "user" and _WAKE_LINE.match(message["content"]) is None
+    """A user message holding the user's own words: not a configured wake line, not a post
+    relayed from another agent."""
+    return (
+        message["role"] == "user"
+        and not _is_wake_line(message["content"])
+        and not _agent_relay(message["content"])
+    )
 
 
 def _body_bytes(value: Any) -> int:
@@ -1015,6 +1556,7 @@ def pre_tool_use(
     state: dict[str, Any] | None = None,
     deadline: float | None = None,
     received: dict[str, Any] | None = None,
+    retry_ms: Any = None,
 ) -> dict[str, Any] | None:
     """Returns the hook output (a deny) or None; raises HookFailure for the fail policy.
     ``deadline`` is the monotonic time the whole run must end by (the watchdog enforces it;
@@ -1041,13 +1583,14 @@ def pre_tool_use(
     payload = {
         "client": "codex",
         "session_id": data["session_id"],
-        "tool_use_id": _optional(data.get("tool_use_id")),
+        "tool_use_id": sanitize_label(data.get("tool_use_id"), 256),
+        "agent_id": sanitize_label(data.get("agent_id"), 128),
         "tool_name": data["tool_name"],
         "tool_input": data.get("tool_input"),
         "cwd": _optional(data.get("cwd")),
         "permission_mode": _optional(data.get("permission_mode")),
-        # The OS this agent runs on, which picks the judge's read lists. Always
-        # sent: it is not host identity and names no machine.
+        # The OS this agent runs on, which picks the judge's read lists (owner
+        # #20126). Always sent: it is not host identity and names no machine.
         "client_os": sys.platform,
     }
     payload = {name: value for name, value in payload.items() if value is not None or name == "tool_input"}
@@ -1055,6 +1598,9 @@ def pre_tool_use(
         host = machine_host()
         if host:
             payload["host"] = host
+        project_dir = _optional(data.get("project_dir")) or _optional(env.get("CODEX_PROJECT_DIR"))
+        if project_dir:
+            payload["project_dir"] = project_dir
         name = codex_thread_name(env, data["session_id"])
         if name:
             payload["terminal_name"] = name
@@ -1062,26 +1608,43 @@ def pre_tool_use(
     if send_context_enabled(env, state):
         messages = read_transcript_context(data.get("transcript_path"), current_call_id=_optional(data.get("tool_use_id")))
         if messages:
-            payload["context"] = {"messages": messages, "records": RECORDS_MARK}
+            context_obj: dict[str, Any] = {"messages": messages, "records": RECORDS_MARK}
+            if any(_user_words(message) for message in messages):
+                context_obj["latest_requests"] = CONTEXT_LATEST_REQUESTS_MARK
+            payload["context"] = context_obj
             # Under the proxy's body limit: only the context shrinks, never the call.
             payload = _fit_context_to_body(payload)
-    # What is left of the hook's wait, declared so the proxy answers before it;
-    # the proxy only ever answers sooner because of it.
+    # What is left of the hook's wait, declared so the proxy answers (and ends a held
+    # approval) before it; the proxy only ever answers sooner because of it.
     if deadline is None:
         deadline = time.monotonic() + hook_wait_seconds(state["timeout_seconds"], read_hook_budget(env, data["session_id"]))
-    payload["client_deadline_ms"] = max(1, int((deadline - time.monotonic()) * 1000))
-    try:
+    extra_headers = correlation_headers(env, state=state)
+    key = client_key(env)
+
+    def _attempt(_attempt_idx: int, attempt_state: dict[str, bool]) -> tuple[int, bytes]:
+        payload["client_deadline_ms"] = max(1, int((deadline - time.monotonic()) * 1000))
         # The socket bound sits slightly past the deadline so the watchdog, which owns the
         # fail policy and the exit, always fires first; it only bounds a single read.
         remaining = max(0.5, deadline - time.monotonic()) + 2.0
-        status, body = post_json(state["base_url"], "/v1/hooks/tool-call", payload, client_key(env), remaining)
+        return post_json(
+            state["base_url"],
+            "/v1/hooks/tool-call",
+            payload,
+            key,
+            remaining,
+            extra_headers=extra_headers,
+            _state=attempt_state,
+        )
+
+    try:
+        status, body = with_soft_restart_retry(_attempt, deadline=deadline, retry_ms=retry_ms, env=env)
     except HookFailure:
         raise
     except (OSError, http.client.HTTPException) as error:
-        raise HookFailure(f"ModelWarden at {state['base_url']} is unreachable: {error}") from error
+        raise HookFailure(f"ModelWarden at {display_base_url(state['base_url'])} is unreachable: {describe_network_error(error)}") from error
     if status == 401:
         raise HookFailure(
-            f"ModelWarden at {state['base_url']} rejected the client key (HTTP 401); "
+            f"ModelWarden at {display_base_url(state['base_url'])} rejected the client key (HTTP 401); "
             "set MODELWARDEN_CLIENT_API_KEY or rerun the hooks-mode setup with the key"
         )
     if status != 200:
@@ -1100,6 +1663,8 @@ def pre_tool_use(
 
 def get_json(base_url: str, path: str, key: str | None, timeout: float) -> tuple[int, bytes]:
     """One GET with a hard deadline. Returns (status, body)."""
+    if not inspect_destination(base_url)["comparable"]:
+        raise HookFailure("the hooks-mode proxy address is invalid")
     target = urlsplit(base_url)
     connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
     connection = connection_class(target.hostname, target.port, timeout=timeout)
@@ -1118,27 +1683,9 @@ def get_json(base_url: str, path: str, key: str | None, timeout: float) -> tuple
 
 
 def session_start(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
-    """SessionStart: show a pending licence warning once at the start (``GET
-    /v1/license-warning``, read-only). Informational: every failure shows nothing."""
-    try:
-        state = load_state(env)
-        if state is None:
-            return None
-        try:
-            data = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            data = {}
-        session_id = data.get("session_id") if isinstance(data, dict) else None
-        if isinstance(session_id, str) and session_id and offline_mode("codex", session_id, env):
-            return None
-        status, body = get_json(state["base_url"], "/v1/license-warning", client_key(env), SESSION_START_TIMEOUT_SECONDS)
-        if status != 200:
-            return None
-        answer = json.loads(body.decode("utf-8"))
-        text = license_warning_text(answer.get("warning")) if isinstance(answer, dict) else None
-        return {"systemMessage": text} if text else None
-    except Exception:  # noqa: BLE001 - informational, never alters or delays the session
-        return None
+    """SessionStart hook entry point (silent no-op in ModelWarden Community Edition)."""
+    _ = (raw, env)
+    return None
 
 
 def tool_outcome(raw: str, env: Mapping[str, str]) -> None:
@@ -1155,12 +1702,19 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> None:
         body = {
             "client": "codex",
             "session_id": data["session_id"],
-            "tool_use_id": _optional(data.get("tool_use_id")),
+            "tool_use_id": sanitize_label(data.get("tool_use_id"), 256),
             "tool_name": _optional(data.get("tool_name")),
             "outcome": "ran",
         }
         body = {name: value for name, value in body.items() if value is not None}
-        post_json(state["base_url"], "/v1/hooks/tool-outcome", body, client_key(env), OUTCOME_TIMEOUT_SECONDS)
+        post_json(
+            state["base_url"],
+            "/v1/hooks/tool-outcome",
+            body,
+            client_key(env),
+            OUTCOME_TIMEOUT_SECONDS,
+            extra_headers=correlation_headers(env, state=state),
+        )
     except Exception:  # noqa: BLE001 - informational report, never alters or delays the tool
         return
 
@@ -1193,17 +1747,16 @@ def main(
     # may hold can keep the process. Tests that run main in-process record it.
     hard_exit_fn = os._exit if hard_exit_fn is None else hard_exit_fn
     mode = argv[0] if argv else ""
-    raw = stdin.read()
     if mode == "tool-outcome":
-        tool_outcome(raw, env)
+        tool_outcome(stdin.read(), env)
         return 0
     if mode == "session-start":
-        output = session_start(raw, env)
+        output = session_start(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
         return 0
     if mode == "user-prompt-submit":
-        output = user_prompt_submit(raw, env)
+        output = user_prompt_submit(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
         return 0
@@ -1259,15 +1812,17 @@ def main(
         timers.append(timer)
         return deadline
 
-    # The watchdog is armed at the built-in wait before any cache I/O, and only lengthened after
-    # a good read of the kept T.
+    # Arm the watchdog BEFORE reading stdin or cache I/O so a hanging stdin
+    # pipe can never stall until Codex's 3600s fail-open timeout; lengthen
+    # afterwards only when a valid kept T extends the wait.
     deadline = arm(state["timeout_seconds"])
-    wait = hook_wait_seconds(state["timeout_seconds"], read_hook_budget(env, _session_id_of(raw)))
-    if wait > state["timeout_seconds"]:
-        timers[0].cancel()
-        deadline = arm(wait)
     received: dict[str, Any] = {}
     try:
+        raw = stdin.read()
+        wait = hook_wait_seconds(state["timeout_seconds"], read_hook_budget(env, _session_id_of(raw)))
+        if wait > state["timeout_seconds"]:
+            timers[0].cancel()
+            deadline = arm(wait)
         output = pre_tool_use(raw, env, state, deadline, received)
     except HookFailure as failure:
         fail(failure, state)
@@ -1279,9 +1834,9 @@ def main(
         # After the answer is written: keep the verdict's T for the session's next check (best
         # effort; an old proxy sends none and the built-in wait stays). Codex waits for this
         # process to exit, so the write and its sweep get at most HOOK_BUDGET_WRITE_WAIT_SECONDS
-        # in a daemon thread; a stalled filesystem then ends with the process, never with
-        # Codex's own timeout. The answer is already flushed, so that exit is a hard one that
-        # touches no stream.
+        # in a daemon thread; a stalled filesystem then ends with the process,
+        # never with Codex's own timeout. The answer is already flushed, so that exit is a hard
+        # one that touches no stream.
         try:
             writer = threading.Thread(
                 target=write_hook_budget, args=(env, received["session_id"], received["hook_budget_ms"]), daemon=True

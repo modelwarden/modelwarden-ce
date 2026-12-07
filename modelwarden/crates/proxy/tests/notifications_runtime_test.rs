@@ -13,8 +13,24 @@ use axum::{
     routing::post,
 };
 use mw_core::config::NotificationChannelConfig;
-use mw_proxy::notifications::NotificationTestSendError;
-use mw_proxy::notifications::send_test_notification;
+use mw_core::egress_policy::EgressPolicy;
+use mw_proxy::notifications::{
+    NotificationTestSendError, send_test_notification, send_test_notification_with_policy,
+};
+
+async fn send_test_loopback(
+    channel: NotificationChannelConfig,
+) -> Result<(), NotificationTestSendError> {
+    send_test_notification_with_policy(channel, &EgressPolicy::loopback_for_test(), &[]).await
+}
+
+fn captured(store: &mw_core::observability::ErrorStore) -> usize {
+    store
+        .all(0, usize::MAX)
+        .iter()
+        .map(|report| usize::try_from(report.occurrence_count()).unwrap_or(usize::MAX))
+        .sum()
+}
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -116,7 +132,7 @@ async fn prepared_notification_sources_reach_all_http_senders_after_source_delet
         std::fs::remove_file(path).unwrap();
     }
     for ch in &cfg.alerting.notification_channels {
-        send_test_notification(prepared.resolve(ch).unwrap())
+        send_test_loopback(prepared.resolve(ch).unwrap())
             .await
             .unwrap();
     }
@@ -231,7 +247,7 @@ async fn notification_redirects_never_forward_headers_or_payload_credentials() {
         status.store(code, Ordering::SeqCst);
         for kind in ["Webhook"] {
             assert_eq!(
-                send_test_notification(config(kind, &endpoint))
+                send_test_loopback(config(kind, &endpoint))
                     .await
                     .unwrap_err(),
                 NotificationTestSendError::Http,
@@ -291,7 +307,7 @@ async fn prepared_notification_publication_retains_loaded_sources_and_rejects_fa
                 .resolve(&running.alerting.notification_channels[0])
                 .unwrap()
         };
-        send_test_notification(resolved).await.unwrap();
+        send_test_loopback(resolved).await.unwrap();
     }
 
     let temp = credential_directory();
@@ -444,9 +460,7 @@ async fn dashboard_test_sender_delivers_actual_provider_payloads_to_local_receiv
         axum::serve(listener, app).await.unwrap();
     });
     for kind in ["Webhook"] {
-        send_test_notification(config(kind, &endpoint))
-            .await
-            .unwrap();
+        send_test_loopback(config(kind, &endpoint)).await.unwrap();
     }
     task.abort();
     let values = received.lock().unwrap();
@@ -491,7 +505,7 @@ async fn smtp_test_uses_actual_sender_and_reports_tls_rejection_without_downgrad
     });
     let mut channel = config("Email", "127.0.0.1");
     channel.smtp_port = Some(address.port());
-    let result = tokio::time::timeout(Duration::from_secs(4), send_test_notification(channel))
+    let result = tokio::time::timeout(Duration::from_secs(4), send_test_loopback(channel))
         .await
         .unwrap();
     assert_eq!(result.unwrap_err(), NotificationTestSendError::Smtp);
@@ -516,7 +530,7 @@ async fn failed_and_disabled_sends_do_not_report_success_or_leak_destination() {
         .await
         .unwrap();
     });
-    let result = send_test_notification(config("Webhook", &endpoint))
+    let result = send_test_loopback(config("Webhook", &endpoint))
         .await
         .unwrap_err();
     assert_eq!(result, NotificationTestSendError::Http);
@@ -629,6 +643,7 @@ async fn automatic_delivery_uses_reloaded_credentials_and_global_enable_flag() {
         .unwrap();
     });
     let mut cfg = ModelWardenConfig::default_valid();
+    cfg.egress.allow_loopback = true;
     cfg.alerting.notification_channels = vec![config("Webhook", &endpoint)];
     let config_source = Arc::new(RwLock::new(cfg));
     let alerts = Arc::new(std::sync::RwLock::new(builtin_webhook_alerts()));
@@ -706,6 +721,14 @@ async fn automatic_delivery_uses_reloaded_credentials_and_global_enable_flag() {
     })
     .await
     .unwrap();
+    let mut attempts_503 = 0usize;
+    while seen.try_recv().is_ok() {
+        attempts_503 += 1;
+    }
+    assert!(
+        attempts_503 >= 1,
+        "transient 503 retries should also deliver"
+    );
     {
         let store = error_store.lock().unwrap();
         let report = store.all(0, 1)[0];
@@ -784,6 +807,7 @@ async fn automatic_notification_sources_keep_loaded_values_and_isolate_unavailab
     );
     let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut cfg = ModelWardenConfig::default_valid();
+    cfg.egress.allow_loopback = true;
     let mut good = config("Webhook", &endpoint);
     good.headers.clear();
     good.name = "ready".into();
@@ -877,7 +901,7 @@ async fn automatic_notification_sources_keep_loaded_values_and_isolate_unavailab
             Some(expected)
         );
         tokio::time::timeout(Duration::from_secs(3), async {
-            while errors.lock().unwrap().len() < cycle + 1 {
+            while captured(&errors.lock().unwrap()) < cycle + 1 {
                 tokio::task::yield_now().await;
             }
         })
@@ -886,7 +910,7 @@ async fn automatic_notification_sources_keep_loaded_values_and_isolate_unavailab
     }
     {
         let store = errors.lock().unwrap();
-        assert_eq!(store.len(), 3);
+        assert_eq!(captured(&store), 3);
         for report in store.all(0, 10) {
             assert_eq!(report.category, ErrorCategory::ConfigError);
             let text = serde_json::to_string(report).unwrap();
@@ -909,6 +933,6 @@ async fn automatic_notification_sources_keep_loaded_values_and_isolate_unavailab
             .await
             .is_err()
     );
-    assert_eq!(errors.lock().unwrap().len(), 3);
+    assert_eq!(captured(&errors.lock().unwrap()), 3);
     peer.abort();
 }

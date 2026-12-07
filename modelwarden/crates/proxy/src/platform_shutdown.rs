@@ -54,7 +54,44 @@ pub async fn wait_for_shutdown() -> io::Result<ShutdownReason> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub async fn wait_for_shutdown() -> io::Result<ShutdownReason> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+
+    let mut interrupt = ctrl_c()?;
+    let mut close = ctrl_close()?;
+    let mut break_signal = ctrl_break()?;
+    let mut logoff = ctrl_logoff()?;
+    let mut shutdown = ctrl_shutdown()?;
+
+    tokio::select! {
+        value = interrupt.recv() => received(value, ShutdownReason::Interrupt, "CTRL_C"),
+        value = close.recv() => received(value, ShutdownReason::ConsoleClose, "CTRL_CLOSE"),
+        value = break_signal.recv() => {
+            received(value, ShutdownReason::ConsoleBreak, "CTRL_BREAK")
+        }
+        value = logoff.recv() => received(value, ShutdownReason::ConsoleLogoff, "CTRL_LOGOFF"),
+        value = shutdown.recv() => {
+            received(value, ShutdownReason::ConsoleShutdown, "CTRL_SHUTDOWN")
+        }
+    }
+}
+
+#[cfg(windows)]
+fn received(
+    value: Option<()>,
+    reason: ShutdownReason,
+    signal_name: &'static str,
+) -> io::Result<ShutdownReason> {
+    value.map(|()| reason).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{signal_name} stream closed before shutdown"),
+        )
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 pub async fn wait_for_shutdown() -> io::Result<ShutdownReason> {
     tokio::signal::ctrl_c().await?;
     Ok(ShutdownReason::Interrupt)

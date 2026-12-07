@@ -26,7 +26,8 @@ sha2 = "0.10"
 hmac = "0.12"
 zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "rustls-native-certs"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 unicode-normalization = "0.1"
 notify = "8"
 
@@ -38,17 +39,30 @@ tikv-jemallocator = { version = "0.7", features = ["stats", "background_threads_
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = []
+debug-unredacted = []
 test-helpers = ["mw-core/test-helpers"]
 
 [dev-dependencies]
+rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled"] }
 ed25519-dalek = "2"
 # Fresh in-memory OAuth TLS fixtures; reuse the existing ring backend.
 rcgen = { version = "=0.14.2", default-features = false, features = ["crypto", "ring"] }
-# Disposable SMTP acceptance uses a local CA through SSL_CERT_FILE. This
-# test-only root-store feature leaves release SMTP's WebPKI trust unchanged.
-lettre = { version = "0.11", default-features = false, features = ["rustls-native-certs"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"

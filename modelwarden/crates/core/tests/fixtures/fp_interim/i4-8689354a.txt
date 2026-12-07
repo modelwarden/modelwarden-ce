@@ -1,4 +1,4 @@
-cd /home/user/projects/workspace/worktrees/attention/persistent/tests && python3 - <<'EOF'
+cd /home/user/projects/example-app/tests && python3 - <<'EOF'
 p='attn_probe.py'
 s=open(p).read()
 s=s.replace('''            tab, tabpx = tab_class(base, img, box) if base is not None else ("n/a", 0)''','''            tab, tabpx = tab_class(base, img, (box[0], box[1], box[2], TAB_H)) if base is not None else ("n/a", 0)''')
@@ -48,7 +48,7 @@ gate_run() {
     env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
         HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
         XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache" \
-        XDG_RUNTIME_DIR="$work/runtime" WORKSPACE_PERSISTENT_SOCKET="$sockdir/s" WORKSPACE_PERSISTENT_CONTROL_SOCKET="$sockdir/c" \
+        XDG_RUNTIME_DIR="$work/runtime" APP_DAEMON_SOCKET="$sockdir/s" APP_DAEMON_CONTROL_SOCKET="$sockdir/c" \
         BUILD="$build" EVIDENCE="$evidence" HERE="$here" WORK="$work" GATE="$gname" \
         xvfb-run $(xvfb_display) -s "-screen 0 1900x1000x24 -nolisten tcp" \
         dbus-run-session -- /bin/bash "$work/inner.sh" 2>"$evidence/session-stderr.log"
@@ -57,8 +57,8 @@ gate_run() {
 cat >"$work/inner.sh" <<'INNER'
 set -eo pipefail
 . "$HERE/gatelib.sh"
-export WORKSPACE_PERSISTENT=1 SHELL=/usr/bin/bash
-export QT_LOGGING_RULES="workspace.attention.debug=true"
+export APP_DAEMON_MODE=1 SHELL=/usr/bin/bash
+export QT_LOGGING_RULES="example.app.debug=true"
 xi() { python3 "$HERE/xinput.py" "$@"; }
 probe() { python3 "$HERE/attn_probe.py" "$@"; }
 grab() { python3 "$HERE/grab_compare.py" grab "$DISPLAY" "$EVIDENCE/$1.png" --stable-ms 300 >/dev/null 2>&1 || true; }

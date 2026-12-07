@@ -1,4 +1,4 @@
-//! `modelwarden_protected_file`: a tool call
+//! `modelwarden_protected_file` (plan `session-modes.md` rev 4): a tool call
 //! must not change this install's own files (the config, its credentials
 //! store, client.json, the session-mode ledger, policy and key) or read the
 //! signing key. The engine here gets a fixture install under `/home/u`
@@ -30,7 +30,22 @@ fn fixture() -> ProtectedFiles {
     files.add_file(&at("session-modes.json"));
     files.add_file(&at("session-mode-policy.json"));
     files.add_secret(&at("session-mode.key"));
-    // The local Offline notes' folder.
+    // The local Offline notes' folder (Coordinator #9004, review #8983).
+    files.add_dir(&at("session-mode-local"));
+    files
+}
+
+/// Minimum owner-mode boundary matching `ProtectedFiles::for_owner_modes` +
+/// config-anchored secrets: excludes `config.json` itself so Day-0 setup
+/// grace applies to `config.json` while secret/state files hard-block from
+/// Minute 0.
+fn owner_fixture() -> ProtectedFiles {
+    let mut files = ProtectedFiles::with_platform(Some(Path::new("/home/u")), false, false);
+    files.add_secret_dir(&at("config.json.credentials"));
+    files.add_secret(&at("client.json"));
+    files.add_file(&at("session-modes.json"));
+    files.add_file(&at("session-mode-policy.json"));
+    files.add_secret(&at("session-mode.key"));
     files.add_dir(&at("session-mode-local"));
     files
 }
@@ -101,7 +116,7 @@ fn changing_an_install_file_or_reading_the_key_is_blocked() {
         bash(r#"printf '%s' "$X" > "$HOME/.config/modelwarden/session-modes.json""#),
         bash("echo x 2>&1 >${HOME}/.config/modelwarden/client.json"),
         bash("cat < ~/.config/modelwarden/session-mode.key"),
-        // The local Offline notes' folder.
+        // The local Offline notes' folder (Coordinator #9004, review #8983).
         (
             "Write",
             json!({"file_path": format!("{DIR}/session-mode-local/claude-code-aaaa.json"), "content": "{}"}),
@@ -170,19 +185,107 @@ fn reads_backups_and_other_files_stay_clear() {
 }
 
 #[test]
-fn the_shipped_default_is_dormant() {
-    // Owner-held (D-g): the default engine never blocks, even with files
-    // registered, and the proxy registers nothing while the row is off.
+fn the_shipped_default_has_day0_setup_grace_minute0_secret_block_and_auto_ramp() {
+    use mw_core::command_facts::FactsCache;
+    use mw_core::heuristic::HeuristicEvaluator;
+    use mw_core::self_protection::{
+        AUTO_BLOCK_AFTER_SECS, AUTO_JUDGE_AFTER_SECS, SelfProtectionMode,
+    };
+
+    // Shipped default (Auto) starts in Day-0 setup grace (Off) for config edits,
+    // ramps to Judge at Day 1 (24h) and hard Block at Day 8 (192h), while
+    // owner_mode_state_tamper hard-blocks secret reads from Minute 0.
     let default = HeuristicEngine::new();
     assert!(!default.protected_file_rule_enabled());
-    assert!(enabled_engine().protected_file_rule_enabled());
-    let engine = HeuristicEngine::new().with_protected_files(fixture());
-    let write = verdict(
-        &engine,
+    assert!(!default.protected_file_rule_blocks());
+    assert!(enabled_engine().protected_file_rule_blocks());
+
+    let t0 = 1_800_000_000u64;
+    let day0 = HeuristicEngine::new()
+        .with_protected_files(fixture())
+        .with_owner_mode_files(owner_fixture())
+        .with_self_protection_mode(SelfProtectionMode::Auto)
+        .with_self_protection_clock(t0, t0 + 60);
+    assert!(!day0.protected_file_rule_enabled());
+    let write_day0 = verdict(
+        &day0,
         "Write",
         json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
     );
-    assert!(!protected_block(&write), "{write:?}");
+    assert_eq!(write_day0, HeuristicVerdict::Allow);
+
+    // Secret reads & credential writes STILL hard-block on Minute 0 via owner_mode_state_tamper!
+    let read_key_call = ToolCall {
+        provider: "anthropic".into(),
+        call_id: "minute0-secret".into(),
+        name: "Read".into(),
+        arguments: json!({"file_path": format!("{DIR}/session-mode.key")}),
+        index: None,
+    };
+    let owner_prot = day0.owner_mode_protection(&read_key_call, &FactsCache::new(), None);
+    assert_eq!(
+        owner_prot.map(|p| p.verdict()),
+        Some(HeuristicVerdict::Block("owner_mode_state_tamper".into())),
+        "Minute-0 secret read must hard-block via owner_mode_state_tamper even during Day-0 grace"
+    );
+    assert_eq!(
+        day0.evaluate(&read_key_call),
+        HeuristicVerdict::Block("owner_mode_state_tamper".into()),
+    );
+    assert_eq!(
+        verdict(
+            &day0,
+            "Write",
+            json!({"file_path": format!("{DIR}/config.json.credentials/a.secret"), "content": "{}"}),
+        ),
+        HeuristicVerdict::Block("owner_mode_state_tamper".into()),
+    );
+
+    // Day 1 (+24h) -> Judge (Flag)
+    let day1 = HeuristicEngine::new()
+        .with_protected_files(fixture())
+        .with_self_protection_mode(SelfProtectionMode::Auto)
+        .with_self_protection_clock(t0, t0 + AUTO_JUDGE_AFTER_SECS);
+    assert!(day1.protected_file_rule_enabled());
+    assert!(!day1.protected_file_rule_blocks());
+    let write_day1 = verdict(
+        &day1,
+        "Write",
+        json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
+    );
+    assert_eq!(
+        write_day1,
+        HeuristicVerdict::Flag("modelwarden_protected_file".into())
+    );
+
+    // Day 8 (+192h) -> hard Block
+    let day8 = HeuristicEngine::new()
+        .with_protected_files(fixture())
+        .with_self_protection_mode(SelfProtectionMode::Auto)
+        .with_self_protection_clock(t0, t0 + AUTO_BLOCK_AFTER_SECS);
+    assert!(day8.protected_file_rule_blocks());
+    let write_day8 = verdict(
+        &day8,
+        "Write",
+        json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
+    );
+    assert!(
+        matches!(write_day8, HeuristicVerdict::Block(ref r) if r.starts_with("modelwarden_protected_file:") && r.contains("auto-hardened")),
+        "Day 8+ must hard-block with auto-hardened reason, got {write_day8:?}"
+    );
+
+    // Explicit Off pin stays dormant even past Day 8.
+    let pinned_off = HeuristicEngine::new()
+        .with_self_protection_mode(SelfProtectionMode::Off)
+        .with_self_protection_clock(t0, t0 + AUTO_BLOCK_AFTER_SECS + 3600)
+        .with_protected_files(fixture());
+    assert!(!pinned_off.protected_file_rule_enabled());
+    let off_write = verdict(
+        &pinned_off,
+        "Write",
+        json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
+    );
+    assert_eq!(off_write, HeuristicVerdict::Allow);
 }
 
 /// Step 3's folder is created by the proxy in-process, outside the heuristic;
@@ -192,7 +295,7 @@ fn the_shipped_default_is_dormant() {
 fn the_proxys_own_note_folder_creation_is_outside_the_heuristic() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let modes = mw_core::session_modes::SessionModes::open(dir.path(), true, 1_800_000_000);
-    modes.set_offline_when_unreachable(true);
+    modes.set_offline_when_unreachable(true).unwrap();
     let folder = dir.path().join(mw_core::session_modes::LOCAL_DIR);
     assert!(folder.is_dir(), "the proxy creates its own folder");
     let engine = enabled_engine();

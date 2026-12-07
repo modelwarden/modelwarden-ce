@@ -30,7 +30,9 @@ pub(crate) fn apply_judge_reasoning_effort(
     body: &mut Value,
 ) -> Option<ThinkingLevel> {
     let desired = resolved.judge_reasoning_effort?;
-    let object = body.as_object_mut()?;
+    if !body.is_object() {
+        return None;
+    }
 
     let profile = crate::thinking_profiles::profile_for_provider(
         resolved.thinking.as_ref(),
@@ -39,74 +41,155 @@ pub(crate) fn apply_judge_reasoning_effort(
         config.model_limits.get(&resolved.model),
         config.proxy.learned_thinking_max_age_days,
     );
-    let (effective, wire) = profile
-        .as_ref()
-        .and_then(|profile| {
-            thinking::resolve_with(desired, profile, config.proxy.rounding_policy())
-        })
-        .map(|(effective, wire)| {
-            let wire = match wire {
-                WireLevel::Str(wire) => Some(wire),
-                WireLevel::RemoveField => None,
-            };
-            (effective, wire)
-        })
-        .unwrap_or_else(|| (desired, Some(desired.as_str().to_owned())));
 
     match transport {
-        // Messages takes a level only as `output_config.effort` or a thinking
-        // budget, which proxied traffic sends behind
-        // `proxy.native_thinking_budgets` with the binding's wire plan
-        // (`thinking_wire`). Until the Judge shares that plan, a Messages slot
-        // keeps the provider default: nothing is written.
-        ProviderTransport::AnthropicMessages => return None,
-        // Gemini takes a level only as `generationConfig.thinkingConfig`,
-        // which proxied traffic derives from the binding's wire plan as well.
-        // Until the Judge shares that plan, a native Gemini slot keeps the
-        // provider's default thinking: nothing is written.
-        ProviderTransport::GeminiGenerateContent => return None,
-        ProviderTransport::ChatCompletions => {
-            match wire {
-                Some(wire) => {
-                    object.insert("reasoning_effort".into(), Value::String(wire));
-                }
-                None => {
-                    object.remove("reasoning_effort");
-                }
-            }
-            // Judge builders currently use snake_case, but remove a stale
-            // client-style alias so a slot preference cannot be contradicted
-            // by an inherited body field.
-            object.remove("reasoningEffort");
-        }
-        ProviderTransport::OpenAiResponses => {
-            if wire.is_none() && !object.contains_key("reasoning") {
-                // Removing an effort field from an absent reasoning object
-                // must not manufacture an empty object.
-                return Some(effective);
-            }
-            let reasoning = match object.entry("reasoning".to_owned()) {
-                serde_json::map::Entry::Vacant(entry) => entry.insert(Value::Object(Map::new())),
-                serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
+        ProviderTransport::AnthropicMessages => {
+            let wire = crate::thinking_wire::wire_for(
+                resolved.thinking.as_ref(),
+                &resolved.model,
+                config.model_limits.get(&resolved.model),
+                None,
+            )?;
+            let effective_profile = profile
+                .or_else(|| crate::thinking_wire::row_profile(&resolved.model))
+                .filter(|p| !p.supported.is_empty())
+                .unwrap_or_else(all_canonical_profile);
+            let level = if desired == ThinkingLevel::Off {
+                ThinkingLevel::Off
+            } else {
+                thinking::resolve_with(desired, &effective_profile, config.proxy.rounding_policy())
+                    .map(|(level, _)| level)
+                    .unwrap_or(desired)
             };
-            let Some(reasoning) = reasoning.as_object_mut() else {
-                // Do not replace a non-object reasoning value: it may carry a
-                // provider-specific shape whose unrelated fields we cannot
-                // safely preserve.
+            let object = body.as_object_mut()?;
+            let allowance = object.get("max_tokens").and_then(Value::as_u64);
+            if !crate::thinking_wire::emit_messages(
+                &wire,
+                &effective_profile,
+                level,
+                allowance,
+                object,
+            ) {
                 return None;
-            };
-            match wire {
-                Some(wire) => {
-                    reasoning.insert("effort".into(), Value::String(wire));
-                }
-                None => {
-                    reasoning.remove("effort");
+            }
+            // Anthropic extended thinking (`thinking: {type: "enabled", ...}`)
+            // forbids non-1.0 temperature, `top_k`, and `top_p < 0.95`.
+            // Omitting them cleanly uses Anthropic's required defaults without
+            // risking a 400. Note: judge bodies never force `tool_choice` to
+            // `any` or `tool`.
+            if object
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                == Some("enabled")
+            {
+                object.remove("temperature");
+                object.remove("top_k");
+                if object
+                    .get("top_p")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|top_p| top_p < 0.95)
+                {
+                    object.remove("top_p");
                 }
             }
+            Some(level)
+        }
+        ProviderTransport::GeminiGenerateContent => {
+            let wire = crate::thinking_wire::wire_for(
+                resolved.thinking.as_ref(),
+                &resolved.model,
+                config.model_limits.get(&resolved.model),
+                None,
+            )?;
+            let effective_profile = profile
+                .or_else(|| crate::thinking_wire::row_profile(&resolved.model))
+                .filter(|p| !p.supported.is_empty())
+                .unwrap_or_else(all_canonical_profile);
+            let level = if desired == ThinkingLevel::Off {
+                ThinkingLevel::Off
+            } else {
+                thinking::resolve_with(desired, &effective_profile, config.proxy.rounding_policy())
+                    .map(|(level, _)| level)
+                    .unwrap_or(desired)
+            };
+            if !crate::thinking_wire::emit_gemini(&wire, &effective_profile, level, body) {
+                return None;
+            }
+            Some(level)
+        }
+        ProviderTransport::ChatCompletions | ProviderTransport::OpenAiResponses => {
+            let object = body.as_object_mut()?;
+            let (effective, wire) = profile
+                .as_ref()
+                .and_then(|profile| {
+                    thinking::resolve_with(desired, profile, config.proxy.rounding_policy())
+                })
+                .map(|(effective, wire)| {
+                    let wire = match wire {
+                        WireLevel::Str(wire) => Some(wire),
+                        WireLevel::RemoveField => None,
+                    };
+                    (effective, wire)
+                })
+                .unwrap_or_else(|| (desired, Some(desired.as_str().to_owned())));
+
+            match transport {
+                ProviderTransport::ChatCompletions => {
+                    match wire {
+                        Some(wire) => {
+                            object.insert("reasoning_effort".into(), Value::String(wire));
+                        }
+                        None => {
+                            object.remove("reasoning_effort");
+                        }
+                    }
+                    // Judge builders currently use snake_case, but remove a stale
+                    // client-style alias so a slot preference cannot be contradicted
+                    // by an inherited body field.
+                    object.remove("reasoningEffort");
+                }
+                ProviderTransport::OpenAiResponses => {
+                    if wire.is_none() && !object.contains_key("reasoning") {
+                        // Removing an effort field from an absent reasoning object
+                        // must not manufacture an empty object.
+                        return Some(effective);
+                    }
+                    let reasoning = match object.entry("reasoning".to_owned()) {
+                        serde_json::map::Entry::Vacant(entry) => {
+                            entry.insert(Value::Object(Map::new()))
+                        }
+                        serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
+                    };
+                    let Some(reasoning) = reasoning.as_object_mut() else {
+                        // Do not replace a non-object reasoning value: it may carry a
+                        // provider-specific shape whose unrelated fields we cannot
+                        // safely preserve.
+                        return None;
+                    };
+                    match wire {
+                        Some(wire) => {
+                            reasoning.insert("effort".into(), Value::String(wire));
+                        }
+                        None => {
+                            reasoning.remove("effort");
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            Some(effective)
         }
     }
+}
 
-    Some(effective)
+fn all_canonical_profile() -> thinking::ThinkingProfile {
+    let mut supported = std::collections::BTreeMap::new();
+    for level in ThinkingLevel::ALL {
+        supported.insert(level, WireLevel::Str(level.as_str().to_string()));
+    }
+    thinking::ThinkingProfile::new(supported)
 }
 
 #[cfg(test)]
@@ -294,9 +377,9 @@ mod tests {
         assert_eq!(body, before);
     }
 
-    /// I042.4: with the catalog effort mapping on and a catalog entry that
-    /// would lower a client's effort, the judge still sends its own configured
-    /// level.
+    /// I042.4 (Reviewer condition d): with the catalog effort mapping on and a
+    /// catalog entry that would lower a client's effort, the judge still sends
+    /// its own configured level.
     #[test]
     fn judge_effort_ignores_the_models_dev_catalog_with_the_mapping_on() {
         use crate::thinking_profiles::tests::{TEST_CATALOG_IMPORT, catalog_with};
@@ -336,5 +419,120 @@ mod tests {
             .unwrap() = saved;
         assert_eq!(applied, Some(ThinkingLevel::High));
         assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn anthropic_opus_4_6_emits_output_config_effort() {
+        let mut body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 4096,
+            "temperature": 0.1,
+            "messages": []
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider("claude-opus-4-6", Some(ThinkingLevel::High)),
+            ProviderTransport::AnthropicMessages,
+            false,
+            &mut body,
+        );
+        assert_eq!(applied, Some(ThinkingLevel::High));
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["temperature"], 0.1);
+    }
+
+    #[test]
+    fn anthropic_sonnet_4_5_emits_budget_tokens_below_max_tokens_and_drops_temperature_and_top_k() {
+        let mut body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 4096,
+            "temperature": 0.1,
+            "top_k": 40,
+            "top_p": 0.8,
+            "messages": []
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider("claude-sonnet-4-5", Some(ThinkingLevel::Medium)),
+            ProviderTransport::AnthropicMessages,
+            false,
+            &mut body,
+        );
+        assert_eq!(applied, Some(ThinkingLevel::Medium));
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let budget = body["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("budget_tokens must be numeric");
+        assert!(
+            (1024..4096).contains(&budget),
+            "budget_tokens ({budget}) must be in [1024, max_tokens)"
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "non-1.0 temperature must be stripped with Anthropic extended thinking: {body}"
+        );
+        assert!(
+            body.get("top_k").is_none(),
+            "top_k must be stripped with Anthropic extended thinking: {body}"
+        );
+        assert!(
+            body.get("top_p").is_none(),
+            "top_p < 0.95 must be stripped with Anthropic extended thinking: {body}"
+        );
+    }
+
+    #[test]
+    fn gemini_3_flash_and_25_models_emit_generation_config_thinking_config() {
+        let mut g3 = serde_json::json!({
+            "contents": [],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048}
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider("gemini-3-flash", Some(ThinkingLevel::High)),
+            ProviderTransport::GeminiGenerateContent,
+            false,
+            &mut g3,
+        );
+        assert_eq!(applied, Some(ThinkingLevel::High));
+        assert_eq!(
+            g3["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+
+        let mut g25 = serde_json::json!({
+            "contents": [],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048}
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider("gemini-2.5-pro", Some(ThinkingLevel::Medium)),
+            ProviderTransport::GeminiGenerateContent,
+            false,
+            &mut g25,
+        );
+        assert_eq!(applied, Some(ThinkingLevel::Medium));
+        assert_eq!(
+            g25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            8192
+        );
+
+        let mut g25_flash_off = serde_json::json!({
+            "contents": [],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048}
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider("gemini-2.5-flash", Some(ThinkingLevel::Off)),
+            ProviderTransport::GeminiGenerateContent,
+            false,
+            &mut g25_flash_off,
+        );
+        assert_eq!(applied, Some(ThinkingLevel::Off));
+        assert_eq!(
+            g25_flash_off["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
     }
 }

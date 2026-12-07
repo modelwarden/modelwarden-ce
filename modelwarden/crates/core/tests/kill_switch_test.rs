@@ -30,7 +30,7 @@ async fn test_dashboard_source() {
 
 #[tokio::test]
 async fn test_sentinel_detection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let sentinel_path = dir.path().join("modelwarden.kill");
     let state = KillSwitchState::new(&config_with_sentinel(
         sentinel_path.to_string_lossy().into_owned(),
@@ -45,7 +45,7 @@ async fn test_sentinel_detection() {
 
 #[tokio::test]
 async fn test_sentinel_deactivation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let sentinel_path = dir.path().join("modelwarden.kill");
     let state = KillSwitchState::new(&config_with_sentinel(
         sentinel_path.to_string_lossy().into_owned(),
@@ -57,6 +57,35 @@ async fn test_sentinel_deactivation() {
     std::fs::remove_file(&sentinel_path).unwrap();
     assert!(!state.check_sentinel().await);
     assert!(!state.is_active().await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_untrusted_sentinel_in_world_writable_or_symlink_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let shared_dir = outer.path().join("shared-sticky");
+    std::fs::create_dir(&shared_dir).unwrap();
+    std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let shared_sentinel = shared_dir.join("modelwarden.kill");
+    std::fs::write(&shared_sentinel, "kill").unwrap();
+
+    let state = KillSwitchState::new(&config_with_sentinel(
+        shared_sentinel.to_string_lossy().into_owned(),
+    ));
+    assert!(!state.check_sentinel().await);
+    assert!(!state.is_active().await);
+
+    let private_target = outer.path().join("real.kill");
+    std::fs::write(&private_target, "kill").unwrap();
+    let symlink_sentinel = outer.path().join("link.kill");
+    std::os::unix::fs::symlink(&private_target, &symlink_sentinel).unwrap();
+    let link_state = KillSwitchState::new(&config_with_sentinel(
+        symlink_sentinel.to_string_lossy().into_owned(),
+    ));
+    assert!(!link_state.check_sentinel().await);
+    assert!(!link_state.is_active().await);
 }
 
 #[tokio::test]

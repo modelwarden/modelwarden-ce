@@ -96,6 +96,35 @@ impl BehavioralDetector {
         self.check_at(config, session_id, tool_name, category, Instant::now())
     }
 
+    /// Categories representing non-credential read-only inspection (`FileRead`
+    /// and `Reconnaissance`, never `CredentialAccess`).
+    pub fn is_read_only_category(category: ToolCallCategory) -> bool {
+        matches!(
+            category,
+            ToolCallCategory::FileRead | ToolCallCategory::Reconnaissance
+        )
+    }
+
+    /// Policy-aware check (`BUG-019-15`): when `read_only_exempt` is true for
+    /// a verified non-credential, non-flagged read-only inspection call, exempt
+    /// it from the low behavioral burst cap without losing strict caps on
+    /// mutating, execution, or credential bursts.
+    pub fn check_with_policy(
+        &mut self,
+        config: &BehavioralConfig,
+        session_id: &str,
+        tool_name: &str,
+        category: ToolCallCategory,
+        read_only_exempt: bool,
+    ) -> Option<BehavioralVerdict> {
+        if read_only_exempt
+            && (Self::is_read_only_category(category) || category == ToolCallCategory::Unknown)
+        {
+            return None;
+        }
+        self.check_at(config, session_id, tool_name, category, Instant::now())
+    }
+
     fn check_at(
         &mut self,
         config: &BehavioralConfig,

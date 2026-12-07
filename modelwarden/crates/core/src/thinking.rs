@@ -91,7 +91,7 @@ impl ThinkingLevel {
     }
 }
 
-/// How a provider accepts "how hard to think".
+/// How a provider accepts "how hard to think" (owner decision 2026-10-21).
 ///
 /// `Levels` sends a level name on the provider's own field (`reasoning_effort`,
 /// Anthropic `output_config.effort`, Gemini `thinking_level`). `BudgetTable`
@@ -168,7 +168,7 @@ impl ThinkingOff {
 ///
 /// Built from the operator's `thinking.kind`/`off_form` keys, a provider
 /// report, the models.dev catalog, or [the built-in table], in that order
-/// .
+/// (owner decision 2026-10-21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingWire {
     pub kind: ThinkingKind,
@@ -300,7 +300,7 @@ impl ThinkingVocabulary {
 pub const DEFAULT_LEVEL_KEY: &str = "default";
 
 /// The one advertised choice for a reasoning-capable model with no levels from
-/// any source: `{"default": {}}`.
+/// any source (owner decision 2026-10-20, point 4): `{"default": {}}`.
 pub fn default_only_variants() -> serde_json::Value {
     let mut variants = serde_json::Map::new();
     variants.insert(
@@ -325,9 +325,9 @@ pub enum WireLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ThinkingProfile {
     pub supported: BTreeMap<ThinkingLevel, WireLevel>,
-    /// Set only on a profile built from the models.dev catalog. This is
+    /// Set only on a profile built from the models.dev catalog (I042.4). This is
     /// provenance for Trace and Replay: rounding itself no longer treats a
-    /// catalog profile differently, so the catalog
+    /// catalog profile differently (owner decision 2026-10-20), so the catalog
     /// resolves through the same [`resolve`] rule as every other source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogMapping>,
@@ -417,7 +417,7 @@ impl RoundingMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoundingTie {
-    /// The stronger of the two (, Q1: `low`+`high`, asked for
+    /// The stronger of the two (owner decision, Q1: `low`+`high`, asked for
     /// `medium`, sends `high`).
     #[default]
     Up,
@@ -729,12 +729,12 @@ mod tests {
         );
     }
 
-    /// Every source, the catalog included,
+    /// Owner decision 2026-10-20 (S9): every source, the catalog included,
     /// rounds by the same nearest rule. I042.4's "a catalog profile never
     /// rounds up" no longer holds.
     #[test]
     fn catalog_profiles_follow_the_same_rounding_rule() {
-        // One rule for every source. The
+        // Owner decision 2026-10-20 (S9): one rule for every source. The
         // catalog may now raise an effort, superseding I042.4's
         // "catalog profiles never round up".
         let mut catalog = profile(&[(Medium, "medium"), (High, "high")]);
@@ -765,7 +765,7 @@ mod tests {
         }
     }
 
-    /// A budget model takes a share of the reply's
+    /// Owner decision 2026-10-21: a budget model takes a share of the reply's
     /// allowance, with Anthropic's minimum and the 128k ceiling.
     #[test]
     fn budget_ratio_matches_the_published_rule() {

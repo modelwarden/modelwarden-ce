@@ -1,10 +1,12 @@
 // ModelWarden Claude Code plugin: UserPromptExpansion hook for the owner's
-// session modes.
+// session modes (plan session-modes.md rev 4).
 //
-// The plugin's `audit`, `heuristics-only`, `offline`, `on`, and `status`
-// commands switch this session: Audit (ModelWarden records but blocks nothing),
-// Heuristics only (hard rules still block, the judge is off), Offline (the
-// plugin skips ModelWarden entirely), back on, or status.
+//
+// The plugin's `audit`, `heuristics-only`, `offline` and `on` commands switch
+// this session: Audit (ModelWarden records but blocks nothing, its global
+// audit-only for this session), Heuristics only (hard rules still block, the
+// judge is off; owner 2026-10-19), Offline (the plugin skips ModelWarden
+// entirely) or back on.
 // Claude Code fires this event only for a command the user typed; the
 // commands carry `disable-model-invocation`, and the built-in
 // session_mode_command rule blocks a tool call that types one into a pane.
@@ -17,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   PLUGIN_VERSION,
+  correlationHeaders,
   cutText,
   displayProxyAddress,
   effectiveOfflineMode,
@@ -37,6 +40,7 @@ const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
+export const MAX_DURATION_SECS = 86_400;
 
 function describeKeySource(keySource) {
   switch (keySource?.kind) {
@@ -88,7 +92,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
     "commands: /modelwarden-cc:on | /modelwarden-cc:audit [2h] | /modelwarden-cc:heuristics-only [2h] | /modelwarden-cc:offline [2h] | /modelwarden-cc:status",
-    "config: local config.json (ModelWarden Community Edition has no web dashboard)",
+    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
   ].join("\n");
 }
 
@@ -104,10 +108,51 @@ export function parseDuration(text) {
     return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 2h or 8h` };
   }
   const secs = Number(match[1]) * (match[2].toLowerCase().startsWith("h") ? 3_600 : 60);
-  if (!Number.isSafeInteger(secs) || secs < MIN_DURATION_SECS) {
-    return { error: "use a positive whole number of minutes or hours within the clock's representation" };
+  if (!Number.isSafeInteger(secs) || secs < MIN_DURATION_SECS || secs > MAX_DURATION_SECS) {
+    return { error: "a mode lasts between 1 minute and 24 hours" };
   }
   return { secs };
+}
+
+/**
+ * Parse the plugin's session-mode command and remaining arguments from a
+ * UserPromptExpansion hook payload, or undefined for unrelated commands.
+ * Supports:
+ * - `/modelwarden-cc:<cmd> [args]` (and bare `<cmd>` when `command_source === "plugin"`)
+ * - `/modelwarden-cc:modelwarden <cmd> [args]` or `/modelwarden <cmd> [args]`
+ * - Raw prompt fallback `/modelwarden <cmd> [args]` or `/modelwarden-<cmd> [args]`
+ */
+export function parseSessionModeInvocation(input) {
+  const name = typeof input?.command_name === "string" ? input.command_name.trim() : "";
+  const rawArgs = typeof input?.command_args === "string" ? input.command_args : "";
+  if (name !== "") {
+    const colon = name.lastIndexOf(":");
+    const ns = colon >= 0 ? name.slice(0, colon) : "";
+    const leaf = colon >= 0 ? name.slice(colon + 1) : name;
+    if (colon >= 0 && ns !== PLUGIN_NAMESPACE) return undefined;
+    if (leaf === "modelwarden") {
+      if (colon < 0 && input?.command_source !== undefined && input.command_source !== "plugin") {
+        return undefined;
+      }
+      const m = /^\s*(audit|heuristics[-_]only|offline|on|status)(?:\s+([\s\S]*))?$/i.exec(rawArgs);
+      if (!m) return undefined;
+      return { command: m[1].toLowerCase().replace("_", "-"), args: (m[2] ?? "").trim() };
+    }
+    const stripped = leaf.startsWith("modelwarden-") ? leaf.slice("modelwarden-".length) : leaf;
+    if (!COMMANDS.has(stripped)) return undefined;
+    if (colon < 0 && input?.command_source !== "plugin") return undefined;
+    return { command: stripped, args: rawArgs };
+  }
+  if (typeof input?.prompt === "string") {
+    const line = input.prompt.trim();
+    if (line !== "" && !line.includes("\n") && !line.includes("\r")) {
+      const m = /^\/modelwarden(?:\s+|-)(audit|heuristics[-_]only|offline|on|status)(?:\s+(.*))?$/i.exec(line);
+      if (m) {
+        return { command: m[1].toLowerCase().replace("_", "-"), args: (m[2] ?? "").trim() };
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -116,12 +161,7 @@ export function parseDuration(text) {
  * Claude Code says a plugin supplied it.
  */
 export function sessionModeCommand(input) {
-  const name = typeof input?.command_name === "string" ? input.command_name : "";
-  const colon = name.lastIndexOf(":");
-  const command = colon >= 0 ? name.slice(colon + 1) : name;
-  if (!COMMANDS.has(command)) return undefined;
-  if (colon >= 0) return name.slice(0, colon) === PLUGIN_NAMESPACE ? command : undefined;
-  return input?.command_source === "plugin" ? command : undefined;
+  return parseSessionModeInvocation(input)?.command;
 }
 
 /**
@@ -143,6 +183,7 @@ async function post(settings, body, refresh) {
     body,
     apiKey,
     timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
+    headers: correlationHeaders(process.env),
   });
 }
 
@@ -153,7 +194,7 @@ async function recordTransition(body, deadline = performance.now() + 1000) {
   const remaining = Math.floor(deadline - performance.now());
   if (apiKey === null || remaining <= 0) return { recorded: false };
   const response = await request("POST", target,
-    { body, apiKey, timeoutMs: remaining });
+    { body, apiKey, timeoutMs: remaining, headers: correlationHeaders(process.env) });
   let answer;
   try { answer = JSON.parse(response.body); } catch { /* no matching receipt */ }
   const recorded = response.status === 200 && answer?.ok === true
@@ -177,8 +218,9 @@ async function main() {
   } catch {
     return;
   }
-  const command = sessionModeCommand(input);
-  if (command === undefined) return; // not this plugin's command: let it expand
+  const invocation = parseSessionModeInvocation(input);
+  if (invocation === undefined) return; // not this plugin's command: let it expand
+  const { command, args: commandArgs } = invocation;
   // This gate owns every local mutation AND every session-mode POST, including
   // the reachable-proxy path. Plugin provenance alone is not person intent.
   if (!typedExpansion(input)) {
@@ -187,7 +229,7 @@ async function main() {
   }
   const sessionId = typeof input.session_id === "string" ? input.session_id : "";
   if (command === "status") {
-    if (typeof input.command_args === "string" && input.command_args.trim() !== "") {
+    if (typeof commandArgs === "string" && commandArgs.trim() !== "") {
       block("ModelWarden: status takes no arguments.");
       return;
     }
@@ -198,7 +240,7 @@ async function main() {
     block("ModelWarden: Claude Code sent no session id, so the mode was not changed.");
     return;
   }
-  if (command === "on" && typeof input.command_args === "string" && input.command_args.trim() !== "") {
+  if (command === "on" && typeof commandArgs === "string" && commandArgs.trim() !== "") {
     block("ModelWarden: on takes no arguments. Nothing changed.");
     return;
   }
@@ -210,7 +252,7 @@ async function main() {
     origin: "user_prompt_expansion",
   };
   if (command !== "on") {
-    const duration = parseDuration(input.command_args);
+    const duration = parseDuration(commandArgs);
     if (duration.error) {
       block(`ModelWarden: ${duration.error}. Nothing changed.`);
       return;

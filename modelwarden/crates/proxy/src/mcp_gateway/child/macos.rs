@@ -62,6 +62,28 @@ impl Registry {
         Ok(children)
     }
 
+    /// Reap any already-exited retained direct children without sending new
+    /// numeric signals, and drop entries whose managed process group is now
+    /// provably absent (`ESRCH`). Returns the count of still-unresolved entries.
+    fn prune_resolved(&self) -> usize {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        children.retain_mut(|entry| {
+            if let Some(child) = entry.child.as_mut()
+                && matches!(child.try_wait(), Ok(Some(_)))
+            {
+                entry.child = None;
+            }
+            if entry.child.is_none() && managed_group_absent(entry.leader).unwrap_or(false) {
+                return false;
+            }
+            true
+        });
+        children.len()
+    }
+
     fn retain(&self, child: RetainedChild) {
         self.children
             .lock()
@@ -102,23 +124,38 @@ pub(super) struct GroupChild {
 
 impl GroupChild {
     /// The environment is the caller's already-built minimal environment.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn spawn(
         command: &[String],
         environment: &BTreeMap<String, String>,
     ) -> io::Result<Self> {
-        Self::spawn_with_registry(
-            command,
-            environment,
-            UNRESOLVED
-                .get_or_init(|| Arc::new(Registry::default()))
-                .clone(),
-        )
+        let registry = UNRESOLVED
+            .get_or_init(|| Arc::new(Registry::default()))
+            .clone();
+        let remaining = registry.prune_resolved();
+        if remaining > 0 {
+            tracing::warn!(
+                unresolved_count = remaining,
+                "Mac MCP group registry still holds unresolved prior owners; continuing launch without global poison"
+            );
+        }
+        Self::spawn_inner(command, environment, registry, false)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn spawn_with_registry(
         command: &[String],
         environment: &BTreeMap<String, String>,
         registry: Arc<Registry>,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(command, environment, registry, true)
+    }
+
+    fn spawn_inner(
+        command: &[String],
+        environment: &BTreeMap<String, String>,
+        registry: Arc<Registry>,
+        enforce_empty: bool,
     ) -> io::Result<Self> {
         let Some(program) = command.first() else {
             return Err(io::Error::new(
@@ -128,7 +165,16 @@ impl GroupChild {
         };
         // Hold the registry lock through spawn so quarantine and a future
         // launch cannot pass each other between the check and creation.
-        let launch_guard = registry.require_empty()?;
+        let launch_guard = if enforce_empty {
+            Some(registry.require_empty()?)
+        } else {
+            Some(
+                registry
+                    .children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
         verify_wait_policy()?;
         let mut command_builder = Command::new(program);
         command_builder

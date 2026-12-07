@@ -187,10 +187,11 @@ pub(crate) fn from_chat_request(body: &Value) -> Result<Value, CodecError> {
             insert_matching(&mut generation, target, value.clone())?;
         }
     }
-    // `max_tokens` and `max_completion_tokens` are the same control under two
-    // spellings, so when a client sends both the smaller cap wins instead of
-    // refusing with `ConflictingControl`. A request that cannot exceed the
-    // tighter cap is what the caller asked for, and OpenAI accepts the body.
+    // Ledger's rule (Worker/Gemini-Live, 2026-11-01): `max_tokens` and
+    // `max_completion_tokens` are the same control under two spellings, so when
+    // a client sends both the smaller cap wins instead of refusing with
+    // `ConflictingControl`. A request that cannot exceed the tighter cap is
+    // what the caller asked for, and OpenAI accepts the body.
     let mut output_cap: Option<(u64, Value)> = None;
     for key in ["max_tokens", "max_completion_tokens"] {
         if let Some(value) = source.get(key) {
@@ -260,16 +261,17 @@ pub(crate) fn from_chat_request(body: &Value) -> Result<Value, CodecError> {
         let mut declarations = Vec::new();
         for tool in tools.as_array().ok_or(CodecError::InvalidRequest)? {
             let function = &tool["function"];
-            // `strict` is a schema contract control and Gemini's
-            // `parametersJsonSchema` carries no strictness switch, so `strict:
-            // true` stays refused rather than silently answered unenforced.
-            // `strict: false` is the OpenAI default (a no-op), so it is simply
-            // not copied into the declaration.
+            // Gemini defect 1 (Worker/Gemini-Live, 2026-11-01), amendments 1
+            // and 4: `strict` is a schema contract control and Gemini's
+            // `parametersJsonSchema` carries no strictness switch, so
+            // `strict: true` stays refused rather than silently answered
+            // unenforced. `strict: false` is the OpenAI default (a no-op), so
+            // it is simply not copied into the declaration.
             //
-            // Amendment 4: the flag has to be a real boolean. `"strict":
-            // "true"`, `1` or `{}` says nothing Gemini can keep either, so it
-            // is refused instead of being silently dropped — only an absent or
-            // explicit null `strict` is the default shape.
+            // Amendment 4 (review #6837): the flag has to be a real boolean.
+            // `"strict": "true"`, `1` or `{}` says nothing Gemini can keep
+            // either, so it is refused instead of being silently dropped —
+            // only an absent or explicit null `strict` is the default shape.
             if tool["type"] != "function"
                 || !function["name"].is_string()
                 || !function

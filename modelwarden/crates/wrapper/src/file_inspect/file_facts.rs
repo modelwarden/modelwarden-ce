@@ -1,7 +1,7 @@
-//! Facts about a file the judge cannot be shown as text: what kind of file it
-//! is, its size, when it changed, whether only root can change it, and, for a
-//! recognised program only, its SHA-256. Never its content, and the file is
-//! never executed.
+//! Facts about a file the judge cannot be shown as text (judge-e2e PLAN r4.7
+//! §0a step 6; Reviewer, review #12681): what kind of file it is, its size, when it
+//! changed, whether only root can change it, and, for a recognised program
+//! only, its SHA-256. Never its content, and the file is never executed.
 //!
 //! Everything comes from the already-opened file (no second open by path),
 //! except the ownership walk over the parent folders, which reads only their
@@ -50,7 +50,7 @@ pub enum FileKind {
 impl FileKind {
     /// Whether the kind is a recognised compiled program. Only these carry a
     /// hash: the SHA-256 of a small or low-entropy script or data file would
-    /// give its content away ( (1)).
+    /// give its content away (review #12681 (1)).
     pub fn is_program(&self) -> bool {
         matches!(
             self,
@@ -96,8 +96,8 @@ pub struct FileFacts {
     /// Why there is no hash, when there is none.
     pub hash_note: Option<String>,
     /// True only when the file and every parent folder are owned by root and
-    /// writable by neither group nor others ( (4)). A path prefix such as
-    /// `/usr/local/bin` never sets it.
+    /// writable by neither group nor others (review #12681 (4)). A path prefix
+    /// such as `/usr/local/bin` never sets it.
     pub root_owned_chain: bool,
     /// Whether the proxy's own (effective) user may write the file.
     pub writable_by_this_user: bool,
@@ -290,6 +290,11 @@ fn hash_cache() -> &'static Mutex<HashMap<CacheKey, String>> {
 #[cfg(unix)]
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     std::os::unix::fs::FileExt::read_at(file, buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
 }
 
 fn read_head(file: &File) -> io::Result<Vec<u8>> {

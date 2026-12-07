@@ -1,4 +1,5 @@
-//! `FactsCache`. Inputs are harmless placeholders.
+//! `FactsCache` (shared-command-parser D9, T3.3). Inputs are harmless
+//! placeholders.
 
 use mw_core::command_facts::cache::{MAX_ENTRIES, MAX_TOTAL_WORK};
 use mw_core::command_facts::{CommandFacts, Completeness, Dialect, FactsCache, GapKind, analyze};

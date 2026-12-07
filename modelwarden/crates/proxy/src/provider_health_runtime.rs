@@ -30,8 +30,9 @@ use crate::{
     },
     model_discovery::discovery_http_client,
     provider_auth::{
-        OAuthCredentialGeneration, OAuthPublicationGuard, OpenAiOAuthRefreshError,
-        OpenAiOAuthRefreshErrorKind, lock_oauth_generations, observe_openai_oauth_credential,
+        OAuthCredentialGeneration, OAuthPublicationGuard, OAuthTokenClient,
+        OpenAiOAuthRefreshError, OpenAiOAuthRefreshErrorKind, lock_oauth_generations,
+        observe_openai_oauth_credential_with_oauth_client,
     },
     server::AppState,
 };
@@ -995,68 +996,72 @@ async fn probe_health_group(
 
     let mut headers = reqwest::header::HeaderMap::new();
     let mut auth_status = None;
-    let token =
-        if auth_disabled {
-            None
-        } else if let Some(reference) = credential_ref {
-            let observed =
-                match observe_openai_oauth_credential(&state.http_client, reference, false, 300)
-                    .await
-                {
-                    Ok(observed) => observed,
-                    Err(error) => return oauth_failure_rows(group, error, generation),
-                };
-            *authority = Some(ProbeOAuthAuthority {
-                generation: observed.generation,
-                expires_at: observed
-                    .credential
-                    .as_ref()
-                    .ok()
-                    .and_then(|credential| credential.expires_at),
-            });
-            let credential = match observed.credential {
-                Ok(credential) => credential,
-                Err(error) => return oauth_failure_rows(group, error, generation),
-            };
-            if credential.access_token.trim().is_empty() {
-                return health_views_for_group(
-                    group,
-                    "authentication_required",
-                    0,
-                    Some("The configured OAuth credential is unavailable.".into()),
-                    Some("invalid".into()),
-                    generation,
-                );
-            }
-            if credential.is_chatgpt_subscription()
-                && !sweep
-                    .security
-                    .is_trusted_chatgpt_endpoint(&provider.endpoint)
-            {
-                return health_views_for_group(
-                    group,
-                    "blocked",
-                    0,
-                    Some(
-                        "ChatGPT subscription credentials are blocked for this untrusted endpoint"
-                            .into(),
-                    ),
-                    Some("blocked_untrusted_endpoint".into()),
-                    generation,
-                );
-            }
-            auth_status = Some("connected".to_owned());
-            Some(credential.access_token)
-        } else {
-            group
-                .bindings
-                .first()
-                .map(health_static_api_keys)
-                .unwrap_or_default()
-                .into_iter()
-                .next()
-                .map(str::to_owned)
+    let token = if auth_disabled {
+        None
+    } else if let Some(reference) = credential_ref {
+        let oauth_client = OAuthTokenClient::default_no_redirect();
+        let observed = match observe_openai_oauth_credential_with_oauth_client(
+            &oauth_client,
+            reference,
+            false,
+            300,
+        )
+        .await
+        {
+            Ok(observed) => observed,
+            Err(error) => return oauth_failure_rows(group, error, generation),
         };
+        *authority = Some(ProbeOAuthAuthority {
+            generation: observed.generation,
+            expires_at: observed
+                .credential
+                .as_ref()
+                .ok()
+                .and_then(|credential| credential.expires_at),
+        });
+        let credential = match observed.credential {
+            Ok(credential) => credential,
+            Err(error) => return oauth_failure_rows(group, error, generation),
+        };
+        if credential.access_token.trim().is_empty() {
+            return health_views_for_group(
+                group,
+                "authentication_required",
+                0,
+                Some("The configured OAuth credential is unavailable.".into()),
+                Some("invalid".into()),
+                generation,
+            );
+        }
+        if credential.is_chatgpt_subscription()
+            && !sweep
+                .security
+                .is_trusted_chatgpt_endpoint(&provider.endpoint)
+        {
+            return health_views_for_group(
+                group,
+                "blocked",
+                0,
+                Some(
+                    "ChatGPT subscription credentials are blocked for this untrusted endpoint"
+                        .into(),
+                ),
+                Some("blocked_untrusted_endpoint".into()),
+                generation,
+            );
+        }
+        auth_status = Some("connected".to_owned());
+        Some(credential.access_token)
+    } else {
+        group
+            .bindings
+            .first()
+            .map(health_static_api_keys)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(str::to_owned)
+    };
     if let Some(token) = token {
         let auth_style = provider.auth_style.clone().unwrap_or_default();
         let auth_format = if is_opencode_go_endpoint(&provider.endpoint) {
@@ -1343,7 +1348,8 @@ pub(crate) fn apply_probe_auth_headers(
         auth_style.clone()
     };
     match effective_style {
-        ProviderAuthStyle::None => {}
+        // A client-login binding has no credential outside a client request.
+        ProviderAuthStyle::None | ProviderAuthStyle::ClaudeClientLogin => {}
         ProviderAuthStyle::Bearer => {
             headers.insert(
                 reqwest::header::AUTHORIZATION,
@@ -1352,6 +1358,9 @@ pub(crate) fn apply_probe_auth_headers(
         }
         ProviderAuthStyle::XApiKey => {
             headers.insert("x-api-key", header_value(token)?);
+        }
+        ProviderAuthStyle::ApiKey => {
+            headers.insert("api-key", header_value(token)?);
         }
         ProviderAuthStyle::FormatDefault => match format {
             ProviderFormat::Anthropic => {

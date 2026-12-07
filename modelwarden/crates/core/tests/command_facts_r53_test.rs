@@ -1,7 +1,8 @@
-//! A literal redirect target with `~` or `( )` inside it (an 8.3 profile path
-//! such as `C:\Users\MWQUAL~1\…`, or `C:\Program Files (x86)\…`) recorded no
-//! write, so the judge context missed the session file and the protected-file
-//! row missed a write. A `~` the shell expands still does not count.
+//! R53 (Reviewer, Windows x64 W3 v50, 2026-10-19): a literal redirect target
+//! with `~` or `( )` inside it (an 8.3 profile path such as
+//! `C:\Users\MWQUAL~1\…`, or `C:\Program Files (x86)\…`) recorded no write,
+//! so the judge context missed the session file and the protected-file row
+//! missed a write. A `~` the shell expands still does not count.
 //!
 //! Every input is inert data; nothing is executed.
 use std::path::Path;
@@ -92,8 +93,8 @@ fn protected_block(command: &str) -> bool {
     )
 }
 
-/// A protected path spelled with `~` or `( )` is now seen when a redirect
-/// writes it or reads the secret from it.
+/// reviewer's question: a protected path spelled with `~` or `( )` is now seen
+/// when a redirect writes it or reads the secret from it.
 #[test]
 fn r53_protected_files_see_tilde_and_parenthesis_targets() {
     assert!(protected_block(

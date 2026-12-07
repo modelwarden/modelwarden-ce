@@ -23,7 +23,11 @@ use tracing_subscriber::{Layer, layer::Context};
 use uuid::Uuid;
 
 enum Captured {
-    Event(ErrorReport),
+    Event {
+        target: &'static str,
+        file: &'static str,
+        report: ErrorReport,
+    },
     Panic(PanicCapture),
     Flush(SyncSender<()>),
 }
@@ -361,14 +365,16 @@ impl<S: Subscriber> Layer<S> for ErrorCaptureLayer {
             message,
             String::new(),
         )
-        .with_fingerprint(format!(
-            "tracing:{}:{}:{}",
-            metadata.target(),
-            metadata.file().unwrap_or_default(),
-            metadata.line().unwrap_or_default()
-        ))
         .with_metadata(fields.0.into());
-        if self.sender.try_send(Captured::Event(report)).is_err() {
+        if self
+            .sender
+            .try_send(Captured::Event {
+                target: metadata.target(),
+                file: metadata.file().unwrap_or_default(),
+                report,
+            })
+            .is_err()
+        {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -499,7 +505,19 @@ impl ErrorCaptureHandle {
                         .with_fingerprint("diagnostics:error_capture_overflow"));
                 }
                 match captured {
-                    Captured::Event(report) => store.push(report),
+                    Captured::Event {
+                        target,
+                        file,
+                        report,
+                    } => {
+                        let fingerprint = tracing_error_fingerprint(
+                            target,
+                            file,
+                            &report.message,
+                            store.redact_keys(),
+                        );
+                        store.push(report.with_fingerprint(fingerprint));
+                    }
                     Captured::Panic(panic) => store.push(
                         ErrorReport::new(
                             ErrorCategory::Panic,
@@ -566,6 +584,85 @@ impl ErrorCaptureHandle {
     }
 }
 
+fn normalized_error_message_key(message: &str, redact_keys: &[String]) -> String {
+    // Redact the full, original-case message before normalization so
+    // case-sensitive token rules (`eyJ...` JWTs, `AIza...` Google keys) and
+    // length-threshold rules (tokens straddling an arbitrary byte cutoff) mask
+    // secrets cleanly prior to hashing.
+    let redacted = mw_core::redaction::redact_text_with_keys(message, redact_keys);
+    let mut normalized = String::with_capacity(redacted.len().min(256));
+    for token in redacted.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        let cleaned = token.trim_matches(|ch: char| {
+            matches!(ch, ',' | '.' | ';' | '(' | ')' | '[' | ']' | '\'' | '"')
+        });
+        let replacement = if is_uuid_like(cleaned) || is_long_hex(cleaned) {
+            "<id>"
+        } else if !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            "<n>"
+        } else {
+            ""
+        };
+        if !replacement.is_empty() {
+            normalized.push_str(replacement);
+        } else {
+            for ch in token.chars() {
+                for lower in ch.to_lowercase() {
+                    normalized.push(lower);
+                }
+            }
+        }
+    }
+    if normalized.is_empty() {
+        "empty".to_string()
+    } else {
+        normalized
+    }
+}
+
+fn tracing_error_fingerprint(
+    target: &str,
+    file: &str,
+    message: &str,
+    redact_keys: &[String],
+) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let normalized = normalized_error_message_key(message, redact_keys);
+    let mut hasher = Sha256::new();
+    hasher.update(b"mw-tracing-error-fp-v1\0");
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("tracing:{target}:{file}:msg-{hex}-sha")
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+fn is_long_hex(token: &str) -> bool {
+    let hex = token.strip_prefix("0x").unwrap_or(token);
+    hex.len() >= 8
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && hex.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn bounded_string(value: &str, limit: usize) -> String {
     let mut end = value.len().min(limit);
     while !value.is_char_boundary(end) {
@@ -621,7 +718,11 @@ mod tests {
                 format!("queued fixture failure {accepted}"),
                 String::new(),
             );
-            match handle.sender.try_send(Captured::Event(report)) {
+            match handle.sender.try_send(Captured::Event {
+                target: "mw_proxy::error_capture::tests",
+                file: "error_capture.rs",
+                report,
+            }) {
                 Ok(()) => accepted += 1,
                 Err(mpsc::TrySendError::Full(_)) => return accepted,
                 Err(mpsc::TrySendError::Disconnected(_)) => panic!("fixture consumer stopped"),
@@ -1122,5 +1223,278 @@ mod tests {
         } else {
             assert_eq!(stack, &expected.to_string());
         }
+    }
+
+    /// Item 11 through the live capture paths: a repeated `tracing::error!`
+    /// and a repeated request-path report count on one entry. A request-path
+    /// report whose stack is still being symbolized (std capture enabled by
+    /// `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`, which the shipped service
+    /// files do not set) is not folded: its stack is not known yet.
+    #[test]
+    fn live_capture_paths_count_exact_repeats_on_one_entry() {
+        let (capture, mut handle) = layer();
+        let events = Arc::new(Mutex::new(ErrorStore::new()));
+        let subscriber = tracing_subscriber::registry().with(capture);
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..5 {
+                tracing::error!(provider = "fixture", "fixture repeated failure");
+            }
+            tracing::error!(provider = "other", "fixture repeated failure");
+        });
+        handle.attach(&events).unwrap();
+        handle.flush().unwrap();
+        {
+            let guard = events.lock().unwrap();
+            let counts = guard
+                .all(0, 10)
+                .iter()
+                .map(|report| report.occurrence_count())
+                .collect::<Vec<_>>();
+            // Newest first: the different field is a separate entry.
+            assert_eq!(counts, [1, 5]);
+        }
+
+        let disabled = Arc::new(RequestStackResolver::new(
+            Backtrace::disabled,
+            Arc::new(|_: &Backtrace| -> String {
+                panic!("a disabled capture is never symbolized")
+            }),
+            STACK_QUEUE_CAPACITY,
+        ));
+        let requests = Arc::new(Mutex::new(ErrorStore::with_capacity(8)));
+        disabled.bind(&requests);
+        let first = record(&requests, request_report("repeated")).0;
+        for _ in 0..3 {
+            record(&requests, request_report("repeated"));
+        }
+        {
+            let guard = requests.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard.get(first).unwrap().occurrence_count(), 4);
+        }
+
+        let (pending, _receiver) = unstarted_resolver(Arc::new(|_: &Backtrace| String::new()), 8);
+        let symbolizing = Arc::new(Mutex::new(ErrorStore::with_capacity(8)));
+        pending.bind(&symbolizing);
+        for _ in 0..3 {
+            record(&symbolizing, request_report("repeated"));
+        }
+        let guard = symbolizing.lock().unwrap();
+        assert_eq!(guard.len(), 3);
+        assert_eq!(guard.pending_stack_count(), 3);
+    }
+
+    #[test]
+    fn tracing_error_fingerprints_omit_line_numbers_and_merge_identical_messages() {
+        let (capture, mut handle) = layer();
+        let store = Arc::new(Mutex::new(ErrorStore::new()));
+        let subscriber = tracing_subscriber::registry().with(capture);
+        tracing::subscriber::with_default(subscriber, || {
+            // Two distinct call sites on different lines with the same message
+            // (mirrors provider_auth.rs's two re-auth error call sites).
+            tracing::error!(
+                credential_ref = "chatgpt_free",
+                status = "401",
+                "OpenAI OAuth refresh requires re-authentication"
+            );
+            tracing::error!(
+                credential_ref = "chatgpt_free",
+                error_code = "invalid_grant",
+                "OpenAI OAuth refresh requires re-authentication"
+            );
+            // A genuinely different message in the same file stays a separate group.
+            tracing::error!(
+                credential_ref = "chatgpt_free",
+                "OpenAI OAuth refresh failed: missing refresh_token"
+            );
+        });
+        handle.attach(&store).unwrap();
+        handle.flush().unwrap();
+        let guard = store.lock().unwrap();
+        let reports = guard.all(0, 10);
+        assert_eq!(reports.len(), 3);
+        let reauth_fps: Vec<&str> = reports
+            .iter()
+            .filter(|r| r.message == "OpenAI OAuth refresh requires re-authentication")
+            .map(|r| r.fingerprint.as_deref().unwrap())
+            .collect();
+        assert_eq!(reauth_fps.len(), 2);
+        assert_eq!(
+            reauth_fps[0], reauth_fps[1],
+            "identical messages on different lines must share one fingerprint"
+        );
+        assert!(
+            reauth_fps[0].starts_with("tracing:mw_proxy::error_capture:"),
+            "fingerprint keeps tracing:<target>:<file> prefix: {}",
+            reauth_fps[0]
+        );
+        assert!(
+            !reauth_fps[0].ends_with(|c: char| c.is_ascii_digit()),
+            "fingerprint must not include volatile source line numbers: {}",
+            reauth_fps[0]
+        );
+        let groups = guard.grouped_list(0, 10);
+        assert_eq!(
+            groups.len(),
+            2,
+            "two identical messages on different lines must collapse into one group, leaving 2 total groups"
+        );
+    }
+
+    #[test]
+    fn seeded_error_message_key_normalizes_dynamic_ids_and_whitespace() {
+        let mut state: u64 = 0x5EED_0003_E220_F1A9u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let baseline = normalized_error_message_key(
+            "worker 1 failed for id 550e8400-e29b-41d4-a716-446655440000 digest deadbeef01",
+            &[],
+        );
+        let baseline_fp = tracing_error_fingerprint(
+            "mw_proxy::error_capture",
+            "error_capture.rs",
+            "worker 1 failed for id 550e8400-e29b-41d4-a716-446655440000 digest deadbeef01",
+            &[],
+        );
+        for case in 0..64 {
+            let n = next() % 100_000;
+            let a = next() as u32;
+            let b = (next() >> 16) as u16;
+            let c = (next() >> 32) as u16;
+            let d = (next() >> 48) as u16;
+            let e = next() & 0xFFFF_FFFF_FFFF;
+            let hex = format!("{:010x}", next() & 0xFF_FFFF_FFFF | 0x10_0000_0000);
+            let msg = format!(
+                "  Worker   {n}   failed for id {a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x} digest {hex}  "
+            );
+            assert_eq!(
+                normalized_error_message_key(&msg, &[]),
+                baseline,
+                "seed=0x5EED_0003_E220_F1A9 case={case} msg={msg:?}"
+            );
+            assert_eq!(
+                tracing_error_fingerprint("mw_proxy::error_capture", "error_capture.rs", &msg, &[]),
+                baseline_fp,
+                "seed=0x5EED_0003_E220_F1A9 case={case} msg={msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tracing_error_fingerprints_redact_case_sensitive_and_long_secrets_before_hashing() {
+        let (capture, mut handle) = layer();
+        let store = Arc::new(Mutex::new(ErrorStore::with_capacity(32)));
+        store
+            .lock()
+            .unwrap()
+            .set_redact_keys(vec!["tenant_secret".into()]);
+
+        let jwt_a = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzNDUifQ.UniqueJwtSigAlpha9876543210";
+        let jwt_b = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyOTk5OTkifQ.UniqueJwtSigBeta1234567890";
+        let google_a = concat!("AIza", "SyD4k9LmN2pQ7rS5tU8vW1xY3zA6bC0dE9f");
+        let google_b = concat!("AIza", "SyZ9y8XwV7uT6sR5qP4oN3mL2kJ1iH0gF2e");
+        let prefix_155 = "upstream request rejected while validating provider auth context with extended diagnostic details for repeated remote provider authentication failure key: ";
+        assert_eq!(prefix_155.len(), 155);
+        assert!(
+            prefix_155.len() < 160 && prefix_155.len() + "sk-proj-".len() > 160,
+            "prefix must force sk-proj token across byte 160, len={}",
+            prefix_155.len()
+        );
+        let sk_a = concat!("sk-p", "roj-StraddleByte160SecretAlpha99887766");
+        let sk_b = concat!("sk-p", "roj-StraddleByte160SecretBeta11223344");
+        let tenant_a = "CustomTenantValueAlpha99";
+        let tenant_b = "CustomTenantValueBeta88";
+
+        let subscriber = tracing_subscriber::registry().with(capture);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("jwt auth failed for {jwt_a}");
+            tracing::error!("jwt auth failed for {jwt_b}");
+            tracing::error!("google api rejected key {google_a}");
+            tracing::error!("google api rejected key {google_b}");
+            tracing::error!("{prefix_155}{sk_a} trailing diagnostic note");
+            tracing::error!("{prefix_155}{sk_b} trailing diagnostic note");
+            tracing::error!("custom sync failed tenant_secret={tenant_a}");
+            tracing::error!("custom sync failed tenant_secret={tenant_b}");
+        });
+        handle.attach(&store).unwrap();
+        handle.flush().unwrap();
+
+        let guard = store.lock().unwrap();
+        let reports = guard.all(0, 20);
+        assert_eq!(
+            reports.len(),
+            4,
+            "each pair with identical redacted message and fingerprint folds into one entry"
+        );
+        assert!(
+            reports.iter().all(|r| r.occurrence_count() == 2),
+            "each folded entry must record both secret-bearing occurrences"
+        );
+
+        let forbidden_fragments = [
+            "eyj",
+            "uniquejwtsig",
+            "aiza",
+            "d4k9lmn2",
+            "z9y8xwv7",
+            "sk-proj",
+            "straddlebyte160",
+            "customtenantvalue",
+            "jwt auth failed",
+            "google api rejected",
+            "trailing diagnostic note",
+        ];
+        for report in &reports {
+            let fp = report
+                .fingerprint
+                .as_deref()
+                .expect("tracing error has fingerprint");
+            assert!(
+                fp.starts_with("tracing:mw_proxy::error_capture:"),
+                "unexpected fingerprint prefix: {fp}"
+            );
+            assert!(
+                fp.ends_with("-sha"),
+                "fingerprint must store hashed semantic suffix, got: {fp}"
+            );
+            let fp_lower = fp.to_ascii_lowercase();
+            for forbidden in forbidden_fragments {
+                assert!(
+                    !fp_lower.contains(forbidden),
+                    "fingerprint leaked secret or raw message fragment {forbidden:?}: {fp}"
+                );
+            }
+            let msg_lower = report.message.to_ascii_lowercase();
+            for secret_only in [
+                "uniquejwtsig",
+                "d4k9lmn2",
+                "z9y8xwv7",
+                "straddlebyte160",
+                "customtenantvalue",
+            ] {
+                assert!(
+                    !msg_lower.contains(secret_only),
+                    "stored message leaked secret fragment {secret_only:?}: {}",
+                    report.message
+                );
+            }
+        }
+
+        // Each pair differing only in its redacted secret collapses into one group.
+        let groups = guard.grouped_list(0, 20);
+        assert_eq!(
+            groups.len(),
+            4,
+            "four secret-bearing error templates (2 events each) must collapse into 4 groups, got: {groups:?}"
+        );
+        assert!(
+            groups.iter().all(|group| group.count == 2),
+            "every secret pair must collapse to count=2, got: {groups:?}"
+        );
     }
 }

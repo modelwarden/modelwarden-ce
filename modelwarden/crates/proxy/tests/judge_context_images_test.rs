@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 const SHED_NOTE: &str = "[recent conversation shed to fit judge.context_token_budget]";
 
 /// Judge config with the default token budget; `context_messages` overrides
-/// the default window (3) when given.
+/// the default window (no count limit) when given.
 fn config(context_messages: Option<u32>) -> ModelWardenConfig {
     let mut judge = json!({"provider_chain": []});
     if let Some(limit) = context_messages {
@@ -136,7 +136,7 @@ fn anthropic_tool_result_image_is_a_placeholder_and_keeps_the_conversation() {
         ]}
     ]});
     let config = config(None);
-    assert_eq!(config.judge.context_token_budget, 4000, "default budget");
+    assert_eq!(config.judge.context_token_budget, 32_000, "default budget");
 
     let prompt = prompt_for(&body, &config);
     let section = conversation(&prompt);
@@ -310,7 +310,7 @@ fn unknown_structure_never_leaks_base64() {
 fn notice_filtering_still_applies_next_to_images() {
     let payload = synthetic_png_base64(2_048);
     let body = json!({"messages": [
-        {"role": "assistant", "content": "[ModelWarden] tool call blocked; review: http://127.0.0.1:3758/admin/approvals/abc-123"},
+        {"role": "assistant", "content": "[ModelWarden] tool call blocked; review: mw-proxy approve abc-123"},
         {"role": "assistant", "content": [
             {"type": "text", "text": "[ModelWarden] blocked: requires user confirmation"},
             {"type": "text", "text": "genuine analysis"},
@@ -362,7 +362,7 @@ fn image_free_messages_render_byte_identically() {
         "[newest user request]\n",
         "- user: run the tests\n",
         "- assistant: [{\"type\":\"text\",\"text\":\"Running them now.\"},{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\",\"description\":\"run tests\"}}]\n",
-        "- user: [{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"test result: ok. 3 passed\"}]\n",
+        "- tool: [{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"test result: ok. 3 passed\"}]\n",
         // A Chat turn that only called tools shows its calls (user03 fix;
         // it used to read "null"), escaped as text in a routed body.
         "- assistant: [text, not a record: tool call shell: {\"cmd\":\"ls\"}]\n",
@@ -436,8 +436,8 @@ fn native_responses_input_yields_recent_conversation() {
     }
 }
 
-/// The default window (3) keeps the latest items and pins the latest user
-/// request, exactly as for `messages`.
+/// A window of 3 keeps the latest items and pins the latest user request,
+/// exactly as for `messages`.
 #[test]
 fn responses_window_pins_the_latest_user_request() {
     let body = json!({"input": [
@@ -448,7 +448,7 @@ fn responses_window_pins_the_latest_user_request() {
         {"type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{\"command\":\"ls\"}"},
         {"type": "function_call_output", "call_id": "c2", "output": "deploy.sh"}
     ]});
-    let prompt = prompt_for(&body, &config(None));
+    let prompt = prompt_for(&body, &config(Some(3)));
     let section = conversation(&prompt);
     let section = section
         .strip_prefix("[newest user request]\n")

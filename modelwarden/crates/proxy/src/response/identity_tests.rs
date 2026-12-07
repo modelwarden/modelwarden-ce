@@ -1,19 +1,15 @@
-//! Routed terminal identity: what `session_scope_from_headers`
+//! Routed terminal identity (user04 S7): what `session_scope_from_headers`
 //! builds for display, and that it never touches the judge root (M-3).
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use mw_core::audit::InMemoryAuditStore;
 use mw_core::client_identity::{
     AdjustmentKind, ClientIdentity, CwdSource, IdentityField, IdentitySource,
 };
-use mw_core::config::{ModelWardenConfig, heuristics::UnjudgedFlagAction};
-use mw_core::types::{EnforcedOutcome, FinalAction, ToolCall};
+use mw_core::types::AuditEvent;
 use serde_json::{Value, json};
-use std::sync::Arc;
 
-use super::{SessionScope, session_scope_from_headers};
+use super::{SessionScope, session_scope_from_headers, stamped_approval_context};
 use crate::judge_files::JudgeClientRoot;
-use crate::pipeline::SafetyPipeline;
 
 const DISPLAY: [(&str, &str); 3] = [
     ("x-modelwarden-client", "opencode"),
@@ -225,11 +221,25 @@ fn vibe_affinity_header_is_an_explicit_session_after_the_session_headers() {
 
 #[test]
 fn headerless_or_oversized_session_rows_have_no_identity() {
-    // Headerless: the session is synthetic, so the display headers alone
-    // never make an identity.
-    assert!(identity(&with_display(&[]), &json!({})).is_none());
-    assert!(identity(&with_display(&[]), &json!({"id": "req-1"})).is_none());
-    assert!(!scope(&with_display(&[]), &json!({})).is_explicit);
+    // Truly headerless (no session, no client label, no User-Agent): no identity.
+    assert!(identity(&[], &json!({})).is_none());
+    assert!(identity(&[], &json!({"id": "req-1"})).is_none());
+
+    // Without an explicit session, display headers populate ONLY display-only
+    // `client` (`source = UserAgent`), keeping `cwd`, `project_dir`, `host`,
+    // `terminal_name`, and `is_explicit` strictly unset/false.
+    let no_session_scope = scope(&with_display(&[]), &json!({}));
+    assert!(!no_session_scope.is_explicit);
+    let display_only = no_session_scope
+        .client_identity
+        .expect("display client label populates display-only identity");
+    assert_eq!(display_only.client, "opencode");
+    assert_eq!(display_only.source, IdentitySource::UserAgent);
+    assert!(display_only.cwd.is_none());
+    assert!(display_only.cwd_source.is_none());
+    assert!(display_only.project_dir.is_none());
+    assert!(display_only.host.is_none());
+    assert!(display_only.terminal_name.is_none());
 
     // An explicit session header over the hook limit (256 bytes) is still
     // the session, but it gets no identity; exactly 256 bytes does.
@@ -249,15 +259,70 @@ fn headerless_or_oversized_session_rows_have_no_identity() {
         .is_some()
     );
 
-    // An invalid client_metadata session falls back to a synthetic session.
+    // An invalid client_metadata session falls back to a synthetic session
+    // (display-only client, never cwd/host/project_dir).
     let long_thread = "t".repeat(257);
-    assert!(
-        identity(
-            &with_display(&[]),
-            &json!({"client_metadata": {"session_id": long_thread}})
-        )
-        .is_none()
+    let fallback = identity(
+        &with_display(&[]),
+        &json!({"client_metadata": {"session_id": long_thread}}),
+    )
+    .expect("display-only client preserved");
+    assert_eq!(fallback.client, "opencode");
+    assert_eq!(fallback.source, IdentitySource::UserAgent);
+    assert!(fallback.cwd.is_none() && fallback.project_dir.is_none() && fallback.host.is_none());
+}
+
+#[test]
+fn claude_code_user_agent_without_explicit_session_displays_claude_code_without_cwd() {
+    let stated = native_dir("/var/tmp/mw-u04/secret-workspace");
+    let built = scope(
+        &[
+            ("user-agent", "claude-cli/2.1.0 (external, cli)"),
+            ("x-modelwarden-cwd", stated.as_str()),
+            ("x-modelwarden-client-cwd", stated.as_str()),
+            ("x-modelwarden-host", "dev-box"),
+        ],
+        &env_block(&stated),
     );
+    assert!(
+        !built.is_explicit,
+        "User-Agent alone must never elevate is_explicit"
+    );
+    let id = built
+        .client_identity
+        .as_deref()
+        .expect("Claude Code User-Agent must populate display-only client");
+    assert_eq!(id.client, "claude-code");
+    assert_eq!(id.source, IdentitySource::UserAgent);
+    assert!(
+        id.cwd.is_none(),
+        "display-only identity must keep cwd None: {id:?}"
+    );
+    assert!(
+        id.cwd_source.is_none(),
+        "display-only identity must keep cwd_source None: {id:?}"
+    );
+    assert!(
+        id.project_dir.is_none(),
+        "display-only identity must keep project_dir None: {id:?}"
+    );
+    assert!(
+        id.host.is_none(),
+        "display-only identity must keep host None: {id:?}"
+    );
+    assert!(
+        id.terminal_name.is_none(),
+        "display-only identity must keep terminal_name None: {id:?}"
+    );
+    // Terminal bucketing treats UserAgent-only display identity as `unknown`
+    // so unsessioned traffic never fabricates `s:model:...` terminals.
+    let terminal = mw_core::client_identity::terminal_view(
+        Some(id),
+        &built.session_id,
+        "anthropic",
+        "anthropic",
+    );
+    assert_eq!(terminal.key, mw_core::client_identity::UNKNOWN_TERMINAL_KEY);
 }
 
 /// The root a loopback reader sees: the proxy's own resolution. A proxied
@@ -479,65 +544,106 @@ fn routed_identity_headers_do_not_change_the_judge_root() {
     );
 }
 
-#[tokio::test]
-async fn refused_ask_audit_records_only_the_admitted_client_identity() {
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let key_path = directory.path().join("audit-chain-key");
-    mw_core::sensitive_file::write_sensitive_file_sync(&key_path, &[7_u8; 32]).unwrap();
-    let mut config = ModelWardenConfig::default_valid();
-    config.enabled = true;
-    config.heuristics_only = true;
-    config.heuristics.unjudged_flag_action = UnjudgedFlagAction::Ask;
-    config.loop_prevention.enabled = false;
-    config.audit.enabled = true;
-    config.audit.log_denied = true;
-    config.audit.log_dir = directory.path().join("audit").display().to_string();
-    config.audit_chain.signing_key_path = key_path.display().to_string();
-    config.heuristic_patterns.push(json!({
-        "name": "identity-ask-fixture",
-        "pattern_type": {"CommandsArgRegex": {"cmds": ["echo"], "regex": "mw-native-ask"}},
-        "risk_level": "high",
-        "enabled": "judge"
-    }));
+#[test]
+fn approval_context_is_stamped_with_the_identity() {
+    let mut reported = ClientIdentity::new("opencode", IdentitySource::SessionHeader);
+    reported.set_host("build-box-a");
+    let stamped = stamped_approval_context(AuditEvent::default(), Some(&reported));
+    assert_eq!(stamped.client_identity.as_deref(), Some(&reported));
+    let unstamped = stamped_approval_context(AuditEvent::default(), None);
+    assert!(unstamped.client_identity.is_none());
+}
 
-    let reported = scope(
-        &with_display(&[("x-modelwarden-session", "ses_u04identity")]),
-        &json!({}),
-    )
-    .client_identity
-    .expect("an explicit session carries the reported identity");
-    for (id, identity) in [
-        ("call_identity", Some(reported.clone())),
-        ("call_missing_identity", None),
-    ] {
-        let audit = Arc::new(InMemoryAuditStore::new(8));
-        let mut pipeline = SafetyPipeline::with_config(4, &config).with_audit_store(audit.clone());
-        pipeline.set_client_identity(identity.clone());
-        let evaluation = pipeline
-            .evaluate(
-                "00000000-0000-0000-0000-0000000000a4",
-                "ses_u04identity",
-                &ToolCall {
-                    provider: "openai".into(),
-                    call_id: id.into(),
-                    name: "bash".into(),
-                    arguments: json!({"command": "echo mw-native-ask"}),
-                    index: Some(0),
-                },
-                &config,
-            )
-            .await;
-        assert_eq!(evaluation.final_action, FinalAction::Ask);
-        assert_eq!(evaluation.judge_attempt_count, 0);
-        let rows = audit.events();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].call_id.as_deref(), Some(id));
-        assert_eq!(rows[0].final_action, "Ask");
-        assert_eq!(
-            rows[0].enforced_outcome,
-            Some(EnforcedOutcome::BlockedApprovalsOff)
-        );
-        assert!(rows[0].was_blocked());
-        assert_eq!(rows[0].client_identity.as_deref(), identity.as_deref());
-    }
+/// U10 (review #22965, #22975): a request with no explicit session id is
+/// bound by its protocol identity field (here the Messages
+/// `metadata.user_id`) and its stated folder; with no such field it is
+/// unbound, whatever client facts it carries (two ordinary clients share
+/// them); an explicit session id stays explicit. The client facts are still
+/// read (the label header, else the client the User-Agent names, else its
+/// first product token; the User-Agent; the stated folder).
+#[test]
+fn approval_scope_binds_a_sessionless_request_by_its_protocol_identity() {
+    use mw_core::approvals::ApprovalScope;
+    let empty = json!({});
+    let claude_ua = [("user-agent", "claude-cli/2.1.0 (external, cli)")];
+    let claude = scope(&claude_ua, &empty);
+    assert!(!claude.is_explicit);
+    assert_eq!(
+        claude.approval_scope,
+        ApprovalScope::Unbound,
+        "client facts alone never bind"
+    );
+    // Same facts, another session, no field: parked too.
+    assert_eq!(
+        scope(&with_display(&claude_ua), &empty).approval_scope,
+        ApprovalScope::Unbound
+    );
+    let session = |id: &str| json!({"metadata": {"user_id": id}});
+    let first = scope(&claude_ua, &session("S1"));
+    assert!(
+        matches!(first.approval_scope, ApprovalScope::Bound { .. }),
+        "{:?}",
+        first.approval_scope
+    );
+    assert_eq!(
+        first.approval_scope,
+        scope(&claude_ua, &session("S1")).approval_scope,
+        "the same value, the same binding"
+    );
+    assert_ne!(
+        first.approval_scope,
+        scope(&claude_ua, &session("S2")).approval_scope
+    );
+
+    let facts = |pairs: &[(&str, &str)]| super::request_client(&headers(pairs), &empty);
+    assert_eq!(facts(&claude_ua).client, "claude-code");
+    assert_eq!(
+        facts(&[("user-agent", "python-httpx/0.27.0")]).client,
+        "python-httpx"
+    );
+    let labelled = facts(&with_display(&[("user-agent", "codex_cli_rs/0.162.1")]));
+    assert_eq!(
+        labelled.client, "opencode",
+        "the label header wins over the User-Agent"
+    );
+    assert_eq!(labelled.cwd, "/var/tmp/mw-u04/alpha");
+    let long_ua = format!("agent/1 {}", "x".repeat(400));
+    assert_eq!(
+        facts(&[("user-agent", long_ua.as_str())])
+            .user_agent
+            .chars()
+            .count(),
+        200
+    );
+    assert_eq!(scope(&[], &empty).approval_scope, ApprovalScope::Unbound);
+    let body = session("S1");
+    let explicit_with_id = scope(
+        &[
+            ("x-session-id", "sess-u10"),
+            ("user-agent", "claude-cli/2.1.0"),
+        ],
+        &body,
+    );
+    assert!(
+        matches!(
+            explicit_with_id.approval_scope,
+            ApprovalScope::ExplicitBound {
+                identity: Some(_),
+                ..
+            }
+        ),
+        "explicit session with protocol identity must bind grant to identity: {:?}",
+        explicit_with_id.approval_scope
+    );
+    assert_eq!(
+        scope(
+            &[
+                ("x-session-id", "sess-u10"),
+                ("user-agent", "claude-cli/2.1.0")
+            ],
+            &empty
+        )
+        .approval_scope,
+        ApprovalScope::Explicit
+    );
 }

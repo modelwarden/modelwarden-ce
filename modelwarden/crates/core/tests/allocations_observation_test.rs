@@ -55,8 +55,10 @@ fn query(command: &str, now: DateTime<Utc>) -> AllocationQuery<'_> {
         command,
         tool_name: "bash",
         route_scope: None,
+        context_scope: None,
         workspace_root: Path::new(WORKSPACE),
         now,
+        allow_live_judge: true,
     }
 }
 
@@ -202,18 +204,17 @@ fn flag_hits_exclude_default_review_and_unpinned_live_judge() {
         live_judge_entry("echo live-unpinned", false),
         live_judge_entry("echo live-pinned", true),
     ]);
-    assert!(
-        live.lookup_snapshot()
-            .lookup_for_observation(query("echo live-unpinned", at()))
-            .unwrap()
-            .is_none(),
-        "unpinned live-judge entries are never matched in Community Edition"
-    );
+    let unpinned = observation(&live, "echo live-unpinned", at());
+    let unpinned_id = unpinned.matched().id.clone();
+    live.observe_effective(unpinned, Some("heuristic:network_exfil"))
+        .unwrap();
     let pinned = observation(&live, "echo live-pinned", at());
     let pinned_id = pinned.matched().id.clone();
     live.observe_effective(pinned, Some("heuristic:network_exfil"))
         .unwrap();
 
+    assert_eq!(entry(&live, &unpinned_id).flag_hits, 0);
+    assert_eq!(entry(&live, &unpinned_id).counts.allowed, 1);
     assert_eq!(entry(&live, &pinned_id).flag_hits, 1);
     assert_eq!(entry(&live, &pinned_id).expires_at, None);
 }

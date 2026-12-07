@@ -175,7 +175,8 @@ fn a_mode_that_keeps_the_read_is_not_blocked() {
 }
 
 /// Writing our own shipped bytes back is an update: the judge reads it, the
-/// block tier stays quiet (GW-2, and).
+/// block tier stays quiet (GW-2, and DV2's rows 6-7 only block what Vibe
+/// cannot load).
 #[test]
 fn the_shipped_files_written_back_are_judged_not_blocked() {
     for path in [

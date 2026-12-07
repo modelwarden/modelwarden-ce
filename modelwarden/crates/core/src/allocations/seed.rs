@@ -465,6 +465,7 @@ fn draft_entry(
         last_seen_at: now,
         lineage: Vec::new(),
         route_scope: None,
+        context_scope: None,
         hard_safety_floor: false,
         flag_hits: 0,
     }

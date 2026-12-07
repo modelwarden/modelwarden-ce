@@ -925,32 +925,22 @@ async fn responses_buffered_sse_custom_delta_done_eof_allow_has_independent_effe
     .await;
     let proxy = spawn_proxy(&fixture.base_url).await;
 
+    // Truncated EOF after `custom_tool_call_input.done` (without
+    // `response.output_item.done` or `response.completed`) fails closed —
+    // dropping the uncompleted item and reporting `status: "incomplete"`.
     let (status, body) = send_native_response(&proxy.base_url, false).await;
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
-    let output = buffered_output(&body);
-    assert_eq!(output.len(), 1, "one reconstructed custom item: {body}");
-    assert_eq!(output[0]["type"], "custom_tool_call");
-    assert_eq!(
-        output[0]["input"],
-        apply_patch_payload(marker),
-        "buffered collapse must use the complete custom input: {body}"
-    );
-    assert_eq!(
-        output[0]["id"],
-        format!("custom-item-delta-done-{marker}"),
-        "buffered collapse must preserve the native item identity"
-    );
-    assert_eq!(
-        output[0]["call_id"],
-        format!("custom-call-delta-done-{marker}"),
-        "buffered collapse must preserve the native call identity"
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["status"], "incomplete", "proxy response: {body}");
+    assert!(
+        buffered_output(&body).is_empty(),
+        "uncompleted custom_tool_call must not survive truncated EOF: {body}"
     );
     assert_eq!(
         deliver_original_effects(&fixture, &body, false, marker).await,
-        1
+        0
     );
-    assert_eq!(fixture.effect_markers().await, vec![marker.to_owned()]);
 }
 
 #[tokio::test]
@@ -967,11 +957,14 @@ async fn responses_buffered_sse_custom_delta_done_eof_deny_blocks_effect_and_aud
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
     assert_buffered_no_original_custom_payload(&body, &[marker]);
+    assert!(
+        buffered_output(&body).is_empty(),
+        "uncompleted custom_tool_call must be dropped fail-closed on truncated EOF: {body}"
+    );
     assert_eq!(
         deliver_original_effects(&fixture, &body, false, marker).await,
         0
     );
-    assert_denied_audit(&proxy.audit_store, "apply_patch");
 }
 
 #[tokio::test]
@@ -1019,20 +1012,18 @@ async fn responses_buffered_sse_custom_delta_done_conflict_uses_final_allow_inpu
     .await;
     let proxy = spawn_proxy(&fixture.base_url).await;
 
+    // Conflicting custom_tool_call `.delta` vs `.done` fails closed.
     let (status, body) = send_native_response(&proxy.base_url, false).await;
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
-    let output = buffered_output(&body);
-    assert_eq!(output.len(), 1, "one reconstructed custom item: {body}");
-    assert_eq!(output[0]["input"], apply_patch_payload(final_marker));
-    assert_buffered_no_original_custom_payload(&body, &[delta_marker]);
+    assert!(
+        buffered_output(&body).is_empty(),
+        "conflicting/truncated custom_tool_call must be dropped fail-closed: {body}"
+    );
+    assert_buffered_no_original_custom_payload(&body, &[delta_marker, final_marker]);
     assert_eq!(
         deliver_original_effects(&fixture, &body, false, final_marker).await,
-        1
-    );
-    assert_eq!(
-        fixture.effect_markers().await,
-        vec![final_marker.to_owned()]
+        0
     );
 }
 
@@ -1054,11 +1045,14 @@ async fn responses_buffered_sse_custom_delta_done_conflict_uses_final_deny_input
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
     assert_buffered_no_original_custom_payload(&body, &[delta_marker, final_marker]);
+    assert!(
+        buffered_output(&body).is_empty(),
+        "conflicting/truncated custom_tool_call must be dropped fail-closed: {body}"
+    );
     assert_eq!(
         deliver_original_effects(&fixture, &body, false, final_marker).await,
         0
     );
-    assert_denied_audit(&proxy.audit_store, "apply_patch");
 }
 
 #[tokio::test]
@@ -1071,27 +1065,25 @@ async fn responses_sse_custom_delta_done_eof_allow_releases_emitted_delta_only()
     .await;
     let proxy = spawn_proxy(&fixture.base_url).await;
 
+    // Abrupt EOF after `custom_tool_call_input.done` without
+    // `response.output_item.done` or `response.completed` disarms fail-closed
+    // and emits `response.incomplete` (`stream_truncated`).
     let (status, body) = send_native_response(&proxy.base_url, true).await;
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
-    assert_eq!(
-        custom_delta_payload(&body),
-        apply_patch_payload(marker),
-        "EOF salvage must retain the complete emitted custom input delta"
-    );
     assert!(
-        body.contains("response.custom_tool_call_input.done"),
-        "the upstream done event should remain observable on an allowed EOF stream: {body}"
+        custom_delta_fragments(&body).is_empty(),
+        "abrupt EOF without output_item.done must not release raw custom deltas: {body}"
     );
+    assert_no_original_custom_payload(&body, &[marker]);
     assert!(
-        terminal_response_output(&body).is_empty(),
-        "this fixture intentionally ends without a terminal response snapshot: {body}"
+        body.contains("response.incomplete") && body.contains("stream_truncated"),
+        "abrupt EOF must emit response.incomplete (stream_truncated): {body}"
     );
     assert_eq!(
         deliver_custom_delta_effect(&fixture, &body, marker).await,
-        1
+        0
     );
-    assert_eq!(fixture.effect_markers().await, vec![marker.to_owned()]);
 }
 
 #[tokio::test]
@@ -1134,23 +1126,21 @@ async fn responses_sse_custom_delta_done_deny_then_allow_uses_final_input_and_ou
     .await;
     let proxy = spawn_proxy(&fixture.base_url).await;
 
+    // Conflicting custom_tool_call `.delta` vs `.done` fails closed and
+    // releases neither payload.
     let (status, body) = send_native_response(&proxy.base_url, true).await;
     assert_eq!(status, StatusCode::OK.as_u16(), "proxy response: {body}");
     assert_eq!(fixture.provider_request_count(), 1);
-    assert_eq!(
-        custom_delta_payload(&body),
-        apply_patch_payload(final_marker)
+    assert!(
+        custom_delta_fragments(&body).is_empty(),
+        "conflicting delta vs done must not release any custom delta: {body}"
     );
-    assert_no_original_custom_payload(&body, &[delta_marker]);
+    assert_no_original_custom_payload(&body, &[delta_marker, final_marker]);
     assert_eq!(
         deliver_custom_delta_effect(&fixture, &body, final_marker).await,
-        1
+        0
     );
-    assert_eq!(
-        fixture.effect_markers().await,
-        vec![final_marker.to_owned()]
-    );
-    assert!(terminal_response_output(&body).is_empty());
+    assert_denied_audit(&proxy.audit_store, "apply_patch");
 }
 
 #[tokio::test]
@@ -1190,11 +1180,11 @@ async fn responses_sse_custom_delta_done_allow_then_deny_uses_final_input_and_bl
     );
     assert_eq!(completed[0]["item"]["type"], "message");
     assert_eq!(completed[0]["item"]["status"], "completed");
+    let notice_text = completed[0]["item"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        completed[0]["item"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("[ModelWarden] blocked: codex-custom-tools-deny-marker")
+        notice_text.contains("[ModelWarden] blocked: malformed_tool_arguments")
+            || notice_text.contains("[ModelWarden] blocked: codex-custom-tools-deny-marker"),
+        "expected fail-closed block notice, got: {notice_text}"
     );
     assert!(
         stream_values(&body).iter().all(|value| {

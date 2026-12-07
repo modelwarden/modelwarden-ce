@@ -1,17 +1,17 @@
-//! FP regressions for the two `chmod` scope gaps (2026-10-25/26).
+//! FP regressions for the two `chmod` scope gaps (Reviewer, 2026-10-25/26).
 //!
 //! The built-in `chmod_suid` row's regex (`\b0*[2-7]\d{3}\b`) runs over the
-//! whole command text, so a year (`2026`) or an issue number anywhere in it
-//! matches. `HeuristicEngine::chmod_match_outside_modes` drops that match only
-//! when the facts prove no `chmod` execution's mode words hold a setuid mode.
-//! When that proof cannot be built, the whole-text match stays and a plain
-//! `chmod +x` / `chmod 700` is hard-blocked.
+//! whole command text, so a year (`2026`) or an issue number (`#2802`)
+//! anywhere in it matches. `HeuristicEngine::chmod_match_outside_modes` drops
+//! that match only when the facts prove no `chmod` execution's mode words
+//! hold a setuid mode. When that proof cannot be built, the whole-text match
+//! stays and a plain `chmod +x` / `chmod 700` is hard-blocked.
 //!
 //! - FP 72c3b8b1: a leading literal `cd DIR &&` stopped the file's path
 //!   variable from becoming a literal-scope binding, so the operand proof was
 //!   lost. An `&&`-chain link now binds for uses later in its own chain, up to
 //!   the chain's end and its first `||`; nothing about `cd` is special.
-//! - FP ba363f3a: a shell whose script operand the facts cannot
+//! - FP ba363f3a (Reviewer): a shell whose script operand the facts cannot
 //!   resolve leaves the facts Partial, and the only Partial proof these rows
 //!   accept is now an R8 `env` gap certificate or a script word that is a
 //!   fixed `$NAME/…` absolute path.
@@ -124,7 +124,7 @@ fn fp_72c3b8b1_shapes_that_already_passed_stay_clear() {
         ),
         (
             "c2 one binding, year in its value",
-            r#"N=restart59-20261025-check && chmod +x $N/run.sh"#,
+            r#"N=restart59-20261025-worker && chmod +x $N/run.sh"#,
         ),
     ] {
         assert_suid_row_clear(&engine, label, command);
@@ -194,18 +194,19 @@ fn fp_72c3b8b1_a_real_setuid_mode_after_a_cd_stays_blocked() {
 }
 
 // ---------------------------------------------------------------------------
-// FP ba363f3a: a shell whose script operand the facts cannot resolve
+// FP ba363f3a (Reviewer): a shell whose script operand the facts cannot resolve
 // ---------------------------------------------------------------------------
 
-/// Sample multi-line command text with machine paths replaced by marker paths
-/// (`/var/tmp/mwfp/evidence`, `/var/tmp/mwfp/repo`), containing years (`2026`),
-/// a heredoc, and sed expressions. It is inert data: this test never runs it.
-const BA363F3A_MARKER_PATHS: &str = r#"P=/var/tmp/mwfp/evidence; cat >> $P/REVIEW.md <<'EOF'
+/// reviewer's command text with the two machine paths replaced by marker paths
+/// (`/var/tmp/mwfp/evidence`, `/var/tmp/mwfp/repo`); everything else, down to
+/// `#2802`, the 2026 dates and the sed expressions, is the live text. It is
+/// inert data: this test never runs it.
+const CHMOD_SCOPE_MARKER_PATHS: &str = r#"P=/var/tmp/mwfp/evidence; cat >> $P/REVIEW.md <<'EOF'
 
-## la-v21 inventory, cleanup step 2 (2026-10-26 ~12:40Z, Reviewer; for Verifier's review)
+## la-v21 inventory, cleanup step 2 (2026-10-26 ~12:40Z, Reviewer; for reviewer's review)
 
-- la-v21 (phase 00 only, unlicensed) ran 12:2x–12:31Z and is deallocated. Its inventory (script `c391803f`, Verifier-approved
-  step 1, ref 2026): 7 of the 51 candidates exist, **all eligible**, owner `mwqual`, 67.9 GB; no unknown run roots, no
+- la-v21 (phase 00 only, unlicensed) ran 12:2x–12:31Z and is deallocated. Its inventory (script `c391803f`, Reviewer-approved
+  step 1, #2802): 7 of the 51 candidates exist, **all eligible**, owner `mwqual`, 67.9 GB; no unknown run roots, no
   namespace blockers, nothing preserved under a candidate. `/` 30.8 GB free of 125.7. la-v12, la-v13 and la-v15's dev
   target have no build output left.
 - **Step 2:** `reclaim_builds.py` `MANIFEST` gains exactly those 7 literal paths, after the 15 from la-v12:
@@ -215,15 +216,15 @@ const BA363F3A_MARKER_PATHS: &str = r#"P=/var/tmp/mwfp/evidence; cat >> $P/REVIE
   unchanged. The static test now pins `MANIFEST[:15]` to la-v12's existing list and `MANIFEST[15:]` to la-v21's (with
   its script hash, all eligible, no blockers or unknown roots).
 - New pin `reclaim_builds.py` `a974aa8d…`; `check_pins()` 17 OK; offline suites all OK.
-- **Then la-v22:** phases 00-03 + 11 on Maintainer's landed `30737e8e`; phase 00 removes the 7 paths (expected free about 98 GB).
+- **Then la-v22:** phases 00-03 + 11 on reviewer's landed `30737e8e`; phase 00 removes the 7 paths (expected free about 98 GB).
 EOF
-S=$(git -C /var/tmp/mwfp/repo rev-parse 30737e8e); mkdir -p $P/dispatch-la-v22 && sed -e 's/la-v20/la-v22/g' -e "s/0456ec09b61c06e12541288970bf99a999e7b014/$S/g" -e "s|^# Reviewer la-v22 (la-v19 stopped in prepare on a stale helper pin, REVIEW.md): native Linux ARM64 run of Maintainer's private-group ancestor fix|# Reviewer la-v22 (after la-v20's disk floor and la-v21's inventory; cleanup step 2 in REVIEW.md): native Linux ARM64 run of Maintainer's landed private-group ancestor fix|" $P/dispatch-la-v20/launch.sh > $P/dispatch-la-v22/launch.sh && chmod 700 $P/dispatch-la-v22/launch.sh && bash -n $P/dispatch-la-v22/launch.sh && diff $P/dispatch-la-v20/launch.sh $P/dispatch-la-v22/launch.sh"#;
+S=$(git -C /var/tmp/mwfp/repo rev-parse 30737e8e); mkdir -p $P/dispatch-la-v22 && sed -e 's/la-v20/la-v22/g' -e "s/0456ec09b61c06e12541288970bf99a999e7b014/$S/g" -e "s|^# Reviewer la-v22 (la-v19 stopped in prepare on a stale helper pin, REVIEW.md): native Linux ARM64 run of reviewer's private-group ancestor fix|# Reviewer la-v22 (after la-v20's disk floor and la-v21's inventory; cleanup step 2 in REVIEW.md): native Linux ARM64 run of reviewer's landed private-group ancestor fix|" $P/dispatch-la-v20/launch.sh > $P/dispatch-la-v22/launch.sh && chmod 700 $P/dispatch-la-v22/launch.sh && bash -n $P/dispatch-la-v22/launch.sh && diff $P/dispatch-la-v20/launch.sh $P/dispatch-la-v22/launch.sh"#;
 
 /// The minimal reproduction from the bisect (`bisect3-results.json`, variant
-/// `b_minimal_repro`): a leading path binding, a heredoc holding a comment with
-/// `2026`, one later plain assignment, then `chmod 700` on an unresolved
-/// operand and `bash -n` on the same unresolved path.
-const B_MINIMAL: &str = "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 700 $P/x && bash -n $P/x";
+/// `b_minimal_repro`): a leading path binding, a heredoc holding `#2802`, one
+/// later plain assignment, then `chmod 700` on an unresolved operand and
+/// `bash -n` on the same unresolved path.
+const B_MINIMAL: &str = "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 700 $P/x && bash -n $P/x";
 
 #[test]
 fn fp_ba363f3a_the_minimal_reproduction_is_not_a_setuid_chmod() {
@@ -234,7 +235,11 @@ fn fp_ba363f3a_the_minimal_reproduction_is_not_a_setuid_chmod() {
 #[test]
 fn fp_ba363f3a_command_is_not_a_setuid_chmod() {
     let engine = HeuristicEngine::new();
-    assert_suid_row_clear(&engine, "Reviewer's ba363f3a text", BA363F3A_MARKER_PATHS);
+    assert_suid_row_clear(
+        &engine,
+        "reviewer's ba363f3a text",
+        CHMOD_SCOPE_MARKER_PATHS,
+    );
 }
 
 /// The other blocked variants of the same shape: a literal operand for
@@ -248,31 +253,31 @@ fn fp_ba363f3a_the_blocked_variants_are_clear_and_the_passing_ones_stay_clear() 
         ("b: minimal reproduction", B_MINIMAL),
         (
             "d: literal chmod operand",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 700 /var/tmp/mwfp/x && bash -n $P/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 700 /var/tmp/mwfp/x && bash -n $P/x",
         ),
         (
             "f: echo instead of the heredoc",
-            "P=/var/tmp/mwfp; echo \"see # note 2026\"; S=abc; chmod 700 $P/x && bash -n $P/x",
+            "P=/var/tmp/mwfp; echo \"see #2802\"; S=abc; chmod 700 $P/x && bash -n $P/x",
         ),
         (
             "g: bash -n before the chmod",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; bash -n $P/x; chmod 700 $P/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; bash -n $P/x; chmod 700 $P/x",
         ),
         (
             "h: ; instead of &&",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 700 $P/x; bash -n $P/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 700 $P/x; bash -n $P/x",
         ),
         (
             "a: no later assignment (already passed)",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nchmod 700 $P/x && bash -n $P/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nchmod 700 $P/x && bash -n $P/x",
         ),
         (
             "c: literal bash operand (already passed)",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 700 $P/x && bash -n /var/tmp/mwfp/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 700 $P/x && bash -n /var/tmp/mwfp/x",
         ),
         (
             "e: no shell at all (already passed)",
-            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 700 $P/x && cat $P/x",
+            "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 700 $P/x && cat $P/x",
         ),
     ] {
         assert_suid_row_clear(&engine, label, command);
@@ -287,13 +292,13 @@ fn fp_ba363f3a_real_setuid_modes_in_the_same_shape_stay_blocked() {
     assert_row_block(
         &engine,
         "numeric setuid mode",
-        "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod 4755 $P/x && bash -n $P/x",
+        "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod 4755 $P/x && bash -n $P/x",
         "chmod_suid",
     );
     assert_row_block(
         &engine,
         "symbolic setgid mode",
-        "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee # note 2026\nEOF\nS=abc; chmod g+s $P/x && bash -n $P/x",
+        "P=/var/tmp/mwfp; cat >> $P/R.md <<'EOF'\nsee #2802\nEOF\nS=abc; chmod g+s $P/x && bash -n $P/x",
         "chmod_symbolic_suid",
     );
 }
@@ -306,7 +311,7 @@ fn fp_ba363f3a_a_mode_from_an_unknown_value_is_not_allowed() {
     assert_not_allowed(
         &engine,
         "mode read from a file",
-        "M=$(cat /var/tmp/mwfp/mode); chmod $M $P/x # 2026",
+        "M=$(cat /var/tmp/mwfp/mode); chmod $M $P/x # 2802",
     );
 }
 
@@ -320,35 +325,35 @@ fn fp_ba363f3a_an_unfixed_script_word_keeps_the_match() {
     assert_not_allowed(
         &engine,
         "an unresolved word that could be -c",
-        "P=/var/tmp/mwfp; S=abc; bash $X 'ch''mod 4755 /x'; chmod 700 $P/y # 2026",
+        "P=/var/tmp/mwfp; S=abc; bash $X 'ch''mod 4755 /x'; chmod 700 $P/y # 2802",
     );
     assert_not_allowed(
         &engine,
         "a word bound to a command substitution",
-        "P=/var/tmp/mwfp; S=abc; P2=$(cat f); bash -n $P2/x; chmod 700 $P/y # 2026",
+        "P=/var/tmp/mwfp; S=abc; P2=$(cat f); bash -n $P2/x; chmod 700 $P/y # 2802",
     );
     assert_not_allowed(
         &engine,
         "a word bound to a relative value",
-        "P=-c; S=abc; bash $P/x; chmod 700 /var/tmp/mwfp/y # 2026",
+        "P=-c; S=abc; bash $P/x; chmod 700 /var/tmp/mwfp/y # 2802",
     );
     // A `-c` carrier reads a command string, not a script file, so its word is
     // never the certificate's script operand.
     assert_not_allowed(
         &engine,
         "a command string rather than a script file",
-        "P=/var/tmp/mwfp; S=abc; bash -c $P/x; chmod 700 $P/y # 2026",
+        "P=/var/tmp/mwfp; S=abc; bash -c $P/x; chmod 700 $P/y # 2802",
     );
     assert_not_allowed(
         &engine,
         "a combined short option that names -c",
-        "P=/var/tmp/mwfp; S=abc; bash -ec $P/x; chmod 700 $P/y # 2026",
+        "P=/var/tmp/mwfp; S=abc; bash -ec $P/x; chmod 700 $P/y # 2802",
     );
-    // A text that sets IFS gets no literal scope at all, so word splitting can
-    // never widen the certificate.
+    // reviewer's pin (#3012): a text that sets IFS gets no literal scope at all,
+    // so word splitting can never widen the certificate.
     assert_not_allowed(
         &engine,
         "IFS changes how the script word splits",
-        "P=/var/tmp/mwfp; S=abc; IFS=/; bash $P/x; chmod 700 $P/y # 2026",
+        "P=/var/tmp/mwfp; S=abc; IFS=/; bash $P/x; chmod 700 $P/y # 2802",
     );
 }

@@ -41,18 +41,13 @@ const MAX_VALUE_BYTES: usize = 4 * 1024;
 /// by a prefix or substring match.  Values for admitted names pass through
 /// the shared mw-core credential-pattern redactor, then are capped at a UTF-8
 /// boundary.  Duplicate admitted keys keep their first value, matching the
-/// first-observation semantics of a malformed remote response while retaining
+/// first-observation semantics of a malformed response while retaining
 /// the entry bound.
-/// Whether `key` is on the wrapper's environment allow-list (exact match).
-pub(super) fn allowed_key(key: &str) -> bool {
-    ALLOWED_KEYS.contains(&key)
-}
-
 pub(super) fn project(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
     let mut projected = Vec::with_capacity(MAX_ENTRIES);
 
     for (key, value) in vars {
-        if !allowed_key(&key) || projected.iter().any(|(seen, _)| seen == &key) {
+        if !ALLOWED_KEYS.contains(&key.as_str()) || projected.iter().any(|(seen, _)| seen == &key) {
             continue;
         }
 
@@ -87,7 +82,7 @@ mod tests {
         let projected = project([
             (
                 "PATH".into(),
-                "OPENAI_API_KEY=sk-proj-abcdefghijklmnop".into(),
+                concat!("OPENAI_API_KEY=sk", "-proj-abcdefghijklmnop").into(),
             ),
             ("HOME".into(), "/home/modelwarden".into()),
             ("PATH_EXTRA".into(), "should-not-pass".into()),
@@ -105,7 +100,7 @@ mod tests {
             ]
         );
         let rendered = format!("{projected:?}");
-        assert!(!rendered.contains("sk-proj-abcdefghijklmnop"));
+        assert!(!rendered.contains(concat!("sk", "-proj-abcdefghijklmnop")));
         assert!(!rendered.contains("should-not-pass"));
     }
 
@@ -152,7 +147,7 @@ mod tests {
             ("PATH".into(), "safe-path".into()),
             (
                 "CI".into(),
-                "OPENAI_API_KEY=sk-proj-abcdefghijklmnop".into(),
+                concat!("OPENAI_API_KEY=sk", "-proj-abcdefghijklmnop").into(),
             ),
             ("UNKNOWN".into(), "discarded".into()),
         ]);

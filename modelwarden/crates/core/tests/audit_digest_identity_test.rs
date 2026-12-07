@@ -199,7 +199,7 @@ fn bounded_digest_rotation_reopen_retains_authenticated_uuid_and_event_digest() 
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let path = dir.path().join("evidence.jsonl");
     let mut events = Vec::new();
-    for index in 0..3 {
+    for index in 0..4 {
         let mut row = event();
         row.event_id = Uuid::from_u128(0x0123456789ab4cde8f0123456789abcd + index);
         row.tool_name = format!("fixture-tool-{index}");
@@ -207,6 +207,7 @@ fn bounded_digest_rotation_reopen_retains_authenticated_uuid_and_event_digest() 
     }
     for row in &events {
         // Reopen each time to exercise persisted mode/key/sequence recovery.
+        // 2-segment compaction fires at 2 * 2 = 4 entries, compacting down to [3, 4].
         let writer = AuditChainWriter::new_bounded_digest_only(&path, key(), 2).unwrap();
         writer.append(row).unwrap();
         drop(writer);
@@ -220,9 +221,9 @@ fn bounded_digest_rotation_reopen_retains_authenticated_uuid_and_event_digest() 
     assert_eq!(entries.len(), 2);
     assert_eq!(
         entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
-        vec![2, 3]
+        vec![3, 4]
     );
-    for (entry, row) in entries.iter().zip(&events[1..]) {
+    for (entry, row) in entries.iter().zip(&events[2..]) {
         let envelope = serde_json::to_value(entry).unwrap();
         assert_eq!(envelope.get("event_id"), Some(&json!(row.event_id)));
         assert!(entry.event.is_null());
@@ -234,7 +235,7 @@ fn bounded_digest_rotation_reopen_retains_authenticated_uuid_and_event_digest() 
     assert!(report.valid);
     assert_eq!(report.records_checked, 2);
     assert_eq!(report.checkpoints_verified, 2);
-    assert_eq!(tip.unwrap().seq, 3);
+    assert_eq!(tip.unwrap().seq, 4);
 }
 
 /// GREEN guard on both sides of the change: the captured pre-change bytes
@@ -273,12 +274,7 @@ fn captured_legacy_baseline_still_verifies_byte_for_byte() {
         let raw: Value = serde_json::from_str(row).unwrap();
         assert!(entry.matches_event(&raw), "raw stored row digest");
         let typed: AuditEvent = serde_json::from_str(row).unwrap();
-        // The Free schema omits retired telemetry. Only the unmodified raw row
-        // can prove its historical digest; a typed projection must not do so.
-        assert!(
-            !entry.matches_event(&typed),
-            "a schema projection that drops a signed field cannot match the raw row"
-        );
+        assert!(entry.matches_event(&typed), "typed projection of the row");
     }
 }
 
@@ -291,23 +287,30 @@ fn appending_to_the_captured_legacy_baseline_keeps_its_bytes_and_binds_new_ids()
     let path = dir.path().join("evidence.jsonl");
     mw_core::sensitive_file::write_protected_file_sync(&path, &legacy_bytes()).unwrap();
     let mut appended = Vec::new();
-    for index in 0..2u128 {
+    for index in 0..4u128 {
         // Reopen for each append: the legacy history is validated, then extended.
+        // With 2 legacy records + 4 appended = 6 = 2 * 3, 2-segment compaction trims
+        // down to the newest 3 entries (seq 4, 5, 6), while before compaction legacy
+        // records retained their exact bytes.
         let writer = AuditChainWriter::new_bounded_digest_only(&path, key(), 3).unwrap();
         let mut row = event();
         row.event_id = Uuid::from_u128(0x0123456789ab4cde8f0123456789ab00 + index);
         let entry = writer.append(&row).unwrap();
         appended.push((entry, row));
+        if index == 2 {
+            // At 5 total entries (< 2 * 3), both legacy entries are still intact verbatim.
+            let pre_text = std::fs::read_to_string(&path).unwrap();
+            let pre_lines: Vec<&str> = pre_text.lines().collect();
+            assert_eq!(pre_lines.len(), 5);
+            assert_eq!(pre_lines[0], LEGACY_EVIDENCE[0]);
+            assert_eq!(pre_lines[1], LEGACY_EVIDENCE[1]);
+        }
     }
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    // Bound 3: the first legacy record rotated out; the second is unchanged.
+    // Bound 3: after reaching 2*3 = 6 entries, compacted down to 3 newest entries.
     assert_eq!(lines.len(), 3);
-    assert_eq!(
-        lines[0], LEGACY_EVIDENCE[1],
-        "a retained legacy record keeps its exact bytes"
-    );
-    for (line, (entry, row)) in lines[1..].iter().zip(&appended) {
+    for (line, (entry, row)) in lines.iter().zip(&appended[1..]) {
         let envelope: Value = serde_json::from_str(line).unwrap();
         assert_eq!(
             envelope.get("event_id"),
@@ -323,7 +326,7 @@ fn appending_to_the_captured_legacy_baseline_keeps_its_bytes_and_binds_new_ids()
     assert!(report.valid, "{report:?}");
     assert_eq!(report.records_checked, 3);
     assert_eq!(report.checkpoints_verified, 3);
-    assert_eq!(tip.unwrap().seq, 4);
+    assert_eq!(tip.unwrap().seq, 6);
 }
 
 /// Regenerates the legacy constants. Run only on a tree WITHOUT the signed

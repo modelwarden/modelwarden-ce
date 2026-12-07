@@ -326,6 +326,7 @@ fn transport(auth_style: ProviderAuthStyle) -> ProviderTransportConfig {
         endpoint: "https://provider.example/v1".into(),
         format: ProviderFormat::OpenAI,
         auth_style,
+        post_quantum_key_exchange: None,
     }
 }
 
@@ -404,8 +405,8 @@ async fn referenced_pool_preserves_primary_and_deduplicated_key_order() {
     assert_eq!(pool.keys().collect::<Vec<_>>(), vec!["POOL_A", "POOL_B"]);
 }
 
-/// A key file written with `echo key > file` ends in one line break: it used to
-/// make the whole pool unavailable.
+/// A key file written with `echo key > file` ends in one line break (reviewer's
+/// K1 live check, 2026-10-18): it used to make the whole pool unavailable.
 #[tokio::test]
 async fn one_trailing_line_break_in_a_key_file_is_not_part_of_the_key() {
     let directory = private_tempdir();

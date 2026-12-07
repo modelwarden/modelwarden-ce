@@ -35,14 +35,37 @@ async fn replace_saved_source(world: &World, source: &str) {
     let path = world.temp.path().join("config.json");
     let mut config: ModelWardenConfig =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let bearer = format!(
+        "Bearer {}",
+        crate::operator_auth::legacy_password_hash(&config).unwrap()
+    );
     let provider = &mut config.route.get_mut("fixture").unwrap()[0];
     provider.name = "after-source".into();
     provider.model = format!("after-{}", uuid::Uuid::new_v4());
     provider.format = serde_json::from_value(json!(source)).unwrap();
     config.tool_access = source_policy(source, "after-source", true);
     config.output_leakage.token_prefix = "NEXTWIRE".into();
-    let decision = world.watched_config().await.edit(&config).await;
-    assert_eq!(decision.apply_state, "applied", "{decision:?}");
+    let admin = Router::new()
+        .route(
+            "/admin/api/v1/config",
+            axum::routing::put(crate::handlers::admin::handle_config_write),
+        )
+        .with_state(world.build.state.clone());
+    let response = admin
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/admin/api/v1/config")
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&config).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let saved: ModelWardenConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let active = world.build.config.read().await;
     for readback in [&saved, &*active] {
@@ -122,6 +145,7 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
                 let world = Arc::new(
                     World::new(before, |config| {
                         config.audit.log_allowed = true;
+                        config.dashboard.password = "wire-admission-operator-password".into();
                         let provider = &mut config.route.get_mut("fixture").unwrap()[0];
                         provider.name = "before-source".into();
                         provider.model = format!("before-{}", uuid::Uuid::new_v4());
@@ -129,13 +153,14 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
                     })
                     .await,
                 );
+                let fork_bomb = [":(){ ", ":|:& };:"].concat();
                 let client_world = world.clone();
                 let pending = tokio::spawn(async move {
                     client_world
                         .call(
                             ingress,
                             stream,
-                            "hold-response unicode-response wire-tool-fixture",
+                            "hold-response unicode-response wire-tool-fixture wire-policy-fixture",
                         )
                         .await
                 });
@@ -148,14 +173,18 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
                 let old_marker = token(&world.received.lock().unwrap()[0]).unwrap();
                 replace_saved_source(&world, after).await;
                 let new_wire = world
-                    .call(ingress, stream, "unicode-response wire-tool-fixture")
+                    .call(
+                        ingress,
+                        stream,
+                        "unicode-response wire-tool-fixture wire-policy-fixture",
+                    )
                     .await;
                 let new_marker = token(&world.received.lock().unwrap()[1]).unwrap();
                 let case = format!("{before}->{after} {ingress} stream={stream}");
                 assert!(new_marker.starts_with("NEXTWIRE_"), "{case}");
                 assert_ne!(old_marker, new_marker, "{case}");
                 assert!(
-                    !new_wire.contains("echo inert-fixture") && !new_wire.contains("rm -rf /"),
+                    !new_wire.contains("echo inert-fixture") && !new_wire.contains(&fork_bomb),
                     "new deny policy: {case}"
                 );
                 assert!(
@@ -169,7 +198,7 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
                     "old allow policy lost: {case}"
                 );
                 assert!(
-                    !old_wire.contains("rm -rf /"),
+                    !old_wire.contains(&fork_bomb),
                     "old hard block lost: {case}"
                 );
                 for (wire, marker) in [(&old_wire, &old_marker), (&new_wire, &new_marker)] {

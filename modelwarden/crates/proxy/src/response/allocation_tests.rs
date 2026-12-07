@@ -29,6 +29,7 @@ fn test_config() -> (ModelWardenConfig, tempfile::TempDir) {
     config.audit.enabled = true;
     config.audit.log_allowed = true;
     config.audit.log_denied = true;
+    config.audit.persist_enabled = false;
     config.audit.log_dir = audit_log_dir.to_string_lossy().into_owned();
     config.audit_chain.signing_key_path = signing_key_path.to_string_lossy().into_owned();
     config.wrapper_runtime.workspace_root = "/tmp/modelwarden-response-allocation-test".into();
@@ -50,6 +51,7 @@ fn test_entry(endpoint: &str) -> mw_core::types::ProviderEntry {
         priority: 1,
         model: "allocation-response-model".into(),
         chatgpt_subscription: false,
+        claude_subscription_endpoint: false,
         account_ref: None,
         time_schedule: None,
         thinking_profile: None,
@@ -58,6 +60,8 @@ fn test_entry(endpoint: &str) -> mw_core::types::ProviderEntry {
         output_limit: None,
         native_thinking_budgets: false,
         thinking_rounding: Default::default(),
+        post_quantum_key_exchange: None,
+        parameter_overrides: None,
     }
 }
 
@@ -186,6 +190,8 @@ async fn allocation_overflow_fixture(
 
 struct ResponseStores {
     errors: Arc<std::sync::Mutex<ErrorStore>>,
+    traces: Arc<RwLock<TraceStore>>,
+    replays: Arc<RwLock<SessionReplayStore>>,
     audit: Arc<InMemoryAuditStore>,
 }
 
@@ -193,6 +199,8 @@ impl ResponseStores {
     fn new(errors: Arc<std::sync::Mutex<ErrorStore>>) -> Self {
         Self {
             errors,
+            traces: Arc::new(RwLock::new(TraceStore::new())),
+            replays: Arc::new(RwLock::new(SessionReplayStore::new())),
             audit: Arc::new(InMemoryAuditStore::new(16)),
         }
     }
@@ -211,6 +219,7 @@ fn response_context<'a>(
         config,
         crate::pipeline::template::TemplateParts {
             audit_store: Some(stores.audit.clone()),
+            trace_store: Some(stores.traces.clone()),
             ..Default::default()
         },
     );
@@ -218,7 +227,9 @@ fn response_context<'a>(
         WrapperConfig::for_workspace("/tmp/modelwarden-response-allocation-test"),
     ));
     ProviderResponseContext {
+        context_fit: None,
         allocation_view: Some(view),
+        health_outcome: None,
         parser_format: entry.format.clone(),
         leakage: None,
         behavioral_detector: None,
@@ -228,6 +239,7 @@ fn response_context<'a>(
         request_body: Some(request_body),
         dlp_notice: None,
         route_canonical: Some("allocation-response-route".into()),
+        route_key: Some("allocation-response-route".into()),
         session_id: "allocation-response-test".into(),
         trace_id,
         pipeline,
@@ -235,16 +247,25 @@ fn response_context<'a>(
         judge_concurrency: JudgeConcurrencyLimiter::default(),
         audit_store: stores.audit.clone(),
         observability_store: None,
+        trace_store: Some(stores.traces.clone()),
+        session_replay_store: Some(stores.replays.clone()),
         error_store: Some(stores.errors.clone()),
         total_blocks: None,
+        approvals_runtime: None,
         provider_credentials: None,
+        wrapper_credentials: None,
         logging_snapshot: None,
-        capacity_kill_switch: None,
+        approvals_kill_switch: None,
+        approvals_entitled: None,
         session_denial_tracker: None,
         session_is_explicit: true,
         judge_client_root: None,
         client_identity: None,
+        client_context: None,
+        wrapper_peer: Default::default(),
+        approval_scope: Default::default(),
         enforcement_mode: None,
+        served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
     }
 }
 
@@ -355,19 +376,50 @@ fn assert_one_allocation_error(stores: &ResponseStores) {
     );
 }
 
-#[tokio::test]
-async fn buffered_stopped_allocation_runtime_returns_safe_503_with_error_receipts() {
-    check_stopped_allocation_error("allocation-response-model").await;
+async fn assert_error_trace_and_replay(
+    stores: &ResponseStores,
+    trace_id: Uuid,
+    expected_status: &str,
+) {
+    let traces = stores.traces.read().await;
+    let trace = traces.get(trace_id).expect("allocation Error trace");
+    assert_eq!(trace.spans[0].status, SpanStatus::Error);
+    assert_eq!(trace.tool_call_count, 0);
+    drop(traces);
+
+    let replays = stores.replays.read().await.list_sessions_owned(0, 10);
+    assert_eq!(replays.len(), 1);
+    assert_eq!(replays[0].status, expected_status);
+    assert_eq!(replays[0].trace_id, Some(trace_id));
+    let response = serde_json::to_string(&replays[0].response_body_redacted).unwrap();
+    assert!(!response.contains("tool_calls"));
+    assert!(!response.contains("[DONE]"));
 }
 
 #[tokio::test]
-async fn buffered_allocation_error_is_safe_across_model_overrides() {
-    for configured in ["  allocation-response-model \t", "", " \t"] {
-        check_stopped_allocation_error(configured).await;
+async fn buffered_stopped_allocation_runtime_returns_safe_503_with_error_receipts() {
+    check_stopped_allocation_error_identity(
+        "allocation-response-model",
+        "allocation-response-model",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn buffered_allocation_error_identity_uses_effective_override_and_raw_route() {
+    for (configured, expected) in [
+        (
+            "  allocation-response-model \t",
+            "allocation-response-model",
+        ),
+        ("", "raw-allocation-alias"),
+        (" \t", "raw-allocation-alias"),
+    ] {
+        check_stopped_allocation_error_identity(configured, expected).await;
     }
 }
 
-async fn check_stopped_allocation_error(configured: &str) {
+async fn check_stopped_allocation_error_identity(configured: &str, expected: &str) {
     let errors = Arc::new(std::sync::Mutex::new(ErrorStore::new()));
     let fixture = allocation_fixture("echo buffered-stopped", errors.clone()).await;
     fixture.runtime.stop_and_flush().await.unwrap();
@@ -402,6 +454,8 @@ async fn check_stopped_allocation_error(configured: &str) {
             headers: HeaderMap::new(),
             body: ForwardedBody::Bytes(upstream_body),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         &entry,
         &fixture.config,
@@ -426,16 +480,33 @@ async fn check_stopped_allocation_error(configured: &str) {
         value.pointer("/error/message").and_then(Value::as_str),
         Some(crate::allocations_runtime::ALLOCATION_UNAVAILABLE_MESSAGE)
     );
-    let text = String::from_utf8_lossy(&body);
-    assert!(!text.contains("buffered-stopped"));
-    assert!(!text.contains("tool_calls"));
-    assert!(!text.contains("[DONE]"));
+    assert!(!String::from_utf8_lossy(&body).contains("buffered-stopped"));
     assert_one_allocation_error(&stores);
+    assert_error_trace_and_replay(&stores, trace_id, "503").await;
+    let traces = stores.traces.read().await;
+    let trace = traces
+        .get(trace_id)
+        .expect("retained allocation failure trace");
+    assert_eq!(trace.upstream_model, expected);
+    assert_eq!(trace.route_model, "allocation-response-route");
+    let replays = stores.replays.read().await.list_sessions_owned(0, 10);
+    assert_eq!(replays[0].upstream_model, expected);
+    assert_eq!(replays[0].model, "raw-allocation-alias");
+    assert_eq!(replays[0].route_model, "allocation-response-route");
     assert!(stores.audit.events().is_empty());
 }
 
 #[tokio::test]
 async fn buffered_second_observation_failure_retains_only_completed_diagnostics() {
+    check_buffered_second_observation_failure(false).await;
+}
+
+#[tokio::test]
+async fn buffered_cancellation_during_allocation_error_trace_keeps_503() {
+    check_buffered_second_observation_failure(true).await;
+}
+
+async fn check_buffered_second_observation_failure(cancel: bool) {
     let errors = Arc::new(std::sync::Mutex::new(ErrorStore::new()));
     let fixture = allocation_overflow_fixture(errors.clone()).await;
     let stores = ResponseStores::new(errors);
@@ -472,12 +543,19 @@ async fn buffered_second_observation_failure_retains_only_completed_diagnostics(
     }))
     .unwrap();
     let trace_id = Uuid::new_v4();
-    let response = provider_response(response_context(
+    let trace_lock = if cancel {
+        Some(stores.traces.write().await)
+    } else {
+        None
+    };
+    let mut response = Box::pin(provider_response(response_context(
         ForwardedResponse {
             status: 200,
             headers: HeaderMap::new(),
             body: ForwardedBody::Bytes(upstream_body),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         &entry,
         &fixture.config,
@@ -485,21 +563,46 @@ async fn buffered_second_observation_failure_retains_only_completed_diagnostics(
         fixture.view,
         &stores,
         trace_id,
-    ))
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+    )));
+    if cancel {
+        tokio::select! {
+            biased;
+            _ = &mut response => panic!("trace write must wait for the held store lock"),
+            result = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if stores.errors.lock().unwrap().len() == 1 && stores.audit.events().len() == 1 { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => result.expect("actual observation failure and prior audit must be recorded"),
+        }
+        // Poll once more with both runtime receipts present, so the cancelled
+        // operation is the error Trace write, after the failure was decided.
+        assert!(futures::poll!(&mut response).is_pending());
+        drop(response);
+        drop(trace_lock);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while stores.replays.read().await.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        value.pointer("/error/code").and_then(Value::as_str),
-        Some("allocation_runtime_unavailable")
-    );
-    let body = String::from_utf8_lossy(&body);
-    assert!(!body.contains("tool_calls"));
-    assert!(!body.contains("call-buffered-first-applied"));
-    assert!(!body.contains("call-buffered-second-overflow"));
+        .expect("known allocation failure must survive cancellation of its trace waiter");
+    } else {
+        let response = response.await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value.pointer("/error/code").and_then(Value::as_str),
+            Some("allocation_runtime_unavailable")
+        );
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("tool_calls"));
+        assert!(!body.contains("call-buffered-first-applied"));
+        assert!(!body.contains("call-buffered-second-overflow"));
+    }
 
     {
         let reports = stores.errors.lock().unwrap();
@@ -534,13 +637,50 @@ async fn buffered_second_observation_failure_retains_only_completed_diagnostics(
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0].tool_name, "bash");
     assert_eq!(audit[0].final_action, "Allow");
+
+    let traces = stores.traces.read().await;
+    let trace = traces
+        .get(trace_id)
+        .expect("partial allocation Error trace");
+    assert_eq!(trace.spans[0].status, SpanStatus::Error);
+    assert_eq!(trace.tool_call_count, 1);
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::HeuristicEval)
+    );
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::Arbitration)
+    );
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::AuditRecord)
+    );
+    drop(traces);
+
+    let replays = stores.replays.read().await.list_sessions_owned(0, 10);
+    assert_eq!(replays.len(), 1);
+    assert_eq!(replays[0].status, "503");
+    assert_eq!(replays[0].trace_id, Some(trace_id));
+    assert_eq!(replays[0].tool_calls.len(), 1);
+    assert_eq!(replays[0].tool_calls[0].name, "bash");
     assert_eq!(
-        audit[0]
-            .tool_args_redacted
+        replays[0].tool_calls[0]
+            .arguments_redacted
             .get("command")
             .and_then(Value::as_str),
         Some("echo buffered-first-applied")
     );
+    let replay_body = serde_json::to_string(&replays[0].response_body_redacted).unwrap();
+    assert!(!replay_body.contains("tool_calls"));
+    assert!(!replay_body.contains("call-buffered-first-applied"));
+    assert!(!replay_body.contains("call-buffered-second-overflow"));
 }
 
 #[tokio::test]
@@ -562,6 +702,8 @@ async fn native_stream_allocation_failure_has_no_tool_or_success_terminal() {
             headers: upstream.headers().clone(),
             body: ForwardedBody::Stream(upstream),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         &entry,
         &fixture.config,
@@ -579,6 +721,7 @@ async fn native_stream_allocation_failure_has_no_tool_or_success_terminal() {
     assert!(!String::from_utf8_lossy(&bytes).contains("finish_reason"));
     assert!(!String::from_utf8_lossy(&bytes).contains("[DONE]"));
     assert_one_allocation_error(&stores);
+    assert_error_trace_and_replay(&stores, trace_id, "500").await;
     assert!(stores.audit.events().is_empty());
 }
 
@@ -601,6 +744,8 @@ async fn native_stream_eof_salvage_allocation_failure_is_terminal_error() {
             headers: upstream.headers().clone(),
             body: ForwardedBody::Stream(upstream),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         &entry,
         &fixture.config,
@@ -617,6 +762,7 @@ async fn native_stream_eof_salvage_allocation_failure_is_terminal_error() {
     assert!(!String::from_utf8_lossy(&bytes).contains("finish_reason"));
     assert!(!String::from_utf8_lossy(&bytes).contains("[DONE]"));
     assert_one_allocation_error(&stores);
+    assert_error_trace_and_replay(&stores, trace_id, "500").await;
     assert!(stores.audit.events().is_empty());
 }
 
@@ -758,6 +904,8 @@ async fn native_stream_split_chunk_retains_delivered_allow_before_later_observat
             headers: upstream.headers().clone(),
             body: ForwardedBody::Stream(upstream),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         &entry,
         &fixture.config,
@@ -868,6 +1016,47 @@ async fn native_stream_split_chunk_retains_delivered_allow_before_later_observat
             .and_then(Value::as_str),
         Some("echo buffered-first-applied")
     );
+
+    let traces = stores.traces.read().await;
+    let trace = traces.get(trace_id).expect("split allocation Error trace");
+    assert_eq!(trace.spans[0].status, SpanStatus::Error);
+    assert_eq!(trace.tool_call_count, 1);
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::HeuristicEval)
+    );
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::Arbitration)
+    );
+    assert!(
+        trace
+            .spans
+            .iter()
+            .any(|span| span.stage == TraceStage::AuditRecord)
+    );
+    drop(traces);
+
+    let replays = stores.replays.read().await.list_sessions_owned(0, 10);
+    assert_eq!(replays.len(), 1);
+    assert_eq!(replays[0].status, "500");
+    assert_eq!(replays[0].trace_id, Some(trace_id));
+    assert_eq!(replays[0].tool_calls.len(), 1);
+    assert_eq!(replays[0].tool_calls[0].name, "bash");
+    assert_eq!(
+        replays[0].tool_calls[0]
+            .arguments_redacted
+            .get("command")
+            .and_then(Value::as_str),
+        Some("echo buffered-first-applied")
+    );
+    let replay_body = serde_json::to_string(&replays[0].response_body_redacted).unwrap();
+    assert!(!replay_body.contains("call-native-second-overflow"));
+    assert!(!replay_body.contains("echo buffered-second-overflow"));
 }
 
 async fn collect_stream_error(body: Body) -> (Vec<u8>, String) {

@@ -1,6 +1,8 @@
 //! Real catalog receipts and publication evidence for native credential sources.
 use super::*;
-use crate::model_discovery::{DiscoveryScheduler, discovery_http_client};
+use crate::model_discovery::{
+    DiscoveryScheduler, discover_model_limits_scheduled_with_credentials, discovery_http_client,
+};
 use axum::{
     Json, Router,
     extract::{OriginalUri, State},
@@ -181,144 +183,8 @@ fn safe(run: &crate::model_discovery::CredentialedDiscoveryRun, source: &Path) {
     }
 }
 
-// Terminal assertion data only. Never insert these maps into DiscoveryState
-// or pass them to a publication function. Only the real opaque run publishes.
-#[derive(Debug, PartialEq)]
-struct NativeTestProjection {
-    limits: HashMap<String, mw_core::config::ModelLimitConfig>,
-    snapshots: HashMap<String, Vec<mw_core::types::RouteProviderDiscoverySnapshot>>,
-}
-
-fn native_project(
-    config: &ModelWardenConfig,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-    run: &crate::model_discovery::DiscoveryRun,
-) -> NativeTestProjection {
-    assert_eq!(
-        run.fingerprint,
-        crate::model_discovery::discovery_identity_fingerprint(config)
-    );
-    let public = HashMap::new();
-    let mut limits = HashMap::new();
-    let mut snapshots = HashMap::new();
-    for (route, limit) in &run.limits {
-        let raw = config
-            .route
-            .get(route)
-            .and_then(|rows| rows.first())
-            .expect("actual selected route");
-        let provider = config
-            .resolve_provider_metadata(raw)
-            .expect("fixture metadata");
-        let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-        if let Some(limit) = limit.advertisement(&view, config.proxy.thinking_vocabulary) {
-            limits.insert(route.clone(), limit);
-        }
-    }
-    for (route, snapshot) in &run.snapshots {
-        let raw = config
-            .route
-            .get(route)
-            .and_then(|rows| rows.first())
-            .expect("actual selected route");
-        let provider = config
-            .resolve_provider_metadata(raw)
-            .expect("fixture metadata");
-        let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-        snapshots.insert(route.clone(), vec![snapshot.authorized(&view).into_row()]);
-    }
-    NativeTestProjection { limits, snapshots }
-}
-
-async fn native_probe(
-    config: &ModelWardenConfig,
-    generation: Arc<PreparedProviderCredentials>,
-    client: &reqwest::Client,
-    scheduler: &mut DiscoveryScheduler,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-) -> (
-    crate::model_discovery::CredentialedDiscoveryRun,
-    NativeTestProjection,
-) {
-    let run = crate::model_discovery::discover_model_limits_admitted(
-        config,
-        generation.clone(),
-        client,
-        scheduler,
-        catalogs,
-    )
-    .await;
-    assert!(Arc::ptr_eq(&generation, &run.generation));
-    let projection = native_project(config, catalogs, &run.run);
-    (run, projection)
-}
-
-fn native_published_view(
-    config: &ModelWardenConfig,
-    credentials: &mw_core::provider_credentials::ProviderCredentialState,
-    discovery: &crate::discovery_state::DiscoveryState,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-) -> NativeTestProjection {
-    let current = discovery.current(config, credentials);
-    native_project(config, catalogs, &current)
-}
-
-#[tokio::test]
-async fn ordinary_current_probe_persists_only_explicit_ordinary_provenance() {
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let path = source(directory.path()).await;
-    let peer = Peer::new().await;
-    let mut config = config(directory.path(), &peer.endpoint, &path);
-    config.proxy.persist_discovered_facts = true;
-    let generation = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let run = crate::model_discovery::discover_model_limits_admitted(
-        &config,
-        generation,
-        &discovery_http_client(),
-        &mut DiscoveryScheduler::new(),
-        &catalogs,
-    )
-    .await;
-    assert_eq!(
-        run.provenance_for_test("native"),
-        Some(("current_probe", "ordinary_provider_report"))
-    );
-    assert_eq!(
-        peer.receipts.requests.lock().unwrap().as_slice(),
-        &[("/v1/models".into(), format!("Bearer {KEY_A}"))]
-    );
-    let facts = run.known_model_facts(&config);
-    assert_eq!(facts.len(), 1);
-    assert_eq!(facts[0].fact.source, "ordinary_provider_api_v1");
-    assert_eq!(facts[0].fact.context, Some(64000));
-    assert_eq!(facts[0].fact.output, Some(8192));
-    let fact_path = directory.path().join("model-facts.json");
-    let store = mw_core::model_facts::ModelFactsStore::default();
-    store.set_path(&fact_path);
-    assert_eq!(
-        crate::discovery_state::record_live_facts(&config, &facts, &store),
-        1
-    );
-    let disk = mw_core::model_facts::ModelFactsStore::default();
-    disk.load_from_path(&fact_path);
-    let loaded = disk
-        .fact_for(
-            &facts[0].identity,
-            &facts[0].model,
-            config.proxy.learned_thinking_max_age_days,
-            mw_core::thinking_learned::now_secs(),
-        )
-        .expect("actual ordinary fact survives a file round trip");
-    assert_eq!(loaded.source, "ordinary_provider_api_v1");
-    assert_eq!(loaded.context, Some(64000));
-    assert_eq!(loaded.output, Some(8192));
-    safe(&run, &path);
-}
-
 #[tokio::test]
 async fn native_case_sensitive_endpoint_paths_keep_independent_receiver_metadata() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let peer = Peer::new().await;
@@ -332,12 +198,11 @@ async fn native_case_sensitive_endpoint_paths_keep_independent_receiver_metadata
     config.route.insert("second".into(), vec![second]);
     let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
     std::fs::remove_file(&source).unwrap();
-    let (run, run_view) = native_probe(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials,
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
     assert_eq!(
@@ -345,14 +210,14 @@ async fn native_case_sensitive_endpoint_paths_keep_independent_receiver_metadata
         2,
         "case-sensitive paths collapsed into one source"
     );
-    assert_eq!(run_view.limits["native"].context, 128000);
-    assert_eq!(run_view.limits["second"].context, 64000);
+    assert_eq!(run.run.limits["native"].context, 128000);
+    assert_eq!(run.run.limits["second"].context, 64000);
     assert_eq!(
-        run_view.snapshots["native"][0].observation_status,
+        run.run.snapshots["native"][0].observation_status,
         DiscoveryObservationStatus::Known
     );
     assert_eq!(
-        run_view.snapshots["second"][0].numeric_limits["context"],
+        run.run.snapshots["second"][0].numeric_limits["context"],
         64000
     );
     safe(&run, &source);
@@ -360,7 +225,6 @@ async fn native_case_sensitive_endpoint_paths_keep_independent_receiver_metadata
 
 #[tokio::test]
 async fn failed_http_catalog_body_never_advertises_limits_and_enters_backoff() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let peer = Peer::new().await;
@@ -371,12 +235,11 @@ async fn failed_http_catalog_body_never_advertises_limits_and_enters_backoff() {
         peer.receipts.requests.lock().unwrap().clear();
         let mut scheduler = DiscoveryScheduler::new();
         for _ in 0..2 {
-            let (run, run_view) = native_probe(
+            let run = discover_model_limits_scheduled_with_credentials(
                 &config,
                 credentials.clone(),
                 &discovery_http_client(),
                 &mut scheduler,
-                &catalogs,
             )
             .await;
             assert!(
@@ -384,7 +247,7 @@ async fn failed_http_catalog_body_never_advertises_limits_and_enters_backoff() {
                 "HTTP {status} body became an advertised capability"
             );
             assert_eq!(
-                run_view.snapshots["native"][0].observation_status,
+                run.run.snapshots["native"][0].observation_status,
                 if matches!(status, 401 | 403) {
                     DiscoveryObservationStatus::AuthFailed
                 } else {
@@ -403,7 +266,6 @@ async fn failed_http_catalog_body_never_advertises_limits_and_enters_backoff() {
 
 #[tokio::test]
 async fn rejected_warm_catalog_removes_published_limits_through_backoff_and_recovers() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     use mw_core::{provider_credentials::ProviderCredentialState, types::ProviderFormat};
     for format in [ProviderFormat::OpenAI, ProviderFormat::Ollama] {
         for status in [401, 403] {
@@ -436,32 +298,17 @@ async fn rejected_warm_catalog_removes_published_limits_through_backoff_and_reco
                         *clock.lock().unwrap() += Duration::from_secs(60);
                         peer.receipts.status.store(200, Ordering::SeqCst);
                     }
-                    let (run, _) = native_probe(
+                    let run = discover_model_limits_scheduled_with_credentials(
                         &config,
                         credentials.snapshot(),
                         &discovery_http_client(),
                         &mut scheduler,
-                        &catalogs,
                     )
                     .await;
                     safe(&run, &source);
-                    publish_discovery_run_if_current(
-                        &shared,
-                        &credentials,
-                        &discovery,
-                        &catalogs,
-                        run,
-                        None,
-                    )
-                    .await;
-                    let published_view =
-                        native_published_view(&config, &credentials, &discovery, &catalogs);
-                    let published = published_view.limits;
-                    let published_snapshots = published_view.snapshots;
-                    assert!(
-                        snapshots.read().unwrap().contains_key("native"),
-                        "physical diagnostic row missing"
-                    );
+                    publish_discovery_run_if_current(&shared, &credentials, &discovery, run, None)
+                        .await;
+                    let published = limits.read().unwrap();
                     if pass == 1 || pass == 2 {
                         if declared {
                             assert_eq!(published["native"].context, 32000);
@@ -471,16 +318,12 @@ async fn rejected_warm_catalog_removes_published_limits_through_backoff_and_reco
                             );
                         } else {
                             assert!(
-                                !limits.read().unwrap().contains_key("native"),
-                                "physical stale metadata survived rejection"
-                            );
-                            assert!(
                                 !published.contains_key("native"),
                                 "{format:?} HTTP {status} retained stale published metadata on pass {pass}"
                             );
                         }
                         assert_eq!(
-                            published_snapshots["native"][0].observation_status,
+                            snapshots.read().unwrap()["native"][0].observation_status,
                             DiscoveryObservationStatus::AuthFailed
                         );
                     } else {
@@ -489,7 +332,7 @@ async fn rejected_warm_catalog_removes_published_limits_through_backoff_and_reco
                             if declared { 32000 } else { 64000 }
                         );
                         assert_eq!(
-                            published_snapshots["native"][0].observation_status,
+                            snapshots.read().unwrap()["native"][0].observation_status,
                             DiscoveryObservationStatus::Known
                         );
                     }
@@ -512,7 +355,6 @@ async fn rejected_warm_catalog_removes_published_limits_through_backoff_and_reco
 
 #[tokio::test]
 async fn rejected_binding_preserves_healthy_same_name_peer_on_exact_and_wildcard_routes() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let rejected = Peer::new().await;
@@ -523,66 +365,46 @@ async fn rejected_binding_preserves_healthy_same_name_peer_on_exact_and_wildcard
         let mut second = providers[0].clone();
         second.endpoint = format!("{}/Upper", healthy.endpoint);
         second.priority = 2;
-        // A configured successor is an ignored negative control on Free.
-        // Its independent route still tests same-name source isolation.
-        providers.push(second.clone());
+        providers.push(second);
         config.route.insert(route.into(), providers);
-        config.route.insert("healthy".into(), vec![second]);
         declare_context(&mut config, route, 0);
         let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
         let mut scheduler = DiscoveryScheduler::new();
         rejected.receipts.status.store(200, Ordering::SeqCst);
-        let (warm, warm_view) = native_probe(
+        let warm = discover_model_limits_scheduled_with_credentials(
             &config,
             credentials.clone(),
             &discovery_http_client(),
             &mut scheduler,
-            &catalogs,
         )
         .await;
         assert_eq!(
-            warm_view.snapshots[route][0].observation_status,
+            warm.run.snapshots[route][0].observation_status,
             DiscoveryObservationStatus::Known
         );
-        assert_eq!(
-            warm_view.snapshots["healthy"][0].observation_status,
-            DiscoveryObservationStatus::Known
-        );
-        safe(&warm, &source);
         rejected.receipts.status.store(403, Ordering::SeqCst);
         for _ in 0..2 {
-            let (run, run_view) = native_probe(
+            let run = discover_model_limits_scheduled_with_credentials(
                 &config,
                 credentials.clone(),
                 &discovery_http_client(),
                 &mut scheduler,
-                &catalogs,
             )
             .await;
             assert_eq!(
-                run_view.limits[route].context, 32000,
-                "rejected selected binding borrowed its ignored successor"
+                run.run.limits[route].context, 128000,
+                "rejected declaration constrained healthy peer"
             );
             assert_eq!(
-                run_view.limits[route].output, 0,
-                "rejected selected report retained output"
-            );
-            assert_eq!(run_view.snapshots[route].len(), 1);
-            assert_eq!(
-                run_view.snapshots[route][0].observation_status,
+                run.run.snapshots[route][0].observation_status,
                 DiscoveryObservationStatus::AuthFailed
             );
             assert_eq!(
-                run_view.limits["healthy"].context, 128000,
-                "rejected declaration constrained independent healthy peer"
-            );
-            assert_eq!(run_view.snapshots["healthy"].len(), 1);
-            assert_eq!(
-                run_view.snapshots["healthy"][0].observation_status,
+                run.run.snapshots[route][1].observation_status,
                 DiscoveryObservationStatus::Known
             );
             assert_eq!(
-                run_view.snapshots["healthy"][0].numeric_limits["context"],
+                run.run.snapshots[route][1].numeric_limits["context"],
                 128000
             );
             safe(&run, &source);
@@ -592,7 +414,6 @@ async fn rejected_binding_preserves_healthy_same_name_peer_on_exact_and_wildcard
 
 #[tokio::test]
 async fn ollama_gateway_catalog_preserves_prefix_case_and_supported_endpoint_forms() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let peer = Peer::new().await;
@@ -618,12 +439,11 @@ async fn ollama_gateway_catalog_preserves_prefix_case_and_supported_endpoint_for
             let credentials =
                 Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
             peer.receipts.requests.lock().unwrap().clear();
-            let (run, run_view) = native_probe(
+            let run = discover_model_limits_scheduled_with_credentials(
                 &config,
                 credentials,
                 &discovery_http_client(),
                 &mut DiscoveryScheduler::new(),
-                &catalogs,
             )
             .await;
             assert_eq!(
@@ -632,7 +452,7 @@ async fn ollama_gateway_catalog_preserves_prefix_case_and_supported_endpoint_for
                 "configured endpoint {prefix}{suffix} lost its gateway path"
             );
             assert_eq!(
-                run_view.limits["native"].context,
+                run.run.limits["native"].context,
                 if prefix == "/Upper" { 128000 } else { 64000 }
             );
             safe(&run, &source);
@@ -642,7 +462,6 @@ async fn ollama_gateway_catalog_preserves_prefix_case_and_supported_endpoint_for
 
 #[tokio::test]
 async fn missing_native_oauth_never_uses_leftover_static_key() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     // The missing credential is looked up in an empty disposable store, never
     // the developer's real OAuth store.
@@ -659,12 +478,11 @@ async fn missing_native_oauth_never_uses_leftover_static_key() {
         credential_ref: format!("missing-native-discovery-{}", uuid::Uuid::new_v4()),
     });
     let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let (run, run_view) = native_probe(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials,
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
     assert!(
@@ -673,14 +491,13 @@ async fn missing_native_oauth_never_uses_leftover_static_key() {
     );
     assert!(run.run.limits.is_empty());
     assert_eq!(
-        run_view.snapshots["native"][0].observation_status,
+        run.run.snapshots["native"][0].observation_status,
         DiscoveryObservationStatus::AuthFailed
     );
 }
 
 #[tokio::test]
 async fn native_discovery_preserves_key_bytes_missing_sources_and_keyless_authority() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let invalid = directory.path().join("invalid");
@@ -723,21 +540,20 @@ async fn native_discovery_preserves_key_bytes_missing_sources_and_keyless_author
     let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
     std::fs::remove_file(&source).unwrap();
     std::fs::remove_file(&invalid).unwrap();
-    let (run, run_view) = native_probe(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials,
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
-    assert_eq!(run_view.limits["native"].context, 64000);
-    assert_eq!(run_view.limits["keyless"].context, 64000);
-    assert_eq!(run_view.limits["keyless-oauth"].context, 64000);
+    assert_eq!(run.run.limits["native"].context, 64000);
+    assert_eq!(run.run.limits["keyless"].context, 64000);
+    assert_eq!(run.run.limits["keyless-oauth"].context, 64000);
     for name in ["invalid", "missing"] {
         assert!(!run.run.limits.contains_key(name));
         assert_eq!(
-            run_view.snapshots[name][0].observation_status,
+            run.run.snapshots[name][0].observation_status,
             DiscoveryObservationStatus::Failed
         );
     }
@@ -757,7 +573,6 @@ async fn native_discovery_preserves_key_bytes_missing_sources_and_keyless_author
 
 #[tokio::test]
 async fn native_reload_clears_failed_backoff_and_keeps_admitted_source_until_publication() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let peer = Peer::new().await;
@@ -765,34 +580,50 @@ async fn native_reload_clears_failed_backoff_and_keeps_admitted_source_until_pub
     let first = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
     let mut scheduler = DiscoveryScheduler::new();
     let client = discovery_http_client();
-    let (admitted, admitted_view) =
-        native_probe(&config, first.clone(), &client, &mut scheduler, &catalogs).await;
-    assert_eq!(admitted_view.limits["native"].context, 64000);
+    let admitted = discover_model_limits_scheduled_with_credentials(
+        &config,
+        first.clone(),
+        &client,
+        &mut scheduler,
+    )
+    .await;
+    assert_eq!(admitted.run.limits["native"].context, 64000);
     write_sensitive_file_async(&source, KEY_B.as_bytes())
         .await
         .unwrap();
     peer.receipts.status.store(503, Ordering::SeqCst);
-    let (_failed, failed_view) =
-        native_probe(&config, first.clone(), &client, &mut scheduler, &catalogs).await;
+    let failed = discover_model_limits_scheduled_with_credentials(
+        &config,
+        first.clone(),
+        &client,
+        &mut scheduler,
+    )
+    .await;
     assert_eq!(
-        failed_view.snapshots["native"][0].observation_status,
+        failed.run.snapshots["native"][0].observation_status,
         DiscoveryObservationStatus::Failed
     );
     // Backoff may serve the admitted last-good observation, but sends no request.
-    let (_cached, cached_view) =
-        native_probe(&config, first, &client, &mut scheduler, &catalogs).await;
-    assert_eq!(cached_view.limits["native"].context, 64000);
+    let cached =
+        discover_model_limits_scheduled_with_credentials(&config, first, &client, &mut scheduler)
+            .await;
+    assert_eq!(cached.run.limits["native"].context, 64000);
     assert_eq!(peer.receipts.requests.lock().unwrap().len(), 2);
     let replacement = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
     std::fs::remove_file(&source).unwrap();
     peer.receipts.status.store(200, Ordering::SeqCst);
-    let (fresh, fresh_view) =
-        native_probe(&config, replacement, &client, &mut scheduler, &catalogs).await;
+    let fresh = discover_model_limits_scheduled_with_credentials(
+        &config,
+        replacement,
+        &client,
+        &mut scheduler,
+    )
+    .await;
     assert_eq!(
         fresh.run.fingerprint, admitted.run.fingerprint,
         "same saved reference"
     );
-    assert_eq!(fresh_view.limits["native"].context, 128000);
+    assert_eq!(fresh.run.limits["native"].context, 128000);
     let auth: Vec<_> = peer
         .receipts
         .requests
@@ -814,7 +645,6 @@ async fn native_reload_clears_failed_backoff_and_keeps_admitted_source_until_pub
 
 #[tokio::test]
 async fn held_native_discovery_cannot_restore_old_credentials_endpoints_or_binding_order() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     use mw_core::provider_credentials::ProviderCredentialState;
     for change in ["secret", "endpoint", "reorder"] {
         let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -838,18 +668,18 @@ async fn held_native_discovery_cannot_restore_old_credentials_endpoints_or_bindi
         );
         let shared = Arc::new(tokio::sync::RwLock::new(initial.clone()));
         let discovery = crate::discovery_state::DiscoveryState::default();
+        let limits = discovery.limits.clone();
+        let snapshots = discovery.snapshots.clone();
         peer.receipts.hold_next.store(true, Ordering::SeqCst);
         let held = tokio::spawn({
             let old = initial.clone();
             let generation = credentials.snapshot();
-            let catalogs = catalogs.clone();
             async move {
-                native_probe(
+                discover_model_limits_scheduled_with_credentials(
                     &old,
                     generation,
                     &discovery_http_client(),
                     &mut DiscoveryScheduler::new(),
-                    &catalogs,
                 )
                 .await
             }
@@ -872,39 +702,36 @@ async fn held_native_discovery_cannot_restore_old_credentials_endpoints_or_bindi
             }
         }
         let current = shared.read().await.clone();
-        let (fresh, fresh_view) = native_probe(
+        let fresh = discover_model_limits_scheduled_with_credentials(
             &current,
             credentials.snapshot(),
             &discovery_http_client(),
             &mut DiscoveryScheduler::new(),
-            &catalogs,
         )
         .await;
-        let expected = 128000; // Reordering selects the prepared Upper/KEY_B raw first binding.
-        assert_eq!(fresh_view.limits["native"].context, expected);
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, fresh, None)
-            .await;
-        let accepted = native_published_view(&current, &credentials, &discovery, &catalogs);
-        let accepted_limits = accepted.limits;
-        let accepted_snapshots = accepted.snapshots;
+        let expected = if change == "reorder" { 64000 } else { 128000 };
+        assert_eq!(fresh.run.limits["native"].context, expected);
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, fresh, None).await;
+        let accepted_limits = limits.read().unwrap().clone();
+        let accepted_snapshots = snapshots.read().unwrap().clone();
         peer.receipts.release.notify_one();
-        let (old, old_view) = tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
-        assert_eq!(old_view.limits["native"].context, 64000);
+        let old = tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+        assert_eq!(old.run.limits["native"].context, 64000);
         assert_eq!(
-            old_view.snapshots["native"][0].numeric_limits["context"],
+            old.run.snapshots["native"][0].numeric_limits["context"],
             64000
         );
         safe(&old, &source);
         safe(&old, &secondary);
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, old, None)
-            .await;
-        let after = native_published_view(&current, &credentials, &discovery, &catalogs);
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, old, None).await;
         assert_eq!(
-            after.limits, accepted_limits,
+            *limits.read().unwrap(),
+            accepted_limits,
             "old {change} result overwrote current limits"
         );
         assert_eq!(
-            after.snapshots, accepted_snapshots,
+            *snapshots.read().unwrap(),
+            accepted_snapshots,
             "old {change} result overwrote binding metadata"
         );
         if change == "reorder" {
@@ -918,7 +745,6 @@ async fn held_native_discovery_cannot_restore_old_credentials_endpoints_or_bindi
 
 #[tokio::test]
 async fn catalog_redirects_never_forward_credentials_to_another_path_or_origin() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     use axum::response::Redirect;
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
@@ -961,16 +787,15 @@ async fn catalog_redirects_never_forward_credentials_to_another_path_or_origin()
                 Some(serde_json::from_value(json!(style)).unwrap());
             let credentials =
                 Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-            let (run, run_view) = native_probe(
+            let run = discover_model_limits_scheduled_with_credentials(
                 &config,
                 credentials,
                 &discovery_http_client(),
                 &mut DiscoveryScheduler::new(),
-                &catalogs,
             )
             .await;
             assert_eq!(
-                run_view.snapshots["native"][0].observation_status,
+                run.run.snapshots["native"][0].observation_status,
                 DiscoveryObservationStatus::Failed
             );
             assert!(run.run.limits.is_empty());
@@ -982,7 +807,6 @@ async fn catalog_redirects_never_forward_credentials_to_another_path_or_origin()
 
 #[tokio::test]
 async fn native_ollama_auth_styles_do_not_share_a_discovery_result() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     use axum::routing::post;
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
@@ -1036,23 +860,21 @@ async fn native_ollama_auth_styles_do_not_share_a_discovery_result() {
         config.route.insert(style.into(), vec![provider]);
     }
     let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let (_run, run_view) = native_probe(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials,
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
     assert_eq!(captured.lock().unwrap().len(), 3);
     for (style, context) in [("bearer", 64000), ("x_api_key", 128000), ("none", 32000)] {
-        assert_eq!(run_view.limits[style].context, context);
+        assert_eq!(run.run.limits[style].context, context);
     }
 }
 
 #[tokio::test]
 async fn native_oauth_discovery_uses_exact_store_owner_and_enforces_subscription_trust() {
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     const CHILD: &str = "MW_NATIVE_DISCOVERY_OAUTH_CHILD";
     if std::env::var_os(CHILD).is_none() {
         // Isolate the real OAuth store resolver without changing this test
@@ -1129,29 +951,26 @@ async fn native_oauth_discovery_uses_exact_store_owner_and_enforces_subscription
         provider.auth_style = Some(mw_core::config::ProviderAuthStyle::XApiKey);
         config.route.insert(route.into(), vec![provider]);
     }
-    let credentials = mw_core::provider_credentials::ProviderCredentialState::new(
-        PreparedProviderCredentials::prepare(&config).await.unwrap(),
-    );
+    let credentials = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
     let mut scheduler = DiscoveryScheduler::new();
-    let (run, run_view) = native_probe(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
-        credentials.snapshot(),
+        credentials.clone(),
         &discovery_http_client(),
         &mut scheduler,
-        &catalogs,
     )
     .await;
-    assert_eq!(run_view.limits["first"].context, 64000);
-    assert_eq!(run_view.limits["second"].context, 128000);
-    assert_eq!(run_view.limits["responses"].context, 128000);
+    assert_eq!(run.run.limits["first"].context, 64000);
+    assert_eq!(run.run.limits["second"].context, 128000);
+    assert_eq!(run.run.limits["responses"].context, 128000);
     // Both are refused before any lookup: the ChatGPT subscription by its trust
     // rule, and an OAuth account on Anthropic format by the Judge's credential
-    // refusal, which now runs before every branch. Neither sends a request: the
-    // receipts below hold only the three trusted routes.
+    // refusal, which now runs before every branch (review #3865). Neither sends a
+    // request: the receipts below hold only the three trusted routes.
     for route in ["untrusted", "unsupported"] {
         assert!(!run.run.limits.contains_key(route));
         assert_eq!(
-            run_view.snapshots[route][0].observation_status,
+            run.run.snapshots[route][0].observation_status,
             DiscoveryObservationStatus::Blocked,
             "{route}"
         );
@@ -1174,10 +993,14 @@ async fn native_oauth_discovery_uses_exact_store_owner_and_enforces_subscription
         ]
     );
     safe(&run, &source);
-    let shared = Arc::new(tokio::sync::RwLock::new(config.clone()));
-    let discovery = crate::discovery_state::DiscoveryState::default();
-    publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, run, None).await;
-    assert!(discovery.limits.read().unwrap().contains_key("first"));
+    let mut published = HashMap::new();
+    let mut snapshots = HashMap::new();
+    assert!(apply_discovery_run_if_current(
+        &config,
+        &mut published,
+        &mut snapshots,
+        run.run
+    ));
     assert!(
         crate::provider_auth::delete_openai_oauth_credential("owner-a")
             .await
@@ -1187,36 +1010,20 @@ async fn native_oauth_discovery_uses_exact_store_owner_and_enforces_subscription
     // This deletion happens before a due probe. Deletion during an existing
     // backoff window or a held publication needs separate generation guards.
     for _ in 0..2 {
-        let (run, _) = native_probe(
+        let run = discover_model_limits_scheduled_with_credentials(
             &config,
-            credentials.snapshot(),
+            credentials.clone(),
             &discovery_http_client(),
             &mut scheduler,
-            &catalogs,
         )
         .await;
         safe(&run, &source);
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, run, None)
-            .await;
-        assert!(
-            !discovery.limits.read().unwrap().contains_key("first"),
-            "physical revoked OAuth metadata survived"
-        );
-        let provider = config
-            .resolve_provider_metadata(&config.route["first"][0])
-            .unwrap();
-        let public = HashMap::new();
-        let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-        assert_eq!(
-            discovery.snapshots.read().unwrap()["first"]
-                .authorized(&view)
-                .row()
-                .observation_status,
-            DiscoveryObservationStatus::AuthFailed
-        );
-        let projected = native_published_view(&config, &credentials, &discovery, &catalogs);
-        let published = projected.limits;
-        let snapshots = projected.snapshots;
+        assert!(apply_discovery_run_if_current(
+            &config,
+            &mut published,
+            &mut snapshots,
+            run.run
+        ));
         assert!(
             !published.contains_key("first"),
             "deleted OAuth owner's cached catalog survived"

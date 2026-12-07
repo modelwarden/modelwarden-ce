@@ -1,7 +1,8 @@
-//! `~` names the home folder, never a folder called `~` in the agent's root.
-//! Before this, `~/x` was joined onto the root, so `mkdir './~'` could plant a
-//! decoy the judge was shown while the shell ran `$HOME/x`. Every case injects
-//! its own home; the real `$HOME` is never read or set.
+//! Reviewer, PLAN judge-e2e §0a step 3 (2), W-18: `~` names the home folder,
+//! never a folder called `~` in the agent's root. Before this, `~/x` was
+//! joined onto the root, so `mkdir './~'` could plant a decoy the judge was
+//! shown while the shell ran `$HOME/x`. Every case injects its own home; the
+//! real `$HOME` is never read or set.
 use serde_json::json;
 
 use super::*;
@@ -94,9 +95,11 @@ async fn a_tilde_reads_the_home_file_not_a_decoy_in_the_root() {
 }
 
 /// With the agent in a project outside its home, `~/notes.txt` is outside
-/// the root: refused, and the decoy in the project is never shown.
+/// the root, and the decoy in the project is never shown. Root condition
+/// (review #16280, #16297): the judge's read of it is the home file's, the
+/// block-list the only limit.
 #[tokio::test]
-async fn a_tilde_outside_the_root_is_refused_never_the_decoy() {
+async fn a_tilde_outside_the_root_reads_the_home_file_never_the_decoy() {
     let tree = Tree::new();
     let config = config();
     let inner = LoopbackWrapper::default();
@@ -107,9 +110,7 @@ async fn a_tilde_outside_the_root_is_refused_never_the_decoy() {
         &config,
         "cat ~/notes.txt",
     );
-    let error = read(&guard, "~/notes.txt").await.unwrap_err();
-    assert!(error.contains("working directory"), "{error}");
-    assert!(!error.contains("mw-tilde"), "{error}");
+    assert_eq!(read(&guard, "~/notes.txt").await.unwrap(), "mw-tilde-home");
 }
 
 /// No home folder known: `~` is refused as unresolvable, never joined onto

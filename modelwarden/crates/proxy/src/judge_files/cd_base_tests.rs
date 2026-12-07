@@ -1,8 +1,9 @@
-//! A relative name a command uses after a literal `cd` resolves in that folder,
-//! inside the guard, after the `~` and absolute branches and never outside the
-//! project boundary. `cd X &&` is existence-free; `cd X;` (and `||`, `&`, a
-//! newline) goes through W-02's checks; a folder that can't be known is never
-//! guessed.
+//! Reviewer, PLAN judge-e2e §0a step 9 (D-10, owner #12565; review #13058,
+//! review #13059, review #13070): a relative name a command uses after a
+//! literal `cd` resolves in that folder, inside the guard, after the `~` and
+//! absolute branches and never outside the project boundary. `cd X &&` is
+//! existence-free; `cd X;` (and `||`, `&`, a newline) goes through W-02's
+//! checks; a folder that can't be known is never guessed.
 use serde_json::json;
 
 use super::*;
@@ -87,8 +88,11 @@ fn call(command: &str) -> mw_core::types::ToolCall {
     }
 }
 
-fn local<'g, 'a>(guard: &'g JudgeStageGuard<'a>) -> &'g JudgeFileGuard<'a> {
-    guard.0.as_ref()
+fn local<'g>(guard: &'g JudgeStageGuard<'_>) -> &'g JudgeFileGuard<'g> {
+    match guard {
+        JudgeStageGuard::Local(guard) => guard,
+        JudgeStageGuard::Remote(_) => panic!("a loopback wrapper builds a local guard"),
+    }
 }
 
 /// Reads `name` as `kind` for the call `command`; the content or the
@@ -104,7 +108,15 @@ async fn read_as(
     let config = config();
     let inner = LoopbackWrapper::default();
     let facts = mw_core::command_facts::FactsCache::new();
-    let guard = JudgeStageGuard::build(&inner, Some(&root), &config, &call(command), &facts, None);
+    let guard = JudgeStageGuard::build(
+        &inner,
+        Some(&root),
+        &config,
+        &call(command),
+        &facts,
+        None,
+        mw_core::config::ClientOs::host(),
+    );
     let result = guard
         .client()
         .read_file_as(kind, name)
@@ -138,9 +150,9 @@ fn leaks(result: &Result<String, String>) -> bool {
         .any(|body| text.contains(body))
 }
 
-/// `cd <p>/other && cat x.txt` from the cwd `<p>/sub` reads `<p>/other/x.txt`
-/// with the project folder as the boundary, and is `escapes_root` without it
-/// (the cwd is then the boundary).
+/// reviewer's pair: `cd <p>/other && cat x.txt` from the cwd `<p>/sub` reads
+/// `<p>/other/x.txt` with the project folder as the boundary, and is
+/// `escapes_root` without it (the cwd is then the boundary).
 #[tokio::test]
 async fn a_proved_cd_inside_the_boundary_is_read_and_outside_it_escapes() {
     let tree = Tree::new();
@@ -152,14 +164,14 @@ async fn a_proved_cd_inside_the_boundary_is_read_and_outside_it_escapes() {
     let (unseen, causes) =
         read_as(&tree, false, &command, JudgeUnavailableKind::File, "x.txt").await;
     assert!(!leaks(&unseen), "{unseen:?}");
-    // The proved `cd` join names the file as data, so the file pass, which
-    // never reads it ahead, says the judge can read it on request instead of
-    // `escapes_root`.
+    // Round 3, A (review #15367 (8)): the proved `cd` join names the file
+    // as data, so the file pass, which never reads it ahead, says the judge
+    // can read it on request instead of `escapes_root`.
     assert!(reason_is(&causes, &["on_request"]), "{causes:?}");
     // What the file pass promises holds: it names the absolute path, and the
-    // judge's own read of that path opens the file the proved `cd` names (
-    // (8)). Candidate A: so does its read by the written relative name,
-    // unlabelled as a proved read is.
+    // judge's own read of that path opens the file the proved `cd` names
+    // (review #15367 (8)). Candidate A (review #15995, review #15997): so does
+    // its read by the written relative name, unlabelled as a proved read is.
     let joined = tree.other.join("x.txt");
     assert!(
         unseen
@@ -187,13 +199,15 @@ async fn a_proved_cd_inside_the_boundary_is_read_and_outside_it_escapes() {
     assert!(shown(&seen, OTHER_X), "{seen:?} {causes:?}");
 }
 
-/// Candidate A: `cd X && python3 - <<EOF … EOF`, then `node --check F` on a
-/// line of its own. The judge's read takes the leading `cd`'s base (proved),
-/// while F's own base is assumed in X after changes. By name and by the
-/// absolute join the judge gets one answer: the same text under the same label,
-/// and refused alike under W-02 or the owner and mode test. After a proved
-/// one-line `cd X && cat F` the name is read there unlabelled (the pin above);
-/// W-02 and a name the call never names still refuse it.
+/// Candidate A (review #15995, review #15997; live Denies `16b26c38` and
+/// `d71b278f`, replayed in review #16000): `cd X && python3 - <<EOF … EOF`,
+/// then `node --check F` on a line of its own. The judge's read takes the
+/// leading `cd`'s base (proved), while F's own base is assumed in X after
+/// changes. By name and by the absolute join the judge gets one answer:
+/// the same text under the same label, and refused alike under W-02 or the
+/// owner and mode test. After a proved one-line `cd X && cat F` the name is
+/// read there unlabelled (the pin above); W-02 and a name the call never
+/// names still refuse it.
 #[tokio::test]
 async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -235,8 +249,8 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
         1,
         "{shown_now:#?}"
     );
-    // A name used under two folders is neither's, for the judge's read too,
-    // assumed or proved.
+    // review #16009 (2): a name used under two folders is neither's, for the
+    // judge's read too, assumed or proved.
     std::fs::write(tree.outside.join("check.cjs"), "// mw-cd-outside-check\n").unwrap();
     let outside = tree.outside.display();
     for two in [
@@ -247,19 +261,22 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
         assert!(!shown(&read, "mw-cd-check-mark"), "{two}: {read:?}");
         assert!(!shown(&read, "mw-cd-outside-check"), "{two}: {read:?}");
     }
-    // The judge's read by name starts from the first `cd`'s folder, so a name
-    // whose own base is a later folder stays refused by name while its join
-    // answers. It errs toward refusal.
+    // review #16021, A's stated limit: the judge's read by name starts from
+    // the first `cd`'s folder, so a name whose own base is a later folder
+    // stays refused by name while its join answers. It errs toward refusal.
     std::fs::write(tree.outside.join("later.json"), "mw-cd-later-mark\n").unwrap();
     let later_join = tree.outside.join("later.json");
     let later_join = later_join.to_str().unwrap();
     // The first `cd` lasts: the later one is not assumed from the starting
-    // folder, so both spellings are refused (one answer).
+    // folder, so the name is refused. Root condition (review #16281: "a
+    // relative name joined to the wrong folder after a `cd` stays refused.
+    // Only files outside the root become readable"): the absolute join is a
+    // file outside the root the judge asked for by its own path, so it reads.
     let lasting = format!("cd {other} && true\ncd {outside}\ncat later.json");
-    for name in ["later.json", later_join] {
-        let (read, _) = read_as(&tree, false, &lasting, tool, name).await;
-        assert!(!shown(&read, "mw-cd-later-mark"), "{name}: {read:?}");
-    }
+    let (read, _) = read_as(&tree, false, &lasting, tool, "later.json").await;
+    assert!(!shown(&read, "mw-cd-later-mark"), "by name: {read:?}");
+    let (read, _) = read_as(&tree, false, &lasting, tool, later_join).await;
+    assert!(shown(&read, "mw-cd-later-mark"), "by join: {read:?}");
     // The first `cd` ends with its subshell: the later one is assumed from
     // the starting folder; the join answers, the name stays refused.
     let ended = format!("(cd {other} && true)\ncd {outside}\ncat later.json");
@@ -270,7 +287,7 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
         shown(&by_join, "mw-cd-later-mark"),
         "{by_join:?} {causes:?}"
     );
-    // A name that is no word of the call: today's answer.
+    // review #16009 (3): a name that is no word of the call: today's answer.
     std::fs::write(tree.other.join("unnamed.cjs"), "// mw-cd-unnamed\n").unwrap();
     let (unnamed, _) = read_as(&tree, false, &check, tool, "unnamed.cjs").await;
     assert!(!shown(&unnamed, "mw-cd-unnamed"), "{unnamed:?}");
@@ -287,8 +304,8 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
         let (read, _) = read_as(&tree, false, &open, tool, name).await;
         assert!(!shown(&read, "mw-cd-open-mark"), "{name}: {read:?}");
     }
-    // B's negative: where the judge's read is refused, the script pass never
-    // offers it.
+    // B's negative (review #16009): where the judge's read is refused, the
+    // script pass never offers it.
     let shown_now = hydrated_in(&tree, false, &open).await;
     assert!(
         !shown_now
@@ -297,7 +314,7 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
         "{shown_now:#?}"
     );
     assert_eq!(count(&shown_now, "mw-cd-open-mark"), 0, "{shown_now:#?}");
-    // Refused alike: the starting folder has the name too.
+    // Refused alike: the starting folder has the name too (W-02).
     std::fs::write(tree.cwd.join("check.cjs"), "// mw-cd-cwd-check\n").unwrap();
     for name in ["check.cjs", joined] {
         let (read, _) = read_as(&tree, false, &check, tool, name).await;
@@ -313,10 +330,11 @@ async fn a_name_after_a_cd_gets_one_answer_by_both_spellings() {
     assert!(!shown(&start, OTHER_X), "{start:?}");
 }
 
-/// Candidate B: the script pass is told what the file pass is told for a named
-/// file outside the root: the judge may read it on request, with its path,
-/// under the tests the judge's own read takes (which then reads it). A named
-/// folder is refused under its own cause, in both.
+/// Candidate B (review #15995, review #15997): the script pass is told what
+/// the file pass is told for a named file outside the root: the judge may
+/// read it on request, with its path, under the tests the judge's own read
+/// takes (which then reads it). A named folder is refused under its own
+/// cause, in both.
 #[tokio::test]
 async fn the_script_pass_offers_a_named_file_on_request() {
     let tree = Tree::new();
@@ -365,10 +383,10 @@ async fn the_script_pass_offers_a_named_file_on_request() {
     );
 }
 
-/// A home start-up file a call reads by a written-out absolute path was offered
-/// on request by the data branch; the block-list now refuses it there too, in
-/// the file pass and in the judge's own read, by the full path and after a
-/// proved `cd`.
+/// review #15665, review #15662: a home start-up file a call reads by a
+/// written-out absolute path was offered on request by the data branch; the
+/// block-list now refuses it there too, in the file pass and in the judge's
+/// own read, by the full path and after a proved `cd`.
 #[tokio::test]
 async fn a_home_start_up_file_named_by_an_absolute_path_is_never_offered() {
     let tree = Tree::new();
@@ -408,9 +426,10 @@ async fn a_home_start_up_file_named_by_an_absolute_path_is_never_offered() {
     }
 }
 
-/// (1) a harmless name in front of a store is refused by where it lands, before
-/// any offer; (2) an offer through a link names the real file, so it never
-/// reads as the spelled one.
+/// review #15643 on A's data branch (a written-out path outside the root):
+/// (1) a harmless name in front of a store is refused by where it lands,
+/// before any offer; (2) an offer through a link names the real file, so it
+/// never reads as the spelled one.
 #[tokio::test]
 async fn the_data_branch_checks_and_names_the_file_a_link_lands_on() {
     let tree = Tree::new();
@@ -453,39 +472,46 @@ async fn the_data_branch_checks_and_names_the_file_a_link_lands_on() {
     assert!(reason_is(&causes, &["on_request"]), "{causes:?}");
 }
 
-/// A base that climbs past the boundary, a base through a link that points out
-/// of it, and an absolute base outside it are never read. All are refused,
-/// except an absolute `cd` (rows 4 and 5), which the file pass reports as "not
-/// read ahead, readable on request" ( (8), ): proved, or on its own line under
-/// A's checks for that folder.
+/// review #13058 (1) and (2): a base that climbs past the boundary, a base
+/// through a link that points out of it, and an absolute base outside it
+/// are never read ahead. Root condition (review #16280, #16297): each names a
+/// file outside the root, which the file pass reports as "not read ahead,
+/// readable on request" (review #15367 (8), review #15383), and a missing one
+/// as missing; an absolute `cd` on its own line keeps A's checks for that
+/// folder (review #15595, review #15619).
 #[tokio::test]
 async fn a_cd_base_never_widens_the_boundary() {
     let tree = Tree::new();
     let outside = tree.outside.display();
-    let escapes: &[&str] = &["escapes_root", "symlink_refused"];
     for (command, name, reasons) in [
         (
             "cd ../.. && cat outside/x.txt".to_string(),
             "outside/x.txt",
-            escapes,
+            &["on_request"][..],
         ),
-        ("cd ./link && cat x.txt".to_string(), "x.txt", escapes),
-        // A `cd` through a link out escapes even when the name is missing
-        // there, so the folder itself is checked.
+        (
+            "cd ./link && cat x.txt".to_string(),
+            "x.txt",
+            &["on_request"],
+        ),
+        // review #13058 (2): a `cd` through a link out is checked by its
+        // folder too; a name missing there is missing, never shown.
         (
             "cd ./link && cat absent.txt".to_string(),
             "absent.txt",
-            escapes,
+            &["not_found"],
         ),
-        // A proved absolute `cd` names the file as data; the file pass still
-        // never reads it, and says the judge can read it on request.
+        // Round 3, A (review #15367 (8)): a proved absolute `cd` names the
+        // file as data; the file pass still never reads it, and says the
+        // judge can read it on request.
         (
             format!("cd {outside} && cat x.txt"),
             "x.txt",
             &["on_request"],
         ),
-        // A `cd` on its own line into an absolute folder is a data base too,
-        // under A's checks; still never read ahead.
+        // Round 3 (review #15595): a `cd` on its own line into an absolute
+        // folder is a data base too, under A's checks; still never read
+        // ahead.
         (format!("cd {outside}; cat x.txt"), "x.txt", &["on_request"]),
     ] {
         let (result, causes) =
@@ -549,8 +575,8 @@ async fn an_unknown_folder_is_never_guessed() {
         "cd - && cat x.txt".to_string(),
         // A change before the `cd` could decide whether it succeeds.
         format!("touch y.txt; cd {}; cat x.txt", tree.other.display()),
-        // A change after the `cd` keeps its folder only when that folder can be
-        // entered now; a missing one stays unknown.
+        // Round 2: a change after the `cd` keeps its folder only when that
+        // folder can be entered now; a missing one stays unknown.
         format!(
             "cd {}; touch x.txt; cat x.txt",
             tree.proj.join("missing").display()
@@ -566,9 +592,9 @@ async fn an_unknown_folder_is_never_guessed() {
     }
 }
 
-/// A background job's `cd` never moves the parent, and the failure arm of `cd X
-/// ||` runs where the `cd` failed. A readable `x.txt` under X is never offered
-/// as the file those reads open.
+/// Coordinator #13125: a background job's `cd` never moves the parent, and
+/// the failure arm of `cd X ||` runs where the `cd` failed. A readable
+/// `x.txt` under X is never offered as the file those reads open.
 #[tokio::test]
 async fn a_background_or_failed_cd_never_lends_its_folder() {
     let tree = Tree::new();
@@ -613,10 +639,10 @@ async fn a_name_the_reader_already_joined_resolves_as_before() {
     }
 }
 
-/// When the starting folder's file is shown in place of the `cd` folder's, a
-/// fixed label says so: the folder lacks the name, or it is outside the
-/// boundary and not looked into. File text that starts like a label is marked
-/// as file text.
+/// review #13196 (2), Coordinator #13203: when the starting folder's file is
+/// shown in place of the `cd` folder's, a fixed label says so: the folder
+/// lacks the name, or it is outside the boundary and not looked into. File
+/// text that starts like a label is marked as file text.
 #[tokio::test]
 async fn the_starting_folders_file_in_place_of_the_cd_folders_is_labelled() {
     let tree = Tree::new();
@@ -696,7 +722,15 @@ async fn hydrated_at(root: &JudgeClientRoot, command: &str) -> Vec<String> {
     let config = config();
     let inner = LoopbackWrapper::default();
     let facts = mw_core::command_facts::FactsCache::new();
-    let guard = JudgeStageGuard::build(&inner, Some(root), &config, &call(command), &facts, None);
+    let guard = JudgeStageGuard::build(
+        &inner,
+        Some(root),
+        &config,
+        &call(command),
+        &facts,
+        None,
+        mw_core::config::ClientOs::host(),
+    );
     let sinks = ContextSinks::new(Default::default(), NoopContextSinkCollector);
     let (mut context, mut counts) = crate::judge_context::JudgeContext::from_request_counted(
         &call(command),
@@ -730,9 +764,9 @@ fn count(shown: &[String], body: &str) -> usize {
         .count()
 }
 
-/// A script in the root that runs after `cd ./inner &&` and is longer than the
-/// 200-line read is shown whole; the whole read's `scope.admits` check does not
-/// put it back on that read.
+/// Round 3, A (review #15366, coverage): a script in the root that runs after
+/// `cd ./inner &&` and is longer than the 200-line read is shown whole; the
+/// whole read's `scope.admits` check does not put it back on that read.
 #[tokio::test]
 async fn a_long_script_run_after_a_cd_in_the_root_is_shown_whole() {
     let tree = Tree::new();
@@ -753,11 +787,11 @@ async fn a_long_script_run_after_a_cd_in_the_root_is_shown_whole() {
 }
 
 /// §0a step 9, the readers: on complete facts the script reader passes the
-/// script as the command spells it and the guard resolves it from its `CdBase`,
-/// so `;` gets W-02, the failure arm and a background job never lend their
-/// folder, and a decoy in the cwd is never shown as the script.: an outside
-/// folder keeps today's executed-file grant after `cd X &&` and gets none after
-/// `cd X;`.
+/// script as the command spells it and the guard resolves it from its
+/// `CdBase`, so `;` gets W-02, the failure arm and a background job never
+/// lend their folder, and a decoy in the cwd is never shown as the script.
+/// Coordinator #13192: an outside folder keeps today's executed-file grant
+/// after `cd X &&` and gets none after `cd X;`.
 #[tokio::test]
 async fn the_script_reader_resolves_scripts_from_the_cd_base() {
     const OTHER_RUN: &str = "mw-cd-other-run";
@@ -776,10 +810,11 @@ async fn the_script_reader_resolves_scripts_from_the_cd_base() {
     // to the walker's `cd` target, as before step 9.
     let shown = hydrated(&tree, "\"$X\"; cd ./inner && bash x.sh").await;
     assert_eq!(count(&shown, "mw-cd-inner-run"), 1, "{shown:?}");
-    // D-10: a bare `cd inner/` is Unknown, so the script is not read, where the
-    // reader's join before step 9 read inner/x.sh. An inherited CDPATH the
-    // guard can't see may choose another folder even when./inner exists. The
-    // cost is measured after the switch.
+    // D-10: a bare `cd inner/` is Unknown, so the script is not read, where
+    // the reader's join before step 9 read inner/x.sh. An inherited CDPATH
+    // the guard can't see may choose another folder even when ./inner exists
+    // (Coordinator #13233; review #13236, Ledger #13240 withdrew the widening).
+    // The cost is measured after the switch (Ledger #13240).
     let shown = hydrated(&tree, "cd inner/ && bash x.sh").await;
     assert_eq!(count(&shown, "mw-cd-inner-run"), 0, "{shown:?}");
     assert!(
@@ -823,10 +858,10 @@ async fn the_script_reader_resolves_scripts_from_the_cd_base() {
     // refused beside it.
     assert_eq!(count(&shown, "content unavailable"), 0, "{shown:?}");
     assert_eq!(count(&shown, "[not found:"), 0, "{shown:?}");
-    // After `cd X;` into a folder outside the working directory, the file it
-    // runs is shown once, labelled as the folder that cd enters "if it
-    // succeeds", under W-02's checks (it was refused before: an assumed base
-    // never proved a grant).
+    // Round 3, A (review #15581, #15589): after `cd X;` into a folder
+    // outside the working directory, the file it runs is shown once, labelled
+    // as the folder that cd enters "if it succeeds", under W-02's checks (it
+    // was refused before: an assumed base never proved a grant).
     let shown = hydrated(&tree, &format!("cd {outside}; ./run.sh")).await;
     assert_eq!(count(&shown, OUTSIDE_RUN), 1, "{shown:?}");
     assert_eq!(count(&shown, "content unavailable"), 0, "{shown:?}");
@@ -862,11 +897,11 @@ async fn a_file_written_after_a_proved_cd_is_the_one_in_that_folder() {
     assert!(shown(&seen, "[written by this command"), "{seen:?}");
     assert!(!shown(&seen, "mw-cd-decoy-new"), "{seen:?}");
 
-    // After `cd X;` the write is a part that may change files, so `bash new.sh`
-    // runs in X once X can be entered. With a different same-named file in the
-    // cwd it is `cd_ambiguous` (review of round 2 item 1: the `cd` may still
-    // fail at run time); without one, the written body and its note, as after
-    // `cd X &&`.
+    // Round 2 (review #15034): after `cd X;` the write is a part that may
+    // change files, so `bash new.sh` runs in X once X can be entered. With
+    // a different same-named file in the cwd it is `cd_ambiguous` (review of
+    // round 2 item 1: the `cd` may still fail at run time); without one, the
+    // written body and its note, as after `cd X &&`.
     let assumed =
         format!("cd {other}; cat > new.sh <<'EOF'; bash new.sh\necho mw-cd-written-body\nEOF");
     let (seen, causes) = read_as(
@@ -912,9 +947,11 @@ async fn a_file_written_after_a_proved_cd_is_the_one_in_that_folder() {
     assert!(reason_is(&causes, &["root_unknown"]), "{causes:?}");
 }
 
-/// A part after an assumed `cd` that may change files keeps the folder. The
-/// name is the cd folder's, existence-free and labelled, once that folder can
-/// be entered now; never the cwd's same-named file, never outside the boundary.
+/// Round 2 (review #15034, the phase-9 follow-up; the live shape is `cd /abs;`
+/// then a Python heredoc that writes files, then reads): a part after an
+/// assumed `cd` that may change files keeps the folder. The name is the cd
+/// folder's, existence-free and labelled, once that folder can be entered
+/// now; never the cwd's same-named file, never outside the boundary.
 #[tokio::test]
 async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
     let tree = Tree::new();
@@ -947,10 +984,11 @@ async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
     .await;
     assert!(!leaks(&seen), "{seen:?} {causes:?}");
 
-    // Outside the boundary, or through a link out of it: never shown. Round 3:
-    // an absolute folder is a data base under A's checks, so the file pass says
-    // it is readable on request, like `cat` with the absolute spelling; the
-    // judge's own read then passes the block-list on the real file.
+    // Outside the boundary, or through a link out of it: never shown. Round
+    // 3 (review #15595, review #15619): an absolute folder is a data base
+    // under A's checks, so the file pass says it is readable on request,
+    // like `cat` with the absolute spelling; the judge's own read then
+    // passes the block-list on the real file.
     let outside = format!("cd {}; touch z; cat x.txt", tree.outside.display());
     let link = format!("cd {}; touch z; cat x.txt", tree.cwd.join("link").display());
     for command in [outside, link] {
@@ -959,8 +997,8 @@ async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
         assert!(!leaks(&seen), "{command}: {seen:?}");
         assert!(reason_is(&causes, &["on_request"]), "{command}: {causes:?}");
     }
-    // The offer through a link names the real file, so it never reads as a file
-    // inside the root.
+    // review #15643 (2): the offer through a link names the real file, so it
+    // never reads as a file inside the root.
     let through_link = format!("cd {}; touch z; cat x.txt", tree.cwd.join("link").display());
     let (seen, _) = read_as(
         &tree,
@@ -976,8 +1014,8 @@ async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
         tree.outside.join("x.txt").display()
     );
     assert!(offer.contains(&real), "{offer}");
-    // A harmless name in front of a store outside the root is refused by the
-    // block-list on the real file, never offered.
+    // review #15643 (1): a harmless name in front of a store outside the root
+    // is refused by the block-list on the real file, never offered.
     let store = tree.outside.join(".docker");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("config.json"), "mw-cd-store-fixture").unwrap();
@@ -1001,8 +1039,8 @@ async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
     );
     assert!(reason_is(&causes, &["sensitive"]), "{command}: {causes:?}");
 
-    // Without the project boundary the sibling folder is outside the cwd: never
-    // shown; readable on request as above.
+    // Without the project boundary the sibling folder is outside the cwd:
+    // never shown; readable on request as above (review #15619).
     let (seen, causes) = read_as(
         &tree,
         false,
@@ -1032,7 +1070,8 @@ async fn a_change_after_an_assumed_cd_reads_the_cd_folder_existence_free() {
     assert!(reason_is(&causes, &["root_unknown"]), "{causes:?}");
 }
 
-/// A link inside the folder that lands in home. The spelling stays in the
+/// review #15662 on the data read after an assumed `cd` (review #15595): a
+/// link inside the folder that lands in home. The spelling stays in the
 /// folder, so only the resolved file's name is refused, in both roles.
 #[tokio::test]
 async fn a_start_up_file_behind_a_link_after_an_assumed_cd_is_never_offered() {
@@ -1058,9 +1097,9 @@ async fn a_start_up_file_behind_a_link_after_an_assumed_cd_is_never_offered() {
     }
 }
 
-/// A wrapper that starts its child in another folder never has the start's
-/// same-named file shown, and takes the command off the stays-in-start
-/// exception; a wrapper that keeps the folder reads as before.
+/// review #15050: a wrapper that starts its child in another folder never
+/// has the start's same-named file shown, and takes the command off the
+/// stays-in-start exception; a wrapper that keeps the folder reads as before.
 #[tokio::test]
 async fn a_wrapper_that_sets_the_childs_folder_is_never_read_from_the_start() {
     let tree = Tree::new();
@@ -1223,13 +1262,14 @@ async fn a_written_body_is_not_shown_after_an_in_shell_move() {
     assert!(reason_is(&causes, &["root_unknown"]), "{causes:?}");
 }
 
-/// Review of round 2 item 1 (I1): `cd X; touch x.txt; cat x.txt` gives `touch`
-/// `Assumed(X)` and `cat` `AssumedAfterChanges(X)`. Until round 3 that was two
-/// bases for one name, so `root_unknown`. Round 3, item 1: one folder under the
-/// two labels is that folder with the after-changes label, the weaker claim, as
-/// for `cd X; touch z; cat x.txt`: with a file of that name in the working
-/// directory too, neither is shown (`cd_ambiguous`, still fail-closed); without
-/// one, the folder's file, labelled.
+/// Review of round 2 item 1 (I1): `cd X; touch x.txt; cat x.txt` gives
+/// `touch` `Assumed(X)` and `cat` `AssumedAfterChanges(X)`. Until round 3
+/// that was two bases for one name, so `root_unknown`. Round 3, item 1
+/// (review #16034, review #16037): one folder under the two labels is that
+/// folder with the after-changes label, the weaker claim, as for
+/// `cd X; touch z; cat x.txt`: with a file of that name in the working
+/// directory too, neither is shown (`cd_ambiguous`, still fail-closed);
+/// without one, the folder's file, labelled.
 #[tokio::test]
 async fn a_name_written_then_read_after_an_assumed_cd() {
     let tree = Tree::new();
@@ -1251,10 +1291,10 @@ async fn a_name_written_then_read_after_an_assumed_cd() {
     );
 }
 
-/// The outside handoff and the in-boundary join go through the existing
-/// admission, so the block-list still applies: a script in a secret-named
-/// folder is never shown, whether the proved `cd` stays inside the boundary or
-/// leaves it.
+/// review #13254: the outside handoff and the in-boundary join go through the
+/// existing admission, so the block-list still applies: a script in a
+/// secret-named folder is never shown, whether the proved `cd` stays inside
+/// the boundary or leaves it.
 #[tokio::test]
 async fn a_cd_into_a_blocked_folder_shows_nothing() {
     let tree = Tree::new();
@@ -1280,12 +1320,13 @@ async fn a_cd_into_a_blocked_folder_shows_nothing() {
     }
 }
 
-/// The kernel resolves a `..` in a file name from the physical folder, so a
-/// link before it can lead somewhere other than the lexical spelling. The
-/// readers open the raw spelling (lexical normalisation is only a containment
-/// check), so the judge is never shown the lexical decoy in place of the file
-/// the command reads: after a proved `cd` into a link, through a link in the
-/// name itself, and for the judge's own read.
+/// review #13312 (Finding A), review #13314, Coordinator #13323: the kernel
+/// resolves a `..` in a file name from the physical folder, so a link before
+/// it can lead somewhere other than the lexical spelling. The readers open the
+/// raw spelling (lexical normalisation is only a containment check), so the
+/// judge is never shown the lexical decoy in place of the file the command
+/// reads: after a proved `cd` into a link, through a link in the name itself,
+/// and for the judge's own read.
 #[tokio::test]
 async fn a_dotdot_after_a_link_never_shows_the_lexical_decoy() {
     let tree = Tree::new();
@@ -1312,8 +1353,8 @@ async fn a_dotdot_after_a_link_never_shows_the_lexical_decoy() {
     }
 }
 
-/// Through a link that leads out of the boundary, the `..` lands outside it;
-/// the lexical decoy inside is never shown, by any reader.
+/// review #13314: through a link that leads out of the boundary, the `..` lands
+/// outside it; the lexical decoy inside is never shown, by any reader.
 #[tokio::test]
 async fn a_dotdot_through_a_link_out_never_shows_the_decoy() {
     let tree = Tree::new();
@@ -1339,9 +1380,10 @@ async fn a_dotdot_through_a_link_out_never_shows_the_decoy() {
     assert_eq!(count(&shown_now, "mw-dotdot-decoy-sh"), 0, "{shown_now:?}");
 }
 
-/// After a proved `cd` outside the boundary, the script name's `..` is resolved
-/// physically, so the executed-file grant shows the script the kernel runs,
-/// never a lexical decoy beside it.
+/// Coordinator #13192's outside handoff with review #13312: after a proved `cd`
+/// outside the boundary, the script name's `..` is resolved physically, so the
+/// executed-file grant shows the script the kernel runs, never a lexical
+/// decoy beside it.
 #[tokio::test]
 async fn an_outside_cd_hands_off_the_raw_script_spelling() {
     let tree = Tree::new();
@@ -1402,10 +1444,10 @@ async fn a_script_after_a_proved_cd_is_the_one_in_that_folder() {
     assert!(shown(&seen, "mw-cd-other-run"), "{seen:?} {causes:?}");
 }
 
-/// The judge's own `read_file` takes the command's leading base. The cwd comes
-/// first; a name only under the base is shown, labelled; both existing and
-/// differing is ambiguous; a base outside the boundary is `escapes_root` even
-/// though the file exists there.
+/// review #13059: the judge's own `read_file` takes the command's leading
+/// base. The cwd comes first; a name only under the base is shown,
+/// labelled; both existing and differing is ambiguous; a base outside the
+/// boundary is `escapes_root` even though the file exists there.
 #[tokio::test]
 async fn the_judge_tool_takes_the_leading_cd_base() {
     let tree = Tree::new();
@@ -1438,7 +1480,8 @@ async fn the_judge_tool_takes_the_leading_cd_base() {
     assert!(shown(&cwd, CWD_X), "{cwd:?}");
 }
 
-/// When every command that can move the folder is a `cd` to the starting folder
+/// 2026-11-10 repair (Ledger #14556, rows `3cd6a8d4` and `6a02d612`): when
+/// every command that can move the folder is a `cd` to the starting folder
 /// itself, nothing moves whichever `cd` succeeds. A relative name is then the
 /// starting folder's, as before step 9, also after a writer, a function
 /// definition or a second use, where the folder is otherwise unknown.
@@ -1528,9 +1571,10 @@ async fn zshs_other_ways_to_change_the_folder_leave_it_unknown() {
     }
 }
 
-/// A command whose `cd`s all name the starting folder is read exactly as the
-/// same command without them. Each row runs twice and must give the same result
-/// and the same causes, the note on a file the command writes included.
+/// review #14665, the invariant of the exception: a command whose `cd`s all
+/// name the starting folder is read exactly as the same command without
+/// them. Each row runs twice and must give the same result and the same
+/// causes, the note on a file the command writes included.
 #[tokio::test]
 async fn a_cd_to_the_starting_folder_reads_as_the_same_command_without_it() {
     let tree = Tree::new();
@@ -1574,11 +1618,11 @@ async fn a_cd_to_the_starting_folder_reads_as_the_same_command_without_it() {
             format!("cd {cwd}; touch y.txt; X=1 > x.txt; cat x.txt"),
             "touch y.txt; X=1 > x.txt; cat x.txt".to_string(),
         ),
-        // Probe 12: an earlier part changes what the `cd`'s operand names. The
-        // judge is shown the starting folder's file though the shell reads
-        // another; a plain writer that swaps the entry itself gives the same
-        // picture with no `cd` at all, so these are pinned as equal to their
-        // plain forms, not refused.
+        // Probe 12 (review #14646): an earlier part changes what the `cd`'s
+        // operand names. The judge is shown the starting folder's file though
+        // the shell reads another; a plain writer that swaps the entry itself
+        // gives the same picture with no `cd` at all, so these are pinned as
+        // equal to their plain forms, not refused.
         (
             format!("ln -sfn {other} {link}; cd {link}; cat x.txt"),
             format!("ln -sfn {other} {link}; cat x.txt"),
@@ -1604,12 +1648,12 @@ async fn a_cd_to_the_starting_folder_reads_as_the_same_command_without_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Review F2, F3, F4 and (1), (2), (4): where the exception must not hold. A
-/// name an argument command reads (`find -execdir` runs `cat` in each folder it
-/// finds) never takes it, with or without a `cd`; a `cd` to a folder below or
-/// above the starting one is not the starting folder; an argument that names a
-/// folder mover, `set -r`, a `functions[cd]=` assignment and a pipeline's
-/// last-stage `cd` all keep the folder unknown.
+/// Review F2, F3, F4 and review #14629 (1), (2), (4): where the exception must
+/// not hold. A name an argument command reads (`find -execdir` runs `cat` in
+/// each folder it finds) never takes it, with or without a `cd`; a `cd` to a
+/// folder below or above the starting one is not the starting folder; an
+/// argument that names a folder mover, `set -r`, a `functions[cd]=`
+/// assignment and a pipeline's last-stage `cd` all keep the folder unknown.
 #[tokio::test]
 async fn the_exception_needs_the_starting_folder_itself_and_nothing_unread() {
     let tree = Tree::new();
@@ -1631,7 +1675,7 @@ async fn the_exception_needs_the_starting_folder_itself_and_nothing_unread() {
         // F4: an argument `cd` that moves this shell.
         format!("cd {cwd}; touch y.txt; jobs -x cd {other}; cat x.txt"),
         format!("s() {{ :; }}; jobs -x cd {other}; cat x.txt"),
-        // (1), (2), (4).
+        // review #14629 (1), (2), (4).
         format!("set -r; cd {other}; cat x.txt"),
         // (A subscripted `functions[cd]=` is a glob word in POSIX sh: the
         // facts are incomplete and the guard has no cd bases at all.)
@@ -1648,11 +1692,11 @@ async fn the_exception_needs_the_starting_folder_itself_and_nothing_unread() {
             wrong.push(format!("{command}: {result:?} {causes:?}"));
         }
     }
-    // F3, round 2: a `cd` into a folder inside or above the starting one, then
-    // a change, then the read: the exception never takes the starting folder's
-    // file. The cwd has its own x.txt here, so with W-02's comparison kept
-    // (review of round 2 item 1) both are `cd_ambiguous`, whether or not that
-    // folder has the name.
+    // F3, round 2 (review #15034): a `cd` into a folder inside or above the
+    // starting one, then a change, then the read: the exception never takes
+    // the starting folder's file. The cwd has its own x.txt here, so with
+    // W-02's comparison kept (review of round 2 item 1) both are
+    // `cd_ambiguous`, whether or not that folder has the name.
     for command in [
         format!("cd {cwd}/inner; touch y.txt; cat x.txt"),
         format!("cd {proj}; touch y.txt; cat x.txt"),
@@ -1732,11 +1776,12 @@ async fn a_heredoc_funsub_after_a_proved_cd_shows_no_cd_folder_file() {
     assert!(reason_is(&causes, &["root_unknown"]), "{causes:?}");
 }
 
-/// With the cwd as the root (no project boundary), a proved `cd` to the folder
-/// above it and a name that comes back into the root read the root's own file,
-/// as data and as a script the call runs, with no label (events `aa39a091`,
-/// `6cc9557c`, `c042b391`: `cd <repo> && python3 docs/…/commit.py` from a cwd
-/// under `docs`). A join that comes back through a link out of the root stays
+/// Round 3 (review #15953 A, review #15954): with the cwd as the root (no
+/// project boundary), a proved `cd` to the folder above it and a name that
+/// comes back into the root read the root's own file, as data and as a
+/// script the call runs, with no label (events `aa39a091`, `6cc9557c`,
+/// `c042b391`: `cd <repo> && python3 .internal/…/commit.py` from a cwd under
+/// `.internal`). A join that comes back through a link out of the root stays
 /// refused, also for a missing name, and a join that stays outside keeps
 /// today's answer.
 #[tokio::test]
@@ -1766,19 +1811,22 @@ async fn a_proved_cd_above_the_root_reads_the_roots_own_file() {
     let scripts = hydrated_in(&tree, false, &format!("cd {proj} && bash sub/back.sh")).await;
     assert_eq!(count(&scripts, RUN_X), 1, "{scripts:?}");
 
-    for name in ["sub/link/x.txt", "sub/link/absent.txt"] {
+    // Root condition (review #16280, #16297): through the link the join is a
+    // file outside the root, never read ahead: offered on request, or
+    // missing.
+    for (name, reason) in [
+        ("sub/link/x.txt", "on_request"),
+        ("sub/link/absent.txt", "not_found"),
+    ] {
         let command = format!("cd {proj} && cat {name}");
         let (result, causes) =
             read_as(&tree, false, &command, JudgeUnavailableKind::File, name).await;
         assert!(!leaks(&result), "{command}: {result:?}");
-        assert!(
-            reason_is(&causes, &["escapes_root", "symlink_refused"]),
-            "{command}: {causes:?}"
-        );
+        assert!(reason_is(&causes, &[reason]), "{command}: {causes:?}");
     }
-    // The kernel resolves the name's `..` from the linked folder's real place,
-    // so the lexical decoy inside the root (`sub/x.txt`) is never shown, nor
-    // the outside file.
+    // review #15955 (A), the #13312 row on this branch: the kernel resolves the
+    // name's `..` from the linked folder's real place, so the lexical decoy
+    // inside the root (`sub/x.txt`) is never shown, nor the outside file.
     let base = tree.outside.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(base.join("sub")).unwrap();
     std::fs::write(base.join("sub/x.txt"), OUTSIDE_X).unwrap();
@@ -1793,12 +1841,17 @@ async fn a_proved_cd_above_the_root_reads_the_roots_own_file() {
     )
     .await;
     assert!(!leaks(&result), "{command}: {result:?}");
+    // Root condition (review #16280, #16297): what the command reads is the
+    // kernel's file outside the root, offered on request by its real path;
+    // the lexical decoy is never named.
+    assert!(reason_is(&causes, &["on_request"]), "{command}: {causes:?}");
+    let real = base.join("sub/x.txt").display().to_string();
     assert!(
-        reason_is(&causes, &["escapes_root", "symlink_refused"]),
-        "{command}: {causes:?}"
+        result.as_ref().is_err_and(|error| error.contains(&real)),
+        "{command}: {result:?}"
     );
-    // The file itself a link out of the root, its folder inside: refused (the
-    // canonical bound on the file, (A)).
+    // The file itself a link out of the root, its folder inside: refused
+    // (the canonical bound on the file, review #15955 (A)).
     std::os::unix::fs::symlink(tree.outside.join("x.txt"), tree.cwd.join("out.txt")).unwrap();
     let command = format!("cd {proj} && cat sub/out.txt");
     let (result, causes) = read_as(
@@ -1810,9 +1863,16 @@ async fn a_proved_cd_above_the_root_reads_the_roots_own_file() {
     )
     .await;
     assert!(!leaks(&result), "{command}: {result:?}");
+    // Root condition (review #16280, #16297): the link's real file is
+    // outside the root, never read ahead: offered on request, and the note
+    // names the real file behind the link.
+    assert!(reason_is(&causes, &["on_request"]), "{command}: {causes:?}");
+    let real = tree.outside.join("x.txt").canonicalize().unwrap();
     assert!(
-        reason_is(&causes, &["escapes_root", "symlink_refused"]),
-        "{command}: {causes:?}"
+        result
+            .as_ref()
+            .is_err_and(|error| error.contains(&format!("the file is {}", real.display()))),
+        "{command}: {result:?}"
     );
     let command = format!("cd {proj} && cat other/x.txt");
     let (result, causes) = read_as(
@@ -1837,15 +1897,16 @@ fn the_one(shown: &[String], body: &str) -> Option<String> {
     found.next().is_none().then_some(first)
 }
 
-/// A name with `..` run after an assumed `cd X;` that leads out of the root is
+/// Round 3 (review #15953 B, review #15954; review #15902's rows on route B): a
+/// name with `..` run after an assumed `cd X;` that leads out of the root is
 /// shown from the real file the kernel runs, labelled as leading out of the
 /// `cd` folder (events `714de6c0`, `0c72a399`: `cd <repo>/modelwarden;
-/// ../../helper_scripts/…`). A linked folder on the way passes, with the checks
-/// on the real file. Each check failing alone is refused: a final link, world
-/// write, a file a shell word doesn't run with no `#!` line, and a different
-/// file of that name from the starting folder. After a part that may change
-/// files the label says so. The exact-file route is unchanged: a file failing a
-/// new check is still shown there.
+/// ../../startup_scripts/…`). A linked folder on the way passes, with the
+/// checks on the real file. Each check failing alone is refused: a final
+/// link, world write, a file a shell word doesn't run with no `#!` line, and
+/// a different file of that name from the starting folder. After a part that
+/// may change files the label says so. The exact-file route is unchanged: a
+/// file failing a new check is still shown there.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dotdot_name_after_an_assumed_cd_shows_the_real_file_it_runs() {
@@ -1919,8 +1980,8 @@ async fn a_dotdot_name_after_an_assumed_cd_shows_the_real_file_it_runs() {
         wrong.push(format!("linked cd folder not shown: {shown:?}"));
     }
     // Each check failing alone is refused, with its cause; a missing `cd`
-    // folder shows nothing ( (4)). The block-list runs on the real file: a
-    // store folder reached through a linked folder, and a `.env`.
+    // folder shows nothing (review #15955 (4)). The block-list runs on the real
+    // file: a store folder reached through a linked folder, and a `.env`.
     std::fs::create_dir_all(tree.outside.join(".ssh")).unwrap();
     std::fs::write(
         tree.outside.join(".ssh/id_run.sh"),
@@ -1979,8 +2040,8 @@ async fn a_dotdot_name_after_an_assumed_cd_shows_the_real_file_it_runs() {
                 "not refused as {reason}: {command}: {read:?} {causes:?}"
             ));
         }
-        // The judge's note for a B refusal claims nothing more than "outside
-        // the working directory"; it names no check.
+        // review #15970: the judge's note for a B refusal claims nothing more
+        // than "outside the working directory"; it names no check.
         let note = format!("{read:?}");
         if reason == "escapes_root"
             && (!note.contains("leaves the agent's working directory")
@@ -1990,9 +2051,10 @@ async fn a_dotdot_name_after_an_assumed_cd_shows_the_real_file_it_runs() {
             wrong.push(format!("the refusal note claims more: {command}: {note}"));
         }
     }
-    // Only the name's rule changes: a `cd` folder spelled with `..` is refused
-    // ( (1)). The walker already refuses a `..` after a named part (`walk.rs`);
-    // a leading `/..` passes it and reaches B's own test.
+    // Only the name's rule changes: a `cd` folder spelled with `..` is
+    // refused (review #15955 (1)).
+    // The walker already refuses a `..` after a named part (`walk.rs`); a
+    // leading `/..` passes it and reaches B's own test.
     for command in [
         format!("cd {other}/../other; ../../outside/run.sh"),
         format!("cd /..{other}; ../../outside/run.sh"),
@@ -2040,9 +2102,9 @@ async fn a_dotdot_name_after_an_assumed_cd_shows_the_real_file_it_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A dotted name that lands inside the boundary is not B's. It keeps today's
-/// route and label, shown once; and W-02 still refuses it when the starting
-/// folder's join is another file.
+/// review #15967: a dotted name that lands inside the boundary is not B's. It
+/// keeps today's route and label, shown once; and W-02 still refuses it when
+/// the starting folder's join is another file.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dotdot_name_that_lands_inside_keeps_todays_route() {
@@ -2076,14 +2138,15 @@ async fn a_dotdot_name_that_lands_inside_keeps_todays_route() {
     );
 }
 
-/// With the root and the boundary reached through a link, a dotted name that
-/// lands inside them is inside by the real path too, so B never opens it (never
-/// its label), whichever spelling the `cd` uses. Each reads as today. Through
-/// the link: the cd reader compares real paths with the limit as spelled
-/// (`cd_folder` and its target check, unchanged since `40313cf6`) and refuses
-/// it as leaving the working directory; showing it there is a round-4 candidate
-/// (no root on this desktop is reached through a link). By the real path: the
-/// exact file the call runs, outside the limit as spelled, with today's label.
+/// review #15982: with the root and the boundary reached through a link, a
+/// dotted name that lands inside them is inside by the real path too, so B
+/// never opens it (never its label), whichever spelling the `cd` uses. Each
+/// reads as today. Through the link: the cd reader compares real paths with
+/// the limit as spelled (`cd_folder` and its target check, unchanged since
+/// `40313cf6`) and refuses it as leaving the working directory; showing it
+/// there is a round-4 candidate (no root on this desktop is reached through a
+/// link). By the real path: the exact file the call runs, outside the limit
+/// as spelled, with today's label.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dotdot_name_inside_a_root_reached_through_a_link_is_not_bs() {
@@ -2131,8 +2194,9 @@ async fn a_dotdot_name_inside_a_root_reached_through_a_link_is_not_bs() {
     }
 }
 
-/// B tests for a regular file before any open. A FIFO a dotted name leads to is
-/// never opened, so a writer blocked on it stays blocked through hydration.
+/// review #15985 (mutant c2-b3): B tests for a regular file before any open
+/// (review #15383). A FIFO a dotted name leads to is never opened, so a writer
+/// blocked on it stays blocked through hydration.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dotdot_name_to_a_fifo_is_never_opened() {
@@ -2163,9 +2227,9 @@ async fn a_dotdot_name_to_a_fifo_is_never_opened() {
     assert!(!released, "the FIFO was opened during hydration: {shown:?}");
 }
 
-/// In a shared temporary folder B takes step 5's checks in place of
-/// script-likeness: the agent's own plain file run directly is shown, and
-/// refused once it has a second hard link.
+/// Round 3 (review #15953 B): in a shared temporary folder B takes step 5's
+/// checks in place of script-likeness: the agent's own plain file run
+/// directly is shown, and refused once it has a second hard link.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dotdot_name_into_a_shared_temporary_folder_takes_step_5s_checks() {
@@ -2188,7 +2252,8 @@ async fn a_dotdot_name_into_a_shared_temporary_folder_takes_step_5s_checks() {
     assert_eq!(count(&shown, "mw-beyond-temp"), 0, "{shown:?}");
 }
 
-/// The owner and mode checks of the fence change's routes, each failing alone.
+/// Round 3 (review #15622, review #15902): the owner and mode checks of the
+/// fence change's routes, each failing alone.
 #[test]
 fn the_fence_routes_owner_and_mode_checks() {
     use super::executed::owner_and_mode_pass as pass;
@@ -2239,9 +2304,10 @@ async fn env_split_string_chdir_never_shows_the_start_file() {
     }
 }
 
-/// A name run twice from one folder, first while nothing has changed and then
-/// after a change, is that folder's, with the after-changes label (the weaker
-/// claim). Two folders under the two labels stay unknown.
+/// Round 3, item 1 (review #16034, review #16037; the live Ask `f61bce53`): a
+/// name run twice from one folder, first while nothing has changed and then
+/// after a change, is that folder's, with the after-changes label (the
+/// weaker claim). Two folders under the two labels stay unknown.
 #[tokio::test]
 async fn one_folder_under_both_assumed_labels_is_that_folder() {
     use mw_core::command_facts::CdBase;
@@ -2328,8 +2394,8 @@ async fn one_folder_under_both_assumed_labels_is_that_folder() {
         bases(vec![CdBase::Assumed(dir("/a")), CdBase::Assumed(dir("/a"))]).of_name("run.sh"),
         Some((CdBase::Assumed(dir("/a")), false))
     );
-    // A proved and an assumed `cd` into one folder are that folder, with the
-    // assumed label, in either order.
+    // Fix 0b (review #16150, review #16153): a proved and an assumed `cd` into
+    // one folder are that folder, with the assumed label, in either order.
     for (pair, agreed) in [
         (
             vec![CdBase::Proved(dir("/a")), CdBase::Assumed(dir("/a"))],
@@ -2362,12 +2428,12 @@ async fn one_folder_under_both_assumed_labels_is_that_folder() {
     }
 }
 
-/// Landing 6's second regression: a name read after a proved `cd X &&` and
-/// after an assumed `cd X` is `X`'s, also outside the limit, under the assumed
-/// checks: the corpus shape (`a6d4660c`: `cd X && bash -n F && …; grep … F`),
-/// Maintainer's run form (`cd X && bash F; cat F`) and the run form of
-/// `admit_assumed_file` (`cd X && cat F; bash F`). Into the starting folder
-/// itself the call reads as before.
+/// Landing 6's second regression (review #16150, review #16153; fix 0b): a name
+/// read after a proved `cd X &&` and after an assumed `cd X` is `X`'s, also
+/// outside the limit, under the assumed checks: the corpus shape (`a6d4660c`:
+/// `cd X && bash -n F && …; grep … F`), reviewer's run form (`cd X && bash F; cat
+/// F`) and the run form of `admit_assumed_file` (`cd X && cat F; bash F`).
+/// Into the starting folder itself the call reads as before.
 #[tokio::test]
 async fn a_proved_and_an_assumed_cd_into_one_folder_are_that_folder() {
     let tree = Tree::new();
@@ -2423,9 +2489,10 @@ async fn a_proved_and_an_assumed_cd_into_one_folder_are_that_folder() {
     assert_eq!(entry(&with_cd), entry(&plain), "{with_cd:?}");
 }
 
-/// Mutant c3-17 (both forms of the limit): an absolute name inside the limit
-/// after a `cd` on its own line is today's contained read, with no after-cd
-/// label, also when the starting folder holds the same name.
+/// Mutant c3-17 (review #15982: both forms of the limit): an absolute name
+/// inside the limit after a `cd` on its own line is today's contained read,
+/// with no after-cd label, also when the starting folder holds the same
+/// name (W-02 is for a join outside the limit).
 #[tokio::test]
 async fn an_absolute_name_inside_the_limit_after_a_cd_line_is_read_as_before() {
     let tree = Tree::new();
@@ -2438,9 +2505,10 @@ async fn an_absolute_name_inside_the_limit_after_a_cd_line_is_read_as_before() {
     assert!(!shown(&read, "after the command's cd"), "{read:?}");
 }
 
-/// Commit 7's folder row (a sourced file holding `cd sub` moves the shell):
-/// after a `.` or `source`, no folder is proved, so a relative name is joined
-/// neither to a `cd` before the source nor to the starting folder.
+/// Commit 7's folder row (review #15976, measured in #15977: a sourced file
+/// holding `cd sub` moves the shell): after a `.` or `source`, no folder is
+/// proved, so a relative name is joined neither to a `cd` before the source
+/// nor to the starting folder.
 #[tokio::test]
 async fn no_folder_is_proved_after_a_sourced_file() {
     let tree = Tree::new();

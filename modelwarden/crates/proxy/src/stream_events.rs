@@ -1,11 +1,13 @@
 use mw_core::types::ProviderFormat;
 use serde_json::{Value, json};
 
+use crate::providers::parse_json_value_checking_tool_dups;
 use crate::stream_sse::parse_sse;
 use crate::streaming::{
     BufferedToolChunk, LEGACY_FUNCTION_CALL_INDEX, ProviderStreamEvent, StreamToolUpdate,
-    anthropic_tool_delta, anthropic_tool_start, generic_tool_delta, openai_function_call_delta,
-    openai_text_delta, openai_tool_delta,
+    anthropic_tool_delta, anthropic_tool_start, bedrock_converse_tool_delta,
+    bedrock_converse_tool_start, bedrock_tool_delta, bedrock_tool_start, gemini_tool_delta,
+    mcp_tool_delta, openai_function_call_delta, openai_text_delta, openai_tool_delta,
 };
 
 /// Parse a complete SSE event for the selected provider format.
@@ -18,6 +20,63 @@ pub fn parse_stream_event(format: ProviderFormat, raw_event: &[u8]) -> ProviderS
         ProviderFormat::Bedrock => parse_bedrock_stream_event(raw_event),
         ProviderFormat::Mcp => parse_mcp_stream_event(raw_event),
         ProviderFormat::Ollama => parse_ollama_stream_event(raw_event),
+    }
+}
+
+/// True when raw malformed/truncated SSE JSON text mentions any provider
+/// tool-call wire shape; prevents truncated JSON smuggling through lenient
+/// downstream decoders.
+fn raw_data_contains_tool_indicator(data: &str) -> bool {
+    const INDICATORS: &[&str] = &[
+        "functionCall",
+        "function_call",
+        "tool_calls",
+        "tool_use",
+        "server_tool_use",
+        "mcp_tool_use",
+        "toolUse",
+        "tool_call",
+        "custom_tool_call",
+        "local_shell_call",
+        "shell_call",
+        "apply_patch_call",
+        "computer_call",
+        "tool_search_call",
+        "input_json_delta",
+        "inputJsonDelta",
+        "function_call_arguments",
+        "custom_tool_call_input",
+    ];
+    INDICATORS.iter().any(|needle| data.contains(needle))
+}
+
+/// Parse one closed SSE `data` payload with strict duplicate-key checking.
+///
+/// - Valid JSON that violates duplicate-key / case-folded action-key rules
+///   fails closed immediately as `ProviderStreamEvent::ProtocolError`.
+/// - Malformed/truncated JSON that contains tool-call indicators also fails
+///   closed immediately instead of falling back to raw `Passthrough`.
+/// - Benign non-JSON heartbeats (e.g. `data: not-json`) remain `Passthrough`.
+fn parse_sse_json_or_event(data: &str) -> Result<Value, ProviderStreamEvent> {
+    match parse_json_value_checking_tool_dups(data) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if serde_json::from_str::<Value>(data).is_ok() {
+                return Err(ProviderStreamEvent::ProtocolError {
+                    code: "duplicate_json_key_sse_frame",
+                    message: format!("upstream SSE frame rejected by strict JSON check: {err}"),
+                });
+            }
+            if raw_data_contains_tool_indicator(data) {
+                return Err(ProviderStreamEvent::ProtocolError {
+                    code: "malformed_tool_json_sse_frame",
+                    message: format!(
+                        "upstream SSE frame contained malformed JSON with tool-call syntax: {err}"
+                    ),
+                });
+            }
+            Err(ProviderStreamEvent::Passthrough)
+        }
     }
 }
 
@@ -34,8 +93,9 @@ fn parse_openai_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
         return ProviderStreamEvent::EndOfMessage;
     }
 
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(data) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
     let Some(choice) = value
         .get("choices")
@@ -139,6 +199,12 @@ fn openai_tool_chunks(calls: &[Value]) -> Vec<BufferedToolChunk> {
 
 fn openai_tool_chunk(position: usize, call: &Value) -> BufferedToolChunk {
     let function = call.get("function");
+    let thought_signature = call
+        .pointer("/extra_content/google/thought_signature")
+        .or_else(|| call.get("thoughtSignature"))
+        .or_else(|| call.get("thought_signature"))
+        .and_then(Value::as_str)
+        .map(String::from);
     let update = StreamToolUpdate {
         index: call
             .get("index")
@@ -154,7 +220,11 @@ fn openai_tool_chunk(position: usize, call: &Value) -> BufferedToolChunk {
             .and_then(|function| function.get("arguments"))
             .and_then(Value::as_str)
             .map(String::from),
-        initial_arguments: None,
+        initial_arguments: function
+            .and_then(|function| function.get("arguments"))
+            .filter(|v| !v.is_string() && !v.is_null())
+            .cloned(),
+        thought_signature,
         ..Default::default()
     };
     BufferedToolChunk {
@@ -275,39 +345,260 @@ pub(crate) fn remove_unevaluated_chat_stream_tool_shapes(raw_event: Vec<u8>) -> 
     )
 }
 
-/// Remove client-executable `tool_use` blocks from an Anthropic
-/// `message_start` snapshot. SDK stream accumulators keep that snapshot's
-/// content in the final message, but only `content_block_*` events are
-/// evaluated. Server-executed blocks (`server_tool_use`, `mcp_tool_use`) stay.
-/// Events without such blocks are returned byte-identically.
+/// Anthropic event types that govern tool execution, content blocks, or stream
+/// lifecycle. Disagreements between `sse.event` and `data.type` involving any
+/// of these are rewritten so `data.type` is strictly authoritative (or fail
+/// closed on error conflicts).
+fn anthropic_type_is_relevant(name: &str) -> bool {
+    matches!(
+        name,
+        "message_start"
+            | "message_delta"
+            | "message_stop"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "error"
+            | "ping"
+    )
+}
+
+fn is_anthropic_tool_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+    )
+}
+
+/// Sanitize an Anthropic SSE event:
+/// 1. Make JSON `data.type` strictly authoritative over `sse.event`.
+///    - If `sse.event` and `data.type` disagree and either is `"error"`, return
+///      `Err(...)` so the pipeline fails closed.
+///    - If they disagree and either is an operational/terminal Anthropic event,
+///      rewrite `event:` to match `data.type` and strip any `content_block`
+///      tool payload when `data.type != "content_block_start"`.
+/// 2. Remove tool blocks (`tool_use`, `server_tool_use`, `mcp_tool_use`) from
+///    `message_start` snapshots (which are not evaluated via `content_block_*`).
+pub(crate) fn sanitize_anthropic_stream_event(
+    raw_event: Vec<u8>,
+) -> Result<(Vec<u8>, bool), String> {
+    let Some(sse) = parse_sse(&raw_event) else {
+        return Ok((raw_event, false));
+    };
+    let fast_skip = sse.event.is_none()
+        && !may_mention(
+            &raw_event,
+            &[
+                b"tool_use",
+                b"server_tool_use",
+                b"mcp_tool_use",
+                b"message_start",
+            ],
+        );
+    if fast_skip {
+        return Ok((raw_event, false));
+    }
+    let Ok(mut value) = parse_json_value_checking_tool_dups(sse.data.trim()) else {
+        return Ok((raw_event, false));
+    };
+    let event = sse.event.as_deref();
+    let data_type = value.get("type").and_then(Value::as_str).map(String::from);
+    let renamed = match (event, data_type.as_deref()) {
+        (Some(ev), Some(dt)) => {
+            if ev != dt && (ev == "error" || dt == "error") {
+                return Err(format!(
+                    "Anthropic SSE event line {ev:?} disagreed with JSON data.type {dt:?}"
+                ));
+            }
+            ev != dt && (anthropic_type_is_relevant(ev) || anthropic_type_is_relevant(dt))
+        }
+        _ => false,
+    };
+    let effective = data_type.as_deref().or(event);
+    let mut removed_tools = false;
+    if effective == Some("message_start")
+        && let Some(content) = value
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+    {
+        let before = content.len();
+        content.retain(|block| !is_anthropic_tool_block(block));
+        removed_tools |= content.len() != before;
+    }
+    if renamed && effective != Some("content_block_start") {
+        if value
+            .get("content_block")
+            .is_some_and(is_anthropic_tool_block)
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.remove("content_block");
+            removed_tools = true;
+        }
+        if let Some(content) = value
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        {
+            let before = content.len();
+            content.retain(|block| !is_anthropic_tool_block(block));
+            removed_tools |= content.len() != before;
+        }
+    }
+    if !removed_tools && !renamed {
+        return Ok((raw_event, false));
+    }
+    let event_name = if renamed {
+        data_type
+            .as_deref()
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()))
+    } else {
+        event
+    };
+    Ok((
+        reframe_sse_event(&raw_event, event_name, &value),
+        removed_tools,
+    ))
+}
+
+/// Remove client-executable and server/MCP tool blocks (`tool_use`,
+/// `server_tool_use`, `mcp_tool_use`) from an Anthropic `message_start`
+/// snapshot. Kept as a thin wrapper over [`sanitize_anthropic_stream_event`].
+#[allow(dead_code)]
 pub(crate) fn remove_unevaluated_anthropic_stream_tool_shapes(
     raw_event: Vec<u8>,
 ) -> (Vec<u8>, bool) {
-    if !may_mention(&raw_event, &[b"tool_use"]) {
+    sanitize_anthropic_stream_event(raw_event.clone()).unwrap_or((raw_event, false))
+}
+
+/// Strip unevaluated tool payloads from Bedrock SSE streams (e.g. tool blocks
+/// smuggled in `message_start` / `messageStart` or full `output.message.content`
+/// / top-level `content` arrays instead of streamed `content_block_*` /
+/// `contentBlock*` frames).
+pub(crate) fn remove_unevaluated_bedrock_stream_tool_shapes(raw_event: Vec<u8>) -> (Vec<u8>, bool) {
+    if !may_mention(
+        &raw_event,
+        &[
+            b"toolUse",
+            b"tool_use",
+            b"tool_calls",
+            b"function_call",
+            b"functionCall",
+        ],
+    ) {
         return (raw_event, false);
     }
     let Some(sse) = parse_sse(&raw_event) else {
         return (raw_event, false);
     };
-    let Ok(mut value) = serde_json::from_str::<Value>(sse.data.trim()) else {
+    let Ok(mut value) = parse_json_value_checking_tool_dups(sse.data.trim()) else {
         return (raw_event, false);
     };
-    let is_message_start = sse.event.as_deref().map_or_else(
-        || value.get("type").and_then(Value::as_str) == Some("message_start"),
-        |event| event == "message_start",
-    );
-    if !is_message_start {
+    let mut removed = false;
+    removed |= remove_unevaluated_chat_tool_shapes(&mut value, false);
+    removed |= remove_unevaluated_chat_tool_shapes(&mut value, true);
+    removed |= remove_unevaluated_gemini_tool_shapes(&mut value, false, false);
+    for pointer in ["/output/message/content", "/message/content", "/content"] {
+        if let Some(blocks) = value.pointer_mut(pointer).and_then(Value::as_array_mut) {
+            let before = blocks.len();
+            blocks.retain(|block| {
+                block.get("toolUse").is_none()
+                    && block.get("tool_use").is_none()
+                    && !is_anthropic_tool_block(block)
+            });
+            removed |= blocks.len() != before;
+        }
+    }
+    if !removed {
         return (raw_event, false);
     }
-    let Some(content) = value
-        .pointer_mut("/message/content")
-        .and_then(Value::as_array_mut)
-    else {
+    (
+        reframe_sse_event(&raw_event, sse.event.as_deref(), &value),
+        true,
+    )
+}
+
+/// Strip unevaluated tool shapes from an Ollama SSE stream: `parse_ollama_stream_event`
+/// evaluates `/message/tool_calls` only, so Chat `choices[*]` or Gemini
+/// `candidates[*]` tool shapes in an Ollama stream are stripped.
+pub(crate) fn remove_unevaluated_ollama_stream_tool_shapes(raw_event: Vec<u8>) -> (Vec<u8>, bool) {
+    if !may_mention(
+        &raw_event,
+        &[b"choices", b"candidates", b"functionCall", b"function_call"],
+    ) {
+        return (raw_event, false);
+    }
+    let Some(sse) = parse_sse(&raw_event) else {
         return (raw_event, false);
     };
-    let before = content.len();
-    content.retain(|block| block.get("type").and_then(Value::as_str) != Some("tool_use"));
-    if content.len() == before {
+    let Ok(mut value) = parse_json_value_checking_tool_dups(sse.data.trim()) else {
+        return (raw_event, false);
+    };
+    let mut removed = false;
+    if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices.iter_mut() {
+            for container in ["delta", "message"] {
+                if let Some(obj) = choice.get_mut(container).and_then(Value::as_object_mut) {
+                    removed |= obj.remove("tool_calls").is_some();
+                    removed |= obj.remove("function_call").is_some();
+                }
+            }
+        }
+    }
+    removed |= remove_unevaluated_gemini_tool_shapes(&mut value, false, false);
+    if !removed {
+        return (raw_event, false);
+    }
+    (
+        reframe_sse_event(&raw_event, sse.event.as_deref(), &value),
+        true,
+    )
+}
+
+/// Strip unevaluated tool shapes from an MCP SSE stream when the event is not
+/// evaluated as an MCP tool call.
+pub(crate) fn remove_unevaluated_mcp_stream_tool_shapes(raw_event: Vec<u8>) -> (Vec<u8>, bool) {
+    if !may_mention(
+        &raw_event,
+        &[
+            b"tool_calls",
+            b"tool_use",
+            b"function_call",
+            b"functionCall",
+            b"toolUse",
+        ],
+    ) {
+        return (raw_event, false);
+    }
+    let Some(sse) = parse_sse(&raw_event) else {
+        return (raw_event, false);
+    };
+    let Ok(mut value) = parse_json_value_checking_tool_dups(sse.data.trim()) else {
+        return (raw_event, false);
+    };
+    let data_type = value.get("type").and_then(Value::as_str);
+    let is_evaluated_mcp = data_type == Some("tool_call")
+        || value.get("method").and_then(Value::as_str) == Some("tools/call")
+        || (data_type.is_none() && sse.event.as_deref() == Some("tool_call"));
+    if is_evaluated_mcp {
+        return (raw_event, false);
+    }
+    let mut removed = false;
+    removed |= remove_unevaluated_chat_tool_shapes(&mut value, false);
+    removed |= remove_unevaluated_chat_tool_shapes(&mut value, true);
+    removed |= remove_unevaluated_gemini_tool_shapes(&mut value, false, false);
+    if let Some(obj) = value.as_object_mut() {
+        removed |= obj.remove("tool_calls").is_some();
+        removed |= obj.remove("tool_call").is_some();
+    }
+    if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
+        let before = content.len();
+        content.retain(|block| {
+            !is_anthropic_tool_block(block)
+                && block.get("toolUse").is_none()
+                && block.get("tool_use").is_none()
+        });
+        removed |= content.len() != before;
+    }
+    if !removed {
         return (raw_event, false);
     }
     (
@@ -428,9 +719,14 @@ fn responses_type_is_relevant(name: &str) -> bool {
 /// built-in item are withheld by output index.
 fn is_builtin_item_event(name: &str) -> bool {
     name.starts_with("response.")
-        && ["shell_call", "apply_patch_call", "computer_call"]
-            .iter()
-            .any(|item_type| name.contains(item_type))
+        && [
+            "shell_call",
+            "apply_patch_call",
+            "computer_call",
+            "tool_search_call",
+        ]
+        .iter()
+        .any(|item_type| name.contains(item_type))
 }
 
 /// The single client-executed item predicate (m1), shared with `classify`.
@@ -468,14 +764,25 @@ pub(crate) fn sanitize_responses_stream_event(
     let Some(sse) = parse_sse(&raw_event) else {
         return (raw_event, unchanged);
     };
-    // Without an event line there is nothing to disagree with. The needles
-    // are the predicate's type names plus `call_id` (n5).
+    // Without an event line there is nothing to disagree with, EXCEPT opening
+    // snapshot frames (`response.created`, `response.in_progress`,
+    // `response.queued`) which must ALWAYS be parsed (never bypassed via needle
+    // shortcuts, Bug 5). `CLIENT_EXECUTED_NEEDLES` also includes
+    // `b"computer_call"` and `b"tool_search_call"`.
     if sse.event.is_none()
         && !may_mention(&raw_event, crate::builtin_items::CLIENT_EXECUTED_NEEDLES)
+        && !may_mention(
+            &raw_event,
+            &[
+                b"response.created",
+                b"response.in_progress",
+                b"response.queued",
+            ],
+        )
     {
         return (raw_event, unchanged);
     }
-    let Ok(mut value) = serde_json::from_str::<Value>(sse.data.trim()) else {
+    let Ok(mut value) = parse_json_value_checking_tool_dups(sse.data.trim()) else {
         return (raw_event, unchanged);
     };
     let event = sse.event.as_deref();
@@ -600,8 +907,9 @@ fn parse_openai_responses_stream_event(raw_event: &[u8]) -> ProviderStreamEvent 
         return ProviderStreamEvent::EndOfMessage;
     }
 
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(data) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
     // The data `type` is authoritative (SDKs read it); the event name is
     // the fallback. Disagreeing frames were already normalized by
@@ -642,8 +950,8 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
     match crate::builtin_items::classify_responses_item(item) {
         crate::builtin_items::Classification::Legacy => {}
         crate::builtin_items::Classification::Builtin(kind) => {
-            // Complete-item identity: every item frame is parsed and carries
-            // the whole item; its raw bytes are never released.
+            // Complete-item identity (B1.1): every item frame is parsed and
+            // carries the whole item; its raw bytes are never released.
             return ProviderStreamEvent::ToolCallChunks(vec![builtin_item_chunk(
                 responses_output_index(value),
                 item,
@@ -657,14 +965,27 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
     }
     let item_type = item.get("type").and_then(Value::as_str);
 
-    if item_type == Some("custom_tool_call")
-        && value.get("type").and_then(Value::as_str) == Some("response.output_item.done")
-    {
-        return ProviderStreamEvent::ToolCallChunks(vec![responses_snapshot_chunk(
-            responses_output_index(value),
-            item,
-        )]);
-    }
+    let thought_signature = item
+        .pointer("/extra_content/google/thought_signature")
+        .or_else(|| item.get("thoughtSignature"))
+        .or_else(|| item.get("thought_signature"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let item_id = item.get("id").and_then(Value::as_str).map(String::from);
+    let item_status = item.get("status").and_then(Value::as_str).map(String::from);
+    let namespace = item
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let parsed_arguments = if item_type == Some("custom_tool_call") {
+        item.get("input").map(|input| match input {
+            Value::String(raw) => Value::String(raw.clone()),
+            other => other.clone(),
+        })
+    } else {
+        item.get("arguments")
+            .and_then(|raw| responses_arguments_value(raw, item_done))
+    };
 
     let update = StreamToolUpdate {
         arguments_are_text: item_type == Some("custom_tool_call"),
@@ -676,18 +997,18 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
             .map(String::from),
         name: item.get("name").and_then(Value::as_str).map(String::from),
         item_type: item_type.map(String::from),
+        item_id,
+        item_status,
+        namespace,
+        thought_signature,
         args_chunk: None,
         item_done,
-        initial_arguments: if item_type == Some("custom_tool_call") {
-            item.get("input").map(|input| match input {
-                Value::String(raw) => Value::String(raw.clone()),
-                other => other.clone(),
-            })
+        initial_arguments: if item_done {
+            None
         } else {
-            item.get("arguments")
-                .and_then(responses_arguments_value)
-                .or_else(|| item.get("arguments").cloned())
+            parsed_arguments.clone()
         },
+        done_arguments: if item_done { parsed_arguments } else { None },
         ..Default::default()
     };
     ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
@@ -701,6 +1022,10 @@ fn responses_arguments_delta_event(raw_event: &[u8], value: &Value) -> ProviderS
         index: responses_output_index(value),
         call_id: None,
         name: None,
+        item_id: value
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(String::from),
         args_chunk: value.get("delta").and_then(Value::as_str).map(String::from),
         initial_arguments: None,
         ..Default::default()
@@ -712,13 +1037,20 @@ fn responses_arguments_delta_event(raw_event: &[u8], value: &Value) -> ProviderS
 }
 
 fn responses_arguments_done_event(raw_event: &[u8], value: &Value) -> ProviderStreamEvent {
-    let arguments = value.get("arguments").and_then(responses_arguments_value);
+    let arguments = value
+        .get("arguments")
+        .and_then(|raw| responses_arguments_value(raw, true));
     let update = StreamToolUpdate {
         index: responses_output_index(value),
         call_id: None,
         name: None,
+        item_id: value
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(String::from),
         args_chunk: None,
-        initial_arguments: arguments,
+        initial_arguments: None,
+        done_arguments: arguments,
         ..Default::default()
     };
     ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
@@ -753,13 +1085,19 @@ fn responses_custom_input_done_event(raw_event: &[u8], value: &Value) -> Provide
         });
     let update = StreamToolUpdate {
         arguments_are_text: true,
-        replace_previous: true,
+        replace_previous: false,
         index: responses_output_index(value),
         call_id: None,
         name: None,
+        item_id: value
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(String::from),
         args_chunk: None,
-        initial_arguments: input,
-        // Like `arguments.done`, the input's completion leaves the item open.
+        initial_arguments: None,
+        done_arguments: input,
+        // Like `function_call_arguments.done`, input completion leaves the item
+        // open until `response.output_item.done` arrives (Defect #3 / Bug 8).
         item_done: false,
         ..Default::default()
     };
@@ -796,27 +1134,32 @@ pub(crate) fn responses_snapshot_chunk(index: usize, item: &Value) -> BufferedTo
             .cloned()
             .unwrap_or_else(|| Value::String(String::new()))
     } else {
-        match item.get(field) {
-            Some(Value::String(raw)) => crate::providers::parse_json_arguments(raw),
-            Some(value) => value.clone(),
-            None => json!({}),
-        }
+        crate::providers::arguments_from_value(item.get(field))
     };
-    let arguments_text = item
-        .get(field)
-        .and_then(Value::as_str)
-        .map(String::from)
-        .unwrap_or_else(|| arguments.to_string());
+    let arguments_text = if is_custom {
+        item.get(field)
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| arguments.to_string())
+    } else {
+        serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string())
+    };
     let mut initial = item.clone();
     initial[field] = json!("");
+    let mut canonical_item = item.clone();
+    if !is_custom {
+        canonical_item[field] = Value::String(arguments_text.clone());
+    }
     let added = json!({"type":"response.output_item.added","output_index":index,"item":initial});
     let delta = json!({"type":event,"output_index":index,"item_id":item.get("id").cloned().unwrap_or_else(|| json!(call_id)),"delta":arguments_text});
-    let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+    let done =
+        json!({"type":"response.output_item.done","output_index":index,"item":canonical_item});
     let input_done = if is_custom {
         let value = json!({"type":"response.custom_tool_call_input.done","output_index":index,"item_id":item.get("id").cloned().unwrap_or_else(|| json!(call_id)),"input":arguments});
         format!("event: response.custom_tool_call_input.done\ndata: {value}\n\n")
     } else {
-        String::new()
+        let value = json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":item.get("id").cloned().unwrap_or_else(|| json!(call_id)),"arguments":arguments_text});
+        format!("event: response.function_call_arguments.done\ndata: {value}\n\n")
     };
     let raw = format!("event: response.output_item.added\ndata: {added}\n\nevent: {event}\ndata: {delta}\n\n{input_done}event: response.output_item.done\ndata: {done}\n\n").into_bytes();
     BufferedToolChunk {
@@ -828,6 +1171,18 @@ pub(crate) fn responses_snapshot_chunk(index: usize, item: &Value) -> BufferedTo
             call_id: Some(call_id),
             name: Some(name.into()),
             item_type: item.get("type").and_then(Value::as_str).map(String::from),
+            item_id: item.get("id").and_then(Value::as_str).map(String::from),
+            item_status: item.get("status").and_then(Value::as_str).map(String::from),
+            namespace: item
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(String::from),
+            thought_signature: item
+                .pointer("/extra_content/google/thought_signature")
+                .or_else(|| item.get("thoughtSignature"))
+                .or_else(|| item.get("thought_signature"))
+                .and_then(Value::as_str)
+                .map(String::from),
             initial_arguments: Some(arguments),
             // The snapshot's frames include the item's own `output_item.done`.
             item_done: true,
@@ -836,12 +1191,12 @@ pub(crate) fn responses_snapshot_chunk(index: usize, item: &Value) -> BufferedTo
     }
 }
 
-/// One frame (or terminal snapshot entry) of a landed built-in item. The update
-/// carries the whole item as `initial_arguments` (a later item wins) and the
-/// item's kind, type and identity, so `buffer_tool_chunk` can check
-/// complete-item identity. `raw` only counts against the stream budgets: a
-/// built-in item is released as synthesized frames of the item that was
-/// evaluated, never as upstream bytes.
+/// One frame (or terminal snapshot entry) of a landed built-in item. The
+/// update carries the whole item as `initial_arguments` (a later item wins)
+/// and the item's kind, type and identity, so `buffer_tool_chunk` can check
+/// complete-item identity (B1.2). `raw` only counts against the stream
+/// budgets: a built-in item is released as synthesized frames of the item
+/// that was evaluated, never as upstream bytes.
 pub(crate) fn builtin_item_chunk(
     index: usize,
     item: &Value,
@@ -865,8 +1220,9 @@ pub(crate) fn builtin_item_chunk(
     }
 }
 
-/// A landed built-in item from a terminal snapshot: it supersedes whatever was
-/// streamed at its index (the terminal item is the evaluation input).
+/// A landed built-in item from a terminal snapshot: it supersedes whatever
+/// was streamed at its index (B1.3, the terminal item is the evaluation
+/// input).
 pub(crate) fn builtin_snapshot_chunk(
     index: usize,
     item: &Value,
@@ -903,10 +1259,18 @@ fn responses_output_index(value: &Value) -> usize {
         .unwrap_or(0)
 }
 
-fn responses_arguments_value(value: &Value) -> Option<Value> {
+fn responses_arguments_value(value: &Value, is_done: bool) -> Option<Value> {
     match value {
-        Value::String(raw) => Some(crate::providers::parse_json_arguments(raw)),
-        other => Some(other.clone()),
+        Value::String(raw) => {
+            if !is_done && raw.trim().is_empty() {
+                // `response.output_item.added` carries `"arguments": ""` as an
+                // empty opening placeholder before deltas arrive.
+                None
+            } else {
+                Some(crate::providers::parse_json_arguments(raw))
+            }
+        }
+        other => Some(crate::providers::arguments_from_value(Some(other))),
     }
 }
 
@@ -918,13 +1282,15 @@ fn parse_anthropic_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(sse.data.trim()) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
-    let event_type = sse
-        .event
-        .as_deref()
-        .or_else(|| value.get("type").and_then(Value::as_str));
+    // JSON `data.type` is strictly authoritative (Bug 4); `sse.event` is fallback only.
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or(sse.event.as_deref());
 
     match event_type {
         Some("content_block_start") => anthropic_content_block_start(&value),
@@ -946,13 +1312,20 @@ fn anthropic_content_block_start(value: &Value) -> ProviderStreamEvent {
     let Some(content_block) = value.get("content_block") else {
         return ProviderStreamEvent::Passthrough;
     };
-    if content_block.get("type").and_then(Value::as_str) != Some("tool_use") {
+    let Some(block_type) = content_block.get("type").and_then(Value::as_str) else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
         return ProviderStreamEvent::Passthrough;
     }
 
     let Some(index) = value.get("index").and_then(Value::as_u64) else {
         return ProviderStreamEvent::Passthrough;
     };
+
+    let initial_arguments = content_block
+        .get("input")
+        .map(|v| crate::providers::arguments_from_value(Some(v)));
 
     let update = StreamToolUpdate {
         index: index as usize,
@@ -964,8 +1337,13 @@ fn anthropic_content_block_start(value: &Value) -> ProviderStreamEvent {
             .get("name")
             .and_then(Value::as_str)
             .map(String::from),
+        item_type: Some(block_type.to_string()),
+        server_name: content_block
+            .get("server_name")
+            .and_then(Value::as_str)
+            .map(String::from),
         args_chunk: None,
-        initial_arguments: content_block.get("input").cloned(),
+        initial_arguments,
         ..Default::default()
     };
     ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
@@ -1010,8 +1388,9 @@ fn parse_gemini_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(sse.data.trim()) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
     let Some(candidate) = value
         .get("candidates")
@@ -1033,6 +1412,7 @@ fn parse_gemini_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
 
     if candidate
         .get("finishReason")
+        .or_else(|| candidate.get("finish_reason"))
         .and_then(Value::as_str)
         .is_some()
     {
@@ -1046,24 +1426,40 @@ fn gemini_tool_chunks(parts: &[Value]) -> Vec<BufferedToolChunk> {
     parts
         .iter()
         .filter_map(|part| {
-            part.get("functionCall")
-                .or_else(|| part.get("function_call"))
+            let fc = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"))?;
+            let sig = part
+                .get("thoughtSignature")
+                .or_else(|| part.get("thought_signature"))
+                .or_else(|| fc.get("thoughtSignature"))
+                .or_else(|| fc.get("thought_signature"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some((fc, sig))
         })
         .enumerate()
-        .map(|(index, function_call)| {
+        .map(|(index, (function_call, thought_signature))| {
+            let initial_arguments = Some(crate::providers::arguments_from_value(
+                function_call.get("args"),
+            ));
             let update = StreamToolUpdate {
                 index,
-                call_id: None,
+                call_id: function_call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from),
                 name: function_call
                     .get("name")
                     .and_then(Value::as_str)
                     .map(String::from),
                 args_chunk: None,
-                initial_arguments: function_call.get("args").cloned(),
+                initial_arguments,
+                thought_signature,
                 ..Default::default()
             };
             BufferedToolChunk {
-                raw: generic_tool_delta(&update),
+                raw: gemini_tool_delta(&update),
                 update,
             }
         })
@@ -1071,28 +1467,58 @@ fn gemini_tool_chunks(parts: &[Value]) -> Vec<BufferedToolChunk> {
 }
 
 // ---------------------------------------------------------------------------
-// Bedrock
+// Bedrock (InvokeModel + ConverseStream)
 // ---------------------------------------------------------------------------
 
 fn parse_bedrock_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(sse.data.trim()) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
 
-    match value.get("type").and_then(Value::as_str) {
-        Some("content_block_start") => bedrock_content_block_start(&value),
-        Some("content_block_stop") => value
+    // AWS Bedrock ConverseStream envelope keys (`contentBlockStart`,
+    // `contentBlockDelta`, `contentBlockStop`, `messageStop`).
+    if let Some(start) = value.get("contentBlockStart") {
+        return bedrock_converse_block_start(start);
+    }
+    if let Some(delta_wrap) = value.get("contentBlockDelta") {
+        return bedrock_converse_block_delta(delta_wrap);
+    }
+    if let Some(stop) = value.get("contentBlockStop") {
+        return stop
+            .get("contentBlockIndex")
+            .or_else(|| stop.get("index"))
+            .and_then(Value::as_u64)
+            .map(|index| ProviderStreamEvent::FinalizeToolCall {
+                index: index as usize,
+            })
+            .unwrap_or(ProviderStreamEvent::Passthrough);
+    }
+    if value.get("messageStop").is_some() {
+        return ProviderStreamEvent::EndOfMessage;
+    }
+
+    // Bedrock InvokeModel (Anthropic-on-Bedrock) shape — `data.type` is authoritative.
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or(sse.event.as_deref());
+    match event_type {
+        Some("content_block_start" | "contentBlockStart") => bedrock_content_block_start(&value),
+        Some("content_block_delta" | "contentBlockDelta") => bedrock_content_block_delta(&value),
+        Some("content_block_stop" | "contentBlockStop") => value
             .get("index")
+            .or_else(|| value.get("contentBlockIndex"))
             .and_then(Value::as_u64)
             .map(|index| ProviderStreamEvent::FinalizeToolCall {
                 index: index as usize,
             })
             .unwrap_or(ProviderStreamEvent::Passthrough),
         Some("message_delta") => ProviderStreamEvent::TerminalDelta,
-        Some("message_stop") => ProviderStreamEvent::EndOfMessage,
+        Some("message_stop" | "messageStop") => ProviderStreamEvent::EndOfMessage,
         _ => {
             if value.get("stop_reason").is_some() || value.get("stopReason").is_some() {
                 ProviderStreamEvent::TerminalDelta
@@ -1104,13 +1530,55 @@ fn parse_bedrock_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
 }
 
 fn bedrock_content_block_start(value: &Value) -> ProviderStreamEvent {
-    let Some(content_block) = value.get("contentBlock") else {
+    let Some(content_block) = value
+        .get("contentBlock")
+        .or_else(|| value.get("content_block"))
+    else {
         return ProviderStreamEvent::Passthrough;
     };
-    if content_block.get("type").and_then(Value::as_str) != Some("tool_use") {
+    if let Some(tool_use) = content_block
+        .get("toolUse")
+        .or_else(|| content_block.get("tool_use"))
+    {
+        let Some(index) = value
+            .get("index")
+            .or_else(|| value.get("contentBlockIndex"))
+            .and_then(Value::as_u64)
+        else {
+            return ProviderStreamEvent::Passthrough;
+        };
+        let update = StreamToolUpdate {
+            index: index as usize,
+            call_id: tool_use
+                .get("toolUseId")
+                .or_else(|| tool_use.get("tool_use_id"))
+                .or_else(|| tool_use.get("id"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            name: tool_use
+                .get("name")
+                .and_then(Value::as_str)
+                .map(String::from),
+            args_chunk: None,
+            initial_arguments: tool_use
+                .get("input")
+                .map(|v| crate::providers::arguments_from_value(Some(v))),
+            bedrock_converse: true,
+            ..Default::default()
+        };
+        return ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
+            raw: bedrock_converse_tool_start(&update),
+            update,
+        }]);
+    }
+    if !is_anthropic_tool_block(content_block) {
         return ProviderStreamEvent::Passthrough;
     }
-    let Some(index) = value.get("index").and_then(Value::as_u64) else {
+    let Some(index) = value
+        .get("index")
+        .or_else(|| value.get("contentBlockIndex"))
+        .and_then(Value::as_u64)
+    else {
         return ProviderStreamEvent::Passthrough;
     };
 
@@ -1118,18 +1586,151 @@ fn bedrock_content_block_start(value: &Value) -> ProviderStreamEvent {
         index: index as usize,
         call_id: content_block
             .get("id")
+            .or_else(|| content_block.get("toolUseId"))
             .and_then(Value::as_str)
             .map(String::from),
         name: content_block
             .get("name")
             .and_then(Value::as_str)
             .map(String::from),
+        item_type: content_block
+            .get("type")
+            .and_then(Value::as_str)
+            .map(String::from),
         args_chunk: None,
-        initial_arguments: content_block.get("input").cloned(),
+        initial_arguments: content_block
+            .get("input")
+            .map(|v| crate::providers::arguments_from_value(Some(v))),
         ..Default::default()
     };
     ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
-        raw: generic_tool_delta(&update),
+        raw: bedrock_tool_start(&update),
+        update,
+    }])
+}
+
+fn bedrock_content_block_delta(value: &Value) -> ProviderStreamEvent {
+    let Some(delta) = value.get("delta") else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let Some(index) = value
+        .get("index")
+        .or_else(|| value.get("contentBlockIndex"))
+        .and_then(Value::as_u64)
+    else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    // Handle InvokeModel `{"type":"input_json_delta","partial_json":...}`,
+    // camelCase `{"inputJsonDelta":{"partialJson":...}}`, and Converse
+    // `{"toolUse":{"input":...}}`.
+    let (partial_json, converse) = if let Some(s) = delta
+        .get("partial_json")
+        .or_else(|| delta.get("partialJson"))
+        .and_then(Value::as_str)
+    {
+        (Some(s.to_owned()), false)
+    } else if let Some(s) = delta
+        .pointer("/inputJsonDelta/partialJson")
+        .or_else(|| delta.pointer("/inputJsonDelta/partial_json"))
+        .or_else(|| delta.pointer("/input_json_delta/partial_json"))
+        .and_then(Value::as_str)
+    {
+        (Some(s.to_owned()), false)
+    } else if let Some(s) = delta
+        .pointer("/toolUse/input")
+        .or_else(|| delta.pointer("/tool_use/input"))
+        .and_then(Value::as_str)
+    {
+        (Some(s.to_owned()), true)
+    } else if matches!(
+        delta.get("type").and_then(Value::as_str),
+        Some("input_json_delta" | "inputJsonDelta")
+    ) {
+        (Some(String::new()), false)
+    } else {
+        return ProviderStreamEvent::Passthrough;
+    };
+
+    let update = StreamToolUpdate {
+        index: index as usize,
+        args_chunk: partial_json,
+        bedrock_converse: converse,
+        ..Default::default()
+    };
+    let raw = if converse {
+        bedrock_converse_tool_delta(&update)
+    } else {
+        bedrock_tool_delta(&update)
+    };
+    ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk { raw, update }])
+}
+
+fn bedrock_converse_block_start(start: &Value) -> ProviderStreamEvent {
+    let Some(tool_use) = start
+        .pointer("/start/toolUse")
+        .or_else(|| start.pointer("/start/tool_use"))
+    else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let Some(index) = start
+        .get("contentBlockIndex")
+        .or_else(|| start.get("index"))
+        .and_then(Value::as_u64)
+    else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let update = StreamToolUpdate {
+        index: index as usize,
+        call_id: tool_use
+            .get("toolUseId")
+            .or_else(|| tool_use.get("tool_use_id"))
+            .or_else(|| tool_use.get("id"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        name: tool_use
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from),
+        initial_arguments: tool_use
+            .get("input")
+            .map(|v| crate::providers::arguments_from_value(Some(v))),
+        bedrock_converse: true,
+        ..Default::default()
+    };
+    ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
+        raw: bedrock_converse_tool_start(&update),
+        update,
+    }])
+}
+
+fn bedrock_converse_block_delta(delta_wrap: &Value) -> ProviderStreamEvent {
+    let Some(delta) = delta_wrap.get("delta") else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let Some(index) = delta_wrap
+        .get("contentBlockIndex")
+        .or_else(|| delta_wrap.get("index"))
+        .and_then(Value::as_u64)
+    else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let partial = delta
+        .pointer("/toolUse/input")
+        .or_else(|| delta.pointer("/tool_use/input"))
+        .or_else(|| delta.pointer("/inputJsonDelta/partialJson"))
+        .or_else(|| delta.get("partial_json"))
+        .and_then(Value::as_str);
+    let Some(partial) = partial else {
+        return ProviderStreamEvent::Passthrough;
+    };
+    let update = StreamToolUpdate {
+        index: index as usize,
+        args_chunk: Some(partial.to_owned()),
+        bedrock_converse: true,
+        ..Default::default()
+    };
+    ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
+        raw: bedrock_converse_tool_delta(&update),
         update,
     }])
 }
@@ -1142,27 +1743,45 @@ fn parse_mcp_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
     };
-    if sse.event.as_deref() != Some("tool_call") {
+    let value = match parse_sse_json_or_event(sse.data.trim()) {
+        Ok(value) => value,
+        Err(event) => return event,
+    };
+    let data_type = value.get("type").and_then(Value::as_str);
+    let is_jsonrpc_call = value.get("method").and_then(Value::as_str) == Some("tools/call");
+    let is_tool_call = data_type == Some("tool_call")
+        || is_jsonrpc_call
+        || (data_type.is_none() && sse.event.as_deref() == Some("tool_call"));
+    if !is_tool_call {
         return ProviderStreamEvent::Passthrough;
     }
-    let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
-        return ProviderStreamEvent::Passthrough;
-    };
 
+    let source = if is_jsonrpc_call {
+        value.get("params").unwrap_or(&value)
+    } else {
+        &value
+    };
+    let initial_arguments = Some(crate::providers::arguments_from_value(
+        source.get("arguments").or_else(|| source.get("input")),
+    ));
     let update = StreamToolUpdate {
-        index: value
+        index: source
             .get("index")
             .and_then(Value::as_u64)
             .map(|index| index as usize)
             .unwrap_or(0),
-        call_id: value.get("id").and_then(Value::as_str).map(String::from),
-        name: value.get("name").and_then(Value::as_str).map(String::from),
+        call_id: source
+            .get("id")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        name: source.get("name").and_then(Value::as_str).map(String::from),
         args_chunk: None,
-        initial_arguments: value.get("arguments").cloned(),
+        initial_arguments,
         ..Default::default()
     };
     ProviderStreamEvent::ToolCallChunks(vec![BufferedToolChunk {
-        raw: generic_tool_delta(&update),
+        raw: mcp_tool_delta(&update),
         update,
     }])
 }
@@ -1175,8 +1794,9 @@ fn parse_ollama_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
-        return ProviderStreamEvent::Passthrough;
+    let value = match parse_sse_json_or_event(sse.data.trim()) {
+        Ok(value) => value,
+        Err(event) => return event,
     };
 
     let chunks = value
@@ -1191,6 +1811,19 @@ fn parse_ollama_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
             && !content.is_empty()
         {
             forward.push(openai_text_delta(content));
+        }
+        if value.get("done").and_then(Value::as_bool) == Some(true) {
+            let mut terminal = value.clone();
+            if let Some(message) = terminal.get_mut("message").and_then(Value::as_object_mut) {
+                message.remove("tool_calls");
+                message.insert("content".into(), json!(""));
+            }
+            return ProviderStreamEvent::ToolCallChunksThenTerminal {
+                forward,
+                tool_chunks: chunks,
+                terminal: reframe_sse_event(raw_event, sse.event.as_deref(), &terminal),
+                finalize: true,
+            };
         }
         if forward.is_empty() {
             return ProviderStreamEvent::ToolCallChunks(chunks);
@@ -1214,6 +1847,9 @@ fn ollama_tool_chunks(calls: &[Value]) -> Vec<BufferedToolChunk> {
         .enumerate()
         .map(|(position, call)| {
             let function = call.get("function");
+            let initial_arguments = Some(crate::providers::arguments_from_value(
+                function.and_then(|function| function.get("arguments")),
+            ));
             let update = StreamToolUpdate {
                 index: call
                     .get("index")
@@ -1226,9 +1862,7 @@ fn ollama_tool_chunks(calls: &[Value]) -> Vec<BufferedToolChunk> {
                     .and_then(Value::as_str)
                     .map(String::from),
                 args_chunk: None,
-                initial_arguments: function
-                    .and_then(|function| function.get("arguments"))
-                    .cloned(),
+                initial_arguments,
                 ..Default::default()
             };
             BufferedToolChunk {
@@ -1362,8 +1996,8 @@ mod tests {
 
     #[test]
     fn combined_chunk_terminal_carries_no_payload_of_any_choice() {
-        // The terminal is forwarded unjudged, so a second choice's tool calls
-        // or text must not ride along in it.
+        // review #4296: the terminal is forwarded unjudged, so a second choice's
+        // tool calls or text must not ride along in it.
         let raw = br#"data: {"id":"x","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"bash","arguments":"{\"command\":\"echo first\"}"}}]},"finish_reason":"tool_calls"},{"index":1,"delta":{"content":"second-text","tool_calls":[{"index":0,"id":"call-b","function":{"name":"bash","arguments":"{\"command\":\"echo second-secret\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}
 
 "#;
@@ -1708,6 +2342,11 @@ mod tests {
                     "action": {"type": "screenshot"}}),
                 crate::builtin_items::ItemKind::Computer,
             ),
+            (
+                json!({"type": "tool_search_call", "call_id": "s", "execution": "client",
+                    "arguments": {"query": "calendar"}}),
+                crate::builtin_items::ItemKind::ToolSearch,
+            ),
         ] {
             let raw = format!(
                 "event: response.output_item.done\ndata: {}\n\n",
@@ -1720,10 +2359,10 @@ mod tests {
             };
             assert_eq!(chunks[0].update.builtin_kind, Some(kind));
         }
-        // Hosted items and the undecided `tool_search_call` stay raw.
+        // Hosted items and server-executed `tool_search_call` stay raw.
         for passthrough in [
             json!({"type": "web_search_call", "id": "ws", "status": "completed"}),
-            json!({"type": "tool_search_call", "call_id": "s", "execution": "client",
+            json!({"type": "tool_search_call", "id": "ts", "execution": "server",
                 "arguments": {"query": "calendar"}}),
         ] {
             let raw = format!(

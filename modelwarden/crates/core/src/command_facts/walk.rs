@@ -23,8 +23,9 @@ use std::sync::Arc;
 use crate::command_ast::{RedirectionKind, Span};
 use crate::command_facts::derived::{self, Collector};
 use crate::command_facts::model::{
-    CdBase, CompoundKind, DerivedFacts, ExecContext, Execution, Gap, GapKind, LocalStart,
-    PriorWriterDetail, PriorWriterMatch, ProgramName, ScriptRun, UnplacedRunCause, WrapperHop,
+    CdBase, CompoundKind, DerivedFacts, ExecContext, Execution, Gap, GapKind,
+    InterpreterSourceOrigin, InterpreterSourceText, LocalStart, PriorWriterDetail,
+    PriorWriterMatch, ProgramName, ScriptRun, StdinScriptText, UnplacedRunCause, WrapperHop,
 };
 use crate::command_facts::syntax::{
     self, Budget, FactsCommand, FactsCompound, FactsExpansionKind, FactsList, FactsListOp,
@@ -45,6 +46,10 @@ pub(crate) struct Walked {
     pub only_cd_targets: Option<Vec<String>>,
     /// See [`super::model::CommandFacts::dynamic_program_bases`].
     pub dynamic_program_bases: Vec<(usize, CdBase)>,
+    /// See [`super::model::CommandFacts::stdin_scripts`].
+    pub stdin_scripts: Vec<StdinScriptText>,
+    /// See [`super::model::CommandFacts::interpreter_sources`].
+    pub interpreter_sources: Vec<InterpreterSourceText>,
     pub work_units: u64,
 }
 
@@ -79,6 +84,7 @@ pub(crate) fn walk(text: &str) -> Walked {
         path_vars: Some(std::collections::HashMap::new()),
         leading_assignments: true,
         list_depth: 0,
+        background_lists: 0,
         continuations: 0,
         home_unknown: false,
         defined_functions: std::collections::HashSet::new(),
@@ -86,6 +92,8 @@ pub(crate) fn walk(text: &str) -> Walked {
         alias_names: std::collections::HashSet::new(),
         function_body_starts: Vec::new(),
         dynamic_program_bases: Vec::new(),
+        stdin_scripts: Vec::new(),
+        interpreter_sources: Vec::new(),
     };
     walker.walk_text(text, &[ExecContext::TopLevel], None);
     let only_cd_targets =
@@ -107,7 +115,7 @@ pub(crate) fn walk(text: &str) -> Walked {
             }
         }
     }
-    // Round 3: a file a function body runs may run where the
+    // Round 3 (review #20352): a file a function body runs may run where the
     // function is called. By the same rule, that is the starting folder when
     // nothing in the command can move it. Otherwise only an absolute file is
     // kept (its folder does not matter).
@@ -133,6 +141,8 @@ pub(crate) fn walk(text: &str) -> Walked {
         derived: walker.derived.finish(),
         only_cd_targets,
         dynamic_program_bases: walker.dynamic_program_bases,
+        stdin_scripts: walker.stdin_scripts,
+        interpreter_sources: walker.interpreter_sources,
         work_units: walker.budget.work_units(),
     }
 }
@@ -161,7 +171,7 @@ struct Walker {
     /// [`inert_program`]s), so none could have removed, renamed or created
     /// a file. Never restored: once false, it stays false.
     inert_so_far: bool,
-    /// judge-cd-after-and-placement: every part
+    /// judge-cd-after-and-placement (review #24177, r3 #24207): every part
     /// walked so far is an inert probe or a content-free writer (`mkdir`,
     /// `rmdir`, `rm`: they create empty folders or remove, never write a
     /// file's content or a link), with no write redirection. So none could
@@ -169,27 +179,27 @@ struct Walker {
     /// `cd` after `&&` proves its folder only while this holds. Never
     /// restored: once false, it stays false.
     content_safe_so_far: bool,
-    /// Stale-content label: the
+    /// Stale-content label (review #24194, review #24226, review #24462): the
     /// sanitized name of the first non-content-safe command or output
     /// redirection walked so far (`Some` whenever `content_safe_so_far` is
     /// false). Never contains raw untrusted command text.
     first_content_writer: Option<String>,
     /// `first_content_writer` captured at entry to the current top-level
-    /// command's `emit`, before its own wrapper hops or program word run,
+    /// command's `emit()`, before its own wrapper hops or program word run,
     /// so a script does not label itself as a prior writer.
     writer_before_command: Option<String>,
-    /// tracks
+    /// review #24215 / #24330 note 1 + review #24497 (1) + review #24491: tracks
     /// prior `rm`/`rmdir`/`unlink` operands so a bare POSIX shell script name
     /// (`!contains('/')`) stays unplaced only when a prior removal could name
     /// or recursively remove it (same basename, glob, non-literal word,
     /// argument-command removal, or recursive removal of its folder/ancestor).
     removals: RemovalTracker,
-    /// Option A1: position-aware tracker of files and
+    /// Option A1 (review #25321 item 1): position-aware tracker of files and
     /// extraction folders written earlier in the command (`>`, `tee`, `cp`,
     /// `mv`, `curl -o`, `wget -O`, `tar -x`, `unzip`, `sed -i`, `perl -i`,
     /// `git checkout -- <file>`, `git restore <file>`).
     prior_writes: PriorWriteTracker,
-    /// Round 2: `inert_so_far` as it stood right after the
+    /// Round 2 (review #15034): `inert_so_far` as it stood right after the
     /// last literal `cd` the walker read, and cleared since by any part that
     /// is not inert and may run in this shell (a builtin, a keyword or a
     /// program word that is not literal: `jobs -x cd`, `command cd`, `exec`,
@@ -213,12 +223,12 @@ struct Walker {
     /// file that may run and the folder state before it, so the stray `done`
     /// closing it does what D-10 does for a parsed loop.
     flat_bodies: Vec<(usize, usize, Option<String>, Option<String>)>,
-    /// how many enclosing wrapper hops start their child in
+    /// review #15050: how many enclosing wrapper hops start their child in
     /// another folder or root (`env -C`, `sudo -D`/`-i`, `su -`, `chroot`,
     /// ...). Under one, an execution's folder is unknown and no executed
     /// file is recorded, for the starting folder too.
     foreign_folder: u32,
-    /// how many of those hops may also change the child's root
+    /// review #24654: how many of those hops may also change the child's root
     /// or mount view (`chroot`, `nsenter`, `sudo -R`, `unshare -R`/`-m`, a
     /// systemd root). Under one, an absolute path may name another file.
     foreign_root: u32,
@@ -230,7 +240,7 @@ struct Walker {
     /// literal absolute operand may move the folder. A subset of what sets
     /// `folder_may_move`; never cleared.
     moved_otherwise: bool,
-    /// something may have changed what `cd` does
+    /// review #14629 (1), (2): something may have changed what `cd` does
     /// (`set -r`, `functions[cd]=…`, `BASH_ALIASES[cd]=…`), so no later
     /// literal `cd X &&` proves its folder. Never cleared.
     cd_redefined: bool,
@@ -238,7 +248,7 @@ struct Walker {
     /// operand, in walk order.
     literal_cd_targets: Vec<String>,
     local_files_allowed: bool,
-    /// Option A1: when an `env PATH=…` or shell `PATH=`
+    /// Option A1 (review #25321 item 4): when an `env PATH=…` or shell `PATH=`
     /// assignment placed an untrusted/workspace/relative entry before the first
     /// safe system interpreter folder, holds that offending entry.
     unsafe_path_entry: Option<String>,
@@ -250,13 +260,17 @@ struct Walker {
     leading_assignments: bool,
     /// Depth of nested lists within the current text (1 = the outermost).
     list_depth: usize,
+    /// How many of the and-or lists being walked end with `&`: each runs in
+    /// a child shell, so an exit trap set there runs when that child ends,
+    /// before what follows it (measured: bash 5.3, bash 3.2, dash, zsh).
+    background_lists: u32,
     /// Depth of `find -exec` and `env -S` continuations being emitted.
     continuations: usize,
     /// Round 3 (C1): a command walked so far may have set `HOME` (an
     /// assignment, a builtin naming it, `eval`/`source`), so a `~/` word no
     /// longer names the user's home folder.
     home_unknown: bool,
-    /// the names the walked texts define as functions,
+    /// review #16318, fix F: the names the walked texts define as functions,
     /// at any depth, each text's before it is walked (the root's before
     /// anything). A program word with one of them runs that function in
     /// this shell, and the walker reads no call.
@@ -266,12 +280,16 @@ struct Walker {
     /// Fix F, review 6: the names in `defined_functions` an `alias` gave;
     /// their value is never walked.
     alias_names: std::collections::HashSet<String>,
-    /// Round 3: the files function bodies run, each as the
+    /// Round 3 (review #20352): the files function bodies run, each as the
     /// body spells it. Kept apart until the walk shows whether anything can
     /// move the folder, then added to the may-run starts.
     function_body_starts: Vec<LocalStart>,
     /// See [`super::model::CommandFacts::dynamic_program_bases`].
     dynamic_program_bases: Vec<(usize, CdBase)>,
+    /// See [`super::model::CommandFacts::stdin_scripts`].
+    stdin_scripts: Vec<StdinScriptText>,
+    /// See [`super::model::CommandFacts::interpreter_sources`].
+    interpreter_sources: Vec<InterpreterSourceText>,
 }
 
 /// The text a parse came from. Spans are relative to it.
@@ -374,7 +392,7 @@ impl Walker {
         // the command can be in is the starting one (W-02 compares with it).
         // Whether the proved folder in force was entered from there.
         let mut proved_from_start = false;
-        // D-10: the state the current and-or list
+        // D-10 (Coordinator #13125): the state the current and-or list
         // started in. A list ended by `&` runs in a child; the parent keeps it
         // (landing-2 review L5: with the flag that describes its folder).
         let mut list_start = (
@@ -384,7 +402,7 @@ impl Walker {
             proved_from_start,
             self.inert_at_last_cd,
         );
-        // D-10: in the failure arm of `cd X || …` (it
+        // D-10 (Coordinator #13125): in the failure arm of `cd X || …` (it
         // runs only when that `cd` failed): the state once the arm ends,
         // and the state the arm started in.
         type CwdState = (Option<String>, Option<String>);
@@ -432,7 +450,19 @@ impl Walker {
             // only if the part before it succeeded (or failed).
             let gated = matches!(op_before, Some(FactsListOp::And | FactsListOp::Or));
             self.cd_gated += u32::from(gated);
+            // The and-or list holding this pipeline ends at the first `;`,
+            // newline or `&` after it; `&` runs all of it in a child shell.
+            let backgrounded = list
+                .operators
+                .get(index..)
+                .unwrap_or_default()
+                .iter()
+                .chain(list.trailing_operator.as_ref())
+                .find(|op| matches!(op, FactsListOp::Sequence | FactsListOp::Background))
+                == Some(&FactsListOp::Background);
+            self.background_lists += u32::from(backgrounded);
             self.walk_pipeline(pipeline, source, context);
+            self.background_lists -= u32::from(backgrounded);
             self.cd_gated -= u32::from(gated);
             // Only an unconditional literal cd whose success gates the next
             // command proves a new cwd. Sequential/conditional failures do not.
@@ -449,13 +479,13 @@ impl Walker {
                         list.operators.get(index - 1),
                         Some(FactsListOp::Sequence | FactsListOp::Background)
                     )
-                    // judge-cd-after-and-placement:
+                    // judge-cd-after-and-placement (review #24177, #24188):
                     // `P && cd D && b` runs `b` only if the `cd` ran and
                     // succeeded, and a content-safe `P` put nothing on its
                     // path. A `||` before the `cd` may skip it, so never.
                     // From the starting folder only: a second `cd` would join
-                    // two folders (`cd./link && cd..`), which the rule
-                    // never proves.
+                    // two folders (`cd ./link && cd ..`), which the rule
+                    // never proves (Coordinator #13125).
                     || (list.operators.get(index - 1) == Some(&FactsListOp::And)
                         && before.as_deref() == Some("")
                         && self.content_safe_so_far))
@@ -559,7 +589,7 @@ impl Walker {
             let local_files_allowed = self.local_files_allowed;
             let unsafe_path_entry = self.unsafe_path_entry.clone();
             self.walk_command(command, producer, consumed[index], source, &context, &scope);
-            // zsh runs a pipeline's last stage in this shell
+            // review #14629 (4): zsh runs a pipeline's last stage in this shell
             // (`true | cd /y` moves it), bash in a subshell. A last stage
             // that moves this shell's folder leaves it unknown either way.
             // Every such mover clears the known folder; a `cd` inside a
@@ -608,6 +638,10 @@ impl Walker {
     ) {
         match command {
             FactsCommand::Compound(compound) => {
+                self.derived.note_compound();
+                if !compound.assignments.is_empty() {
+                    self.derived.note_assigns();
+                }
                 let inner = with(
                     context,
                     Some(match compound.shape {
@@ -633,8 +667,13 @@ impl Walker {
                         self.redefine_cd();
                     }
                 }
-                for word in &compound.words {
-                    self.walk_word(word, source, &inner);
+                for (position, word) in compound.words.iter().enumerate() {
+                    // Arithmetic text: an arithmetic command's word, and an
+                    // arithmetic `for ((…))`'s first (a word loop's name there
+                    // never holds a group).
+                    let arithmetic = compound.shape == CompoundKind::Arith
+                        || (compound.shape == CompoundKind::For && position == 0);
+                    self.walk_word_globbed(word, source, &inner, false, !arithmetic);
                 }
                 let cwd = self.cwd.clone();
                 let local_cwd = self.local_cwd.clone();
@@ -682,7 +721,7 @@ impl Walker {
                     for (_, execution) in &mut self.executions[first_execution..] {
                         execution.cd_base = CdBase::Unknown;
                     }
-                    // Round 3): so does a file that may run.
+                    // Round 3 (review #15747 (3)): so does a file that may run.
                     self.derived.may_run_bases_unknown_from(first_may_run);
                 }
                 self.assumed_cwd = match compound.shape {
@@ -770,6 +809,9 @@ impl Walker {
         scope: &Arc<str>,
     ) {
         let own_heredoc_script = reads_own_heredoc(simple);
+        if !simple.assignments.is_empty() {
+            self.derived.note_assigns();
+        }
         for assignment in &simple.assignments {
             self.walk_word_in(&assignment.value, source, context, assignment.array);
             if changes_program_authority(&assignment.name) {
@@ -783,7 +825,7 @@ impl Walker {
                     }
                 }
             }
-            // `functions[cd]=…`, `BASH_ALIASES[cd]=…`,
+            // review #14629 (2): `functions[cd]=…`, `BASH_ALIASES[cd]=…`,
             // `POSIXLY_CORRECT=1` and the like change what `cd` runs.
             if changes_shell_commands(&assignment.name) {
                 self.redefine_cd();
@@ -798,7 +840,7 @@ impl Walker {
                 context,
             );
             // The shell opens a simple command's redirections before executing
-            // its program: self-writes (`bash run.sh > run.sh` /
+            // its program (review #25393): self-writes (`bash run.sh > run.sh` /
             // `>> run.sh`) stay unplaced, while redirections to other paths
             // (`bash run.sh > run.log`) never match `run.sh`.
             if may_write_a_file(redirection) {
@@ -832,6 +874,9 @@ impl Walker {
         let Some(program) = &simple.program else {
             return;
         };
+        if appends_or_subscripts(&program.value) || appends_or_subscripts(&program.raw) {
+            self.derived.note_assigns();
+        }
         if literal(program) && role_mutator(&program.value, simple.args.iter()) {
             self.local_files_allowed = false;
             let active = self.active_dir().map(str::to_string);
@@ -843,9 +888,13 @@ impl Walker {
                 }
             }
         }
-        if program.raw == "[[" {
+        if program.expansions.is_empty()
+            && !super::syntax::raw_has_quotes_or_escapes(&program.raw)
+            && program.value == "[["
+        {
             // The strict reading of `[[ … ]]` without operators: a test, not
             // a program. Its operands are data.
+            self.derived.note_compound();
             let test = with(context, Some(ExecContext::CompoundBody(CompoundKind::Test)));
             for word in &simple.args {
                 self.walk_word(word, source, &test);
@@ -863,7 +912,7 @@ impl Walker {
         let resolved: Vec<Option<String>> = words
             .iter()
             .enumerate()
-            // Round 2: only where the command's own shell
+            // Round 2 (review #15048): only where the command's own shell
             // expands the word; a child shell given a script does not see an
             // unexported variable.
             .map(|(at, word)| {
@@ -872,14 +921,32 @@ impl Walker {
                     .flatten()
             })
             .collect();
-        let mut word_views = views(&words);
-        for (view, path) in word_views.iter_mut().zip(&resolved) {
-            if let Some(path) = path {
-                view.value = path;
-                view.literal = true;
+        let resolve = |words: &[&FactsWord]| {
+            let mut word_views = views(words);
+            for (view, path) in word_views.iter_mut().zip(&resolved) {
+                if let Some(path) = path {
+                    view.value = path;
+                    view.literal = true;
+                }
             }
-        }
-        let resolution = self.resolve_programs(&words, word_views, context);
+            self.resolve_programs(words, word_views, context)
+        };
+        let mut resolution = resolve(&words);
+        // review #28417 (probed, systemd 259): systemd-run expands `${NAME}`
+        // anywhere in its command's words and a whole-word `$NAME` (split on
+        // spaces), from the environment it was given, before the command
+        // sees them, unless `--expand-environment=no`. So a single-quoted
+        // `bash -c 'echo ${V}'` runs V's value as code there: such a word is
+        // read as one the shell expands.
+        let rewritten = systemd_run_rewritten(&words, &resolution);
+        let words = match &rewritten {
+            Some(rewritten) => {
+                let words: Vec<&FactsWord> = rewritten.iter().collect();
+                resolution = resolve(&words);
+                words
+            }
+            None => words,
+        };
         let stdin = Stdin {
             simple,
             producer: &producer,
@@ -941,7 +1008,7 @@ impl Walker {
             at
         };
         let mut passed: Vec<Via> = via.to_vec();
-        // the first hop whose options start its child in
+        // review #15050: the first hop whose options start its child in
         // another folder or root. What runs after it has no known folder,
         // and the command is no longer its own plain form (no stays-in-start
         // exception for any of its names).
@@ -1046,7 +1113,7 @@ impl Walker {
         }
         let last_hop = resolution.hops.last();
         let hop_context = || context_at(last_hop.map_or(0, |hop| hop.index));
-        // zsh's precommand modifiers are
+        // reviewer's hop fix (review #17520): zsh's precommand modifiers are
         // hops now, so rules see the program behind them, but this shell's
         // folder is kept exactly as Fix F reads them: from the first
         // modifier word and the words after it (`-` always loses the folder,
@@ -1064,7 +1131,7 @@ impl Walker {
             match payload {
                 Payload::Program(index) => {
                     let word = words[*index];
-                    // `functions[cd]=…` and `name+=…` are not
+                    // review #14629 (2): `functions[cd]=…` and `name+=…` are not
                     // plain assignment names, so they reach here as a word.
                     if word
                         .raw
@@ -1097,13 +1164,14 @@ impl Walker {
                             ),
                         }
                     } else {
-                        // the folder this
+                        // review #20359 (for review #20357): the folder this
                         // program word would run in, read before it is lost.
                         if source.root && !word.home_tilde {
                             let base = self.cd_base(&context_at(*index));
                             self.dynamic_program_bases.push((word.span.start, base));
                         }
-                        // `"$M" /x` may be `cd /x`.
+                        // `"$M" /x` may be `cd /x` (Reviewer and Coordinator
+                        // #13193/#13196).
                         self.lose_folder();
                         // Round 3 (C1): a `~/` program whose home folder is
                         // not known here goes to the judge, unlike a
@@ -1140,15 +1208,38 @@ impl Walker {
                         // nested text's own first command.
                         let outer_writer = self.first_content_writer.clone();
                         self.first_content_writer = self.writer_before_command.clone();
+                        // review #27189 (`c32ff3d8`), review #27202: an exit-only
+                        // trap set in this shell runs once the shell is done,
+                        // after every later command (measured: bash 5.3, bash
+                        // 3.2, dash, zsh), so what its text writes or removes
+                        // cannot change a file a later command runs. Its own
+                        // text still sees them; later commands get the trackers
+                        // as they were before it. A trap in a subshell, a
+                        // pipeline stage, a backgrounded list, a function (zsh
+                        // runs it when the function returns), a substitution,
+                        // `eval` or another shell's text runs earlier, and so
+                        // does one with any other signal.
+                        let exit_deferred = matches!(carried, ExecContext::ArgumentCommand(wrapper) if wrapper == "trap")
+                            && words.len() > *index + 1
+                            && exit_only_trap(&words[*index + 1..])
+                            && self.background_lists == 0
+                            && runs_in_this_shell(&hop_context());
+                        let trackers_before = exit_deferred
+                            .then(|| (self.prior_writes.clone(), self.removals.clone()));
                         self.walk_text(&text, &inner, Some(source.key(span.start)));
+                        if let Some((writes, removals)) = trackers_before {
+                            self.prior_writes = writes;
+                            self.removals = removals;
+                        }
                         if self.first_content_writer.is_none() {
                             self.first_content_writer = outer_writer;
                         }
                         let moved_inside = std::mem::replace(&mut self.folder_may_move, true);
                         self.folder_may_move = moved_before || moved_inside;
                         // A trap's payload runs in this shell, at any later
-                        // point): a folder move inside it leaves what follows
-                        // without a known base. A trap that runs once its shell
+                        // point (review #13196 (1)): a folder move inside it
+                        // leaves what follows without a known base. F5
+                        // (review #16359): a trap that runs once its shell
                         // is done (EXIT, `0`, zsh's SIGEXIT) leaves what
                         // follows alone. DEBUG runs before each later
                         // command, ERR and ZERR after a failure, RETURN
@@ -1171,7 +1262,23 @@ impl Walker {
                 }
                 Payload::ExecUntil { start, terminator } => {
                     let argv = &words[*start..*terminator];
-                    let inner = self.resolve_programs(argv, views(argv), &context_at(*start));
+                    let mut inner = self.resolve_programs(argv, views(argv), &context_at(*start));
+                    // The command `find -exec` runs is resolved here, not in
+                    // the simple command's walk: read systemd-run's rewrites
+                    // here too (`find . -exec systemd-run --scope sh -c
+                    // '${V}' ;`).
+                    let rewritten = systemd_run_rewritten(argv, &inner);
+                    let rewritten_argv: Vec<&FactsWord> = rewritten.iter().flatten().collect();
+                    let argv = if rewritten.is_some() {
+                        inner = self.resolve_programs(
+                            &rewritten_argv,
+                            views(&rewritten_argv),
+                            &context_at(*start),
+                        );
+                        &rewritten_argv[..]
+                    } else {
+                        argv
+                    };
                     self.continuations += 1;
                     self.emit(
                         argv,
@@ -1213,6 +1320,17 @@ impl Walker {
                         .chain(words[index + 1..].iter().copied())
                         .collect();
                     let mut inner = wrappers::resolve(&views(&argv));
+                    // The spliced command is resolved here: read
+                    // systemd-run's rewrites here too.
+                    let rewritten = systemd_run_rewritten(&argv, &inner);
+                    let argv: Vec<&FactsWord> = match &rewritten {
+                        Some(rewritten) => {
+                            let argv: Vec<&FactsWord> = rewritten.iter().collect();
+                            inner = wrappers::resolve(&views(&argv));
+                            argv
+                        }
+                        None => argv,
+                    };
                     // Landing-2 review L2: the split words are `env`'s own
                     // options too (`env -S '-C /q cat y'`, `env -S -i -C /q
                     // cat y`); read them before the `env` hop is dropped.
@@ -1260,9 +1378,9 @@ impl Walker {
                 }
                 Payload::ScriptFile(index) => {
                     let word = words[*index];
-                    // Round 3, commit 6): a
+                    // Round 3, commit 6 (review #15993 (3), review #15997): a
                     // shell given `-n F` only parses F; also with `-x` or
-                    // `-v` beside it, F its last word.
+                    // `-v` beside it (review #21032), F its last word.
                     let parse_only = last_hop.is_some_and(|hop| {
                         let options = words.get(hop.index + 1..*index).unwrap_or_default();
                         matches!(hop.wrapper, "bash" | "sh" | "dash" | "zsh")
@@ -1289,7 +1407,7 @@ impl Walker {
                             );
                         } else if !parse_only {
                             // Bare `source rel.sh` / `. rel.sh`: searches PATH
-                            // when removed.
+                            // when removed (review #25321 item 2).
                             let active = self.active_dir().map(str::to_string);
                             if self
                                 .removals
@@ -1332,6 +1450,12 @@ impl Walker {
                 Payload::InterpreterSource => {
                     if let Some(hop) = last_hop {
                         let program = normalize_program(&words[hop.index].value);
+                        self.interpreter_source(
+                            &program,
+                            &words[hop.index + 1..],
+                            stdin,
+                            source.root,
+                        );
                         let args = word_values(&words[hop.index + 1..]);
                         if let Some(script) = derived::interpreter_script(&program, &args) {
                             let path = derived::in_directory(self.cwd.as_deref(), script);
@@ -1339,7 +1463,7 @@ impl Walker {
                             self.derived.script_word(script, false);
                         }
                         // F5: a `$NAME/…` operand counts when it resolves.
-                        // only the words up to the script
+                        // review #21431: only the words up to the script
                         // operand decide which file runs; the script's own
                         // arguments after it (`--out $E/x`, a glob, `${=N}`)
                         // do not. The words are taken until the first one
@@ -1375,7 +1499,7 @@ impl Walker {
                         } else if exact.len() < total_args
                             && !exact_prefix_has_inline_option(&program, &exact)
                         {
-                            // Option A1 cause 3: a
+                            // Option A1 cause 3 (review #25321 item 3): a
                             // non-literal word before a literal script operand
                             // (`python3 $OPTS x.py`) could be `-c`, `-m`, or
                             // another script path.
@@ -1423,6 +1547,7 @@ impl Walker {
                                     },
                                     argv,
                                     argv_resolved: Vec::new(),
+                                    argv_literal: Vec::new(),
                                     scope_text: Arc::clone(scope),
                                     root_span: source.root.then_some(word.span),
                                     via: hops(recent(&passed)),
@@ -1442,7 +1567,7 @@ impl Walker {
                         .get(*at)
                         .or(words.last())
                         .map_or(Span { start: 0, end: 0 }, |word| word.span);
-                    // Option A1 cause 3: a non-literal word
+                    // Option A1 cause 3 (review #25321 item 3): a non-literal word
                     // between a shell (`bash`/`sh`/…) and a literal script
                     // operand (`bash $OPTS rel.sh`).
                     if let Some(hop) = last_hop
@@ -1515,6 +1640,194 @@ impl Walker {
         self.writer_before_command = saved_writer_before;
     }
 
+    /// Arm N: the source an interpreter reads as its program (see
+    /// [`super::model::CommandFacts::interpreter_sources`]). Inline operands
+    /// are recorded wherever they sit among the options; without one, stdin
+    /// is the program when no script, module or unknown word comes first
+    /// (`python3`, `python3 -u -`, `node -`, `deno run -`): the interpreter's
+    /// own heredoc or literal here-string, else a literal producer stage.
+    /// `root`: the words and redirections are the analysed input's own text,
+    /// so a source's span there is recorded.
+    fn interpreter_source(
+        &mut self,
+        program: &str,
+        args: &[&FactsWord],
+        stdin: &Stdin,
+        root: bool,
+    ) {
+        let Some(family) = SourceFamily::of(program) else {
+            return;
+        };
+        let mut reads_stdin = family != SourceFamily::Deno;
+        let mut inline = false;
+        let mut index = 0;
+        while let Some(word) = args.get(index) {
+            if !literal(word) {
+                // An unknown word could be a script operand.
+                reads_stdin = false;
+                break;
+            }
+            let value = word.value.as_str();
+            if family == SourceFamily::Deno {
+                match value {
+                    // `deno eval [options] CODE`: the first non-option word.
+                    "eval" => {
+                        if let Some(code) = args[index + 1..]
+                            .iter()
+                            .find(|code| !code.value.starts_with('-'))
+                            .filter(|code| literal(code))
+                        {
+                            self.push_interpreter_source(
+                                program,
+                                InterpreterSourceOrigin::Inline,
+                                &code.value,
+                                root.then_some(code.span),
+                            );
+                        }
+                        return;
+                    }
+                    "run" => {
+                        index += 1;
+                        continue;
+                    }
+                    "-" => {
+                        reads_stdin = true;
+                        break;
+                    }
+                    _ if value.starts_with('-') => {
+                        index += 1;
+                        continue;
+                    }
+                    _ => return,
+                }
+            }
+            if value == "-" {
+                break;
+            }
+            if value == "--" {
+                reads_stdin = args
+                    .get(index + 1)
+                    .is_none_or(|next| literal(next) && next.value == "-");
+                break;
+            }
+            if value.starts_with('-') {
+                match family.classify_option_word(value) {
+                    OptionStep::PrintOrInlineNext => {
+                        if let Some(next) = args.get(index + 1)
+                            && literal(next)
+                            && next.value.starts_with('-')
+                        {
+                            // Node `-p` / `--print` followed by another option (`-e`, `--eval`, `-r`, ...)
+                            // acts as a boolean print modifier rather than consuming the flag as code.
+                            index += 1;
+                            continue;
+                        }
+                        if let Some(code) = args.get(index + 1).filter(|code| literal(code)) {
+                            self.push_interpreter_source(
+                                program,
+                                InterpreterSourceOrigin::Inline,
+                                &code.value,
+                                root.then_some(code.span),
+                            );
+                        }
+                        inline = true;
+                        index += 2;
+                        continue;
+                    }
+                    OptionStep::InlineNext => {
+                        if let Some(code) = args.get(index + 1).filter(|code| literal(code)) {
+                            self.push_interpreter_source(
+                                program,
+                                InterpreterSourceOrigin::Inline,
+                                &code.value,
+                                root.then_some(code.span),
+                            );
+                        }
+                        inline = true;
+                        if family == SourceFamily::Python {
+                            break;
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    OptionStep::InlineAttached(code) => {
+                        if !code.is_empty() {
+                            self.push_interpreter_source(
+                                program,
+                                InterpreterSourceOrigin::Inline,
+                                code,
+                                None,
+                            );
+                        }
+                        inline = true;
+                        if family == SourceFamily::Python {
+                            break;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    OptionStep::RunsOtherSource => {
+                        reads_stdin = false;
+                        break;
+                    }
+                    OptionStep::ConsumesNext => {
+                        index += 2;
+                        continue;
+                    }
+                    OptionStep::Standalone => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            // A script operand: stdin is that script's input.
+            reads_stdin = false;
+            break;
+        }
+        if inline || !reads_stdin {
+            return;
+        }
+        let (text, origin, span) = if let Some(redirection) = stdin_redirection(stdin.simple) {
+            match (redirection.kind, &redirection.heredoc) {
+                (RedirectionKind::Heredoc, Some(heredoc)) => (
+                    heredoc.body.clone(),
+                    InterpreterSourceOrigin::Heredoc,
+                    (root && heredoc.quoted).then_some(heredoc.body_span),
+                ),
+                (RedirectionKind::Herestring, _) if redirection.target.literal => (
+                    redirection.target.value.clone(),
+                    InterpreterSourceOrigin::Heredoc,
+                    root.then_some(redirection.target.span),
+                ),
+                _ => return,
+            }
+        } else {
+            let Producer::Stage(producer) = stdin.producer else {
+                return;
+            };
+            let Some((text, _)) = literal_output(producer) else {
+                return;
+            };
+            (text, InterpreterSourceOrigin::Piped, None)
+        };
+        self.push_interpreter_source(program, origin, &text, span);
+    }
+
+    fn push_interpreter_source(
+        &mut self,
+        program: &str,
+        origin: InterpreterSourceOrigin,
+        text: &str,
+        span: Option<Span>,
+    ) {
+        self.interpreter_sources.push(InterpreterSourceText {
+            program: program.to_string(),
+            origin,
+            text: text.to_string(),
+            span,
+        });
+    }
+
     /// The script of a shell reading stdin: its own heredoc or here-string,
     /// an input file, or the output of a literal producer stage.
     fn stdin_script(
@@ -1528,12 +1841,20 @@ impl Walker {
             match redirection.kind {
                 RedirectionKind::Heredoc => {
                     if let Some(heredoc) = &redirection.heredoc {
+                        self.stdin_scripts.push(StdinScriptText {
+                            text: heredoc.body.clone(),
+                            expanded: heredoc_expands(heredoc),
+                        });
                         let inner = with(context, Some(ExecContext::HeredocScript));
                         self.walk_text(&heredoc.body, &inner, Some(source.key(shell.span.start)));
                     }
                 }
                 RedirectionKind::Herestring => {
                     if redirection.target.literal {
+                        self.stdin_scripts.push(StdinScriptText {
+                            text: redirection.target.value.clone(),
+                            expanded: false,
+                        });
                         let inner = with(context, Some(ExecContext::StdinScript));
                         self.walk_text(
                             &redirection.target.value,
@@ -1554,7 +1875,11 @@ impl Walker {
             Producer::Unknown => None,
         };
         match script {
-            Some(text) => {
+            Some((text, expanded)) => {
+                self.stdin_scripts.push(StdinScriptText {
+                    text: text.clone(),
+                    expanded,
+                });
                 let inner = with(context, Some(ExecContext::StdinScript));
                 self.walk_text(&text, &inner, Some(source.key(shell.span.start)));
             }
@@ -1575,13 +1900,28 @@ impl Walker {
         context: &[ExecContext],
         array: bool,
     ) {
+        self.walk_word_globbed(word, source, context, array, true);
+    }
+
+    /// [`Self::walk_word_in`]; `globbed` is false for arithmetic text, which
+    /// bash and zsh never expand as file names, so a group there (`(( (1+2)*3
+    /// ))`) is no zsh glob qualifier (Reviewer 2026-12-04, review #26084). Its
+    /// substitutions and a funsub are walked either way.
+    fn walk_word_globbed(
+        &mut self,
+        word: &FactsWord,
+        source: Source,
+        context: &[ExecContext],
+        array: bool,
+        globbed: bool,
+    ) {
         // Review of round 2 item 1 (F4), landing-2 review L10: code the
         // parser keeps as data but the shell runs in itself may move it. The
         // facts stay complete (a gap would make a consumer read the starting
         // folder instead).
-        let zsh_code = zsh_glob_code(word, array);
+        let zsh_code = globbed && zsh_glob_code(word, array);
         if zsh_code {
-            // not parsed into executions; the heuristics send
+            // review #15061: not parsed into executions; the heuristics send
             // the call to the judge.
             self.derived.zsh_qualifier_code();
         }
@@ -1621,6 +1961,33 @@ impl Walker {
         context: &[ExecContext],
     ) {
         self.walk_word(&redirection.target, source, context);
+        // D7 (`judge-standing-grants.md`): record every write-kind redirect
+        // BEFORE the literal target filter so non-literal, glob, and ambiguous
+        // `>&` targets are never silently dropped.
+        let target_is_literal = literal(&redirection.target);
+        let is_write_kind = match redirection.kind {
+            RedirectionKind::Output
+            | RedirectionKind::Clobber
+            | RedirectionKind::Append
+            | RedirectionKind::CombinedOutput
+            | RedirectionKind::CombinedAppend
+            | RedirectionKind::ReadWrite => true,
+            RedirectionKind::DuplicateOutput => {
+                !target_is_literal
+                    || !(redirection.target.value == "-"
+                        || (!redirection.target.value.is_empty()
+                            && redirection.target.value.bytes().all(|b| b.is_ascii_digit())))
+            }
+            _ => false,
+        };
+        if is_write_kind {
+            self.derived.raw_write_redirect(
+                redirection.kind,
+                &redirection.target.raw,
+                &redirection.target.value,
+                target_is_literal,
+            );
+        }
         let file_target = !matches!(
             redirection.kind,
             RedirectionKind::Heredoc
@@ -1628,7 +1995,7 @@ impl Walker {
                 | RedirectionKind::DuplicateInput
                 | RedirectionKind::DuplicateOutput
         );
-        // a literal target that starts with `~` was
+        // review #24815 item 1: a literal target that starts with `~` was
         // quoted or escaped (an unquoted `~/` word is never literal), so the
         // shell opens a file under a folder named `~`. Readers of
         // `redirect_targets` expand a leading `~/` to the home folder, so a
@@ -1658,13 +2025,13 @@ impl Walker {
                 redirection.target.expansions.is_empty() && !redirection.target.home_tilde,
             )
         {
-            // judge-glob-redirect-state: a write whose
+            // judge-glob-redirect-state (review #24645, P1/P4): a write whose
             // target is a glob or a quoted name with special characters is
             // kept apart, for the protected-file and owner-mode checks only.
             self.derived
                 .unlisted_write(redirection.kind, &redirection.target.value, pattern);
         }
-        // a quoted `~` input still reads a file (the
+        // review #24832 item 2: a quoted `~` input still reads a file (the
         // credential-read row and the judge's referenced files use it), named
         // from the working folder so no reader expands it.
         if file_target
@@ -1702,6 +2069,7 @@ impl Walker {
             let assumed_cwd = self.assumed_cwd.clone();
             let inert_at_last_cd = self.inert_at_last_cd;
             for substitution in &heredoc.substitutions {
+                // Reviewer (Orchestrator #26827): nor its path variables.
                 let parent_vars = self.forget_for_subshell_body(std::slice::from_ref(substitution));
                 self.walk_list(substitution, source, &inner);
                 if let Some(vars) = parent_vars {
@@ -1731,7 +2099,7 @@ impl Walker {
         // folder after it is not known (`repeat 0 do true; cd X; done`).
         // Review 2 (finding 1): as for a parsed loop (D-10), a body that
         // moved the folder runs its later rounds somewhere else, so nothing
-        // in it has a known folder (`cd /x && repeat 2 do rmdir y; cd..;
+        // in it has a known folder (`cd /x && repeat 2 do rmdir y; cd ..;
         // done`). A `{` body's `}` stops the parse instead (Malformed).
         if matches!(program.as_str(), "done" | "}") {
             if let Some((first_execution, first_may_run, local_cwd, assumed_cwd)) =
@@ -1775,7 +2143,7 @@ impl Walker {
         // move this shell in ways the walker does not read (`jobs -x cd X`,
         // `mapfile -C 'cd X'`, `emulate sh -c 'cd X'`, measured in bash 5.3.9
         // and zsh 5.9). It only takes the command off the cd-only list; the
-        // folder answer stays what it was. Fix F, review 3
+        // folder answer stays what it was. Fix F, review 3 (review #16938)
         // reverses that for `repeat 1 cd X` and `emulate sh -c 'cd X'`, which
         // move zsh 5.9 (fn-steer-probe-20261116h2): `note_precommand` loses
         // the folder after them.
@@ -1789,13 +2157,13 @@ impl Walker {
         {
             self.moved_otherwise = true;
         }
-        // `set` is inert only with its plain options;
+        // review #14629 (1): `set` is inert only with its plain options;
         // `set -r`, `set -o restricted`, `set -P` and any other form can make
         // a later `cd` fail or land elsewhere.
         if program == "set" && !plain_set_operands(args) {
             self.redefine_cd();
         }
-        // a declaration that sets what a command word runs.
+        // review #14629 (2): a declaration that sets what a command word runs.
         // The name comes from the raw text when the word is not literal
         // (`typeset functions[cd]=…`, `export POSIXLY_CORRECT=$V`; delta
         // review D2, measured).
@@ -1841,7 +2209,7 @@ impl Walker {
             self.assumed_cwd = None;
             return;
         }
-        // Round 2): a reader's `$NAME/…` operand
+        // Round 2 (review #15034, R4r5 (a)): a reader's `$NAME/…` operand
         // that resolves through a recorded path variable is read as that
         // literal path, where this shell's variables apply (the same places
         // a literal local file counts: not a function body, another host, an
@@ -1936,7 +2304,7 @@ impl Walker {
                     .then(|| Self::resolve_with(vars, value))
                     .flatten()
                 {
-                    // Round 2): `R=$SP/sub` after a
+                    // Round 2 (review #15034, R4r5 (a)): `R=$SP/sub` after a
                     // recorded `SP=/abs`; the shell assigns in order, so an
                     // earlier name of the same statement counts too.
                     vars.insert(assignment.name.clone(), path);
@@ -1947,7 +2315,7 @@ impl Walker {
             return;
         }
         self.leading_assignments = false;
-        // A compound forgets only what it may set.
+        // Batch item 2 (a): a compound forgets only what it may set.
         let mut effects = VarEffects::default();
         for command in &pipeline.commands {
             command_var_effects(command, &mut effects, false);
@@ -1961,15 +2329,17 @@ impl Walker {
         }
     }
 
-    /// A body that runs in a subshell (`( … )`, `$( … )`, backticks, `<( … )`,
-    /// `>( … )`, and a substitution in an unquoted here-document's body) never
-    /// lends the parent its assignments, so the parent forgets nothing for after
-    /// it. While it runs, though, its own assignments count:
-    /// `RD=/a; ( RD=-f; sed -i 's/x/y/' $RD p.sed f )` runs `sed -f`, never
-    /// `sed /a`. [`Self::track_path_vars`] reads only the outermost list, so
-    /// the body forgets, for its walk, what it may set before its first use.
-    /// Returns the parent's values to restore after the body; `None` when the
-    /// body sets nothing.
+    /// Reviewer (Orchestrator #26775, #26827): a body that runs in a subshell
+    /// (`( … )`, `$( … )`, backticks, `<( … )`, `>( … )`, and a substitution
+    /// in an unquoted here-document's body) never lends the parent its
+    /// assignments, so [`compound_var_effects`] and [`may_assign_in_word`]
+    /// forget nothing for after it. While it runs, though, its own
+    /// assignments count: `RD=/a; ( RD=-f; sed -i 's/x/y/' $RD p.sed f )`
+    /// runs `sed -f`, never `sed /a`. [`Self::track_path_vars`] reads only the
+    /// outermost list, so the body forgets, for its walk, what the brace rule
+    /// says it may set (before its first use, as a brace body does). Returns
+    /// the parent's values to restore after the body; `None` when the body
+    /// sets nothing.
     fn forget_for_subshell_body(
         &mut self,
         bodies: &[FactsList],
@@ -2006,7 +2376,7 @@ impl Walker {
         Self::resolve_with(self.path_vars.as_ref()?, word)
     }
 
-    /// Round 3: a `~/` word this shell expands with the
+    /// Round 3 (C1, review #15269): a `~/` word this shell expands with the
     /// user's own home folder. Not in a text another shell, host or a later
     /// function call expands, and not once `HOME` may have changed.
     fn home_program(&self, word: &FactsWord, context: &[ExecContext]) -> bool {
@@ -2015,7 +2385,7 @@ impl Walker {
 
     /// Resolves one simple command's wrapper chain. Round 3 (C1): a `~/`
     /// program word of this shell is read as the path it names, so its
-    /// wrapper rows apply (`~/bin/workspace-ctl lock n -- bash -c …`). Only
+    /// wrapper rows apply (`~/bin/lock-ctl lock n -- bash -c …`). Only
     /// a word the registry then reads as a program or a wrapper hop is read
     /// so; a `~/` operand or option value (`env -C ~/x make`) stays
     /// non-literal, as before.
@@ -2058,7 +2428,7 @@ impl Walker {
         Self::resolve_word(vars, word, false)
     }
 
-    /// judge-oms-path-var-effects: an operand word is also
+    /// judge-oms-path-var-effects (review #24334): an operand word is also
     /// resolved when it is exactly `$NAME`, `${NAME}` or `"$NAME"`. A
     /// recorded value is a literal absolute path with no whitespace or glob
     /// character, so the bare word expands to exactly that value.
@@ -2113,9 +2483,10 @@ impl Walker {
     /// Whether a local file named here counts as run: every wrapper hop so far
     /// is a known one, none starts the program in another root or folder, and
     /// the context runs in this shell's folder. `record_local_file` adds the
-    /// literal word's own tests; an execution stores the answer.
+    /// literal word's own tests; an execution stores the answer
+    /// (`Execution::files_count_here`, round 3, review #15555).
     ///
-    /// Round 3: a subshell or a brace group runs
+    /// Round 3 (review #15560, review #15561): a subshell or a brace group runs
     /// its body once, in sequence, when its link runs, with the folder the
     /// walker tracks through it; a loop, a branch or a function body may not
     /// run, or run again elsewhere, and counts nothing.
@@ -2133,7 +2504,7 @@ impl Walker {
             })
     }
 
-    /// Round 3): whether a file named here
+    /// Round 3 (review #15745, review #15747 (1)): whether a file named here
     /// may run: every test of [`Self::files_count_here`] holds but the body
     /// one, and the context is inside an `if`, a `while`, an `until`, a `for`
     /// or a `case` (a subshell or a brace group around or inside it is
@@ -2165,7 +2536,7 @@ impl Walker {
         gated
     }
 
-    /// Round 3: whether a file named here is in the body of
+    /// Round 3 (review #20352): whether a file named here is in the body of
     /// a function the command defines. Every test of [`Self::may_run_here`]
     /// holds, and the function body counts as one more body that may run:
     /// - not in a remote or argument command;
@@ -2246,15 +2617,15 @@ impl Walker {
         }
         let active_dir_owned = self.active_dir().map(str::to_string);
         let active_dir = active_dir_owned.as_deref();
-        //  / + (1) +
+        // review #24215 / #24330 note 1 + review #24497 (1) + review #24491
         // (bash 5.3.9, measured): a POSIX shell (`bash`/`sh`/`dash`/`zsh`)
         // given a bare script name (`!contains('/')`) falls back to `PATH`
         // when the file is missing from cwd. Unplace it whenever a prior
         // `rm`/`rmdir`/`unlink` could delete that file (same basename, glob,
         // non-literal operand, or recursive removal of its folder or an
         // ancestor). Interpreters (`python3`, `node`, `ruby`/`perl` without
-        // `-S`, `lua`, `pwsh`) never search `PATH` for a script operand,
-        // and direct runs always carry a `/`.
+        // `-S`, `lua`, `pwsh`) never search `PATH` for a script operand
+        // (review #24217), and direct runs always carry a `/`.
         if run == ScriptRun::Shell
             && !path.contains('/')
             && self.removals.may_remove_bare_shell_script(path, active_dir)
@@ -2266,6 +2637,23 @@ impl Walker {
         }
         let prior_writer = self.writer_before_command.clone();
         if !self.files_count_here(context) {
+            // review #27270: a run that is not placed here (after a function
+            // definition, `eval`, `source` or a `PATH` change, or inside an
+            // `if`, a loop, a `case` or a function body) may still run what an
+            // earlier step wrote in this shell's folder. Its plain twin is
+            // unplaced below, so this one is too. A remote run, or one in
+            // another folder or root, runs elsewhere.
+            if !parse_only
+                && self.foreign_folder == 0
+                && self.foreign_root == 0
+                && !context
+                    .iter()
+                    .any(|entry| matches!(entry, ExecContext::Remote(_)))
+            {
+                for detail in self.prior_writes.match_script(path, active_dir) {
+                    self.note_prior_writer_run(path, detail);
+                }
+            }
             if !parse_only
                 && !self.local_files_allowed
                 && self.foreign_folder == 0
@@ -2282,7 +2670,7 @@ impl Walker {
             if self.may_run_here(context) {
                 let base = self.cd_base(context);
                 let path = if path.starts_with('/') {
-                    // Round 3: an absolute file run inside an
+                    // Round 3 (review #15745): an absolute file run inside an
                     // `if`, a loop or a `case` may run; its folder does not
                     // matter.
                     path.to_string()
@@ -2291,7 +2679,7 @@ impl Walker {
                     .as_deref()
                     .filter(|_| matches!(base, CdBase::Start | CdBase::Proved(_)))
                 {
-                    // Round 3: a relative one runs in the
+                    // Round 3 (review #20352): a relative one runs in the
                     // folder the walker knows there, joined as a file that
                     // surely runs is. A loop whose body moves the folder
                     // leaves its base `Unknown` afterwards, and the judge's
@@ -2309,7 +2697,7 @@ impl Walker {
                     prior_writer,
                 });
             } else if self.function_body_may_run(context) {
-                // Round 3: a function this command defines
+                // Round 3 (review #20352): a function this command defines
                 // may be called, so its body's files may run. The base is
                 // settled when the walk ends.
                 let start = LocalStart {
@@ -2336,7 +2724,7 @@ impl Walker {
         } else if let Some(base) = &self.local_cwd {
             derived::in_directory((!base.is_empty()).then_some(base.as_str()), path)
         } else {
-            // Round 3, A: after a `cd X;` the file is X's only
+            // Round 3, A (review #15581): after a `cd X;` the file is X's only
             // if that `cd` succeeded, so it is kept apart for the judge's file
             // guard, which applies W-02's checks; nothing else reads it.
             let base = self.cd_base(context);
@@ -2353,7 +2741,7 @@ impl Walker {
             }
             return;
         };
-        // Round 3, A: how it starts, for the reader.
+        // Round 3, A (review #15564): how it starts, for the reader.
         let base = self.cd_base(context);
         self.derived.local_start(LocalStart {
             path: path.clone(),
@@ -2393,7 +2781,10 @@ impl Walker {
             }
         }
         // Round 3 (C1): a `~/` program of this shell names a known file.
-        let program_literal = word.literal || self.home_program(word, &context);
+        // 1c pair 2 (review #26917): `[` is a glob character for the parser,
+        // but as a program it is the test builtin, a literal name, as
+        // [`literal`] reads it for every other word.
+        let program_literal = literal(word) || self.home_program(word, &context);
         let files_count_here = local && self.files_count_here(&context);
         let may_run_here = local && !files_count_here && self.may_run_here(&context);
         // judge-oms-path-var-effects: an operand this shell expands from a
@@ -2424,6 +2815,10 @@ impl Walker {
                 },
                 argv: args.iter().map(|arg| arg.value.clone()).collect(),
                 argv_resolved,
+                argv_literal: args
+                    .iter()
+                    .map(|arg| arg.literal && !shell_may_rewrite(&arg.raw))
+                    .collect(),
                 scope_text: Arc::clone(scope),
                 root_span: source.root.then_some(word.span),
                 via: hops(via),
@@ -2436,18 +2831,18 @@ impl Walker {
             },
         ));
         let name = normalize_program(program);
-        // Bootstrap #2: a read-only probe stays inert only
-        //
-        // Only a system program is inert at all; a local script named like
-        // one (`./ls`, `bin/ss`) may write anything. Matched by exact name
-        // (never by case folding) and by a word whose bytes are surely its
-        // value.
+        // Bootstrap #2 (review #21658): a read-only probe stays inert only
+        // while its arguments surely make it write no file. review #21724:
+        // and only a system program is inert at all; a local script named
+        // like one (`./ls`, `bin/ss`) may write anything. review #21787: named
+        // exactly, never by case folding. review #21858: and by a word whose
+        // bytes are surely its value.
         let system_word = plain_word(word) && system_program_word(program, &name);
         let inert = inert_program(&name) && system_word && probe_writes_nothing(&name, args);
-        // judge-cd-after-and-placement: `mkdir`, `rmdir` and
+        // judge-cd-after-and-placement (r3 #24207): `mkdir`, `rmdir` and
         // `rm` create empty folders or remove, whatever their operands; a
         // decoy needs a file's content or a link. A name the command defines
-        // as a function runs that function ('s shadow twin; also
+        // as a function runs that function (review #24188's shadow twin; also
         // kept out by the folder a call loses, so this is defense in depth).
         if self.defined_functions.contains(&name)
             || !(inert || (system_word && matches!(name.as_str(), "mkdir" | "rmdir" | "rm")))
@@ -2456,11 +2851,11 @@ impl Walker {
             self.note_content_writer(label);
         }
         if matches!(name.as_str(), "rmdir" | "rm" | "unlink") {
-            // under a folder-changing wrapper (`env -C`,
+            // review #24616 item 1: under a folder-changing wrapper (`env -C`,
             // `--chdir`, …) the removal runs in a folder this walk doesn't
             // track, so it gets no folder: a relative recursive removal is
-            // unknown; absolute and basename tracking stay exact.
-            // when the root or mount view may change too, an absolute
+            // unknown; absolute and basename tracking stay exact. Reviewer
+            // #24654: when the root or mount view may change too, an absolute
             // operand may name another file, so the removal is unknown.
             let elsewhere = self.foreign_folder > 0;
             let other_root = self.foreign_root > 0;
@@ -2510,7 +2905,7 @@ impl Walker {
         self.moved_otherwise = true;
     }
 
-    /// Fix F: records every function name `list` defines, in
+    /// Fix F (review #16318): records every function name `list` defines, in
     /// its bodies too (not in a substitution, which is a subshell). A
     /// function named `cd`, `chdir`, `pushd` or `popd` replaces it (measured
     /// in bash 5.3.9, zsh 5.9 and dash 0.5.12, `fn_steer_probe.py`), so no
@@ -2550,10 +2945,10 @@ impl Walker {
         }
     }
 
-    /// Fix F, review 2: a literal `eval`'s text defines its
+    /// Fix F, review 2 (review #16496): a literal `eval`'s text defines its
     /// functions in this shell, so its names are read before the walk with
     /// the rest, and a call ahead of the `eval` (a loop's next round) is seen
-    /// too. Review 3: the `eval` may stand after any word
+    /// too. Review 3 (review #16938): the `eval` may stand after any word
     /// (`command eval`, `time eval`, zsh's `noglob eval`; over-reading only
     /// refuses more), and zsh's `emulate … -c TEXT` runs TEXT here, which the
     /// walk never reads, so each literal word after `emulate` is read for
@@ -2573,12 +2968,20 @@ impl Walker {
         };
         let after = &words[at + 1..];
         if words[at].value == "emulate" {
+            if after.iter().any(|word| !literal(word)) {
+                self.redefine_cd();
+            }
             for word in after.iter().filter(|word| literal(word)) {
                 self.note_text_function_names(&word.value);
             }
             return;
         }
-        if after.is_empty() || !after.iter().all(|word| literal(word)) {
+        if after.is_empty() {
+            return;
+        }
+        if !after.iter().all(|word| literal(word)) {
+            // Non-literal `eval "$PAYLOAD"` may define `cd` at runtime (Bug 11).
+            self.redefine_cd();
             return;
         }
         let text = after
@@ -2589,7 +2992,7 @@ impl Walker {
         self.note_text_function_names(&text);
     }
 
-    /// Review 4: the pre-scan reads a text inside a text no
+    /// Review 4 (review #16984): the pre-scan reads a text inside a text no
     /// deeper than the walk does (`MAX_NESTED_TEXTS`); `eval eval … eval f`
     /// would otherwise recurse once per word, holding each level's parse.
     /// Past the cap the names can't be read, and any of them may be `cd`, so
@@ -2606,7 +3009,7 @@ impl Walker {
         self.prescan_depth -= 1;
     }
 
-    /// Fix F, review 3: an alias runs its value where its name
+    /// Fix F, review 3 (review #16938): an alias runs its value where its name
     /// is the command word of a later line (dash, and bash with
     /// `expand_aliases`: fn-steer-probe-20261116h2; `zsh -f -c` did not), so
     /// `alias NAME=…` puts NAME in the call set, the value counting as unread
@@ -2657,7 +3060,7 @@ impl Walker {
                 && (!literal(&assignment.value) || funsub_in_text(&assignment.value.raw))
         });
         // `PS4+=…` is no plain assignment to the parser: it is the program
-        // word's `name+=…`).
+        // word (as for review #14629 (2)'s `name+=…`).
         // Reviews 7 to 9: a literal word by its value and any other word with
         // its quotes, backslashes and `$` taken out, so a quoted or escaped
         // name counts too (`declare 'PS4'='${ … }'`, `export "PS4"=$p`,
@@ -2676,7 +3079,7 @@ impl Walker {
         }
     }
 
-    /// Fix F, review 3: zsh runs the command after `noglob`,
+    /// Fix F, review 3 (review #16938): zsh runs the command after `noglob`,
     /// `nocorrect`, `-` and `repeat N` in this shell, a defined function too,
     /// and `emulate … -c TEXT` runs TEXT here; the walker reads neither as a
     /// call (zsh 5.9, fn-steer-probe-20261116h2). After those words, a
@@ -2686,7 +3089,7 @@ impl Walker {
     /// argument built at run time is data, never a call. `add-zsh-hook` adds
     /// a function zsh runs by itself (`chpwd` after each `cd`, measured), so
     /// `cd` is redefined, as for the hook arrays.
-    /// Review 4: the
+    /// Review 4 (review #16984, review #16989; fn-steer-probe-20261116i): the
     /// move words count anywhere after the modifiers (zsh's
     /// `repeat 1 { cd sub; }` moved); a `trap` set behind a modifier runs its
     /// unread text before each later command (zsh moved), so `cd` is
@@ -2741,7 +3144,7 @@ impl Walker {
         }
     }
 
-    /// Fix F: a program word naming a function this call
+    /// Fix F (review #16318): a program word naming a function this call
     /// defines runs it in this shell, and its body may move the folder (a
     /// `cd` defined before the `cd X &&` it follows, measured): after it the
     /// folder is not known. The body's own `cd` targets are already listed
@@ -2789,7 +3192,7 @@ impl Walker {
         }
     }
 
-    /// what `cd` does may have changed; the folder is
+    /// review #14629 (1), (2): what `cd` does may have changed; the folder is
     /// lost, and no later `cd X &&` proves one.
     fn redefine_cd(&mut self) {
         self.lose_folder();
@@ -2845,10 +3248,10 @@ impl Walker {
     }
 }
 
-/// tracks
+/// review #24215 / #24330 note 1 + review #24497 (1) + review #24491: tracks
 /// prior `rm`/`rmdir`/`unlink` operands so bare POSIX shell script names
 /// (`!contains('/')`) are unplaced only when a prior removal could delete them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RemovalTracker {
     /// Any removal with a glob, non-literal word, `xargs`/`find -exec`,
     /// ambiguous/unknown active folder, or recursive removal of `.`, `..`, `/`,
@@ -2980,7 +3383,7 @@ impl RemovalTracker {
         }
         if !self.recursive_rel_dirs.is_empty() {
             match active_dir {
-                // a start-relative recursive removal
+                // review #24528 gap 1: a start-relative recursive removal
                 // (`rm -r build`) could delete an absolute folder (`cd /abs/build`)
                 // when the unknown starting folder is `/abs`.
                 Some(cur)
@@ -3026,12 +3429,12 @@ fn simple_stdin_inline_kind(simple: &FactsSimple) -> Option<&'static str> {
     }
 }
 
-/// Option A1 ( item 1; narrowed per /
-/// position-aware tracker of files and extraction folders
+/// Option A1 (review #25321 item 1; narrowed per review #25383/#25391, Reviewer
+/// #25386/#25393): position-aware tracker of files and extraction folders
 /// written earlier in the command (`>`, `tee`, `cp`, `mv`, `install`,
 /// `curl -o`/`-O`, `wget -O`, `dd of=`, non-literal/`-f` `sed -i` / `perl -i`,
 /// `tar -x`, `unzip`, `git checkout -- <path>`, `git restore <path>`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PriorWriteTracker {
     /// `(normalized_path, writer_kind)` of files written earlier (absolute when
     /// resolved from an absolute path or active dir, otherwise relative to the
@@ -3357,7 +3760,7 @@ impl PriorWriteTracker {
                 }
             }
             "sed" => {
-                // in-place `sed -i`
+                // review #25383/#25418, review #25386/#25423: in-place `sed -i`
                 // keeps its stale-content note with no cap ONLY when every
                 // edit expression is literal AND parses strictly as pure
                 // `s`/`y`/`d`/`p` commands (no `r`/`R`/`e`/`w`/`W` verbs, no
@@ -3372,10 +3775,11 @@ impl PriorWriteTracker {
                 while i < args.len() {
                     let word = args[i];
                     let val = arg_at(i);
-                    // A word F5 resolved (`$RD/x.py` after `RD=/abs`) expands
-                    // to exactly one word, a literal absolute path with no
-                    // whitespace or glob, so it is never an option. The
-                    // program itself must still be literal (below).
+                    // review #26590 (review #26678): a word F5 resolved
+                    // (`$RD/x.py` after `RD=/abs`) expands to exactly one
+                    // word, a literal absolute path with no whitespace or
+                    // glob, so it is never an option. The program itself
+                    // must still be literal (below).
                     let resolved_word = resolved.get(i).and_then(Option::as_deref).is_some();
                     if !after_sep && !literal(word) && !resolved_word {
                         opaque_program = true;
@@ -3507,7 +3911,7 @@ impl PriorWriteTracker {
                 }
             }
             "perl" => {
-                // cap `perl -i` always — even a
+                // review #25418, review #25423: cap `perl -i` always — even a
                 // literal Perl program can `open`/`do`/`require` another file
                 // or run backticks into the rewritten script.
                 let mut in_place = false;
@@ -3674,7 +4078,7 @@ impl PriorWriteTracker {
                 }
                 match subcmd {
                     Some("checkout") => {
-                        // Only explicit pathspec checkouts (`git checkout... -- <path>`);
+                        // Only explicit pathspec checkouts (`git checkout ... -- <path>`);
                         // branch switches (`git checkout b; cd dir && bash gate.sh`) stay
                         // placed with `STALE_CONTENT_PREFIX` as pinned by existing tests.
                         if let Some(sep) = (i..args.len()).find(|&k| arg_at(k) == Some("--")) {
@@ -3779,7 +4183,7 @@ impl PriorWriteTracker {
             }];
         }
         // 3. Same-frame folder writes (or blanket `""` extraction into the
-        //  unknown starting folder).
+        //    unknown starting folder, review #25383 item 2, review #25386 item 2).
         let script_dir = script
             .rsplit_once('/')
             .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
@@ -3805,7 +4209,7 @@ impl PriorWriteTracker {
         // ALL distinct matches so an unrelated earlier path cannot shadow a
         // later matching one).
         let mut cross_frame = Vec::new();
-        // 4. Cross-frame file suffix match.
+        // 4. Cross-frame file suffix match (review #25391 item 4).
         for (written, writer_kind) in &self.files {
             let written_abs = written.starts_with('/');
             if written_abs != script_abs {
@@ -3826,7 +4230,7 @@ impl PriorWriteTracker {
                 }
             }
         }
-        // 5. Cross-frame folder write.
+        // 5. Cross-frame folder write (review #25423, review #25425).
         for (dir, writer_kind) in &self.dirs {
             if !dir.is_empty() && dir.starts_with('/') != script_abs {
                 let detail = PriorWriterDetail {
@@ -3843,12 +4247,17 @@ impl PriorWriteTracker {
     }
 }
 
-/// true only when a literal `sed` program consists
-/// solely of pure, self-contained `s` (flags strictly from `[gpiIm0-9]`), `y`,
-/// `d`, and `p` commands with optional simple addresses (line number, `$`, or
+/// review #25418, review #25423: true only when a literal `sed` program consists
+/// solely of pure, self-contained `s` (flags strictly from `[gpiIm0-9]`), `d`,
+/// and `p` commands with optional simple addresses (line number, `$`, or
 /// `/regex/` / `\cREGEXc`, optional `,addr2` / `,+N`, optional `!`). Any file
 /// or command verb (`r`/`R`/`e`/`w`/`W`/`a`/`i`/`c`), `e`/`w` flag, `{…}`
 /// block, backslash inside `[…]`, or unparseable syntax fails closed (`false`).
+/// review #27318 (review #27303): every byte the edit writes is a byte of the
+/// file or a literal of the command, so a replacement escape that makes or
+/// recases bytes ([`replacement_is_literal`]) and the `y` transliteration
+/// fail closed too: both are decoders whose output appears nowhere the judge
+/// looked.
 fn sed_program_is_self_contained(program: &str) -> bool {
     #[derive(Clone, Copy)]
     enum BracketState {
@@ -3971,7 +4380,7 @@ fn sed_program_is_self_contained(program: &str) -> bool {
             let Some(mut rest) = scan_delimited(after_slash, '/', true, false) else {
                 return AddrParse::Invalid;
             };
-            // GNU sed regex address modifiers are
+            // review #25443, review #25449: GNU sed regex address modifiers are
             // uppercase `I` and `M` only; lowercase `i` is the insert verb.
             while let Some(f) = rest.chars().next().filter(|c| matches!(c, 'I' | 'M')) {
                 rest = &rest[f.len_utf8()..];
@@ -4042,6 +4451,11 @@ fn sed_program_is_self_contained(program: &str) -> bool {
                 let Some(mut after_rep) = scan_delimited(after_pat, delim, false, true) else {
                     return false;
                 };
+                let replacement =
+                    &after_pat[..after_pat.len() - after_rep.len() - delim.len_utf8()];
+                if !replacement_is_literal(replacement) {
+                    return false;
+                }
                 while let Some(f) = after_rep
                     .chars()
                     .next()
@@ -4050,24 +4464,6 @@ fn sed_program_is_self_contained(program: &str) -> bool {
                     after_rep = &after_rep[f.len_utf8()..];
                 }
                 rest = after_rep;
-            }
-            Some('y') => {
-                let after_y = &rest[1..];
-                let Some(delim) = after_y.chars().next() else {
-                    return false;
-                };
-                if matches!(delim, '\n' | '\r' | '\\') {
-                    return false;
-                }
-                let Some(after_src) =
-                    scan_delimited(&after_y[delim.len_utf8()..], delim, false, false)
-                else {
-                    return false;
-                };
-                let Some(after_dst) = scan_delimited(after_src, delim, false, false) else {
-                    return false;
-                };
-                rest = after_dst;
             }
             _ => return false,
         }
@@ -4079,7 +4475,28 @@ fn sed_program_is_self_contained(program: &str) -> bool {
     }
 }
 
-/// Normalizes lexical path spellings for prefix comparison:
+/// review #27318: a `sed` `s` replacement whose output is the matched text or
+/// a literal of the command: after a backslash only a digit (`\0`-`\9`), `n`,
+/// `t`, an escaped newline or ASCII punctuation (the delimiter, `\\`, `\&`,
+/// `\.`). Any other escape (`\xHH`, `\oNNN`, `\dNNN`, `\cX`, `\U`, `\L`,
+/// `\u`, `\l`, `\E`, or one GNU and POSIX read differently) is refused.
+fn replacement_is_literal(replacement: &str) -> bool {
+    let mut chars = replacement.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && !chars.next().is_some_and(|escaped| {
+                escaped.is_ascii_digit()
+                    || escaped.is_ascii_punctuation()
+                    || matches!(escaped, 'n' | 't' | '\n')
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalizes lexical path spellings for prefix comparison (review #24528 gap 2):
 /// strips leading `./`, collapses repeated `//`, drops `/.` segments, and trims
 /// trailing `/` while preserving root `"/"`.
 fn normalize_lexical_path(path: &str) -> String {
@@ -4197,7 +4614,7 @@ fn payload_start(payload: &Payload) -> Option<usize> {
     }
 }
 
-/// a wrapper whose `options` (the words between it and what
+/// review #15050: a wrapper whose `options` (the words between it and what
 /// it runs) start its child in another folder or root: `env -C`/`--chdir`;
 /// `sudo -D`/`--chdir`, `-i`/`--login` (the user's home), `-R`/`--chroot`;
 /// `su`/`runuser` `-`, `-l`/`--login`; `pkexec` without `--keep-cwd` (the
@@ -4266,7 +4683,7 @@ pub(crate) fn sets_child_folder(wrapper: &str, options: &[&FactsWord]) -> bool {
     }
 }
 
-/// a wrapper that may also change its child's root or mount
+/// review #24654: a wrapper that may also change its child's root or mount
 /// view, so an absolute path there may name another file than the caller's.
 fn changes_child_root(wrapper: &str, options: &[&FactsWord]) -> bool {
     let words: Vec<&str> = options
@@ -4355,7 +4772,7 @@ fn bare_command(pipeline: &FactsPipeline) -> bool {
 /// Review of round 2 item 1 (F4): bash 5.3's `${ list; }` and `${| list; }`
 /// in raw text, which run `list` in this shell, also inside double quotes.
 /// Quote-blind on purpose (a heredoc body has no quoting, and a match only
-/// makes the folder or the path variables unknown). Round 3, A:
+/// makes the folder or the path variables unknown). Round 3, A (review #15522):
 /// read with backslash-newline pairs removed, as the shell reads a word.
 fn funsub_in_text(text: &str) -> bool {
     text.replace("\\\n", "")
@@ -4364,7 +4781,7 @@ fn funsub_in_text(text: &str) -> bool {
         .any(|window| window[..2] == *b"${" && matches!(window[2], b' ' | b'\t' | b'\n' | b'|'))
 }
 
-/// Review of round 2 item 1 (F4), landing-2 review L10: an
+/// Review of round 2 item 1 (F4), landing-2 review L10, review #15061: an
 /// unquoted zsh glob group holding `e` or `+`, which may run code in this
 /// shell (`*(Ne:'cd Y':)`, `*(+fn)`; zsh 5.9 takes any separator after `e`,
 /// `*(eXtrueX)` included, so any `e` counts). Not a group: text in single or
@@ -4461,34 +4878,77 @@ fn skip_dollar_region(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The index of the `close` that ends a group whose body starts at `from`
-/// (nesting and quotes honoured), or the length when there is none.
+/// (recursive nesting, ANSI-C `$'...'`, and double-quote escapes honoured;
+/// Bug 11), or the length when there is none.
 fn matching_close(bytes: &[u8], from: usize, open: u8, close: u8) -> usize {
-    let mut depth = 0usize;
-    let mut at = from;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if byte == b'\\' {
-            at += 2;
-            continue;
+    fn scan(bytes: &[u8], from: usize, open: u8, close: u8, depth_limit: usize) -> usize {
+        if depth_limit == 0 {
+            return bytes.len();
         }
-        if matches!(byte, b'\'' | b'"') && byte != open && byte != close {
-            at = bytes[at + 1..]
-                .iter()
-                .position(|next| *next == byte)
-                .map_or(bytes.len(), |offset| at + 1 + offset + 1);
-            continue;
-        }
-        if byte == open {
-            depth += 1;
-        } else if byte == close {
-            if depth == 0 {
-                return at;
+        let mut depth = 0usize;
+        let mut at = from;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if byte == b'\\' {
+                at = (at + 2).min(bytes.len());
+                continue;
             }
-            depth -= 1;
+            if byte == b'$' && bytes.get(at + 1) == Some(&b'\'') {
+                at += 2;
+                while at < bytes.len() {
+                    if bytes[at] == b'\\' {
+                        at = (at + 2).min(bytes.len());
+                    } else if bytes[at] == b'\'' {
+                        at += 1;
+                        break;
+                    } else {
+                        at += 1;
+                    }
+                }
+                continue;
+            }
+            if byte == b'\'' && byte != open && byte != close {
+                at = bytes[at + 1..]
+                    .iter()
+                    .position(|next| *next == b'\'')
+                    .map_or(bytes.len(), |offset| at + 1 + offset + 1);
+                continue;
+            }
+            if byte == b'"' && byte != open && byte != close {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at = (at + 2).min(bytes.len()),
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        b'$' if bytes.get(at + 1) == Some(&b'(') => {
+                            let end = scan(bytes, at + 2, b'(', b')', depth_limit - 1);
+                            at = (end + 1).min(bytes.len());
+                        }
+                        b'$' if bytes.get(at + 1) == Some(&b'{') => {
+                            let end = scan(bytes, at + 2, b'{', b'}', depth_limit - 1);
+                            at = (end + 1).min(bytes.len());
+                        }
+                        _ => at += 1,
+                    }
+                }
+                continue;
+            }
+            if byte == open {
+                depth += 1;
+            } else if byte == close {
+                if depth == 0 {
+                    return at;
+                }
+                depth -= 1;
+            }
+            at += 1;
         }
-        at += 1;
+        bytes.len()
     }
-    bytes.len()
+    scan(bytes, from, open, close, 32)
 }
 
 /// r9's gate, refined (landing-2 review L10's measure): an arithmetic or
@@ -4496,9 +4956,9 @@ fn matching_close(bytes: &[u8], from: usize, open: u8, close: u8) -> usize {
 /// `$((S++))`, `$((S<<=1))`, `$[S=1]`, `${S=x}`, `${S:=x}`, zsh's
 /// `${S::=x}`, `${(A)S=x}`, and a subscript that assigns (`${A[S=1]}`).
 /// zsh's `${=S}` splits and `$((a == b))` compares; neither counts. Nested
-/// expansions are scanned too; quote-blind on purpose. A `$`, a
-/// backslash-newline, then `{S::=x}` is `${S::=x}`, so the text is read with
-/// the pairs removed.
+/// expansions are scanned too; quote-blind on purpose. Round 3, A (Reviewer
+/// #15522, measured in zsh 5.9): a `$`, a backslash-newline, then
+/// `{S::=x}` is `${S::=x}`, so the text is read with the pairs removed.
 fn assigning_expansion(raw: &str) -> bool {
     let joined = raw.replace("\\\n", "");
     let raw = joined.as_str();
@@ -4733,7 +5193,7 @@ fn this_shells_variables(context: &[ExecContext]) -> bool {
         | ExecContext::ShellCString
         | ExecContext::HeredocScript
         | ExecContext::StdinScript => true,
-        // Round 3: the same compounds as `files_count_here`.
+        // Round 3 (review #15560): the same compounds as `files_count_here`.
         ExecContext::CompoundBody(shape) => {
             !matches!(shape, CompoundKind::Subshell | CompoundKind::Brace)
         }
@@ -4787,12 +5247,12 @@ fn may_set_home(simple: &FactsSimple) -> bool {
         || simple.args.iter().any(|word| names_home(&word.value))
 }
 
-/// U28 W1: PowerShell's folder movers, as a Windows client's
+/// U28 W1 (review #16226): PowerShell's folder movers, as a Windows client's
 /// POSIX-named tool may send them: `Set-Location`, its alias `sl`,
 /// `Push-Location` and `Pop-Location`, also module-qualified (the backslash
 /// kept when quoted, eaten when not). `program` is lowercased already. The
 /// walker doesn't resolve them, so the folder after one is lost, never the
-/// starting one.
+/// starting one (each gave `Start` at master `20a4e3b1`, Reviewer probe 1).
 fn powershell_moves_folder(program: &str) -> bool {
     let name = program.rsplit('\\').next().unwrap_or(program);
     let name = name
@@ -4839,8 +5299,8 @@ fn inert_program(program: &str) -> bool {
             | "du"
             | "df"
             | "nl"
-            // Bootstrap #2: read-only probes, the first
-            // being lab-port guard `ss -ltn | grep … && exit 1;`.
+            // Bootstrap #2 (review #21658): read-only probes, the first
+            // being reviewer's lab-port guard `ss -ltn | grep … && exit 1;`.
             | "ss"
             | "ps"
             | "id"
@@ -4849,7 +5309,7 @@ fn inert_program(program: &str) -> bool {
     )
 }
 
-/// whether a program word names the system
+/// review #21724, review #21787: whether a program word names the system
 /// program `name` exactly: a bare name (found on `PATH`) or a file directly in
 /// a system binary folder, spelled as `name`. A relative or other pathed word
 /// may be a local script named like an inert program, and a name that matches
@@ -4868,7 +5328,7 @@ fn system_program_word(program: &str, name: &str) -> bool {
     base == name
 }
 
-/// whether a program word's bytes are surely its value: a
+/// review #21858: whether a program word's bytes are surely its value: a
 /// literal word whose source text is its value, with no quoting, escape or
 /// expansion. ANSI-C quoting decodes to characters where the shell gives
 /// bytes, and drops an escape it cannot represent (`$'s\U00110000s'` reads
@@ -4878,7 +5338,7 @@ fn plain_word(word: &FactsWord) -> bool {
     literal(word) && word.raw == word.value
 }
 
-/// Bootstrap #2: whether an inert probe's
+/// Bootstrap #2 (review #21658), review #21787: whether an inert probe's
 /// arguments surely make it write no file. `ps`, `id`, `uname` and `whoami`
 /// write none whatever their arguments. `ss` writes one with `-D FILE` or
 /// `--diag=FILE`, so it stays inert only on a positive match: every argument
@@ -4900,7 +5360,7 @@ fn probe_writes_nothing(program: &str, args: &[&FactsWord]) -> bool {
         })
 }
 
-/// Review of fix F: a function name the shell itself runs, with
+/// Review of fix F (review #16318): a function name the shell itself runs, with
 /// no call word: zsh's `TRAP…` functions (`TRAPDEBUG` runs before each
 /// command under `zsh -c`, measured in zsh 5.9: fn-steer-probe-20261115b.txt)
 /// and its hook functions, and the not-found handlers of zsh and bash.
@@ -4922,7 +5382,7 @@ fn shell_hook_function(name: &str) -> bool {
         )
 }
 
-/// F5: a trap whose every signal word is literally `EXIT`,
+/// F5 (review #16359): a trap whose every signal word is literally `EXIT`,
 /// `0` or zsh's `SIGEXIT` runs once its shell is done. Any other word, a
 /// word that isn't literal, a mix (`EXIT INT`) or a lower-case name (bash
 /// takes it; it isn't read) is a trap that can run again. With no signal
@@ -4931,6 +5391,27 @@ fn exit_only_trap(signals: &[&FactsWord]) -> bool {
     signals
         .iter()
         .all(|word| literal(word) && matches!(word.value.as_str(), "EXIT" | "0" | "SIGEXIT"))
+}
+
+/// review #27202: a command in this context runs in the walked shell itself:
+/// at the top level or in a brace group, an `if`, a loop or a `case` there,
+/// never in a subshell, a pipeline stage, a function body, a substitution or
+/// another command's text.
+fn runs_in_this_shell(context: &[ExecContext]) -> bool {
+    context.iter().all(|entry| {
+        matches!(
+            entry,
+            ExecContext::TopLevel
+                | ExecContext::CompoundBody(
+                    CompoundKind::Brace
+                        | CompoundKind::If
+                        | CompoundKind::While
+                        | CompoundKind::Until
+                        | CompoundKind::For
+                        | CompoundKind::Case
+                )
+        )
+    })
 }
 
 /// Fix F, review 3: the words that, run in this shell, may move it.
@@ -4948,7 +5429,7 @@ fn may_be_flag(word: &FactsWord, letter: char) -> bool {
             && word.value.contains(letter))
 }
 
-/// a variable whose value defines or switches what a command
+/// review #14629 (2): a variable whose value defines or switches what a command
 /// word runs: zsh's `functions` and `options` and its alias tables, bash's
 /// `BASH_ALIASES`, and `POSIXLY_CORRECT`; whole, by subscript, or with `+=`.
 /// Fix F, review 2: zsh's hook arrays name functions the shell runs with no
@@ -4981,7 +5462,7 @@ fn changes_shell_commands(name: &str) -> bool {
     )
 }
 
-/// `set` with only its plain options (`-e`, `-u`, `-x`,
+/// review #14629 (1): `set` with only its plain options (`-e`, `-u`, `-x`,
 /// `-o pipefail` and the like) or positional parameters. Anything else,
 /// such as `-r`, `-o restricted` or `-P`, or a word built at run time, is not.
 fn plain_set_operands(args: &[&FactsWord]) -> bool {
@@ -5037,7 +5518,7 @@ fn plain_set_operands(args: &[&FactsWord]) -> bool {
 }
 
 /// D-10: a redirection that writes or creates its target.
-/// a redirection that may put text in a file. Besides
+/// review #24575 item 2: a redirection that may put text in a file. Besides
 /// the kinds [`writes_a_file`] names, an implicit-fd `>&` whose target is not
 /// literal: bash redirects stdout and stderr to a file when the word doesn't
 /// expand to digits or `-` (`syntax.rs` turns only a literal one into
@@ -5063,7 +5544,7 @@ fn writes_a_file(kind: RedirectionKind) -> bool {
 
 // These explicit assignments can change program lookup or load code before
 // an interpreter handles its operands. Never consult the host environment.
-fn changes_program_authority(name: &str) -> bool {
+pub(crate) fn changes_program_authority(name: &str) -> bool {
     matches!(
         name,
         "PATH"
@@ -5077,7 +5558,7 @@ fn changes_program_authority(name: &str) -> bool {
             | "RUBYOPT"
             | "PERL5OPT"
             | "LUA_INIT"
-            // xtrace with PS4 runs command substitutions;
+            // Reviewer review F1: xtrace with PS4 runs command substitutions;
             // the loader, gconv and module paths load other code.
             | "SHELLOPTS"
             | "BASHOPTS"
@@ -5099,7 +5580,8 @@ fn changes_program_authority(name: &str) -> bool {
     }
 }
 
-/// What one command may do to the path variables inside a subshell body.
+/// Batch item 2 (a) (review #25453, review #25459, review #25462, #25471): what
+/// one command may do to the path variables of the rest of the list.
 #[derive(Default)]
 struct VarEffects {
     /// Any variable may change: every recorded value is forgotten.
@@ -5108,6 +5590,21 @@ struct VarEffects {
     names: Vec<String>,
 }
 
+/// Batch item 2 (a): before, any compound forgot every path variable, so a
+/// wait loop before a runner hid the runner from the judge (review #25453). A
+/// compound is now read like the commands in it: [`may_set_variables`] for
+/// each simple command in its bodies, the simple command's word and
+/// redirection checks for its own parts (loop words, the `case` subject and
+/// patterns, the `[[ … ]]` text, its redirections), and only its own name for
+/// a `for` or `select` loop. A subshell's body sets nothing here; its own
+/// redirections still count. These forget everything: a function definition
+/// (a later call runs its body here), a coprocess (it sets `NAME` and
+/// `NAME_PID`), `(( … ))` and an arithmetic `for` (arithmetic assigns),
+/// `[[ … ]]` with an arithmetic operator, `-v` or a subscript (`[[ 1 -eq
+/// S=1 ]]`, `[[ -v a[S=2] ]]` assign in bash 5.3.9 and zsh 5.9), a compound
+/// with assignments of its own, and a compound the parse budget cut (its
+/// unseen rest may assign). The checks run before the body is walked, so a
+/// use ahead of the body's own assignment stays unresolved.
 fn command_var_effects(command: &FactsCommand, effects: &mut VarEffects, in_body: bool) {
     if effects.all {
         return;
@@ -5121,9 +5618,16 @@ fn command_var_effects(command: &FactsCommand, effects: &mut VarEffects, in_body
     }
 }
 
-/// Simple commands in a subshell body keep path variables only when they run an
-/// external program or a known inert builtin whose arguments `may_set_variables`
-/// checks in full.
+/// Batch item 2 (a), the net for compound bodies. Before item 2 a body
+/// always forgot every path variable; now a simple command in one keeps them
+/// only when the shell cannot assign by running it: a program it starts as a
+/// file (a path, or a name that is no builtin or reserved word of bash, zsh or
+/// POSIX sh, [`SHELL_BUILTINS`]), or one of [`BODY_INERT_BUILTINS`], whose
+/// arguments [`may_set_variables`] checks in full. Any other builtin in a body
+/// still forgets everything, so a builtin [`may_set_variables`] does not know
+/// can't reach a body that used to forget. A function or alias the shell
+/// brings from outside the command text is the walker's stated limit, at the
+/// top level as here.
 fn body_command_keeps_vars(simple: &FactsSimple) -> bool {
     let Some(program) = &simple.program else {
         return true;
@@ -5134,11 +5638,19 @@ fn body_command_keeps_vars(simple: &FactsSimple) -> bool {
     name.contains('/') || !SHELL_BUILTINS.contains(&name) || BODY_INERT_BUILTINS.contains(&name)
 }
 
+/// Batch item 2 (a): builtins a compound body may run and keep the path
+/// variables, because [`may_set_variables`] reads all they can assign
+/// (`printf -v` and numbers, `wait -p`, `[ -v …]`, an arithmetic count).
 const BODY_INERT_BUILTINS: &[&str] = &[
     ":", "true", "false", "echo", "printf", "pwd", "exit", "break", "continue", "return", "shift",
     "[", "[[", "test", "wait", "kill",
 ];
 
+/// Batch item 2 (a), probed 2026-12-03 (bash 5.3.9, zsh 5.9): the word a
+/// simple command runs in this shell, past the reserved word `time` (and its
+/// `-p`) and zsh's precommand words `noglob`, `nocorrect` and `-` (`time read
+/// S`, `noglob read S`), with the words after it. None when a word they hide
+/// is not literal or is shaped like an assignment (`time S=/b`).
 fn past_precommand_words<'a>(
     program: &'a FactsWord,
     args: &'a [FactsWord],
@@ -5166,15 +5678,6 @@ fn past_precommand_words<'a>(
     Some((name, args))
 }
 
-fn assignment_shaped(word: &str) -> bool {
-    let Some(eq) = word.find('=') else {
-        return false;
-    };
-    let head = word[..eq].strip_suffix('+').unwrap_or(&word[..eq]);
-    let name = head.split('[').next().unwrap_or(head);
-    valid_env_name(name)
-}
-
 fn compound_var_effects(compound: &FactsCompound, effects: &mut VarEffects) {
     if compound.cut
         || !compound.assignments.is_empty()
@@ -5182,31 +5685,27 @@ fn compound_var_effects(compound: &FactsCompound, effects: &mut VarEffects) {
             compound.shape,
             CompoundKind::FunctionDef | CompoundKind::Coproc | CompoundKind::Arith
         )
-        || redirections_may_assign(&compound.redirections)
     {
         effects.all = true;
         return;
     }
-    let own_words: &[FactsWord] = match compound.shape {
-        CompoundKind::For | CompoundKind::Select => match compound.words.split_first() {
-            Some((name, rest))
-                if literal(name) && valid_env_name(&name.value) && name.value != "IFS" =>
-            {
+    // A word loop's first word is its name (`parse_for`); an arithmetic
+    // `for ((…))` keeps its text there instead.
+    if matches!(compound.shape, CompoundKind::For | CompoundKind::Select) {
+        match compound.words.first() {
+            // `IFS` splits every unquoted `$NAME/…` that follows (own_temp's r6).
+            Some(name) if literal(name) && valid_env_name(&name.value) && name.value != "IFS" => {
                 effects.names.push(name.value.clone());
-                rest
             }
             _ => {
                 effects.all = true;
                 return;
             }
-        },
-        CompoundKind::Test if compound.words.iter().any(test_text_may_assign) => {
-            effects.all = true;
-            return;
         }
-        _ => &compound.words,
-    };
-    if own_words.iter().any(|word| may_assign_in_word(word, false)) {
+    }
+    // The loop name is a literal valid name, which none of these checks
+    // reads as assigning (review #28267: one rule, shared with the proxy).
+    if compound_words_may_assign(compound) {
         effects.all = true;
         return;
     }
@@ -5225,12 +5724,69 @@ fn compound_var_effects(compound: &FactsCompound, effects: &mut VarEffects) {
     }
 }
 
-fn test_text_may_assign(word: &FactsWord) -> bool {
-    word.raw.split_whitespace().any(|token| {
-        matches!(token, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v") || token.contains('[')
+/// Whether a compound's own words or redirections may assign as the shell
+/// reads them: a redirection that may assign, a `[[ … ]]` operand read as
+/// arithmetic or a subscript, a word whose expansion may assign. The one
+/// rule [`compound_var_effects`] applies before a compound's bodies, and the
+/// proxy's configured-run proof, which reads the bodies itself (Reviewer
+/// #28250, #28267).
+pub fn compound_words_may_assign(compound: &FactsCompound) -> bool {
+    redirections_may_assign(&compound.redirections)
+        || (compound.shape == CompoundKind::Test && test_words_may_assign(&compound.words))
+        || compound
+            .words
+            .iter()
+            .any(|word| may_assign_in_word(word, false))
+}
+
+/// Batch item 2 (a): `[[ … ]]` text whose operands are read as arithmetic
+/// (`-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`), whose `-v` reads a subscript,
+/// or with any subscript or bracket at all (over-broad on purpose: a match
+/// only forgets the path variables). Reviewer ef66c36c items 2-3 (probed, bash
+/// 5.3 and zsh 5.9: f4-fix678e-ops.txt, every unary and binary operator):
+/// zsh also reads `-t`'s operand as arithmetic (`[[ -t S=0 ]]`, `S++`, a
+/// name whose value assigns), so a `-t` followed by anything but a plain
+/// integer may assign (`[[ -t 0 ]]` does not); both shells drop a
+/// backslash-newline before reading an operator (`-\<newline>eq`); and `(`,
+/// `)`, `&&`, `||` and `!` need no spaces (`[[ (-t S=0) ]]`, `x&&-t S=0`).
+/// The words are read as one text, so `-t` and its operand may sit in two.
+fn test_words_may_assign(words: &[FactsWord]) -> bool {
+    let text = words
+        .iter()
+        .map(|word| word.raw.replace("\\\n", ""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens: Vec<&str> = text
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | '&' | '|' | '!'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(at, token)| {
+        matches!(*token, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v")
+            || token.contains('[')
+            || (*token == "-t"
+                && tokens
+                    .get(at + 1)
+                    .is_some_and(|operand| *operand != "]]" && !plain_integer(operand)))
     })
 }
 
+/// Text arithmetic could assign through: an `=` other than the test
+/// operators `=`, `==` and `!=`, or `++`/`--` (review #28353).
+fn arithmetic_text_may_assign(text: &str) -> bool {
+    (text.contains('=') && !matches!(text, "=" | "==" | "!="))
+        || text.contains("++")
+        || text.contains("--")
+}
+
+/// A word zsh's arithmetic reads as a number and nothing else: digits after
+/// an optional sign.
+fn plain_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A redirection that may assign in this shell: a target word that may
+/// assign, or an unquoted heredoc body that may (Landing-2 review L1).
 fn redirections_may_assign(redirections: &[FactsRedirection]) -> bool {
     redirections.iter().any(|redirection| {
         may_assign_in_word(&redirection.target, false)
@@ -5241,19 +5797,21 @@ fn redirections_may_assign(redirections: &[FactsRedirection]) -> bool {
     })
 }
 
-/// An argument zsh reads as arithmetic (`shift`, `break`, `continue`,
-/// `return`, a numeric `printf` conversion) may assign (`shift S=1`,
-/// `printf %d S=5`) unless it is a plain integer. A name is evaluated too,
-/// and its value may assign (`B` holding `SP=1`); one that is not literal
-/// may hold either.
+/// Batch item 2 (a), probed 2026-12-03 in zsh 5.9: an argument zsh reads as
+/// arithmetic (`shift`, `break`, `continue`, `return`, a numeric `printf`
+/// conversion) may assign (`shift S=1`, `printf %d S=5`) unless it is a plain
+/// integer. A name is evaluated too, and its value may assign (`B` holding
+/// `SP=1`, the proxy's own-temp rule B3); one that is not literal may hold
+/// either.
 fn arithmetic_word_may_assign(word: &FactsWord) -> bool {
     let digits = word.value.strip_prefix(['-', '+']).unwrap_or(&word.value);
     !(literal(word) && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// A `printf` whose format has a numeric conversion or a `*` width or
-/// precision reads those arguments as arithmetic in zsh (`printf '%d' S=5`);
-/// the format is reused for extra arguments, so every argument counts.
+/// Batch item 2 (a): a `printf` whose format has a numeric conversion or a
+/// `*` width or precision reads those arguments as arithmetic in zsh
+/// (`printf '%d' S=5`); the format is reused for extra arguments, so every
+/// argument counts.
 fn printf_numbers_may_assign(args: &[FactsWord]) -> bool {
     let args = match args.first() {
         Some(word) if literal(word) && word.value == "--" => &args[1..],
@@ -5301,10 +5859,10 @@ fn printf_numbers_may_assign(args: &[FactsWord]) -> bool {
     numeric && rest.iter().any(arithmetic_word_may_assign)
 }
 
-/// `print -v NAME` assigns, and `print -f FORMAT` formats like `printf`.
-/// Options end at the first word that is not one, or at `-` or `--`; `-u`,
-/// `-C`, `-x` and `-X` take the next word. A word that is not literal may be
-/// either.
+/// Batch item 2 (a), probed 2026-12-03 in zsh 5.9: `print -v NAME` assigns,
+/// and `print -f FORMAT` formats like `printf`. Options end at the first word
+/// that is not one, or at `-` or `--`; `-u`, `-C`, `-x` and `-X` take the next
+/// word. A word that is not literal may be either.
 fn print_may_assign(args: &[FactsWord]) -> bool {
     let mut words = args.iter();
     while let Some(word) = words.next() {
@@ -5325,13 +5883,27 @@ fn print_may_assign(args: &[FactsWord]) -> bool {
     false
 }
 
+/// Batch item 2 (a), probed 2026-12-03 (bash 5.3.9, zsh 5.9): a word shaped
+/// like an assignment (`NAME=…`, `NAME+=…`, `NAME[…]=…`). Behind `time` or a
+/// zsh precommand word it assigns in this shell (`time S=/b`).
+fn assignment_shaped(word: &str) -> bool {
+    let Some(eq) = word.find('=') else {
+        return false;
+    };
+    let head = word[..eq].strip_suffix('+').unwrap_or(&word[..eq]);
+    let name = head.split('[').next().unwrap_or(head);
+    valid_env_name(name)
+}
+
 /// F5: whether a simple command could set or unset a shell variable for the
 /// rest of the list: a plain assignment, a non-literal program, the builtins
 /// that assign variables, and a special builtin with prefix assignments
 /// (POSIX keeps those). A prefix assignment on any other command only
 /// changes that command's environment. Compounds are read by
-/// [`command_var_effects`]; called with one, this answers yes.
-fn may_set_variables(command: &FactsCommand) -> bool {
+/// [`command_var_effects`]; called with one, this answers yes. Public for
+/// the proxy's configured-run proof (review #28250), so a quiet step there
+/// follows every shape this learns.
+pub fn may_set_variables(command: &FactsCommand) -> bool {
     let FactsCommand::Simple(simple) = command else {
         return true;
     };
@@ -5341,9 +5913,9 @@ fn may_set_variables(command: &FactsCommand) -> bool {
     if !literal(program) {
         return true;
     }
-    // A word that runs code in this shell (`${ S=…; }`, a zsh `(e…)`
-    // qualifier) or an expansion that may assign (`$((S=5))`, `$((S++))`,
-    // `${S:=…}`, an array subscript `${A[S=1]}`).
+    // r9's gate (review #15050): a word that runs code in this shell
+    // (`${ S=…; }`, a zsh `(e…)` qualifier) or an expansion that may assign
+    // (`$((S=5))`, `$((S++))`, `${S:=…}`, an array subscript `${A[S=1]}`).
     if simple
         .args
         .iter()
@@ -5358,15 +5930,20 @@ fn may_set_variables(command: &FactsCommand) -> bool {
     {
         return true;
     }
-    // A builtin's heredoc is expanded in this shell; an unquoted body that
-    // may assign (any program, on purpose). Its target word may assign too.
+    // Landing-2 review L1: a builtin's heredoc is expanded in this shell; an
+    // unquoted body that may assign (any program, on purpose). Its target
+    // word may assign too (r9's gate).
     if redirections_may_assign(&simple.redirections) {
         return true;
     }
     // bash's `{NAME}>file` (any redirection operator right after a `{NAME}`
-    // word) stores the descriptor it opens in NAME, in this shell. Zsh also
-    // takes it after spaces (`: x {W} >/dev/null`), so a redirection after the
-    // word with no word between counts, the call scope's rule.
+    // word) stores the descriptor it opens in NAME, in this shell. Round 3
+    // (review #15546, #15551; review #15550): zsh also takes it after spaces
+    // (`: x {W} >/dev/null`, measured 2026-11-13), so a redirection after the
+    // word with no word between counts, the call scope's rule
+    // (`chmod_named_descriptor`). Counted first: 0 verdicts and 0 facts
+    // moved (`r3_walker_fd_count.sh`). A program word `{X}` is not literal,
+    // so the check above already answers for it.
     if simple.args.iter().any(|word| {
         word.value
             .strip_prefix('{')
@@ -5387,15 +5964,16 @@ fn may_set_variables(command: &FactsCommand) -> bool {
     }) {
         return true;
     }
-    // The reserved word `time` and zsh's precommand words `noglob`,
-    // `nocorrect` and `-` run the next word in this shell (`time read S`,
-    // `noglob read S`, `time S=/b`), so the checks below read past them. A
-    // word they hide that is not literal may be anything.
+    // Batch item 2 (a), probed 2026-12-03 (bash 5.3.9, zsh 5.9): the
+    // reserved word `time` and zsh's precommand words `noglob`, `nocorrect`
+    // and `-` run the next word in this shell (`time read S`, `noglob read
+    // S`, `time S=/b`), so the checks below read past them. A word they hide
+    // that is not literal may be anything.
     let Some((name, args)) = past_precommand_words(program, &simple.args) else {
         return true;
     };
-    // `D+=/sub` and zsh's `D[1]=x` aren't assignment names to the parser, so
-    // they arrive as a program word.
+    // Landing-2 review L3: `D+=/sub` and zsh's `D[1]=x` aren't assignment
+    // names to the parser, so they arrive as a program word.
     if appends_or_subscripts(name) {
         return true;
     }
@@ -5420,18 +5998,28 @@ fn may_set_variables(command: &FactsCommand) -> bool {
         "read" | "mapfile" | "readarray" | "getopts" | "declare" | "typeset" | "export"
         | "local" | "readonly" | "unset" | "let" | "eval" | "source" | "." | "builtin"
         | "command" | "exec" => true,
-        // zsh's assigning builtins (`integer S=5`, `vared S`, `zparseopts -A S`),
-        // code run in this shell (`emulate sh -c '…'`, `repeat 1 S=/b`,
-        // `repeat S=1 :`), loop forms, and builtins that load code into this
-        // shell (`enable -f`, `zmodload`, `autoload`).
+        // Batch item 2 (a), probed 2026-12-03 in zsh 5.9: zsh's assigning
+        // builtins (`integer S=5`, `vared S`, `zparseopts -A S`), code run in
+        // this shell (`emulate sh -c '…'`, `repeat 1 S=/b`, `repeat S=1 :`), a
+        // loop form the parser does not take, and builtins that load code
+        // into this shell (`enable -f`, `zmodload`, `autoload`).
         "integer" | "float" | "private" | "vared" | "zparseopts" | "emulate" | "repeat"
         | "foreach" | "enable" | "zmodload" | "autoload" => true,
-        // History re-runs (`r`, `fc`), completion builtins, and zsh module
-        // builtins that assign once loaded (`strftime -s`, `zstat -A`, …).
+        // The proxy's own-temp census (r6): history re-runs (`r`, `fc`), a
+        // completion builtin with no decision, and zsh module builtins that
+        // assign once a shell loads them (`strftime -s`, `zstat -A`, `stat -H`/`-A`, …).
         "r" | "fc" | "compset" | "strftime" | "sysread" | "sysopen" | "zsystem" | "zstat"
-        | "zselect" | "ztcp" | "zsocket" | "pcre_match" | "pcre_compile" | "zgetattr"
+        | "stat" | "zselect" | "ztcp" | "zsocket" | "pcre_match" | "pcre_compile" | "zgetattr"
         | "zlistattr" | "ztie" | "zpty" | "nameref" => true,
-        // bash's `jobs -x` runs its command here; zsh's `set -A` assigns an array.
+        // bash's `jobs -x` runs the command it is handed here; zsh's `set -A`
+        // assigns an array.
+        // review #25515, measured in zsh 5.9 (each autoloads): `zformat -f S`,
+        // `zregexparse S …` and `getln S` assign; `zstyle` does with an
+        // option (`-s`, `-a`, `-b`, `-g`, `-T`; `-e` stores code it runs).
+        "zformat" | "zregexparse" | "getln" => true,
+        "zstyle" => args
+            .iter()
+            .any(|word| !literal(word) || word.value.starts_with('-')),
         "jobs" => args.iter().any(|word| {
             !literal(word) || (word.value.starts_with('-') && word.value.contains('x'))
         }),
@@ -5440,18 +6028,40 @@ fn may_set_variables(command: &FactsCommand) -> bool {
         }),
         "shift" | "break" | "continue" | "return" => args.iter().any(arithmetic_word_may_assign),
         "print" => print_may_assign(args),
-        // Both shells: `-v` evaluates a subscript (`[ -v 'a[S=2]' ]`).
-        "[" | "test" => args
-            .iter()
-            .any(|word| word.value == "-v" || word.value.contains('[')),
+        // Both shells: `-v` evaluates a subscript (`[ -v 'a[S=2]' ]`). zsh
+        // reads `-t`'s operand as arithmetic (`[ -t S=0 ]`, `test -t S++`;
+        // Reviewer ef66c36c item 2), unless it is a plain integer (`[ -t 1 ]`);
+        // `[`'s closing `]` is no operand. An operator that comes from a
+        // variable (`[ "$O" S=0 ]` with `O=-t` in zsh) is a stated limit
+        // here; the proxy's configured-run proof refuses it.
+        "[" | "test" => {
+            let operands = match (name, args.split_last()) {
+                ("[", Some((last, rest))) if last.raw == "]" => rest,
+                _ => args,
+            };
+            // review #28353: an operator may come from a variable (`[ "$O"
+            // S=0 ]` with `O=-t` assigns in zsh), so a non-literal word with
+            // another that arithmetic could assign through forgets too;
+            // `[ "$a" = b ]` keeps the variables. A bare name whose value
+            // assigns, behind such an operator, stays a stated limit.
+            let dynamic = operands.iter().any(|word| !literal(word));
+            operands.iter().enumerate().any(|(at, word)| {
+                word.value == "-v"
+                    || word.value.contains('[')
+                    || (word.value == "-t"
+                        && operands.get(at + 1).is_some_and(arithmetic_word_may_assign))
+                    || (dynamic && literal(word) && arithmetic_text_may_assign(&word.value))
+            })
+        }
         // A `[[ … ]]` with no shell operator inside stays a `[[` program with
-        // data arguments, so its arithmetic operands, `-v` and subscripts are
-        // read here (`[[ 1 -eq S=1 ]]` assigns).
-        "[[" => args.iter().any(test_text_may_assign),
-        // A trap's code runs in this shell later (`trap 'D=/b' DEBUG`).
+        // data arguments (`parse_command`), so its arithmetic operands, `-v`
+        // and subscripts are read here (`[[ 1 -eq S=1 ]]` assigns).
+        "[[" => test_words_may_assign(args),
+        // Landing-2 review L3: a trap's code runs in this shell later
+        // (`trap 'D=/b' DEBUG` before each command).
         "trap" => true,
         // `-v` comes first; a first word that is not literal may be it
-        // (`printf $O S x`, `printf {-v,S} x`), or a numeric conversion in zsh.
+        // (`printf $O S x`, `printf {-v,S} x`).
         "printf" => {
             args.first()
                 .is_some_and(|word| !literal(word) || word.value.starts_with("-v"))
@@ -5483,9 +6093,10 @@ fn appends_or_subscripts(word: &str) -> bool {
 /// Landing-2 review L4: names bash or zsh set themselves, whose value an
 /// assignment doesn't keep (`_`, `PWD`/`OLDPWD` after a cd, `LINENO`,
 /// `SECONDS`, `RANDOM`, `BASHPID`, …; probed in bash 5.3.9 and zsh 5.9).
-/// The one list every resolver of a variable's value uses (measured `REPLY`,
-/// `OPTARG`, `MAPFILE` and the rest in bash, `bash --posix`, zsh and dash).
-/// Also every name the shells mark as their own: zsh
+/// The one list every resolver of a variable's value uses (round 3, A:
+/// review #15340 measured `REPLY`, `OPTARG`, `MAPFILE` and the rest in bash,
+/// `bash --posix`, zsh and dash). Round 3, A (review #15459, review #15460):
+/// also every name the shells mark as their own, read on 2026-11-13: zsh
 /// 5.9's `${(k)parameters[(R)*special*]}` with every module loaded (the tied
 /// pairs `path`/`PATH`, the prompt names, `USERNAME`, …) and a clean bash's
 /// `env -i bash --norc --noprofile -c 'compgen -v'` (`SHELLOPTS`, …).
@@ -5523,6 +6134,9 @@ pub fn shell_managed_name(name: &str) -> bool {
         "TRY_BLOCK_ERROR",
         "TRY_BLOCK_INTERRUPT",
         "MATCH",
+        // review #25515: `[[ … =~ … ]]` overwrites it (bash; zsh with the
+        // `BASH_REMATCH` option).
+        "BASH_REMATCH",
         "MBEGIN",
         "MEND",
         "match",
@@ -5662,7 +6276,7 @@ pub fn shell_managed_name(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
-/// r9's gate: a word that may assign a variable in this
+/// r9's gate (review #15050): a word that may assign a variable in this
 /// shell: code run in it (a funsub, [`zsh_glob_code`]), or an arithmetic or
 /// parameter expansion that assigns ([`assigning_expansion`]). Over-broad on
 /// purpose: a match only drops the path variables' values.
@@ -5683,7 +6297,7 @@ fn role_mutator<'a>(program: &str, mut args: impl Iterator<Item = &'a FactsWord>
 
 /// Standard system binary directories that `env [-i] PATH=…` may name without
 /// redirecting program lookup to a user- or attacker-writable folder
-/// (i); keeps `env PATH=/fixture/fakebin bash /fixture/data`
+/// (review #24497 (3)(i); keeps `env PATH=/fixture/fakebin bash /fixture/data`
 /// rejected).
 const SAFE_ENV_PATH_DIRS: &[&str] = &[
     "/bin",
@@ -5696,10 +6310,11 @@ const SAFE_ENV_PATH_DIRS: &[&str] = &[
 
 /// Standard system directories that hold user interpreters (`bash`, `sh`,
 /// `python3`, `node`, …). Once one appears before any untrusted entry in
-/// `PATH`, a later untrusted entry cannot shadow the system interpreter.
+/// `PATH`, a later untrusted entry cannot shadow the system interpreter
+/// (review #25321 item 4).
 const SAFE_INTERPRETER_PATH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
 
-/// Order-aware `PATH` safety check: returns the first
+/// Order-aware `PATH` safety check (review #25321 item 4): returns the first
 /// untrusted/relative/empty/active-dir entry that appears BEFORE a safe system
 /// interpreter directory, or `None` when a safe interpreter directory comes
 /// first (or every entry is a safe system directory).
@@ -5875,11 +6490,14 @@ fn exact_local_resolution(
                 | "nice"
                 | "timeout"
                 | "nohup"
-                // Round 3: the same file in the same root
+                // Round 3 (review #15556): the same file in the same root
                 // and folder, in a new session.
                 | "setsid"
                 | "stdbuf"
                 | "time"
+                // A scope runs the command as systemd-run's own child: the
+                // same folder, environment and files (review #28392).
+                | "systemd-run"
                 | "bash"
                 | "sh"
                 | "zsh"
@@ -5914,6 +6532,15 @@ fn exact_local_resolution(
                     .split_once('=')
                     .is_some_and(|(name, _)| changes_program_authority(name))
             }),
+            // Reviewer (Orchestrator #28423): systemd-run rewrites its command's
+            // words before they run, so an option word before the script
+            // (`python3 -W '$W' F`, `timeout '$T'`) may change what runs.
+            "systemd-run" => {
+                systemd_run_scope_is_local(hop_args)
+                    && !words[hop_end..]
+                        .iter()
+                        .any(|word| systemd_run_rewrites(word))
+            }
             _ => true,
         };
         known
@@ -5944,6 +6571,157 @@ fn exact_local_resolution(
     })
 }
 
+/// Where the command a `systemd-run` hop runs starts, when systemd-run will
+/// expand its words: the first such hop without `--expand-environment=no`
+/// (or `false`, `0`, `off`) among its own options.
+fn systemd_run_command_start(words: &[&FactsWord], resolution: &Resolution) -> Option<usize> {
+    resolution
+        .hops
+        .iter()
+        .enumerate()
+        .find_map(|(position, hop)| {
+            if hop.wrapper != "systemd-run" {
+                return None;
+            }
+            let start = next_word_index(resolution, position, words.len());
+            let options = words.get(hop.index + 1..start).unwrap_or_default();
+            let kept = options.iter().any(|word| {
+                matches!(
+                    word.value.as_str(),
+                    "--expand-environment=no"
+                        | "--expand-environment=false"
+                        | "--expand-environment=0"
+                        | "--expand-environment=off"
+                )
+            });
+            (!kept).then_some(start)
+        })
+}
+
+/// The words of a simple command with each word systemd-run rewrites (from
+/// `systemd_run_command_start` on) read as one the shell expands: not
+/// literal, no home tilde. None when systemd-run rewrites none of them.
+fn systemd_run_rewritten(words: &[&FactsWord], resolution: &Resolution) -> Option<Vec<FactsWord>> {
+    let start = systemd_run_command_start(words, resolution)?;
+    words[start..]
+        .iter()
+        .any(|word| systemd_run_rewrites(word))
+        .then(|| {
+            words
+                .iter()
+                .enumerate()
+                .map(|(at, word)| {
+                    let mut word = (*word).clone();
+                    if at >= start && systemd_run_rewrites(&word) {
+                        word.literal = false;
+                        word.home_tilde = false;
+                    }
+                    word
+                })
+                .collect()
+        })
+}
+
+/// Whether systemd-run rewrites this word of its command: `${` anywhere, or
+/// a word starting with `$` (a whole-word `$NAME`; `$$` is its escape, also
+/// a rewrite).
+fn systemd_run_rewrites(word: &FactsWord) -> bool {
+    word.value.contains("${") || word.value.starts_with('$')
+}
+
+/// review #28392 (review #28396: the judge saw 8 KB of a script run this
+/// way): `systemd-run --scope` runs its command as its own child, with the
+/// caller's folder, environment and mount view, and no unit-file expansion,
+/// so the file it runs is the file named here. Only that: `--scope` given,
+/// every word literal, every option on this list, `-p` only a
+/// resource-control property (the only kind a scope takes), and `-E` never a
+/// name that changes which program or code loads. A service unit (no
+/// `--scope`) starts elsewhere, with the manager's environment, and stays
+/// unknown.
+fn systemd_run_scope_is_local(options: &[&FactsWord]) -> bool {
+    const FLAGS: &[&str] = &[
+        "--scope",
+        "--user",
+        "--system",
+        "--quiet",
+        "-q",
+        "--same-dir",
+        "-d",
+        "--collect",
+        "-G",
+        "--no-ask-password",
+    ];
+    const VALUED: &[&str] = &["--unit", "-u", "--description", "--slice", "--nice"];
+    const RESOURCE_PROPERTIES: &[&str] = &[
+        "MemoryMax",
+        "MemoryHigh",
+        "MemoryLow",
+        "MemoryMin",
+        "MemorySwapMax",
+        "CPUQuota",
+        "CPUWeight",
+        "StartupCPUWeight",
+        "AllowedCPUs",
+        "IOWeight",
+        "StartupIOWeight",
+        "TasksMax",
+        "CPUAccounting",
+        "MemoryAccounting",
+        "IOAccounting",
+        "TasksAccounting",
+        "OOMPolicy",
+        "RuntimeMaxSec",
+    ];
+    let property = |value: &str| {
+        value
+            .split_once('=')
+            .is_some_and(|(name, _)| RESOURCE_PROPERTIES.contains(&name))
+    };
+    let setenv = |value: &str| {
+        value
+            .split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty() && !changes_program_authority(name))
+    };
+    if !options.iter().all(|word| literal(word)) {
+        return false;
+    }
+    let mut scope = false;
+    let mut words = options.iter().map(|word| word.value.as_str());
+    while let Some(word) = words.next() {
+        let ok = if word == "--scope" {
+            scope = true;
+            true
+        } else if FLAGS.contains(&word) {
+            true
+        } else if VALUED.contains(&word) {
+            words.next().is_some()
+        } else if VALUED
+            .iter()
+            .any(|option| option.starts_with("--") && word.starts_with(&format!("{option}=")))
+        {
+            true
+        } else if matches!(word, "-p" | "--property") {
+            words.next().is_some_and(property)
+        } else if let Some(value) = word.strip_prefix("--property=") {
+            property(value)
+        } else if let Some(value) = word.strip_prefix("-p").filter(|value| !value.is_empty()) {
+            property(value)
+        } else if matches!(word, "-E" | "--setenv") {
+            words.next().is_some_and(setenv)
+        } else if let Some(value) = word.strip_prefix("--setenv=") {
+            setenv(value)
+        } else if let Some(value) = word.strip_prefix("-E").filter(|value| !value.is_empty()) {
+            setenv(value)
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+    }
+    scope
+}
+
 /// The simple command whose payload may read a stdin script, and what
 /// precedes it in its pipeline.
 struct Stdin<'a> {
@@ -5956,6 +6734,58 @@ struct Stdin<'a> {
 /// parser marks `[` as a glob character, but a lone bracket matches nothing.
 fn literal(word: &FactsWord) -> bool {
     word.literal || matches!(word.raw.as_str(), "[" | "]" | "[[" | "]]")
+}
+
+/// Train 2 row 1 (Reviewer): whether some shell may pass a word other than as
+/// its value, from what stands outside quotes in its text, so it is not
+/// counted as exactly what the shell passes (`Execution::argv_literal`). Found
+/// by diffing these facts against bash 5.3 and zsh 5.9 (dossier
+/// `argv_literal_diff.py`):
+/// - `$'…'` (decoded to characters where the shell gives bytes) and `$"…"`
+///   (bash translates it, zsh keeps the `$`);
+/// - zsh `=name` (the program's path, option EQUALS, on by default);
+/// - `~` anywhere (bash expands it after `=` or `:` in `name=…` words, zsh
+///   extended glob reads `a~b` as a pattern);
+/// - `^`, `#` (zsh extended glob) and `(` (bash extglob, zsh glob groups).
+///
+/// The same characters inside single or double quotes are text
+/// (`'cost: $'`, `"HEAD^"`).
+fn shell_may_rewrite(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    let mut quote = None;
+    // Whether the value has a character yet: zsh `=name` applies to an
+    // unquoted `=` that starts the value, even after empty quotes (`''=ls`).
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    started = true;
+                }
+            }
+            Some(_) => match c {
+                '\\' => {
+                    // A backslash-newline is removed; anything else is text.
+                    started |= chars.next().is_some_and(|next| next != '\n');
+                }
+                '"' => quote = None,
+                _ => started = true,
+            },
+            None => match c {
+                '\\' => {
+                    started |= chars.next().is_some_and(|next| next != '\n');
+                }
+                '\'' | '"' => quote = Some(c),
+                '$' if matches!(chars.peek(), Some('\'' | '"')) => return true,
+                '~' | '^' | '#' | '(' => return true,
+                '=' if !started => return true,
+                _ => started = true,
+            },
+        }
+    }
+    false
 }
 
 /// The registry's view of a simple command's words.
@@ -6056,6 +6886,7 @@ fn covering(words: &[&FactsWord]) -> Span {
 
 /// Lower-case basename used to match program names.
 pub(crate) fn normalize_program(value: &str) -> String {
+    let value = super::wrappers::without_zsh_equals(value);
     value
         .rsplit('/')
         .next()
@@ -6092,6 +6923,363 @@ fn stdin_redirection(simple: &FactsSimple) -> Option<&FactsRedirection> {
                     | RedirectionKind::DuplicateInput
             )
     })
+}
+
+/// The interpreters whose program source arm N records, by the options that
+/// carry inline source, take an operand, or name another source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFamily {
+    Python,
+    Perl,
+    Node,
+    Deno,
+    Ruby,
+    Php,
+}
+
+impl SourceFamily {
+    fn of(program: &str) -> Option<Self> {
+        let program = program.strip_suffix(".exe").unwrap_or(program);
+        if derived::is_python_interpreter(program) {
+            return Some(Self::Python);
+        }
+        match program {
+            "perl" => Some(Self::Perl),
+            "node" | "nodejs" | "bun" => Some(Self::Node),
+            "deno" => Some(Self::Deno),
+            "ruby" => Some(Self::Ruby),
+            "php" => Some(Self::Php),
+            _ => None,
+        }
+    }
+
+    /// Classify one option token (`value` starts with `-` and is not `-` or `--`)
+    /// handling bundled short flags (`-uc`, `-Bc`, `-pe`, `-ne`, `-wle`, `-nr`) and
+    /// attached inline code (`-c"..."`, `-e"..."`, `-r"..."`, `--eval=...`, `--print=...`)
+    /// while respecting operand-taking flags (`-W`, `-X`, `-m`, `-r`, `-I`, `-d`, ...)
+    /// so flag arguments are never misclassified as inline code.
+    fn classify_option_word<'a>(self, word: &'a str) -> OptionStep<'a> {
+        if let Some(long) = word.strip_prefix("--") {
+            return match self {
+                Self::Node => {
+                    if long == "eval" {
+                        OptionStep::InlineNext
+                    } else if long == "print" {
+                        OptionStep::PrintOrInlineNext
+                    } else if let Some(code) = long
+                        .strip_prefix("eval=")
+                        .or_else(|| long.strip_prefix("print="))
+                    {
+                        OptionStep::InlineAttached(code)
+                    } else if matches!(
+                        long,
+                        "require"
+                            | "import"
+                            | "loader"
+                            | "experimental-loader"
+                            | "conditions"
+                            | "input-type"
+                    ) {
+                        OptionStep::ConsumesNext
+                    } else {
+                        OptionStep::Standalone
+                    }
+                }
+                Self::Python => {
+                    if long == "check-hash-based-pycs" {
+                        OptionStep::ConsumesNext
+                    } else {
+                        OptionStep::Standalone
+                    }
+                }
+                _ => OptionStep::Standalone,
+            };
+        }
+
+        let Some(cluster) = word.strip_prefix('-') else {
+            return OptionStep::Standalone;
+        };
+        if cluster.is_empty() {
+            return OptionStep::Standalone;
+        }
+
+        match self {
+            Self::Python => {
+                for (at, ch) in cluster.char_indices() {
+                    let tail = &cluster[at + ch.len_utf8()..];
+                    match ch {
+                        'c' => {
+                            return if tail.is_empty() {
+                                OptionStep::InlineNext
+                            } else {
+                                OptionStep::InlineAttached(tail)
+                            };
+                        }
+                        'm' => return OptionStep::RunsOtherSource,
+                        'W' | 'X' | 'Q' => {
+                            return if tail.is_empty() {
+                                OptionStep::ConsumesNext
+                            } else {
+                                OptionStep::Standalone
+                            };
+                        }
+                        'b' | 'B' | 'd' | 'E' | 'h' | 'i' | 'I' | 'J' | 'O' | 'P' | 'q' | 'R'
+                        | 's' | 'S' | 'u' | 'U' | 'v' | 'V' | 'x' | '?' => {}
+                        _ => return OptionStep::Standalone,
+                    }
+                }
+                OptionStep::Standalone
+            }
+            Self::Node => {
+                if let Some(code) = cluster
+                    .strip_prefix("e=")
+                    .or_else(|| cluster.strip_prefix("p="))
+                {
+                    return OptionStep::InlineAttached(code);
+                }
+                for (at, ch) in cluster.char_indices() {
+                    let tail = &cluster[at + ch.len_utf8()..];
+                    match ch {
+                        'r' | 'C' => {
+                            return if tail.is_empty() {
+                                OptionStep::ConsumesNext
+                            } else {
+                                OptionStep::Standalone
+                            };
+                        }
+                        'e' | 'p' => {
+                            if tail.is_empty() {
+                                return if ch == 'p' {
+                                    OptionStep::PrintOrInlineNext
+                                } else {
+                                    OptionStep::InlineNext
+                                };
+                            }
+                            if tail.bytes().all(|b| matches!(b, b'e' | b'p' | b'i' | b'c')) {
+                                return if ch == 'p' && !tail.contains('e') {
+                                    OptionStep::PrintOrInlineNext
+                                } else {
+                                    OptionStep::InlineNext
+                                };
+                            }
+                            return OptionStep::InlineAttached(tail);
+                        }
+                        c if c.is_ascii_alphabetic() => {}
+                        _ => return OptionStep::Standalone,
+                    }
+                }
+                OptionStep::Standalone
+            }
+            Self::Perl => {
+                let bytes = cluster.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    let tail = &cluster[i + 1..];
+                    match b {
+                        b'e' | b'E' => {
+                            return if tail.is_empty() {
+                                OptionStep::InlineNext
+                            } else {
+                                OptionStep::InlineAttached(tail)
+                            };
+                        }
+                        // `-l` and `-0` take optional octal digits; subsequent letters stay flags (`-wle`, `-0777pe`).
+                        b'l' | b'0' => {
+                            i += 1;
+                            while i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                                i += 1;
+                            }
+                        }
+                        // `-i`, `-C`, `-D`, `-F`, `-x` never consume the next argv word as an option
+                        // operand in real Perl (any modifier must be attached in the same word).
+                        b'i' | b'C' | b'D' | b'F' | b'x' => return OptionStep::Standalone,
+                        // `-d` takes an optional `:MODULE` only when immediately followed by `:`;
+                        // otherwise `-de` enables debugging and executes `-e`!
+                        b'd' => {
+                            if tail.starts_with(':') {
+                                return OptionStep::Standalone;
+                            }
+                            i += 1;
+                        }
+                        b'I' | b'M' | b'm' => {
+                            return if tail.is_empty() {
+                                OptionStep::ConsumesNext
+                            } else {
+                                OptionStep::Standalone
+                            };
+                        }
+                        b if b.is_ascii_alphabetic() => {
+                            i += 1;
+                        }
+                        _ => return OptionStep::Standalone,
+                    }
+                }
+                OptionStep::Standalone
+            }
+            Self::Ruby => {
+                for (at, ch) in cluster.char_indices() {
+                    let tail = &cluster[at + ch.len_utf8()..];
+                    match ch {
+                        'e' => {
+                            return if tail.is_empty() {
+                                OptionStep::InlineNext
+                            } else {
+                                OptionStep::InlineAttached(tail)
+                            };
+                        }
+                        'i' => return OptionStep::Standalone,
+                        'r' | 'I' | 'C' | 'E' | 'F' | 'K' | 'x' => {
+                            return if tail.is_empty() {
+                                OptionStep::ConsumesNext
+                            } else {
+                                OptionStep::Standalone
+                            };
+                        }
+                        c if c.is_ascii_alphabetic() => {}
+                        _ => return OptionStep::Standalone,
+                    }
+                }
+                OptionStep::Standalone
+            }
+            Self::Php => {
+                for (at, ch) in cluster.char_indices() {
+                    let tail = &cluster[at + ch.len_utf8()..];
+                    match ch {
+                        'r' | 'R' | 'B' | 'E' => {
+                            return if tail.is_empty() {
+                                OptionStep::InlineNext
+                            } else {
+                                OptionStep::InlineAttached(tail)
+                            };
+                        }
+                        'f' => return OptionStep::RunsOtherSource,
+                        'd' | 'c' | 'z' => {
+                            return if tail.is_empty() {
+                                OptionStep::ConsumesNext
+                            } else {
+                                OptionStep::Standalone
+                            };
+                        }
+                        c if c.is_ascii_alphabetic() => {}
+                        _ => return OptionStep::Standalone,
+                    }
+                }
+                OptionStep::Standalone
+            }
+            Self::Deno => OptionStep::Standalone,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionStep<'a> {
+    PrintOrInlineNext,
+    InlineNext,
+    InlineAttached(&'a str),
+    RunsOtherSource,
+    ConsumesNext,
+    Standalone,
+}
+
+/// Extract every inline code operand passed to `program` in `argv` (the arguments
+/// following the program word), handling bundled short flags (`-uc`, `-Bc`, `-pe`,
+/// `-ne`, `-wle`, `-nr`) and attached operands (`-c"..."`, `-e"..."`, `-r"..."`,
+/// `--eval=...`, `--print=...`). Shared with `heuristic::interpreter_source` and
+/// `heuristic::protected_file` so all inline-interpreter paths use one parser.
+pub(crate) fn extract_inline_sources<'a>(program: &str, argv: &'a [String]) -> Vec<&'a str> {
+    let Some(family) = SourceFamily::of(program) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        let value = word.as_str();
+        if family == SourceFamily::Deno {
+            match value {
+                "eval" => {
+                    if let Some(code) = argv[index + 1..]
+                        .iter()
+                        .find(|arg| !arg.starts_with('-'))
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(code);
+                    }
+                    break;
+                }
+                "run" => {
+                    index += 1;
+                    continue;
+                }
+                _ if value.starts_with('-') => {
+                    index += 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if value == "-" || value == "--" {
+            break;
+        }
+        if value.starts_with('-') {
+            match family.classify_option_word(value) {
+                OptionStep::PrintOrInlineNext => {
+                    if let Some(next) = argv.get(index + 1)
+                        && next.starts_with('-')
+                    {
+                        index += 1;
+                        continue;
+                    }
+                    if let Some(code) = argv
+                        .get(index + 1)
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty() && *s != "-")
+                    {
+                        out.push(code);
+                    }
+                    index += 2;
+                    continue;
+                }
+                OptionStep::InlineNext => {
+                    if let Some(code) = argv
+                        .get(index + 1)
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty() && *s != "-")
+                    {
+                        out.push(code);
+                    }
+                    if family == SourceFamily::Python {
+                        break;
+                    }
+                    index += 2;
+                    continue;
+                }
+                OptionStep::InlineAttached(code) => {
+                    if !code.is_empty() && code != "-" {
+                        out.push(code);
+                    }
+                    if family == SourceFamily::Python {
+                        break;
+                    }
+                    index += 1;
+                    continue;
+                }
+                OptionStep::RunsOtherSource => break,
+                OptionStep::ConsumesNext => {
+                    index += 2;
+                    continue;
+                }
+                OptionStep::Standalone => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        // First positional script operand ends option scanning.
+        break;
+    }
+    out
 }
 
 /// The simple command is a shell whose script is its own heredoc.
@@ -6135,10 +7323,19 @@ fn payload_is_stdin_script(simple: &FactsSimple) -> bool {
     wrappers::resolve(&views(&words)).payload == Payload::StdinScript
 }
 
+/// Whether the calling shell expands a heredoc's body before the command
+/// reads it: an unquoted delimiter and a `$`, a backtick or a backslash in
+/// the body. Any other body reaches the command as it is written.
+fn heredoc_expands(heredoc: &syntax::FactsHeredoc) -> bool {
+    !heredoc.quoted && heredoc.body.contains(['$', '`', '\\'])
+}
+
 /// The text a literal producer stage writes: `echo`/`printf` with literal
 /// arguments (decoded like `heuristic::derived_commands`), or `cat` with a
-/// heredoc or literal here-string.
-fn literal_output(command: &FactsCommand) -> Option<String> {
+/// heredoc or literal here-string. With it, whether that is a heredoc body
+/// the calling shell expands first ([`heredoc_expands`]), so not exactly the
+/// text written.
+fn literal_output(command: &FactsCommand) -> Option<(String, bool)> {
     let FactsCommand::Simple(simple) = command else {
         return None;
     };
@@ -6147,7 +7344,7 @@ fn literal_output(command: &FactsCommand) -> Option<String> {
         return None;
     }
     let args: Vec<&str> = simple.args.iter().map(|arg| arg.value.as_str()).collect();
-    match normalize_program(&program.value).as_str() {
+    let text = match normalize_program(&program.value).as_str() {
         "echo" => {
             let words: Vec<&str> = args
                 .iter()
@@ -6159,7 +7356,7 @@ fn literal_output(command: &FactsCommand) -> Option<String> {
         "printf" => {
             let (format, rest) = args.split_first()?;
             if !format.contains('%') {
-                return Some(decode_printf_escapes(format));
+                return Some((decode_printf_escapes(format), false));
             }
             match *format {
                 "%s" => Some(rest.concat()),
@@ -6171,10 +7368,12 @@ fn literal_output(command: &FactsCommand) -> Option<String> {
         "cat" if args.is_empty() => {
             let redirection = stdin_redirection(simple)?;
             match redirection.kind {
-                RedirectionKind::Heredoc => redirection
-                    .heredoc
-                    .as_ref()
-                    .map(|heredoc| heredoc.body.clone()),
+                RedirectionKind::Heredoc => {
+                    return redirection
+                        .heredoc
+                        .as_ref()
+                        .map(|heredoc| (heredoc.body.clone(), heredoc_expands(heredoc)));
+                }
                 RedirectionKind::Herestring if redirection.target.literal => {
                     Some(format!("{}\n", redirection.target.value))
                 }
@@ -6182,7 +7381,8 @@ fn literal_output(command: &FactsCommand) -> Option<String> {
             }
         }
         _ => None,
-    }
+    };
+    text.map(|text| (text, false))
 }
 
 /// Copy of `heuristic::decode_printf_escapes` (heuristic.rs, used by

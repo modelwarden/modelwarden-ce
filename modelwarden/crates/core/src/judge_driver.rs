@@ -30,8 +30,9 @@ use serde_json::Value;
 use crate::judge_cooldown::JudgeCooldownStore;
 use crate::judge_core::{
     INVALID_GEMINI_ENDPOINT, JudgeAttemptError, JudgeToolTurn, JudgeWireMessage, MAX_JUDGE_BUDGET,
-    NormalizedJudgeResponse, ProviderTransport, build_chat_body, build_gemini_body,
-    build_messages_body, build_responses_body, is_responses_shaped_error, judge_request_url,
+    NormalizedJudgeResponse, ProviderTransport, build_chat_body_with_params,
+    build_gemini_body_with_params, build_messages_body_with_params,
+    build_responses_body_with_params, is_responses_shaped_error, judge_request_url,
     normalize_judge_response, parse_judge_verdict_with_salvage,
 };
 use crate::judge_learning::JudgeLearnedStore;
@@ -40,8 +41,8 @@ use crate::types::{JudgeVerdict, ProviderFormat};
 /// Maximum escalation retries per provider slot (2× then 4×).
 pub const MAX_ESCALATION_RETRIES: u32 = 2;
 /// Evaluation soft deadline: escalations and transport-fallbacks are skipped
-/// once elapsed; attempts already running finish. Callers seed one clock for
-/// the whole evaluation.
+/// once elapsed; attempts already running finish. Spans self-consistency
+/// rounds because callers seed one clock for the whole evaluation.
 pub const EVALUATION_SOFT_DEADLINE_MS: u64 = 45_000;
 
 /// Budget ladder state shared by the driver and the multi-turn site.
@@ -67,10 +68,17 @@ impl BudgetLadder {
     /// Next rung (2× current), hard-capped at MAX_JUDGE_BUDGET.
     /// Returns `None` when rungs are exhausted or already at the cap.
     pub fn escalate(&mut self) -> Option<u32> {
+        self.escalate_up_to(MAX_JUDGE_BUDGET)
+    }
+
+    /// [`Self::escalate`] capped at `ceiling` instead: the multi-turn loop
+    /// climbs past [`MAX_JUDGE_BUDGET`] when its Timeout leaves room
+    /// ([`crate::judge_core::MAX_ESCALATED_JUDGE_BUDGET`]).
+    pub fn escalate_up_to(&mut self, ceiling: u32) -> Option<u32> {
         if self.rungs_left == 0 {
             return None;
         }
-        let doubled = self.current.saturating_mul(2).min(MAX_JUDGE_BUDGET);
+        let doubled = self.current.saturating_mul(2).min(ceiling);
         if doubled <= self.current {
             self.rungs_left = 0;
             return None;
@@ -93,7 +101,7 @@ pub fn initial_budget(
     learned.effective_budget_for(endpoint, model, config_default_max_tokens, now)
 }
 
-/// Downward re-probe decision: when the trusted learned
+/// Downward re-probe decision (plan T7 amendment): when the trusted learned
 /// effective budget exceeds the configured default AND the slot has strung
 /// together a multiple of
 /// [`crate::judge_learning::RE_PROBE_EVERY_N_SUCCESSES`] consecutive
@@ -141,6 +149,11 @@ pub enum ExchangeClassification {
     /// Transport/HTTP-level failure or rate limit.
     Failed(JudgeAttemptError),
 }
+
+/// Canonical error text for a valid completed response envelope whose text
+/// content carried no parseable JSON verdict (distinguished from malformed
+/// envelopes / refusals / broken JSON so multi-turn nudges only retry prose).
+pub const NO_VALID_VERDICT_IN_CONTENT: &str = "no valid judge verdict in content";
 
 /// Classify one raw Chat/Responses completion body.
 pub fn classify_exchange(response: &Value) -> ExchangeClassification {
@@ -191,7 +204,7 @@ pub fn classify_exchange(response: &Value) -> ExchangeClassification {
                 }
             } else {
                 ExchangeClassification::Failed(JudgeAttemptError::InvalidVerdict(
-                    "no valid judge verdict in content".into(),
+                    NO_VALID_VERDICT_IN_CONTENT.into(),
                 ))
             }
         }
@@ -225,6 +238,12 @@ pub struct ProviderAttemptOutcome {
     /// The request was never sent because the evaluation's licence admission
     /// ended: the caller stops its whole provider chain (no failover).
     pub not_sent: bool,
+    /// With `cooled`: the slot was skipped because it is backing off from
+    /// rate limits (review #27319), not cooling after failures.
+    pub throttled: bool,
+    /// The provider's `Retry-After` on a rate-limited answer, for the
+    /// caller's throttle bookkeeping (the driver records none itself).
+    pub retry_after_secs: Option<u64>,
 }
 
 /// HTTP-level failure detail carried on [`ProviderAttemptOutcome`].
@@ -254,6 +273,8 @@ impl ProviderAttemptOutcome {
             cooldown_until: None,
             last_http,
             not_sent: false,
+            throttled: false,
+            retry_after_secs: None,
         }
     }
 
@@ -277,6 +298,18 @@ impl ProviderAttemptOutcome {
             cooldown_until: Some(until),
             last_http: None,
             not_sent: false,
+            throttled: false,
+            retry_after_secs: None,
+        }
+    }
+
+    /// Skipped without a request: the slot is backing off from rate limits
+    /// (review #27319). Its failure reads as the rate limit it still is.
+    fn throttled(until: i64) -> Self {
+        Self {
+            failure: Some("judge provider rate limited".into()),
+            throttled: true,
+            ..Self::cooled(until)
         }
     }
 
@@ -300,6 +333,8 @@ impl ProviderAttemptOutcome {
             cooldown_until: None,
             last_http: None,
             not_sent: false,
+            throttled: false,
+            retry_after_secs: None,
         }
     }
 }
@@ -313,8 +348,51 @@ pub fn record_terminal_failure(
     model: &str,
     now: i64,
 ) {
+    record_terminal_failure_scoped(learned, cooldown, endpoint, model, "", now);
+}
+
+/// Scoped [`record_terminal_failure`] keyed on `(endpoint, model, account_scope)`
+/// for cooldown isolation across distinct accounts sharing `(endpoint, model)`.
+pub fn record_terminal_failure_scoped(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    now: i64,
+) {
     learned.record_error(endpoint, model, now);
-    cooldown.record_doom(endpoint, model, now);
+    cooldown.record_doom_scoped(endpoint, model, account_scope, now);
+}
+
+/// Attempt-failure bookkeeping aware of account-specific auth/credential errors:
+/// `401`/`403` and OAuth/credential rejections still doom and cool the failing
+/// `(endpoint, model, account_scope)` slot, but do NOT decay shared
+/// `(endpoint, model)` budget/transport confidence in [`JudgeLearnedStore`].
+pub fn record_attempt_failure_scoped(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    error: &JudgeAttemptError,
+    now: i64,
+) {
+    if !error.is_auth_error() {
+        learned.record_error(endpoint, model, now);
+    }
+    cooldown.record_doom_scoped(endpoint, model, account_scope, now);
+}
+
+/// A provider's HTTP failure as warning text: the status, then the
+/// sanitized error detail when there is one (the proxy's senders keep only
+/// that, never the body; review #21384).
+pub fn http_failure_text(status: u16, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("judge provider HTTP {status}")
+    } else {
+        format!("judge provider HTTP {status} with error body: {detail}")
+    }
 }
 
 fn display_error(error: &JudgeAttemptError) -> String {
@@ -323,10 +401,10 @@ fn display_error(error: &JudgeAttemptError) -> String {
         JudgeAttemptError::Http {
             status,
             body_preview,
-        } => format!("judge provider HTTP {status} with error body: {body_preview}"),
+        } => http_failure_text(*status, body_preview),
         JudgeAttemptError::NoContent { .. } => "judge returned no verdict content".to_string(),
         JudgeAttemptError::InvalidVerdict(text) => text.clone(),
-        JudgeAttemptError::RateLimited => "judge provider rate limited".to_string(),
+        JudgeAttemptError::RateLimited { .. } => "judge provider rate limited".to_string(),
         JudgeAttemptError::NotSent(text) => text.clone(),
     }
 }
@@ -344,10 +422,48 @@ fn last_http_detail(error: &JudgeAttemptError) -> Option<HttpFailure> {
     }
 }
 
-fn classify_result(result: Result<Value, JudgeAttemptError>) -> ExchangeClassification {
+/// The exchange's class, and for a failure whether its sender read a
+/// Responses-shaped error from the unmasked answer.
+fn classify_result(result: Result<Value, SendFailure>) -> (ExchangeClassification, Option<bool>) {
     match result {
-        Ok(body) => classify_exchange(&body),
-        Err(error) => ExchangeClassification::Failed(error),
+        Ok(body) => (classify_exchange(&body), None),
+        Err(SendFailure {
+            error,
+            responses_shaped,
+        }) => (ExchangeClassification::Failed(error), responses_shaped),
+    }
+}
+
+/// Whether a reply without a verdict said its answer limit ended it (a
+/// length stop, or an incomplete reply for its output limit), as opposed to
+/// an ordinary stop with reasoning and no content. Both classify as
+/// [`ExchangeClassification::NoContentReasoning`]; only the first is
+/// reasoning exhaustion (review #21337).
+pub fn reports_budget_exhaustion(response: &Value) -> bool {
+    matches!(
+        normalize_judge_response(response),
+        Ok(NormalizedJudgeResponse::BudgetExhausted { .. })
+    )
+}
+
+/// A failed exchange, with the routing facts its sender read from the
+/// provider's answer before any masking for display: the driver never
+/// routes on masked text (review #21337).
+#[derive(Debug)]
+pub struct SendFailure {
+    pub error: JudgeAttemptError,
+    /// Whether the answer was a Responses-shaped error
+    /// ([`is_responses_shaped_error`] on the unmasked preview). `None`: read
+    /// it from the error's own preview.
+    pub responses_shaped: Option<bool>,
+}
+
+impl From<JudgeAttemptError> for SendFailure {
+    fn from(error: JudgeAttemptError) -> Self {
+        Self {
+            error,
+            responses_shaped: None,
+        }
     }
 }
 
@@ -425,19 +541,307 @@ where
     S: Fn(String, Value) -> SF,
     SF: Future<Output = Result<Value, JudgeAttemptError>>,
 {
-    // Cooldown gate — zero requests for cooling slots (skipped entirely when
-    // the caller force-attempts the fall-back slot).
-    if !ignore_cooling && let Some(until) = cooldown.active_cooldown_until(endpoint, model, now) {
-        return ProviderAttemptOutcome::cooled(until);
-    }
+    run_provider_attempt_for_format_routed(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        format,
+        config_default_max_tokens,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        now,
+        move |url: String, body: Value| {
+            let exchange = sender(url, body);
+            async move { exchange.await.map_err(SendFailure::from) }
+        },
+    )
+    .await
+}
 
-    let base_budget = initial_budget(learned, endpoint, model, config_default_max_tokens, now);
+/// [`run_provider_attempt_for_format`] for a sender whose failures carry the
+/// routing facts it read from the unmasked answer ([`SendFailure`]), so the
+/// Responses fallback never reads masked display text (review #21337).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed<S, SF>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now: i64,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+{
+    run_provider_attempt_for_format_routed_full(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        "",
+        format,
+        config_default_max_tokens,
+        None,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        move || now,
+        sender,
+    )
+    .await
+}
+
+/// Account-scoped [`run_provider_attempt_for_format_routed`]: keys cooldown and
+/// rate-limit backoff on `(endpoint, model, account_scope)` and exempts
+/// account-specific auth/credential failures (`401`/`403`, OAuth reauth) from
+/// decaying shared `(endpoint, model)` learned confidence.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_scoped<S, SF>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now: i64,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+{
+    run_provider_attempt_for_format_routed_full(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        account_scope,
+        format,
+        config_default_max_tokens,
+        None,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        move || now,
+        sender,
+    )
+    .await
+}
+
+/// [`run_provider_attempt_for_format_routed`] with optional per-slot
+/// [`crate::config::ModelParameters`] threaded into each wire-body builder.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_with_params<S, SF>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    model_parameters: Option<&crate::config::ModelParameters>,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now: i64,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+{
+    run_provider_attempt_for_format_routed_with_clock_and_params(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        format,
+        config_default_max_tokens,
+        model_parameters,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        move || now,
+        sender,
+    )
+    .await
+}
+
+/// [`run_provider_attempt_for_format_routed`] sampling `now_fn()` freshly
+/// BEFORE slot acquisition and AFTER each outbound exchange completes so slow
+/// timeouts (e.g. 30s) never record stale pre-request timestamps that
+/// immediately expire the 15s/30s Open circuit-breaker window.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_with_clock<S, SF, C>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now_fn: C,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+    C: Fn() -> i64,
+{
+    run_provider_attempt_for_format_routed_with_clock_and_params(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        format,
+        config_default_max_tokens,
+        None,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        now_fn,
+        sender,
+    )
+    .await
+}
+
+/// [`run_provider_attempt_for_format_routed_with_clock`] with optional per-slot
+/// [`crate::config::ModelParameters`] threaded into each wire-body builder.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_with_clock_and_params<S, SF, C>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    model_parameters: Option<&crate::config::ModelParameters>,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now_fn: C,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+    C: Fn() -> i64,
+{
+    run_provider_attempt_for_format_routed_full(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        "",
+        format,
+        config_default_max_tokens,
+        model_parameters,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        now_fn,
+        sender,
+    )
+    .await
+}
+
+/// Canonical judge single-shot driver combining account-scoped circuit breakers
+/// (`account_scope`), fresh post-attempt timestamps (`now_fn`), and per-slot
+/// [`crate::config::ModelParameters`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_full<S, SF, C>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    model_parameters: Option<&crate::config::ModelParameters>,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    now_fn: C,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+    C: Fn() -> i64,
+{
+    let start_now = now_fn();
+    // Per-slot circuit-breaker / rate-limit gate with RAII Drop-safe
+    // single-flight Half-Open lease. Callers that already acquired a slot via
+    // `try_acquire_slot_scoped` pass `ignore_cooling = true`.
+    let _half_open_permit = match cooldown.try_acquire_slot_scoped(
+        endpoint,
+        model,
+        account_scope,
+        start_now,
+        ignore_cooling,
+    ) {
+        crate::judge_cooldown::SlotAcquisition::Proceed => None,
+        crate::judge_cooldown::SlotAcquisition::HalfOpenProbe(permit) => Some(permit),
+        crate::judge_cooldown::SlotAcquisition::Skip {
+            until,
+            throttled: true,
+            ..
+        } => {
+            return ProviderAttemptOutcome::throttled(until.unwrap_or(start_now));
+        }
+        crate::judge_cooldown::SlotAcquisition::Skip {
+            until,
+            throttled: false,
+            ..
+        } => {
+            return ProviderAttemptOutcome::cooled(until.unwrap_or(start_now));
+        }
+    };
+
+    let base_budget = initial_budget(
+        learned,
+        endpoint,
+        model,
+        config_default_max_tokens,
+        start_now,
+    );
     let mut ladder = BudgetLadder::new(base_budget);
-    // Downward re-probe: the FIRST request of this attempt runs at
+    // Downward re-probe (plan T7): the FIRST request of this attempt runs at
     // the config default when the streak milestone fires; the ladder only
     // resumes from the learned budget afterwards.
     let mut awaiting_re_probe = false;
-    if should_re_probe(learned, endpoint, model, config_default_max_tokens, now) {
+    if should_re_probe(
+        learned,
+        endpoint,
+        model,
+        config_default_max_tokens,
+        start_now,
+    ) {
         ladder.current = config_default_max_tokens;
         awaiting_re_probe = true;
     }
@@ -464,7 +868,14 @@ where
         let Some(url) = judge_request_url(endpoint, model, transport) else {
             // Only a pinned Gemini slot can lack a URL; the same slot fails on
             // every attempt, so it cools down like any terminal failure.
-            record_terminal_failure(learned, cooldown, endpoint, model, now);
+            record_terminal_failure_scoped(
+                learned,
+                cooldown,
+                endpoint,
+                model,
+                account_scope,
+                now_fn(),
+            );
             return ProviderAttemptOutcome::failed(
                 INVALID_GEMINI_ENDPOINT.to_string(),
                 attempts,
@@ -474,21 +885,38 @@ where
             );
         };
         let body = match transport {
-            ProviderTransport::ChatCompletions => {
-                build_chat_body(model, messages, ladder.current, include_tools)
-            }
-            ProviderTransport::OpenAiResponses => {
-                build_responses_body(model, messages, ladder.current, include_tools)
-            }
-            ProviderTransport::AnthropicMessages => {
-                build_messages_body(model, messages, ladder.current, include_tools)
-            }
-            ProviderTransport::GeminiGenerateContent => {
-                build_gemini_body(model, messages, ladder.current, include_tools)
-            }
+            ProviderTransport::ChatCompletions => build_chat_body_with_params(
+                model,
+                messages,
+                ladder.current,
+                include_tools,
+                model_parameters,
+            ),
+            ProviderTransport::OpenAiResponses => build_responses_body_with_params(
+                model,
+                messages,
+                ladder.current,
+                include_tools,
+                model_parameters,
+            ),
+            ProviderTransport::AnthropicMessages => build_messages_body_with_params(
+                model,
+                messages,
+                ladder.current,
+                include_tools,
+                model_parameters,
+            ),
+            ProviderTransport::GeminiGenerateContent => build_gemini_body_with_params(
+                model,
+                messages,
+                ladder.current,
+                include_tools,
+                model_parameters,
+            ),
         };
         attempts += 1;
-        let classification = classify_result(sender(url, body).await);
+        let (classification, sender_responses_shaped) = classify_result(sender(url, body).await);
+        let done_now = now_fn();
 
         match classification {
             ExchangeClassification::Verdict { verdict, salvaged } => {
@@ -496,12 +924,12 @@ where
                 // recorded only when the fallback resend actually classified
                 // a verdict; failures below record NO fact.
                 if pending_transport_proof {
-                    learned.learn_transport(endpoint, model, transport, now);
+                    learned.learn_transport(endpoint, model, transport, done_now);
                 }
-                learned.record_success(endpoint, model, ladder.current, now);
-                cooldown.record_success(endpoint, model);
+                learned.record_success(endpoint, model, ladder.current, done_now);
+                cooldown.record_success_scoped(endpoint, model, account_scope);
                 if salvaged {
-                    learned.mark_reasoning_model(endpoint, model, now);
+                    learned.mark_reasoning_model(endpoint, model, done_now);
                 }
                 return ProviderAttemptOutcome::success(
                     verdict,
@@ -531,7 +959,7 @@ where
             }
             ExchangeClassification::Failed(JudgeAttemptError::NotSent(reason)) => {
                 // Licence admission ended: no request left, so nothing to
-                // learn, cool down or fall back on.
+                // learn, cool down or fall back on (§10.7.1).
                 return ProviderAttemptOutcome::not_sent(
                     reason,
                     attempts.saturating_sub(1),
@@ -551,24 +979,42 @@ where
                         status,
                         ref body_preview,
                     } = error
-                    && is_responses_shaped_error(status, body_preview.as_str())
+                    // The sender's reading of the unmasked answer when it gave
+                    // one; the preview is masked display text (review #21337).
+                    && sender_responses_shaped
+                        .unwrap_or_else(|| is_responses_shaped_error(status, body_preview.as_str()))
                 {
                     fallback_available = false;
                     pending_transport_proof = true;
                     transport = ProviderTransport::OpenAiResponses;
                     continue;
                 }
-                if error.is_rate_limited() {
-                    // Deliberate bookkeeping exemption.
-                    return ProviderAttemptOutcome::failed(
-                        "judge provider rate limited".to_string(),
-                        attempts,
-                        ladder.current,
-                        transport,
-                        last_http_detail(&error),
+                if let JudgeAttemptError::RateLimited { retry_after_secs } = error {
+                    // Deliberate bookkeeping exemption (plan T7): no doom. The
+                    // caller records the throttle (review #27319), so a debug
+                    // click on the live stores never backs a slot off.
+                    return ProviderAttemptOutcome {
+                        retry_after_secs,
+                        ..ProviderAttemptOutcome::failed(
+                            "judge provider rate limited".to_string(),
+                            attempts,
+                            ladder.current,
+                            transport,
+                            last_http_detail(&error),
+                        )
+                    };
+                }
+                if error.counts_toward_slot_doom() {
+                    record_attempt_failure_scoped(
+                        learned,
+                        cooldown,
+                        endpoint,
+                        model,
+                        account_scope,
+                        &error,
+                        done_now,
                     );
                 }
-                record_terminal_failure(learned, cooldown, endpoint, model, now);
                 return ProviderAttemptOutcome::failed(
                     display_error(&error),
                     attempts,
@@ -587,7 +1033,7 @@ where
                     classification,
                     ExchangeClassification::NoContentReasoning(_)
                 ) {
-                    learned.mark_reasoning_model(endpoint, model, now);
+                    learned.mark_reasoning_model(endpoint, model, done_now);
                 }
                 if awaiting_re_probe {
                     // The base-budget re-probe request produced no verdict:
@@ -602,7 +1048,14 @@ where
                     rungs_used += 1;
                     continue;
                 }
-                record_terminal_failure(learned, cooldown, endpoint, model, now);
+                record_terminal_failure_scoped(
+                    learned,
+                    cooldown,
+                    endpoint,
+                    model,
+                    account_scope,
+                    done_now,
+                );
                 return ProviderAttemptOutcome::failed(
                     format!(
                         "no judge verdict at any budget rung ({} tokens max tried)",
@@ -621,7 +1074,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judge_cooldown::COOLDOWN_BASE_SECS;
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -898,8 +1350,10 @@ mod tests {
         assert_eq!(outcome.attempts, 0);
         assert_eq!(probe.load(Ordering::SeqCst), 0);
 
-        // After expiry the slot is usable again and recovers.
-        let later = NOW + 1 + COOLDOWN_BASE_SECS;
+        // After expiry the slot transitions to HalfOpenReady and recovers.
+        let later = cooldown
+            .active_cooldown_until(EP, MODEL, NOW + 1)
+            .expect("slot must be open after second doom");
         let outcome = run_provider_attempt(
             &learned,
             &cooldown,
@@ -918,6 +1372,96 @@ mod tests {
             outcome.verdict.is_some(),
             "recovered slot serves after expiry"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_verdict_and_prompt_local_400_never_trip_slot_breaker() {
+        let learned = JudgeLearnedStore::new();
+        let cooldown = JudgeCooldownStore::new();
+        for tick in 0..4 {
+            let outcome = run_provider_attempt(
+                &learned,
+                &cooldown,
+                false,
+                EP,
+                MODEL,
+                2048,
+                &deadline_ok,
+                &messages(),
+                false,
+                NOW + tick,
+                |_url, _body| async {
+                    Ok(json!({"choices":[{"message":{"role":"assistant","content":"not a verdict"}}]}))
+                },
+            )
+            .await;
+            assert!(outcome.verdict.is_none());
+            assert!(
+                !cooldown.is_cooled(EP, MODEL, NOW + tick),
+                "InvalidVerdict must never open slot breaker (tick {tick})"
+            );
+        }
+        for tick in 0..4 {
+            let outcome = run_provider_attempt(
+                &learned,
+                &cooldown,
+                false,
+                EP,
+                MODEL,
+                2048,
+                &deadline_ok,
+                &messages(),
+                false,
+                NOW + 10 + tick,
+                |_url, _body| async {
+                    Err(JudgeAttemptError::Http {
+                        status: 400,
+                        body_preview: "context length exceeded".into(),
+                    })
+                },
+            )
+            .await;
+            assert!(outcome.verdict.is_none());
+            assert!(
+                !cooldown.is_cooled(EP, MODEL, NOW + 10 + tick),
+                "prompt-local HTTP 400 must never open slot breaker (tick {tick})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_truncation_triggers_budget_ladder_escalation_and_recovers() {
+        let learned = JudgeLearnedStore::new();
+        let cooldown = JudgeCooldownStore::new();
+        let calls = AtomicU32::new(0);
+        let calls_ref = &calls;
+        let outcome = run_provider_attempt(
+            &learned,
+            &cooldown,
+            false,
+            EP,
+            MODEL,
+            2048,
+            &deadline_ok,
+            &messages(),
+            false,
+            NOW,
+            move |_url, body| async move {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert_eq!(body["max_tokens"], json!(2048));
+                    Ok(json!({"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"action\":\"allow\",\"reason"}}]}))
+                } else {
+                    assert_eq!(body["max_tokens"], json!(4096));
+                    Ok(chat_response(verdict_json("deny", 0.9)))
+                }
+            },
+        )
+        .await;
+        assert!(outcome.verdict.is_some());
+        assert!(outcome.escalated);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(outcome.effective_max_tokens, 4096);
     }
 
     #[tokio::test]
@@ -1070,7 +1614,11 @@ mod tests {
             &messages(),
             false,
             NOW,
-            |_url, _body| async { Err(JudgeAttemptError::RateLimited) },
+            |_url, _body| async {
+                Err(JudgeAttemptError::RateLimited {
+                    retry_after_secs: None,
+                })
+            },
         )
         .await;
 
@@ -1174,7 +1722,10 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "https://mock.example/v1/messages");
-        assert_eq!(seen[0].1["system"], json!("be safe"));
+        assert_eq!(
+            seen[0].1["system"],
+            json!([{"type":"text","text":"be safe","cache_control":{"type":"ephemeral"}}])
+        );
         assert_eq!(seen[0].1["max_tokens"], json!(2048));
         assert!(seen[0].1.get("tools").is_none());
 
@@ -1368,7 +1919,7 @@ mod tests {
         );
     }
 
-    // --- Downward re-probe -----------------------------
+    // --- Downward re-probe (plan T7 amendment) -----------------------------
 
     #[tokio::test]
     async fn streak_milestone_probes_first_request_at_config_default_and_ratchets_down() {
@@ -1408,10 +1959,14 @@ mod tests {
             "streak milestone triggers the config-default first request"
         );
         assert_eq!(outcome.effective_max_tokens, 2048);
-        assert_eq!(
-            learned.effective_budget_for(EP, MODEL, 2048, NOW),
-            2048,
-            "verdict at the probe budget min-ratchets the fact downward"
+        // Single short probe does not min-ratchet below 4096 (prevents 2x thrashing).
+        assert_eq!(learned.effective_budget_for(EP, MODEL, 2048, NOW), 4096);
+        assert!(
+            learned
+                .get(EP, MODEL)
+                .unwrap()
+                .recent_working_budgets
+                .ends_with(&[2048])
         );
         // M4: the re-probe changed the working budget but fired NO escalation
         // rung — successful probes must not report spurious escalation.
@@ -1569,5 +2124,139 @@ mod tests {
             classify_exchange(&json!({})),
             ExchangeClassification::Failed(_)
         ));
+    }
+
+    /// Antinomy #002 review defect #2: a slow 30s timeout must record doom
+    /// using the post-timeout timestamp (T + 30s), NOT the stale pre-request
+    /// timestamp (T), so the 15s Open circuit-breaker window lasts the full
+    /// window AFTER the timeout finishes instead of expiring immediately.
+    #[tokio::test]
+    async fn slow_timeout_records_doom_with_post_attempt_clock() {
+        use std::sync::atomic::AtomicI64;
+
+        let learned = JudgeLearnedStore::new();
+        let cooldown = JudgeCooldownStore::new();
+        let clock = AtomicI64::new(NOW);
+
+        // Two consecutive 30s timeouts: each advances the simulated clock +30s
+        // inside `sender`, just like a real 30_000 ms timeout.
+        for _ in 0..2 {
+            let outcome = run_provider_attempt_for_format_routed_with_clock(
+                &learned,
+                &cooldown,
+                false,
+                EP,
+                MODEL,
+                &ProviderFormat::OpenAI,
+                2048,
+                &|| false,
+                &[JudgeWireMessage::user("check")],
+                false,
+                || clock.load(Ordering::SeqCst),
+                |_url, _body| {
+                    clock.fetch_add(30, Ordering::SeqCst);
+                    async {
+                        Err(SendFailure::from(JudgeAttemptError::Transport(
+                            "judge request timed out".into(),
+                        )))
+                    }
+                },
+            )
+            .await;
+            assert!(outcome.verdict.is_none());
+        }
+
+        let finished_at = clock.load(Ordering::SeqCst);
+        assert_eq!(finished_at, NOW + 60);
+        let until = cooldown
+            .active_cooldown_until(EP, MODEL, finished_at)
+            .expect("slot must remain Open after the second 30s timeout finishes");
+        // Base 15s ±10% jitter => at least 13s AFTER completion (`finished_at`).
+        assert!(
+            until >= finished_at + 13,
+            "Open window must be measured from completion ({finished_at}), got until={until}"
+        );
+        assert!(matches!(
+            cooldown.circuit_state(EP, MODEL, finished_at + 10),
+            crate::judge_cooldown::SlotCircuitState::Open { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_errors_on_one_account_cool_only_that_account_and_preserve_shared_learning() {
+        let learned = JudgeLearnedStore::new();
+        let cooldown = JudgeCooldownStore::new();
+        let ep = "https://chatgpt.com/backend-api";
+        let model = "gpt-6-luna";
+        let plus = "oauth:chatgpt";
+        let free = "oauth:chatgpt_free";
+
+        // Seed trusted learned confidence from ChatGPT Plus succeeding.
+        learned.record_success(ep, model, 4096, NOW - 10);
+        learned.record_success(ep, model, 4096, NOW - 5);
+        let before = learned.get(ep, model).expect("learned entry");
+        assert_eq!(before.confidence, 70);
+        assert_eq!(before.error_count, 0);
+
+        // Two 401/reauth failures on ChatGPT Free cool ONLY ChatGPT Free.
+        for error in [
+            JudgeAttemptError::Http {
+                status: 401,
+                body_preview: "reauth_required".into(),
+            },
+            JudgeAttemptError::Transport(
+                "OpenAI OAuth refresh requires re-authentication (invalid_grant)".into(),
+            ),
+        ] {
+            let err = error.clone();
+            let outcome = run_provider_attempt_for_format_routed_scoped(
+                &learned,
+                &cooldown,
+                false,
+                ep,
+                model,
+                free,
+                &ProviderFormat::OpenAIResponses,
+                2048,
+                &deadline_ok,
+                &messages(),
+                false,
+                NOW,
+                move |_, _| {
+                    let err = err.clone();
+                    async move { Err(SendFailure::from(err)) }
+                },
+            )
+            .await;
+            assert!(outcome.verdict.is_none());
+        }
+
+        // ChatGPT Free is now cooling, ChatGPT Plus is NOT cooling, and shared
+        // learned confidence/error_count was NOT decayed by Free's auth errors.
+        assert!(cooldown.is_cooled_scoped(ep, model, free, NOW + 1));
+        assert!(!cooldown.is_cooled_scoped(ep, model, plus, NOW + 1));
+        let after = learned.get(ep, model).expect("learned entry intact");
+        assert_eq!(after.confidence, before.confidence);
+        assert_eq!(after.error_count, 0);
+
+        // ChatGPT Plus still succeeds immediately on the same endpoint+model.
+        let plus_outcome = run_provider_attempt_for_format_routed_scoped(
+            &learned,
+            &cooldown,
+            false,
+            ep,
+            model,
+            plus,
+            &ProviderFormat::OpenAIResponses,
+            2048,
+            &deadline_ok,
+            &messages(),
+            false,
+            NOW + 2,
+            |_, _| async { Ok(chat_response(verdict_json("allow", 0.95))) },
+        )
+        .await;
+        assert!(plus_outcome.verdict.is_some());
+        assert!(!plus_outcome.cooled);
     }
 }

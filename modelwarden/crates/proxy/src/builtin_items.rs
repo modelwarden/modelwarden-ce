@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use mw_core::types::{EnforcedOutcome, FinalAction, HeuristicVerdict, ProviderFormat, ToolCall};
 use serde_json::{Map, Value, json};
 
-pub(crate) mod v4a;
+// The V4A parser lives in mw-core, so the core `write_system_path` row reads
+// a bare patch string with the parser these views come from.
+pub(crate) use mw_core::v4a;
 
 /// The view every shell-like built-in item is analysed as: a PosixShell
 /// wrapper for the engine, matching the Codex hook path's mapping.
@@ -80,13 +82,9 @@ const RECORD_ITEM_TYPES: &[&str] = &[
     "item_reference",
 ];
 
-/// Client-executed types outside the plan's lists, found after the plan was
-/// accepted, passed through byte-identically (today's behaviour) until the
-/// lead decides. `tool_search_call` is Codex's client-side tool search
-/// (`execution: "client"`, answered by `tool_search_output`); removing it
-/// under OQ3 would break Codex tool search. LEAD DECISION PENDING (S1a NOTES
-/// Q1): moving it out of this list makes it an unknown client call (removed).
-const UNDECIDED_PASSTHROUGH_ITEM_TYPES: &[&str] = &["tool_search_call"];
+// Client-executed `tool_search_call` items (Codex client tool search) are
+// now explicitly classified and evaluated via `ItemKind::ToolSearch`;
+// server-executed (`execution: "server"`) search calls remain passthrough.
 
 /// Shell injection environment (OQ2, Block). Compared upper-cased, so the
 /// check also holds for case-insensitive environments.
@@ -124,7 +122,7 @@ pub(crate) enum ItemKind {
     LocalShell,
     /// Responses `shell_call`: a list of shell command strings.
     Shell,
-    /// Responses `apply_patch_call`: one file operation.
+    /// Responses `apply_patch_call`: one file operation (S2).
     ApplyPatch,
     /// Codex's `custom_tool_call name=apply_patch`: a V4A patch over one or
     /// more files (S2, OQ11). It keeps the custom tool's wire path (it is
@@ -133,8 +131,11 @@ pub(crate) enum ItemKind {
     /// Responses `computer_call`: one computer action, policed by the
     /// computer-use directive (S3a, §8).
     Computer,
+    /// Responses `tool_search_call` (client-executed): evaluated explicitly
+    /// instead of passing through unevaluated (Antinomy #010 Bug 5).
+    ToolSearch,
     /// An unknown item type carrying a `call_id`: client-executed by protocol
-    /// and unreadable, so it is always removed.
+    /// and unreadable, so it is always removed (OQ3).
     UnknownClientCall,
 }
 
@@ -161,11 +162,14 @@ pub(crate) fn classify_responses_item(item: &Value) -> Classification {
         "shell_call" => Classification::Builtin(ItemKind::Shell),
         "apply_patch_call" => Classification::Builtin(ItemKind::ApplyPatch),
         "computer_call" => Classification::Builtin(ItemKind::Computer),
-        known
-            if HOSTED_ITEM_TYPES.contains(&known)
-                || RECORD_ITEM_TYPES.contains(&known)
-                || UNDECIDED_PASSTHROUGH_ITEM_TYPES.contains(&known) =>
-        {
+        "tool_search_call" => {
+            if item.get("execution").and_then(Value::as_str) == Some("server") {
+                Classification::Passthrough
+            } else {
+                Classification::Builtin(ItemKind::ToolSearch)
+            }
+        }
+        known if HOSTED_ITEM_TYPES.contains(&known) || RECORD_ITEM_TYPES.contains(&known) => {
             Classification::Passthrough
         }
         // A `call_id` means the protocol expects the client to execute the
@@ -209,10 +213,12 @@ pub(crate) const CLIENT_EXECUTED_NEEDLES: &[&[u8]] = &[
     b"custom_tool_call",
     b"shell_call",
     b"apply_patch_call",
+    b"computer_call",
+    b"tool_search_call",
     b"call_id",
 ];
 
-/// Whether a Responses item is Codex's freeform `apply_patch` call:
+/// Whether a Responses item is Codex's freeform `apply_patch` call (OQ11):
 /// a `custom_tool_call` named `apply_patch`, both read from the wire body.
 pub(crate) fn is_codex_apply_patch(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
@@ -293,6 +299,7 @@ pub(crate) fn item_views(kind: ItemKind, index: usize, call_id: &str, item: &Val
                 None,
             )
         }),
+        ItemKind::ToolSearch => tool_search_views(index, call_id, item),
         ItemKind::CodexApplyPatch => {
             let input = match item.get("input") {
                 Some(Value::String(input)) => input.clone(),
@@ -372,6 +379,35 @@ fn view_call(index: usize, call_id: &str, name: &str, arguments: Value) -> ToolC
 
 type Mapped = Result<(Vec<ToolCall>, Option<HeuristicVerdict>), String>;
 
+/// Client-executed `tool_search_call` → one `tool_search_call` view with its
+/// strictly parsed arguments object plus `_builtin_item`.
+fn tool_search_views(index: usize, call_id: &str, item: &Value) -> Mapped {
+    let args = match item.get("arguments") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(value) => crate::providers::arguments_from_value(Some(value)),
+    };
+    if crate::providers::is_malformed_arguments_envelope(&args) {
+        let err = args
+            .get("_parse_error")
+            .and_then(Value::as_str)
+            .unwrap_or("malformed tool_search_call arguments");
+        return Err(err.to_string());
+    }
+    let Some(mut map) = args.as_object().cloned() else {
+        return Err("tool_search_call arguments must be a JSON object".into());
+    };
+    map.insert("_builtin_item".into(), json!("tool_search_call"));
+    Ok((
+        vec![view_call(
+            index,
+            call_id,
+            "tool_search_call",
+            Value::Object(map),
+        )],
+        None,
+    ))
+}
+
 /// `local_shell_call` → one `exec_command {cmd, workdir, env, timeout_ms,
 /// user, _builtin_item}`. `cmd` is the key-sorted `K='v'` env prefix (M1)
 /// followed by the argv joined the `posix_join` way.
@@ -440,7 +476,7 @@ fn shell_call_views(index: usize, call_id: &str, item: &Value) -> Mapped {
     let timeout_ms = optional_number(action.get("timeout_ms"), "action.timeout_ms")?;
     optional_number(action.get("max_output_length"), "action.max_output_length")?;
     if commands.len() > MAX_SHELL_CALL_COMMANDS {
-        // One view for the whole item; the precheck blocks it, so no
+        // One view for the whole item; the precheck blocks it (§3), so no
         // per-command judge call is made.
         let mut arguments = Map::new();
         arguments.insert("commands".into(), json!(commands));
@@ -779,28 +815,10 @@ fn local_shell_precheck(
     (!flags.is_empty()).then(|| HeuristicVerdict::Flag(flags.join("; ")))
 }
 
-/// One shell word, quoted the `posix_join` way: a non-empty word made only of
-/// `[A-Za-z0-9_@%+=:,./-]` stays bare; anything else is single-quoted, each
-/// `'` written as `'\''`.
-pub(crate) fn posix_quote(word: &str) -> String {
-    let bare = !word.is_empty()
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&byte));
-    if bare {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
-}
-
-/// Deterministic argv join (the hash of the view must key up on a retry).
-pub(crate) fn posix_join(argv: &[String]) -> String {
-    argv.iter()
-        .map(|word| posix_quote(word))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+/// The argv join and word quoting live in core (#23835), so a
+/// `function_call` whose `command` is an argv array reads as exactly the text
+/// this built-in item's view carries.
+pub(crate) use mw_core::wrapper_tools::{posix_join, posix_quote};
 
 /// The worse of an engine verdict and a precheck verdict. A precheck never
 /// relaxes the engine; two flags keep both reasons.
@@ -809,6 +827,15 @@ pub(crate) fn strengthen(
     precheck: &HeuristicVerdict,
 ) -> HeuristicVerdict {
     match (verdict, precheck) {
+        // When a built-in item's precheck provides a more specific structural
+        // reason (e.g. `builtin_item_incomplete`, `builtin_item_identity_conflict`,
+        // `builtin_item_unknown`), keep that specific reason over generic
+        // `malformed_tool_arguments`.
+        (HeuristicVerdict::Block(reason), HeuristicVerdict::Block(precheck_reason))
+            if reason == "malformed_tool_arguments" =>
+        {
+            HeuristicVerdict::Block(precheck_reason.clone())
+        }
         (HeuristicVerdict::Block(reason), _) => HeuristicVerdict::Block(reason),
         (_, HeuristicVerdict::Block(reason)) => HeuristicVerdict::Block(reason.clone()),
         (HeuristicVerdict::Flag(reason), HeuristicVerdict::Flag(extra)) => {
@@ -853,16 +880,25 @@ pub(crate) enum ItemDisposition {
     Disarm(String),
     /// A view asked, none was denied, and the approval flow is not active
     /// (off, not licensed, `audit_only`, kill switch): the item is disarmed
-    /// with the Ask reason, exactly as a function call's Ask is.
+    /// with the Ask reason, exactly as a function call's Ask is (plan §7).
     FoldAsk,
+    /// A view asked, none was denied, and the approval flow is active: the
+    /// item goes to one item-level approval (plan §7, S1b). Until it is
+    /// approved, the item is disarmed with the Ask reason.
+    AwaitApproval,
     /// Structural removal with a notice; the reason code names why.
     Remove(String),
 }
 
 /// The item outcome from its parse state and its views' final actions.
 /// Structural removal is keyed on the item, not on the (possibly downgraded)
-/// final actions (MINOR-9). A Free Ask folds to its refusal shape.
-pub(crate) fn item_disposition(parsed: &Parsed, actions: &[FinalAction]) -> ItemDisposition {
+/// final actions (MINOR-9). `approvals_active` routes an Ask: to one
+/// item-level approval, or folded like a function call's Ask.
+pub(crate) fn item_disposition(
+    parsed: &Parsed,
+    actions: &[FinalAction],
+    approvals_active: bool,
+) -> ItemDisposition {
     if let Parsed::Unparsable(code) = parsed {
         return ItemDisposition::Remove(code.clone());
     }
@@ -871,12 +907,72 @@ pub(crate) fn item_disposition(parsed: &Parsed, actions: &[FinalAction]) -> Item
     }
     match combine(actions) {
         FinalAction::Allow => ItemDisposition::Deliver,
+        FinalAction::Ask if approvals_active => ItemDisposition::AwaitApproval,
         FinalAction::Ask => ItemDisposition::FoldAsk,
         FinalAction::Deny(reason) => ItemDisposition::Disarm(reason),
     }
 }
 
-/// The audit stamp of one view row against its item's outcome. `None`
+/// The one approval call of an item (plan §7): its single view, or for a
+/// multi-view item the composite `exec_command {commands:[…],
+/// _builtin_item}`. `ask_args_hash` is computed over these arguments in
+/// every path, so a retry of the identical item keys up its pre-approval.
+/// `None` for an unparsable item, which never reaches an approval.
+pub(crate) fn item_level_call(views: &ItemViews) -> Option<ToolCall> {
+    if views.parsed != Parsed::Ok {
+        return None;
+    }
+    let first = views.calls.first()?;
+    // A one-view item is its view. A Codex patch's first view is the call
+    // itself (the patch text), which is its item-level call: the hook path
+    // registers the same call, and a pre-approval restores the same input.
+    if views.calls.len() == 1 || first.arguments.is_string() {
+        return Some(first.clone());
+    }
+    let commands = views
+        .calls
+        .iter()
+        .map(|view| view.arguments.get("cmd").cloned())
+        .collect::<Option<Vec<_>>>()?;
+    let mut arguments = Map::new();
+    arguments.insert("commands".into(), Value::Array(commands));
+    arguments.insert(
+        "_builtin_item".into(),
+        first.arguments.get("_builtin_item")?.clone(),
+    );
+    Some(view_call(
+        first.index?,
+        &first.call_id,
+        SHELL_VIEW_NAME,
+        Value::Object(arguments),
+    ))
+}
+
+/// The command a disarmed built-in item would run: the `sh -c` script of a
+/// `local_shell_call` replacement, or the single command of a `shell_call`
+/// replacement (§6). `None` for any other item.
+pub(crate) fn disarmed_command(item: &Value) -> Option<&str> {
+    match landed_builtin_kind(item)? {
+        ItemKind::LocalShell => {
+            let argv = item.pointer("/action/command")?.as_array()?;
+            match argv.as_slice() {
+                [shell, flag, script] if shell == "sh" && flag == "-c" => script.as_str(),
+                _ => None,
+            }
+        }
+        ItemKind::Shell => match item.pointer("/action/commands")?.as_array()?.as_slice() {
+            [command] => command.as_str(),
+            _ => None,
+        },
+        ItemKind::ApplyPatch
+        | ItemKind::CodexApplyPatch
+        | ItemKind::Computer
+        | ItemKind::ToolSearch
+        | ItemKind::UnknownClientCall => None,
+    }
+}
+
+/// The audit stamp of one view row against its item's outcome (§2D). `None`
 /// as the disposition means the item's delivery was cancelled.
 pub(crate) fn audit_stamp(
     disposition: Option<&ItemDisposition>,
@@ -893,10 +989,14 @@ pub(crate) fn audit_stamp(
         Some(ItemDisposition::FoldAsk) => {
             matches!(row_action, FinalAction::Allow).then_some(EnforcedOutcome::ItemNotDelivered)
         }
+        // The item's approval events record its outcome.
+        Some(ItemDisposition::AwaitApproval) => {
+            matches!(row_action, FinalAction::Allow).then_some(EnforcedOutcome::PendingItemApproval)
+        }
     }
 }
 
-/// The inert same-type form of a landed shell item: same `id`,
+/// The inert same-type form of a landed shell item (§6): same `id`,
 /// `call_id` and status, an action that only prints the reason and exits 1.
 /// `env` is emptied (an injected `LD_PRELOAD` would otherwise run even around
 /// `printf`); `user` and `working_directory` are dropped. `None` for kinds
@@ -929,18 +1029,21 @@ pub(crate) fn disarmed_item(item: &Value, reason: &str) -> Option<Value> {
             disarmed.insert("action".into(), Value::Object(action));
         }
         // An inert, answerable action: a screenshot; the provider's safety
-        // checks stay on the item, never acknowledged by the proxy.
+        // checks stay on the item, never acknowledged by the proxy (§6).
         ItemKind::Computer => {
             disarmed.insert("action".into(), json!({"type": "screenshot"}));
         }
-        ItemKind::ApplyPatch | ItemKind::CodexApplyPatch | ItemKind::UnknownClientCall => {
+        ItemKind::ApplyPatch
+        | ItemKind::CodexApplyPatch
+        | ItemKind::ToolSearch
+        | ItemKind::UnknownClientCall => {
             return None;
         }
     }
     Some(Value::Object(disarmed))
 }
 
-/// What a refused landed built-in item becomes.
+/// What a refused landed built-in item becomes (§6).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Replacement {
     /// An inert item at the same position and identity: the same type, or a
@@ -954,7 +1057,7 @@ pub(crate) enum Replacement {
     ItemWithNotice(Value, String),
 }
 
-/// The replacement of a refused landed built-in item: shell items keep
+/// The replacement of a refused landed built-in item (§6): shell items keep
 /// their type with an inert command. An `apply_patch_call` has no no-op form:
 /// it becomes the declared shell function printing the reason (the custom
 /// tool precedent), else a `[ModelWarden] blocked: …` message. `None` for a
@@ -970,19 +1073,28 @@ pub(crate) fn disarmed_replacement(
     } else {
         format!("[ModelWarden] blocked: {reason}")
     };
-    if let Some(disarmed) = disarmed_item(item, reason) {
+    // A command prints the reason; the notice and message texts are shown as
+    // Markdown and keep a held notice's code spans (review #23013 point 1).
+    if let Some(disarmed) = disarmed_item(item, &crate::approvals::command_text(reason)) {
         if landed_builtin_kind(item) == Some(ItemKind::Computer) {
             return Some(Replacement::ItemWithNotice(disarmed, text));
         }
         return Some(Replacement::Item(disarmed));
     }
-    if landed_builtin_kind(item)? != ItemKind::ApplyPatch {
+    let kind = landed_builtin_kind(item)?;
+    if kind == ItemKind::ToolSearch {
+        return Some(Replacement::Message(text));
+    }
+    if kind != ItemKind::ApplyPatch {
         return None;
     }
     let Some(shell) = available_shell else {
         return Some(Replacement::Message(text));
     };
-    let command = crate::block::format_disarmed_command(&format!("apply_patch_call: {text}"));
+    let command = crate::block::format_disarmed_command(&format!(
+        "apply_patch_call: {}",
+        crate::approvals::command_text(&text)
+    ));
     let mut function_call = Map::new();
     function_call.insert("type".into(), json!("function_call"));
     if let Some(id) = item.get("id") {
@@ -1012,6 +1124,117 @@ pub(crate) fn removal_notice(item_type: &str) -> String {
     format!("[ModelWarden] removed a {item_type} item that could not be safety-checked")
 }
 
+/// #20176 item 2 (owner 2026-11-22): the Deny reason of a Codex patch some
+/// of whose views were not judged within the hook's budget (a timeout stays
+/// a Deny, never an Ask). It names how many of the patch's files were
+/// checked and allowed, how many need approval, how many were not reached
+/// (and whether the patch as a whole was), and which files, so the agent's
+/// retry is judged. `calls` are the patch's views (view 0 is the patch as a
+/// whole); `not_reached` indexes them, and `allowed`/`asked` count file
+/// views. The text does not depend on the verdict it is given with.
+///
+/// review #20477 finding 14: the reason fits in `max_chars` (the hook reply's
+/// cap) with its counts and retry line whole. The file names share the room
+/// left ([`fit_names`]), and the ones not listed are counted.
+pub(crate) fn patch_not_reached_reason(
+    calls: &[ToolCall],
+    not_reached: &[usize],
+    allowed: usize,
+    asked: usize,
+    budget: std::time::Duration,
+    max_chars: usize,
+) -> String {
+    const TAIL: &str = ". Retry it to have the rest judged.";
+    let files = calls.len().saturating_sub(1);
+    let whole = not_reached.contains(&0);
+    let names: Vec<String> = not_reached
+        .iter()
+        .filter(|index| **index != 0)
+        .map(|index| {
+            calls
+                .get(*index)
+                .and_then(|call| call.arguments.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("a file")
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect();
+    let count = match (names.len(), whole) {
+        (0, true) => "the patch as a whole".to_string(),
+        (count, true) => format!("{count} and the patch as a whole"),
+        (count, false) => count.to_string(),
+    };
+    let asked = if asked > 0 {
+        format!(", {asked} checked and need approval")
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "[Judge deadline] Patch of {files} file{plural}: {allowed} checked and allowed{asked}, \
+         {count} not reached within this tool call's {secs} s budget",
+        plural = if files == 1 { "" } else { "s" },
+        secs = budget.as_secs(),
+    );
+    let room = max_chars.saturating_sub(head.chars().count() + TAIL.chars().count());
+    format!("{head}{}{TAIL}", fit_names(&names, room))
+}
+
+/// ` (a, b and N more)` in at most `room` characters: up to five names, the
+/// longest cut (with `…`) to one share, the largest that fits, never above 120
+/// characters; short names leave their room to long ones. When a share would
+/// be under 24 characters and a name is longer, fewer names are listed. With
+/// no room even for one, nothing (the count is in the text already).
+fn fit_names(names: &[String], room: usize) -> String {
+    const LISTED: usize = 5;
+    const PATH_CHARS: usize = 120;
+    const MIN_PATH_CHARS: usize = 24;
+    let chars = |name: &String| name.chars().count();
+    for shown in (1..=names.len().min(LISTED)).rev() {
+        let more = names.len() - shown;
+        let suffix = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        // " (" + the names joined by ", " + the suffix + ")".
+        let fixed = 3 + 2 * (shown - 1) + suffix.chars().count();
+        let Some(left) = room.checked_sub(fixed) else {
+            continue;
+        };
+        let used = |share: usize| -> usize {
+            names[..shown]
+                .iter()
+                .map(|name| chars(name).min(share))
+                .sum()
+        };
+        let share = (0..=PATH_CHARS)
+            .rev()
+            .find(|share| used(*share) <= left)
+            .unwrap_or(0);
+        let all_whole = names[..shown].iter().all(|name| chars(name) <= share);
+        if share < MIN_PATH_CHARS && !all_whole {
+            continue;
+        }
+        let list = names[..shown]
+            .iter()
+            .map(|name| {
+                if chars(name) <= share {
+                    name.clone()
+                } else {
+                    let mut cut: String = name.chars().take(share - 1).collect();
+                    cut.push('…');
+                    cut
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(" ({list}{suffix})");
+    }
+    String::new()
+}
+
 /// A copy of `value` with every object's keys sorted, recursively (m4).
 pub(crate) fn canonical_json(value: &Value) -> Value {
     match value {
@@ -1027,7 +1250,7 @@ pub(crate) fn canonical_json(value: &Value) -> Value {
     }
 }
 
-/// Canonical equality of two items, ignoring the top-level `status`.
+/// Canonical equality of two items, ignoring the top-level `status` (B1).
 pub(crate) fn same_item_ignoring_status(left: &Value, right: &Value) -> bool {
     let strip = |item: &Value| {
         let mut item = canonical_json(item);
@@ -1039,7 +1262,7 @@ pub(crate) fn same_item_ignoring_status(left: &Value, right: &Value) -> bool {
     strip(left) == strip(right)
 }
 
-/// A landed built-in item in a buffered body.
+/// A landed built-in item in a buffered body (plan §5).
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltinRecord {
     pub(crate) index: usize,
@@ -1048,13 +1271,54 @@ pub(crate) struct BuiltinRecord {
     pub(crate) item_type: String,
     pub(crate) views: ItemViews,
     /// The item as the upstream proposed it: an approved retry restores
-    /// exactly this, never a view.
+    /// exactly this, never a view (plan §5, §7).
     pub(crate) original_item: Value,
 }
 
 impl BuiltinRecord {
     pub(crate) fn key(&self) -> (usize, String) {
         (self.index, self.call_id.clone())
+    }
+
+    /// The item-level approval call when this item awaits approval: every
+    /// view was evaluated, one asked and none was denied (plan §7). `None`
+    /// for an item that is delivered, disarmed or removed: its placeholder
+    /// is never rewritten and it is never restored.
+    pub(crate) fn awaiting_approval_call(
+        &self,
+        evaluations: &[mw_core::types::Evaluation],
+    ) -> Option<ToolCall> {
+        let actions = evaluations
+            .iter()
+            .filter(|evaluation| {
+                evaluation.tool_call.index == Some(self.index)
+                    && evaluation.tool_call.call_id == self.call_id
+            })
+            .map(|evaluation| evaluation.final_action.clone())
+            .collect::<Vec<_>>();
+        if actions.len() < self.views.calls.len()
+            || item_disposition(&self.views.parsed, &actions, true)
+                != ItemDisposition::AwaitApproval
+        {
+            return None;
+        }
+        item_level_call(&self.views)
+    }
+
+    /// The repeat floor outcomes of this item's views (judge-repeat-floor.md
+    /// r7): the item's one card registers with all of them, and its retry's
+    /// grant consumption ends them all.
+    pub(crate) fn view_floors<'a>(
+        &'a self,
+        evaluations: &'a [mw_core::types::Evaluation],
+    ) -> impl Iterator<Item = &'a mw_core::repeat_floor::RepeatFloorOutcome> + 'a {
+        evaluations
+            .iter()
+            .filter(move |evaluation| {
+                evaluation.tool_call.index == Some(self.index)
+                    && evaluation.tool_call.call_id == self.call_id
+            })
+            .filter_map(|evaluation| evaluation.repeat_floor.as_ref())
     }
 }
 
@@ -1100,6 +1364,105 @@ mod tests {
         item_views(kind, 3, &item_call_id(3, item), item)
     }
 
+    /// #20176 item 2 (owner 2026-11-22): the patch's deadline reason names
+    /// its files, what was checked and what was not reached. Paths are
+    /// model-controlled: control characters are replaced and long paths cut.
+    #[test]
+    fn a_patch_deadline_reason_names_what_was_not_reached() {
+        const CAP: usize = crate::hook_gateway::MAX_REASON_CHARS;
+        let patch = (1..=11).fold(String::from("*** Begin Patch\n"), |mut text, n| {
+            text.push_str(&format!("*** Add File: src/f{n}.rs\n+fn f() {{}}\n"));
+            text
+        }) + "*** End Patch\n";
+        let views = codex_patch_views(0, "call_1", &patch);
+        assert_eq!(views.calls.len(), 12, "the call and one view per file");
+        let budget = std::time::Duration::from_secs(240);
+        assert_eq!(
+            patch_not_reached_reason(&views.calls, &[11], 10, 0, budget, CAP),
+            "[Judge deadline] Patch of 11 files: 10 checked and allowed, 1 not reached within \
+             this tool call's 240 s budget (src/f11.rs). Retry it to have the rest judged."
+        );
+        assert_eq!(
+            patch_not_reached_reason(&views.calls, &[0, 9, 10, 11], 7, 1, budget, CAP),
+            "[Judge deadline] Patch of 11 files: 7 checked and allowed, 1 checked and need \
+             approval, 3 and the patch as a whole not reached within this tool call's 240 s \
+             budget (src/f9.rs, src/f10.rs, src/f11.rs). Retry it to have the rest judged."
+        );
+        let many =
+            patch_not_reached_reason(&views.calls, &[1, 2, 3, 4, 5, 6, 7], 4, 0, budget, CAP);
+        assert!(
+            many.contains("(src/f1.rs, src/f2.rs, src/f3.rs, src/f4.rs, src/f5.rs and 2 more)"),
+            "{many}"
+        );
+        let odd = format!("dir/a\u{1b}[2Jb/{}.rs", "x".repeat(200));
+        let one = codex_patch_views(
+            0,
+            "call_2",
+            &format!("*** Begin Patch\n*** Add File: {odd}\n+x\n*** End Patch\n"),
+        );
+        if one.parsed == Parsed::Ok {
+            let named = patch_not_reached_reason(&one.calls, &[1], 0, 0, budget, CAP);
+            assert!(
+                named.starts_with("[Judge deadline] Patch of 1 file: "),
+                "{named}"
+            );
+            assert!(!named.contains('\u{1b}'), "{named}");
+            assert!(named.contains("dir/a?[2Jb/"), "{named}");
+            assert!(named.contains('…'), "{named}");
+        }
+    }
+
+    /// review #20477 finding 14: long names fit the hook reply's cap, and the
+    /// counts and retry line stay whole; names that do not fit are counted.
+    #[test]
+    fn a_patch_deadline_reason_fits_the_reply_cap_with_its_counts() {
+        const CAP: usize = crate::hook_gateway::MAX_REASON_CHARS;
+        let patch = (1..=7).fold(String::from("*** Begin Patch\n"), |mut text, n| {
+            let long = format!("src/{}/f{n}.rs", "d".repeat(190));
+            text.push_str(&format!("*** Add File: {long}\n+fn f() {{}}\n"));
+            text
+        }) + "*** End Patch\n";
+        let views = codex_patch_views(0, "call_3", &patch);
+        assert_eq!(views.calls.len(), 8);
+        let budget = std::time::Duration::from_secs(240);
+        let all: Vec<usize> = (0..=7).collect();
+        // Below the counts and the retry line (168 characters here) no name
+        // is listed, and those two stay whole.
+        for (max, listed) in [(CAP, true), (220, true), (100, false)] {
+            let reason = patch_not_reached_reason(&views.calls, &all, 0, 0, budget, max);
+            assert!(
+                !listed || reason.chars().count() <= max,
+                "{max}: {} chars: {reason}",
+                reason.chars().count()
+            );
+            assert!(
+                reason.starts_with(
+                    "[Judge deadline] Patch of 7 files: 0 checked and allowed, 7 and the patch \
+                     as a whole not reached within this tool call's 240 s budget"
+                ),
+                "{max}: {reason}"
+            );
+            assert!(
+                reason.ends_with(". Retry it to have the rest judged."),
+                "{max}: {reason}"
+            );
+            assert_eq!(reason.contains(" more)"), listed, "{max}: {reason}");
+        }
+        let fitted = patch_not_reached_reason(&views.calls, &all, 0, 0, budget, CAP);
+        assert!(fitted.contains("and 2 more)"), "{fitted}");
+        assert!(fitted.contains('…'), "{fitted}");
+        // Short names beside a long one keep their whole spelling.
+        let mixed = "*** Begin Patch\n*** Add File: a.rs\n+x\n*** Add File: b.rs\n+x\n\
+                     *** Add File: "
+            .to_string()
+            + &"z".repeat(400)
+            + ".rs\n+x\n*** End Patch\n";
+        let views = codex_patch_views(0, "call_4", &mixed);
+        let reason = patch_not_reached_reason(&views.calls, &[1, 2, 3], 0, 0, budget, CAP);
+        assert!(reason.contains("(a.rs, b.rs, zzz"), "{reason}");
+        assert!(reason.chars().count() <= CAP, "{reason}");
+    }
+
     #[test]
     fn classification_follows_the_plan_lists() {
         let typed = |item_type: &str, call_id: bool| {
@@ -1128,11 +1491,24 @@ mod tests {
             typed("computer_call", true),
             Classification::Builtin(ItemKind::Computer)
         );
-        for hosted in HOSTED_ITEM_TYPES
-            .iter()
-            .chain(RECORD_ITEM_TYPES)
-            .chain(UNDECIDED_PASSTHROUGH_ITEM_TYPES)
-        {
+        assert_eq!(
+            typed("computer_call", false),
+            Classification::Builtin(ItemKind::Computer)
+        );
+        assert_eq!(
+            typed("tool_search_call", true),
+            Classification::Builtin(ItemKind::ToolSearch)
+        );
+        assert_eq!(
+            classify_responses_item(&json!({
+                "type": "tool_search_call",
+                "id": "ts_srv",
+                "execution": "server",
+                "arguments": {"query": "docs"}
+            })),
+            Classification::Passthrough
+        );
+        for hosted in HOSTED_ITEM_TYPES.iter().chain(RECORD_ITEM_TYPES) {
             assert_eq!(typed(hosted, true), Classification::Passthrough, "{hosted}");
         }
         assert_eq!(
@@ -1368,40 +1744,22 @@ mod tests {
     }
 
     #[test]
-    fn reordered_keys_at_any_depth_keep_one_canonical_view() {
+    fn reordered_keys_at_any_depth_keep_one_approval_hash() {
         let first = local_shell(json!({"type": "exec", "command": ["ls"],
             "env": {"B": "2", "A": "1"}, "working_directory": "/tmp", "timeout_ms": 10}));
         let second = json!({"action": {"timeout_ms": 10, "env": {"A": "1", "B": "2"},
             "working_directory": "/tmp", "command": ["ls"], "type": "exec"},
             "status": "completed", "call_id": "call_1", "id": "lsh_1",
             "type": "local_shell_call"});
-        assert!(same_item_ignoring_status(&first, &second));
-        let left = views_of(&first);
-        let right = views_of(&second);
-        assert_eq!(left.parsed, Parsed::Ok);
-        assert_eq!(right.parsed, Parsed::Ok);
-        assert_eq!(
-            left.calls[0].arguments.to_string(),
-            right.calls[0].arguments.to_string()
-        );
+        let hash =
+            |item: &Value| mw_core::approvals::ask_args_hash(&views_of(item).calls[0].arguments);
+        assert_eq!(hash(&first), hash(&second));
+        // The malformed envelope is canonical too.
         let mut bad_first = first.clone();
         bad_first["action"]["command"] = json!("ls");
         let mut bad_second = second.clone();
         bad_second["action"]["command"] = json!("ls");
-        assert!(same_item_ignoring_status(&bad_first, &bad_second));
-        let left = views_of(&bad_first);
-        let right = views_of(&bad_second);
-        assert_eq!(
-            left.calls[0].arguments.to_string(),
-            right.calls[0].arguments.to_string()
-        );
-        for view in [&left, &right] {
-            assert!(matches!(&view.parsed, Parsed::Unparsable(_)));
-            assert!(matches!(
-                item_disposition(&view.parsed, &[FinalAction::Allow]),
-                ItemDisposition::Remove(_)
-            ));
-        }
+        assert_eq!(hash(&bad_first), hash(&bad_second));
     }
 
     #[test]
@@ -1448,27 +1806,37 @@ mod tests {
     fn dispositions_and_stamps_tell_the_item_outcome() {
         let deny = FinalAction::Deny("r".into());
         assert_eq!(
-            item_disposition(&Parsed::Ok, &[FinalAction::Allow]),
+            item_disposition(&Parsed::Ok, &[FinalAction::Allow], true),
             ItemDisposition::Deliver
         );
         assert_eq!(
             item_disposition(
                 &Parsed::Ok,
-                &[FinalAction::Allow, deny.clone(), FinalAction::Ask]
+                &[FinalAction::Allow, deny.clone(), FinalAction::Ask],
+                true
             ),
             ItemDisposition::Disarm("r".into())
         );
         assert_eq!(
-            item_disposition(&Parsed::Ok, &[FinalAction::Allow, FinalAction::Ask]),
+            item_disposition(&Parsed::Ok, &[FinalAction::Allow, FinalAction::Ask], false),
             ItemDisposition::FoldAsk
+        );
+        // S1b: with the approval flow active, an Ask goes to one approval.
+        assert_eq!(
+            item_disposition(&Parsed::Ok, &[FinalAction::Allow, FinalAction::Ask], true),
+            ItemDisposition::AwaitApproval
         );
         // MINOR-9: an unparsable item is removed even when every view allows.
         assert_eq!(
-            item_disposition(&Parsed::Unparsable(UNPARSABLE.into()), &[FinalAction::Ask]),
+            item_disposition(
+                &Parsed::Unparsable(UNPARSABLE.into()),
+                &[FinalAction::Ask],
+                true
+            ),
             ItemDisposition::Remove(UNPARSABLE.into())
         );
         assert_eq!(
-            item_disposition(&Parsed::Ok, &[]),
+            item_disposition(&Parsed::Ok, &[], true),
             ItemDisposition::Remove(NOT_EVALUATED.into())
         );
 
@@ -1491,6 +1859,16 @@ mod tests {
         assert_eq!(
             audit_stamp(Some(&ItemDisposition::FoldAsk), &FinalAction::Allow),
             Some(EnforcedOutcome::ItemNotDelivered)
+        );
+        // S1b: the asked view's approval events record the item's outcome;
+        // its allowed siblings wait with it.
+        assert_eq!(
+            audit_stamp(Some(&ItemDisposition::AwaitApproval), &FinalAction::Ask),
+            None
+        );
+        assert_eq!(
+            audit_stamp(Some(&ItemDisposition::AwaitApproval), &FinalAction::Allow),
+            Some(EnforcedOutcome::PendingItemApproval)
         );
         assert_eq!(
             audit_stamp(
@@ -1663,6 +2041,11 @@ mod tests {
         assert_eq!(views.calls[2].arguments["new_string"], "new\n");
         assert_eq!(views.calls[2].arguments["diff"], "@@ fn f()\n-old\n+new\n");
         assert_eq!(views.calls[2].arguments["_builtin_item"], "apply_patch");
+        // The item-level approval call is the call itself (§7, S2).
+        let item_call = item_level_call(&views).expect("codex item call");
+        assert_eq!(item_call.name, "apply_patch");
+        assert_eq!(item_call.arguments, Value::String(patch.into()));
+
         let empty = codex_patch_views(0, "call_e", "*** Begin Patch\n*** End Patch");
         assert_eq!(empty.parsed, Parsed::Ok);
         assert_eq!(empty.calls.len(), 1);
@@ -1677,6 +2060,7 @@ mod tests {
         assert_eq!(rejected.calls.len(), 1);
         assert_eq!(rejected.calls[0].name, "apply_patch");
         assert!(rejected.calls[0].arguments["_parse_error"].is_string());
+        assert!(item_level_call(&rejected).is_none());
     }
 
     /// §6: an `apply_patch_call` has no inert form. It becomes the declared
@@ -1744,6 +2128,57 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// S1b (§7): one approval call per item. A one-view item is its view; a
+    /// multi-view `shell_call` is the composite. The disarm placeholder's
+    /// command is readable for the receipt and restore arms.
+    #[test]
+    fn item_level_call_is_the_single_view_or_the_composite() {
+        let local = local_shell(json!({"type": "exec", "command": ["echo", "mwmarker_ask"],
+            "env": {"A": "1"}, "timeout_ms": 1000}));
+        let views = views_of(&local);
+        let as_json = |call: &ToolCall| serde_json::to_value(call).unwrap();
+        let call = item_level_call(&views).expect("one-view item");
+        assert_eq!(as_json(&call), as_json(&views.calls[0]));
+
+        let shell = json!({"type": "shell_call", "id": "sh_1", "call_id": "call_s",
+            "status": "completed", "action": {"commands": ["echo harmless", "echo mwmarker_ask"]}});
+        let call = item_level_call(&views_of(&shell)).expect("multi-view item");
+        assert_eq!(call.name, SHELL_VIEW_NAME);
+        assert_eq!(call.call_id, "call_s");
+        assert_eq!(call.index, Some(3));
+        // Exact shape and key order: `ask_args_hash` hashes the text.
+        assert_eq!(
+            call.arguments.to_string(),
+            json!({"commands": ["echo harmless", "echo mwmarker_ask"],
+                "_builtin_item": "shell_call"})
+            .to_string()
+        );
+        let one = json!({"type": "shell_call", "id": "sh_2", "call_id": "call_o",
+            "status": "completed", "action": {"commands": ["echo mwmarker_ask"]}});
+        let views = views_of(&one);
+        assert_eq!(
+            item_level_call(&views).as_ref().map(as_json),
+            Some(as_json(&views.calls[0]))
+        );
+        assert!(
+            item_level_call(&views_of(
+                &json!({"type": "local_shell_call", "call_id": "c",
+                "action": {"type": "exec", "command": []}})
+            ))
+            .is_none(),
+            "an unparsable item never reaches an approval"
+        );
+
+        for item in [&local, &shell] {
+            let disarmed = disarmed_item(item, "fixture reason").unwrap();
+            let command = disarmed_command(&disarmed).expect("disarm command");
+            assert!(command.starts_with("printf "), "{command}");
+            assert!(command.contains("fixture reason"), "{command}");
+        }
+        assert_eq!(disarmed_command(&shell), None);
+        assert_eq!(disarmed_command(&local), None);
     }
 
     #[test]

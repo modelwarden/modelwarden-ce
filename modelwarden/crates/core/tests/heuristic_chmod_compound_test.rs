@@ -11,14 +11,17 @@
 //! (`du -s`, `unittest discover -s`).
 //!
 //! Lead decision (option d, literal-scoped fallback): when the only unknown
-//! words are operands `$NAME` / `${NAME}` (plus a plain `/…` suffix) and every
-//! NAME has exactly one standalone literal assignment earlier in the same
-//! command, the rows read chmod's own words and those literal values instead of
-//! the whole text. Anything the W5M Step C rules cannot prove (an unassigned
-//! variable, a setter such as `read`, control flow, a substitution, a glob or
-//! `{}`) keeps today's whole-text match (amended 2026-10-13 by the scope
-//! relaxations), so every `heuristic_chmod_scope_test` pin is unchanged, and
-//! prose keeps its whole-text semantics.
+//! words are operands `$NAME` / `${NAME}` (plus a plain `/…` suffix) and
+//! every NAME has exactly one standalone literal assignment earlier in the
+//! same command, the rows read chmod's own words and those literal values
+//! instead of the whole text. Anything the W5M Step C rules cannot prove
+//! (an unassigned variable, a setter such as `read`, control flow, a
+//! substitution, a glob or `{}`) keeps today's whole-text match (amended
+//! 2026-10-13 by the scope relaxations R1-R4 in
+//! `heuristic_chmod_scope_relax_test`: a glob after a literal `$NAME/` and a
+//! substitution in another assignment are now read), so every
+//! `heuristic_chmod_scope_test` pin is unchanged, and prose keeps its
+//! whole-text semantics.
 //!
 //! Every command is inert data with marker paths; nothing is executed.
 
@@ -91,8 +94,11 @@ fn short(command: &str) -> String {
 /// with `"""` strings, unittest with `-s`, `git diff`, `mv -n`, an unquoted
 /// `cat > … <<EOF` heredoc with `--stall-min` and `-st`, then one `chmod`.
 /// `{assign}` is where the directory variable is (or is not) assigned and
-/// `{chmod}` is the `chmod` under test.
-const ROOT_SHAPE: &str = r#"cd /tmp/mwmarker-root; mkdir -p mwmarker-pin; cp -p mwmarker_a.py mwmarker_b.py mwmarker-pin/; python3 - <<'EOF'
+/// `{chmod}` is the `chmod` under test. Both Python runs are `-I`: the
+/// command copies and rewrites `.py` files, and a Python run that has the
+/// current folder on its path would import them, which `python_local_module`
+/// sends to the Judge; `-I` keeps that row out of this file's chmod cases.
+const ROOT_SHAPE: &str = r#"cd /tmp/mwmarker-root; mkdir -p mwmarker-pin; cp -p mwmarker_a.py mwmarker_b.py mwmarker-pin/; python3 -I - <<'EOF'
 from pathlib import Path
 for name in ("mwmarker_a.py", "mwmarker_b.py"):
     p = Path(name); t = p.read_text()
@@ -106,7 +112,7 @@ for a, b in [("""'OLD = frozenset({"v1", "v2"})')
     assert t.count(a) == 1, a[:50]; t = t.replace(a, b)
 p.write_text(t); print("mwmarker repinned")
 EOF
-python3 -B -m unittest discover -s tests 2>&1 | tail -2; git -C mwmarker-repo diff --stat HEAD~1 HEAD -- mwmarker | tail -1; mv -n mwmarker-old mwmarker-new; W=$PWD; {assign}mkdir -p $DIR; cat > $DIR/marker.sh <<EOF
+python3 -I -B -m unittest discover -s tests 2>&1 | tail -2; git -C mwmarker-repo diff --stat HEAD~1 HEAD -- mwmarker | tail -1; mv -n mwmarker-old mwmarker-new; W=$PWD; {assign}mkdir -p $DIR; cat > $DIR/marker.sh <<EOF
 #!/usr/bin/env bash
 cd $W
 exec python3 mwmarker_guard.py run --name mwmarker --budget-min 60 --stall-min 30 -st 5 -- python3 mwmarker_b.py
@@ -196,9 +202,9 @@ fn literal_operand_variables_read_only_their_values() {
             .to_string(),
         "DIR=/tmp/mwmarker-dd; chmod 755 ${DIR}/marker.sh && sleep 3600".to_string(),
         "DIR=/tmp/mwmarker-dd; sudo chmod -R 750 $DIR && du -s $DIR".to_string(),
-        // Since 2026-10-13 (corpus replay): a glob after a literal `$NAME/`
-        // expands only to paths that start with that value, so it is read like
-        // a plain suffix (heuristic_chmod_scope_relax_test).
+        // Since 2026-10-13 (R3, corpus replay): a glob after a literal
+        // `$NAME/` expands only to paths that start with that value, so it is
+        // read like a plain suffix (heuristic_chmod_scope_relax_test).
         "DIR=/tmp/mwmarker-dd; chmod +x $DIR/*.sh; du -s .".to_string(),
     ]);
 }
@@ -237,9 +243,9 @@ fn unresolvable_operands_keep_the_whole_text_match() {
             // its own pipeline's text as before; that path is unchanged.)
             flagged("DIR=/tmp/mwmarker-dd; if true; then :; fi; chmod +x $DIR/marker.sh; du -s ."),
             flagged("DIR=/tmp/mwmarker-dd; f() { :; }; chmod +x $DIR/marker.sh; du -s ."),
-            // A substitution in another command's words no longer voids the
-            // scope (it runs in a subshell), unless a chmod runs inside a
-            // substitution; `du -s "$(pwd)"` is now read, see
+            // R46 (2026-10-19): a substitution in another command's words no
+            // longer voids the scope (it runs in a subshell), unless a chmod
+            // runs inside a substitution; `du -s "$(pwd)"` is now read, see
             // heuristic_fp_r46_test.
             flagged("DIR=/tmp/mwmarker-dd; chmod +x $DIR/marker.sh; du -s \"$(chmod +x /tmp/x)\""),
             // Globs that do not follow a literal `$NAME/` (one that does is

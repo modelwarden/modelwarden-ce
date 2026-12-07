@@ -1,10 +1,10 @@
 //! Judge requests in flight per provider slot, process-wide (judge PLAN r4.7
-//! step 11). A slot is its endpoint origin plus model, so two chain rows that
-//! point at the same upstream model share one count.
+//! step 11 / U26 T4). A slot is its endpoint origin plus model, so two chain
+//! rows that point at the same upstream model share one count.
 //!
 //! Only counts live here: no request content, credentials or paths. The count
 //! is recorded on each judge POST so the audit can show whether our own
-//! concurrent calls slow a slot down.
+//! concurrent calls slow a slot down (Reviewer/Judge #12836).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

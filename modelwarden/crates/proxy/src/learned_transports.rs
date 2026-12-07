@@ -1,4 +1,4 @@
-//! Persisted learned wire transports.
+//! Persisted learned wire transports (megaplan W6.1).
 //!
 //! When an upstream answers a chat-family call with an Anthropic-format
 //! error body (or a messages-family call with an OpenAI-format one), the
@@ -22,7 +22,7 @@ pub const MAX_LEARNED_MODELS: usize = 256;
 
 pub const FILE_NAME: &str = "learned-transports.json";
 
-/// The two flip-eligible wire families (exactly two flip
+/// The two flip-eligible wire families (megaplan W6.1: exactly two flip
 /// signatures — chat-family call answered in Anthropic format, messages-
 /// family call answered in OpenAI format). Responses-family bindings
 /// neither learn nor apply learned transports.
@@ -44,6 +44,13 @@ impl LearnedTransport {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScopedTransportRecord {
+    endpoint: String,
+    model: String,
+    transport: LearnedTransport,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LearnedFile {
     #[serde(rename = "models", default)]
@@ -53,12 +60,21 @@ struct LearnedFile {
     /// field fall back to HashMap-key order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
+    /// Origin-scoped learned transports (oldest-first). Scoped entries are
+    /// isolated per `(endpoint_origin, model)` so learning on one gateway
+    /// never mutates another gateway serving the same model ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scoped: Vec<ScopedTransportRecord>,
 }
 
+#[derive(Default)]
 struct LearningStateInner {
     transports: HashMap<String, LearnedTransport>,
     /// Recency order (oldest first); last item = most recently learned.
     order: Vec<String>,
+    scoped: HashMap<(String, String), LearnedTransport>,
+    /// Scoped recency order (oldest first); last item = most recently learned.
+    scoped_order: Vec<(String, String)>,
     path: Option<PathBuf>,
 }
 
@@ -71,11 +87,7 @@ static STORE: OnceLock<LearnedTransportStore> = OnceLock::new();
 
 pub fn global_learned_transports() -> &'static LearnedTransportStore {
     STORE.get_or_init(|| LearnedTransportStore {
-        inner: Mutex::new(LearningStateInner {
-            transports: HashMap::new(),
-            order: Vec::new(),
-            path: None,
-        }),
+        inner: Mutex::new(LearningStateInner::default()),
     })
 }
 
@@ -83,7 +95,35 @@ fn normalize_model(model: &str) -> String {
     model.trim().to_ascii_lowercase()
 }
 
-fn parse_file(content: &str) -> Result<(HashMap<String, LearnedTransport>, Vec<String>), String> {
+pub(crate) fn scope_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!(
+                "{}://{}:{port}",
+                parsed.scheme().to_ascii_lowercase(),
+                host.to_ascii_lowercase()
+            ),
+            None => format!(
+                "{}://{}",
+                parsed.scheme().to_ascii_lowercase(),
+                host.to_ascii_lowercase()
+            ),
+        };
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+struct ParsedLearnedFile {
+    models: HashMap<String, LearnedTransport>,
+    order: Vec<String>,
+    scoped: HashMap<(String, String), LearnedTransport>,
+    scoped_order: Vec<(String, String)>,
+}
+
+fn parse_file(content: &str) -> Result<ParsedLearnedFile, String> {
     let file: LearnedFile =
         serde_json::from_str(content).map_err(|error| format!("parse: {error}"))?;
     let mut order = if file.order.is_empty() {
@@ -118,7 +158,36 @@ fn parse_file(content: &str) -> Result<(HashMap<String, LearnedTransport>, Vec<S
             models.remove(key);
         }
     }
-    Ok((models, order))
+
+    let mut scoped = HashMap::new();
+    let mut scoped_order = Vec::new();
+    for record in file.scoped {
+        let endpoint = scope_endpoint(&record.endpoint);
+        let model = normalize_model(&record.model);
+        if endpoint.is_empty() || model.is_empty() {
+            continue;
+        }
+        let key = (endpoint, model);
+        scoped_order.retain(|existing| existing != &key);
+        scoped_order.push(key.clone());
+        scoped.insert(key, record.transport);
+    }
+    if scoped_order.len() > MAX_LEARNED_MODELS {
+        let keep_from = scoped_order.len() - MAX_LEARNED_MODELS;
+        let evicted: std::collections::HashSet<(String, String)> =
+            scoped_order[..keep_from].iter().cloned().collect();
+        scoped_order.drain(..keep_from);
+        for key in &evicted {
+            scoped.remove(key);
+        }
+    }
+
+    Ok(ParsedLearnedFile {
+        models,
+        order,
+        scoped,
+        scoped_order,
+    })
 }
 
 impl LearnedTransportStore {
@@ -139,9 +208,11 @@ impl LearnedTransportStore {
                 .map_err(|error| format!("invalid UTF-8: {error}"))
                 .and_then(parse_file)
             {
-                Ok((models, order)) => {
-                    inner.order = order;
-                    inner.transports = models;
+                Ok(parsed) => {
+                    inner.order = parsed.order;
+                    inner.transports = parsed.models;
+                    inner.scoped = parsed.scoped;
+                    inner.scoped_order = parsed.scoped_order;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -160,6 +231,61 @@ impl LearnedTransportStore {
                 );
             }
         }
+    }
+
+    /// The learned wire family scoped strictly to `(endpoint, model)`, bumping
+    /// its recency. Never falls back to unscoped entries so gateway A never
+    /// poisons gateway B serving the same model ID.
+    pub fn lookup_for_endpoint(&self, endpoint: &str, model: &str) -> Option<LearnedTransport> {
+        let ep = scope_endpoint(endpoint);
+        let model = normalize_model(model);
+        if ep.is_empty() || model.is_empty() {
+            return None;
+        }
+        let key = (ep, model);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&transport) = inner.scoped.get(&key) {
+            inner.scoped_order.retain(|existing| existing != &key);
+            inner.scoped_order.push(key);
+            Some(transport)
+        } else {
+            None
+        }
+    }
+
+    /// Learn (insert or replace) the wire family `(endpoint, model)` speaks;
+    /// persists atomically. Returns `true` when the scoped store changed.
+    pub fn learn_for_endpoint(
+        &self,
+        endpoint: &str,
+        model: &str,
+        transport: LearnedTransport,
+    ) -> bool {
+        let ep = scope_endpoint(endpoint);
+        let model = normalize_model(model);
+        if ep.is_empty() || model.is_empty() {
+            return false;
+        }
+        let key = (ep, model);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = inner.scoped.get(&key) != Some(&transport);
+        inner.scoped_order.retain(|existing| existing != &key);
+        inner.scoped_order.push(key.clone());
+        if changed {
+            tracing::info!(
+                endpoint = %key.0,
+                model = %key.1,
+                transport = transport.label(),
+                "learned wire transport from upstream error-body family"
+            );
+            inner.scoped.insert(key, transport);
+            while inner.scoped_order.len() > MAX_LEARNED_MODELS {
+                let oldest = inner.scoped_order.remove(0);
+                inner.scoped.remove(&oldest);
+            }
+            Self::persist_locked(&inner);
+        }
+        changed
     }
 
     /// The learned wire family for `model`, bumping its recency. `None`
@@ -212,17 +338,18 @@ impl LearnedTransportStore {
     /// entries removed and persists the empty store.
     pub fn clear(&self) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cleared = inner.transports.len();
+        let cleared = inner.transports.len() + inner.scoped.len();
         inner.transports.clear();
         inner.order.clear();
+        inner.scoped.clear();
+        inner.scoped_order.clear();
         if cleared > 0 {
             Self::persist_locked(&inner);
         }
         cleared
     }
 
-    /// Recency-ordered snapshot (most recently learned FIRST) for the
-    /// admin surface.
+    /// Recency-ordered unscoped snapshot (legacy helper).
     pub fn list(&self) -> Vec<(String, LearnedTransport)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -238,9 +365,33 @@ impl LearnedTransportStore {
             .collect()
     }
 
+    /// Recency-ordered snapshot for admin display (scoped entries plus any
+    /// unscoped entries), most recently learned first.
+    pub fn list_detailed(&self) -> Vec<(Option<String>, String, LearnedTransport)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<(Option<String>, String, LearnedTransport)> = inner
+            .scoped_order
+            .iter()
+            .rev()
+            .filter_map(|key| {
+                inner
+                    .scoped
+                    .get(key)
+                    .map(|transport| (Some(key.0.clone()), key.1.clone(), *transport))
+            })
+            .collect();
+        entries.extend(inner.order.iter().rev().filter_map(|model| {
+            inner
+                .transports
+                .get(model)
+                .map(|transport| (None, model.clone(), *transport))
+        }));
+        entries
+    }
+
     pub fn len(&self) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.transports.len()
+        inner.transports.len() + inner.scoped.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -261,9 +412,24 @@ impl LearnedTransportStore {
                     .map(|transport| (model.clone(), *transport))
             })
             .collect::<HashMap<_, _>>();
+        let scoped = inner
+            .scoped_order
+            .iter()
+            .filter_map(|key| {
+                inner
+                    .scoped
+                    .get(key)
+                    .map(|transport| ScopedTransportRecord {
+                        endpoint: key.0.clone(),
+                        model: key.1.clone(),
+                        transport: *transport,
+                    })
+            })
+            .collect();
         let file = LearnedFile {
             models,
             order: inner.order.clone(),
+            scoped,
         };
         let serialized = match serde_json::to_string_pretty(&file) {
             Ok(s) => s,
@@ -387,7 +553,7 @@ pub(crate) fn error_is_about_credentials(body: &[u8]) -> bool {
 }
 
 /// The flip signature for an error body received on a call prepared for
-/// `prepared_protocol` (exactly two):
+/// `prepared_protocol` (megaplan W6.1 — exactly two):
 /// - Anthropic-format body on a chat-family call → the model speaks Messages.
 /// - OpenAI-format body on a messages-family call → the model speaks Chat.
 ///
@@ -454,11 +620,7 @@ mod tests {
     #[test]
     fn learn_lookup_and_conflict_replace() {
         let store = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         assert!(store.is_empty());
         assert!(store.learn("Model-X", LearnedTransport::Messages));
@@ -487,11 +649,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let store = LearnedTransportStore {
-                inner: Mutex::new(LearningStateInner {
-                    transports: HashMap::new(),
-                    order: Vec::new(),
-                    path: None,
-                }),
+                inner: Mutex::new(LearningStateInner::default()),
             };
             store.load_from_path(&path);
             store.learn("alpha", LearnedTransport::Messages);
@@ -499,11 +657,7 @@ mod tests {
         }
         // "Restart": a fresh store hydrating the same file.
         let restarted = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         restarted.load_from_path(&path);
         assert_eq!(restarted.len(), 2);
@@ -520,11 +674,7 @@ mod tests {
         let path = temp_path("corrupt");
         mw_core::sensitive_file::write_protected_file_sync(&path, b"{{{ not json").unwrap();
         let store = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         store.load_from_path(&path);
         assert!(store.is_empty(), "corrupt file tolerated, no panic");
@@ -532,11 +682,7 @@ mod tests {
         mw_core::sensitive_file::write_protected_file_sync(&path, br#"{"models":{"alpha":"mess"#)
             .unwrap();
         let truncated = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         truncated.load_from_path(&path);
         assert!(truncated.is_empty());
@@ -555,11 +701,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let store = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         store.load_from_path(&path);
         assert!(store.is_empty());
@@ -571,11 +713,7 @@ mod tests {
         let path = temp_path("clear");
         let _ = std::fs::remove_file(&path);
         let store = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         store.load_from_path(&path);
         store.learn("alpha", LearnedTransport::Messages);
@@ -583,11 +721,7 @@ mod tests {
         assert!(store.is_empty());
         // The empty store is persisted: a reload sees nothing.
         let reloaded = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         reloaded.load_from_path(&path);
         assert!(reloaded.is_empty());
@@ -598,11 +732,7 @@ mod tests {
     #[test]
     fn lru_eviction_caps_the_store() {
         let store = LearnedTransportStore {
-            inner: Mutex::new(LearningStateInner {
-                transports: HashMap::new(),
-                order: Vec::new(),
-                path: None,
-            }),
+            inner: Mutex::new(LearningStateInner::default()),
         };
         for index in 0..MAX_LEARNED_MODELS as u32 {
             store.learn(&format!("m{index}"), LearnedTransport::Messages);

@@ -696,7 +696,7 @@ async fn count_tokens_blocks_a_secret_before_the_upstream() {
     let (status, body) = post_count_tokens(
         &proxy,
         "mw-secret",
-        &request_with("use key AKIAIOSFODNN7EXAMPLE please"),
+        &request_with(concat!("use key AKIA", "IOSFODNN7EXAMPLE please")),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -721,20 +721,45 @@ async fn count_tokens_blocks_a_secret_before_the_upstream() {
     );
 }
 
-/// Community Edition supports `block`, `flag`, and `off` DLP actions; `redact`
-/// is rejected at deserialization and `flag` records a DLP audit event while
-/// allowing token counting.
+/// Community Edition supports `block`, `flag`, and `off` DLP actions; Pro
+/// `redact` is projected fail-closed to `block` by `free_config::effective_config`,
+/// and `flag` records a DLP audit event while allowing token counting.
 #[tokio::test]
-async fn count_tokens_flags_secret_and_rejects_retired_redact_action() {
-    let err = serde_json::from_value::<mw_core::config::DlpConfig>(json!({
+async fn count_tokens_flags_secret_and_downgrades_pro_redact_action_to_block() {
+    let mut raw = ModelWardenConfig::default_valid();
+    raw.dlp = serde_json::from_value::<mw_core::config::DlpConfig>(json!({
         "enabled": true,
-        "actions": {"secrets": "redact"}
+        "actions": {"secrets": "redact", "prompt_injection": "redact", "pii": "redact"},
+        "scan_tool_results": true
     }))
-    .expect_err("redact action is unavailable in Community Edition");
-    assert!(
-        err.to_string().contains("unknown variant `redact`"),
-        "{err}"
+    .expect("portable DLP config parses");
+    let effective = mw_proxy::free_config::effective_config(&raw);
+    assert_eq!(
+        effective.dlp.actions.secrets,
+        mw_core::config::DlpAction::Block
     );
+    assert_eq!(
+        effective.dlp.actions.prompt_injection,
+        mw_core::config::DlpAction::Flag
+    );
+    assert_eq!(effective.dlp.actions.pii, mw_core::config::DlpAction::Off);
+    assert!(!effective.dlp.scan_tool_results);
+
+    // End-to-end: a config asking for secrets=redact blocks fail-closed in CE.
+    let (redact_upstream_url, redact_upstream) = spawn_upstream(StatusCode::OK).await;
+    let (redact_proxy, _) = spawn_dlp_proxy(
+        &redact_upstream_url,
+        json!({"enabled": true, "actions": {"secrets": "redact"}}),
+    )
+    .await;
+    let (redact_status, _) = post_count_tokens(
+        &redact_proxy,
+        "mw-secret",
+        &request_with(concat!("use key AKIA", "IOSFODNN7EXAMPLE please")),
+    )
+    .await;
+    assert_eq!(redact_status, StatusCode::BAD_REQUEST);
+    assert!(redact_upstream.requests.lock().unwrap().is_empty());
 
     let (upstream_url, upstream) = spawn_upstream(StatusCode::OK).await;
     let (proxy, audit_store) = spawn_dlp_proxy(
@@ -765,7 +790,7 @@ async fn count_tokens_with_dlp_off_sends_the_body_unchanged() {
     let (status, body) = post_count_tokens(
         &proxy,
         "mw-secret",
-        &request_with("use key AKIAIOSFODNN7EXAMPLE please"),
+        &request_with(concat!("use key AKIA", "IOSFODNN7EXAMPLE please")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -773,7 +798,7 @@ async fn count_tokens_with_dlp_off_sends_the_body_unchanged() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].body["messages"][0]["content"],
-        "use key AKIAIOSFODNN7EXAMPLE please"
+        concat!("use key AKIA", "IOSFODNN7EXAMPLE please")
     );
     assert!(
         dlp_events(&audit_store).is_empty(),

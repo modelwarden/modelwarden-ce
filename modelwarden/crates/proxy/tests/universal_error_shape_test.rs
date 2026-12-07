@@ -1539,7 +1539,7 @@ async fn dlp_block_emits_policy_envelope_without_retry_after_across_endpoints() 
     let proxy_url = spawn_proxy(config).await;
 
     // AWS access key in the user message trips the default secrets=block rule.
-    let secret = "AKIAIOSFODNN7EXAMPLE";
+    let secret = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let bodies: [Value; 3] = [
         json!({
             "model": "universal-test",

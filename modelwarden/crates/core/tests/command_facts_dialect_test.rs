@@ -1,4 +1,4 @@
-//! Dialect and name resolution.
+//! Dialect and name resolution (shared-command-parser plan T2.3).
 
 use mw_core::command_facts::dialect::{Dialect, for_chains, for_heuristic};
 use mw_core::wrapper_tools::{WRAPPER_TOOLS, extract_wrapped_command};

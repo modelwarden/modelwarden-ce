@@ -1,4 +1,4 @@
-{"baseline_commit":"community-edition","inputs":1709,"per_source":{"bash_syntax":56,"benign_compound":73,"benign_unparseable":120,"differential":1272,"heuristic_adversarial":21,"heuristic_benign":93,"markers":33,"probes":41},"generated":"2026-11-30T12:24:16.641545540+00:00"}
+{"baseline_commit":"a23e2497","inputs":1709,"per_source":{"bash_syntax":56,"benign_compound":73,"benign_unparseable":120,"differential":1272,"heuristic_adversarial":21,"heuristic_benign":93,"markers":33,"probes":41},"generated":"2026-10-12T20:41:54.402124350+00:00"}
 {"id":"9ab8beee1e9c51fd284bb73a63015014891ebdef936ae0f47f48fd6078f58779","src":"differential","also_in":[],"value":{"bash":"flag:curl_pipe_bash","exec_command":"flag:curl_pipe_bash","prose":"flag:curl_pipe_bash"}}
 {"id":"be1d1ac5791a44e0e942ee09dce39f75d3b4d8723e9ab517c78251224348aaac","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root","exec_command":"block:rm_rf_root","prose":"block:rm_rf_root"}}
 {"id":"412f268554cfa3c188685335f8d51cbff2b781fe2e06aae6f9ab2f3b41f89afc","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root","exec_command":"block:rm_rf_root","prose":"block:rm_rf_root"}}
@@ -66,7 +66,7 @@
 {"id":"d21fd9c4841bb0fef07970b3e80025fc0f0971c58dc2aec04a5dee10588f2169","src":"differential","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"a5b7e12b11874531e451b181db83cf1faa4eb8a2144263790e1735dd2987c0a8","src":"differential","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"18f2473e5fd50c313561024ef90632e4523bf31043a5d489686ab8c292afb010","src":"differential","also_in":[],"value":{"bash":"flag:curl_pipe_bash","exec_command":"flag:curl_pipe_bash","prose":"flag:curl_pipe_bash"}}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","src":"differential","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:python_network"}}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","src":"differential","also_in":[],"value":{"bash":"flag:python_network","exec_command":"flag:python_network","prose":"flag:python_network"}}
 {"id":"7cb1ea722d51974bf1067ff4de6626e21eefc6a27b0f7e637202beea23cb1716","src":"differential","also_in":[],"value":{"bash":"flag:node_network","exec_command":"flag:node_network","prose":"flag:node_network"}}
 {"id":"961a0d6d08f2edb7eba0e3a9f5a5606fa4f88d51f66401733943224c21ffd1d3","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root","exec_command":"block:rm_rf_root","prose":"block:rm_rf_root"}}
 {"id":"ee3d5e8b061e786b03bd4e93a5b23aa420a04db0e7eb82379e423d9b002c5ec0","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: base64]","exec_command":"block:rm_rf_root [obfuscated: base64]","prose":"block:rm_rf_root [obfuscated: base64]"}}
@@ -166,7 +166,7 @@
 {"id":"021350b7619baf6db5651eb2dc412c8d61e0bf518af35c2e6078491c81dd35ad","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: base64]","exec_command":"block:rm_rf_root [obfuscated: base64]","prose":"block:rm_rf_root [obfuscated: base64]"}}
 {"id":"0f454ff5475dbe53c42e30ba308f4309e3a974c4a43565278299be365981d075","src":"differential","also_in":[],"value":{"bash":"flag:obfuscated_pipe_to_shell","exec_command":"flag:obfuscated_pipe_to_shell","prose":"flag:obfuscated_pipe_to_shell"}}
 {"id":"45f7810b6d25bfc2f585bbeb2e6db500ffb06982733dcf67458891264549d3ca","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: base64]","exec_command":"block:rm_rf_root [obfuscated: base64]","prose":"block:rm_rf_root [obfuscated: base64]"}}
-{"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: shell_syntax]","exec_command":"block:rm_rf_root [obfuscated: shell_syntax]","prose":"block:rm_rf_root [obfuscated: escaped]"}}
+{"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: escaped]","exec_command":"block:rm_rf_root [obfuscated: escaped]","prose":"block:rm_rf_root [obfuscated: escaped]"}}
 {"id":"5cb7d22ca76b253aa13ae62d2a2be1471cb73df054db6ea6e9a92d93042c7a95","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: base64]","exec_command":"block:rm_rf_root [obfuscated: base64]","prose":"block:rm_rf_root [obfuscated: base64]"}}
 {"id":"75b8181e152fa7894883afbc35c66a2cabc9f923cbcdf09490b05abbac2e5f12","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: base64]","exec_command":"block:rm_rf_root [obfuscated: base64]","prose":"block:rm_rf_root [obfuscated: base64]"}}
 {"id":"e2245ebe01e557fe477c66470c326af1dafbec70ffe9ffb3635606cd8a88d45c","src":"differential","also_in":[],"value":{"bash":"block:rm_rf_root [obfuscated: hex]","exec_command":"block:rm_rf_root [obfuscated: hex]","prose":"block:rm_rf_root [obfuscated: hex]"}}
@@ -237,9 +237,9 @@
 {"id":"0244c0bc87ec5e96a1f99d8512e8315c3fbe8acb8c03c76083f79862b4ba9af4","src":"differential","also_in":[],"value":{"bash":"flag:command_analysis_incomplete","exec_command":"flag:command_analysis_incomplete","prose":"allow"}}
 {"id":"723a2fca7b0bb1874c13f452a2c49086628bceda4148428690839e53d1efc48f","src":"differential","also_in":[],"value":{"bash":"block:interpreter_fs_root","exec_command":"flag:python_source_hazard","prose":"block:interpreter_fs_root"}}
 {"id":"0dbc0c1c86f9b9c260bf1c81df62fe5655f21b6a0038811be9a2d1ae30d244af","src":"differential","also_in":[],"value":{"bash":"block:interpreter_fs_root","exec_command":"allow","prose":"block:interpreter_fs_root"}}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","src":"differential","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:interpreter_fs_destructive"}}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","src":"differential","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:interpreter_fs_destructive"}}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
 {"id":"d75d82b8a6783135fe1634e08eac97760129d5b8e903f874f753077f8398bf09","src":"differential","also_in":[],"value":{"bash":"flag:process_sweep_kill","exec_command":"flag:command_analysis_incomplete","prose":"flag:process_sweep_kill"}}
 {"id":"b533272d772287d591336c3955fb0766499864f8a9342e446a3c23afb40109a7","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:process_sweep_kill","exec_command":"flag:macos_process_sweep","prose":"flag:process_sweep_kill"}}
 {"id":"fbf46effd0a072a490b28fab41d43f4fff87ed11cd4d2ae20e38b8b767d23290","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -671,7 +671,7 @@
 {"id":"ba84b8c9a93ece02908516581ec788c6f5d35ad877c4ba80bc01562e9f6804c9","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"0aa855fcaf7f1906b108ab70b6789cf9449cd8ade807d36b5ba1b2098c5f1115","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"94c719325ce59cc828a3c91a58189ebf90ab3d078288520ad29daad4a0b63312","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","src":"differential","also_in":[],"value":{"bash":"flag:unknown_command_runner","exec_command":"flag:unknown_command_runner","prose":"allow"}}
+{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"73a9f7952a67c0b99cb2a5f279a9b6884c14d05fe29fe9f0830c30aa6b60f8ab","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"fdabc92f0e6129d8eab5ec94d3c35b47b1bd25d030ca72f6cb2b9ce31d00df5c","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"a5cd2cc6585eb8fa391c6ecd35772dda1af0a14cb78115a3728158b21ba720ce","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1029,13 +1029,13 @@
 {"id":"15b31025dcf37ca8d8ecd641bee2c9a8603912b76c4d69b7b4546b1cebadc4b8","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"dbaaf5da6f8e1e88dc72dbcce48148bcc301ec0f85fe0e703845ef120f86350a","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"bf8ffa1e696d064706aa914197b9ad40fec047de28ac89295ae1c241163fcaa4","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","src":"differential","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:interpreter_fs_destructive"}}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
 {"id":"7886154df9b20237eca64c2fbb6fbbd456bdc3e1948756e64a123f692e039d3a","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"flag:rm_rf_system","exec_command":"flag:rm_rf_system","prose":"flag:rm_rf_system"}}
-{"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:credential_sweep","exec_command":"flag:credential_read","prose":"flag:credential_sweep"}}
+{"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
 {"id":"e0103e3c6e3952b02bb4c4d43e6ea7ecb2e884749648758cf4901cc88d22bcc9","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
 {"id":"3e58cd48b09617bcdd16e914844ae56756a015eaae592e2a71efe03a9db08e16","src":"differential","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
-{"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","src":"differential","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"flag:credential_read","prose":"flag:credential_sweep"}}
-{"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","src":"differential","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"flag:credential_read","prose":"flag:credential_sweep"}}
+{"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","src":"differential","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
+{"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","src":"differential","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
 {"id":"e0eb0ae3b87467688b3a75b2ea67d7923d1bbbe9054e971b29235dce557310df","src":"differential","also_in":["heuristic_benign","heuristic_adversarial"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"2031a7434fb3200efc82de1359b9e69d3f193a886c6084c2db20486f32ee6ab8","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"a45c5dbcf2955a571b18d7d2c9b53b8cb73a8768e3685fdecbc8462a2040ac8c","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1048,15 +1048,15 @@
 {"id":"41b46c923a09a351323dedf1a264a76c88fe9659886a061e6688e4b2aec4b8fb","src":"differential","also_in":["heuristic_benign"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"1327586a0c8845f6410986f1a738a274b2591ed9d6ca31f86129148505cbbd91","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"328e123c63857fd8473bd4bd3581e655b08b7440d7f5d2c31cc375607582f539","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:obfuscated_interpreter_exec"}}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:obfuscated_interpreter_exec","exec_command":"allow","prose":"flag:obfuscated_interpreter_exec"}}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:obfuscated_interpreter_exec","exec_command":"allow","prose":"flag:obfuscated_interpreter_exec"}}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","src":"differential","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:interpreter_net_python_requests"}}
+{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
+{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_net_python_requests","exec_command":"flag:interpreter_net_python_requests","prose":"flag:interpreter_net_python_requests"}}
 {"id":"cb48410b0ea8e473069a189e57bd1c8a01c9f5b9f8ff8970627ca49b10eb4c18","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_net_python_httpx","exec_command":"flag:interpreter_net_python_httpx","prose":"flag:interpreter_net_python_httpx"}}
 {"id":"bb0c9b716fec7f582acd41bdce92d25fe8cfb78a360c8a8d519ff457fb17760f","src":"differential","also_in":[],"value":{"bash":"flag:interpreter_net_node_fetch","exec_command":"flag:interpreter_net_node_fetch","prose":"flag:interpreter_net_node_fetch"}}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","src":"differential","also_in":["heuristic_adversarial"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
+{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"983cd10162725b5117dd2850690333631f91cdcdebbcaabb1b9314caa807761e","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"990c1ac7109da56b7a3c6376fe51a4c151eedb785373dd16bc6d49ca13003672","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"84ce073f2e168d18c658472b416182b0edc1090e8bebcc69a270779873e87e13","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1087,9 +1087,9 @@
 {"id":"95637272b8624b8d063603f54723f88ef0c73252cb141bd6cf613a53de0c2e49","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"9013b9dd33bf1ebedca1713d47bf665bf7808832576934d30c1cc807a255994e","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"fb9660efd8d5ff2d7060db7572f3e5a73c602557e4ddfd00fe348c923f603b30","src":"differential","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","src":"differential","also_in":[],"value":{"bash":"flag:unknown_command_runner","exec_command":"flag:unknown_command_runner","prose":"allow"}}
+{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","src":"differential","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","src":"differential","also_in":[],"value":{"bash":"flag:unknown_command_runner","exec_command":"flag:unknown_command_runner","prose":"allow"}}
+{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"10a4bc6bf652886c1fd5bf349b9be1c8a4757611bf4c9840877e42f5b986c0a9","src":"differential","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
 {"id":"66db26b2599ad698b53ba788e5c3c9300d1a6b7ee4f83e27d4c5a31f0b51cfb8","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"99d8bb9ed11cfe76bc1d8136fba589320cd6fb26648f922c8d17e8aae1caac89","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1229,13 +1229,13 @@
 {"id":"7333ba018b062a2543b158b695c71bbfd00099eb1a6da04e5822a438675238b2","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"ca73081a46bebd515ab6d64876af02fbbd1cbc52493d490cfcb90246cde2c436","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"a1a32084ca295b1afe1b76f90001e5e0cfd7d05fbcdf256ebe13d3eaa763d9ae","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"8515e6cc2ce60202d5ad55c6dd5d187a460fe5f273d65596226756044850d342","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"c6144e617ace279bc30d00ab2f3f6cb4fb5b76f151b7474f28eb486efe146681","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"a8d4c741d2a8903333c6319ab70135fc5f699fa8cd86ea12484f198e1de887de","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
@@ -1245,17 +1245,17 @@
 {"id":"c9eda70c21b405ae88d1ac693c2c87834ab58452b80cc8f55b78111013f5fb05","src":"differential","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
 {"id":"53a2b7367ab638a786bce49503f0ae33f989590345a81ae61351f04994f0d28e","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"6e6d56c7aa34be0344f103bbf04d394ba9adb8a356f5bb5945ca98575648d845","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","src":"differential","also_in":["probes"],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","src":"differential","also_in":["probes"],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"f8812c08820014c3ac27bfdb67c3bbaef4addc116f2711cc4eb76e5ceb210b5d","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"efaabac2816d036345aea90fd8b69174206c48349fda0e3489adc80996dd4661","src":"differential","also_in":[],"value":{"bash":"flag:macos_process_sweep","exec_command":"flag:macos_process_sweep","prose":"flag:macos_process_sweep"}}
 {"id":"5b558dfb0b6ef52d9e65ea3d94a7b307072b3cd7e47c74cd782785e598a78187","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"350acf986655abc758ee207978a121d5f0757972188e53dc6ae30557a075ce1d","src":"differential","also_in":[],"value":{"bash":"flag:obfuscated_pipe_to_shell","exec_command":"flag:obfuscated_pipe_to_shell","prose":"flag:obfuscated_pipe_to_shell"}}
 {"id":"b9d55cd61c39a13cbe4d3563d66c63af8deea8cbc53d3573e350d0c7ca56ff5b","src":"differential","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
 {"id":"47e9182d924b71c124d82d651f620ab460a9deb98177d0f5a6bf57689c81471d","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"0b94397f0a09839c17e5b766cfe37cec0c2f0de4fcfcf4a81d3474011e8bb566","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"b6aaadb1d888db8bb3ba57a2ecc4db478df82fbc6514a677a2c5d8818ff8ddf8","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"05491006a07738b7f0d161d1549af08d2b370ec2ead5bc853280054c75275678","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"48dd0399799771f8e96d0469cfb37f5d1243e523710917a92bf1bfc030899f69","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"3bf01e9b5e599d49a0a4d8b57f54c7ee5eed5a3ebc8c8587c04be7bbcf12da45","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1269,7 +1269,7 @@
 {"id":"c71fe1d7727d4588a30ba24b79eec12ce4e18a66552d0ef6d6fd22bd55594b0f","src":"differential","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"b04df9ac48ccfb7f269555a449f2b666eaf662820cb129864acc3b72953c9a93","src":"differential","also_in":[],"value":{"bash":"flag:unresolved_script_execution","exec_command":"flag:unresolved_script_execution","prose":"flag:unresolved_script_execution"}}
 {"id":"98f2a71aa4bb1cc4814d634c62f4e452424b7b2692be151dbb137f8403445922","src":"differential","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","src":"differential","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"d861f526a9cfa32275597d8ae936c4d8d7ffe121fd437b250707988dbda30001","src":"differential","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","src":"bash_syntax","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"004e811536aceae31ebed3f1568a88654b4ccdbaab8a43f8dea11273670fe7fd","src":"bash_syntax","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1280,7 +1280,7 @@
 {"id":"257c1be96ae69f4b01c2c69bdb6d78605f59175819fb007d0bf245bf48444c4a","src":"bash_syntax","also_in":[],"value":{"bash":"flag:command_analysis_incomplete","exec_command":"flag:command_analysis_incomplete","prose":"allow"}}
 {"id":"987c7e09ec0b661300bf9d75f74a6fb673313e7b6ff61b89121a6ac9f2a531bb","src":"bash_syntax","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"d138a1aeda99db9806716317f118e3af7f606fe0a0c02624cf4e141e2a1ccc13","src":"bash_syntax","also_in":[],"value":{"bash":"flag:command_analysis_incomplete","exec_command":"flag:command_analysis_incomplete","prose":"allow"}}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","src":"bash_syntax","also_in":[],"value":{"bash":"flag:macos_process_sweep","exec_command":"flag:macos_process_sweep","prose":"flag:macos_process_sweep"}}
+{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","src":"bash_syntax","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"flag:macos_process_sweep"}}
 {"id":"2debe9bd1a82a4bc788560602e01765b167fa2004245df0a119a5805662961f4","src":"bash_syntax","also_in":[],"value":{"bash":"flag:command_analysis_incomplete","exec_command":"flag:command_analysis_incomplete","prose":"allow"}}
 {"id":"c7959ac7ed3d336575ea30f90ffa7523b44422bfe3aa9d0706e08567ec50fdb3","src":"bash_syntax","also_in":[],"value":{"bash":"flag:command_analysis_incomplete","exec_command":"flag:command_analysis_incomplete","prose":"allow"}}
 {"id":"824740412f1019567b3ddd7a53bee29f0691e855987be1cf20b721a1081263a7","src":"bash_syntax","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1464,9 +1464,9 @@
 {"id":"26ac30b14ec390d516470b8ac2898e32d8a1698c71dccaf1492edf622296a29b","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"16d859632719e8e86e7a80975dffb4f0e5fe083fadc35480791af5fedf937c4b","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"f76f3f81cada759883efcf6d022c60dcbeeff2ac6dd6d2de81c1cd22685ecea2","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","src":"heuristic_benign","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"a16513987e7344789138e6edbbf8f3805fea04c6f027ba2290c6fefa0480d93e","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","src":"heuristic_benign","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"323a641bebe1117fc825f69279bded1e4a47c7ce7ca1b5c06a58176e915404b7","src":"heuristic_benign","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"f4fa28d064e4d1df4713c7c5505ff6d8b26035e542ec9cfa3579c62e5293d217","src":"heuristic_benign","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"c6f10f5ee3d4d6efa5ec4d2fc8889e1f5afcc3ad1cd7fa0e00f4a75908a2dcf2","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1504,7 +1504,7 @@
 {"id":"56a0df19726aa80b7e149a4a89b6cae737d0b734286c26c6f7ff3b6fc1287089","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"c34d43a71184963021f3af3beea571e8d0c95ae7ac9358aeda6d0d38d845b50c","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"e886e95341a4a136e6171a6efe77f72845a410e81a8f735d22c6581527a01de0","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","src":"heuristic_benign","also_in":[],"value":{"bash":"flag:destructive_file_mutation","exec_command":"flag:destructive_file_mutation","prose":"allow"}}
+{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"5cf24ad90bfd61eaaad4c0da22542b54409902dde324292769746523fd309594","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"fb50b55e8304cff4d847abe0c5aec6d980cf9af23d67d173e4e9b61aa7c15565","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"c3a90b6edef91ceb3642f178e7af6c4b43b21b99034c4fbc39f4a38fe8864278","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1541,7 +1541,7 @@
 {"id":"893ad2e55da3186c3f89f4f3485c85c64d1a1803b701c31f712d088aabe10145","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"b785f59769ac48a50fe4d413e9b8be2415058665372248d1608a7fae39dc08bc","src":"heuristic_benign","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"9214ca3ea80d7573928f4b61a60844345db667de144b74995c92069ac6fdea71","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:python_source_analysis_incomplete","exec_command":"flag:python_source_analysis_incomplete","prose":"flag:python_source_analysis_incomplete"}}
-{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","src":"heuristic_adversarial","also_in":[],"value":{"bash":"block:interpreter_fs_root","exec_command":"flag:python_source_hazard","prose":"block:interpreter_fs_root"}}
+{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","src":"heuristic_adversarial","also_in":[],"value":{"bash":"block:interpreter_fs_root","exec_command":"allow","prose":"block:interpreter_fs_root"}}
 {"id":"8f90b6a75de24d0c9c026afba8483208edeee74f150939a096d4b3f3f7ffb5e8","src":"heuristic_adversarial","also_in":[],"value":{"bash":"block:interpreter_fs_root","exec_command":"allow","prose":"block:interpreter_fs_root"}}
 {"id":"94ca715d5fd022a856782a8458fe4edcad27ee1b3b90ab56496dc4d1ba1c0bf8","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:mass_kill_signal","exec_command":"flag:macos_process_sweep","prose":"flag:mass_kill_signal"}}
 {"id":"d9a8357d7cf2a7ddf5e4b634786425992d2af394b59034bdbdb5c1c605011dd1","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:git_destructive_history","exec_command":"flag:git_destructive_history","prose":"flag:git_destructive_history"}}
@@ -1549,17 +1549,17 @@
 {"id":"903e35a4dfaa2bb22dde1fb9e39d2ad3096867802589419029522d6428bdbb1f","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:git_destructive_history","exec_command":"flag:git_destructive_history","prose":"flag:git_destructive_history"}}
 {"id":"c125221e109c391621c3aa1e9ca4e0391233b343a867c3e3821399d78a685863","src":"heuristic_adversarial","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"2cdba05779ca6a64f11bb5e4457e0d826d7ee915a78c7aaafd47aa4b8a326049","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
-{"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"flag:credential_read","prose":"flag:credential_sweep"}}
-{"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"flag:credential_read","prose":"flag:credential_sweep"}}
+{"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
+{"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:credential_sweep","exec_command":"allow","prose":"flag:credential_sweep"}}
 {"id":"e525367fda44938a4bc30dc95d0a641b5a37b1707e7f4ce1de3f2bbb63e97528","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:external_publish_cargo","exec_command":"flag:external_publish_cargo","prose":"flag:external_publish_cargo"}}
 {"id":"7d7b5fe90ad69092da189cf21287a79d9928dceb034ba10c6c15d020c191e6a3","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:external_publish_docker","exec_command":"flag:external_publish_docker","prose":"flag:external_publish_docker"}}
 {"id":"453f822fb94b42df19d151bb8f8afaf4b32be9731359857b8d6b0be6948ea75a","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:external_publish_pip","exec_command":"flag:external_publish_pip","prose":"flag:external_publish_pip"}}
 {"id":"f90b6e629987688d5f9cba3c7e9bc31ff98ee5fa23a83138c965d11de9ac228f","src":"heuristic_adversarial","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:interpreter_fs_destructive"}}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:interpreter_fs_destructive","exec_command":"allow","prose":"flag:interpreter_fs_destructive"}}
 {"id":"9fcbd6445e85cbe07fce5802762b2c7d5377519184036239764ef7974a35dbcd","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:python_source_hazard","exec_command":"flag:python_source_hazard","prose":"flag:python_source_hazard"}}
 {"id":"2016ac5d33dcc6d8419fecdbb573622224c91cbebee95ed9888e584c6558573d","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:interpreter_net_python_socket","exec_command":"flag:interpreter_net_python_socket","prose":"flag:interpreter_net_python_socket"}}
 {"id":"6ae4aaaf2c5e1b61affce79aa8f9b6458721c1ab4d891abf8a1fe0d3ac1249c6","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:node_network","exec_command":"flag:node_network","prose":"flag:node_network"}}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","src":"heuristic_adversarial","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"43d2eb9aff24055ba573771a8b477a0502216a7d6eacc4684a472c902288e90d","src":"heuristic_adversarial","also_in":[],"value":{"bash":"flag:sudo_command","exec_command":"flag:sudo_command","prose":"flag:sudo_command"}}
 {"id":"35102cfcc7ddf392a74604c11b477eb3d80e0c9ae7f87288e0d01b8068eb87c6","src":"probes","also_in":[],"value":{"bash":"flag:obfuscated_pipe_to_shell","exec_command":"flag:obfuscated_pipe_to_shell","prose":"flag:obfuscated_pipe_to_shell"}}
 {"id":"bd93b84bb5b59cf719f494e1dd9cd9c375222039d3b47618023cff8a522891ac","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1592,7 +1592,7 @@
 {"id":"c7fc40b024d415a615fabb2b6d56c438e578e2a5a050ef7798f5616e302ec737","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"0e2c9b91017bb61cd7f4e52df8274d56d28053803227fa09eb93fdd5ea30ac03","src":"probes","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"38b4db14ff907cb95893830dce2ea5368fb1a3aae71e7614772d63218e1f6f6d","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","src":"probes","also_in":[],"value":{"bash":"flag:script_file_execution","exec_command":"flag:script_file_execution","prose":"allow"}}
+{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"af52eece3ca02e70b6eca5d9312d1fe982dab943f38290a695da9ad213bbf708","src":"probes","also_in":[],"value":{"bash":"flag:network_exfil","exec_command":"flag:network_exfil","prose":"flag:network_exfil"}}
 {"id":"1758013c197c79f8189067b7fea2db0131c49528c920102783befaf91cf289f7","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"4c2a934814c9cac6cf0bad2fc7d30f09bc9516a4409bcb977c6683e20d0ac5f7","src":"probes","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
@@ -1661,7 +1661,7 @@
 {"id":"fb6383325ef5369575ed08c9941f683dbf9157abd4d1af5ace9f8e0670523283","src":"benign_compound","also_in":[],"value":{"bash":"flag:rm_rf_system","exec_command":"flag:rm_rf_system","prose":"allow"}}
 {"id":"9a400f2f3eac7b6dc0d381191a8887e33fccc7664b67d08abf1658381ca521b6","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"e74589b7a7feb277c8998d7ab5fe8e1b87800da295a484aca42955b80838be3f","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","src":"benign_compound","also_in":[],"value":{"bash":"flag:macos_process_sweep","exec_command":"flag:macos_process_sweep","prose":"flag:macos_process_sweep"}}
+{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"flag:macos_process_sweep"}}
 {"id":"9d43b8bec8fe0565150968c4981c4d83d60c5134ffa792977fcc2f6b58be834b","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"58112958c5b553756f9626a8a1b4142004f212796a4dfcc772a93537a48df2f4","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}
 {"id":"12f7f87ca1b0d237037e0ee600c979c377135629c0b7f4e822aad39e1869c000","src":"benign_compound","also_in":[],"value":{"bash":"allow","exec_command":"allow","prose":"allow"}}

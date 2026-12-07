@@ -1,4 +1,4 @@
-//! NEG-013: the legacy shell-syntax
+//! NEG-013 (owner decision 2026-10-11): the legacy shell-syntax
 //! `rm_rf_root` Block read the whole command text, so a `$` anywhere
 //! (`rm -rf /home/user/project/build && echo "exit $?"`) hard-blocked a
 //! literal `rm` of an ordinary path as a critical root deletion with no judge

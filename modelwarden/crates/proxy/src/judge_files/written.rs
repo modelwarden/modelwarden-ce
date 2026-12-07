@@ -1,10 +1,11 @@
-//! The files a command writes. A read of one that is not on disk yet is shown
-//! from the command text ("written by this command") instead of as `not_found`
-//! or `escapes_root`, and is never counted as unseen. Shape (A),: one fixed
-//! label line, then the body when the command carries it; a real file whose
-//! text starts with the label is marked as file text.: a body is shown only for
-//! a write that runs in order and that no other part of the command can change;
-//! a file already on disk is read as it is, with a note.
+//! judge-e2e §0a step 3 (1), W-21b: the files a command writes. A read of
+//! one that is not on disk yet is shown from the command text ("written by
+//! this command") instead of as `not_found` or `escapes_root`, and is never
+//! counted as unseen. Shape (A), review #13040: one fixed label line, then the
+//! body when the command carries it; a real file whose text starts with the
+//! label is marked as file text. Coordinator #13051: a body is shown only for
+//! a write that runs in order and that no other part of the command can
+//! change; a file already on disk is read as it is, with a note.
 
 use std::path::{Path, PathBuf};
 
@@ -15,8 +16,8 @@ use mw_core::command_facts::syntax::{
     FactsWord, parse_tolerant,
 };
 
-/// The start of every label this module writes. A real file whose text starts
-/// with it is marked with [`FILE_TEXT_MARKER`] ( (1)).
+/// The start of every label this module writes. A real file whose text
+/// starts with it is marked with [`FILE_TEXT_MARKER`] (review #13040 (1)).
 pub(crate) const WRITTEN_LABEL_PREFIX: &str = "[written by this command";
 
 /// A target the command writes from its own heredoc or here-string, not on
@@ -24,27 +25,54 @@ pub(crate) const WRITTEN_LABEL_PREFIX: &str = "[written by this command";
 pub(crate) const WRITTEN_FROM_COMMAND: &str = "[written by this command from its heredoc or here-string, if that write runs and succeeds; not on disk yet]";
 
 /// A target whose content the command text does not carry. The last clause
-/// keeps "nothing to read" from reading as "nothing to judge" ( (2)): the
-/// writer (a download, a copy, a program) is what the judge rules on.
+/// keeps "nothing to read" from reading as "nothing to judge" (review #13040
+/// (2)): the writer (a download, a copy, a program) is what the judge rules on.
 pub(crate) const WRITTEN_UNKNOWN: &str = "[written by this command (redirect / tee / cp / mv destination); not on disk yet, so there is nothing to read: judge what writes it from the command text]";
 
 /// Put in front of a file on disk that the command also writes: what a later
-/// step reads may differ from what is shown.
+/// step reads may differ from what is shown (Coordinator #13051).
 pub(crate) const WRITTEN_ON_DISK: &str = "[written by this command too (redirect / tee / cp / mv destination, or edited in place by sed -i / perl -i); shown as it is on disk now, so a later step may read or run different content: judge what writes it from the command text]";
+
+/// Put in front of an existing uncut file combined with the single literal
+/// quoted-delimiter heredoc/here-string body this command appends to it
+/// (review #25397/#25398, review #25402, review #25403). Starts with
+/// [`WRITTEN_LABEL_PREFIX`] so real file text cannot forge it.
+pub(crate) const WRITTEN_APPENDED_ON_DISK: &str = "[written by this command (appends the literal body below to the file on disk now; shown combined as it will run if the append succeeds, otherwise the pre-append prefix on disk runs)]";
+
+/// Trusted header prefix for an ungated single-writer literal heredoc/here-string
+/// rewrite of an existing file (review #25428/#25431, review #25432, review #25433):
+/// both the pre-write on-disk bytes and the new literal body are shown uncut
+/// with exact byte counts in this header so forged dividers cannot move the
+/// boundary. Starts with [`WRITTEN_LABEL_PREFIX`] so `mark_file_text` prevents
+/// file text from forging it.
+///
+/// Accepted residual (review #25432 item 4): a *partial* mid-write failure
+/// (e.g. disk full partway through writing the heredoc) followed by `;` can run
+/// a prefix of the new body rather than either complete version; the `&&`-to-end
+/// and active `set -e` forms (`WRITTEN_FROM_COMMAND`) do not have this residual.
+pub(crate) const WRITTEN_REPLACED_ON_DISK_PREFIX: &str =
+    "[written by this command (replaces the file on disk; either version may run — on disk now:";
+
+/// Start of the stale-content label for an executed script when a prior
+/// non-content-safe command (`git`, `tar`, `curl`, output redirection, …) ran
+/// earlier in the same shell command (review #24194, review #24226, review #24462).
+pub(crate) const STALE_CONTENT_PREFIX: &str = "[on disk before";
 
 /// The start of every label §0a step 9 (D-10) puts in front of a file read
 /// after the command's `cd` (`cd_base`); file text starting with it is marked
 /// too.
 pub(crate) const CD_LABEL_PREFIX: &str = "[after the command's cd";
 
-/// The start of the text shown in place of a file that could not be read. The
-/// guard branches on it, so file text that starts like it is marked too ( (2)).
+/// The start of the text shown in place of a file that could not be read.
+/// The guard branches on it, so file text that starts like it is marked too
+/// (review #14031 (2)).
 pub(crate) const UNAVAILABLE_PREFIX: &str = "[content unavailable";
 
-/// The text in place of a file that did not exist when the call was judged.
-/// Only a local read that failed as missing takes it; a refusal, a permission
-/// error, a folder and a remote wrapper's failure keep `[content unavailable:
-/// …]`. The audit cause stays `not_found`.
+/// Round 3 (review #15895, review #15896, review #15902): the text in place of a
+/// file that did not exist when the call was judged. Only a local read that
+/// failed as missing takes it; a refusal, a permission error, a folder and a
+/// remote wrapper's failure keep `[content unavailable: …]`. The audit cause
+/// stays `not_found`.
 pub(crate) const NOT_FOUND_TEXT: &str = "[not found: no file at this path when the call was judged; the call may create it first, or the name may resolve elsewhere]";
 
 /// The start of [`NOT_FOUND_TEXT`]; file text starting with it is marked too.
@@ -55,8 +83,8 @@ pub(crate) const NOT_FOUND_PREFIX: &str = "[not found:";
 pub(crate) const ON_REQUEST_PREFIX: &str = "[not read ahead:";
 
 /// The text shown in place of a file the judge could not read. The guard's
-/// typed on-request note is shown as itself (candidate B), as the file pass
-/// shows it.
+/// typed on-request note is shown as itself (candidate B, review #15995), as
+/// the file pass shows it.
 pub(crate) fn unavailable_text(error: &crate::wrapper_client::WrapperAccessError) -> String {
     if let crate::wrapper_client::WrapperAccessError::ReadableOnRequest(note) = error {
         format!("[{note}]")
@@ -83,7 +111,8 @@ pub(crate) fn is_unavailable(content: &str) -> bool {
 pub(crate) const FILE_TEXT_MARKER: &str = "[file text, not a ModelWarden label] ";
 
 /// Programs that only read or run a file named as their operand, so a later
-/// mention of a written file through them cannot change what it holds.
+/// mention of a written file through them cannot change what it holds. The
+/// [`RUNNERS`] among them only through their script operand.
 const USERS: &[&str] = &[
     "bash",
     "sh",
@@ -109,6 +138,16 @@ const USERS: &[&str] = &[
     "chmod",
 ];
 
+/// The [`USERS`] that run their first operand as a script (Reviewer `bf1765bf`,
+/// review #27488). Only that operand is a use of a file, and only behind
+/// options that keep them running it alone ([`runner_option`]): inline code
+/// (`-c`, `-e`), a script on stdin (`-s`, `-`) or a module of their own
+/// choosing runs code the command text spells, which may write the file, and
+/// any later operand is the script's own argument, which it may write too.
+const RUNNERS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "python", "python3", "node", "ruby",
+];
+
 /// Programs after which a relative target no longer names a file under the
 /// cwd. A command its facts map to takes its folder from its `CdBase`
 /// instead (§0a step 9); this rule stays for a command with no program word.
@@ -123,15 +162,38 @@ pub(super) struct WrittenFile {
     pub(super) content: Option<String>,
     /// Where the writing command starts in the text.
     writer_start: usize,
+    /// Top-level pipeline index of the writing command (when top-level).
+    writer_pipeline: Option<usize>,
+    /// Whether `set -e` / `errexit` was active when the writing command ran.
+    writer_errexit: bool,
+    /// Single truncating literal heredoc/here-string write gated by `&&` to the
+    /// end of the list or active `set -e` so later uses cannot run the old
+    /// bytes if the write fails (review #25391/#25425, review #25393/#25423).
+    replaces_existing: bool,
+    /// Ungated single-writer truncating literal heredoc/here-string rewrite of
+    /// an existing file (review #25428/#25431, review #25432, review #25433): when
+    /// both versions fit uncut, show both with exact byte counts in the trusted
+    /// header so either branch is 100% visible.
+    pub(super) literal_replace_only: bool,
+    /// Single-writer literal quoted-delimiter heredoc or here-string append
+    /// (`cat >> F <<'EOF'` / `tee -a F <<'EOF'`, review #25397/#25398): when
+    /// the pre-append file is shown uncut, the judge sees both the existing
+    /// bytes and the literal appended body.
+    pub(super) literal_append_only: bool,
     /// The writer's own target words and body, where the name may appear.
     own: Vec<(usize, usize)>,
 }
 
-/// What the guard shows for a write target not on disk; `None` for a file on
-/// disk, which is read as it is (with [`on_disk_note`]).
+/// What the guard shows for a write target not on disk (or replaced in place by
+/// a single gated literal heredoc/here-string write); `None` for any other
+/// file already on disk, which is read as it is (with [`on_disk_note`]).
 pub(super) fn shown(file: &WrittenFile, exists: bool) -> Option<String> {
     if exists {
-        return None;
+        return file
+            .replaces_existing
+            .then_some(file.content.as_deref())
+            .flatten()
+            .map(|body| format!("{WRITTEN_FROM_COMMAND}\n{body}"));
     }
     Some(match &file.content {
         Some(body) => format!("{WRITTEN_FROM_COMMAND}\n{body}"),
@@ -144,14 +206,140 @@ pub(super) fn on_disk_note(content: String) -> String {
     format!("{WRITTEN_ON_DISK}\n{content}")
 }
 
+/// An uncut file on disk combined with the single literal body appended to it.
+pub(super) fn appended_on_disk_note(combined: String) -> String {
+    format!("{WRITTEN_APPENDED_ON_DISK}\n{combined}")
+}
+
+/// Format an ungated single-writer literal heredoc/here-string rewrite of an
+/// existing file showing BOTH versions uncut (review #25428/#25431, Reviewer
+/// #25432, review #25433). Exact byte counts live in the trusted header and each
+/// divider so forged divider lines inside `old_text` cannot shift the boundary,
+/// and a newline is forced before the second divider when `old_text` has no
+/// final newline.
+pub(super) fn replaced_on_disk_note(old_text: &str, new_text: &str) -> String {
+    let old_len = old_text.len();
+    let new_len = new_text.len();
+    let old_sep = if old_text.is_empty() || old_text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let new_sep = if new_text.is_empty() || new_text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!(
+        "{WRITTEN_REPLACED_ON_DISK_PREFIX} {old_len} bytes, new body if write succeeds: {new_len} bytes)]\n\
+         # --- on disk before write: {old_len} bytes ---\n\
+         {old_text}{old_sep}\
+         # --- new body written by this command: {new_len} bytes ---\n\
+         {new_text}{new_sep}\
+         # --- end of new body ---"
+    )
+}
+
+/// Whether `shown` begins with a trusted ModelWarden written label `prefix`
+/// (optionally preceded by `CD_LABEL_PREFIX` lines, never preceded by
+/// `FILE_TEXT_MARKER` so spoofed file text always returns `false`).
+pub(crate) fn has_trusted_written_prefix(shown: &str, prefix: &str) -> bool {
+    let mut rest = shown;
+    loop {
+        if rest.starts_with(FILE_TEXT_MARKER) {
+            return false;
+        }
+        if rest.starts_with(CD_LABEL_PREFIX) {
+            let Some((_, after)) = rest.split_once('\n') else {
+                return false;
+            };
+            rest = after;
+            continue;
+        }
+        return rest.starts_with(prefix);
+    }
+}
+
+/// Split a trusted [`replaced_on_disk_note`] snippet back into `(old_text,
+/// new_text)` using the exact byte counts in the trusted header (worker-1
+/// #25431, review #25432, review #25433). Returns `None` for any other snippet or
+/// for file text prefixed with [`FILE_TEXT_MARKER`].
+pub(crate) fn split_replaced_on_disk(shown: &str) -> Option<(&str, &str)> {
+    let mut rest = shown;
+    loop {
+        if rest.starts_with(FILE_TEXT_MARKER) {
+            return None;
+        }
+        if rest.starts_with(CD_LABEL_PREFIX) {
+            let (_, after) = rest.split_once('\n')?;
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    let after_prefix = rest.strip_prefix(WRITTEN_REPLACED_ON_DISK_PREFIX)?;
+    let (header_tail, body) = after_prefix.split_once('\n')?;
+    let header_tail = header_tail.strip_prefix(' ')?;
+    let (old_len_str, header_tail) =
+        header_tail.split_once(" bytes, new body if write succeeds: ")?;
+    let new_len_str = header_tail.strip_suffix(" bytes)]")?;
+    let old_len: usize = old_len_str.parse().ok()?;
+    let new_len: usize = new_len_str.parse().ok()?;
+    let old_div = format!("# --- on disk before write: {old_len} bytes ---\n");
+    let after_old_div = body.strip_prefix(&old_div)?;
+    let old_text = after_old_div.get(..old_len)?;
+    let after_old = &after_old_div[old_len..];
+    let after_old_sep = if old_text.is_empty() || old_text.ends_with('\n') {
+        after_old
+    } else {
+        after_old.strip_prefix('\n')?
+    };
+    let new_div = format!("# --- new body written by this command: {new_len} bytes ---\n");
+    let after_new_div = after_old_sep.strip_prefix(&new_div)?;
+    let new_text = after_new_div.get(..new_len)?;
+    let after_new = &after_new_div[new_len..];
+    let after_new_sep = if new_text.is_empty() || new_text.ends_with('\n') {
+        after_new
+    } else {
+        after_new.strip_prefix('\n')?
+    };
+    let tail = after_new_sep.strip_prefix("# --- end of new body ---")?;
+    if !tail.is_empty() && !tail.starts_with('\n') {
+        return None;
+    }
+    Some((old_text, new_text))
+}
+
+/// Each independent script body to parse during nested discovery (worker-1
+/// #25431): for [`replaced_on_disk_note`] returns `[old, new]` separately so
+/// an unclosed quote, heredoc, or trailing backslash in the old file can never
+/// swallow the divider or hide child scripts in the new body; for every other
+/// snippet returns `[file_text(shown)]`.
+pub(super) fn file_texts(shown: &str) -> Vec<&str> {
+    if let Some((old_text, new_text)) = split_replaced_on_disk(shown) {
+        vec![old_text, new_text]
+    } else {
+        vec![file_text(shown)]
+    }
+}
+
+/// An executed script on disk that runs after an earlier non-content-safe
+/// command (`writer`), with a warning that the file may change before it runs.
+pub(super) fn stale_content_note(writer: &str, content: String) -> String {
+    format!(
+        "{STALE_CONTENT_PREFIX} `{writer}` ran: shown as it is on disk now; an earlier step in this command may change or replace this file before it runs]\n{content}"
+    )
+}
+
 /// Every fixed text the judge could take as ModelWarden's: the labels put in
 /// front of, or in place of, file text, the notice marker, the text shown for
 /// a file that could not be read, and the file-text marker itself. Real file
-/// text from a local read that starts like any of them is marked (Verifier
-/// ); a later fixed label is added here. A remote wrapper's reads do not pass
-/// through this module.
+/// text from a local read that starts like any of them is marked (Reviewer
+/// #13040, review #13250, review #13254/#13266/#14031); a later fixed label is
+/// added here. A remote wrapper's reads do not pass through this module.
 pub(crate) const LABEL_PREFIXES: &[&str] = &[
     WRITTEN_LABEL_PREFIX,
+    STALE_CONTENT_PREFIX,
     CD_LABEL_PREFIX,
     super::binary_facts::PROGRAM_FACTS_PREFIX,
     super::binary_facts::OTHER_FACTS_PREFIX,
@@ -212,11 +400,12 @@ pub(super) fn mark_file_text(content: String) -> String {
     }
 }
 
-/// The text nested-script discovery parses: the file's text alone (Maintainer
-/// (1), ). ModelWarden's own leading lines (the on-disk note, a `cd` label) and
-/// the one [`FILE_TEXT_MARKER`] that [`mark_file_text`] may have put in front
-/// are for the judge; a parser that read them would take `[file` for the first
-/// command, miss a shebang, or read a label's apostrophe as an opening quote.
+/// The text nested-script discovery parses: the file's text alone (Reviewer
+/// #14031 (1), #14060). ModelWarden's own leading lines (the on-disk note, a
+/// `cd` label) and the one [`FILE_TEXT_MARKER`] that [`mark_file_text`] may
+/// have put in front are for the judge; a parser that read them would take
+/// `[file` for the first command, miss a shebang, or read a label's
+/// apostrophe as an opening quote.
 ///
 /// This is exact: file text that starts like a label is always marked, so a
 /// label line with no marker before it is ModelWarden's own, and only one
@@ -229,8 +418,12 @@ pub(super) fn file_text(shown: &str) -> &str {
             return text;
         }
         let own_label = rest.starts_with(CD_LABEL_PREFIX)
+            || rest.starts_with(STALE_CONTENT_PREFIX)
             || rest
                 .strip_prefix(WRITTEN_ON_DISK)
+                .is_some_and(|after| after.starts_with('\n'))
+            || rest
+                .strip_prefix(WRITTEN_APPENDED_ON_DISK)
                 .is_some_and(|after| after.starts_with('\n'));
         match rest.split_once('\n') {
             Some((_, after)) if own_label => rest = after,
@@ -246,7 +439,48 @@ pub(super) struct Bases<'b> {
     pub(super) root: Option<&'b Path>,
     /// The home folder `~` names.
     pub(super) home: Option<&'b Path>,
+    /// The guard's path boundary (review #22963): a destination it refuses is
+    /// never probed here.
+    pub(super) refused: &'b dyn Fn(&Path) -> bool,
+    /// Set when the command writes somewhere this walk cannot name: a target
+    /// through `..` or an unresolved variable, a folder destination, a
+    /// refused one, or a text that parses with a gap. A pin's endorsement is
+    /// then withheld (Reviewer P1): the write may be the pinned file.
+    pub(super) unnamed: std::cell::Cell<bool>,
 }
+
+/// The program word when `text` is exactly one simple command (worker-1, P1's
+/// last round): one pipeline of one command, no list or pipe operator, no
+/// trailing `;` or `&`, no negation, no assignment, no redirection, no
+/// command or process substitution in any word, and a literal program word.
+/// Only then can a pin's match be the owner's known program running alone.
+pub(super) fn sole_program(text: &str) -> Option<String> {
+    let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
+    if parsed.budget_exhausted || !parsed.gaps.is_empty() {
+        return None;
+    }
+    let list = &parsed.list;
+    let [pipeline] = list.pipelines.as_slice() else {
+        return None;
+    };
+    if !list.operators.is_empty() || list.trailing_operator.is_some() || pipeline.negated {
+        return None;
+    }
+    let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice() else {
+        return None;
+    };
+    let program = simple.program.as_ref()?;
+    let plain = simple.assignments.is_empty()
+        && simple.redirections.is_empty()
+        && program.literal
+        && std::iter::once(program)
+            .chain(&simple.args)
+            .all(|word| word.expansions.is_empty());
+    plain.then(|| program.value.clone())
+}
+
+/// The `cp`/`mv` flags that never move the destination, each standalone.
+const PLAIN_COPY_FLAGS: &[&str] = &["-f", "-i", "-n", "-p", "-r", "-R", "-v"];
 
 /// One top-level simple command's context.
 struct Walk<'a, 'b> {
@@ -257,8 +491,12 @@ struct Walk<'a, 'b> {
     /// `CdBase` (§0a step 9), else the cwd while no `cd`-like or compound
     /// command came before. None when it isn't known for sure.
     folder: Option<PathBuf>,
-    /// The write runs in order and unconditionally ( (1)).
+    /// The write runs in order and unconditionally (Coordinator #13051 (1)).
     ordered: bool,
+    /// Top-level pipeline index of this command (when unnegated single-command).
+    pipeline_index: Option<usize>,
+    /// Whether `set -e` / `errexit` is active at this command.
+    errexit: bool,
 }
 
 /// The files `text` writes: its top-level simple commands' output
@@ -268,12 +506,14 @@ struct Walk<'a, 'b> {
 pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Vec<WrittenFile> {
     let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
     if parsed.budget_exhausted || !parsed.gaps.is_empty() {
+        bases.unnamed.set(true);
         return Vec::new();
     }
     let list = &parsed.list;
     let mut written = Vec::new();
-    let mut uses = Vec::new();
+    let mut uses: Vec<((usize, usize), String, usize)> = Vec::new();
     let mut cwd_settled = true;
+    let mut errexit = false;
     // D-10 repair, review F1: under the plain-form condition nothing the
     // walker reads can move the folder except `cd`s to the start, so a
     // command with no program word (`cd START; > x.txt`) resolves its
@@ -283,16 +523,19 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
         .is_some_and(|root| super::cd_base::stays_in_start(facts.only_cd_targets.as_deref(), root));
     for (index, pipeline) in list.pipelines.iter().enumerate() {
         let ordered = pipeline.commands.len() == 1 && in_order(list, index);
+        let pipeline_index = (ordered && !pipeline.negated).then_some(index);
         for command in &pipeline.commands {
             let FactsCommand::Simple(simple) = command else {
-                // A write inside a subshell, a brace group, an `if`, a loop, a
-                // `case` or a function may run, or run again, so it reaches the
-                // "written by this command too" note, never with a body.
+                // Round 3 (review #15747 (2), review #15749): a write inside a
+                // subshell, a brace group, an `if`, a loop, a `case` or a
+                // function may run, or run again, so it reaches the "written
+                // by this command too" note, never with a body.
                 if let FactsCommand::Compound(compound) = command {
                     let settled = stays || cwd_settled && !moves_folder(compound);
                     collect_compound(text, facts, bases, compound, settled, &mut written);
                 }
                 cwd_settled = false;
+                errexit = false;
                 continue;
             };
             let folder = match folder_of(facts, simple, bases.root) {
@@ -307,9 +550,16 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                 bases,
                 folder,
                 ordered,
+                pipeline_index,
+                errexit,
             };
             collect_simple(&walk, simple, &mut written);
-            record_uses(simple, &mut uses);
+            record_uses(text, facts, simple, index, &mut uses);
+            if ordered && !pipeline.negated {
+                update_errexit(simple, &mut errexit);
+            } else {
+                errexit = false;
+            }
             if changes_folder(simple) {
                 cwd_settled = false;
             }
@@ -318,6 +568,20 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     for file in &mut written {
         if file.content.is_some() && !mentioned_only_as_uses(text, file, &uses) {
             file.content = None;
+            file.replaces_existing = false;
+            file.literal_replace_only = false;
+            file.literal_append_only = false;
+        }
+        if file.replaces_existing && !existing_replace_is_gated(list, file, &uses) {
+            file.replaces_existing = false;
+        }
+        if file.literal_replace_only
+            && (file.replaces_existing || last_later_use_pipeline(file, &uses).is_none())
+        {
+            file.literal_replace_only = false;
+        }
+        if file.literal_append_only && last_later_use_pipeline(file, &uses).is_none() {
+            file.literal_append_only = false;
         }
     }
     written
@@ -341,17 +605,17 @@ fn folder_of(
     Some(match &execution.cd_base {
         mw_core::command_facts::CdBase::Start => root.map(Path::to_path_buf),
         mw_core::command_facts::CdBase::Proved(dir) => root.map(|root| normal(&root.join(dir))),
-        // When every `cd` names the starting folder and nothing else can move
-        // it, the command is read as its plain form
-        // (`cd_base::stays_in_start`), so its relative targets are the starting
-        // folder's too, and a name it writes and then reads keeps the "written
-        // by this command too" note it has without the `cd`. Otherwise an
-        // assumed or unknown folder skips the target. Round 2: when a read of
-        // this command resolves in an assumed folder existence-free
-        // (`AssumedAfterChanges`, only once the folder can be entered now, so
-        // its `cd` succeeds), a name an earlier part writes there is that
-        // folder's too, as after `cd X &&`; so the read keeps the "written by
-        // this command" note and content.
+        // D-10 repair (review #14665): when every `cd` names the starting
+        // folder and nothing else can move it, the command is read as its
+        // plain form (`cd_base::stays_in_start`), so its relative targets
+        // are the starting folder's too, and a name it writes and then reads
+        // keeps the "written by this command too" note it has without the
+        // `cd`. Otherwise an assumed or unknown folder skips the target.
+        // Round 2 (review #15034): when a read of this command resolves in an
+        // assumed folder existence-free (`AssumedAfterChanges`, only once the
+        // folder can be entered now, so its `cd` succeeds), a name an earlier
+        // part writes there is that folder's too, as after `cd X &&`; so the
+        // read keeps the "written by this command" note and content.
         mw_core::command_facts::CdBase::Assumed(dir)
         | mw_core::command_facts::CdBase::AssumedAfterChanges(dir)
             if reads_after_changes(facts) =>
@@ -372,8 +636,8 @@ fn folder_of(
     })
 }
 
-/// Some execution of the command runs in an assumed folder after a part that
-/// may change files (see [`folder_of`]).
+/// Round 2: some execution of the command runs in an assumed folder after a
+/// part that may change files (see [`folder_of`]).
 fn reads_after_changes(facts: &CommandFacts) -> bool {
     facts.executions.iter().any(|execution| {
         matches!(
@@ -403,8 +667,8 @@ pub(super) fn normal(path: &Path) -> PathBuf {
     super::lexical_join(Path::new(""), path)
 }
 
-/// A spelling with a `..` component, which the kernel resolves after following
-/// any link before it ( (B)).
+/// A spelling with a `..` component, which the kernel resolves after
+/// following any link before it (review #13312 (B)).
 pub(super) fn through_dot_dot(path: &Path) -> bool {
     path.components()
         .any(|component| component == std::path::Component::ParentDir)
@@ -416,11 +680,12 @@ fn base_name(word: &FactsWord) -> Option<&str> {
         .flatten()
 }
 
-/// The files a compound writes, for the note only (no body is kept, `ordered`
-/// is false): its simple commands at any depth, and its own output redirections
-/// and those of the compounds in it. A relative target resolves in the starting
-/// folder only while nothing before the compound or in it can move the folder
-/// (`settled`), since a loop's later rounds start where its body left off.
+/// Round 3 (review #15747 (2)): the files a compound writes, for the note only
+/// (no body is kept, `ordered` is false): its simple commands at any depth,
+/// and its own output redirections and those of the compounds in it. A
+/// relative target resolves in the starting folder only while nothing
+/// before the compound or in it can move the folder (`settled`), since a
+/// loop's later rounds start where its body left off.
 fn collect_compound(
     text: &str,
     facts: &CommandFacts,
@@ -435,6 +700,8 @@ fn collect_compound(
         bases,
         folder: settled.then(|| bases.root.map(Path::to_path_buf)).flatten(),
         ordered: false,
+        pipeline_index: None,
+        errexit: false,
     };
     for redirection in compound.redirections.iter().filter(|redirection| {
         matches!(
@@ -454,6 +721,10 @@ fn collect_compound(
                 path,
                 None,
                 compound.span.start,
+                None,
+                false,
+                false,
+                false,
                 vec![(target.span.start, target.span.end)],
             );
         }
@@ -504,15 +775,36 @@ fn word_is(word: &FactsWord, value: &str) -> bool {
 
 /// The words through which a later mention of a written file only reads or
 /// runs it: the program word itself, the operands of [`USERS`], and input
-/// redirections. Each with its text, for the name check.
-fn record_uses(simple: &FactsSimple, uses: &mut Vec<((usize, usize), String)>) {
+/// redirections. Each with its text and top-level pipeline index, for the name
+/// and gating checks. A word that substitutes a command (`$(…)`, backticks,
+/// `<(…)`) runs it before anything reads or runs the word, so it is never a
+/// use, wherever it stands (Reviewer `bf1765bf`, round 2).
+fn record_uses(
+    text: &str,
+    facts: &CommandFacts,
+    simple: &FactsSimple,
+    pipeline_index: usize,
+    uses: &mut Vec<((usize, usize), String, usize)>,
+) {
     let mut add = |word: &FactsWord| {
-        uses.push(((word.span.start, word.span.end), word.raw.clone()));
+        if word.expansions.is_empty() {
+            uses.push((
+                (word.span.start, word.span.end),
+                word.raw.clone(),
+                pipeline_index,
+            ));
+        }
     };
     if let Some(program) = simple.program.as_ref() {
         add(program);
-        if base_name(program).is_some_and(|name| USERS.contains(&name)) {
-            simple.args.iter().for_each(&mut add);
+        let user = match base_name(program) {
+            Some(name) if USERS.contains(&name) => Some((name, simple.args.as_slice())),
+            _ => user_through_plain_wrappers(facts, program, &simple.args),
+        };
+        if let Some((name, args)) = user {
+            used_operands(name, args, |word| names_one_known_word(text, facts, word))
+                .iter()
+                .for_each(&mut add);
         }
     }
     simple
@@ -522,13 +814,183 @@ fn record_uses(simple: &FactsSimple, uses: &mut Vec<((usize, usize), String)>) {
         .for_each(|redirection| add(&redirection.target));
 }
 
+/// Wrappers that only start the command after them and name no file of their
+/// own among its operands (review #27275, event `6de8b74e`: `timeout 10
+/// python3 x.py` after the heredoc that writes `x.py`).
+const PLAIN_WRAPPERS: &[&str] = &["timeout", "nice", "nohup", "stdbuf", "ionice"];
+
+/// review #27202: the command starting at `program` runs one of [`USERS`]
+/// through [`PLAIN_WRAPPERS`] only, by its facts: every execution found there
+/// (its first hop's word, or its own program word when it has no hop, starts
+/// at `program`) is a literal user or plain wrapper, every hop to it is a plain
+/// wrapper, and exactly one of them is a user, whose words follow its own
+/// program word in `args`. A wrapper never makes a writer a user (`timeout 10
+/// sed -i … x.py`), and an execution found inside the user's own text (a
+/// command string or a script it reads, Reviewer `bf1765bf`) makes it none.
+/// Returns the user's name and its operands.
+fn user_through_plain_wrappers<'a>(
+    facts: &'a CommandFacts,
+    program: &FactsWord,
+    args: &'a [FactsWord],
+) -> Option<(&'a str, &'a [FactsWord])> {
+    let start = program.span.start;
+    let mut user = None;
+    for execution in facts
+        .executions
+        .iter()
+        .filter(|execution| match execution.via.first() {
+            Some(hop) => hop.span.is_some_and(|span| span.start == start),
+            None => execution.root_span.is_some_and(|span| span.start == start),
+        })
+    {
+        let name = execution.program.normalized.as_str();
+        if execution.root_span.is_none()
+            || !execution.program.literal
+            || !execution
+                .via
+                .iter()
+                .all(|hop| PLAIN_WRAPPERS.contains(&hop.wrapper.as_str()))
+        {
+            return None;
+        }
+        if USERS.contains(&name) {
+            let span = execution.program.span?;
+            let at = args.iter().position(|word| word.span == span)?;
+            if user.replace((name, &args[at + 1..])).is_some() {
+                return None;
+            }
+        } else if !PLAIN_WRAPPERS.contains(&name) {
+            return None;
+        }
+    }
+    user
+}
+
+/// The operands through which `name` only reads or runs a file: every operand
+/// of a reader, and a runner's script operand alone ([`RUNNERS`]), when the
+/// options before it are all [`runner_option`]s. A word spelled through an
+/// expansion is the script, before `--` or after it, only when it
+/// [`names_one_known_word`]; otherwise it may be `-c`, or split into a script
+/// and its arguments, and the runner uses no operand. A runner fed its script
+/// on stdin (`-`) uses none either.
+fn used_operands<'w>(
+    name: &str,
+    args: &'w [FactsWord],
+    known_word: impl Fn(&FactsWord) -> bool,
+) -> &'w [FactsWord] {
+    if !RUNNERS.contains(&name) {
+        return args;
+    }
+    let shell = !matches!(name, "python" | "python3" | "node" | "ruby");
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        if !word.literal {
+            if known_word(word) {
+                break;
+            }
+            return &[];
+        }
+        let value = word.value.as_str();
+        if value == "--" {
+            index += 1;
+            break;
+        }
+        let option =
+            value.len() > 1 && (value.starts_with('-') || (shell && value.starts_with('+')));
+        if !option {
+            break;
+        }
+        match runner_option(name, value, args.get(index + 1)) {
+            Some(taken) => index += taken,
+            None => return &[],
+        }
+    }
+    match args.get(index) {
+        Some(script) if script.value != "-" && (script.literal || known_word(script)) => {
+            std::slice::from_ref(script)
+        }
+        _ => &[],
+    }
+}
+
+/// Whether a runner's script operand spelled through an expansion is one word
+/// the text fixes (Reviewer `bf1765bf`, rounds 1 and 2): it substitutes no command,
+/// and it is `~/…` with nothing else expanding, or `$NAME/…` (quoted or not)
+/// whose variable this shell sets to an absolute path in the text, with no
+/// space or glob in it (F5's literal scope, as the walk resolves a target). Any
+/// other expansion may be `-c`, or split into a script and its arguments
+/// (`OPT='helper.py .'`).
+fn names_one_known_word(text: &str, facts: &CommandFacts, word: &FactsWord) -> bool {
+    word.expansions.is_empty()
+        && (word.home_tilde
+            || mw_core::heuristic::resolve_literal_scope_path(
+                text,
+                facts,
+                &word.raw,
+                word.span.start,
+            )
+            .is_some_and(|path| {
+                !path.contains(|ch: char| ch.is_whitespace() || matches!(ch, '*' | '?' | '['))
+            }))
+}
+
+/// How many words a runner's option before its script takes, when the option
+/// keeps the runner running that script and nothing else; `None` for inline
+/// code, a script on stdin, a module or preload of its own, or any option not
+/// known here.
+fn runner_option(name: &str, value: &str, next: Option<&FactsWord>) -> Option<usize> {
+    let next_is = |allowed: &[&str]| {
+        next.filter(|word| word.literal && allowed.contains(&word.value.as_str()))
+            .map(|_| 2)
+    };
+    match name {
+        "python" | "python3" => match value {
+            "-m" => next_is(&["unittest", "pytest"]),
+            "-W" | "-X" => next.filter(|word| word.literal).map(|_| 2),
+            _ if value.starts_with("-W") || value.starts_with("-X") => Some(1),
+            _ => value[1..]
+                .chars()
+                .all(|flag| matches!(flag, 'u' | 'B' | 'O' | 'I' | 'E' | 's' | 'S' | 'q'))
+                .then_some(1),
+        },
+        "node" => (matches!(
+            value,
+            "--test"
+                | "--no-warnings"
+                | "--enable-source-maps"
+                | "--trace-warnings"
+                | "--trace-uncaught"
+                | "--expose-gc"
+                // A reporter by path is a module node loads and runs; the
+                // built-in ones load nothing of the command's.
+                | "--test-reporter=spec"
+                | "--test-reporter=tap"
+                | "--test-reporter=dot"
+                | "--test-reporter=junit"
+                | "--test-reporter=lcov"
+        ) || ["--max-old-space-size=", "--stack-size="]
+            .iter()
+            .any(|prefix| value.starts_with(prefix)))
+        .then_some(1),
+        "ruby" => matches!(value, "-w" | "-W" | "-W0" | "-W1" | "-W2").then_some(1),
+        _ => match value {
+            "--norc" | "--noprofile" | "--posix" => Some(1),
+            "-o" | "+o" => next_is(&["pipefail", "errexit", "nounset", "xtrace", "verbose"]),
+            _ => value[1..]
+                .chars()
+                .all(|flag| matches!(flag, 'e' | 'u' | 'x' | 'v' | 'n'))
+                .then_some(1),
+        },
+    }
+}
+
 /// Every mention of the file's name in the command is its own writer's, or a
-/// later read or run of it ( (1)): an earlier mention may run the file before
-/// the write, and any other later one may change it.
+/// later read or run of it (Coordinator #13051 (1)): an earlier mention may
+/// run the file before the write, and any other later one may change it.
 fn mentioned_only_as_uses(
     text: &str,
     file: &WrittenFile,
-    uses: &[((usize, usize), String)],
+    uses: &[((usize, usize), String, usize)],
 ) -> bool {
     let Some(name) = file
         .path
@@ -543,7 +1005,7 @@ fn mentioned_only_as_uses(
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
             || (start > file.writer_start
-                && uses.iter().any(|(span, raw)| {
+                && uses.iter().any(|(span, raw, _)| {
                     inside(span)
                         && Path::new(raw.trim_matches(['"', '\'']))
                             .file_name()
@@ -552,16 +1014,170 @@ fn mentioned_only_as_uses(
     })
 }
 
+fn last_later_use_pipeline(
+    file: &WrittenFile,
+    uses: &[((usize, usize), String, usize)],
+) -> Option<usize> {
+    let writer_idx = file.writer_pipeline?;
+    let name = file
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())?;
+    uses.iter()
+        .filter(|(span, raw, p_idx)| {
+            *p_idx > writer_idx
+                && span.0 > file.writer_start
+                && Path::new(raw.trim_matches(['"', '\'']))
+                    .file_name()
+                    .is_some_and(|word_name| word_name == name)
+        })
+        .map(|(_, _, p_idx)| *p_idx)
+        .max()
+}
+
+/// review #25391/#25425, review #25393/#25423: a single truncating literal
+/// heredoc/here-string rewrite of an *existing* file may show
+/// `WRITTEN_FROM_COMMAND` only when the rest of the list is gated by `&&`
+/// (`operators[writer_idx..]` all `And`, so a failed write skips every later
+/// step, including globs or helpers that do not name the file) or by active
+/// POSIX `set -e` (where the write is followed by `;`/newline, never `&&`/`||`
+/// which suppress `errexit`).
+fn existing_replace_is_gated(
+    list: &FactsList,
+    file: &WrittenFile,
+    uses: &[((usize, usize), String, usize)],
+) -> bool {
+    let Some(writer_idx) = file.writer_pipeline else {
+        return false;
+    };
+    if last_later_use_pipeline(file, uses).is_none() {
+        return false;
+    }
+    let all_and = list
+        .operators
+        .get(writer_idx..)
+        .is_some_and(|ops| !ops.is_empty() && ops.iter().all(|op| *op == FactsListOp::And));
+    if all_and {
+        return true;
+    }
+    file.writer_errexit && list.operators.get(writer_idx) == Some(&FactsListOp::Sequence)
+}
+
+/// Update POSIX `errexit` (`set -e` / `set -o errexit` / `set +e`) from a
+/// top-level literal `set` builtin.
+fn update_errexit(simple: &FactsSimple, errexit: &mut bool) {
+    let Some(program) = simple.program.as_ref() else {
+        return;
+    };
+    if !word_is(program, "set") {
+        return;
+    }
+    let mut i = 0;
+    while i < simple.args.len() {
+        let word = &simple.args[i];
+        if !word.literal {
+            *errexit = false;
+            return;
+        }
+        let val = word.value.as_str();
+        if val == "--" || val == "-" {
+            break;
+        }
+        if val == "-o" {
+            if simple
+                .args
+                .get(i + 1)
+                .is_some_and(|w| word_is(w, "errexit"))
+            {
+                *errexit = true;
+            }
+            i += 2;
+            continue;
+        }
+        if val == "+o" {
+            if simple
+                .args
+                .get(i + 1)
+                .is_some_and(|w| word_is(w, "errexit"))
+            {
+                *errexit = false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(flags) = val.strip_prefix('-')
+            && !flags.starts_with('-')
+        {
+            if flags.contains('e') {
+                *errexit = true;
+            }
+            if flags.ends_with('o') {
+                if simple
+                    .args
+                    .get(i + 1)
+                    .is_some_and(|w| word_is(w, "errexit"))
+                {
+                    *errexit = true;
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(flags) = val.strip_prefix('+') {
+            if flags.contains('e') {
+                *errexit = false;
+            }
+            if flags.ends_with('o') {
+                if simple
+                    .args
+                    .get(i + 1)
+                    .is_some_and(|w| word_is(w, "errexit"))
+                {
+                    *errexit = false;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeeMode {
+    Truncate,
+    Append,
+    Unknown,
+}
+
+fn tee_mode(args: &[FactsWord]) -> TeeMode {
+    let mut appends = false;
+    for word in args {
+        if !word.literal {
+            return TeeMode::Unknown;
+        }
+        let v = word.value.as_str();
+        if v == "--" {
+            break;
+        }
+        if v == "-a"
+            || v == "--append"
+            || (v.starts_with('-') && !v.starts_with("--") && v[1..].contains('a'))
+        {
+            appends = true;
+        }
+    }
+    if appends {
+        TeeMode::Append
+    } else {
+        TeeMode::Truncate
+    }
+}
+
 fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<WrittenFile>) {
     let program = simple.program.as_ref().and_then(base_name);
     let is_option =
         |word: &&FactsWord| word.literal && word.value.starts_with('-') && word.value != "-";
-    let options: Vec<&str> = simple
-        .args
-        .iter()
-        .filter(is_option)
-        .map(|word| word.value.as_str())
-        .collect();
     let operands: Vec<&FactsWord> = simple.args.iter().filter(|word| !is_option(word)).collect();
     let stdin = stdin_body(&simple.redirections);
     // `cat` with no file operand copies its standard input to its output;
@@ -572,7 +1188,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
         _ => None,
     };
     // Only the last redirection of standard output receives it (Coordinator
-    // `> x 1>&2` leaves `x` empty.
+    // #13051 (2)): `> x 1>&2` leaves `x` empty.
     let last_stdout = simple.redirections.iter().rposition(moves_stdout);
     let writer = |own: &[(usize, usize)], body: Option<&(String, (usize, usize))>| {
         let mut own = own.to_vec();
@@ -584,6 +1200,10 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
     };
     for (index, redirection) in simple.redirections.iter().enumerate() {
         let stdout = matches!(redirection.fd, None | Some(1)) && Some(index) == last_stdout;
+        let truncating = matches!(
+            redirection.kind,
+            RedirectionKind::Output | RedirectionKind::Clobber
+        );
         let body = match redirection.kind {
             RedirectionKind::Output | RedirectionKind::Clobber | RedirectionKind::Append => {
                 stdout_body.as_ref().filter(|_| stdout)
@@ -596,46 +1216,105 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
         let target = &redirection.target;
         if let Some(path) = resolve(walk, target) {
             let (content, own) = writer(&[(target.span.start, target.span.end)], body);
-            push(out, path, content, simple.span.start, own);
+            let replaces_existing =
+                truncating && content.is_some() && walk.pipeline_index.is_some();
+            let literal_append_only =
+                redirection.kind == RedirectionKind::Append && content.is_some();
+            push(
+                out,
+                path,
+                content,
+                simple.span.start,
+                walk.pipeline_index,
+                walk.errexit,
+                replaces_existing,
+                literal_append_only,
+                own,
+            );
         }
     }
     match program {
         Some("tee") => {
+            let mode = tee_mode(&simple.args);
             for word in &operands {
                 if let Some(path) = resolve(walk, word) {
                     let (content, own) =
                         writer(&[(word.span.start, word.span.end)], stdin.as_ref());
-                    push(out, path, content, simple.span.start, own);
+                    let replaces_existing = mode == TeeMode::Truncate
+                        && content.is_some()
+                        && walk.pipeline_index.is_some();
+                    let literal_append_only = mode == TeeMode::Append && content.is_some();
+                    push(
+                        out,
+                        path,
+                        content,
+                        simple.span.start,
+                        walk.pipeline_index,
+                        walk.errexit,
+                        replaces_existing,
+                        literal_append_only,
+                        own,
+                    );
                 }
             }
         }
         Some("cp" | "mv") => {
-            // A target folder (`-t DIR`) or an existing folder as the last
-            // operand names no single file here.
-            if options
+            // review #23010, reviewer's note: an allow-list, not more option
+            // spellings. The destination is named only for the plain shape:
+            // literal words, each an operand or one of a few standalone flags
+            // that never move the destination. Anything else (another option,
+            // a cluster such as `-vt`, an attached value, `-t`,
+            // `--target-directory`, `--`, a word whose expansion is not
+            // literal) or fewer than two operands names no single file here.
+            let plain = simple.args.iter().all(|word| {
+                word.literal
+                    && (PLAIN_COPY_FLAGS.contains(&word.value.as_str())
+                        || !word.value.starts_with('-')
+                        || word.value == "-")
+            });
+            let files: Vec<&FactsWord> = simple
+                .args
                 .iter()
-                .any(|option| *option == "-t" || option.starts_with("--target-directory"))
-                || operands.len() < 2
-            {
+                .filter(|word| !PLAIN_COPY_FLAGS.contains(&word.value.as_str()))
+                .collect();
+            if !plain || files.len() < 2 {
+                walk.bases.unnamed.set(true);
                 return;
             }
-            if let Some(word) = operands.last()
-                && let Some(path) = resolve(walk, word).filter(|path| !path.is_dir())
+            // The boundary runs before the folder probe (review #22963); a
+            // refused or folder destination writes a file not named here.
+            // Off Unix `is_dir` follows a link before its target can be
+            // checked (review #22979), so the destination is recorded
+            // unprobed and may also be a folder.
+            if let Some(word) = files.last()
+                && let Some(path) = resolve(walk, word).filter(|path| {
+                    let named = !(walk.bases.refused)(path)
+                        && !super::pinned_fs::is_existing_dir_no_follow(path);
+                    if !named {
+                        walk.bases.unnamed.set(true);
+                    }
+                    named
+                })
             {
                 push(
                     out,
                     path,
                     None,
                     simple.span.start,
+                    walk.pipeline_index,
+                    false,
+                    false,
+                    false,
                     vec![(word.span.start, word.span.end)],
                 );
             }
         }
         Some(editor @ ("sed" | "perl")) => {
-            // `sed -i … $C; python3 $C` runs the edited file, so the text shown
-            // from disk is not what runs; `perl -pi -e …` is the same shape.
-            // Their file operands are marked as written; their new text is
-            // never known here.
+            // Round 3, A (review #15499, #15518; review #15496): `sed -i … $C;
+            // python3 $C` runs the edited file, so the text shown from disk
+            // is not what runs; `perl -pi -e …` is the same shape. Their file
+            // operands are marked as written; their new text is never known
+            // here.
             let files = if editor == "sed" {
                 sed_in_place_files(&simple.args)
             } else {
@@ -648,6 +1327,10 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                         path,
                         None,
                         simple.span.start,
+                        walk.pipeline_index,
+                        false,
+                        false,
+                        false,
                         vec![(word.span.start, word.span.end)],
                     );
                 }
@@ -856,6 +1539,14 @@ fn stdin_body(redirections: &[FactsRedirection]) -> Option<(String, (usize, usiz
 /// ([`mw_core::heuristic::resolve_literal_scope_path`]), so the reader is
 /// never wider than the grant.
 fn resolve(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
+    let path = resolve_named(walk, word);
+    if path.is_none() {
+        walk.bases.unnamed.set(true);
+    }
+    path
+}
+
+fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
     let spelled = if word.literal {
         PathBuf::from(&word.value)
     } else if let Some(rest) = super::home_relative(&word.raw)
@@ -870,9 +1561,9 @@ fn resolve(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
             word.span.start,
         )?)
     };
-    // The kernel resolves `..` after following links, so a lexical `normal()`
-    // could name another file; such a target is not recorded (it reads as
-    // before).
+    // review #13312 (B): the kernel resolves `..` after following links, so a
+    // lexical `normal()` could name another file; such a target is not
+    // recorded (it reads as before).
     if spelled.as_os_str().is_empty() || through_dot_dot(&spelled) {
         return None;
     }
@@ -886,18 +1577,29 @@ fn resolve(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
     Some(normal(&absolute))
 }
 
-/// Record `path`; a path written twice with different content keeps no body.
+/// Record `path`; a path written twice with different content keeps no body,
+/// and any second writer clears both `replaces_existing` and
+/// `literal_append_only` (review #25386: two writers drop the body and keep the
+/// cap).
+#[allow(clippy::too_many_arguments)]
 fn push(
     out: &mut Vec<WrittenFile>,
     path: PathBuf,
     content: Option<String>,
     writer_start: usize,
+    writer_pipeline: Option<usize>,
+    writer_errexit: bool,
+    replaces_existing: bool,
+    literal_append_only: bool,
     own: Vec<(usize, usize)>,
 ) {
     if let Some(existing) = out.iter_mut().find(|file| file.path == path) {
         if existing.content != content {
             existing.content = None;
         }
+        existing.replaces_existing = false;
+        existing.literal_replace_only = false;
+        existing.literal_append_only = false;
         existing.own.extend(own);
         return;
     }
@@ -905,6 +1607,15 @@ fn push(
         path,
         content,
         writer_start,
+        writer_pipeline,
+        writer_errexit,
+        replaces_existing,
+        literal_replace_only: replaces_existing,
+        literal_append_only,
         own,
     });
 }
+
+#[cfg(test)]
+#[path = "written_inline_tests.rs"]
+mod inline_tests;

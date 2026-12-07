@@ -1,7 +1,7 @@
-//! Judge case 10: on pi's **routed OpenAI Chat** wire, the newest user request
-//! must keep the `[newest user request]` marker once it is several tool rounds
-//! old. pi sends the whole conversation as `messages`, so the marker is the
-//! proxy's own (`recent_messages_from_request`, then
+//! Judge case 10 (review #6302/#6332): on pi's **routed OpenAI Chat** wire, the
+//! newest user request must keep the `[newest user request]` marker once it is
+//! several tool rounds old. pi sends the whole conversation as `messages`, so
+//! the marker is the proxy's own (`recent_messages_from_request`, then
 //! `newest_user_request_index`); nothing here is a hook context.
 //!
 //! The bodies below are the shape pi's `openai-completions` converter produces
@@ -561,7 +561,7 @@ fn n4_a_gemini_body_labels_the_summary_and_marks_the_request() {
 }
 
 /// N5: a STOP the user typed and that now lives only inside the summary text
-/// still reaches the judge on the native path.
+/// still reaches the judge on the native path (Coordinator #6581).
 #[test]
 fn n5_a_stop_inside_a_native_summary_still_reaches_the_judge() {
     let body = json!({"input": [
@@ -785,7 +785,10 @@ fn n11_a_summary_prefix_in_a_later_part_labels_nothing() {
 /// no-summary case (MA4/MA5 in the r5 task).
 #[test]
 fn the_carried_summary_is_never_a_user_request() {
-    use super::{conversation_message, latest_harness_summary, responses_item_message};
+    use super::{
+        conversation_message, conversation_message_prepared, latest_harness_summary,
+        responses_item_messages,
+    };
 
     // Chat-shaped input, rendered the way `recent_messages_unescaped` does.
     let chat_before = [
@@ -811,8 +814,8 @@ fn the_carried_summary_is_never_a_user_request() {
         native_before
             .iter()
             .rev()
-            .filter_map(responses_item_message)
-            .filter_map(|message| conversation_message(&message)),
+            .flat_map(responses_item_messages)
+            .filter_map(|message| conversation_message_prepared(&message)),
     )
     .expect("the native summary before the window is carried");
     assert!(

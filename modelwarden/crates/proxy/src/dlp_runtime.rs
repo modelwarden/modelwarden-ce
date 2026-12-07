@@ -2,6 +2,12 @@
 //!
 //! Saved pattern changes take effect on the next request. Action-only changes
 //! reuse the existing engine; scanning always uses the caller's complete config.
+//!
+//! The compiled engine itself comes from [`DlpEngine::shared_from_config`], the
+//! process-wide cache, so a request and the judge paths that build an engine
+//! from the same revision share one compilation instead of each paying for it.
+//! The single slot below stays as one cheap comparison for the common case of
+//! consecutive requests on an unchanged config.
 
 use std::sync::{Arc, RwLock};
 
@@ -9,6 +15,7 @@ use mw_core::{config::DlpConfig, dlp::DlpEngine};
 
 struct CachedEngine {
     secret_patterns: Vec<String>,
+    pii_patterns: Vec<String>,
     engine: Arc<DlpEngine>,
 }
 
@@ -16,12 +23,14 @@ impl CachedEngine {
     fn new(config: &DlpConfig) -> Self {
         Self {
             secret_patterns: config.secret_patterns_extras.clone(),
-            engine: Arc::new(DlpEngine::from_config(config)),
+            pii_patterns: config.pii_patterns_extras.clone(),
+            engine: DlpEngine::shared_from_config(config),
         }
     }
 
     fn matches(&self, config: &DlpConfig) -> bool {
         self.secret_patterns == config.secret_patterns_extras
+            && self.pii_patterns == config.pii_patterns_extras
     }
 }
 
@@ -81,13 +90,29 @@ mod tests {
         let runtime = DlpRuntime::new(&initial);
         let before = runtime.for_config(&initial);
         let mut action_only = initial.clone();
-        action_only.actions.secrets = DlpAction::Flag;
+        action_only.actions.secrets = DlpAction::Redact;
+        action_only.redaction_placeholder = "changed".into();
         action_only.max_scan_bytes = 32;
         assert!(Arc::ptr_eq(&before, &runtime.for_config(&action_only)));
         let removed = runtime.for_config(&DlpConfig::default());
         assert!(removed.scan("A39_ALPHA").is_empty());
         assert!(!before.scan("A39_ALPHA").is_empty());
         assert!(!removed.scan(concat!("AKIA", "1234567890ABCDEF")).is_empty());
+    }
+
+    #[test]
+    fn each_pattern_family_and_order_participates_in_cache_key() {
+        let mut current = config("^A39_ALPHA$");
+        current.secret_patterns_extras.push("^A39_BETA$".into());
+        let runtime = DlpRuntime::new(&current);
+        let original = runtime.for_config(&current);
+        current.pii_patterns_extras.push("^A39_PERSON$".into());
+        let pii = runtime.for_config(&current);
+        assert!(!Arc::ptr_eq(&original, &pii));
+        assert!(original.scan("A39_PERSON").is_empty());
+        assert!(!pii.scan("A39_PERSON").is_empty());
+        current.secret_patterns_extras.reverse();
+        assert!(!Arc::ptr_eq(&pii, &runtime.for_config(&current)));
     }
 
     #[test]

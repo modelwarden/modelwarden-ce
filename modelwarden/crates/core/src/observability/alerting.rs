@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -6,10 +7,18 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum AlertMetricType {
     BlockRate,
+    AskRate,
     ErrorRate,
     AllowRate,
     TotalCalls,
     KillSwitchActivated,
+    AnomalyBlockRate,
+    AnomalyErrorRate,
+    AnomalyLatency,
+    AnomalyScore,
+    UptimeEndpointDown,
+    UptimePercentageLow,
+    CronJobAlert,
     JudgeUnavailable,
     /// Binding-scoped health alarm (any route binding unhealthy).
     ProviderUnhealthy,
@@ -55,7 +64,10 @@ pub enum AlertChannel {
     History,
     Log,
     Email,
+    Slack,
+    Discord,
     Webhook,
+    PagerDuty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,10 +117,15 @@ fn default_alert_channels() -> Vec<AlertChannel> {
 }
 
 const DEFAULT_HIGH_BLOCK_RATE_ID: &str = "default_high_block_rate";
+pub const DEFAULT_HIGH_ASK_RATE_ID: &str = "default_high_ask_rate";
 const DEFAULT_HIGH_ERROR_RATE_ID: &str = "default_high_error_rate";
 const DEFAULT_KILL_SWITCH_ACTIVATED_ID: &str = "default_kill_switch_activated";
 const DEFAULT_CIRCUIT_BREAKER_TRIPPED_ID: &str = "default_circuit_breaker_tripped";
+pub const DEFAULT_CRON_JOB_ALERT_ID: &str = "default_cron_job_alert";
+pub const DEFAULT_UPTIME_ENDPOINT_DOWN_ID: &str = "default_uptime_endpoint_down";
+pub const DEFAULT_UPTIME_PERCENTAGE_LOW_ID: &str = "default_uptime_percentage_low";
 /// Subject events waiting for the alert evaluator to deliver them.
+const MAX_PENDING_DISPATCH: usize = 256;
 /// Retired default-rule id (replaced 2026-08-26 by
 /// `default_provider_unhealthy` + `default_judge_provider_unavailable`);
 /// kept documented because stored user configs may still reference it.
@@ -128,6 +145,18 @@ pub fn default_alert_rules() -> Vec<AlertRule> {
             description: Some("Block rate exceeds 50% over the evaluation window".to_string()),
             enabled: true,
             metric_type: AlertMetricType::BlockRate,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.50,
+            evaluation_window_seconds: 300,
+            cooldown_seconds: 300,
+            channels: default_alert_channels(),
+        },
+        AlertRule {
+            id: DEFAULT_HIGH_ASK_RATE_ID.to_string(),
+            name: "High Ask Rate".to_string(),
+            description: Some("Ask rate exceeds 50% over the evaluation window".to_string()),
+            enabled: true,
+            metric_type: AlertMetricType::AskRate,
             comparison: ComparisonOperator::GreaterThan,
             threshold: 0.50,
             evaluation_window_seconds: 300,
@@ -156,6 +185,47 @@ pub fn default_alert_rules() -> Vec<AlertRule> {
             threshold: 0.0,
             evaluation_window_seconds: 0,
             cooldown_seconds: 1800,
+            channels: default_alert_channels(),
+        },
+        AlertRule {
+            id: DEFAULT_CRON_JOB_ALERT_ID.to_string(),
+            name: "Cron Job Alert".to_string(),
+            description: Some("A background job was missed, delayed, or failed".to_string()),
+            enabled: true,
+            metric_type: AlertMetricType::CronJobAlert,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: default_alert_channels(),
+        },
+        AlertRule {
+            id: DEFAULT_UPTIME_ENDPOINT_DOWN_ID.to_string(),
+            name: "Uptime Endpoint Down".to_string(),
+            description: Some(
+                "A monitored endpoint stopped answering (name in message)".to_string(),
+            ),
+            enabled: true,
+            metric_type: AlertMetricType::UptimeEndpointDown,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 600,
+            channels: default_alert_channels(),
+        },
+        AlertRule {
+            id: DEFAULT_UPTIME_PERCENTAGE_LOW_ID.to_string(),
+            name: "Uptime Percentage Low".to_string(),
+            description: Some(
+                "A monitored endpoint's uptime fell below the threshold (name in message)"
+                    .to_string(),
+            ),
+            enabled: true,
+            metric_type: AlertMetricType::UptimePercentageLow,
+            comparison: ComparisonOperator::LessThan,
+            threshold: 0.8,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 600,
             channels: default_alert_channels(),
         },
         AlertRule {
@@ -205,53 +275,148 @@ pub fn default_alert_rules() -> Vec<AlertRule> {
 
 pub struct AlertStore {
     rules: Vec<AlertRule>,
+    baseline_rules: Vec<AlertRule>,
+    authored_rules_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     history: VecDeque<AlertEvent>,
     last_fired: HashMap<String, i64>,
     last_resolved: HashMap<String, i64>,
     max_history: usize,
+    /// Last firing per (rule id, subject) for subject events (cron jobs,
+    /// uptime endpoints), so each subject has its own cooldown.
+    subject_fired: HashMap<(String, String), i64>,
+    /// The state each (rule id, subject) is alerting in, until it resolves.
+    subject_open: HashMap<(String, String), String>,
+    /// Subject and metric events recorded here awaiting notification delivery.
+    pending_dispatch: VecDeque<(AlertEvent, Vec<AlertChannel>)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlertStoreCheckpoint {
+    pub history: Vec<AlertEvent>,
+    pub last_fired: HashMap<String, i64>,
+    pub last_resolved: HashMap<String, i64>,
+    pub subject_fired: Vec<(String, String, i64)>,
+    pub subject_open: Vec<(String, String, String)>,
 }
 
 impl AlertStore {
     pub fn new() -> Self {
         Self {
             rules: default_alert_rules(),
+            baseline_rules: default_alert_rules(),
+            authored_rules_policy: None,
             history: VecDeque::with_capacity(1000),
             last_fired: HashMap::new(),
             last_resolved: HashMap::new(),
             max_history: 1000,
+            subject_fired: HashMap::new(),
+            subject_open: HashMap::new(),
+            pending_dispatch: VecDeque::new(),
         }
     }
 
     pub fn with_capacity(max_history: usize) -> Self {
         Self {
             rules: default_alert_rules(),
+            baseline_rules: default_alert_rules(),
+            authored_rules_policy: None,
             history: VecDeque::with_capacity(max_history),
             last_fired: HashMap::new(),
             last_resolved: HashMap::new(),
             max_history,
+            subject_fired: HashMap::new(),
+            subject_open: HashMap::new(),
+            pending_dispatch: VecDeque::new(),
         }
     }
 
-    /// Apply only builtin Email/Webhook delivery preferences.
+    /// Apply authored rules over built-in defaults without discarding alert
+    /// history or cooldowns for rules that still exist. An empty legacy config
+    /// keeps all built-ins. Deleted authored rules stop being evaluated.
     pub fn apply_config_rules(&mut self, configured: &[AlertRule]) {
         let mut rules = default_alert_rules();
-        for preference in configured {
-            if let Some(rule) = rules.iter_mut().find(|rule| rule.id == preference.id) {
-                rule.channels = vec![AlertChannel::History, AlertChannel::Log];
-                for channel in [AlertChannel::Email, AlertChannel::Webhook] {
-                    if preference.channels.contains(&channel) {
-                        rule.channels.push(channel);
-                    }
-                }
+        for rule in configured {
+            if let Some(existing) = rules.iter_mut().find(|existing| existing.id == rule.id) {
+                *existing = rule.clone();
+            } else {
+                rules.push(rule.clone());
             }
         }
+        self.last_fired
+            .retain(|id, _| rules.iter().any(|rule| &rule.id == id));
+        self.last_resolved
+            .retain(|id, _| rules.iter().any(|rule| &rule.id == id));
         self.rules = rules;
     }
+
+    pub fn add_rule(&mut self, rule: AlertRule) {
+        self.rules.push(rule);
+    }
+
+    pub fn remove_rule(&mut self, id: &str) {
+        self.rules.retain(|r| r.id != id);
+    }
+
+    pub fn set_authored_rules_policy(&mut self, policy: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.authored_rules_policy = Some(policy);
+    }
+
+    fn authored_rules_allowed(&self) -> bool {
+        self.authored_rules_policy
+            .as_ref()
+            .is_none_or(|policy| policy())
+    }
+
+    /// Unfiltered authoring snapshot. Only configuration mutation code should
+    /// use this; UI and runtime decisions must use the entitled get_rules().
     pub fn stored_rules(&self) -> &[AlertRule] {
         &self.rules
     }
+
     pub fn get_rules(&self) -> &[AlertRule] {
-        &self.rules
+        if self.authored_rules_allowed() {
+            &self.rules
+        } else {
+            &self.baseline_rules
+        }
+    }
+
+    /// Resolve effective delivery channels for `rule_id`, honoring owner
+    /// Email/Webhook toggles on built-in rules even when authored rules are
+    /// restricted by license tier.
+    pub fn dispatch_channels(&self, rule_id: &str) -> Vec<AlertChannel> {
+        Self::resolve_dispatch_channels(
+            &self.rules,
+            &self.baseline_rules,
+            self.authored_rules_allowed(),
+            rule_id,
+        )
+    }
+
+    fn resolve_dispatch_channels(
+        rules: &[AlertRule],
+        baseline_rules: &[AlertRule],
+        authored_allowed: bool,
+        rule_id: &str,
+    ) -> Vec<AlertChannel> {
+        let active_rules = if authored_allowed {
+            rules
+        } else {
+            baseline_rules
+        };
+        let mut channels = active_rules
+            .iter()
+            .find(|rule| rule.id == rule_id)
+            .map(|rule| rule.channels.clone())
+            .unwrap_or_default();
+        if let Some(stored) = rules.iter().find(|rule| rule.id == rule_id) {
+            for channel in [AlertChannel::Email, AlertChannel::Webhook] {
+                if stored.channels.contains(&channel) && !channels.contains(&channel) {
+                    channels.push(channel);
+                }
+            }
+        }
+        channels
     }
 
     pub fn get_history(&self) -> Vec<&AlertEvent> {
@@ -299,8 +464,18 @@ impl AlertStore {
         now_unix: i64,
         detail: Option<&str>,
     ) -> Option<AlertEvent> {
-        let rules = &self.rules;
-        for rule in rules {
+        let authored_allowed = self.authored_rules_allowed();
+        let active_len = if authored_allowed {
+            self.rules.len()
+        } else {
+            self.baseline_rules.len()
+        };
+        for idx in 0..active_len {
+            let rule = if authored_allowed {
+                self.rules[idx].clone()
+            } else {
+                self.baseline_rules[idx].clone()
+            };
             if rule_id.is_some_and(|id| id != rule.id) || !rule.enabled {
                 continue;
             }
@@ -381,8 +556,15 @@ impl AlertStore {
                     );
                 }
 
+                let channels = Self::resolve_dispatch_channels(
+                    &self.rules,
+                    &self.baseline_rules,
+                    authored_allowed,
+                    &rule.id,
+                );
                 self.history.push_back(event.clone());
                 self.prune_history();
+                self.push_pending_dispatch(event.clone(), channels);
 
                 return Some(event);
             }
@@ -412,9 +594,9 @@ impl AlertStore {
                             },
                             alert_value_text(rule.threshold)
                         );
-                        // A kill-switch resolve names the source that went off.
-                        // The health metrics pass no detail when they resolve,
-                        // so their text is unchanged.
+                        // Row 12: a kill-switch resolve names the source that
+                        // went off. The health metrics pass no detail when
+                        // they resolve, so their text is unchanged.
                         match detail {
                             Some(detail_text) if !detail_text.trim().is_empty() => {
                                 format!("{base}: {detail_text}")
@@ -436,8 +618,15 @@ impl AlertStore {
                     );
                 }
 
+                let channels = Self::resolve_dispatch_channels(
+                    &self.rules,
+                    &self.baseline_rules,
+                    authored_allowed,
+                    &rule.id,
+                );
                 self.history.push_back(event.clone());
                 self.prune_history();
+                self.push_pending_dispatch(event.clone(), channels);
 
                 return Some(event);
             }
@@ -446,27 +635,36 @@ impl AlertStore {
         None
     }
 
-    pub fn prune_history(&mut self) {
-        while self.history.len() > self.max_history {
-            self.history.pop_front();
+    fn push_pending_dispatch(&mut self, event: AlertEvent, channels: Vec<AlertChannel>) {
+        self.pending_dispatch.push_back((event, channels));
+        while self.pending_dispatch.len() > MAX_PENDING_DISPATCH {
+            self.pending_dispatch.pop_front();
         }
     }
 
-    /// Quietly close the latest fixed system warning; append no resolve event.
-    pub fn resolve_retired_judge_warning(
-        &mut self,
-        field: crate::config::retired_judge::RetiredJudgeField,
-        now: i64,
-    ) {
-        if let Some(event) = self
-            .history
-            .iter_mut()
-            .rev()
-            .find(|event| event.rule_id == field.warning_rule_id())
-            && event.status == AlertStatus::Firing
-        {
-            event.status = AlertStatus::Resolved;
-            event.resolved_at = Some(now);
+    /// Record an event into history and enqueue it for notification dispatch on
+    /// the supplied channels.
+    pub fn enqueue_event_with_channels(&mut self, event: AlertEvent, channels: Vec<AlertChannel>) {
+        if channels.contains(&AlertChannel::Log) {
+            tracing::warn!(
+                "ALERT {}: rule={}, subject={:?}, detail={}",
+                if event.status == AlertStatus::Resolved {
+                    "RESOLVED"
+                } else {
+                    "FIRING"
+                },
+                event.rule_name,
+                event.subject,
+                event.message
+            );
+        }
+        self.record_event(event.clone());
+        self.push_pending_dispatch(event, channels);
+    }
+
+    pub fn prune_history(&mut self) {
+        while self.history.len() > self.max_history {
+            self.history.pop_front();
         }
     }
 
@@ -475,32 +673,189 @@ impl AlertStore {
         self.prune_history();
     }
 
+    /// Report one subject's current state: a cron job or an uptime endpoint,
+    /// on every monitor cycle. For each enabled rule of `metric_type`:
+    /// - while its condition holds for `metric_value`, the subject alerts once
+    ///   on entering `state` (if the rule's cooldown has passed since its last
+    ///   alert, so a flapping subject does not page every cycle), and again at
+    ///   once when `state` changes while it alerts (delayed, then missed);
+    /// - repeats of the same state send nothing;
+    /// - once the condition no longer holds, it sends one Resolved event.
+    ///
+    /// `message` describes the reported state, recovery included. Events carry
+    /// the rule and the subject, go to history and wait in the delivery queue
+    /// (`take_pending_dispatch`). A switched-off rule sends nothing, resolve
+    /// included, and forgets the subjects it was alerting for.
+    pub fn report_subject_state(
+        &mut self,
+        metric_type: &AlertMetricType,
+        subject: &str,
+        state: &str,
+        metric_value: f64,
+        message: &str,
+        now_unix: i64,
+    ) -> Vec<AlertEvent> {
+        let rule_ids: std::collections::HashSet<String> = self
+            .get_rules()
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect();
+        self.subject_open
+            .retain(|(rule_id, _), _| rule_ids.contains(rule_id));
+        let rules: Vec<AlertRule> = self
+            .get_rules()
+            .iter()
+            .filter(|rule| &rule.metric_type == metric_type)
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for rule in rules {
+            let key = (rule.id.clone(), subject.to_owned());
+            if !rule.enabled {
+                self.subject_open.remove(&key);
+                continue;
+            }
+            let holds = rule.comparison.evaluate(metric_value, rule.threshold);
+            let status = match (holds, self.subject_open.get(&key)) {
+                (true, Some(open)) if open == state => continue,
+                (true, Some(_)) => AlertStatus::Firing,
+                (true, None) => {
+                    let cooling = self.subject_fired.get(&key).is_some_and(|last| {
+                        now_unix.saturating_sub(*last) < rule.cooldown_seconds as i64
+                    });
+                    if cooling {
+                        continue;
+                    }
+                    AlertStatus::Firing
+                }
+                (false, Some(_)) => AlertStatus::Resolved,
+                (false, None) => continue,
+            };
+            let resolved = status == AlertStatus::Resolved;
+            if resolved {
+                self.subject_open.remove(&key);
+            } else {
+                self.subject_open.insert(key.clone(), state.to_owned());
+                self.subject_fired.insert(key, now_unix);
+            }
+            let event = AlertEvent {
+                id: Uuid::new_v4().to_string(),
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                metric_type: rule.metric_type,
+                metric_value,
+                threshold: rule.threshold,
+                comparison: format!("{:?}", rule.comparison),
+                triggered_at: now_unix,
+                resolved_at: resolved.then_some(now_unix),
+                status,
+                message: message.to_owned(),
+                subject: Some(subject.to_owned()),
+            };
+            if rule.channels.contains(&AlertChannel::Log) {
+                tracing::warn!(
+                    "ALERT {}: rule={}, subject={}, detail={}",
+                    if resolved { "RESOLVED" } else { "FIRING" },
+                    rule.name,
+                    subject,
+                    message
+                );
+            }
+            let channels = self.dispatch_channels(&rule.id);
+            self.history.push_back(event.clone());
+            self.prune_history();
+            self.push_pending_dispatch(event.clone(), channels);
+            events.push(event);
+        }
+        // Cooldowns are at most a day, so older entries can no longer apply.
+        self.subject_fired
+            .retain(|_, last| now_unix.saturating_sub(*last) < 86_400);
+        events
+    }
+
+    /// Remove open/cooldown subject tracking for deleted subjects (for example
+    /// removed uptime endpoints) on rules of `metric_type`.
+    pub fn prune_open_subjects_not_in(
+        &mut self,
+        metric_type: &AlertMetricType,
+        active_subjects: &std::collections::HashSet<String>,
+    ) {
+        let matching_rule_ids: std::collections::HashSet<String> = self
+            .rules
+            .iter()
+            .chain(self.baseline_rules.iter())
+            .filter(|rule| &rule.metric_type == metric_type)
+            .map(|rule| rule.id.clone())
+            .collect();
+        self.subject_open.retain(|(rule_id, subject), _| {
+            !matching_rule_ids.contains(rule_id) || active_subjects.contains(subject)
+        });
+        self.subject_fired.retain(|(rule_id, subject), _| {
+            !matching_rule_ids.contains(rule_id) || active_subjects.contains(subject)
+        });
+    }
+
+    /// Subject and rule events recorded since the last call, for delivery.
+    pub fn take_pending_dispatch(&mut self) -> Vec<AlertEvent> {
+        self.pending_dispatch
+            .drain(..)
+            .map(|(event, _)| event)
+            .collect()
+    }
+
+    /// Subject and rule events with their atomically captured rule channels.
+    pub fn take_pending_dispatch_with_channels(&mut self) -> Vec<(AlertEvent, Vec<AlertChannel>)> {
+        self.pending_dispatch.drain(..).collect()
+    }
+
+    pub fn export_checkpoint(&self) -> AlertStoreCheckpoint {
+        AlertStoreCheckpoint {
+            history: self.history.iter().cloned().collect(),
+            last_fired: self.last_fired.clone(),
+            last_resolved: self.last_resolved.clone(),
+            subject_fired: self
+                .subject_fired
+                .iter()
+                .map(|((rule_id, subject), ts)| (rule_id.clone(), subject.clone(), *ts))
+                .collect(),
+            subject_open: self
+                .subject_open
+                .iter()
+                .map(|((rule_id, subject), state)| {
+                    (rule_id.clone(), subject.clone(), state.clone())
+                })
+                .collect(),
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, checkpoint: AlertStoreCheckpoint) {
+        self.history = checkpoint.history.into_iter().collect();
+        self.prune_history();
+        self.last_fired = checkpoint.last_fired;
+        self.last_resolved = checkpoint.last_resolved;
+        self.subject_fired = checkpoint
+            .subject_fired
+            .into_iter()
+            .map(|(rule_id, subject, ts)| ((rule_id, subject), ts))
+            .collect();
+        self.subject_open = checkpoint
+            .subject_open
+            .into_iter()
+            .map(|(rule_id, subject, state)| ((rule_id, subject), state))
+            .collect();
+    }
+
     pub fn get_owned_history(&self) -> Vec<AlertEvent> {
         self.history.iter().cloned().collect()
     }
 
     pub fn update_rule(&mut self, id: &str, rule: AlertRule) -> Result<(), String> {
-        let baseline = default_alert_rules()
-            .into_iter()
-            .find(|rule| rule.id == id)
-            .ok_or_else(|| "Unknown builtin alert rule".to_owned())?;
-        let mut shape = rule.clone();
-        shape.channels = baseline.channels.clone();
-        if shape != baseline || rule.id != id {
-            return Err("Only Email/Webhook delivery can change".into());
+        if let Some(existing) = self.rules.iter_mut().find(|r| r.id == id) {
+            *existing = rule;
+            Ok(())
+        } else {
+            Err(format!("rule {id} not found"))
         }
-        let existing = self
-            .rules
-            .iter_mut()
-            .find(|existing| existing.id == id)
-            .ok_or_else(|| "Unknown builtin alert rule".to_owned())?;
-        existing.channels = vec![AlertChannel::History, AlertChannel::Log];
-        for channel in [AlertChannel::Email, AlertChannel::Webhook] {
-            if rule.channels.contains(&channel) {
-                existing.channels.push(channel);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -518,42 +873,611 @@ impl AlertStore {
 }
 
 #[cfg(test)]
-mod free_tests {
+mod tests {
     use super::*;
+
     #[test]
-    fn builtin_block_alert_fires_cools_and_resolves() {
+    fn resolution_messages_follow_comparison_and_equality_boundaries() {
+        for (comparison, firing, resolved, relation) in [
+            (ComparisonOperator::GreaterThan, 2.0, 1.0, "above"),
+            (ComparisonOperator::GreaterOrEqual, 1.0, 0.0, "at or above"),
+            (ComparisonOperator::LessThan, 0.0, 1.0, "below"),
+            (ComparisonOperator::LessOrEqual, 1.0, 2.0, "at or below"),
+        ] {
+            let mut store = AlertStore::new();
+            store.add_rule(AlertRule {
+                id: "comparison-copy".into(),
+                name: "Boundary alert".into(),
+                description: None,
+                enabled: true,
+                metric_type: AlertMetricType::TotalCalls,
+                comparison,
+                threshold: 1.0,
+                evaluation_window_seconds: 60,
+                cooldown_seconds: 0,
+                channels: vec![AlertChannel::History],
+            });
+            let fired = store
+                .evaluate_rule_metric(
+                    "comparison-copy",
+                    &AlertMetricType::TotalCalls,
+                    firing,
+                    1000,
+                )
+                .unwrap();
+            assert_eq!(fired.status, AlertStatus::Firing);
+            let event = store
+                .evaluate_rule_metric(
+                    "comparison-copy",
+                    &AlertMetricType::TotalCalls,
+                    resolved,
+                    1001,
+                )
+                .unwrap();
+            assert_eq!(event.status, AlertStatus::Resolved);
+            assert_eq!(
+                event.message,
+                format!(
+                    "Boundary alert resolved: value {resolved:.2} is no longer {relation} threshold 1.00"
+                )
+            );
+            assert_eq!(event.comparison, format!("{comparison:?}"));
+            assert_eq!(event.resolved_at, Some(1001));
+            assert!(
+                store
+                    .evaluate_rule_metric(
+                        "comparison-copy",
+                        &AlertMetricType::TotalCalls,
+                        resolved,
+                        1002
+                    )
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn alert_messages_preserve_values_near_precise_thresholds() {
         let mut store = AlertStore::new();
-        let fired = store
-            .evaluate_metric(&AlertMetricType::BlockRate, 0.75, 1000)
+        store.add_rule(AlertRule {
+            id: "precise-threshold".into(),
+            name: "Precise alert".into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::BlockRate,
+            comparison: ComparisonOperator::LessThan,
+            threshold: 0.125,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 0,
+            channels: vec![AlertChannel::History],
+        });
+        let firing = store
+            .evaluate_rule_metric(
+                "precise-threshold",
+                &AlertMetricType::BlockRate,
+                0.124,
+                1000,
+            )
             .unwrap();
-        assert_eq!(fired.status, AlertStatus::Firing);
+        assert_eq!(firing.message, "Precise alert < 0.124 (threshold: 0.125)");
+        let resolved = store
+            .evaluate_rule_metric(
+                "precise-threshold",
+                &AlertMetricType::BlockRate,
+                0.125,
+                1001,
+            )
+            .unwrap();
+        assert_eq!(
+            resolved.message,
+            "Precise alert resolved: value 0.125 is no longer below threshold 0.125"
+        );
+    }
+
+    #[test]
+    fn zero_cooldown_can_resolve_each_episode_in_the_same_second() {
+        let mut store = AlertStore::new();
+        store.add_rule(AlertRule {
+            id: "same-second".into(),
+            name: "Same-second episodes".into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::TotalCalls,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 0,
+            channels: vec![AlertChannel::History],
+        });
+        for (value, status) in [
+            (1.0, AlertStatus::Firing),
+            (0.0, AlertStatus::Resolved),
+            (1.0, AlertStatus::Firing),
+            (0.0, AlertStatus::Resolved),
+        ] {
+            let event = store
+                .evaluate_rule_metric("same-second", &AlertMetricType::TotalCalls, value, 1000)
+                .unwrap();
+            assert_eq!(event.status, status);
+        }
         assert!(
             store
-                .evaluate_metric(&AlertMetricType::BlockRate, 0.75, 1001)
+                .evaluate_rule_metric("same-second", &AlertMetricType::TotalCalls, 0.0, 1000)
                 .is_none()
         );
+        assert_eq!(store.get_history().len(), 4);
+    }
+
+    #[test]
+    fn test_alert_store_new_has_default_rules() {
+        let store = AlertStore::new();
+        // Seven original built-ins, two Uptime rules (2026-10-18), and High Ask Rate.
+        assert_eq!(store.rules.len(), 10);
+        for rule in &store.rules {
+            assert!(rule.enabled);
+        }
+    }
+
+    #[test]
+    fn default_high_ask_rate_rule_matches_spec() {
+        let rules = default_alert_rules();
+        let block_idx = rules
+            .iter()
+            .position(|r| r.id == DEFAULT_HIGH_BLOCK_RATE_ID)
+            .expect("High Block Rate default rule present");
+        let ask_idx = rules
+            .iter()
+            .position(|r| r.id == DEFAULT_HIGH_ASK_RATE_ID)
+            .expect("High Ask Rate default rule present");
+        assert_eq!(
+            ask_idx,
+            block_idx + 1,
+            "High Ask Rate should sit right alongside High Block Rate"
+        );
+        let rule = &rules[ask_idx];
+        assert_eq!(rule.id, "default_high_ask_rate");
+        assert_eq!(rule.name, "High Ask Rate");
+        assert_eq!(
+            rule.description.as_deref(),
+            Some("Ask rate exceeds 50% over the evaluation window")
+        );
+        assert!(rule.enabled);
+        assert_eq!(rule.metric_type, AlertMetricType::AskRate);
+        assert_eq!(rule.comparison, ComparisonOperator::GreaterThan);
+        assert_eq!(rule.threshold, 0.50);
+        assert_eq!(rule.evaluation_window_seconds, 300);
+        assert_eq!(rule.cooldown_seconds, 300);
+        assert_eq!(
+            rule.channels,
+            vec![AlertChannel::History, AlertChannel::Log]
+        );
+    }
+
+    #[test]
+    fn ask_rate_fires_above_threshold_respects_cooldown_and_resolves() {
+        let mut store = AlertStore::new();
+        // At or below 50% must not fire.
+        assert!(
+            store
+                .evaluate_metric(&AlertMetricType::AskRate, 0.0, 1000)
+                .is_none()
+        );
+        assert!(
+            store
+                .evaluate_metric(&AlertMetricType::AskRate, 0.50, 1005)
+                .is_none()
+        );
+
+        // Above 50% fires default_high_ask_rate.
+        let firing = store
+            .evaluate_metric(&AlertMetricType::AskRate, 0.51, 1010)
+            .expect("ask rate > 0.50 should fire");
+        assert_eq!(firing.rule_id, DEFAULT_HIGH_ASK_RATE_ID);
+        assert_eq!(firing.rule_name, "High Ask Rate");
+        assert_eq!(firing.metric_type, AlertMetricType::AskRate);
+        assert_eq!(firing.status, AlertStatus::Firing);
+        assert!(firing.message.contains("0.51"));
+
+        // Inside 300s cooldown: suppressed.
+        assert!(
+            store
+                .evaluate_metric(&AlertMetricType::AskRate, 0.80, 1200)
+                .is_none()
+        );
+
+        // After 300s cooldown: fires again if still above threshold.
+        let refired = store
+            .evaluate_metric(&AlertMetricType::AskRate, 0.80, 1310)
+            .expect("ask rate still high after cooldown should fire");
+        assert_eq!(refired.status, AlertStatus::Firing);
+
+        // Drops back to <= 0.50: resolves once.
         let resolved = store
-            .evaluate_metric(&AlertMetricType::BlockRate, 0.0, 1002)
-            .unwrap();
+            .evaluate_metric(&AlertMetricType::AskRate, 0.50, 1400)
+            .expect("ask rate dropping to 0.50 should resolve");
+        assert_eq!(resolved.rule_id, DEFAULT_HIGH_ASK_RATE_ID);
         assert_eq!(resolved.status, AlertStatus::Resolved);
+        assert_eq!(resolved.resolved_at, Some(1400));
+
+        // Staying <= 0.50 does not emit duplicate resolutions.
+        assert!(
+            store
+                .evaluate_metric(&AlertMetricType::AskRate, 0.25, 1450)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ask_rate_metric_type_round_trips_json() {
+        let json = serde_json::to_string(&AlertMetricType::AskRate).expect("serialize AskRate");
+        assert_eq!(json, "\"AskRate\"");
+        let parsed: AlertMetricType = serde_json::from_str(&json).expect("deserialize AskRate");
+        assert_eq!(parsed, AlertMetricType::AskRate);
+    }
+
+    #[test]
+    fn seeded_ask_rate_threshold_cooldown_and_resolution_invariants() {
+        // Deterministic splitmix64 PRNG sweeping ask-rate trajectories to pin
+        // strict threshold, cooldown, and single-resolution invariants.
+        for seed in 1u64..=128 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next_u64 = || {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+
+            let mut store = AlertStore::new();
+            let mut now = 10_000i64;
+            let mut last_fired: Option<i64> = None;
+            let mut is_open = false;
+
+            for step in 0..40 {
+                let dt = (next_u64() % 400) as i64;
+                now += dt;
+                // Sample across [0.00, 1.00] in 1% steps including exact 0.50 boundary.
+                let pct = (next_u64() % 101) as f64;
+                let value = pct / 100.0;
+                let event = store.evaluate_rule_metric(
+                    DEFAULT_HIGH_ASK_RATE_ID,
+                    &AlertMetricType::AskRate,
+                    value,
+                    now,
+                );
+                let active = value > 0.50;
+                let in_cooldown = last_fired.is_some_and(|t| now - t < 300);
+
+                if active {
+                    if in_cooldown {
+                        assert!(
+                            event.is_none(),
+                            "seed={seed} step={step} value={value} now={now} last_fired={last_fired:?}: must suppress during cooldown"
+                        );
+                    } else {
+                        let ev = event.unwrap_or_else(|| {
+                            panic!(
+                                "seed={seed} step={step} value={value} now={now} last_fired={last_fired:?}: expected Firing"
+                            )
+                        });
+                        assert_eq!(ev.status, AlertStatus::Firing, "seed={seed} step={step}");
+                        assert_eq!(ev.rule_id, DEFAULT_HIGH_ASK_RATE_ID);
+                        last_fired = Some(now);
+                        is_open = true;
+                    }
+                } else if is_open {
+                    let ev = event.unwrap_or_else(|| {
+                        panic!("seed={seed} step={step} value={value} now={now}: expected Resolved")
+                    });
+                    assert_eq!(ev.status, AlertStatus::Resolved, "seed={seed} step={step}");
+                    assert_eq!(ev.resolved_at, Some(now));
+                    is_open = false;
+                } else {
+                    assert!(
+                        event.is_none(),
+                        "seed={seed} step={step} value={value} now={now}: must not emit when inactive and not open"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_default_rules_have_internal_channels() {
+        let store = AlertStore::new();
+        for rule in &store.rules {
+            assert!(
+                rule.channels.contains(&AlertChannel::History),
+                "rule {} missing History channel",
+                rule.name
+            );
+            assert!(
+                rule.channels.contains(&AlertChannel::Log),
+                "rule {} missing Log channel",
+                rule.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_alert_store_add_remove_rule() {
+        let mut store = AlertStore::new();
+        let initial_count = store.rules.len();
+
+        let rule = AlertRule {
+            id: "test_rule_1".to_string(),
+            name: "Test Rule".to_string(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::TotalCalls,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 100.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 60,
+            channels: vec![AlertChannel::History],
+        };
+        store.add_rule(rule);
+        assert_eq!(store.rules.len(), initial_count + 1);
+
+        store.remove_rule("test_rule_1");
+        assert_eq!(store.rules.len(), initial_count);
+    }
+
+    #[test]
+    fn test_block_rate_exceeds_threshold_fires() {
+        let mut store = AlertStore::new();
+        let event = store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1000);
+        assert!(event.is_some());
+        let event = event.unwrap();
+        assert_eq!(event.status, AlertStatus::Firing);
+        assert!(event.message.contains("0.80"));
+    }
+
+    #[test]
+    fn test_cooldown_suppresses_duplicates() {
+        let mut store = AlertStore::new();
+
+        let event = store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1000);
+        assert!(event.is_some());
+
+        let suppressed = store.evaluate_metric(&AlertMetricType::BlockRate, 0.9, 1100);
+        assert!(suppressed.is_none());
+
+        let after_cooldown = store.evaluate_metric(&AlertMetricType::BlockRate, 0.9, 1500);
+        assert!(after_cooldown.is_some());
+        let event = after_cooldown.unwrap();
+        assert_eq!(event.status, AlertStatus::Firing);
+    }
+
+    #[test]
+    fn test_same_metric_rule_in_cooldown_does_not_skip_later_rule() {
+        let mut store = AlertStore::with_capacity(10);
+        store.rules.clear();
+        store.add_rule(AlertRule {
+            id: "cooldown_rule".to_string(),
+            name: "Cooldown Rule".to_string(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::BlockRate,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.20,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: vec![AlertChannel::History],
+        });
+        store.add_rule(AlertRule {
+            id: "later_rule".to_string(),
+            name: "Later Rule".to_string(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::BlockRate,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.70,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: vec![AlertChannel::History],
+        });
+
+        let first = store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1000);
+        assert_eq!(first.unwrap().rule_id, "cooldown_rule");
+
+        let second = store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1100);
+        assert_eq!(second.unwrap().rule_id, "later_rule");
+    }
+
+    #[test]
+    fn test_resolution_after_value_drops() {
+        let mut store = AlertStore::new();
+
+        let firing = store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1000);
+        assert!(firing.is_some());
+
+        let resolved = store.evaluate_metric(&AlertMetricType::BlockRate, 0.3, 2000);
+        assert!(resolved.is_some());
+        let event = resolved.unwrap();
+        assert_eq!(event.status, AlertStatus::Resolved);
+        assert!(event.resolved_at.is_some());
+    }
+
+    #[test]
+    fn test_disabled_rule_never_fires() {
+        let mut store = AlertStore::new();
+        if let Some(rule) = store
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "default_high_block_rate")
+        {
+            rule.enabled = false;
+        }
+
+        let event = store.evaluate_metric(&AlertMetricType::BlockRate, 0.9, 1000);
+        assert!(event.is_none());
+    }
+
+    #[test]
+    fn test_kill_switch_activated_triggers_on_non_zero() {
+        let mut store = AlertStore::new();
+        let event = store.evaluate_metric(&AlertMetricType::KillSwitchActivated, 1.0, 1000);
+        assert!(event.is_some());
+        let event = event.unwrap();
+        assert_eq!(event.status, AlertStatus::Firing);
+    }
+
+    #[test]
+    fn test_total_calls_threshold() {
+        let mut store = AlertStore::new();
+        store.add_rule(AlertRule {
+            id: "test_total_calls".to_string(),
+            name: "High Total Calls".to_string(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::TotalCalls,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 100.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 60,
+            channels: vec![AlertChannel::History],
+        });
+
+        let firing = store.evaluate_metric(&AlertMetricType::TotalCalls, 150.0, 1000);
+        assert!(firing.is_some());
+        assert_eq!(firing.unwrap().status, AlertStatus::Firing);
+
+        let resolved = store.evaluate_metric(&AlertMetricType::TotalCalls, 50.0, 2000);
+        assert!(resolved.is_some());
+        assert_eq!(resolved.unwrap().status, AlertStatus::Resolved);
+    }
+
+    #[test]
+    fn test_history_pruning() {
+        let mut store = AlertStore::with_capacity(10);
+
+        for i in 0..15 {
+            store.history.push_back(AlertEvent {
+                id: format!("event_{}", i),
+                rule_id: "test".to_string(),
+                rule_name: "Test".to_string(),
+                metric_type: AlertMetricType::BlockRate,
+                metric_value: 0.8,
+                threshold: 0.5,
+                comparison: "GreaterThan".to_string(),
+                triggered_at: 1000 + i,
+                resolved_at: None,
+                status: AlertStatus::Firing,
+                message: "test".to_string(),
+                subject: None,
+            });
+        }
+
+        store.prune_history();
+        assert!(store.history.len() <= 10);
+    }
+
+    #[test]
+    fn test_comparison_operators() {
+        assert!(ComparisonOperator::GreaterThan.evaluate(1.0, 0.5));
+        assert!(!ComparisonOperator::GreaterThan.evaluate(0.5, 1.0));
+
+        assert!(ComparisonOperator::LessThan.evaluate(0.5, 1.0));
+        assert!(!ComparisonOperator::LessThan.evaluate(1.0, 0.5));
+
+        assert!(ComparisonOperator::GreaterOrEqual.evaluate(1.0, 1.0));
+        assert!(ComparisonOperator::GreaterOrEqual.evaluate(1.5, 1.0));
+        assert!(!ComparisonOperator::GreaterOrEqual.evaluate(0.5, 1.0));
+
+        assert!(ComparisonOperator::LessOrEqual.evaluate(1.0, 1.0));
+        assert!(ComparisonOperator::LessOrEqual.evaluate(0.5, 1.0));
+        assert!(!ComparisonOperator::LessOrEqual.evaluate(1.5, 1.0));
+    }
+
+    #[test]
+    fn test_empty_store_never_fires() {
+        let mut store = AlertStore::with_capacity(10);
+        store.rules.clear();
+
+        let event = store.evaluate_metric(&AlertMetricType::BlockRate, 0.9, 1000);
+        assert!(event.is_none());
+    }
+
+    #[test]
+    fn test_get_history_returns_events() {
+        let mut store = AlertStore::new();
+        assert!(store.get_history().is_empty());
+
+        store.evaluate_metric(&AlertMetricType::BlockRate, 0.8, 1000);
+        assert_eq!(store.get_history().len(), 1);
+
+        store.evaluate_metric(&AlertMetricType::ErrorRate, 0.5, 1000);
         assert_eq!(store.get_history().len(), 2);
     }
+
     #[test]
-    fn builtin_delivery_toggles_preserve_fixed_rule_and_internal_channels() {
+    fn evaluate_metric_with_detail_appends_to_message() {
         let mut store = AlertStore::new();
-        let original = store.get_rules()[0].clone();
-        let mut delivery = original.clone();
-        delivery.channels.push(AlertChannel::Email);
-        store.update_rule(&original.id, delivery).unwrap();
+        let event = store
+            .evaluate_metric_with_detail(
+                &AlertMetricType::ProviderUnhealthy,
+                1.0,
+                1_000,
+                Some("bailucode_x, ollama_slow"),
+            )
+            .expect("fires");
         assert!(
-            store.get_rules()[0]
-                .channels
-                .contains(&AlertChannel::History)
+            event.message.contains("bailucode_x, ollama_slow"),
+            "{}",
+            event.message
         );
-        assert!(store.get_rules()[0].channels.contains(&AlertChannel::Email));
-        let mut changed = original.clone();
-        changed.threshold = 0.1;
-        assert!(store.update_rule(&original.id, changed).is_err());
-        assert_eq!(store.get_rules()[0].threshold, original.threshold);
+        assert!(event.message.contains("threshold: 0.00"));
+    }
+
+    #[test]
+    fn legacy_judge_unavailable_metric_type_still_deserializes() {
+        let json = r#""JudgeUnavailable""#;
+        let parsed: AlertMetricType = serde_json::from_str(json).expect("legacy variant loads");
+        assert_eq!(parsed, AlertMetricType::JudgeUnavailable);
+        // New variants round-trip too.
+        let new_json =
+            serde_json::to_string(&AlertMetricType::JudgeProviderUnavailable).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<AlertMetricType>(&new_json).expect("round trip"),
+            AlertMetricType::JudgeProviderUnavailable
+        );
+    }
+
+    #[test]
+    fn retired_judge_rule_id_is_replaced_by_scoped_defaults() {
+        let rules = default_alert_rules();
+        assert!(
+            !rules
+                .iter()
+                .any(|rule| rule.id == RETIRED_JUDGE_UNAVAILABLE_ID),
+            "retired judge-unavailable rule id must not be injected anymore"
+        );
+        let provider_unhealthy = rules
+            .iter()
+            .find(|rule| rule.id == DEFAULT_PROVIDER_UNHEALTHY_ID)
+            .expect("Provider Unhealthy default rule present");
+        assert_eq!(provider_unhealthy.name, "Provider Unhealthy");
+        let judge_scoped = rules
+            .iter()
+            .find(|rule| rule.id == DEFAULT_JUDGE_PROVIDER_UNAVAILABLE_ID)
+            .expect("Judge Provider Unavailable default rule present");
+        assert_eq!(judge_scoped.name, "Judge Provider Unavailable");
+        assert_eq!(
+            judge_scoped.metric_type,
+            AlertMetricType::JudgeProviderUnavailable
+        );
+        // Old configs that hydrated a store under the retired id are covered
+        // by construction: AlertStore::new() seeds from default_alert_rules()
+        // on every start (no persisted rules field), so the retired id can
+        // never re-enter an active store.
+        let fresh = crate::observability::AlertStore::default();
+        assert!(
+            fresh
+                .rules()
+                .iter()
+                .all(|rule| rule.id != RETIRED_JUDGE_UNAVAILABLE_ID)
+        );
     }
 }

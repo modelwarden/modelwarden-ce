@@ -27,7 +27,7 @@ fn key() -> SigningKey {
 
 fn writer(path: &Path, mode: &str) -> AuditChainWriter {
     match mode {
-        "baseline" => AuditChainWriter::new_digest_only(path, key()).unwrap(),
+        "full" => AuditChainWriter::new(path, 5, key()).unwrap(),
         "bounded" => {
             AuditChainWriter::new_bounded_digest_only(path, key(), BOUNDED_WINDOW).unwrap()
         }
@@ -57,7 +57,7 @@ fn audit_chain_cross_process_child() {
 #[test]
 fn chain_appends_from_several_processes_form_one_valid_chain() {
     let exe = std::env::current_exe().unwrap();
-    for mode in ["baseline", "bounded"] {
+    for mode in ["full", "bounded"] {
         let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let path = dir.path().join("audit_chain_evidence.jsonl");
         let children: Vec<_> = (0..CHILDREN)
@@ -94,13 +94,20 @@ fn chain_appends_from_several_processes_form_one_valid_chain() {
             Some(CHILDREN * APPENDS),
             "{mode}: every append from every process must get its own sequence number"
         );
-        let expected_records = match mode {
-            "baseline" => CHILDREN * APPENDS,
-            _ => BOUNDED_WINDOW as u64,
-        };
-        assert_eq!(
-            report.records_checked, expected_records,
-            "{mode}: {report:?}"
-        );
+        match mode {
+            "full" => assert_eq!(
+                report.records_checked,
+                CHILDREN * APPENDS,
+                "{mode}: {report:?}"
+            ),
+            _ => assert!(
+                (BOUNDED_WINDOW as u64..(BOUNDED_WINDOW as u64 * 2))
+                    .contains(&report.records_checked),
+                "{mode}: records_checked={} outside 2-segment bound [{}..{}): {report:?}",
+                report.records_checked,
+                BOUNDED_WINDOW,
+                BOUNDED_WINDOW * 2
+            ),
+        }
     }
 }

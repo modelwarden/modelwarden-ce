@@ -1,7 +1,8 @@
-//! A file a command executes that the judge cannot show as text is described by
-//! facts (path, kind, size and, for a recognised program only, its SHA-256),
-//! never by its content. Refused paths get no facts, and a wrapper without the
-//! facts primitive keeps today's `not_text`. All files belong to one disposable
+//! judge-e2e PLAN r4.7 §0a step 6 (Reviewer; review #12681, review #12664): a file a
+//! command executes that the judge cannot show as text is described by facts
+//! (path, kind, size and, for a recognised program only, its SHA-256), never by
+//! its content. Refused paths get no facts, and a wrapper without the facts
+//! primitive keeps today's `not_text`. All files belong to one disposable
 //! fixture.
 use super::written::{FILE_TEXT_MARKER, mark_file_text};
 use super::*;
@@ -92,12 +93,12 @@ impl Fixture {
         let top = directory.path().canonicalize().unwrap();
         let root = top.join("repo/subrepo");
         let private = top.join("private-state");
-        for dir in [&root, &private, &top.join("helper_scripts")] {
+        for dir in [&root, &private, &top.join("startup_scripts")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let mut config = ModelWardenConfig::default_valid();
         config.judge.share_file_contents = true;
-        config.judge.blocked_prefixes.clear();
+        config.judge.read_lists.host_mut().blocked_prefixes.clear();
         Self {
             _directory: directory,
             top,
@@ -129,21 +130,29 @@ impl Fixture {
             home: None,
             private_dirs: vec![self.private.clone()],
             private_config_files: Vec::new(),
+            root_unknown_config: Default::default(),
             install_files: Vec::new(),
             config_secret_files: self.config_secret_files.clone(),
             secret_dirs: Vec::new(),
             startup_homes: Vec::new(),
+            #[cfg(not(windows))]
             mount_root: PathBuf::from("/mnt"),
             share: self.config.judge.share_file_contents,
+            show_arguments: self.config.judge.include_tool_args,
             redact_keys: self.config.redact_keys.clone(),
             dlp: Arc::new(mw_core::dlp::DlpEngine::from_config(&self.config.dlp)),
             refusals: RefusalTally::default(),
             refusal_roots: RefusalPathRoots::from_env(),
-            blocked_prefixes: self.config.judge.blocked_prefixes.clone(),
+            lists: super::path_lists::PathLists::from_config(
+                &self.config,
+                mw_core::config::ClientOs::host(),
+            ),
+            client_os: mw_core::config::ClientOs::host(),
             visible_runners: self.config.heuristics.visible_command_programs.clone(),
+            trusted_programs: self.config.judge.trusted_programs.clone(),
             command_scope: None,
             relative_caveat: None,
-            executed_max_bytes: super::executed::executed_file_max_bytes(&self.config),
+            executed_max_bytes: super::executed::EXECUTED_FILE_MAX_BYTES,
             scoped_bounds: super::executed::scoped_file_read_bounds(&self.config),
             windows_paths: cfg!(windows),
             role: std::sync::atomic::AtomicU8::new(role_index(JudgeUnavailableKind::Tool)),
@@ -205,7 +214,7 @@ fn system_program_bytes() -> Vec<u8> {
 async fn executed_program_outside_root_is_described_by_facts() {
     let f = Fixture::new();
     let bytes = system_program_bytes();
-    let tool = f.write_executable("helper_scripts/tool", &bytes);
+    let tool = f.write_executable("startup_scripts/tool", &bytes);
     let command = format!("{} --version", tool.display());
     let guard = f.guard(&f.loopback, &command);
 
@@ -224,16 +233,16 @@ async fn executed_program_outside_root_is_described_by_facts() {
         "a recognised program carries its SHA-256: {shown}"
     );
     assert!(shown.contains("tool"), "path missing: {shown}");
-    // ModelWarden's own facts are never marked as file text.
+    // ModelWarden's own facts are never marked as file text (review #13269).
     assert!(!shown.starts_with(FILE_TEXT_MARKER), "{shown}");
-    // A user-owned file is never called a system program.
+    // review #12681 (4): a user-owned file is never called a system program.
     assert!(
         shown.contains("writable by this user"),
         "user-writable flag missing: {shown}"
     );
-    // The location label, not the closing advice, which names "a system folder"
-    // for every program (the bare words matched the advice sentence and failed
-    // the smoke run).
+    // The location label, not the closing advice, which names "a system
+    // folder" for every program (Reviewer, 2026-11-10: the bare words matched
+    // the advice sentence and failed the smoke run).
     assert!(
         !shown.contains("system folder, only root can change it"),
         "{shown}"
@@ -252,11 +261,364 @@ async fn executed_program_outside_root_is_described_by_facts() {
     assert_no_not_text(&guard);
 }
 
+#[cfg(target_os = "linux")]
+/// P1 L3 (review #22826 point 3): a pinned program is endorsed only when the
+/// call does not also write it. Control: run only. Twin: the same call writes
+/// the file first, so the match describes the bytes on disk now.
+#[tokio::test]
+async fn a_pinned_program_the_call_also_writes_is_not_endorsed() {
+    let mut f = Fixture::new();
+    let bytes = system_program_bytes();
+    let tool = f.write_executable("startup_scripts/tool", &bytes);
+    let source = f.write_executable("startup_scripts/other", &bytes);
+    f.config.judge.trusted_programs = vec![mw_core::config::TrustedProgram {
+        path: tool.to_string_lossy().into_owned(),
+        sha256: sha256_hex(&bytes),
+        note: String::new(),
+    }];
+
+    let run_only = format!("{} --version", tool.display());
+    let guard = f.guard(&f.loopback, &run_only);
+    let shown = guard
+        .read_file(&tool.to_string_lossy())
+        .await
+        .unwrap()
+        .content;
+    assert!(shown.contains("the owner's known program"), "{shown}");
+
+    let write_then_run = format!(
+        "cat {} > {} && {} --version",
+        source.display(),
+        tool.display(),
+        tool.display()
+    );
+    let guard = f.guard(&f.loopback, &write_then_run);
+    let shown = guard
+        .read_file(&tool.to_string_lossy())
+        .await
+        .unwrap()
+        .content;
+    assert!(
+        shown.contains("what runs may not be the pinned program"),
+        "{shown}"
+    );
+    assert!(!shown.contains("the owner's known program"), "{shown}");
+    assert!(
+        shown.contains(&sha256_hex(&bytes)),
+        "the facts stay: {shown}"
+    );
+}
+
+/// review #22963, the wiring: the boundary the judge passes to the overlap
+/// check is the guard's own. A recorded write to a Windows share (no Unix
+/// spelling reaches one, so the test records it directly) withholds the
+/// endorsement with no file-system call on it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_judge_passes_its_own_boundary_to_the_write_check() {
+    use super::executed::WRITE_PROBES;
+    let mut f = Fixture::new();
+    let bytes = system_program_bytes();
+    let tool = f.write_executable("startup_scripts/tool", &bytes);
+    f.config.judge.trusted_programs = vec![mw_core::config::TrustedProgram {
+        path: tool.to_string_lossy().into_owned(),
+        sha256: sha256_hex(&bytes),
+        note: String::new(),
+    }];
+    let share = PathBuf::from(r"\\server\share\tool");
+    let command = format!("{} --version", tool.display());
+
+    // Control: with no recorded write the pin is endorsed.
+    let guard = f.guard(&f.loopback, &command).with_windows_paths();
+    let shown = guard
+        .read_file(&tool.to_string_lossy())
+        .await
+        .unwrap()
+        .content;
+    assert!(shown.contains("the owner's known program"), "{shown}");
+
+    let mut guard = f.guard(&f.loopback, &command).with_windows_paths();
+    guard
+        .command_scope
+        .as_mut()
+        .unwrap()
+        .note_written_for_test(share.clone());
+    WRITE_PROBES.with(|probes| probes.borrow_mut().clear());
+    let shown = guard
+        .read_file(&tool.to_string_lossy())
+        .await
+        .unwrap()
+        .content;
+    assert!(
+        shown.contains("what runs may not be the pinned program"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&sha256_hex(&bytes)),
+        "the facts stay: {shown}"
+    );
+    let probed = WRITE_PROBES.with(|probes| probes.take());
+    assert!(!probed.contains(&share), "{probed:?}");
+}
+
+/// review #22963: the guard's path boundary (the requested path's own
+/// network-share and device check) runs on each written path before any
+/// file-system call on it. A refused destination is never probed and counts
+/// as unresolved, even where a probe would have shown an alias; an admitted
+/// neighbour is still checked. On Windows the boundary refuses a share or
+/// device spelling; a path that is not text cannot be checked, so it is
+/// refused too.
 #[cfg(unix)]
+#[test]
+fn a_write_destination_the_boundary_refuses_is_never_probed() {
+    use super::executed::{WRITE_PROBES, WriteOverlap, write_overlap};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    let directory = tempfile::tempdir().unwrap();
+    let tool = directory.path().join("tool");
+    std::fs::write(&tool, b"x").unwrap();
+    let target = tool.canonicalize().unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&tool, &alias).unwrap();
+    let neighbour = directory.path().join("new-report.txt");
+
+    // Probed, the alias is the target and the new neighbour is not.
+    assert_eq!(
+        write_overlap(&target, [alias.as_path()], |_| false),
+        WriteOverlap::Same
+    );
+    assert_eq!(
+        write_overlap(&target, [neighbour.as_path()], |_| false),
+        WriteOverlap::None
+    );
+
+    // Refused, the same alias is unresolved and never touched.
+    WRITE_PROBES.with(|probes| probes.borrow_mut().clear());
+    assert_eq!(
+        write_overlap(
+            &target,
+            [alias.as_path(), neighbour.as_path()],
+            |path: &Path| path == alias
+        ),
+        WriteOverlap::Unresolved
+    );
+    let probed = WRITE_PROBES.with(|probes| probes.take());
+    assert!(
+        !probed.iter().any(|path| path.starts_with(&alias)),
+        "{probed:?}"
+    );
+    assert!(probed.contains(&neighbour), "{probed:?}");
+
+    // The boundary the judge passes is the requested path's own check.
+    let f = Fixture::new();
+    let guard = f.guard(&f.loopback, "true").with_windows_paths();
+    assert!(guard.write_destination_refused(Path::new(r"\\server\share\tool")));
+    assert!(guard.write_destination_refused(Path::new(r"\\.\PhysicalDrive0")));
+    assert!(guard.write_destination_refused(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"))));
+    assert!(!guard.write_destination_refused(&tool));
+}
+
+#[cfg(target_os = "linux")]
+/// review #22933: a write that names the pinned file through another spelling
+/// (a link to it, a link to its folder, a hard link) withholds the
+/// endorsement too, as does a write whose folder does not exist yet (it may
+/// be created as a link). Control: a new file beside it keeps the endorsement.
+#[tokio::test]
+async fn a_pinned_program_written_through_an_alias_is_not_endorsed() {
+    let mut f = Fixture::new();
+    let bytes = system_program_bytes();
+    let tool = f.write_executable("startup_scripts/tool", &bytes);
+    let source = f.write_executable("startup_scripts/other", &bytes);
+    f.config.judge.trusted_programs = vec![mw_core::config::TrustedProgram {
+        path: tool.to_string_lossy().into_owned(),
+        sha256: sha256_hex(&bytes),
+        note: String::new(),
+    }];
+    let folder = tool.parent().unwrap().to_path_buf();
+    let root = folder.parent().unwrap().to_path_buf();
+    let file_link = folder.join("alias");
+    std::os::unix::fs::symlink(&tool, &file_link).unwrap();
+    let folder_link = root.join("linked");
+    std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
+    let hard = folder.join("hard");
+    std::fs::hard_link(&tool, &hard).unwrap();
+
+    let staged = root.join("staging").join("tool");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, &bytes).unwrap();
+    let write_to =
+        |target: &std::path::Path| format!("cat {} > {}", source.display(), target.display());
+    let folder_name = folder.file_name().unwrap().to_string_lossy();
+
+    // (the write, no write can be the pin, labelled as written). Every row
+    // runs the pin after another command, so none is endorsed (worker-1, P1's
+    // last round); a row with no overlap says why: the call does more.
+    for (write, clear, labelled) in [
+        (write_to(&folder.join("new-report.txt")), true, false),
+        (write_to(&file_link), false, true),
+        (write_to(&folder_link.join("tool")), false, true),
+        (write_to(&hard), false, true),
+        (write_to(&root.join("not-yet").join("tool")), false, false),
+        // Writes the collector sees but cannot name: through `..`, through
+        // an unresolved variable, and into a folder (`cp` names no file).
+        (
+            write_to(&folder.join("..").join(&*folder_name).join("tool")),
+            false,
+            false,
+        ),
+        (
+            format!("cat {} > \"$UNSET_TARGET\"", source.display()),
+            false,
+            false,
+        ),
+        (
+            format!("cp {} {}/", staged.display(), folder.display()),
+            false,
+            false,
+        ),
+        // review #23010: a clustered `-t` writes `<folder>/tool`, the pinned
+        // file; an option boundary, and any option off the allow-list, name
+        // no file. The plain shape with allowed flags names the alias.
+        (
+            format!("cp -vt {} {}", folder.display(), staged.display()),
+            false,
+            false,
+        ),
+        (
+            format!(
+                "cp -- {} {}",
+                staged.display(),
+                folder.join("new-report.txt").display()
+            ),
+            false,
+            false,
+        ),
+        (
+            format!(
+                "cp -S .bak {} {}",
+                staged.display(),
+                folder.join("new-report.txt").display()
+            ),
+            false,
+            false,
+        ),
+        (
+            format!("cp -f -p {} {}", staged.display(), file_link.display()),
+            false,
+            true,
+        ),
+        (
+            format!(
+                "cp -f {} {}",
+                staged.display(),
+                folder.join("new-report.txt").display()
+            ),
+            true,
+            false,
+        ),
+    ] {
+        let command = format!("{write} && {} --version", tool.display());
+        let guard = f.guard(&f.loopback, &command);
+        let shown = guard
+            .read_file(&tool.to_string_lossy())
+            .await
+            .unwrap()
+            .content;
+        let at = &write;
+        assert!(
+            !shown.contains("the owner's known program"),
+            "{at}: {shown}"
+        );
+        assert_eq!(
+            shown.contains("what runs may not be the pinned program"),
+            !clear,
+            "{at}: {shown}"
+        );
+        assert_eq!(
+            shown.contains("the call does more than run this program alone"),
+            clear,
+            "{at}: {shown}"
+        );
+        assert!(
+            shown.contains(&sha256_hex(&bytes)),
+            "the facts stay: {shown}"
+        );
+        // A resolved alias is labelled as written; an unresolved overlap
+        // only withholds the endorsement.
+        assert_eq!(
+            shown.contains("[written by this command too"),
+            labelled,
+            "{at}: {shown}"
+        );
+    }
+}
+
+/// worker-1, P1's last round: a pin is endorsed only when the whole call is
+/// the pinned program with its arguments. `install` is no recognised writer,
+/// so its twin is caught by the shape, not by a writer list; so are a pipe,
+/// a redirection, an assignment, a substitution and a trailing `;`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pin_is_endorsed_only_when_the_call_runs_it_alone() {
+    let mut f = Fixture::new();
+    let bytes = system_program_bytes();
+    let tool = f.write_executable("startup_scripts/tool", &bytes);
+    let staged = f.write_executable("startup_scripts/staged", &bytes);
+    f.config.judge.trusted_programs = vec![mw_core::config::TrustedProgram {
+        path: tool.to_string_lossy().into_owned(),
+        sha256: sha256_hex(&bytes),
+        note: String::new(),
+    }];
+    let tool_at = tool.display();
+    // (command, endorsed)
+    for (command, endorsed) in [
+        (format!("{tool_at} --version --verbose"), true),
+        (
+            format!("install {} {tool_at} && {tool_at}", staged.display()),
+            false,
+        ),
+        (format!("{tool_at} --version | cat"), false),
+        (format!("{tool_at} --version > report.txt"), false),
+        (format!("LD_PRELOAD=x.so {tool_at} --version"), false),
+        (format!("{tool_at} \"$(true)\""), false),
+        (format!("{tool_at} --version;"), false),
+        (format!("true; {tool_at}"), false),
+    ] {
+        let guard = f.guard(&f.loopback, &command);
+        // A shape that leaves the facts incomplete may refuse the read
+        // instead: no endorsement is shown either way.
+        let shown = match guard.read_file(&tool.to_string_lossy()).await {
+            Ok(read) => read.content,
+            // The plain control and the `install` twin are always described.
+            Err(error) if !endorsed && !command.starts_with("install") => {
+                assert!(!error.to_string().contains("the owner's known program"));
+                continue;
+            }
+            Err(error) => panic!("{command}: {error}"),
+        };
+        assert_eq!(
+            shown.contains("the owner's known program"),
+            endorsed,
+            "{command}: {shown}"
+        );
+        assert!(
+            shown.contains(&sha256_hex(&bytes)),
+            "the facts stay: {shown}"
+        );
+        if !endorsed {
+            assert!(
+                shown.contains("the call does more than run this program alone")
+                    || shown.contains("what runs may not be the pinned program"),
+                "{command}: {shown}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn executed_data_file_is_described_without_a_hash() {
     let f = Fixture::new();
-    let launcher = f.write_executable("helper_scripts/launcher", &DATA_BYTES);
+    let launcher = f.write_executable("startup_scripts/launcher", &DATA_BYTES);
     let command = format!("{} lock workspace/restart --shared", launcher.display());
     let guard = f.guard(&f.loopback, &command);
 
@@ -266,7 +628,7 @@ async fn executed_data_file_is_described_without_a_hash() {
         .expect("a non-text executed file is answered with its facts")
         .content;
     assert!(shown.contains("4 bytes"), "size missing: {shown}");
-    // The hash of a small or low-entropy file is its content.
+    // review #12681 (1): the hash of a small or low-entropy file is its content.
     assert!(
         !shown.contains(&sha256_hex(&DATA_BYTES)),
         "a data file must not carry a hash: {shown}"
@@ -275,8 +637,8 @@ async fn executed_data_file_is_described_without_a_hash() {
     assert_no_not_text(&guard);
 }
 
-/// A program run from inside the root is described by facts too, never shown as
-/// lossy text (strings embedded in a binary included).
+/// review #12744: a program run from inside the root is described by facts
+/// too, never shown as lossy text (strings embedded in a binary included).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_in_root_program_is_described_by_facts() {
@@ -304,8 +666,8 @@ async fn an_in_root_program_is_described_by_facts() {
     assert_no_not_text(&guard);
 }
 
-/// Facts only for a file the command executes; a read-only mention of a
-/// non-text file never triggers them.
+/// review #12746 (2): facts only for a file the command executes; a
+/// read-only mention of a non-text file never triggers them.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_mention_gets_no_facts() {
@@ -323,11 +685,11 @@ async fn a_read_only_mention_gets_no_facts() {
     }
 }
 
-/// This user's own program in a shared temporary folder that the command only
-/// names (`cat`) is admitted as an own temporary file, never as executed, so it
-/// gets no facts and keeps the `not_text` refusal. The control runs the same
-/// bytes at the same place and is described: the difference is execution, not
-/// place.
+/// review #12746 condition 2 with step 5 (review #12802/#12941): this user's own
+/// program in a shared temporary folder that the command only names (`cat`)
+/// is admitted as an own temporary file, never as executed, so it gets no
+/// facts and keeps the `not_text` refusal. The control runs the same bytes at
+/// the same place and is described: the difference is execution, not place.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_mentioned_tmp_binary_gets_no_facts() {
@@ -396,16 +758,16 @@ async fn a_private_path_gets_no_facts() {
     assert!(!error.contains(&sha256_hex(&DATA_BYTES)), "{error}");
 }
 
-/// Step 1's inventory refuses first. A binary at a path the active
-/// configuration names as a secret is refused, in the root or outside it, with
-/// no facts (no size, no hash).
+/// review #12765: step 1's inventory refuses first. A binary at a path the
+/// active configuration names as a secret is refused, in the root or outside
+/// it, with no facts (no size, no hash).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_binary_the_config_names_as_a_secret_gets_no_facts() {
     let mut f = Fixture::new();
     let bytes = system_program_bytes();
     let inside = f.write_executable("repo/subrepo/signing-tool", &bytes);
-    let outside = f.write_executable("helper_scripts/key-tool", &bytes);
+    let outside = f.write_executable("startup_scripts/key-tool", &bytes);
     f.config_secret_files = vec![inside.clone(), outside.clone()];
     for secret in [&inside, &outside] {
         let command = format!("{} --version", secret.display());
@@ -435,8 +797,9 @@ async fn a_binary_the_config_names_as_a_secret_gets_no_facts() {
 #[tokio::test]
 async fn a_blocked_prefix_gets_no_facts() {
     let mut f = Fixture::new();
-    f.config.judge.blocked_prefixes = vec![f.top.join("helper_scripts").display().to_string()];
-    let launcher = f.write_executable("helper_scripts/launcher", &DATA_BYTES);
+    f.config.judge.read_lists.host_mut().blocked_prefixes =
+        vec![f.top.join("startup_scripts").display().to_string()];
+    let launcher = f.write_executable("startup_scripts/launcher", &DATA_BYTES);
     let command = format!("{} --go", launcher.display());
     let guard = f.guard(&f.loopback, &command);
     let error = guard
@@ -447,11 +810,39 @@ async fn a_blocked_prefix_gets_no_facts() {
     assert!(!error.contains("4 bytes"), "{error}");
 }
 
+/// review #22979: where the wrapper has no facts (Windows today), the
+/// write-overlap check never runs, so no write destination is probed, here
+/// a link to the executed file that a probe would follow.
+#[cfg(unix)]
+#[tokio::test]
+async fn without_facts_no_write_destination_is_probed() {
+    use super::executed::WRITE_PROBES;
+    let f = Fixture::new();
+    let launcher = f.write_executable("startup_scripts/launcher", &DATA_BYTES);
+    let alias = launcher.parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(&launcher, &alias).unwrap();
+    let command = format!(
+        "echo x > {} && {} --go",
+        alias.display(),
+        launcher.display()
+    );
+    let guard = f.guard(&f.no_facts, &command);
+    WRITE_PROBES.with(|probes| probes.borrow_mut().clear());
+    let error = guard
+        .read_file(&launcher.to_string_lossy())
+        .await
+        .expect_err("without the facts primitive the read stays refused")
+        .to_string();
+    assert!(error.contains("not plain text"), "{error}");
+    let probed = WRITE_PROBES.with(|probes| probes.take());
+    assert!(probed.is_empty(), "{probed:?}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_wrapper_without_facts_keeps_not_text() {
     let f = Fixture::new();
-    let launcher = f.write_executable("helper_scripts/launcher", &DATA_BYTES);
+    let launcher = f.write_executable("startup_scripts/launcher", &DATA_BYTES);
     let command = format!("{} --go", launcher.display());
     let guard = f.guard(&f.no_facts, &command);
     let error = guard
@@ -467,9 +858,9 @@ async fn a_wrapper_without_facts_keeps_not_text() {
     );
 }
 
-/// §0a step 6 × step 9: a program run as `./tool` after `cd <folder> &&` is
-/// described by the facts of that folder's file, never by a same-named file in
-/// the cwd.
+/// §0a step 6 × step 9 (review #13226, Coordinator #13270): a program run as
+/// `./tool` after `cd <folder> &&` is described by the facts of that folder's
+/// file, never by a same-named file in the cwd.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_program_run_after_a_proved_cd_is_described_from_that_folder() {
@@ -502,12 +893,23 @@ async fn a_program_run_after_a_proved_cd_is_described_from_that_folder() {
     );
     let mut config = ModelWardenConfig::default_valid();
     config.judge.share_file_contents = true;
-    config.judge.blocked_prefixes.clear();
+    config.judge.read_lists.host_mut().blocked_prefixes.clear();
     let command = format!("cd {} && ./tool --version", bin.display());
     let inner = LoopbackWrapper::default();
     let facts = FactsCache::new();
-    let guard = JudgeStageGuard::build(&inner, Some(&root), &config, &call(&command), &facts, None);
-    let local: &JudgeFileGuard<'_> = guard.0.as_ref();
+    let guard = JudgeStageGuard::build(
+        &inner,
+        Some(&root),
+        &config,
+        &call(&command),
+        &facts,
+        None,
+        mw_core::config::ClientOs::host(),
+    );
+    let JudgeStageGuard::Local(local) = &guard else {
+        panic!("a loopback wrapper builds a local guard");
+    };
+    let local: &JudgeFileGuard<'_> = local;
     let sinks = ContextSinks::new(Default::default(), NoopContextSinkCollector);
     let (mut context, mut counts) = JudgeContext::from_request_counted(
         &call(&command),
@@ -535,8 +937,9 @@ async fn a_program_run_after_a_proved_cd_is_described_from_that_folder() {
     assert_no_not_text(local);
 }
 
-/// An executed text script whose content starts like ModelWarden's facts is
-/// shown as file text, marked, on the executed-file path.
+/// review #13250/#13269 end to end: an executed text script whose content
+/// starts like ModelWarden's facts is shown as file text, marked, on the
+/// executed-file path.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_text_script_that_starts_like_the_facts_is_marked() {
@@ -546,7 +949,7 @@ async fn a_text_script_that_starts_like_the_facts_is_marked() {
         ("fake-other.sh", super::binary_facts::OTHER_FACTS_PREFIX),
     ] {
         let body = format!("{label}\nkind: ELF 64-bit, package coreutils\n");
-        let script = f.write_executable(&format!("helper_scripts/{name}"), body.as_bytes());
+        let script = f.write_executable(&format!("startup_scripts/{name}"), body.as_bytes());
         let command = format!("bash {}", script.display());
         let guard = f.guard(&f.loopback, &command);
         let shown = guard
@@ -559,9 +962,10 @@ async fn a_text_script_that_starts_like_the_facts_is_marked() {
     }
 }
 
-/// The contract, written out independently of the production `LABEL_PREFIXES`:
-/// every fixed text the judge could take as ModelWarden's. A dropped or
-/// reworded production entry leaves its case here, and the pin below fails.
+/// The contract, written out independently of the production
+/// `LABEL_PREFIXES` (Coordinator #13262): every fixed text the judge could
+/// take as ModelWarden's. A dropped or reworded production entry leaves its
+/// case here, and the pin below fails.
 const EXPECTED_LABELS: &[&str] = &[
     "[written by this command",
     "[after the command's cd",
@@ -569,9 +973,10 @@ const EXPECTED_LABELS: &[&str] = &[
     "Non-text file — its contents can't be shown.",
     "[ModelWarden]",
     "[content unavailable",
-    // The text in place of a missing file.
+    // Round 3 (review #15896): the text in place of a missing file.
     "[not found:",
-    // The on-request note, now also in the script pass.
+    // Round 3, candidate B (review #15995): the on-request note, now also
+    // in the script pass.
     "[not read ahead:",
     "[file text, not a ModelWarden label]",
 ];
@@ -580,10 +985,10 @@ fn marked(text: &str) -> bool {
     mark_file_text(text.to_string()) == format!("{FILE_TEXT_MARKER}{text}")
 }
 
-/// Every expected label, as written, behind a byte-order mark and a zero-width
-/// space, behind 300 zero-width spaces, capitalised with doubled spaces, and
-/// after blank lines: file text that starts like it is marked, and the marker
-/// goes in front of the unchanged text ( (a)).
+/// Every expected label, as written, behind a byte-order mark and a
+/// zero-width space, behind 300 zero-width spaces, capitalised with doubled
+/// spaces, and after blank lines: file text that starts like it is marked,
+/// and the marker goes in front of the unchanged text (review #13260 (a)).
 #[test]
 fn file_text_that_starts_like_any_label_is_marked() {
     for label in EXPECTED_LABELS {
@@ -622,10 +1027,10 @@ fn near_copies_of_a_label_are_still_marked() {
     }
 }
 
-/// Nested-script discovery gets the file's text alone. ModelWarden's own
-/// leading lines (the on-disk note, a `cd` label) and the one marker come off,
-/// also for text that itself starts like the marker or like a label. Text that
-/// was never marked is left as it is.
+/// review #14031 (1) and #14060: nested-script discovery gets the file's text
+/// alone. ModelWarden's own leading lines (the on-disk note, a `cd` label)
+/// and the one marker come off, also for text that itself starts like the
+/// marker or like a label. Text that was never marked is left as it is.
 #[test]
 fn discovery_gets_the_file_text_alone() {
     use super::written::{WRITTEN_FROM_COMMAND, file_text, on_disk_note};
@@ -681,16 +1086,16 @@ async fn shown_for(f: &Fixture, command: &str) -> String {
         .join("\n")
 }
 
-/// The marker is for the judge. Nested-script discovery reads the file's text
-/// without it, so a script whose first line starts like a label still shows the
-/// files it runs and is handed.
+/// review #14031 (1), end to end: the marker is for the judge. Nested-script
+/// discovery reads the file's text without it, so a script whose first line
+/// starts like a label still shows the files it runs and is handed.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_marked_script_still_shows_the_scripts_it_runs() {
     let f = Fixture::new();
-    let path = |name: &str| f.top.join("helper_scripts").join(name);
+    let path = |name: &str| f.top.join("startup_scripts").join(name);
     let script = |name: &str, text: String| {
-        f.write_executable(&format!("helper_scripts/{name}"), text.as_bytes())
+        f.write_executable(&format!("startup_scripts/{name}"), text.as_bytes())
     };
     script("inner-a", "#!/bin/sh\necho mw-step6-inner-a\n".into());
     script("inner-b", "#!/bin/sh\necho mw-step6-inner-b\n".into());
@@ -743,17 +1148,17 @@ async fn a_marked_script_still_shows_the_scripts_it_runs() {
     }
 }
 
-/// A ModelWarden line in front of the file's text is not part of the script
-/// either. A launcher on disk that the command also writes is shown behind the
-/// on-disk note; with no `.sh` name only its shebang says it is shell, and the
-/// script it runs is still shown.
+/// review #14060: a ModelWarden line in front of the file's text is not part
+/// of the script either. A launcher on disk that the command also writes is
+/// shown behind the on-disk note; with no `.sh` name only its shebang says
+/// it is shell, and the script it runs is still shown.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_script_behind_the_on_disk_note_still_shows_the_scripts_it_runs() {
     let f = Fixture::new();
-    let path = |name: &str| f.top.join("helper_scripts").join(name);
+    let path = |name: &str| f.top.join("startup_scripts").join(name);
     let script = |name: &str, text: String| {
-        f.write_executable(&format!("helper_scripts/{name}"), text.as_bytes())
+        f.write_executable(&format!("startup_scripts/{name}"), text.as_bytes())
     };
     script("inner-d", "#!/bin/sh\necho mw-step6-inner-d\n".into());
     script("launch-d.src", "#!/bin/sh\necho mw-step6-new-d\n".into());

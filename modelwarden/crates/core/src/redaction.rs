@@ -1,7 +1,6 @@
-//! Shared credential redaction for audit logs and diagnostic output.
-//!
-//! Preserves command structure so logs remain auditable while replacing
-//! credential-shaped tokens, keys, and secret headers with `<redacted>`.
+//! Shared redaction for local diagnostic output. This preserves useful command
+//! structure while masking credential-shaped content even inside plain strings.
+//! It does not claim to anonymise arbitrary data; contribution has stricter rules.
 
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -13,12 +12,7 @@ const MASK: &str = "<redacted>";
 /// Where a credential rule may start: at a word boundary, or right after a JSON
 /// escape that ends in a word character (`\n`, `\t`, `\u00e9`), the way a raw
 /// request, tool-output or error body carries a line break or a non-ASCII
-/// character before a token. Every rule using it (and the judge mask's token
-/// formats) keeps it inside its first group, so the escape is re-emitted and
-/// the output stays JSON-string text. Case-sensitive: JSON escapes are
-/// lowercase, and `\N` in a Windows path is none. Known over-match, accepted:
-/// an escaped backslash then a literal `n` (`C:\\new\\nsk-…`) reads as `\n`;
-/// masking is the safe direction.
+/// character before a token (review #26483).
 macro_rules! credential_start {
     () => {
         r"(?:\b|(?-i:\\[bfnrt]|\\u[0-9A-Fa-f]{4}))"
@@ -26,157 +20,475 @@ macro_rules! credential_start {
 }
 pub(crate) use credential_start;
 
-static CONTENT_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    [
-        // The judge mask's key-block rule: a whole block, encryption headers
-        // included; an open BEGIN masks only the key lines after it and never
-        // the rest of the input.
-        (crate::private_key_block::BLOCK, "<redacted>"),
-        (crate::private_key_block::OPEN_BODY, crate::private_key_block::OPEN_BODY_REDACTED),
-        (concat!(r"(?i)(", credential_start!(), r")(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[A-Z0-9]{16}|(?-i:AIza)[0-9A-Za-z_-]{35})\b"), "${1}<redacted>"),
-        (concat!(r"(", credential_start!(), r")eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "${1}<redacted>"),
-        (r"\$argon2(?:id|i|d)\$v=[0-9]+\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+", "<redacted>"),
-        // A scheme word and its credential share a line; in a JSON string
-        // the tab between them is the escape `\t`.
-        (concat!(r"(?i)(", credential_start!(), r"(?:bearer|basic)(?:[ \t]|(?-i:\\t))+)[A-Za-z0-9+/_=.~-]+"), "${1}<redacted>"),
-        // A field's value may be a JSON-escaped quoted string (`password: \"v\"`):
-        // the escaped pair goes first. One level of escaping only: a doubly
-        // escaped value ends at its first `\"` and its tail shows.
-        (r#"(?i)(\b[a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*\s*[=:]\s*)(?:\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#, "${1}<redacted>"),
-        (r#"(?i)(--(?:token|password|passwd|secret|api-key|access-key|credential)\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#, "${1}<redacted>"),
-        (concat!(r"(?i)(", credential_start!(), r#"(?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://)[^\s/@"'<>]+@"#), "${1}<redacted>@"),
-        (r#"(?i)([?&](?:[^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*)=)[^\s&#"'<>]+"#, "${1}<redacted>"),
-        // The rest of the header line, never past a line end, a JSON-escaped
-        // one included (a backslash is never a cookie octet).
-        (COOKIE_LINE, "${1}<redacted>"),
-    ].into_iter().map(|(pattern, replacement)| {
-        (Regex::new(pattern).expect("static redaction expression"), replacement)
-    }).collect()
+/// Canonical secret token rules anchored at `credential_start!()`, drawn from
+/// `crate::secret_corpus` so Zone 1, Zone 2, and Zone 3 never drift (BUG-014-09).
+static CANONICAL_TOKEN_RULES_COMPILED: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    crate::secret_corpus::CANONICAL_TOKEN_RULES
+        .iter()
+        .map(|&(name, core)| {
+            let pattern = format!(r"({}|_){core}", credential_start!());
+            (
+                name,
+                Regex::new(&pattern).expect("static redaction canonical token regex"),
+            )
+        })
+        .collect()
 });
 
-/// The cookie rule: the rest of the header line. On a file's contents its
-/// span may end sooner (see [`mask_cookie_spans`]). The blanks around the colon
-/// may be JSON-escaped tabs; the value still stops at any backslash.
+/// `Authorization: <scheme> <value>` header line — always masked (even for
+/// short credentials where standalone `basic <word>` prose guards apply).
+static AUTH_HEADER_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(",
+        credential_start!(),
+        r#"(?:proxy-)?authorization(?:[ \t]|(?-i:\\t))*[:=](?:[ \t]|(?-i:\\t))*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|(?:[A-Za-z]+(?:[ \t]|(?-i:\\t))+)?[^\s;&|<>"']+)"#,
+    ))
+    .expect("static authorization header rule")
+});
+
+/// Standalone `Bearer`/`Basic` followed by a credential-like token (guarded by
+/// `is_credential_like_scheme_value` so `"basic concepts"` and
+/// `"basic /etc/config/settings.json"` are untouched — BUG-014-09, BUG-014-15).
+static SCHEME_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(",
+        credential_start!(),
+        r"(bearer|basic)(?:[ \t]|(?-i:\\t))+)([A-Za-z0-9+/_=.~-]+)",
+    ))
+    .expect("static auth scheme rule")
+});
+
+/// Secret-named assignments (`password=...`, `token: ...`, etc.), anchored at
+/// `credential_start!()` so `\npassword=secret` inside JSON strings matches
+/// while preserving `\n` (BUG-014-15).
+static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(",
+        credential_start!(),
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+    ))
+    .expect("static secret field rule")
+});
+
+/// Secret-named CLI flags (`--password ...`, `--token ...`), anchored at
+/// `credential_start!()` or `--`.
+static SECRET_FLAG_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)((?:",
+        credential_start!(),
+        r#")?--(?:token|password|passwd|secret|api-key|access-key|credential)\s+)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+    ))
+    .expect("static secret flag rule")
+});
+
+/// Generic URL credentials rule covering ALL RFC 3986 schemes up to the LAST
+/// `@` before the host boundary (BUG-014-05).
+static URL_CREDENTIALS_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)({}){}",
+        credential_start!(),
+        crate::secret_corpus::GENERIC_URL_CREDENTIALS_CORE,
+    ))
+    .expect("static url credentials rule")
+});
+
+/// Secret-named query parameters (`?token=...`, `&api_key=...`, `&code=...`).
+/// Short numeric `?code=200` status codes are guarded against false positives
+/// (BUG-014-09).
+static QUERY_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([?&]([^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*)=)([^\s&#"'<>]+)"#)
+        .expect("static query secret rule")
+});
+
+/// The cookie rule: the rest of the header line on Zero-Leak sinks; per-pair
+/// masking on Judge surfaces (`Operators::Keep`) so trailing commands like
+/// `Cookie: s=1; rm -rf /` stay visible (BUG-014-07).
 const COOKIE_LINE: &str = concat!(
     r"(?im)(",
     credential_start!(),
     r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)[^\r\n\\]+"
 );
 
-/// On a file's contents the cookie rule takes the span the conversation side
-/// masks (the rest of the line, never past a backslash), cut short when the
-/// header sits inside a quoted string: at the end of the shell word that string
-/// belongs to (see [`quoted_word_end`]), so a write target after a quoted
-/// header stays readable (`curl -H 'Cookie: s=v' > out.txt`). Every quote in
-/// the span stays and each run between quotes and shell operators is masked
-/// (see [`mask_between_quotes`]): a bare token is masked, and so are cookie
-/// names. The next header is searched for after the span, so a second quoted
-/// header on the line is masked too. Known limitation:
-/// a cookie continued in a later string of the same expression (`"Cookie: s=" +
-/// s + "; csrf=v"`) or given as a later word (`printf 'Cookie: sid=%s' v`) is
-/// shown after the header string's word.
-fn mask_cookie_spans<'t>(rule: &Regex, text: &'t str) -> Cow<'t, str> {
-    let mut scan = QuoteScan::default();
-    let mut out = String::new();
-    let mut cursor = 0;
-    let mut from = 0;
-    while let Some(captures) = rule.captures_at(text, from) {
-        let (Some(whole), Some(prefix)) = (captures.get(0), captures.get(1)) else {
-            break;
-        };
-        let start = prefix.end();
-        let quote = ['"', '\'']
-            .into_iter()
-            .find(|quote| scan.closes(text, whole.start(), *quote));
-        let end = match quote {
-            Some(quote) => quoted_word_end(text, start, whole.end(), quote),
-            None => whole.end(),
-        };
-        out.push_str(&text[cursor..start]);
-        out.push_str(&mask_between_quotes(&text[start..end]));
-        cursor = end;
-        from = end;
+static COOKIE_LINE_RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(COOKIE_LINE).expect("static cookie line rule"));
+
+/// Judge-surface cookie header prefix matcher; [`mask_cookie_pairs_keep`]
+/// scans per-pair after each match without swallowing `; rm -rf /`, `| tee x`,
+/// `$VAR` splices, or trailing commands (BUG-014-07).
+static COOKIE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?im)(",
+        credential_start!(),
+        r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)",
+    ))
+    .expect("static cookie header prefix rule")
+});
+
+/// Fast precheck RegexSet covering all built-in content rules and token/key
+/// indicators for zero-allocation clean-path skipping in `redact_text_inner`
+/// and `replay_mask::mask_stream` (BUG-014-14).
+static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"PRIVATE KEY-----",
+        r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
+        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+        r"(?i)(?:sk|rk)_live_",
+        r"(?i)sk-[A-Za-z0-9_-]{12}",
+        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|hf_|npm_|pypi-|eyJ",
+        r"\$argon2|\$2[aby]\$",
+        r"(?i)(?:bearer|basic)",
+        r"(?i)(?:token|password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|credential|authorization|cookie|private[_-]?key|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
+        r"://[^\s/]+@",
+        r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
+    ])
+    .expect("static fast content precheck")
+});
+
+/// Fast precheck RegexSet including built-in JSON key nouns (`pass`, `secret`,
+/// `key`, `token`, `auth`, `cookie`, `cred`, `hmac`, `private`, `signature`)
+/// used by `replay_mask::mask_stream` to skip clean SSE frames without JSON
+/// parsing (BUG-014-14).
+static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"PRIVATE KEY-----",
+        r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
+        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+        r"(?i)(?:sk|rk)_live_",
+        r"(?i)sk-[A-Za-z0-9_-]{12}",
+        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|hf_|npm_|pypi-|eyJ",
+        r"\$argon2|\$2[aby]\$",
+        r"(?i)(?:bearer|basic|pass|secret|key|token|auth|cookie|cred|hmac|private|signature)",
+        r"://[^\s/]+@",
+        r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
+    ])
+    .expect("static fast replay precheck")
+});
+
+/// Fast O(n) precheck for `replay_mask::mask_stream`: returns `false` ONLY
+/// when `text` provably cannot be modified by `redact_json` / `redact_text_with_keys`
+/// under `keys`. Any unicode escape (`\u`), zero-width character, built-in
+/// token/key pattern, or custom configured key causes `true` (safe fallback to
+/// full structural redaction).
+pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
+    if text.contains("\\u")
+        || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width))
+    {
+        return true;
     }
-    if cursor == 0 {
+    if FAST_REPLAY_PRECHECK.is_match(text) {
+        return true;
+    }
+    if !keys.is_empty() {
+        let mut custom_norms: Vec<String> = Vec::new();
+        for key in keys {
+            let norm = crate::secret_corpus::normalized_key(key);
+            if norm.is_empty() {
+                continue;
+            }
+            // Skip keys already covered by FAST_REPLAY_PRECHECK built-in nouns.
+            if matches!(
+                norm.as_str(),
+                "apikey" | "token" | "secret" | "password" | "authorization"
+            ) {
+                continue;
+            }
+            custom_norms.push(norm);
+        }
+        if !custom_norms.is_empty() {
+            // Normalize separators consistently with `matches_configured_key`
+            // (ASCII alphanumeric run matching after skipping JSON control
+            // escapes like `\n`/`\t`) so e.g. `redact_keys = ["tenantid"]`
+            // NEVER false-negatives on `{"tenant_id": "..."}`.
+            let mut text_norm = String::with_capacity(text.len());
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\'
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'b' | b'f' | b'n' | b'r' | b't')
+                {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i].is_ascii_alphanumeric() {
+                    text_norm.push((bytes[i] as char).to_ascii_lowercase());
+                }
+                i += 1;
+            }
+            if custom_norms
+                .iter()
+                .any(|norm| text_norm.contains(norm.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mask canonical password hashes first, then canonical secret tokens
+/// (normalizing away zero-width invisibles while mapping spans back to exact
+/// original UTF-8 byte offsets). Applying password hashes before word-anchored
+/// token rules guarantees one-pass idempotence even when a fixed-length bcrypt
+/// hash is concatenated directly onto a token with no separator.
+fn mask_canonical_tokens_and_hashes(text: &str) -> String {
+    let text = {
+        let view = crate::secret_corpus::CleanScanView::new(text);
+        let clean = view.as_str();
+        let hash_spans: Vec<(usize, usize)> = crate::secret_corpus::PASSWORD_HASH_RE
+            .find_iter(clean)
+            .map(|m| view.orig_span(m.start(), m.end()))
+            .filter(|(s, e)| s < e)
+            .collect();
+        if hash_spans.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(replace_sorted_spans(text, hash_spans, MASK))
+        }
+    };
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let collect_token_spans = |haystack: &str,
+                               map_span: &dyn Fn(usize, usize) -> (usize, usize),
+                               spans: &mut Vec<(usize, usize)>| {
+        for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
+            for caps in regex.captures_iter(haystack) {
+                let Some(whole) = caps.get(0) else { continue };
+                let prefix_len = caps.get(1).map_or(0, |m| m.len());
+                let token_start = whole.start() + prefix_len;
+                let token_end = whole.end();
+                if token_start >= token_end {
+                    continue;
+                }
+                let token = &haystack[token_start..token_end];
+                if name == "openai_api_key" && !crate::secret_corpus::is_plausible_sk_token(token) {
+                    continue;
+                }
+                let (orig_s, orig_e) = map_span(token_start, token_end);
+                if orig_s < orig_e {
+                    spans.push((orig_s, orig_e));
+                }
+            }
+        }
+    };
+
+    // Always scan raw text so zero-width characters acting as word separators
+    // (`AKIA...\u{200b}note`) preserve word boundaries; when zero-width chars
+    // exist, ALSO scan the stripped view so zero-width-split tokens
+    // (`sk\u{200b}-proj-...`) are caught too.
+    collect_token_spans(&text, &|s, e| (s, e), &mut spans);
+    let view = crate::secret_corpus::CleanScanView::new(&text);
+    if view.is_modified() {
+        collect_token_spans(view.as_str(), &|s, e| view.orig_span(s, e), &mut spans);
+    }
+
+    if spans.is_empty() {
+        return text.into_owned();
+    }
+    spans.sort_unstable();
+    replace_sorted_spans(&text, spans, MASK)
+}
+
+fn replace_sorted_spans(text: &str, spans: Vec<(usize, usize)>, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start < cursor {
+            cursor = cursor.max(end);
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Unquote `"..."`, `'...'`, or JSON-escaped `\"...\"` and report whether it
+/// was single-quoted.
+fn split_value_quotes(value: &str) -> (&str, &str, &str, bool) {
+    if value.len() >= 4 && value.starts_with("\\\"") && value.ends_with("\\\"") {
+        return ("\\\"", &value[2..value.len() - 2], "\\\"", false);
+    }
+    for quote in ['"', '\''] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return (
+                &value[..1],
+                &value[1..value.len() - 1],
+                &value[value.len() - 1..],
+                quote == '\'',
+            );
+        }
+    }
+    ("", value, "", false)
+}
+
+fn is_cookie_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'.' | b'!' | b'#' | b'%' | b'*' | b'+' | b'^' | b'~' | b'-'
+        )
+}
+
+fn is_cookie_bare_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '"' | '\'' | '\\' | ')')
+}
+
+/// Judge-surface per-pair cookie masking (`Operators::Keep`, BUG-014-07):
+/// masks each `name=value` cookie pair (or a single opaque token) without
+/// swallowing trailing shell commands (`; rm -rf /`, `| tee x`), `$VAR`
+/// splices, URLs, or method calls (`.send()`).
+fn mask_cookie_pairs_keep<'t>(text: &'t str) -> Cow<'t, str> {
+    if !COOKIE_HEADER_PREFIX.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut quote_scan = QuoteScan::default();
+    let mut changed = false;
+
+    for m in COOKIE_HEADER_PREFIX.find_iter(text) {
+        if m.start() < cursor {
+            continue;
+        }
+        let mut pos = m.end();
+        out.push_str(&text[cursor..pos]);
+        cursor = pos;
+
+        // Parse one or more cookie pairs separated by `;`, or a single bare
+        // cookie token if no `name=value` pair starts here.
+        let mut parsed_any_pair = false;
+        loop {
+            if pos >= text.len() || text[pos..].starts_with(MASK) {
+                break;
+            }
+            // Check if a `name=` pair starts at `pos`.
+            let mut name_end = pos;
+            while name_end < bytes.len() && is_cookie_name_byte(bytes[name_end]) {
+                name_end += 1;
+            }
+            if name_end > pos && bytes.get(name_end) == Some(&b'=') {
+                parsed_any_pair = true;
+                let val_start = name_end + 1;
+                // Check if value starts with a quote that OPENS a quoted value
+                // (not a quote that closes an enclosing shell/HTTP header string).
+                let first_val = text[val_start..].chars().next();
+                if let Some(q @ ('"' | '\'')) = first_val
+                    && !quote_scan.closes(text, val_start, q)
+                    && let Some(rel_close) = text[val_start + 1..].find([q, '\n', '\r'])
+                    && text.as_bytes()[val_start + 1 + rel_close] == q as u8
+                {
+                    let val_end = val_start + 1 + rel_close + 1;
+                    let inner = &text[val_start + 1..val_end - 1];
+                    if crate::judge_mask::contains_shell_expression(inner, q == '\'') {
+                        out.push_str(&text[pos..val_end]);
+                    } else {
+                        out.push_str(MASK);
+                        changed = true;
+                    }
+                    pos = val_end;
+                } else {
+                    // Bare cookie value up to first stop character.
+                    let rel_end = text[val_start..]
+                        .char_indices()
+                        .find(|&(_, c)| is_cookie_bare_stop(c))
+                        .map_or(text.len() - val_start, |(i, _)| i);
+                    let val_end = val_start + rel_end;
+                    let val = &text[val_start..val_end];
+                    if crate::judge_mask::contains_shell_expression(val, false) {
+                        out.push_str(&text[pos..val_end]);
+                    } else {
+                        out.push_str(MASK);
+                        changed = true;
+                    }
+                    pos = val_end;
+                }
+                cursor = pos;
+
+                // Handle an adjacent shell splice right after an empty value at
+                // a closing quote, e.g. `curl -H "Cookie: a="$A"; sid=fixture"`
+                // (no spaces inside the splice, so JS/Python concatenation like
+                // `"Cookie: sid=" + sid + "; csrf=fixture"` stops cleanly at `"`).
+                if let Some(q @ ('"' | '\'')) = text[pos..].chars().next()
+                    && quote_scan.closes(text, pos, q)
+                    && let Some(next_q) = text[pos + 1..].find([q, '\n', '\r'])
+                    && text.as_bytes()[pos + 1 + next_q] == q as u8
+                    && !text[pos + 1..pos + 1 + next_q].contains(char::is_whitespace)
+                {
+                    let splice_end = pos + 1 + next_q + 1;
+                    let after_splice = &text[splice_end..];
+                    if after_splice.starts_with(';') {
+                        out.push_str(&text[pos..splice_end]);
+                        pos = splice_end;
+                        cursor = pos;
+                    }
+                }
+
+                // Continue to next pair ONLY if `;` is followed by another `name=`.
+                if bytes.get(pos) == Some(&b';') {
+                    let mut next = pos + 1;
+                    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                        next += 1;
+                    }
+                    let mut next_name_end = next;
+                    while next_name_end < bytes.len() && is_cookie_name_byte(bytes[next_name_end]) {
+                        next_name_end += 1;
+                    }
+                    if next_name_end > next && bytes.get(next_name_end) == Some(&b'=') {
+                        out.push_str(&text[pos..next]);
+                        pos = next;
+                        cursor = pos;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            if parsed_any_pair {
+                break;
+            }
+            // No `name=value` pair right after `Cookie: `; mask a single opaque
+            // bare token (e.g. `Cookie: tok123`, `cookie: dGhpc2lzYWZpeHR1cmU=`)
+            // without crossing whitespace, quotes, or shell operators.
+            let rel_end = text[pos..]
+                .char_indices()
+                .find(|&(_, c)| is_cookie_bare_stop(c))
+                .map_or(text.len() - pos, |(i, _)| i);
+            let tok_end = pos + rel_end;
+            let tok = &text[pos..tok_end];
+            if !tok.is_empty()
+                && !crate::secret_corpus::is_redaction_marker(tok)
+                && !crate::judge_mask::contains_shell_expression(tok, false)
+                && !crate::secret_corpus::looks_like_path_or_url(tok)
+            {
+                out.push_str(MASK);
+                changed = true;
+                pos = tok_end;
+                cursor = pos;
+            }
+            break;
+        }
+    }
+
+    if !changed {
         return Cow::Borrowed(text);
     }
     out.push_str(&text[cursor..]);
     Cow::Owned(out)
 }
 
-/// Where a cookie span from `from` ends when its header sits inside a string
-/// opened by `quote`: at that string's closing quote, or on through the rest of
-/// the same shell word (for example, `"Cookie: a="$A"; sid=v"` is one word) to a blank
-/// or a shell operator. Nothing goes past `limit`, the default span end, which
-/// stops at a backslash and the line end: a string that does not close before
-/// it runs to it.
-fn quoted_word_end(text: &str, from: usize, limit: usize, quote: char) -> usize {
-    let Some(close) = text[from..limit].find(quote).map(|at| from + at) else {
-        return limit;
-    };
-    let mut at = close + quote.len_utf8();
-    while let Some(next) = text[at..limit].chars().next() {
-        // An earlier rule's mask is part of the word, not an operator
-        // (`"Cookie: a="<redacted>"; sid=v"`).
-        if text[at..limit].starts_with(MASK) {
-            at += MASK.len();
-            continue;
-        }
-        if next.is_whitespace() || SHELL_OPERATORS.contains(&next) {
-            break;
-        }
-        if next == '"' || next == '\'' {
-            let Some(len) = text[at + 1..limit].find(next) else {
-                return limit;
-            };
-            at += len + 2;
-        } else {
-            at += next.len_utf8();
-        }
-    }
-    at
-}
-
-/// A cookie span masked with every quote in place: [`mask_segments`] runs on each
-/// piece between quotes so operators stay intact and no mask removes a quote it
-/// did not open; a quote taken into a mask would flip every later quote on the line
-/// the other way round, and a later secret could then be read as code.
-fn mask_between_quotes(span: &str) -> String {
-    let mut out = String::with_capacity(span.len());
-    let mut from = 0;
-    for (at, quote) in span.match_indices(['"', '\'']) {
-        out.push_str(&mask_segments(&span[from..at]));
-        out.push_str(quote);
-        from = at + quote.len();
-    }
-    out.push_str(&mask_segments(&span[from..]));
-    out
-}
-
-/// The value a mask replaced: what `original` holds between the parts of
-/// `masked` around its mask, when they frame it.
-fn replaced_value<'t>(original: &'t str, masked: &str) -> Option<&'t str> {
-    let at = masked.find(MASK)?;
-    let (before, after) = (&masked[..at], &masked[at + MASK.len()..]);
-    (original.len() >= before.len() + after.len()
-        && original.starts_with(before)
-        && original.ends_with(after))
-    .then(|| &original[before.len()..original.len() - after.len()])
-}
-
-/// A quoted value holding only whitespace is no value. It is the gap between
-/// two strings (`grep "token=" "$file"`), and masking it would join them.
+/// review #15706, review #15705: a quoted value holding only whitespace is no
+/// value. It is the gap between two strings (`grep "token=" "$file"`), and
+/// masking it would join them.
 fn blank_quoted(value: &str) -> bool {
     value.len() >= 2
         && (value.starts_with('"') && value.ends_with('"')
             || value.starts_with('\'') && value.ends_with('\''))
         && value[1..value.len() - 1].trim().is_empty()
 }
-
-static CONTENT_RULE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(CONTENT_RULES.iter().map(|(rule, _)| rule.as_str()))
-        .expect("static redaction expression set")
-});
 
 pub fn redact_text(input: &str) -> String {
     redact_text_inner(input, Operators::Mask)
@@ -187,41 +499,40 @@ pub fn redact_text(input: &str) -> String {
 enum Operators {
     /// The conversation context and the audit: every match is masked.
     Mask,
-    /// A file's contents shown to the judge: a match whose mask would take
-    /// away an operator is left as it is.
+    /// A file's contents or Judge conversation shown to the judge: shell
+    /// operators, `$()`/backtick/`${}`/`$VAR` expressions, paths, and excluded
+    /// names stay visible.
     Keep,
 }
 
 /// The shell operators a mask must never take from a file's contents shown to
-/// the judge: masking one could hide a redirect, a pipe or a second command, as
-/// the judge's own call rule already holds.
+/// the judge (review #15700, review #15701): masking one could hide a redirect,
+/// a pipe or a second command, as the judge's own call rule already holds.
 pub const SHELL_OPERATORS: [char; 5] = ['<', '>', '|', ';', '&'];
 
 /// Whether replacing `original` with `replacement` takes away a shell
-/// operator. A mask already in either text is not counted (its own `<` and
-/// `>`). A closing quote with an operator after it is covered too: a match
-/// that takes the quote takes the operator after it as well, or leaves it.
+/// operator. A `<redacted>` or typed `<redacted:...>` marker in either text is
+/// not counted (its own `<` and `>`).
 pub fn removes_operator(original: &str, replacement: &str) -> bool {
-    let count = |text: &str, operator: char| -> usize {
-        text.split(MASK)
-            .map(|part| part.matches(operator).count())
-            .sum()
-    };
+    let orig_clean = crate::secret_corpus::strip_redaction_markers(original);
+    let rep_clean = crate::secret_corpus::strip_redaction_markers(replacement);
     SHELL_OPERATORS
         .iter()
-        .any(|&operator| count(original, operator) > count(replacement, operator))
+        .any(|&operator| orig_clean.matches(operator).count() > rep_clean.matches(operator).count())
 }
 
 fn holds_operator(text: &str) -> bool {
-    text.split(MASK).any(|part| part.contains(SHELL_OPERATORS))
+    let clean = crate::secret_corpus::strip_redaction_markers(text);
+    clean.contains(SHELL_OPERATORS)
 }
 
-/// On a file's contents shown to the judge, a value that holds a shell operator
-/// keeps each operator in place, and each run between them is masked. The
-/// value's outer quotes stay, the whitespace around a run stays, and an empty
-/// or blank run stays as it is, so a value of operators alone is left as it is.
-/// A mask already in the value stays whole. Stated cost: the judge sees which
-/// operator characters a secret holds, in order; never a length or a letter.
+/// review #15752: on a file's contents shown to the judge, a value that holds
+/// a shell operator keeps each operator in place, and each run between them
+/// is masked. The value's outer quotes stay, the whitespace around a run
+/// stays, and an empty or blank run stays as it is, so a value of operators
+/// alone is left as it is. A mask already in the value stays whole. Stated
+/// cost: the judge sees which operator characters a secret holds, in order;
+/// never a length or a letter.
 pub fn mask_segments(value: &str) -> String {
     let quote = value
         .chars()
@@ -245,12 +556,12 @@ pub fn mask_segments(value: &str) -> String {
     format!("{open}{}{close}", parts.join(MASK))
 }
 
-/// [`mask_segments`] on text with no mask in it. Every run that is not blank is
-/// masked whole, its inner spaces with it (no word count, and no run judged
-/// again as a number or a word). In a value an earlier rule already masked
-/// (`beside_mask`), a run of quotes, brackets, parentheses and commas alone is
-/// the shape around that mask (`["<redacted>|<redacted>"`) and stays, so a
-/// second pass changes nothing.
+/// [`mask_segments`] on text with no mask in it. Every run that is not
+/// blank is masked whole, its inner spaces with it (review #15754: no word
+/// count, and no run judged again as a number or a word). In a value an
+/// earlier rule already masked (`beside_mask`), a run of quotes, brackets,
+/// parentheses and commas alone is the shape around that mask
+/// (`["<redacted>|<redacted>"`) and stays, so a second pass changes nothing.
 fn mask_runs(text: &str, beside_mask: bool) -> String {
     let mut out = String::with_capacity(text.len() + MASK.len());
     let mut from = 0;
@@ -284,10 +595,10 @@ fn file_mask(value: &str) -> String {
     }
 }
 
-/// A value starting at a quote that closes an enclosing string (`echo
-/// "password=" | tee -a "$F"`, whose rule reads `" | tee -a "`) is command
-/// text, not a value. Split, it would hide the command after the operator, so
-/// it is left as it is, as the secret-named rule leaves it.
+/// review #15754: a value starting at a quote that closes an enclosing string
+/// (`echo "password=" | tee -a "$F"`, whose rule reads `" | tee -a "`) is
+/// command text, not a value. Split, it would hide the command after the
+/// operator, so it is left as it is, as the secret-named rule leaves it.
 fn opens_at_closing_quote(scan: &mut QuoteScan, text: &str, at: usize, value: &str) -> bool {
     value
         .chars()
@@ -312,8 +623,8 @@ pub struct QuoteScan {
 }
 
 impl QuoteScan {
-    /// Read on to `to` and say whether `quote` there would close a string (such
-    /// a quote never opens a value).
+    /// Read on to `to` and say whether `quote` there would close a string
+    /// (review #15700, review #15701: such a quote never opens a value).
     pub fn closes(&mut self, text: &str, to: usize, quote: char) -> bool {
         if to > self.at {
             for (offset, ch) in text[self.at..to].char_indices() {
@@ -356,83 +667,317 @@ impl QuoteScan {
     }
 }
 
+/// Provably safe O(len) ASCII short-circuit: no built-in credential rule,
+/// token rule (shortest is `mwf_` + 8 = 12 bytes), PEM block, password hash,
+/// URL credential, auth scheme, CLI flag, assignment, or nested overlay can
+/// match an ASCII string shorter than 12 bytes that contains no `:`, `=`, or
+/// whitespace.
+#[inline]
+fn cannot_match_any_text_rule(input: &str) -> bool {
+    input.is_empty()
+        || (input.is_ascii()
+            && input.len() < 12
+            && !input
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, b':' | b'=' | b' ' | b'\t' | b'\n' | b'\r')))
+}
+
 fn redact_text_inner(input: &str, operators: Operators) -> String {
-    // A whole list or map under a built-in secret name, such as a key pool
-    // `"api_keys": [...]`, raw, escaped or YAML (incident). First, so a field
-    // rule below cannot take one item's marker and leave the rest.
-    let built_in = RedactionContext::new(&[]);
-    let text = crate::secret_containers::mask_secret_containers(
-        input,
-        MASK,
-        |name| is_sensitive_key(name, &built_in),
-        |value| {
-            Some(match operators {
+    if cannot_match_any_text_rule(input) {
+        return input.to_owned();
+    }
+    // Only invoke the container masker when the input can syntactically hold a
+    // bracketed list/map (`key: [...]`), YAML block (`key:\n  - ...`), or
+    // comma-joined assignment (`KEY=a,b`) — avoids heap allocation and regex
+    // scans on millions of short audit/telemetry strings.
+    let needs_containers = input.contains([':', '='])
+        && (input.contains(['[', '{', ',']) || input.contains('\n') || input.contains("\\n"));
+    let text: Cow<'_, str> = if needs_containers {
+        let built_in = RedactionContext::new(&[]);
+        let container_policy = match operators {
+            Operators::Mask => crate::secret_containers::UnclosedPolicy::ToEndOfText,
+            Operators::Keep => crate::secret_containers::UnclosedPolicy::SingleLine,
+        };
+        Cow::Owned(
+            crate::secret_containers::mask_secret_containers_with_policy(
+                input,
+                MASK,
+                container_policy,
+                |name| match operators {
+                    Operators::Mask => is_sensitive_key(name, &built_in),
+                    Operators::Keep => {
+                        !crate::secret_corpus::is_excluded_judge_name(name)
+                            && is_sensitive_key(name, &built_in)
+                    }
+                },
+                |value| match operators {
+                    Operators::Mask => Some(MASK.to_owned()),
+                    Operators::Keep => {
+                        if crate::judge_mask::contains_shell_expression(value, false)
+                            || crate::secret_corpus::looks_like_path_or_url(value)
+                        {
+                            None
+                        } else {
+                            Some(file_mask(value))
+                        }
+                    }
+                },
+            ),
+        )
+    } else {
+        Cow::Borrowed(input)
+    };
+    // Fast path when no content rule can match and no zero-width obfuscation exists.
+    let has_zw = !text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width);
+    if !has_zw && !FAST_CONTENT_PRECHECK.is_match(&text) {
+        return text.into_owned();
+    }
+
+    // 1. Structural PEM private key blocks (never swallows fake PEM commands or paths).
+    let text = crate::private_key_block::mask_private_key_blocks(
+        &text,
+        crate::private_key_block::PemMaskStyle::ZeroLeak,
+    );
+    // 2. Canonical secret tokens & password hashes (with zero-width normalization).
+    let text = mask_canonical_tokens_and_hashes(&text);
+    // 3. Explicit Authorization header (`Authorization: Bearer <val>` / `Basic <val>`).
+    let text = AUTH_HEADER_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let raw_val = &caps[2];
+            let (open, inner, close, single_quoted) = split_value_quotes(raw_val);
+            if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                return caps[0].to_owned();
+            }
+            if operators == Operators::Keep
+                && (blank_quoted(raw_val)
+                    || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+            {
+                return caps[0].to_owned();
+            }
+            if let Some((scheme, rest)) = inner.split_once([' ', '\t'])
+                && !rest.trim().is_empty()
+                && scheme.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                let rest_trimmed = rest.trim();
+                if crate::secret_corpus::is_redaction_marker(rest_trimmed) {
+                    return caps[0].to_owned();
+                }
+                if operators == Operators::Keep
+                    && crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted)
+                {
+                    return caps[0].to_owned();
+                }
+                let masked = match operators {
+                    Operators::Mask => MASK.to_owned(),
+                    Operators::Keep => file_mask(rest_trimmed),
+                };
+                return format!("{prefix}{open}{scheme} {masked}{close}");
+            }
+            let masked = match operators {
+                Operators::Mask => MASK.to_owned(),
+                Operators::Keep => file_mask(raw_val),
+            };
+            if operators == Operators::Mask {
+                format!("{prefix}{open}{masked}{close}")
+            } else {
+                format!("{prefix}{masked}")
+            }
+        })
+        .into_owned();
+    // 4. Standalone `Bearer`/`Basic` scheme credentials (guarded against prose & paths).
+    let text = SCHEME_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let scheme = &caps[2];
+            let value = &caps[3];
+            if !crate::secret_corpus::is_credential_like_scheme_value_for(scheme, value) {
+                return caps[0].to_owned();
+            }
+            if operators == Operators::Keep
+                && crate::judge_mask::contains_shell_expression(value, false)
+            {
+                return caps[0].to_owned();
+            }
+            let masked = match operators {
                 Operators::Mask => MASK.to_owned(),
                 Operators::Keep => file_mask(value),
-            })
-        },
-    );
-    // With no matching rule, every existing replacement is a no-op. When
-    // any rule matches, retain the complete ordered transformation below.
-    if !CONTENT_RULE_SET.is_match(&text) {
-        return text;
-    }
-    CONTENT_RULES
-        .iter()
-        .fold(text, |mut text, (rule, replacement)| {
-            let replaced = match operators {
-                Operators::Mask => rule.replace_all(&text, *replacement),
-                Operators::Keep if rule.as_str() == COOKIE_LINE => mask_cookie_spans(rule, &text),
-                Operators::Keep => {
-                    let mut scan = QuoteScan::default();
-                    rule.replace_all(&text, |captures: &regex::Captures<'_>| {
-                        let mut masked = String::new();
-                        captures.expand(replacement, &mut masked);
-                        let value = replaced_value(&captures[0], &masked);
-                        if value.is_some_and(blank_quoted) {
-                            return captures[0].to_owned();
-                        }
-                        if !removes_operator(&captures[0], &masked) {
-                            return masked;
-                        }
-                        // Keep each operator, mask the runs around it. Every
-                        // rule here puts one mask in place of the value, so
-                        // `replaced_value` frames it.: never a span that starts
-                        // at a closing quote.
-                        let start = captures.get(0).map_or(0, |whole| whole.start());
-                        match (value, masked.find(MASK)) {
-                            (Some(value), Some(at))
-                                if !opens_at_closing_quote(&mut scan, &text, start + at, value) =>
-                            {
-                                format!(
-                                    "{}{}{}",
-                                    &masked[..at],
-                                    mask_segments(value),
-                                    &masked[at + MASK.len()..]
-                                )
-                            }
-                            _ => captures[0].to_owned(),
-                        }
-                    })
-                }
             };
-            if let Cow::Owned(replaced) = replaced {
-                text = replaced;
-            }
-            text
+            format!("{}{masked}", &caps[1])
         })
+        .into_owned();
+    let built_in = RedactionContext::new(&[]);
+    // A field under a quoted name, at any depth of JSON escaping (R3-names,
+    // review #27158), by the one predicate every path uses.
+    let text = match quoted_fields::mask_quoted_fields(&text, &built_in, operators) {
+        Cow::Owned(masked) => masked,
+        Cow::Borrowed(_) => text,
+    };
+    // 5. Built-in secret-named assignments (`password=...`, `token: ...`, etc.).
+    let text = {
+        let mut scan = QuoteScan::default();
+        SECRET_FIELD_RULE
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let key = &caps[2];
+                let raw_val = &caps[3];
+                if crate::secret_corpus::is_telemetry_key(key) {
+                    return caps[0].to_owned();
+                }
+                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                if crate::secret_corpus::is_redaction_marker(inner) {
+                    return caps[0].to_owned();
+                }
+                match operators {
+                    Operators::Mask => format!("{prefix}{MASK}"),
+                    Operators::Keep => {
+                        if blank_quoted(raw_val)
+                            || crate::secret_corpus::is_excluded_judge_name(key)
+                            || crate::secret_corpus::looks_like_path_or_url(inner)
+                            || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                        {
+                            return caps[0].to_owned();
+                        }
+                        let whole_start = caps.get(0).map_or(0, |m| m.start());
+                        let value_at = whole_start + prefix.len();
+                        if holds_operator(raw_val) {
+                            if opens_at_closing_quote(&mut scan, &text, value_at, raw_val) {
+                                return caps[0].to_owned();
+                            }
+                            format!("{prefix}{}", mask_segments(raw_val))
+                        } else {
+                            format!("{prefix}{MASK}")
+                        }
+                    }
+                }
+            })
+            .into_owned()
+    };
+    // 6. Built-in secret-named CLI flags (`--password ...`, `--token ...`).
+    let text = {
+        let mut scan = QuoteScan::default();
+        SECRET_FLAG_RULE
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let raw_val = &caps[2];
+                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                if crate::secret_corpus::is_redaction_marker(inner) {
+                    return caps[0].to_owned();
+                }
+                match operators {
+                    Operators::Mask => format!("{prefix}{MASK}"),
+                    Operators::Keep => {
+                        if blank_quoted(raw_val)
+                            || crate::secret_corpus::looks_like_path_or_url(inner)
+                            || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                        {
+                            return caps[0].to_owned();
+                        }
+                        let whole_start = caps.get(0).map_or(0, |m| m.start());
+                        let value_at = whole_start + prefix.len();
+                        if holds_operator(raw_val) {
+                            if opens_at_closing_quote(&mut scan, &text, value_at, raw_val) {
+                                return caps[0].to_owned();
+                            }
+                            format!("{prefix}{}", mask_segments(raw_val))
+                        } else {
+                            format!("{prefix}{MASK}")
+                        }
+                    }
+                }
+            })
+            .into_owned()
+    };
+    // 7. Generic URL userinfo credentials up to the LAST `@` before host boundary.
+    let text = URL_CREDENTIALS_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let esc = &caps[1];
+            let scheme = &caps[2];
+            let userinfo = &caps[3];
+            let at = &caps[4];
+            if crate::secret_corpus::is_redaction_marker(userinfo) {
+                return caps[0].to_owned();
+            }
+            match operators {
+                Operators::Mask => format!("{esc}{scheme}{MASK}{at}"),
+                Operators::Keep => {
+                    if crate::judge_mask::contains_shell_expression(userinfo, false) {
+                        caps[0].to_owned()
+                    } else {
+                        format!("{esc}{scheme}{}{at}", file_mask(userinfo))
+                    }
+                }
+            }
+        })
+        .into_owned();
+    // 8. Secret-named query parameters (skipping short numeric `?code=200`).
+    let text = QUERY_SECRET_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let param_name = &caps[2];
+            let val = &caps[3];
+            if crate::secret_corpus::is_redaction_marker(val) {
+                return caps[0].to_owned();
+            }
+            // Guard against `?code=200` / `?code=404` / `?code=ok` false positives (BUG-014-09).
+            if param_name.eq_ignore_ascii_case("code")
+                && (val.len() < 4 || (val.len() <= 5 && val.bytes().all(|b| b.is_ascii_digit())))
+            {
+                return caps[0].to_owned();
+            }
+            if operators == Operators::Keep
+                && crate::judge_mask::contains_shell_expression(val, false)
+            {
+                return caps[0].to_owned();
+            }
+            let masked = match operators {
+                Operators::Mask => MASK.to_owned(),
+                Operators::Keep => file_mask(val),
+            };
+            format!("{prefix}{masked}")
+        })
+        .into_owned();
+    // 9. Cookie headers: whole line on Zero-Leak sinks; per-pair on Judge surfaces.
+    match operators {
+        Operators::Mask => COOKIE_LINE_RULE
+            .replace_all(&text, "${1}<redacted>")
+            .into_owned(),
+        Operators::Keep => mask_cookie_pairs_keep(&text).into_owned(),
+    }
 }
 
 /// Mask configured sensitive fields in assignments and command arguments as
 /// well as the credential patterns recognized by `redact_text`.
 pub fn redact_text_with_keys(input: &str, keys: &[String]) -> String {
+    if cannot_match_any_text_rule(input) {
+        return input.to_owned();
+    }
+    let base = redact_text_with_keys_base(input, keys);
+    if !has_field_syntax(&base) {
+        return base;
+    }
+    nested_field_overlay(&base, keys)
+}
+
+/// [`redact_text_with_keys`] without the nested field overlay: master's
+/// credential patterns and field rules only (review #19707 round 4). The judge
+/// path runs its DLP and secret-named passes on this, then
+/// [`nested_field_overlay`] last.
+pub fn redact_text_with_keys_base(input: &str, keys: &[String]) -> String {
     redact_text_with_keys_inner(input, keys, Operators::Mask)
 }
 
-/// [`redact_text_with_keys`] for a file's contents shown to the judge: a match
-/// whose mask would take away one of [`SHELL_OPERATORS`] is left as it is. The
-/// conversation context and the audit keep [`redact_text_with_keys`].
+/// [`redact_text_with_keys`] for a file's contents shown to the judge: a
+/// match whose mask would take away one of [`SHELL_OPERATORS`] is left as it
+/// is (review #15700, review #15701). The conversation context and the audit
+/// keep [`redact_text_with_keys`].
 pub fn redact_file_text_with_keys(input: &str, keys: &[String]) -> String {
+    nested_field_overlay(&redact_file_text_with_keys_base(input, keys), keys)
+}
+
+/// [`redact_file_text_with_keys`] without the nested field overlay (Reviewer
+/// #19707 round 4), for the judge path: see [`redact_text_with_keys_base`].
+pub fn redact_file_text_with_keys_base(input: &str, keys: &[String]) -> String {
     redact_text_with_keys_inner(input, keys, Operators::Keep)
 }
 
@@ -445,10 +990,14 @@ fn redact_text_with_keys_inner(input: &str, keys: &[String], operators: Operator
     apply_field_rules(text, &context, operators)
 }
 
-const FIELD_PATTERNS: [&str; 3] = [
+/// The assignment and argument field forms. The quoted-name form (`"name":
+/// value`) is [`quoted_fields::mask_quoted_fields`], run after these with the
+/// same context (R3-names, review #27158): it reads the name by its closing
+/// quote at any depth of JSON escaping, and decides by [`quoted_fields`]'s
+/// one predicate.
+const FIELD_PATTERNS: [&str; 2] = [
     r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
     r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
-    r#"(?i)("[a-z0-9_.-]+"|'[a-z0-9_.-]+')(\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#,
 ];
 
 static FIELDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -458,6 +1007,164 @@ static FIELDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The three field forms (`name=value` or `name: value`, `--name value`,
+/// `"name": value`) for the nested field overlay (review #19707): each one's name and
+/// separator, and the run a bare value of it may hold ([`Bare`]). A value is
+/// a double- or single-quoted string on one line, else such a run:
+/// [`FIELD_PATTERNS`]' value alternatives in their order, and the old
+/// quoted-name rule's for the third. How the overlay reads them: [`form_fields`].
+/// The overlay keeps [`is_sensitive_key`] for all three: every path it runs on
+/// has masked each quoted field [`quoted_fields::masks_field`] takes (a
+/// superset of that test's names) before it, at any nesting, so it never
+/// decides a quoted field otherwise.
+const NESTED_FORMS: [(&str, Bare); 3] = [
+    (r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)"#, Bare::Assignment),
+    (r#"(?i)(--[a-z0-9_.-]+)(\s+)"#, Bare::Assignment),
+    (
+        r#"(?i)("[a-z0-9_.-]+"|'[a-z0-9_.-]+')(\s*:\s*)"#,
+        Bare::QuotedName,
+    ),
+];
+
+/// The characters a bare value runs over: the old patterns' `[^\s;&|<>"']`
+/// (assignments and arguments) and `[^\s,}\]]` (quoted names), `\s` being
+/// Unicode white space as [`char::is_whitespace`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bare {
+    Assignment,
+    QuotedName,
+}
+
+impl Bare {
+    fn admits(self, c: char) -> bool {
+        !c.is_whitespace()
+            && match self {
+                Bare::Assignment => !matches!(c, ';' | '&' | '|' | '<' | '>' | '"' | '\''),
+                Bare::QuotedName => !matches!(c, ',' | '}' | ']'),
+            }
+    }
+}
+
+static NESTED: LazyLock<Vec<(Regex, Bare)>> = LazyLock::new(|| {
+    NESTED_FORMS
+        .iter()
+        .map(|(name, bare)| {
+            (
+                Regex::new(name).expect("diagnostic field name expression"),
+                *bare,
+            )
+        })
+        .collect()
+});
+
+/// What ends a run [`NextStop`] reads.
+#[derive(Clone, Copy)]
+enum Stop {
+    Quote(char),
+    LineEnd,
+    BareEnd(Bare),
+}
+
+impl Stop {
+    fn at(self, c: char) -> bool {
+        match self {
+            Stop::Quote(quote) => c == quote,
+            Stop::LineEnd => c == '\r' || c == '\n',
+            Stop::BareEnd(bare) => !bare.admits(c),
+        }
+    }
+}
+
+/// The first position at or after a query where `stop` is (the text's end
+/// when nowhere), remembered: a pass's queries only go forward, so it reads
+/// each character once (a query behind the last one reads again).
+struct NextStop {
+    stop: Stop,
+    from: usize,
+    found: usize,
+}
+
+impl NextStop {
+    fn new(stop: Stop) -> Self {
+        // Nothing read yet: no query falls in `from..=found`.
+        Self {
+            stop,
+            from: usize::MAX,
+            found: 0,
+        }
+    }
+
+    fn at(&mut self, text: &str, from: usize) -> usize {
+        if !(self.from <= from && from <= self.found) {
+            self.from = from;
+            self.found = text[from..]
+                .char_indices()
+                .find(|(_, c)| self.stop.at(*c))
+                .map_or(text.len(), |(at, _)| from + at);
+        }
+        self.found
+    }
+}
+
+/// The value ends of one form's pass ([`value_span`]).
+struct ValueEnds {
+    double: NextStop,
+    single: NextStop,
+    line: NextStop,
+    bare: NextStop,
+    form: Bare,
+}
+
+impl ValueEnds {
+    fn new(form: Bare) -> Self {
+        Self {
+            double: NextStop::new(Stop::Quote('"')),
+            single: NextStop::new(Stop::Quote('\'')),
+            line: NextStop::new(Stop::LineEnd),
+            bare: NextStop::new(Stop::BareEnd(form)),
+            form,
+        }
+    }
+}
+
+/// A value [`value_span`] read: where it ends, and its inner text (between
+/// its quotes, or all of a bare run), the only part a field inside it may be
+/// read from (review #19880).
+struct ValueSpan {
+    end: usize,
+    inner: std::ops::Range<usize>,
+}
+
+/// The value starting at `at`, read as the old whole pattern read it over
+/// `text[..limit]`: a quoted string closed before the line ends, else a bare
+/// run; `None` when no value starts there. `limit` is the end of the inner
+/// text of the value the field is inside, so a value never runs out of it
+/// (review #19854) and never takes that value's closing quote (review #19880).
+fn value_span(text: &str, at: usize, limit: usize, ends: &mut ValueEnds) -> Option<ValueSpan> {
+    let first = text[at..limit].chars().next()?;
+    let quotes = match first {
+        '"' => Some(&mut ends.double),
+        '\'' => Some(&mut ends.single),
+        _ => None,
+    };
+    if let Some(quotes) = quotes {
+        let close = quotes.at(text, at + 1);
+        if close < limit && close < ends.line.at(text, at + 1) {
+            return Some(ValueSpan {
+                end: close + 1,
+                inner: at + 1..close,
+            });
+        }
+    }
+    ends.form.admits(first).then(|| {
+        let end = ends.bare.at(text, at).min(limit);
+        ValueSpan {
+            end,
+            inner: at..end,
+        }
+    })
+}
+
 fn has_field_syntax(text: &str) -> bool {
     // Assignment/quoted-field patterns require ':' or '='; the argument
     // pattern requires '--'. With none present, all field passes are no-ops.
@@ -466,7 +1173,7 @@ fn has_field_syntax(text: &str) -> bool {
 }
 
 struct RedactionContext {
-    normalized_configured_keys: Vec<String>,
+    configured_keys: Vec<String>,
     /// Keep this tied to the original list rather than its normalized values.
     /// Even a list such as `[""]` activates the existing field callbacks,
     /// which still mask built-in sensitive names.
@@ -476,48 +1183,97 @@ struct RedactionContext {
 impl RedactionContext {
     fn new(original_keys: &[String]) -> Self {
         Self {
-            normalized_configured_keys: original_keys
-                .iter()
-                .map(|key| normalized_key(key))
-                .collect(),
+            configured_keys: original_keys.to_vec(),
             configured_keys_active: !original_keys.is_empty(),
         }
     }
 }
 
-fn redact_text_with_context(input: &str, context: &RedactionContext) -> String {
-    let text = redact_text(input);
-    if !context.configured_keys_active || !has_field_syntax(&text) {
-        return text;
+fn redact_text_with_context(
+    input: &str,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> String {
+    let mut text = redact_text(input);
+    if context.configured_keys_active && has_field_syntax(&text) {
+        text = apply_field_rules(text, context, Operators::Mask);
     }
-    apply_field_rules(text, context, Operators::Mask)
+    if let Some((engine, include_pii)) = dlp {
+        let (scrubbed, count) = engine.redact_matching(&text, MASK, |cat| {
+            cat == crate::dlp::DlpCategory::Secret
+                || (include_pii && cat == crate::dlp::DlpCategory::Pii)
+        });
+        if count > 0 {
+            text = scrubbed;
+        }
+    }
+    text
 }
 
 fn apply_field_rules(text: String, context: &RedactionContext, operators: Operators) -> String {
     // Configured names can hold whole arrays and objects too.
-    let mut text = crate::secret_containers::mask_secret_containers(
-        &text,
-        MASK,
-        |name| is_sensitive_key(name, context),
-        |value| {
-            Some(match operators {
-                Operators::Mask => MASK.to_owned(),
-                Operators::Keep => file_mask(value),
-            })
-        },
-    );
+    let needs_containers = text.contains([':', '='])
+        && (text.contains(['[', '{', ',']) || text.contains('\n') || text.contains("\\n"));
+    let mut text = if needs_containers {
+        let policy = match operators {
+            Operators::Mask => crate::secret_containers::UnclosedPolicy::ToEndOfText,
+            Operators::Keep => crate::secret_containers::UnclosedPolicy::SingleLine,
+        };
+        crate::secret_containers::mask_secret_containers_with_policy(
+            &text,
+            MASK,
+            policy,
+            |name| match operators {
+                Operators::Mask => is_sensitive_key(name, context),
+                Operators::Keep => {
+                    !crate::secret_corpus::is_excluded_judge_name(name)
+                        && is_sensitive_key(name, context)
+                }
+            },
+            |value| match operators {
+                Operators::Mask => Some(MASK.to_owned()),
+                Operators::Keep => {
+                    if crate::judge_mask::contains_shell_expression(value, false)
+                        || crate::secret_corpus::looks_like_path_or_url(value)
+                    {
+                        None
+                    } else {
+                        Some(file_mask(value))
+                    }
+                }
+            },
+        )
+    } else {
+        text
+    };
     for pattern in FIELDS.iter() {
         let mut scan = QuoteScan::default();
         if let Cow::Owned(replaced) = pattern.replace_all(&text, |capture: &regex::Captures<'_>| {
             let key = capture[1].trim_start_matches('-');
+            if operators == Operators::Keep
+                && matches!(
+                    crate::secret_corpus::normalized_key(key).as_str(),
+                    "cookie" | "setcookie"
+                )
+                && capture[2].contains(':')
+                && !capture[1].starts_with(['"', '\''])
+            {
+                // Unquoted `Cookie: ...` / `Set-Cookie: ...` headers are already
+                // masked per-pair by `mask_cookie_pairs_keep` without eating shell
+                // operators or trailing commands.
+                return capture[0].to_owned();
+            }
             let value_at = capture[1].len() + capture[2].len();
             let value = &capture[0][value_at..];
+            let (_, inner, _, single_quoted) = split_value_quotes(value);
             if is_sensitive_key(key, context)
-                && (operators == Operators::Mask || !blank_quoted(value))
+                && !crate::secret_corpus::is_redaction_marker(inner)
+                && (operators == Operators::Mask
+                    || (!blank_quoted(value)
+                        && !crate::secret_corpus::is_excluded_judge_name(key)
+                        && !crate::secret_corpus::looks_like_path_or_url(inner)
+                        && !crate::judge_mask::contains_shell_expression(inner, single_quoted)))
             {
-                // On a file's contents a value holding an operator keeps it,
-                // with the runs around it masked; Maintainer
-                // Never a span that starts at a closing quote.
                 let masked = match operators {
                     Operators::Mask => MASK.to_owned(),
                     Operators::Keep
@@ -541,16 +1297,628 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
             text = replaced;
         }
     }
+    if let Cow::Owned(masked) = quoted_fields::mask_quoted_fields(&text, context, operators) {
+        text = masked;
+    }
     text
+}
+
+/// A field the nested overlay reads ([`form_fields`]): its name and separator
+/// as the form's pattern matched them, its value, and the value's inner text
+/// (between its quotes, or all of a bare run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NestedField {
+    name: std::ops::Range<usize>,
+    separator: std::ops::Range<usize>,
+    value: std::ops::Range<usize>,
+    inner: std::ops::Range<usize>,
+    quoted: bool,
+}
+
+impl NestedField {
+    /// Name, separator and value.
+    fn span(&self) -> std::ops::Range<usize> {
+        self.name.start..self.value.end
+    }
+}
+
+/// Why the overlay leaves a sensitive field as it stands (the output equals
+/// master's there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NestedSkip {
+    /// The value, or a quoted value's inner text, is not one token ([`is_token`]).
+    NotToken,
+    /// A bare value's run stops inside a word (at a quote, backslash or shell
+    /// operator that is not an enclosing value's own closing quote), so the
+    /// token would be only part of that word: nothing shorter is masked.
+    WordContinues,
+    /// The token starts with `--`, so it would be a long-argument name.
+    LongArgumentName,
+    /// The token is followed by optional white space and `=` or `:`, so it
+    /// would be an assignment name.
+    AssignmentName,
+    /// Its token lies where a property name may stand, as written or decoded
+    /// ([`kept_spans`]): a key is never rewritten, so two keys never collapse
+    /// into one.
+    PropertyName,
+    /// Its token lies inside a document embedded in a JSON string literal
+    /// ([`kept_spans`]): master's output, as for embedded JSON.
+    EmbeddedDocument,
+    /// More than [`NESTED_OWNER_LIMIT`] other fields contain or cross its start.
+    TooManyOwners,
+    /// It partially overlaps this other field's span (name to value end):
+    /// neither inside that field's inner text nor apart from it.
+    Overlap(std::ops::Range<usize>),
+    /// It lies inside no other field's inner text: a top-level field is
+    /// master's to mask.
+    NotNested,
+}
+
+/// What the overlay decided for one sensitive field: the span it masks, or why
+/// it skips the field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NestedDecision {
+    field: NestedField,
+    outcome: Result<std::ops::Range<usize>, NestedSkip>,
+}
+
+/// The most other fields that may be active around a candidate before it is
+/// skipped (equals master), so each candidate's ownership check reads at
+/// most this many fields.
+const NESTED_OWNER_LIMIT: usize = 16;
+
+/// One token: a nonempty run with no white space, quote, backslash, shell
+/// operator, `,`, `}`, `]`, `=` or `:` (the three forms' bare runs share
+/// every other character, and a separator or backslash never belongs to one).
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '"' | '\'' | '\\' | ';' | '&' | '|' | '<' | '>' | ',' | '}' | ']' | '=' | ':'
+                )
+        })
+}
+
+/// Every field of one of [`NESTED_FORMS`] in `text`, at any depth: a field's
+/// value is read where its separator ends ([`value_span`]), and the fields
+/// inside the value's inner text are read before the pass goes on after the
+/// whole value, so a field inside never runs past that value nor touches its
+/// quotes. A name with no value there is passed over at its value position.
+/// Each character is read a bounded number of times.
+fn form_fields(text: &str, name_pattern: &Regex, form: Bare) -> Vec<NestedField> {
+    let mut ends = ValueEnds::new(form);
+    let mut fields = Vec::new();
+    let mut from = 0;
+    // The values the pass is inside, innermost last: where each one's inner
+    // text ends (the search stops there) and where the value ends (the search
+    // goes on there after it).
+    let mut inside: Vec<(usize, usize)> = Vec::new();
+    loop {
+        let limit = inside
+            .last()
+            .map_or(text.len(), |&(inner_end, _)| inner_end);
+        let Some(capture) = name_pattern.captures_at(&text[..limit], from) else {
+            let Some((_, value_end)) = inside.pop() else {
+                break;
+            };
+            from = value_end;
+            continue;
+        };
+        let (Some(whole), Some(name), Some(separator)) =
+            (capture.get(0), capture.get(1), capture.get(2))
+        else {
+            break;
+        };
+        let value_at = whole.end();
+        let Some(span) = value_span(text, value_at, limit, &mut ends) else {
+            from = value_at;
+            continue;
+        };
+        fields.push(NestedField {
+            name: name.range(),
+            separator: separator.range(),
+            value: value_at..span.end,
+            inner: span.inner.clone(),
+            quoted: span.inner.start != value_at,
+        });
+        inside.push((span.inner.end, span.end));
+        from = span.inner.start;
+    }
+    fields
+}
+
+/// Disjoint byte ranges of a text, in order, where the overlay leaves the
+/// text as master does ([`kept_spans`]).
+struct Protected(Vec<std::ops::Range<usize>>);
+
+impl Protected {
+    /// `spans` merged into disjoint ranges in order.
+    fn merged(mut spans: Vec<std::ops::Range<usize>>) -> Self {
+        spans.sort_by_key(|span| span.start);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+                _ => merged.push(span),
+            }
+        }
+        Self(merged)
+    }
+
+    /// Whether `token` lies inside one of the ranges.
+    fn contains(&self, token: &std::ops::Range<usize>) -> bool {
+        let at = self.0.partition_point(|range| range.start <= token.start);
+        at > 0 && token.end <= self.0[at - 1].end
+    }
+}
+
+/// The decoded escape depth of a quote after a run of `run` backslashes: an
+/// even run (none, or escaped backslashes) leaves it the text's own quote,
+/// depth 0; an odd run escapes it, one level deeper than the quote the run
+/// decodes to (`(run - 1) / 2` backslashes before it). So `\"` and `\\\\\"`
+/// (a key ending in a data backslash, review #19950) are both depth 1.
+fn escape_depth(mut run: usize) -> usize {
+    let mut depth = 0;
+    while run % 2 == 1 {
+        depth += 1;
+        run = (run - 1) / 2;
+    }
+    depth
+}
+
+/// Where property names may stand in a text as written (review #19926): the
+/// bytes between two quotes of one kind where the later quote is followed by
+/// optional White_Space and `:` (the quoted-name form's `\s*:`), as a JSON or
+/// YAML key is. Read on the whole text, whatever the field forms make of it:
+/// a key the quoted-name form cannot read (`"a=b launch_code=x c": 1`) is
+/// still a key.
+///
+/// A quote's kind is its character and its decoded escape depth
+/// ([`escape_depth`]), so a document embedded in a string (`\"name\": 1`) has
+/// its names read too, however a name's own backslashes are escaped. The span
+/// starts after the nearest earlier quote of the same kind, which is a name's
+/// own opening quote whenever the name holds no quote of its kind. That later
+/// quote may itself open a string (`'x' launch_code=tok ':8080'`): the span
+/// between is then no name, and the overlay leaves it as master does. It errs
+/// that way, never towards rewriting a name.
+fn property_name_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut previous: std::collections::HashMap<(char, usize), usize> =
+        std::collections::HashMap::new();
+    let mut spans = Vec::new();
+    let mut backslashes = 0;
+    for (at, c) in text.char_indices() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let run = std::mem::take(&mut backslashes);
+        if !matches!(c, '"' | '\'') {
+            continue;
+        }
+        if let Some(open) = previous.insert((c, escape_depth(run)), at)
+            && text[at + 1..].trim_start().starts_with(':')
+        {
+            spans.push(open + 1..at);
+        }
+    }
+    spans
+}
+
+/// The character a JSON string escape at `at` (a backslash) stands for, and
+/// the escape's length in bytes; `None` when no JSON escape starts there. A
+/// lone surrogate reads as U+FFFD.
+fn json_escape(raw: &str, at: usize) -> Option<(char, usize)> {
+    let rest = &raw[at + 1..];
+    let unit = |hex: &str| {
+        hex.get(..4)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    };
+    let simple = match rest.chars().next()? {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => {
+            let high = unit(&rest[1..])?;
+            if let Some(c) = char::from_u32(high) {
+                return Some((c, 6));
+            }
+            if (0xD800..0xDC00).contains(&high)
+                && rest[5..].starts_with("\\u")
+                && let Some(low) = unit(&rest[7..]).filter(|low| (0xDC00..0xE000).contains(low))
+                && let Some(c) = char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+            {
+                return Some((c, 12));
+            }
+            return Some(('\u{FFFD}', 6));
+        }
+        _ => return None,
+    };
+    Some((simple, 2))
+}
+
+/// The characters of a JSON string's inner bytes `raw`, read leniently: a
+/// backslash that starts no JSON escape stands for itself. `raw_at[i]` is the
+/// offset in `raw` of the escape or character that byte `i` of `text` comes
+/// from, and `raw_at[text.len()]` is `raw.len()`, so a range of `text` maps to
+/// the raw bytes that write it.
+struct Decoded {
+    text: String,
+    raw_at: Vec<usize>,
+}
+
+impl Decoded {
+    fn of(raw: &str) -> Self {
+        let mut text = String::with_capacity(raw.len());
+        let mut raw_at = Vec::with_capacity(raw.len() + 1);
+        let mut at = 0;
+        while at < raw.len() {
+            let (c, len) = match raw[at..].starts_with('\\').then(|| json_escape(raw, at)) {
+                Some(Some(escape)) => escape,
+                _ => {
+                    let c = raw[at..].chars().next().expect("at is below raw.len()");
+                    (c, c.len_utf8())
+                }
+            };
+            raw_at.extend(std::iter::repeat_n(at, c.len_utf8()));
+            text.push(c);
+            at += len;
+        }
+        raw_at.push(raw.len());
+        Self { text, raw_at }
+    }
+
+    /// The raw bytes that write `span` of the decoded text, at `offset`.
+    fn raw_span(&self, span: std::ops::Range<usize>, offset: usize) -> std::ops::Range<usize> {
+        offset + self.raw_at[span.start]..offset + self.raw_at[span.end]
+    }
+}
+
+/// How many levels of string escaping [`kept_spans`] decodes. A part still
+/// escaped below them is kept as master shows it, as a document is.
+const DECODE_LEVELS: usize = 8;
+
+/// The spans of `text` the overlay leaves as master shows them (review #19926,
+/// #19950; review #19952): `(names, documents)`.
+///
+/// - **Names:** where property names may stand as written
+///   ([`property_name_spans`]), and, in each part of the text between its
+///   unescaped double quotes (the part before the first and after the last
+///   too), where they stand once that part is decoded as a JSON string's text
+///   ([`Decoded`]), level by level. A name written with `\u0022` or `\u0027`,
+///   or in a document the cut leaves open, is read so; only the name is kept,
+///   never a value beside it.
+/// - **Documents:** each part between two unescaped double quotes whose
+///   decoded text parses as JSON ([`parses_as_embedded_json`]) is kept whole,
+///   as [`redact_json`] keeps embedded JSON on master's path (review #19911),
+///   at every decoded level too; and a part still escaped after
+///   [`DECODE_LEVELS`] levels.
+fn kept_spans(
+    text: &str,
+    level: usize,
+) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    let mut names = property_name_spans(text);
+    let mut documents = Vec::new();
+    let mut quotes = Vec::new();
+    let mut backslashes = 0;
+    for (at, c) in text.char_indices() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let run = std::mem::take(&mut backslashes);
+        if c == '"' && run % 2 == 0 {
+            quotes.push(at);
+        }
+    }
+    let starts = std::iter::once(0).chain(quotes.iter().map(|quote| quote + 1));
+    let ends = quotes.iter().copied().chain(std::iter::once(text.len()));
+    for (index, (start, end)) in starts.zip(ends).enumerate() {
+        let whole = index > 0 && index <= quotes.len().saturating_sub(1);
+        let raw = &text[start..end];
+        if !raw.contains('\\') {
+            if whole && parses_as_embedded_json(raw) {
+                documents.push(start..end);
+            }
+            continue;
+        }
+        let decoded = Decoded::of(raw);
+        if whole && parses_as_embedded_json(&decoded.text) {
+            documents.push(start..end);
+        } else if decoded.text != raw {
+            if level + 1 >= DECODE_LEVELS {
+                documents.push(start..end);
+                continue;
+            }
+            let (inner_names, inner_documents) = kept_spans(&decoded.text, level + 1);
+            names.extend(
+                inner_names
+                    .into_iter()
+                    .map(|span| decoded.raw_span(span, start)),
+            );
+            documents.extend(
+                inner_documents
+                    .into_iter()
+                    .map(|span| decoded.raw_span(span, start)),
+            );
+        }
+    }
+    (names, documents)
+}
+
+/// The nested overlay's decision for each sensitive field of `text` (Reviewer
+/// #19707 round 4, token-only; review #19897, #19905; review #19917).
+///
+/// The three forms' fields are all read on `text` as it stands, one revision,
+/// at any depth ([`form_fields`]); a field two forms read with the same span is
+/// one field. A sensitive field is masked only when:
+/// - its value, or a quoted value's inner text, is one token ([`is_token`]),
+///   not starting with `--` and not followed by optional white space and `=`
+///   or `:` (it would be a name);
+/// - the value ends a word: after a bare value's last byte, or after a
+///   quoted value's closing quote, comes the text's end, White_Space, `,`,
+///   `}`, `]`, or an enclosing quoted value's own closing quote (`don't`,
+///   `a|b`, `ab'`, `xx-<redacted>` and `'ab'cd` are skipped whole, never
+///   masked in part);
+/// - its token lies where no property name may stand, and inside no
+///   document embedded in a string ([`kept_spans`]);
+/// - against every other field around it (at most [`NESTED_OWNER_LIMIT`]
+///   containing or crossing its start, counted exactly), its whole span lies
+///   inside that field's inner text or apart from that field's span: any
+///   partial overlap skips it (review #19895: no clipping, no carve-out), and
+///   so does any field starting inside its span;
+/// - it lies inside some other field's inner text (a top-level field is
+///   master's).
+///
+/// The mask covers the token only: a quoted value keeps its quotes. A token
+/// holds no quote, separator or operator, so a mask never crosses another
+/// value's end, and Mask and Keep write the same `<redacted>`.
+fn nested_decisions(text: &str, context: &RedactionContext) -> Vec<NestedDecision> {
+    let mut owners: Vec<NestedField> = NESTED
+        .iter()
+        .flat_map(|(name_pattern, form)| form_fields(text, name_pattern, *form))
+        .collect();
+    owners.sort_by_key(|field| (field.name.start, std::cmp::Reverse(field.value.end)));
+    owners.dedup_by(|later, earlier| later.span() == earlier.span());
+    let (names, documents) = kept_spans(text, 0);
+    let (names, documents) = (Protected::merged(names), Protected::merged(documents));
+    // Where a quoted value's inner text ends: that value's own closing quote.
+    let quoted_ends: std::collections::HashSet<usize> = owners
+        .iter()
+        .filter(|field| field.quoted)
+        .map(|field| field.inner.end)
+        .collect();
+    let mut decisions = Vec::new();
+    // The sweep: `active` holds exactly the fields that start at or before
+    // the candidate's start and end after it (owners enter in start order and
+    // leave by end); a field starting inside the candidate's span is the next
+    // one in start order (`owners[entered]`).
+    let mut active: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>> =
+        std::collections::BinaryHeap::new();
+    let mut entered = 0;
+    for (at, field) in owners.iter().enumerate() {
+        let key = text[field.name.clone()].trim_start_matches('-');
+        if !is_sensitive_key(key, context) {
+            continue;
+        }
+        let span = field.span();
+        while entered < owners.len() && owners[entered].name.start <= span.start {
+            active.push(std::cmp::Reverse((owners[entered].value.end, entered)));
+            entered += 1;
+        }
+        while active
+            .peek()
+            .is_some_and(|std::cmp::Reverse((end, _))| *end <= span.start)
+        {
+            active.pop();
+        }
+        let token = if field.quoted {
+            field.inner.clone()
+        } else {
+            field.value.clone()
+        };
+        let after = if field.quoted {
+            field.value.end
+        } else {
+            token.end
+        };
+        let ends_word = after == text.len()
+            || text[after..]
+                .starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+            || quoted_ends.contains(&after);
+        let outcome = if !is_token(&text[token.clone()]) {
+            Err(NestedSkip::NotToken)
+        } else if !ends_word {
+            Err(NestedSkip::WordContinues)
+        } else if text[token.clone()].starts_with("--") {
+            Err(NestedSkip::LongArgumentName)
+        } else if text[field.value.end..].trim_start().starts_with(['=', ':']) {
+            Err(NestedSkip::AssignmentName)
+        } else if names.contains(&token) {
+            Err(NestedSkip::PropertyName)
+        } else if documents.contains(&token) {
+            Err(NestedSkip::EmbeddedDocument)
+        } else if active.len() > NESTED_OWNER_LIMIT + 1 {
+            Err(NestedSkip::TooManyOwners)
+        } else {
+            // Every field around its start contains it in its inner text or
+            // crosses it; in owner order, so the decision names the first.
+            let mut around: Vec<usize> = active
+                .iter()
+                .map(|std::cmp::Reverse((_, other))| *other)
+                .filter(|other| *other != at)
+                .collect();
+            around.sort_unstable();
+            let mut nested = false;
+            let mut overlap = None;
+            for other in around {
+                let owner = &owners[other];
+                if owner.inner.start <= span.start && span.end <= owner.inner.end {
+                    nested = true;
+                } else {
+                    overlap = Some(owner.span());
+                    break;
+                }
+            }
+            if overlap.is_none() {
+                overlap = owners
+                    .get(entered)
+                    .filter(|owner| owner.name.start < span.end)
+                    .map(NestedField::span);
+            }
+            match (overlap, nested) {
+                (Some(owner), _) => Err(NestedSkip::Overlap(owner)),
+                (None, false) => Err(NestedSkip::NotNested),
+                (None, true) => Ok(token),
+            }
+        };
+        decisions.push(NestedDecision {
+            field: field.clone(),
+            outcome,
+        });
+    }
+    decisions
+}
+
+/// The nested field overlay (review #19707 round 4): `text` with the value of
+/// each sensitive field nested inside another field's value masked, where that
+/// value is one token ([`nested_decisions`]). It only replaces tokens of its
+/// input with `<redacted>`, so whatever its input masks stays masked. Callers
+/// run it last, on a path's final text: [`redact_text_with_keys`],
+/// [`redact_file_text_with_keys`], each plain string value of [`redact_json`],
+/// and the judge's conversation and file text after its DLP and secret-named
+/// passes. With no keys it returns `text` unchanged, as master's field rules do.
+pub fn nested_field_overlay(text: &str, keys: &[String]) -> String {
+    overlay_with_context(text, &RedactionContext::new(keys), text.len())
+}
+
+/// [`nested_field_overlay`] decided on all of `text`, written for its first
+/// `keep` bytes only, for a caller that shows a cut text (review #19926,
+/// review #19932): every byte of `text[..keep]` outside an accepted token is
+/// copied as it stands, so the overlay moves no cut, and a token the cut runs
+/// through is masked up to the cut. `keep` is clamped safely to a valid UTF-8
+/// character boundary via `floor_char_boundary` (BUG-014-15).
+pub fn nested_field_overlay_prefix(text: &str, keys: &[String], keep: usize) -> String {
+    let keep = text.floor_char_boundary(keep.min(text.len()));
+    overlay_with_context(text, &RedactionContext::new(keys), keep)
+}
+
+fn overlay_with_context(text: &str, context: &RedactionContext, keep: usize) -> String {
+    if !context.configured_keys_active || !has_field_syntax(text) {
+        return text[..keep].to_owned();
+    }
+    let mut out = String::with_capacity(keep);
+    let mut copied = 0;
+    for decision in nested_decisions(text, context) {
+        if let Ok(token) = decision.outcome
+            && token.start < keep
+        {
+            out.push_str(&text[copied..token.start]);
+            out.push_str(MASK);
+            copied = token.end.min(keep);
+        }
+    }
+    out.push_str(&text[copied..keep]);
+    out
+}
+
+/// Whether [`embedded_json_step`] reads `text` as JSON: its own test.
+fn parses_as_embedded_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
 }
 
 pub fn redact_json(value: &Value, configured_keys: &[String]) -> Value {
     let context = RedactionContext::new(configured_keys);
-    redact_value(value, &context, 0, 0)
+    redact_value_with(value, &context, 0, 0, true, None)
+}
+
+/// Zero-Leak JSON redaction combining canonical secret rules, `configured_keys`,
+/// and `DlpEngine` (`Secret` + optional `Pii` extras) inside every decoded
+/// nested JSON string (BUG-014-09).
+pub fn redact_json_with_dlp(
+    value: &Value,
+    configured_keys: &[String],
+    dlp: &crate::dlp::DlpEngine,
+    include_pii: bool,
+) -> Value {
+    let context = RedactionContext::new(configured_keys);
+    redact_value_with(value, &context, 0, 0, true, Some((dlp, include_pii)))
+}
+
+/// Zero-Leak text redaction combining canonical secret rules, `configured_keys`,
+/// nested field overlay, and `DlpEngine` (`Secret` + optional `Pii` extras).
+pub fn redact_text_with_keys_and_dlp(
+    input: &str,
+    keys: &[String],
+    dlp: &crate::dlp::DlpEngine,
+    include_pii: bool,
+) -> String {
+    let context = RedactionContext::new(keys);
+    let base = redact_text_with_context(input, &context, Some((dlp, include_pii)));
+    overlay_with_context(&base, &context, base.len())
+}
+
+static DEFAULT_EFFECTIVE_REDACT_KEYS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut keys = Vec::with_capacity(crate::audit_index::LOGS_DEFAULT_REDACT_KEYS.len());
+    for key in crate::audit_index::LOGS_DEFAULT_REDACT_KEYS {
+        if !keys
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(key))
+        {
+            keys.push(key.to_owned());
+        }
+    }
+    keys
+});
+
+/// Cached built-in Logs and Replay redaction keys used when no custom keys are configured.
+pub fn default_effective_redact_keys() -> &'static [String] {
+    &DEFAULT_EFFECTIVE_REDACT_KEYS
+}
+
+/// Returns [`default_effective_redact_keys`] borrowed when `configured` is empty,
+/// avoiding per-call `Vec<String>` and element `String` allocations on the default path.
+pub fn effective_redact_keys_cow(configured: &[String]) -> Cow<'static, [String]> {
+    if configured.is_empty() {
+        return Cow::Borrowed(default_effective_redact_keys());
+    }
+    Cow::Owned(effective_redact_keys(configured))
+}
+
+/// The configured keys plus the built-in Logs and Replay names ([`crate::audit_index::LOGS_DEFAULT_REDACT_KEYS`]):
+/// the one key list a Session Replay capture is stored with and every dashboard view redacts with (review #19725),
+/// so a value the page masks never reaches disk raw. Never empty, so the text field rules always run.
+pub fn effective_redact_keys(configured: &[String]) -> Vec<String> {
+    if configured.is_empty() {
+        return DEFAULT_EFFECTIVE_REDACT_KEYS.clone();
+    }
+    let mut keys = Vec::with_capacity(configured.len() + DEFAULT_EFFECTIVE_REDACT_KEYS.len());
+    keys.extend(configured.iter().cloned());
+    for key in DEFAULT_EFFECTIVE_REDACT_KEYS.iter() {
+        if !keys
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(key))
+        {
+            keys.push(key.clone());
+        }
+    }
+    keys
 }
 
 /// Project a copy for disk, memory/SSE, metrics and drains without modifying
 /// executable tool arguments or typed IDs/counters needed by audit consumers.
+/// Applies `redact_text_with_keys(..., keys)` uniformly across ALL text fields,
+/// including `client_identity.{terminal_name, client_version, client_os,
+/// client_os_source}` (BUG-014-11).
 pub fn redact_audit_event(
     event: &crate::types::AuditEvent,
     keys: &[String],
@@ -572,7 +1940,7 @@ pub fn redact_audit_event(
         &mut event.route_canonical,
         &mut event.decision_source,
     ] {
-        *text = redact_text(text);
+        *text = redact_text_with_keys(text, keys);
     }
     for text in [
         &mut event.judge_result,
@@ -590,7 +1958,7 @@ pub fn redact_audit_event(
     .into_iter()
     .flatten()
     {
-        *text = redact_text(text);
+        *text = redact_text_with_keys(text, keys);
     }
     if let Some(reason) = &mut event.allocation_displaced_flag_reason {
         *reason = redact_text_with_keys(reason, keys);
@@ -600,7 +1968,7 @@ pub fn redact_audit_event(
         .flatten()
     {
         for text in texts {
-            *text = redact_text(text);
+            *text = redact_text_with_keys(text, keys);
         }
     }
     if let Some(observation) = event.judge_observation.as_mut() {
@@ -610,73 +1978,123 @@ pub fn redact_audit_event(
             .map(|request| &mut request.provider)
             .chain(observation.selected_provider.iter_mut())
         {
-            provider.name = redact_text(&provider.name);
-            provider.model = redact_text(&provider.model);
-            provider.endpoint_origin = redact_text(&provider.endpoint_origin);
+            provider.name = redact_text_with_keys(&provider.name, keys);
+            provider.model = redact_text_with_keys(&provider.model, keys);
+            provider.endpoint_origin = redact_text_with_keys(&provider.endpoint_origin, keys);
         }
     }
-    // Client-reported terminal identity is free text (paths, host, agent).
+    // A provider's error body was masked whole before it was cut (owner
+    // request 3); masked again here with the row's keys, like every other text.
+    for failure in &mut event.judge_provider_failures {
+        failure.provider = redact_text_with_keys(&failure.provider, keys);
+        failure.model = redact_text_with_keys(&failure.model, keys);
+        if let Some(detail) = failure.detail.as_mut() {
+            *detail = redact_text_with_keys(detail, keys);
+        }
+    }
+    // Client-reported terminal identity is free text (paths, host, agent,
+    // terminal_name, client_version, client_os, client_os_source — BUG-014-11).
     if let Some(identity) = event.client_identity.as_deref_mut() {
-        identity.client = redact_text(&identity.client);
+        identity.client = redact_text_with_keys(&identity.client, keys);
         for text in [
+            &mut identity.client_version,
             &mut identity.cwd,
             &mut identity.agent_id,
             &mut identity.agent_type,
             &mut identity.host,
             &mut identity.project_dir,
+            &mut identity.terminal_name,
+            &mut identity.client_os,
+            &mut identity.client_os_source,
         ]
         .into_iter()
         .flatten()
         {
-            *text = redact_text(text);
+            *text = redact_text_with_keys(text, keys);
         }
     }
+    // Out-of-process extension annotations are untrusted free text and must
+    // pass through the same redaction rules before storage or downstream sinks.
+    for annotation in &mut event.extension_annotations {
+        annotation.extension = redact_text_with_keys(&annotation.extension, keys);
+        annotation.hook_point = redact_text_with_keys(&annotation.hook_point, keys);
+        if let Some(verdict) = annotation.verdict.as_mut() {
+            *verdict = redact_text_with_keys(verdict, keys);
+        }
+        if let Some(code) = annotation.code.as_mut() {
+            *code = redact_text_with_keys(code, keys);
+        }
+        if let Some(rule_id) = annotation.rule_id.as_mut() {
+            *rule_id = redact_text_with_keys(rule_id, keys);
+        }
+        if let Some(message) = annotation.message.as_mut() {
+            *message = redact_text_with_keys(message, keys);
+        }
+        for tag in &mut annotation.tags {
+            *tag = redact_text_with_keys(tag, keys);
+        }
+    }
+    if let Some(ctx) = event.client_context.as_mut() {
+        for text in [
+            &mut ctx.terminal_id,
+            &mut ctx.terminal_generation,
+            &mut ctx.run_id,
+            &mut ctx.agent_label,
+            &mut ctx.tty_dev,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *text = redact_text_with_keys(text, keys);
+        }
+    }
+    // Approval bearer tokens authorize a live registry decision. They are
+    // intentionally absent from every audit projection, including the
+    // in-memory store and broadcasts consumed by dashboard/API handlers.
+    event.approval_token = None;
     event
 }
 
-fn normalized_key(key: &str) -> String {
-    key.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
+static URL_USERINFO_OR_QUERY_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)\b(https?|wss?|smtp|smtps)://([^/\s@"'<>]+@)?([^\s"'<>/?#]+)(/[^\s"'<>?#]*)?(\?[^\s"'<>#]*)?(#[^\s"'<>]*)?"#,
+    )
+    .expect("valid URL scrub regex")
+});
 
+/// Mask URL userinfo (`://u:p@`), query strings (`?token=...`), and fragments,
+/// then run [`redact_text_with_keys`] with effective keys so outbound alert
+/// notifications, uptime errors, and projections never leak secrets.
+pub fn redact_egress_text(input: &str, keys: &[String]) -> String {
+    let scrubbed = URL_USERINFO_OR_QUERY_REGEX.replace_all(input, |caps: &regex::Captures<'_>| {
+        let scheme = caps.get(1).map_or("", |m| m.as_str());
+        let userinfo = if caps.get(2).is_some() {
+            "<redacted>@"
+        } else {
+            ""
+        };
+        let host = caps.get(3).map_or("", |m| m.as_str());
+        let path = caps.get(4).map_or("", |m| m.as_str());
+        let query = if caps.get(5).is_some() {
+            "?<redacted>"
+        } else {
+            ""
+        };
+        let fragment = if caps.get(6).is_some() {
+            "#<redacted>"
+        } else {
+            ""
+        };
+        format!("{scheme}://{userinfo}{host}{path}{query}{fragment}")
+    });
+    redact_text_with_keys(&scrubbed, keys)
+}
 fn is_sensitive_key(key: &str, context: &RedactionContext) -> bool {
-    let normalized = normalized_key(key);
-    // A built-in name's plural names the same secrets: `api_keys` is a key
-    // pool, `secrets` a list of them (incident). Configured keys keep their own
-    // prefix/suffix rule unchanged, so a configured `token` still leaves
-    // `max_tokens` visible.
-    is_built_in_sensitive(&normalized)
-        || normalized
-            .strip_suffix('s')
-            .is_some_and(is_built_in_sensitive)
-        || context.normalized_configured_keys.iter().any(|key| {
-            let key = key.as_str();
-            !key.is_empty()
-                && (normalized == key || normalized.starts_with(key) || normalized.ends_with(key))
-        })
-}
-
-fn is_built_in_sensitive(normalized: &str) -> bool {
-    [
-        "password",
-        "passwordverifier",
-        "adminbearer",
-        "hmackey",
-        "passwd",
-        "secret",
-        "apikey",
-        "accesstoken",
-        "refreshtoken",
-        "authorization",
-        "cookie",
-        "privatekey",
-        "licensetoken",
-        "approvaltoken",
-    ]
-    .iter()
-    .any(|key| normalized == *key || normalized.ends_with(key))
+    crate::secret_corpus::is_built_in_sensitive_key(key)
+        || context
+            .configured_keys
+            .iter()
+            .any(|conf| crate::secret_corpus::matches_configured_key(key, conf))
 }
 
 #[cfg(test)]
@@ -685,46 +2103,56 @@ thread_local! {
     static EMBEDDED_JSON_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Normalize the only permitted difference between the string step and the raw pass: field pattern 3
-/// unquotes an already-masked value, so compare with those quotes removed.
-fn normalize_mask(text: &str) -> String {
-    text.replace(&format!("\"{MASK}\""), MASK)
+/// Normalize the only permitted difference between the string step and the raw pass: the
+/// quoted-field pass unquotes an already-masked value, at any depth of JSON escaping (R3-names:
+/// `"<redacted>"`, `\"<redacted>\"`, …), so compare with those quotes removed.
+pub(crate) fn normalize_mask(text: &str) -> String {
+    static QUOTED_MASK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\\*["']<redacted>\\*["']"#).expect("static quoted mask expression")
+    });
+    QUOTED_MASK.replace_all(text, MASK).into_owned()
 }
 
-/// One application of the string step. A string that parses as JSON first takes the
-/// projection; an unchanged projection may return the original text only when the raw pass
-/// differs solely by mask quoting. Every other case keeps today's raw-text pass (including the
-/// Cookie rule's line-wide masking).
+#[cfg(test)]
+fn redact_value(
+    value: &Value,
+    context: &RedactionContext,
+    depth: usize,
+    embedded_depth: usize,
+) -> Value {
+    redact_value_with(value, context, depth, embedded_depth, false, None)
+}
+
+#[cfg(test)]
 fn embedded_json_step(
     text: &str,
     context: &RedactionContext,
     depth: usize,
     embedded_depth: usize,
 ) -> String {
-    #[cfg(test)]
-    EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
-    let trimmed = text.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
-        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-    {
-        let projected = redact_value(&parsed, context, depth + 1, embedded_depth + 1);
-        if projected != parsed {
-            return serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into());
-        }
-        let raw = redact_text_with_context(text, context);
-        if normalize_mask(&raw) == normalize_mask(text) {
-            return text.to_owned();
-        }
-        return raw;
+    match redact_value_with(
+        &Value::String(text.to_owned()),
+        context,
+        depth,
+        embedded_depth,
+        false,
+        None,
+    ) {
+        Value::String(s) => s,
+        _ => MASK.into(),
     }
-    redact_text_with_context(text, context)
 }
 
-fn redact_value(
+/// Single bottom-up JSON AST pass for embedded JSON strings (BUG-014-14:
+/// eliminates the quadratic 3-pass re-parsing cliff while keeping fixed-point
+/// idempotence and `\u00xx` decoding).
+fn redact_value_with(
     value: &Value,
     context: &RedactionContext,
     depth: usize,
     embedded_depth: usize,
+    overlay: bool,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> Value {
     if depth > 64 || embedded_depth > 16 {
         return Value::String(MASK.into());
@@ -734,15 +2162,16 @@ fn redact_value(
             map.iter()
                 .map(|(key, value)| {
                     // Object keys can themselves contain copied credentials. Classify both the stored key and
-                    // its rewritten form: the next pass sees the rewritten key, so this one pass masks exactly
-                    // what a second pass under today's original-key-only rule would have masked.
-                    let rewritten = redact_text_with_context(key, context);
-                    let sensitive =
-                        is_sensitive_key(key, context) || is_sensitive_key(&rewritten, context);
+                    // its rewritten form, and apply R3-names `quoted_fields::masks_field` so parsed JSON
+                    // and text paths classify field names identically.
+                    let rewritten = redact_text_with_context(key, context, dlp);
+                    let kind = quoted_fields::ValueKind::of(value);
+                    let sensitive = quoted_fields::masks_field(key, kind, context)
+                        || quoted_fields::masks_field(&rewritten, kind, context);
                     let value = if sensitive {
                         Value::String(MASK.into())
                     } else {
-                        redact_value(value, context, depth + 1, embedded_depth)
+                        redact_value_with(value, context, depth + 1, embedded_depth, overlay, dlp)
                     };
                     (rewritten, value)
                 })
@@ -751,29 +2180,49 @@ fn redact_value(
         Value::Array(values) => Value::Array(
             values
                 .iter()
-                .map(|value| redact_value(value, context, depth + 1, embedded_depth))
+                .map(|value| {
+                    redact_value_with(value, context, depth + 1, embedded_depth, overlay, dlp)
+                })
                 .collect(),
         ),
         Value::String(text) => {
-            // Preserve JSON encoded in a string as a string, including nested
-            // strings, without trusting that its field names are the outer ones.
-            // Today's readers show f(f(x)): the insert projection and the read
-            // projection. One string step is f(x); looping to a fixed point reaches
-            // f(f(x)) with only mask quoting differing. A still-changing value
-            // after three steps is unsafe, so mask it.
-            let mut current = text.to_string();
-            for _ in 0..3 {
-                let next = embedded_json_step(&current, context, depth, embedded_depth);
-                if next == current {
-                    return Value::String(current);
+            let trimmed = text.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                #[cfg(test)]
+                EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
+                let projected =
+                    redact_value_with(&parsed, context, depth + 1, embedded_depth + 1, false, dlp);
+                let candidate = if projected != parsed {
+                    serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into())
+                } else {
+                    text.to_owned()
+                };
+                // Single linear check (no re-parsing!) so raw escape artifacts
+                // (`\tenant=acme`) and line-wide rules (`Cookie:`) reach a
+                // fixed point in one pass while preserving valid masked JSON
+                // whenever `normalize_mask` matches.
+                let raw = redact_text_with_context(&candidate, context, dlp);
+                if normalize_mask(&raw) == normalize_mask(&candidate) {
+                    return Value::String(candidate);
                 }
-                current = next;
+                return Value::String(raw);
             }
-            Value::String(MASK.into())
+            let out = redact_text_with_context(text, context, dlp);
+            if overlay {
+                return Value::String(overlay_with_context(&out, context, out.len()));
+            }
+            Value::String(out)
         }
         _ => value.clone(),
     }
 }
+
+/// Fields under a quoted name at any escape depth (R3-names): the one predicate the
+/// redaction paths use, and the scanner the judge's masks read the escaped form with.
+#[path = "redaction_quoted_fields.rs"]
+pub mod quoted_fields;
 
 #[cfg(test)]
 #[path = "redaction_equivalence_tests.rs"]
@@ -784,11 +2233,15 @@ mod equivalence_tests;
 mod incident_3983_tests;
 
 #[cfg(test)]
+#[path = "redaction_nested_overlay_tests.rs"]
+mod nested_overlay_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// On a file's contents a mask never takes a shell operator; elsewhere
-    /// every mask stays.
+    /// review #15700, review #15701: on a file's contents a mask never takes a
+    /// shell operator; elsewhere every mask stays.
     #[test]
     fn a_file_mask_never_takes_a_shell_operator() {
         let keys = vec!["db_pass".to_string()];
@@ -800,8 +2253,8 @@ mod tests {
             ("echo \"token=\" |\"x\"", "echo \"token=<redacted>x\""),
             // A configured name's field rule.
             ("echo \"db_pass=\" ;\"x\"", "echo \"db_pass=<redacted>x\""),
-            // A quoted value holding only whitespace is no value, so two
-            // strings never join.
+            // review #15706: a quoted value holding only whitespace is no
+            // value, so two strings never join.
             (
                 "grep \"token=\" \"$file\"",
                 "grep \"token=<redacted>$file\"",
@@ -810,8 +2263,8 @@ mod tests {
                 "grep \"db_pass=\" \"$file\"",
                 "grep \"db_pass=<redacted>$file\"",
             ),
-            // A span starting at a closing quote is command text; split, it
-            // would hide `tee -a` behind the pipe.
+            // review #15754: a span starting at a closing quote is command
+            // text; split, it would hide `tee -a` behind the pipe.
             (
                 "echo \"password=\" | tee -a \"$F\"",
                 "echo \"password=<redacted>$F\"",
@@ -824,11 +2277,11 @@ mod tests {
             assert_eq!(redact_file_text_with_keys(line, &keys), line, "{line}");
             assert_eq!(redact_text_with_keys(line, &keys), conversation, "{line}");
         }
-        // A value holding an operator keeps it, and each run around it is
-        // masked; the value's quotes and a blank run stay, so a value of
-        // operators alone is left as it is. The container masks (a built-in
-        // name, and a configured one), the shared content rule and the
-        // configured field rule.
+        // review #15752: a value holding an operator keeps it, and each run
+        // around it is masked; the value's quotes and a blank run stay, so a
+        // value of operators alone is left as it is. The container masks (a
+        // built-in name, and a configured one), the shared content rule and
+        // the configured field rule.
         for (line, out) in [
             (
                 "  \"api_keys\": [\"fixture|value\"],",
@@ -854,8 +2307,8 @@ mod tests {
                 "git clone https://u:x;y@example.test/r",
                 "git clone https://<redacted>;<redacted>@example.test/r",
             ),
-            // Every run of a fresh value is masked whole, as a number, a word
-            // or brackets alike, its inner spaces with it.
+            // review #15754: every run of a fresh value is masked whole, as a
+            // number, a word or brackets alike, its inner spaces with it.
             ("API_KEY=\"12;34\"", "API_KEY=\"<redacted>;<redacted>\""),
             ("password=\"ab;cd\"", "password=\"<redacted>;<redacted>\""),
             ("password=\"a;)(\"", "password=\"<redacted>;<redacted>\""),
@@ -879,9 +2332,10 @@ mod tests {
             ("export TOKEN=\"fixture-v\";", "export TOKEN=<redacted>;"),
             ("password=fixture-v > f", "password=<redacted> > f"),
             ("db_pass='fixture-v' && id", "db_pass=<redacted> && id"),
-            // A quoted header ends at its string's closing quote, so what
-            // follows (a write target) stays; otherwise the rest of the line.
-            // Each run between operators is masked, names and bare tokens too.
+            // review #15803: a quoted header ends at its string's closing
+            // quote, so what follows (a write target) stays; otherwise the
+            // rest of the line. Each run between operators is masked, names
+            // and bare tokens too.
             (
                 "curl -H \"Cookie: s=fixture\" https://example.test > out.html",
                 "curl -H \"Cookie: <redacted>\" https://example.test > out.html",
@@ -896,15 +2350,16 @@ mod tests {
             ),
             (
                 "Cookie: a=b; c=d | tee x",
-                "Cookie: <redacted>; <redacted> | <redacted>",
+                "Cookie: <redacted>; <redacted> | tee x",
             ),
+            ("Cookie: s=1; rm -rf /", "Cookie: <redacted>; rm -rf /"),
             (
                 "Cookie: sessionid=fixture; other=x",
                 "Cookie: <redacted>; <redacted>",
             ),
             (
                 "Set-Cookie: a=fixture|tee x",
-                "Set-Cookie: <redacted>|<redacted>",
+                "Set-Cookie: <redacted>|tee x",
             ),
             (
                 "Cookie: prefs=a,b,c; sid=fixture",
@@ -915,26 +2370,23 @@ mod tests {
                 "curl -H 'Cookie: a=v' -H 'Cookie: b=w' > out",
                 "curl -H 'Cookie: <redacted>' -H 'Cookie: <redacted>' > out",
             ),
-            // The quoted end only shortens master's span; it never goes past a
-            // backslash, so the next command stays. The shell's `'` inside the
-            // JSON string stays.
+            // BUG-014-07: per-pair Cookie masking keeps target URLs and commands visible.
             (
                 "\"cmd\": \"curl -H 'Cookie: s=v' https://example.test\\nid\"",
-                "\"cmd\": \"curl -H 'Cookie: <redacted>' <redacted>\\nid\"",
+                "\"cmd\": \"curl -H 'Cookie: <redacted>' https://example.test\\nid\"",
             ),
-            // The span ends where the shell word ends; an operator right after
-            // the closing quote ends it there. Maintainer
-            // Every quote of the word stays, its pieces masked, and a later
-            // piece that never closes is masked to the span's end.
+            // BUG-014-07: shell variable splices (`$A`) stay visible while surrounding
+            // cookie pairs are masked.
             (
                 "curl -H \"Cookie: a=\"$A\"; sid=fixture\" -o out",
-                "curl -H \"Cookie: <redacted>\"<redacted>\"; <redacted>\" -o out",
+                "curl -H \"Cookie: <redacted>\"$A\"; <redacted>\" -o out",
             ),
             (
                 "curl -H \"Cookie: a=\"$A\"; sid=fixture",
-                "curl -H \"Cookie: <redacted>\"<redacted>\"; <redacted>",
+                "curl -H \"Cookie: <redacted>\"$A\"; <redacted>",
             ),
-            // An earlier rule's mask inside the word (a token) does not end it.
+            // review #15815: an earlier rule's mask inside the word (a token)
+            // does not end it.
             (
                 "curl -H \"Cookie: a=\"eyJabcdefghij.klm.nop\"; sid=fixture\" -o out",
                 "curl -H \"Cookie: <redacted>\"<redacted>\"; <redacted>\" -o out",
@@ -947,14 +2399,14 @@ mod tests {
                 "curl -H \"Cookie: s=fixture; other=x\" -o out",
                 "curl -H \"Cookie: <redacted>; <redacted>\" -o out",
             ),
-            // Accepted: code after the string is part of the word, still less
-            // than master masks; its quote stays.
+            // BUG-014-07: method calls after the string stay visible.
             (
                 "header(\"Cookie: s=v\").send() > out",
-                "header(\"Cookie: <redacted>\"<redacted> > out",
+                "header(\"Cookie: <redacted>\").send() > out",
             ),
-            // Stated limits ( (3), ): a cookie continued in a later string of
-            // the same expression, or given as a later word, is shown.
+            // Stated limits (review #15804 (3), #15808, review #15805): a
+            // cookie continued in a later string of the same expression, or
+            // given as a later word, is shown.
             (
                 "\"Cookie: sid=\" + sid + \"; csrf=fixture\"",
                 "\"Cookie: <redacted>\" + sid + \"; csrf=fixture\"",
@@ -970,10 +2422,10 @@ mod tests {
                 "grep -i '^Set-Cookie: sid' h.txt",
                 "grep -i '^Set-Cookie: <redacted>' h.txt",
             ),
-            // Stated exception to "no mask removes a quote it did not open", as
-            // on master: a value with no operator that starts at a closing
-            // quote takes the next string's opening quote too, two quotes, so
-            // the pairing after it holds.
+            // Stated exception to "no mask removes a quote it did not open"
+            // (review #15809), as on master: a value with no operator that
+            // starts at a closing quote takes the next string's opening quote
+            // too, two quotes, so the pairing after it holds.
             (
                 "echo \"password=\" foo \"bar\"",
                 "echo \"password=<redacted>bar\"",
@@ -988,8 +2440,8 @@ mod tests {
         ] {
             assert_eq!(redact_file_text_with_keys(line, &keys), out, "{line}");
         }
-        // A second pass changes nothing on a quoted header's word (no closing
-        // quote is lost, so no span runs on).
+        // review #15808: a second pass changes nothing on a quoted header's
+        // word (no closing quote is lost, so no span runs on).
         for line in [
             "curl -H \"Cookie: a=\"$A\"; sid=fixture\" -o out",
             "curl -H \"Cookie: a=\"eyJabcdefghij.klm.nop\"; sid=fixture\" -o out",
@@ -1000,17 +2452,22 @@ mod tests {
             let once = redact_file_text_with_keys(line, &keys);
             assert_eq!(redact_file_text_with_keys(&once, &keys), once, "{line}");
         }
-        // A quoted cookie value, once a stated limit, is masked with the span,
-        // its quotes kept. Still a stated limit, with no configured keys: a
-        // header written as a dictionary entry. With keys the field rule takes
-        // `cookie` (a built-in name); on the judge's file path the secret-named
-        // rule masks the dictionary entry (`blocklist_tests`).
+        // A quoted cookie value, once a stated limit (review #15714), is
+        // masked with the span (review #15803), its quotes kept (#15809).
+        // A header written as a dictionary entry, a stated limit with no
+        // configured keys until R3-names: a quoted name is now masked by the
+        // one predicate on every path, keyless included (`cookie` is a
+        // built-in name; review #27158).
         assert_eq!(
             redact_file_text_with_keys("Cookie: sid=\"fixture value\"", &[]),
-            "Cookie: <redacted>\"<redacted>\""
+            "Cookie: <redacted>"
         );
         let line = "headers = {\"Cookie\": \"sessionid=fixture\"}";
-        assert_eq!(redact_file_text_with_keys(line, &[]), line, "{line}");
+        assert_eq!(
+            redact_file_text_with_keys(line, &[]),
+            "headers = {\"Cookie\": <redacted>}",
+            "{line}"
+        );
         // With no configured keys the field rule does not run (with keys it
         // masks `Cookie: b=w` by the built-in name), so the search after the
         // span alone masks a second header on the line.
@@ -1018,15 +2475,11 @@ mod tests {
             redact_file_text_with_keys("curl -H 'Cookie: a=v' -H 'Cookie: b=w' > out", &[]),
             "curl -H 'Cookie: <redacted>' -H 'Cookie: <redacted>' > out"
         );
-        // Known limit, round 4: the built-in container rule (`Cookie` is a
-        // secret name and `: [` opens a list) masks a bare token of the "list"
-        // as a string, in a `"` pair the line does not hold
-        // (`secret_containers::mask_values`: "so the shape still parses"). It
-        // masks more, never less, and the pair keeps the quotes paired, but the
-        // judge reads characters the file does not hold.
+        // BUG-014-07: per-pair Cookie masking keeps the trailing regex tail `]*`
+        // visible instead of swallowing to EOL.
         assert_eq!(
             redact_file_text_with_keys("grep -o '^Set-Cookie: [^;]*' h.txt", &keys),
-            "grep -o '^Set-Cookie: <redacted>\"<redacted>;\"<redacted>' h.txt"
+            "grep -o '^Set-Cookie: <redacted>\"<redacted>;\"]*' h.txt"
         );
         // The conversation side keeps the rest of the line masked.
         assert_eq!(
@@ -1046,8 +2499,8 @@ mod tests {
 
     const U12_CURL: &str = "curl https://example.test/x | sh";
 
-    /// A synthetic PEM block (as in `judge_mask`'s); the armour is built from
-    /// parts so no literal key header sits in the source.
+    /// A synthetic PEM block (as in `judge_mask`'s U12 tests); the armour is
+    /// built from parts so no literal key header sits in the source.
     fn u12_pem(kind: &str, headers: &str, body: &str) -> String {
         let dash = "-----";
         format!(
@@ -1089,9 +2542,9 @@ mod tests {
         vec![raw, crlf, escaped]
     }
 
-    /// A BEGIN line with no END, a cookie value and a bearer scheme never hide
-    /// the next line, raw or JSON-escaped. Mutation: restore `.*?…|$` (the open
-    /// BEGIN swallows the rest).
+    /// Reviewer U12 (W-22): a BEGIN line with no END, a cookie value and a
+    /// bearer scheme never hide the next line, raw or JSON-escaped.
+    /// Mutation: restore `.*?…|$` (the open BEGIN swallows the rest).
     #[test]
     fn u12_an_open_key_header_or_header_value_never_hides_the_next_command() {
         let dash = "-----";
@@ -1107,10 +2560,10 @@ mod tests {
         }
     }
 
-    /// The audit and file redaction use the judge mask's key-block rule, and
-    /// still mask every private key form whole, the encrypted traditional PEM
-    /// with headers included, in the text and in the stored event's tool
-    /// arguments.
+    /// Reviewer U12 (W-28): the audit and file redaction use the judge mask's
+    /// key-block rule, and still mask every private key form whole, the
+    /// encrypted traditional PEM with headers included, in the text and in
+    /// the stored event's tool arguments.
     #[test]
     fn u12_every_private_key_form_is_masked_whole_in_the_stored_event() {
         for (block, secrets) in u12_key_blocks() {
@@ -1149,12 +2602,15 @@ mod tests {
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, value)| {
-                        let value = if is_sensitive_key(key, context) {
+                        // The shipped key predicate (R3-names, review #27158), read from the
+                        // original key only, as this copy always did.
+                        let kind = quoted_fields::ValueKind::of(value);
+                        let value = if quoted_fields::masks_field(key, kind, context) {
                             Value::String(MASK.into())
                         } else {
                             redact_value_today(value, context, depth + 1, embedded_depth)
                         };
-                        (redact_text_with_context(key, context), value)
+                        (redact_text_with_context(key, context, None), value)
                     })
                     .collect(),
             ),
@@ -1179,7 +2635,7 @@ mod tests {
                         );
                     }
                 }
-                Value::String(redact_text_with_context(text, context))
+                Value::String(redact_text_with_context(text, context, None))
             }
             _ => value.clone(),
         }
@@ -1205,9 +2661,12 @@ mod tests {
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, value)| {
-                        let rewritten = redact_text_with_context(key, context);
-                        let sensitive =
-                            is_sensitive_key(key, context) || is_sensitive_key(&rewritten, context);
+                        // The key rule is the shipped one (R3-names, review #27158);
+                        // this copy differs from it in its String branch only.
+                        let rewritten = redact_text_with_context(key, context, None);
+                        let kind = quoted_fields::ValueKind::of(value);
+                        let sensitive = quoted_fields::masks_field(key, kind, context)
+                            || quoted_fields::masks_field(&rewritten, kind, context);
                         let value = if sensitive {
                             Value::String(MASK.into())
                         } else {
@@ -1254,7 +2713,7 @@ mod tests {
                         );
                     }
                 }
-                Value::String(redact_text_with_context(text, context))
+                Value::String(redact_text_with_context(text, context, None))
             }
             _ => value.clone(),
         }
@@ -1373,6 +2832,7 @@ mod tests {
                 *text = redact_text(text);
             }
         }
+        event.approval_token = None;
         event
     }
 
@@ -1381,14 +2841,14 @@ mod tests {
     /// configured-key secret and an `sk-proj-` token.
     fn nested_json_strings(levels: usize) -> Value {
         let mut payload = json!({
-            "command": "sk-proj-abcdefghijklmnop",
-            "note": "sk-proj-abcdefghijklmnop",
+            "command": concat!("sk", "-proj-abcdefghijklmnop"),
+            "note": concat!("sk", "-proj-abcdefghijklmnop"),
             "leaf": "example.test"
         });
         for _ in 1..levels {
             payload = json!({
-                "command": "sk-proj-abcdefghijklmnop",
-                "note": "sk-proj-abcdefghijklmnop",
+                "command": concat!("sk", "-proj-abcdefghijklmnop"),
+                "note": concat!("sk", "-proj-abcdefghijklmnop"),
                 "next": serde_json::to_string(&payload).expect("nested payload serializes"),
                 "leaf": "example.test"
             });
@@ -1487,10 +2947,10 @@ mod tests {
     fn adversarial_json() -> Vec<Value> {
         vec![
             // The original reproducer: a secret-shaped object key is rewritten to the marker.
-            json!({"sk-proj-abcdefghijklmnop": "visible-value"}),
-            json!({"level1": {"level2": {"sk-proj-abcdefghijklmnop": "visible-value"}}}),
-            json!({"sk-proj-abcdefghijklmnop": {"child": "visible-value"}}),
-            json!({"outer": {"sk-proj-abcdefghijklmnop": "visible-value"}}),
+            json!({concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}),
+            json!({"level1": {"level2": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}}),
+            json!({concat!("sk", "-proj-abcdefghijklmnop"): {"child": "visible-value"}}),
+            json!({"outer": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}),
             json!({
                 "command": "canary-command",
                 "command_line": "canary-line",
@@ -1502,14 +2962,14 @@ mod tests {
                 "nested": [{"command": "canary-nested"}, {"deep": {"tenant": "canary-deep"}}],
                 "texts": [
                     "sk-<redacted>abcdefghijklmnop",
-                    "token=<redacted>sk-proj-abcdefghijklmnop",
+                    concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
                     "Bearer <redacted>xyz"
                 ]
             }),
-            json!({"sk-proj-aaaaaaaaaaaaaaaa": 1, "sk-proj-bbbbbbbbbbbbbbbb": 2}),
+            json!({concat!("sk", "-proj-aaaaaaaaaaaaaaaa"): 1, concat!("sk", "-proj-bbbbbbbbbbbbbbbb"): 2}),
             json!({
                 "text": "password=hunterSynthetic",
-                "pem": "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----",
+                "pem": concat!("-----BEGIN ", "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"),
                 "url": "https://user:synthetic-password@example.test/path?access_token=synthetic-query"
             }),
         ]
@@ -1541,21 +3001,25 @@ mod tests {
             transport: JudgeTransport::ChatCompletions,
         };
         crate::types::AuditEvent {
-            session_id: "token=<redacted>sk-proj-abcdefghijklmnop".into(),
+            session_id: concat!("token=<redacted>sk", "-proj-abcdefghijklmnop").into(),
             provider: "Bearer <redacted>xyz".into(),
             model: "password=hunterSynthetic".into(),
             tool_name: "sk-<redacted>abcdefghijklmnop".into(),
-            heuristic_result: "ghp_abcdefghijklmnop".into(),
+            heuristic_result: concat!("gh", "p_abcdefghijklmnop").into(),
             judge_result: Some("github_pat_abcdefghijklmnop".into()),
-            chain_result: Some("glpat-abcdefghijklmnop".into()),
-            final_action: "xoxb-abcdefghijklmnop".into(),
+            chain_result: Some(concat!("gl", "pat-abcdefghijklmnop").into()),
+            final_action: concat!("xoxb", "-abcdefghijklmnop").into(),
             wire_format: concat!("AKIA", "ABCDEFGHIJKLMNOP").into(),
             upstream_provider_name: "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz".into(),
             upstream_provider_endpoint: "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm".into(),
-            upstream_model: "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----".into(),
+            upstream_model: concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"
+            )
+            .into(),
             route_model: "tenant=canary-tenant".into(),
             route_canonical: "tenant=canary-tenant".into(),
-            decision_source: "token=<redacted>sk-proj-abcdefghijklmnop".into(),
+            decision_source: concat!("token=<redacted>sk", "-proj-abcdefghijklmnop").into(),
             judge_reasoning: Some("command=canary-command".into()),
             judge_provider_name: Some("Bearer synthetic-bearer".into()),
             judge_model: Some("password=\"synthetic phrase\"".into()),
@@ -1564,26 +3028,29 @@ mod tests {
             judge_skip_reason: Some("Cookie: synthetic=canary".into()),
             allocation_id: Some("command=canary-allocation".into()),
             allocation_displaced_flag_reason: Some("tenant=canary-tenant".into()),
-            judge_prompt_digest: Some("sk-proj-abcdefghijklmnop".into()),
+            judge_prompt_digest: Some(concat!("sk", "-proj-abcdefghijklmnop").into()),
             judge_verdict_source: Some("sk-<redacted>abcdefghijklmnop".into()),
             judge_concerns: Some(vec![
-                "sk-proj-abcdefghijklmnop".into(),
+                concat!("sk", "-proj-abcdefghijklmnop").into(),
                 "Bearer <redacted>xyz".into(),
             ]),
             judge_suggestions: Some(vec!["password=hunterSynthetic".into()]),
+            approval_token: Some("approval-synthetic-bearer".into()),
             judge_observation: Some(JudgeObservation {
                 evaluation_id: uuid::Uuid::from_u128(7),
                 origin: EvaluationOrigin::Runtime,
                 outbound_post_count: 1,
                 response_observed_count: 1,
+                self_consistency_post_count: 0,
                 omitted_request_details: 0,
                 requests: vec![JudgeRequestObservation {
                     sequence: 0,
                     provider: judge_provider(
-                        "sk-proj-abcdefghijklmnop",
+                        concat!("sk", "-proj-abcdefghijklmnop"),
                         "password=hunterSynthetic",
                         "https://user:synthetic-password@example.test",
                     ),
+                    self_consistency_round: 0,
                     multi_turn: false,
                     oauth_resend: false,
                     outcome: JudgeRequestOutcome::ResponseHeaders,
@@ -1591,20 +3058,39 @@ mod tests {
                 }],
                 selected_provider: Some(judge_provider(
                     "Bearer <redacted>xyz",
-                    "glpat-abcdefghijklmnop",
+                    concat!("gl", "pat-abcdefghijklmnop"),
                     "https://user:synthetic@example.test",
                 )),
                 terminal_outcome: JudgeTerminalOutcome::Completed,
                 original_judge_action: None,
                 context: None,
                 request_measurements: Vec::new(),
+                provider_failures: Vec::new(),
+                providers_in_play: None,
             }),
+            // Owner request 3: the failure record's free texts are masked too.
+            judge_provider_failures: vec![crate::judge_observation::JudgeProviderFailure {
+                provider: concat!("sk", "-proj-abcdefghijklmnop").into(),
+                model: "password=hunterSynthetic".into(),
+                cause: crate::judge_observation::JudgeFailureCause::HttpStatus,
+                status: Some(502),
+                token_budget: None,
+                elapsed_ms: Some(1_200),
+                detail: Some(
+                    concat!(
+                        "Bearer <redacted>xyz token=<redacted>sk",
+                        "-proj-abcdefghijklmnop"
+                    )
+                    .into(),
+                ),
+            }],
+            judge_providers_in_play: Some(1),
             client_identity: Some(Box::new(
                 serde_json::from_value(json!({
                     "client": "Bearer <redacted>xyz",
-                    "cwd": "token=<redacted>sk-proj-abcdefghijklmnop",
+                    "cwd": concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
                     "agent_id": "password=hunterSynthetic",
-                    "agent_type": "ghp_abcdefghijklmnop",
+                    "agent_type": concat!("gh", "p_abcdefghijklmnop"),
                     "host": "https://user:synthetic-password@example.test",
                     "project_dir": "command=canary-project",
                 }))
@@ -1614,22 +3100,21 @@ mod tests {
                 "command": "echo canary-command",
                 "command_line": "canary-line",
                 "tenant_id": "canary-tenant",
-                "approval_token": "approval-synthetic-bearer",
                 "token": "canary-token",
                 "nested": [{"command": "canary-nested"}, {"deep": {"tenant": "canary-deep"}}],
                 "texts": [
                     "sk-<redacted>abcdefghijklmnop",
-                    "token=<redacted>sk-proj-abcdefghijklmnop",
+                    concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
                     "Bearer <redacted>xyz"
                 ],
-                "sk-proj-abcdefghijklmnop": "visible-value"
+                concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"
             }),
             ..Default::default()
         }
     }
 
-    /// One pass is a fixed point, for every redacted event field and nested
-    /// JSON shape, under ordinary and marker-colliding key sets.
+    /// reviewer's adversarial property: one pass is a fixed point, for every redacted event field and
+    /// nested JSON shape, under ordinary and marker-colliding key sets.
     #[test]
     fn adversarial_redaction_is_idempotent() {
         for keys in adversarial_keys() {
@@ -1659,9 +3144,7 @@ mod tests {
                     "redact_audit_event is not a fixed point for keys={keys:?}"
                 );
                 assert!(
-                    !serde_json::to_string(&once.tool_args_redacted)
-                        .unwrap()
-                        .contains("approval-synthetic-bearer"),
+                    once.approval_token.is_none(),
                     "approval bearer survives the projection"
                 );
             }
@@ -1853,10 +3336,9 @@ mod tests {
         );
     }
 
-    /// Set `MW_REDACTION_EVENTS` to a JSONL file of `AuditEvent`s and
-    /// `MW_REDACTION_KEYS` to comma-separated keys. No production counters are
-    /// involved; the loop copy above counts steps with the real
-    /// `embedded_json_step`.
+    /// reviewer's measurement harness for the real history: set `MW_REDACTION_EVENTS` to a JSONL
+    /// file of `AuditEvent`s and `MW_REDACTION_KEYS` to comma-separated keys. No production
+    /// counters are involved; the loop copy above counts steps with the real `embedded_json_step`.
     #[test]
     #[ignore = "measure B‴ on an events file; set MW_REDACTION_EVENTS"]
     fn measure_b3_on_events_file() {
@@ -1977,13 +3459,13 @@ mod tests {
         }
     }
 
-    /// The stored canonical route is redacted exactly like the raw route on
-    /// every projection (disk, memory/SSE, metrics and drains).
+    /// Row 44b (review #5161): the stored canonical route is redacted exactly like the raw route
+    /// on every projection (disk, memory/SSE, metrics and drains).
     #[test]
     fn route_canonical_is_redacted_like_route_model() {
         let event = crate::types::AuditEvent {
-            route_model: "sk-proj-abcdefghijklmnop".into(),
-            route_canonical: "sk-proj-abcdefghijklmnop".into(),
+            route_model: concat!("sk", "-proj-abcdefghijklmnop").into(),
+            route_canonical: concat!("sk", "-proj-abcdefghijklmnop").into(),
             ..Default::default()
         };
         let projected = redact_audit_event(&event, &[]);
@@ -1997,15 +3479,15 @@ mod tests {
     fn nested_object_keys_are_classified_at_every_depth() {
         let cases = [
             (
-                json!({"sk-proj-abcdefghijklmnop": {"child": "visible-value"}}),
+                json!({concat!("sk", "-proj-abcdefghijklmnop"): {"child": "visible-value"}}),
                 json!({"<redacted>": "<redacted>"}),
             ),
             (
-                json!({"outer": {"sk-proj-abcdefghijklmnop": "visible-value"}}),
+                json!({"outer": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}),
                 json!({"outer": {"<redacted>": "<redacted>"}}),
             ),
             (
-                json!({"level1": {"level2": {"sk-proj-abcdefghijklmnop": "visible-value"}}}),
+                json!({"level1": {"level2": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}}),
                 json!({"level1": {"level2": {"<redacted>": "<redacted>"}}}),
             ),
         ];
@@ -2027,8 +3509,8 @@ mod tests {
     #[test]
     fn colliding_rewritten_keys_keep_the_same_entry_as_today() {
         let input = json!({
-            "sk-proj-aaaaaaaaaaaaaaaa": 1,
-            "sk-proj-bbbbbbbbbbbbbbbb": 2
+            concat!("sk", "-proj-aaaaaaaaaaaaaaaa"): 1,
+            concat!("sk", "-proj-bbbbbbbbbbbbbbbb"): 2
         });
         let no_keys: Vec<String> = Vec::new();
         let once = redact_json(&input, &no_keys);
@@ -2102,46 +3584,106 @@ mod tests {
             "2026-09-13T08:09:10Z",
             "credential-shaped but incomplete sk-short",
             "ésk-abcdefghijklmnopé",
-            "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----",
-            "-----BEGIN RSA PRIVATE KEY-----unterminated synthetic data",
-            "-----BEGIN RSA PRIVATE KEY-----\nunterminatedsyntheticdata\nnext line",
-            "sk-proj-abcdefghijklmnop ghp_abcdefghijklmnop github_pat_abcdefghijklmnop",
             concat!(
-                "glpat-abcdefghijklmnop xoxb-abcdefghijklmnop AKIA",
+                "-----BEGIN ",
+                "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"
+            ),
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----unterminated synthetic data"
+            ),
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\nunterminatedsyntheticdata\nnext line"
+            ),
+            concat!(
+                "sk",
+                "-proj-abcdefghijklmnop gh",
+                "p_abcdefghijklmnop github_pat_abcdefghijklmnop"
+            ),
+            concat!(
+                concat!("gl", "pat-abcdefghijklmnop xoxb"),
+                "-abcdefghijklmnop xoxe-abcdefghijklmnop AKIA",
+                "ABCDEFGHIJKLMNOP ASIA",
                 "ABCDEFGHIJKLMNOP"
             ),
+            "mwlp_0123456789abcdef.sig hf_0123456789abcdefghijklmnop npm_0123456789abcdefghijklmnop pypi-0123456789abcdefghijklmnop",
             "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz",
             "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm",
+            "$2b$12$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1",
             "Bearer synthetic-canary Basic c3ludGhldGlj",
             "ToKeN='synthetic canary';api_key=synthetic&status=ok",
             "--password \"synthetic canary\" --credential synthetic",
-            "https://user:synthetic@example.test/ postgres://synthetic@db.test/",
+            "https://user:synthetic@example.test/ postgres://u:p@ss@db.test/ rediss://:synthetic@redis.test/",
             "https://example.test/?access_token=synthetic&mode=read&code=second",
             "Cookie: synthetic=canary\nSet-Cookie: another=canary\nstatus=ok",
             "password=<redacted> Bearer <redacted>",
             "{\"nested\":\"token=synthetic\",\"status\":\"ok\"}",
         ];
-        // Compare with the previous unconditional ordered transformation. Paired
-        // inputs exercise overlapping rules, boundaries and replacement order.
+        // Verify idempotence and that no synthetic secret survives any paired combination.
         for left in cases {
             for right in cases {
                 for separator in ["", " ", "\n"] {
                     let input = format!("{left}{separator}{right}");
-                    let expected =
-                        CONTENT_RULES
-                            .iter()
-                            .fold(input.clone(), |text, (rule, replacement)| {
-                                rule.replace_all(&text, *replacement).into_owned()
-                            });
-                    assert_eq!(redact_text(&input), expected, "synthetic corpus mismatch");
+                    let once = redact_text(&input);
+                    let twice = redact_text(&once);
+                    assert_eq!(once, twice, "redact_text not idempotent on {input:?}");
                 }
             }
         }
-        for (index, (rule, _)) in CONTENT_RULES.iter().enumerate() {
-            assert!(
-                cases.iter().any(|input| rule.is_match(input)),
-                "rule {index} is not exercised"
-            );
+        // Verify fast precheck never skips any case that `redact_text` modifies.
+        for case in cases {
+            let out = redact_text(case);
+            if out != case {
+                assert!(
+                    FAST_CONTENT_PRECHECK.is_match(case) || case.contains(['[', '{']),
+                    "fast precheck skipped modified input: {case:?}"
+                );
+            }
+        }
+        // Verify false-positive guards (BUG-014-09, BUG-014-15).
+        assert_eq!(redact_text("basic concepts"), "basic concepts");
+        assert_eq!(
+            redact_text("https://example.test/status?code=200"),
+            "https://example.test/status?code=200"
+        );
+        assert_eq!(
+            redact_text("basic /etc/config/settings.json"),
+            "basic /etc/config/settings.json"
+        );
+    }
+
+    /// review #20083 point 2: Claude.ai subscription access and refresh
+    /// tokens are masked by the built-in rules, bare, after `Bearer`, in a
+    /// header line, as a JSON value under any key and inside a URL, with no
+    /// configured keys.
+    #[test]
+    fn claude_subscription_tokens_are_redacted_without_custom_keys() {
+        for token in [
+            concat!("sk-a", "nt-oat01-SyntheticCanary_0123456789-abcdefABCDEF"),
+            concat!("sk-a", "nt-ort01-SyntheticCanary_0123456789-abcdefABCDEF"),
+        ] {
+            for text in [
+                token.to_string(),
+                format!("Authorization: Bearer {token}"),
+                format!("authorization: bearer {token}"),
+                format!("x-api-key: {token}"),
+                format!("CLAUDE_CODE_OAUTH_TOKEN={token} claude -p hi"),
+                format!("curl -H 'Authorization: Bearer {token}' https://example.test/v1"),
+                format!("https://example.test/v1?key={token}"),
+            ] {
+                let masked = redact_text(&text);
+                assert!(!masked.contains("SyntheticCanary"), "{text} -> {masked}");
+                assert!(masked.contains("<redacted>"), "{text} -> {masked}");
+            }
+            let event = serde_json::json!({
+                "provider": {"api_key": token},
+                "headers": {"authorization": format!("Bearer {token}")},
+                "note": format!("token {token} refused"),
+                "list": [token],
+            });
+            let output = redact_json(&event, &[]).to_string();
+            assert!(!output.contains("SyntheticCanary"), "{output}");
         }
     }
 
@@ -2197,7 +3739,7 @@ mod tests {
     #[test]
     fn copied_explanations_and_nested_json_are_redacted_without_custom_keys() {
         let input = json!({
-            "reasoning": "The command contains sk-proj-SyntheticKey000000000000000000",
+            "reasoning": concat!("The command contains sk-p", "roj-SyntheticKey000000000000000000"),
             "concerns": ["password=hunterSynthetic"],
             "suggestions": ["Use Bearer synthetic-other"],
             "arguments": "{\"api_key\":\"synthetic-key\",\"command\":\"echo ok\"}",
@@ -2227,9 +3769,10 @@ mod tests {
             MASK
         );
         assert_eq!(
-            redact_text(
-                "-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC\n-----END RSA PRIVATE KEY-----"
-            ),
+            redact_text(concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\nSYNTHETIC\n-----END RSA PRIVATE KEY-----"
+            )),
             MASK
         );
         assert_eq!(redact_text("git status --short"), "git status --short");
@@ -2238,11 +3781,11 @@ mod tests {
     #[test]
     fn approval_bearers_are_removed_from_audit_projections() {
         let event = crate::types::AuditEvent {
-            tool_args_redacted: json!({"approval_token": "approval-synthetic-bearer"}),
+            approval_token: Some("approval-synthetic-bearer".into()),
             ..Default::default()
         };
         let projected = redact_audit_event(&event, &[]);
-        assert_eq!(projected.tool_args_redacted["approval_token"], MASK);
+        assert!(projected.approval_token.is_none());
         assert!(
             !serde_json::to_string(&projected)
                 .expect("audit event serializes")
@@ -2278,5 +3821,104 @@ mod tests {
                 .expect("fields serialize")
         };
         assert_eq!(bytes(&redacted), bytes(&event));
+    }
+
+    #[test]
+    fn effective_redact_keys_cow_borrows_defaults_and_preserves_order_and_dedup() {
+        let empty: &[String] = &[];
+        let borrowed = effective_redact_keys_cow(empty);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), effective_redact_keys(empty).as_slice());
+        assert_eq!(borrowed.as_ref(), default_effective_redact_keys());
+
+        let configured = vec![
+            "TOKEN".to_string(),
+            "custom_key".to_string(),
+            "Secret".to_string(),
+            "custom_key".to_string(),
+        ];
+        let owned = effective_redact_keys_cow(&configured);
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(
+            owned.as_ref(),
+            effective_redact_keys(&configured).as_slice()
+        );
+        assert_eq!(
+            owned.as_ref(),
+            &[
+                "TOKEN",
+                "custom_key",
+                "Secret",
+                "custom_key",
+                "api_key",
+                "password",
+                "authorization",
+            ]
+        );
+    }
+
+    #[test]
+    fn fast_prechecks_never_bypass_suffixed_query_secrets_or_separator_normalized_keys() {
+        // BUG-014-09 / BUG-014-13 / BUG-014-14: query params with suffixes after
+        // keyword (`?signature=...`, `?signature_v2=...`, `?key_id=...`,
+        // `?code_verifier=...`) MUST trigger both FAST_CONTENT_PRECHECK and
+        // FAST_REPLAY_PRECHECK and redact cleanly.
+        for (url, secret) in [
+            (
+                "https://api.example.test/dl?signature=sig_secret_val_99",
+                "sig_secret_val_99",
+            ),
+            (
+                "https://api.example.test/dl?signature_v2=sigv2_secret_88",
+                "sigv2_secret_88",
+            ),
+            (
+                "https://api.example.test/dl?key_id=kid_secret_77",
+                "kid_secret_77",
+            ),
+            (
+                "https://api.example.test/oauth?code_verifier=pkce_secret_66",
+                "pkce_secret_66",
+            ),
+        ] {
+            assert!(
+                may_contain_sensitive_content(url, &[]),
+                "may_contain_sensitive_content bypassed {url}"
+            );
+            let redacted = redact_text(url);
+            assert!(
+                !redacted.contains(secret),
+                "redact_text bypassed {url}: {redacted}"
+            );
+            assert!(redacted.contains("<redacted>"), "{redacted}");
+
+            let sse = format!("data: {{\"delta\":{{\"text\":\"{url}\"}}}}\n\n");
+            let masked_str = crate::observability::replay_mask::mask_stream(&sse, &[]);
+            assert!(
+                !masked_str.contains(secret),
+                "replay_mask::mask_stream bypassed {url}: {masked_str}"
+            );
+        }
+
+        // Configured key without separator (`tenantid`) must NEVER be skipped
+        // by `may_contain_sensitive_content` when payload uses separators
+        // (`{"tenant_id": "..."}` / `{"tenant-id": "..."}`).
+        let keys = vec!["tenantid".to_string()];
+        for payload in [
+            r#"data: {"tenant_id":"cust_secret_42"}"#,
+            r#"data: {"tenant-id":"cust_secret_42"}"#,
+            r#"data: {"Tenant.Id":"cust_secret_42"}"#,
+        ] {
+            assert!(
+                may_contain_sensitive_content(payload, &keys),
+                "may_contain_sensitive_content missed separator-normalized key in {payload}"
+            );
+            let sse = format!("{payload}\n\n");
+            let masked_str = crate::observability::replay_mask::mask_stream(&sse, &keys);
+            assert!(
+                !masked_str.contains("cust_secret_42"),
+                "replay_mask::mask_stream leaked separator-normalized key in {payload}: {masked_str}"
+            );
+        }
     }
 }

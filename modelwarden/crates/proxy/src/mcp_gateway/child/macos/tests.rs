@@ -342,3 +342,43 @@ fn only_esrch_proves_the_group_absent_and_eperm_keeps_polling() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn production_spawn_prunes_resolved_and_does_not_poison_future_launches() {
+    let (mut first, registry) = fixture("printf 'ready\\n'; exec /bin/sleep 30");
+    let reader = ready(&mut first).await;
+    // Dropping without cleanup retains custody (emergency SIGKILL sent).
+    drop(first);
+    assert!(registry.require_empty().is_err());
+    require_eof(reader).await;
+
+    // Poll briefly until the killed fixture exits and `prune_resolved()` reaps it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && registry.prune_resolved() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(registry.prune_resolved(), 0);
+
+    // Even while an unresolved record is retained in `registry`, production
+    // `enforce_empty = false` does not permanently brick unrelated launches.
+    registry.retain(RetainedChild {
+        child: None,
+        leader: unsafe { libc::getpid() },
+        wait_started: true,
+        reason: "synthetic unresolved group".to_string(),
+    });
+    assert!(registry.require_empty().is_err());
+    let command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "echo ready".to_string(),
+    ];
+    let mut third = GroupChild::spawn_inner(&command, &BTreeMap::new(), registry.clone(), false)
+        .expect("non-poisoning launch must succeed even when prior owner is unresolved");
+    let reader3 = ready(&mut third).await;
+    require_eof(reader3).await;
+    third
+        .cleanup(Instant::now() + Duration::from_secs(2))
+        .await
+        .expect("third cleanup");
+}

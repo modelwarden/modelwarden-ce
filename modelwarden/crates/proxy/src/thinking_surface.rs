@@ -5,16 +5,22 @@
 //! only adds the source label and the route/binding identity; it does not
 //! re-implement precedence.
 
+#[cfg(test)]
 use std::collections::HashMap;
 
+#[cfg(test)]
 use mw_core::config::{ModelLimitConfig, ModelWardenConfig};
+#[cfg(test)]
 use mw_core::types::RouteProviderThinkingSnapshot;
 
+#[cfg(test)]
 use crate::dashboard_catalog::CatalogStore;
+#[cfg(test)]
 use crate::route::persisted_thinking_profile;
+#[cfg(test)]
 use crate::thinking_profiles::{client_binding_thinking, profile_from_discovered_limit};
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn snapshots_for_config(
     config: &ModelWardenConfig,
     live_limits: &HashMap<String, ModelLimitConfig>,
@@ -32,26 +38,10 @@ pub(crate) fn snapshots_for_config(
         let Some(providers) = config.route.get(route_key) else {
             continue;
         };
-        let Some(provider) = providers.first() else {
-            continue;
-        };
-        let binding_index = 0;
-        {
-            let Ok(resolved) = config.resolve_provider_metadata(provider) else {
-                rows.push(RouteProviderThinkingSnapshot {
-                    route_key: route_key.clone(),
-                    binding_index,
-                    provider_ref: provider
-                        .provider_ref
-                        .clone()
-                        .unwrap_or_else(|| provider.name.clone()),
-                    priority: provider.priority,
-                    levels: Vec::new(),
-                    source: None,
-                    default_only: false,
-                });
-                continue;
-            };
+        for (binding_index, provider) in providers.iter().enumerate() {
+            let resolved = config
+                .resolve_provider_metadata(provider)
+                .unwrap_or_else(|_| provider.clone());
             let provider_ref = provider
                 .provider_ref
                 .clone()
@@ -59,32 +49,32 @@ pub(crate) fn snapshots_for_config(
             let model = resolved.model.trim();
             let live_limit = live_limits.get(&model.to_ascii_lowercase());
             let live_profile = live_limit.and_then(profile_from_discovered_limit);
-            let catalog_metadata =
-                catalogs.binding_metadata(&config.provider_security, &resolved, live_limits);
-            let private_catalog_limit = catalog_metadata.owner_limit_for(&resolved).cloned();
+            let private_catalog_limit = catalogs.metadata(&config.provider_security, &resolved);
             let private_catalog = private_catalog_limit
                 .as_ref()
                 .and_then(profile_from_discovered_limit);
             let stored = persisted_thinking_profile(
                 config,
-                &resolved,
                 &provider_ref,
                 &resolved.endpoint,
                 provider.models_dev_provider.as_deref(),
                 model,
             );
-            let synthetic_allowed = catalog_metadata.allows_synthetic_for_provider(&resolved);
+            let chatgpt_subscription = crate::dashboard_catalog::is_trusted_chatgpt_provider(
+                &config.provider_security,
+                &resolved,
+            );
 
             let effective = if config.enabled {
                 client_binding_thinking(
                     provider.thinking.as_ref(),
                     model,
-                    synthetic_allowed,
+                    chatgpt_subscription,
                     private_catalog.as_ref(),
                     live_profile.as_ref(),
                     stored.as_ref(),
                     config.proxy.learned_thinking_max_age_days,
-                    // The same rank the request path uses, so the source
+                    // The same rank the request path uses (S6), so the source
                     // this view shows is the source the request path picked.
                     config.proxy.catalog_over_guess,
                     || crate::thinking_profiles::catalog_profile_for_binding(config, &resolved),
@@ -178,15 +168,11 @@ mod tests {
         let mut config = ModelWardenConfig::default_valid();
         let mut operator = provider("operator-binding", "c9-operator-model", 0);
         operator.thinking = thinking(&["low", "high"]);
-        let discovery = provider("discovery-binding", "c9-discovery-model", 0);
-        let none = provider("none-binding", "c9-none-model", 0);
+        let discovery = provider("discovery-binding", "c9-discovery-model", 1);
+        let none = provider("none-binding", "c9-none-model", 2);
         config
             .route
-            .insert("c9-operator-route".into(), vec![operator]);
-        config
-            .route
-            .insert("c9-discovery-route".into(), vec![discovery]);
-        config.route.insert("c9-none-route".into(), vec![none]);
+            .insert("c9-route".into(), vec![operator, discovery, none]);
 
         let live = HashMap::from([(
             "c9-discovery-model".to_string(),
@@ -252,12 +238,12 @@ mod tests {
         assert!(snapshots[0].default_only);
     }
 
-    /// The Routing page now shows this snapshot's levels for a binding without
-    /// an operator map, so the catalog's levels must reach the snapshot only
-    /// where the request path would apply them: with `proxy.models_dev_levels`
-    /// covering the binding's format, never once an upstream rejected the
-    /// mapping for this import, and never over an operator map. A model in the
-    /// built-in table is labelled as such.
+    /// review #5064: the Routing page now shows this snapshot's levels for a
+    /// binding without an operator map, so the catalog's levels must reach
+    /// the snapshot only where the request path would apply them: with
+    /// `proxy.models_dev_levels` covering the binding's format, never once an
+    /// upstream rejected the mapping for this import, and never over an
+    /// operator map. A model in the built-in table is labelled as such.
     #[test]
     fn snapshot_takes_catalog_levels_only_where_the_request_path_would() {
         use crate::thinking_profiles::tests::{TEST_CATALOG_IMPORT, catalog_with};
@@ -285,13 +271,10 @@ mod tests {
             let mut catalog_binding = provider("catalog-binding", model, 0);
             catalog_binding.endpoint = "https://api.deepseek.com/v1".into();
             catalog_binding.thinking = thinking_map;
-            let table_binding = provider("table-binding", "gemini-3-flash", 0);
+            let table_binding = provider("table-binding", "gemini-3-flash", 1);
             config
                 .route
-                .insert("levels-catalog-route".into(), vec![catalog_binding]);
-            config
-                .route
-                .insert("levels-table-route".into(), vec![table_binding]);
+                .insert("levels-route".into(), vec![catalog_binding, table_binding]);
             config
         };
         let row = |snapshots: &[RouteProviderThinkingSnapshot], name: &str| {

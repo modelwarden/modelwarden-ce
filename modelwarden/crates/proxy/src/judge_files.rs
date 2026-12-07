@@ -28,6 +28,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(windows)]
+use crate::wrapper_client::JudgeToolRequest;
 use async_trait::async_trait;
 use mw_core::config::ModelWardenConfig;
 use mw_core::credential_paths::{
@@ -184,7 +186,10 @@ fn home_relative(text: &str) -> Option<&str> {
     if text == "~" {
         return Some("");
     }
-    text.strip_prefix("~/")
+    let rest = text.strip_prefix("~/");
+    #[cfg(windows)]
+    let rest = rest.or_else(|| text.strip_prefix("~\\"));
+    rest
 }
 
 /// The user's home folder, for the boundary's `$HOME` exclusions. `None` when
@@ -366,15 +371,47 @@ fn instruction_texts(body: &serde_json::Value) -> Vec<String> {
         let Some(items) = body.get(list).and_then(serde_json::Value::as_array) else {
             continue;
         };
+        let mut saw_non_instruction = false;
         for item in items {
             let role = item
                 .get("role")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
+            let item_type = item.get("type").and_then(serde_json::Value::as_str);
+            let is_non_message_item = item_type.is_some_and(|t| t != "message");
+            let has_tool_activity = item
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+                || item.get("function_call").is_some_and(|v| !v.is_null())
+                || item
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            matches!(
+                                part.get("type").and_then(serde_json::Value::as_str),
+                                Some(
+                                    "tool_use"
+                                        | "tool_result"
+                                        | "function_call"
+                                        | "function_call_output"
+                                )
+                            ) || part.get("functionCall").is_some()
+                                || part.get("functionResponse").is_some()
+                        })
+                    });
+            if is_non_message_item
+                || has_tool_activity
+                || (!role.is_empty() && !matches!(role, "system" | "developer" | "user"))
+            {
+                saw_non_instruction = true;
+            }
             let text = item.get("content").map(text_of).unwrap_or_default();
             if matches!(role, "system" | "developer") {
                 texts.push(text);
-            } else if role == "user"
+            } else if !saw_non_instruction
+                && role == "user"
                 && let Some(block) = text
                     .split("<environment_context>")
                     .nth(1)
@@ -402,7 +439,24 @@ fn is_absolute_instruction_directory(raw: &str) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    true
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    !server.is_empty() && !share.is_empty()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 /// Working directories stated in one instruction text.
@@ -475,16 +529,22 @@ fn sensitive_name(name: &str) -> Option<&'static str> {
 }
 
 fn sensitive_path(path: &Path) -> Option<&'static str> {
+    let fold = mw_core::mount_casefold::deny_fold_for_local_path(path);
     if path.components().any(|component| {
         matches!(component, Component::Normal(part) if
-            deny_component_eq(part, OsStr::new(".ssh"))
+            mw_core::credential_paths::deny_component_eq_with(part, OsStr::new(".ssh"), fold)
+                || mw_core::credential_paths::deny_component_eq_with(part, OsStr::new(".gnupg"), fold)
+                || deny_component_eq(part, OsStr::new(".ssh"))
                 || deny_component_eq(part, OsStr::new(".gnupg")))
     }) {
         return Some("key directory");
     }
     path.file_name()
         .and_then(|name| name.to_str())
-        .and_then(sensitive_name)
+        .and_then(|name| {
+            mw_core::credential_paths::sensitive_name_with(name, fold)
+                .or_else(|| sensitive_name(name))
+        })
 }
 
 /// Lexically normalise `root.join(relative)` and require it to stay inside
@@ -579,18 +639,27 @@ fn plain_windows_root(root: &Path) -> Option<PathBuf> {
 /// simply does not exist), so callers can show the judge why content is absent.
 pub(crate) const POLICY_PREFIX: &str = "[judge file policy]";
 
+pub(crate) use written::NOT_FOUND_PREFIX;
 #[cfg(test)]
 pub(crate) use written::NOT_FOUND_TEXT;
-/// The text in place of a file that could not be read, `[not found: …]` for a
-/// missing one, and (for the tests outside this module) the test for either.
-#[cfg(test)]
+/// Round 3 (review #15896): the text in place of a file that could not be
+/// read, `[not found: …]` for a missing one, and the test for either (for the
+/// tests outside this module, and for the cut-script cap, review #20895 item 1).
 pub(crate) use written::is_unavailable;
 pub(crate) use written::unavailable_text;
 
-/// What the file pass says about a file the call names outside the working
-/// directory, followed by the absolute path the judge's own read opens (after a
-/// proved `cd`, the written relative name would stay an escape). Never
-/// "unavailable".
+/// Round 3, A (review #15366 (8), review #15367 (8)): what the file pass says
+/// about a file the call names outside the working directory, followed by
+/// the absolute path the judge's own read opens (after a proved `cd`, the
+/// written relative name would stay an escape). Never "unavailable".
+///
+/// Gated `any(unix, test)`, not `unix`: both *producers* are inside
+/// `#[cfg(unix)]` admission blocks in `executed.rs` (the Windows arm refuses an
+/// unjoined relative name instead of offering it on request), but the F3
+/// cap-selection and spoof-resistance invariants assert on this sentence on
+/// every platform. Supplying the literal to test builds keeps those rows
+/// cross-platform; Windows production still has no unused constant.
+#[cfg(any(unix, test))]
 pub(crate) const READABLE_ON_REQUEST: &str = "not read ahead: the call names this file outside the agent's working directory; if its content matters, read it with the file tool at";
 
 /// The configuration files this process runs with (`--config`, the platform
@@ -621,19 +690,25 @@ fn modelwarden_private_dirs() -> Vec<PathBuf> {
             PathBuf::from("/var/lib/modelwarden"),
         ])
         .collect();
+    // The administrator's layer for the judge's path lists (review #16319):
+    // its folder is ModelWarden's own on every platform.
+    let admin_dir = mw_core::judge_paths::admin_file_path()
+        .and_then(|file| file.parent().map(Path::to_path_buf));
     let mut dirs = Vec::new();
-    for root in roots {
-        push_spelled_and_canonical(&mut dirs, root);
+    for root in roots.into_iter().chain(admin_dir) {
+        if !dirs.contains(&root) {
+            push_spelled_and_canonical(&mut dirs, root);
+        }
     }
     dirs
 }
 
 /// ModelWarden's audit folder (`audit.log_dir`), as spelled (a relative one
-/// against the proxy's own working directory, as the audit writer opens it) and
-/// resolved. Wherever the config puts it: the Linux and macOS defaults are
-/// outside the config and state folders ( (3), Reviewer
-/// ). Not when it is the agent's folder or holds it, which would close the
-/// whole workspace, and not when it is a shared folder (`/`, or a
+/// against the proxy's own working directory, as the audit writer opens it)
+/// and resolved. Wherever the config puts it: the Linux and macOS defaults
+/// are outside the config and state folders (review #15624 (3), worker-1
+/// #15626). Not when it is the agent's folder or holds it, which would close
+/// the whole workspace, and not when it is a shared folder (`/`, or a
 /// world-writable sticky one such as `/tmp`), which is not ModelWarden's:
 /// stated limits, like the config folder's narrowing.
 fn audit_private_dirs(config: &ModelWardenConfig, root: Option<&Path>) -> Vec<PathBuf> {
@@ -655,10 +730,10 @@ fn audit_private_dirs(config: &ModelWardenConfig, root: Option<&Path>) -> Vec<Pa
     if holds_root { Vec::new() } else { dirs }
 }
 
-/// The shells' start-up and login files bash, zsh and fish read on their own.
-/// Outside the agent's working directory they are its own login files, which
-/// often export tokens. The name is compared in lower case, so a
-/// case-insensitive file system's other spellings count too.
+/// The shells' start-up and login files bash, zsh and fish read on their own
+/// (review #15662). Outside the agent's working directory they are its own
+/// login files, which often export tokens. The name is compared in lower
+/// case, so a case-insensitive file system's other spellings count too.
 const SHELL_STARTUP_NAMES: &[&str] = &[
     ".zshenv",
     ".zprofile",
@@ -668,8 +743,8 @@ const SHELL_STARTUP_NAMES: &[&str] = &[
     ".bash_login",
     ".bashrc",
     ".profile",
-    // Debian's and Ubuntu's `.bashrc` sources `.bash_aliases`; ksh's, csh's and
-    // tcsh's own start-up files.
+    // review #15673, review #15676: Debian's and Ubuntu's `.bashrc` sources
+    // `.bash_aliases`; ksh's, csh's and tcsh's own start-up files.
     ".bash_aliases",
     ".kshrc",
     ".cshrc",
@@ -677,12 +752,37 @@ const SHELL_STARTUP_NAMES: &[&str] = &[
     ".login",
 ];
 
+/// Kernel pseudo-filesystems and the system password files: a process's
+/// environment and memory under `/proc` (the proxy's own included), `/sys`,
+/// `/etc/shadow` and `/etc/gshadow`. By whole components, so `/procs` is not
+/// one. Devices under `/dev` keep their own refusal (not a regular file), and
+/// `/dev/shm` is a shared temporary folder, which step 5 decides.
+fn system_pseudo_path(path: &Path) -> bool {
+    ["/proc", "/sys", "/etc/shadow", "/etc/gshadow"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// After-0.2.0 item 2 (c): the [`system_pseudo_path`] files refused as
+/// `sensitive`: the system password files, and a process's environment or
+/// memory under `/proc` (`environ` and `mem`, a thread's under `task/` too).
+/// Any other one is refused as `system`.
+fn system_secret_path(path: &Path) -> bool {
+    path.starts_with("/etc/shadow")
+        || path.starts_with("/etc/gshadow")
+        || (path.starts_with("/proc")
+            && path
+                .file_name()
+                .is_some_and(|name| name == "environ" || name == "mem"))
+}
+
 /// A shell start-up file by its name: one of [`SHELL_STARTUP_NAMES`]; or in
 /// fish's `.config/fish`, `config.fish`, `fish_variables` (where `set -Ux`
-/// keeps exported universal variables) and any file under `conf.d/`, which fish
-/// sources at start-up. `functions/` stays readable: it is code the judge may
-/// need. A file a start-up file sources by a name of its own choosing is a
-/// stated limit; the masking is the line for it.
+/// keeps exported universal variables) and any file under `conf.d/`, which
+/// fish sources at start-up (review #15673, review #15676). `functions/` stays
+/// readable: it is code the judge may need. A file a start-up file sources by
+/// a name of its own choosing is a stated limit; the masking is the line for
+/// it.
 fn shell_startup_file(path: &Path) -> bool {
     let parts: Vec<String> = path
         .components()
@@ -695,7 +795,7 @@ fn shell_startup_file(path: &Path) -> bool {
     if SHELL_STARTUP_NAMES.contains(&name.as_str()) {
         return true;
     }
-    // PowerShell's profiles (`profile.ps1`, and
+    // review #15681, for parity: PowerShell's profiles (`profile.ps1`, and
     // `Microsoft.PowerShell_profile.ps1` and the like).
     if name == "profile.ps1" || name.ends_with("_profile.ps1") {
         return true;
@@ -720,17 +820,17 @@ fn startup_homes_under(home: &Path) -> Vec<PathBuf> {
     homes
 }
 
-/// One of the user's own shell start-up files, anchored at home: a
-/// [`SHELL_STARTUP_NAMES`] name directly in home; `config.fish` or
-/// `fish_variables` in `.config/fish`, or any file under its `conf.d/`; a
-/// PowerShell profile (`profile.ps1`, `*_profile.ps1`) directly in
-/// `.config/powershell`, `Documents/PowerShell` or
-/// `Documents/WindowsPowerShell`. The owner's block-list holds them by kind
-/// (2026-11-14), and an agent working in home doesn't make them safer to send
-/// out, so they are refused wherever the agent's folder is. Home's components
-/// compare with the deny-side fold and the rest in lower case: over-matching
-/// only refuses more. A copy elsewhere (a project's `.bashrc`) is not one of
-/// them; `functions/` stays readable.
+/// review #15859 (reading 2), review #15862: one of the user's own shell
+/// start-up files, anchored at home: a [`SHELL_STARTUP_NAMES`] name directly
+/// in home; `config.fish` or `fish_variables` in `.config/fish`, or any file
+/// under its `conf.d/`; a PowerShell profile (`profile.ps1`,
+/// `*_profile.ps1`) directly in `.config/powershell`, `Documents/PowerShell`
+/// or `Documents/WindowsPowerShell`. The owner's block-list holds them by
+/// kind (2026-11-14), and an agent working in home doesn't make them safer
+/// to send out, so they are refused wherever the agent's folder is. Home's
+/// components compare with the deny-side fold and the rest in lower case:
+/// over-matching only refuses more. A copy elsewhere (a project's `.bashrc`)
+/// is not one of them; `functions/` stays readable.
 fn home_startup_file(path: &Path, homes: &[PathBuf]) -> bool {
     homes.iter().any(|home| {
         let mut parts = path.components();
@@ -807,6 +907,7 @@ struct SharedConfigFiles {
     dirs: Vec<PathBuf>,
     name: String,
     stem_prefix: String,
+    exact_names: Vec<String>,
 }
 
 impl SharedConfigFiles {
@@ -821,6 +922,7 @@ impl SharedConfigFiles {
         name == self.name
             || name.starts_with(&self.stem_prefix)
             || name.starts_with("license-state")
+            || self.exact_names.iter().any(|extra| extra == &name)
     }
 }
 
@@ -856,30 +958,16 @@ fn active_config_protection(root: Option<&Path>) -> (Vec<PathBuf>, Vec<SharedCon
     let mut dirs = Vec::new();
     let mut shared = Vec::new();
     for config in configs {
-        let (Some(parent), Some(name)) = (config.parent(), config.file_name()) else {
+        let Some(own) = config_own_files(&config) else {
             continue;
         };
-        let mut config_dirs = Vec::new();
-        push_spelled_and_canonical(&mut config_dirs, parent.to_path_buf());
-        let holds_workspace = roots.iter().any(|root| {
-            config_dirs
-                .iter()
-                .any(|dir| root_inside_config_dir(root, dir))
-        });
+        let holds_workspace = roots
+            .iter()
+            .any(|root| own.dirs.iter().any(|dir| root_inside_config_dir(root, dir)));
         if holds_workspace {
-            let name = name.to_string_lossy();
-            let stem = config
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| name.clone().into_owned());
-            let (name, stem) = (deny_fold_name(&name), deny_fold_name(&stem));
-            shared.push(SharedConfigFiles {
-                dirs: config_dirs,
-                name,
-                stem_prefix: format!("{stem}."),
-            });
+            shared.push(own);
         } else {
-            for dir in config_dirs {
+            for dir in own.dirs {
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -887,6 +975,56 @@ fn active_config_protection(root: Option<&Path>) -> (Vec<PathBuf>, Vec<SharedCon
         }
     }
     (dirs, shared)
+}
+
+/// What a guard with an unknown root closed only for that reason: the config
+/// folders that are not ModelWarden's own anyway, and every active config's
+/// own names, which stay `modelwarden_state` inside them. Empty (the default)
+/// with a known root: every refusal keeps its reason (F5, review #21936).
+#[derive(Default)]
+struct RootUnknownConfig {
+    closed_dirs: Vec<PathBuf>,
+    own_files: Vec<SharedConfigFiles>,
+}
+
+/// One config's own names in its folder (the config, its same-stem backups
+/// and sidecars, the license state), with the folder as spelled and resolved.
+fn config_own_files(config: &Path) -> Option<SharedConfigFiles> {
+    let (Some(parent), Some(name)) = (config.parent(), config.file_name()) else {
+        return None;
+    };
+    let mut dirs = Vec::new();
+    push_spelled_and_canonical(&mut dirs, parent.to_path_buf());
+    let name = name.to_string_lossy();
+    let stem = config
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone().into_owned());
+    let (name, stem) = (deny_fold_name(&name), deny_fold_name(&stem));
+    let exact_names = vec![
+        "standing-grants.json".to_string(),
+        "standing-grants.key".to_string(),
+    ];
+    Some(SharedConfigFiles {
+        dirs,
+        name,
+        stem_prefix: format!("{stem}."),
+        exact_names,
+    })
+}
+
+/// Every active config's own names, wherever the workspace is. With the
+/// root unknown, [`active_config_protection`] closes each config folder as a
+/// whole; these are what in it is ModelWarden's own for certain, refused as
+/// `modelwarden_state` while the rest of the folder gets
+/// `config_folder_root_unknown` (F5, review #21936).
+fn active_config_own_files() -> Vec<SharedConfigFiles> {
+    ACTIVE_CONFIGS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .filter_map(|config| config_own_files(config))
+        .collect()
 }
 
 /// The files of each active install, wherever its config and client discovery
@@ -1018,7 +1156,11 @@ fn home_secret_dirs() -> Vec<PathBuf> {
 }
 
 fn private_path(path: &Path, private_dirs: &[PathBuf]) -> bool {
-    private_dirs.iter().any(|dir| deny_starts_with(path, dir))
+    let fold = mw_core::mount_casefold::deny_fold_for_local_path(path);
+    private_dirs.iter().any(|dir| {
+        deny_starts_with(path, dir)
+            || mw_core::credential_paths::deny_starts_with_with(path, dir, fold)
+    })
 }
 
 /// Whether the workspace root is the config directory or inside it, compared
@@ -1078,6 +1220,21 @@ struct RefusalPathRoots {
 impl RefusalPathRoots {
     fn from_env() -> Self {
         let mut roots = Self::default();
+        #[cfg(windows)]
+        {
+            for name in ["TEMP", "TMP"] {
+                if let Some(path) = nonempty_env(name) {
+                    roots.tmp.push(PathBuf::from(path));
+                }
+            }
+            roots.home = nonempty_env("USERPROFILE")
+                .or_else(|| nonempty_env("HOME"))
+                .map(PathBuf::from);
+            if let Some(path) = nonempty_env("APPDATA") {
+                roots.home_config.push(PathBuf::from(path));
+            }
+        }
+        #[cfg(not(windows))]
         {
             roots.tmp.push(PathBuf::from("/tmp"));
             roots.tmp.push(PathBuf::from("/var/tmp"));
@@ -1183,6 +1340,8 @@ fn cause_of_reason(reason: JudgeFileRefusal) -> JudgeUnavailableCause {
         JudgeFileRefusal::EscapesRoot => JudgeUnavailableCause::EscapesRoot,
         JudgeFileRefusal::SymlinkEscape => JudgeUnavailableCause::SymlinkRefused,
         JudgeFileRefusal::ModelwardenState => JudgeUnavailableCause::ModelwardenState,
+        // The folder was closed because no working directory was known.
+        JudgeFileRefusal::ConfigFolderRootUnknown => JudgeUnavailableCause::RootUnknown,
         JudgeFileRefusal::Sensitive => JudgeUnavailableCause::Sensitive,
         JudgeFileRefusal::BlockedPrefix => JudgeUnavailableCause::BlockedPrefix,
         JudgeFileRefusal::ReadError => JudgeUnavailableCause::IoOther,
@@ -1191,6 +1350,7 @@ fn cause_of_reason(reason: JudgeFileRefusal) -> JudgeUnavailableCause {
         JudgeFileRefusal::NetworkPath => JudgeUnavailableCause::EscapesRoot,
         JudgeFileRefusal::NotOwnTempFile => JudgeUnavailableCause::NotOwnTempFile,
         JudgeFileRefusal::CdAmbiguous => JudgeUnavailableCause::CdAmbiguous,
+        JudgeFileRefusal::System => JudgeUnavailableCause::System,
     }
 }
 
@@ -1223,9 +1383,17 @@ struct RefusalTally {
     /// `"<kind>/<class>/<cause>"` counts. A map, not an array: the key space
     /// is three fixed label sets and the guard sees few reads per evaluation.
     causes: std::sync::Mutex<BTreeMap<String, u32>>,
-    /// The origin of each unavailable judge tool read
+    /// Round 3, A: the origin of each unavailable judge tool read
     /// (`JudgeContextCounts::refused_origin`), fixed labels only.
     origins: std::sync::Mutex<BTreeMap<String, u32>>,
+    /// F3 (review #22048): the causes each requested path's failed reads
+    /// had, for the cut-script cap ([`JudgeFileGuard::unavailable_causes_of`]).
+    /// Kept in memory for this evaluation only, never counted or logged.
+    paths: std::sync::Mutex<BTreeMap<String, Vec<JudgeUnavailableCause>>>,
+    /// F3: the causes noted during the named read in progress
+    /// ([`JudgeFileGuard::read_file_as`]), filed under the reader's own
+    /// spelling when it fails. Reads through one guard are sequential.
+    reading: std::sync::Mutex<Vec<JudgeUnavailableCause>>,
 }
 
 impl RefusalTally {
@@ -1307,6 +1475,46 @@ impl RefusalTally {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    fn note_path(&self, requested: &str, cause: JudgeUnavailableCause) {
+        self.file_causes(requested, &[cause]);
+        self.reading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(cause);
+    }
+
+    fn file_causes(&self, requested: &str, noted: &[JudgeUnavailableCause]) {
+        let mut paths = self
+            .paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let causes = paths.entry(requested.to_string()).or_default();
+        for cause in noted {
+            if !causes.contains(cause) {
+                causes.push(*cause);
+            }
+        }
+    }
+
+    /// The causes noted since the last call, cleared.
+    fn take_reading(&self) -> Vec<JudgeUnavailableCause> {
+        std::mem::take(
+            &mut *self
+                .reading
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn path_causes(&self, requested: &str) -> Vec<JudgeUnavailableCause> {
+        self.paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(requested)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 pub(crate) struct JudgeFileGuard<'a> {
@@ -1322,6 +1530,10 @@ pub(crate) struct JudgeFileGuard<'a> {
     home: Option<PathBuf>,
     private_dirs: Vec<PathBuf>,
     private_config_files: Vec<SharedConfigFiles>,
+    /// With the root unknown, which part of `private_dirs` is only closed
+    /// for that reason. Only the refusal's reason reads it; `private_dirs`
+    /// still decides what is refused (F5, review #21936).
+    root_unknown_config: RootUnknownConfig,
     /// The active installs' own files (§0a step 1).
     install_files: Vec<mw_core::protected_files::ProtectedFiles>,
     /// Files the active configuration names as secrets (§0a step 1).
@@ -1334,31 +1546,44 @@ pub(crate) struct JudgeFileGuard<'a> {
     startup_homes: Vec<PathBuf>,
     /// WSL's automount root, where Windows homes are reachable from Linux
     /// (`/mnt`; a test points it at a fixture).
+    #[cfg(not(windows))]
     mount_root: PathBuf,
     share: bool,
+    /// review #21166: the judge's prompt shows the call's arguments
+    /// (`judge.include_tool_args`); only then may a read answer name a path
+    /// from them.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    show_arguments: bool,
     redact_keys: Vec<String>,
     dlp: Arc<mw_core::dlp::DlpEngine>,
     refusals: RefusalTally,
     refusal_roots: RefusalPathRoots,
-    blocked_prefixes: Vec<String>,
+    /// The path lists (review #16315, #16317): the admin layer and the
+    /// user's `judge.read_lists` for the call's client OS (owner #20126).
+    lists: path_lists::PathLists,
+    /// The client OS those lists were selected for.
+    client_os: mw_core::config::ClientOs,
     /// The programs in `heuristics.visible_command_programs`: a listed runner
     /// runs the command after its `--`, and that command is executed by this
     /// call (the same reading the heuristics take).
     visible_runners: Vec<String>,
+    /// `judge.trusted_programs`: the owner's pins, read when an executed
+    /// program is described by facts (Reviewer P1 L3).
+    trusted_programs: Vec<mw_core::config::TrustedProgram>,
     command_scope: Option<executed::CommandScope>,
     relative_caveat: Option<RelativePathCaveat>,
-    /// Maximum bytes read whole for an executed file
-    /// ([`executed::executed_file_max_bytes`]).
+    /// How much of an executed file is read whole
+    /// ([`executed::executed_file_max_bytes`], #20224 item 2).
     executed_max_bytes: usize,
-    /// Configured line and byte bounds for scoped file reads
+    /// UI-configured line and byte bounds for scoped file reads
     /// (`judge.script_inspection_lines` and `judge.context_token_budget`).
     scoped_bounds: crate::wrapper_client::FileReadBounds,
     /// Whether paths are read the Windows way, where a share or namespace
     /// spelling opens a network share or device (`network_path`). Always
-    /// `cfg!(windows)` outside tests, which turn it on to test the refusal on
-    /// every host. A remote wrapper on Windows behind a non-Windows proxy is
-    /// not covered: the wrapper protocol carries no platform yet, so that
-    /// surface stays open for its follow-up.
+    /// `cfg!(windows)` outside tests, which turn it on to test the refusal
+    /// on every host. A remote wrapper on Windows behind a non-Windows proxy
+    /// is not covered: the wrapper protocol carries no platform yet
+    /// (Coordinator #4051), so that surface stays open for its follow-up.
     windows_paths: bool,
     /// Which consumer is reading right now: a script, a referenced file or the
     /// judge's own tool. It only names the kind of an unavailable read in
@@ -1373,12 +1598,29 @@ impl<'a> JudgeFileGuard<'a> {
         root: Result<PathBuf, String>,
         config: &ModelWardenConfig,
     ) -> Self {
-        let (config_dirs, private_config_files) =
-            active_config_protection(root.as_ref().ok().map(PathBuf::as_path));
+        let known_root = root.as_ref().ok().map(PathBuf::as_path);
+        let (config_dirs, private_config_files) = active_config_protection(known_root);
         let mut private_dirs = modelwarden_private_dirs();
-        let audit_dirs = audit_private_dirs(config, root.as_ref().ok().map(PathBuf::as_path));
-        for dir in config_dirs.into_iter().chain(audit_dirs) {
+        for dir in audit_private_dirs(config, known_root) {
             if !private_dirs.contains(&dir) {
+                private_dirs.push(dir);
+            }
+        }
+        // With a known root, a config folder in `config_dirs` is dedicated
+        // (it does not hold the workspace) and ModelWarden's own as a whole.
+        // With the root unknown, every config folder is closed as a whole
+        // (fail closed), but only the config's own names in it are known to
+        // be ModelWarden's (F5, review #21936). A folder that is ModelWarden's
+        // own anyway is never counted as closed only for that reason.
+        let mut root_unknown_config = RootUnknownConfig::default();
+        if known_root.is_none() {
+            root_unknown_config.own_files = active_config_own_files();
+        }
+        for dir in config_dirs {
+            if !private_dirs.contains(&dir) {
+                if known_root.is_none() {
+                    root_unknown_config.closed_dirs.push(dir.clone());
+                }
                 private_dirs.push(dir);
             }
         }
@@ -1389,20 +1631,29 @@ impl<'a> JudgeFileGuard<'a> {
             home: home_dir().map(|home| home.canonicalize().unwrap_or(home)),
             private_dirs,
             private_config_files,
+            root_unknown_config,
             install_files: active_install_files(config),
             config_secret_files: config_secret_files(config),
             secret_dirs: home_secret_dirs(),
             startup_homes: home_dir()
                 .map(|home| startup_homes_under(&home))
                 .unwrap_or_default(),
+            #[cfg(not(windows))]
             mount_root: PathBuf::from("/mnt"),
             share: config.judge.share_file_contents,
+            show_arguments: config.judge.include_tool_args,
             redact_keys: config.redact_keys.clone(),
-            dlp: Arc::new(mw_core::dlp::DlpEngine::from_config(&config.dlp)),
+            // Shared per revision: one guard is built per judged call, so
+            // compiling the rule set here repeated the same work per call.
+            dlp: mw_core::dlp::DlpEngine::shared_from_config(&config.dlp),
             refusals: RefusalTally::default(),
             refusal_roots: RefusalPathRoots::from_env(),
-            blocked_prefixes: config.judge.blocked_prefixes.clone(),
+            // The proxy host's own OS until a production entry point names
+            // the client's ([`Self::with_client_os`]).
+            lists: path_lists::PathLists::from_config(config, mw_core::config::ClientOs::host()),
+            client_os: mw_core::config::ClientOs::host(),
             visible_runners: config.heuristics.visible_command_programs.clone(),
+            trusted_programs: config.judge.trusted_programs.clone(),
             command_scope: None,
             relative_caveat: None,
             executed_max_bytes: executed::executed_file_max_bytes(config),
@@ -1412,9 +1663,23 @@ impl<'a> JudgeFileGuard<'a> {
         }
     }
 
-    /// Contain reads in the client's validated project folder (boundary`])
-    /// while relative paths keep joining on the cwd. Taken only when it holds
-    /// the cwd root; anything else leaves the cwd as the boundary.
+    /// Apply the user's read lists for a call from `client` (owner #20126,
+    /// review #20196, #20281): the host section's blocks always, plus another
+    /// OS's when one is reported, whose allows then lift only its own blocks.
+    pub(crate) fn with_client_os(
+        mut self,
+        config: &ModelWardenConfig,
+        client: mw_core::config::ClientOs,
+    ) -> Self {
+        self.lists = path_lists::PathLists::from_config(config, client);
+        self.client_os = client;
+        self
+    }
+
+    /// Contain reads in the client's validated project folder (reviewer's
+    /// [`JudgeClientRoot::boundary`]) while relative paths keep joining on the
+    /// cwd. Taken only when it holds the cwd root; anything else leaves the
+    /// cwd as the boundary.
     pub(crate) fn with_boundary(mut self, boundary: Option<&Path>) -> Self {
         if let (Ok(root), Some(boundary)) = (self.root.as_ref(), boundary)
             && root.starts_with(boundary)
@@ -1518,7 +1783,7 @@ impl<'a> JudgeFileGuard<'a> {
     }
 
     /// Point the mounted-home matcher at a fixture instead of `/mnt`.
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn with_mount_root(mut self, mount_root: PathBuf) -> Self {
         self.mount_root = mount_root;
         self
@@ -1530,32 +1795,20 @@ impl<'a> JudgeFileGuard<'a> {
         self
     }
 
-    /// A read error for `requested` (read at `resolved`). Under a caveat, a
-    /// relative path that does not exist names the caveat instead of the bare
+    /// A read error for `requested`. Under a caveat, a relative path the
+    /// wrapper's typed result reports missing names the caveat instead of the bare
     /// missing-file error. Policy refusals, other failures and paths that
     /// exist keep their own message.
-    fn relative_miss(
-        &self,
-        requested: &str,
-        resolved: &str,
-        error: WrapperAccessError,
-    ) -> WrapperAccessError {
+    fn relative_miss(&self, requested: &str, error: WrapperAccessError) -> WrapperAccessError {
         let Some(caveat) = self.relative_caveat else {
             return error;
         };
         let trimmed = requested.trim();
         let relative = !Path::new(trimmed).is_absolute() && !trimmed.starts_with('~');
-        let missing = matches!(
-            std::fs::symlink_metadata(resolved),
-            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound
-        );
-        if relative
-            && missing
-            && matches!(
-                error,
-                WrapperAccessError::Transport(_) | WrapperAccessError::Io { .. }
-            )
-        {
+        // review #21240: only the wrapper's own typed `NotFound` says the path
+        // does not exist; never a look at the disk after the read, and never
+        // an untyped (transport) failure.
+        if relative && error.io_kind() == Some(std::io::ErrorKind::NotFound) {
             return WrapperAccessError::Transport(caveat.missing(trimmed));
         }
         error
@@ -1586,6 +1839,30 @@ impl<'a> JudgeFileGuard<'a> {
         self.refusals.origin_snapshot()
     }
 
+    /// F3: `read`, with the causes it notes filed under `shown` too when it
+    /// fails: the name the prompt shows the file by, which its run is
+    /// recorded under. Reads through one guard are sequential.
+    pub(crate) async fn read_filing_causes<T>(
+        &self,
+        shown: &str,
+        read: impl std::future::Future<Output = Result<T, WrapperAccessError>>,
+    ) -> Result<T, WrapperAccessError> {
+        self.refusals.take_reading();
+        let result = read.await;
+        let noted = self.refusals.take_reading();
+        if result.is_err() {
+            self.refusals.file_causes(shown, &noted);
+        }
+        result
+    }
+
+    /// F3 (review #22048, review #22044): every cause this guard counted for a
+    /// failed read of `requested`, spelled as the reader asked for it. Empty
+    /// when no read of it failed here.
+    pub(crate) fn unavailable_causes_of(&self, requested: &str) -> Vec<JudgeUnavailableCause> {
+        self.refusals.path_causes(requested)
+    }
+
     /// The kind an unavailable read is counted under.
     fn role(&self) -> JudgeUnavailableKind {
         role_at(self.role.load(Ordering::Relaxed))
@@ -1608,21 +1885,22 @@ impl<'a> JudgeFileGuard<'a> {
         let kind = self.kind_of(requested);
         self.refusals
             .note_cause(kind, self.class_of(requested), cause);
+        self.refusals.note_path(requested, cause);
         // Every refused judge read, an executed file's included (`kind_of`
-        // calls that one `Script`; (6)).
+        // calls that one `Script`; review #15366 (6)).
         if self.role() == JudgeUnavailableKind::Tool {
             self.refusals.note_origin(self.origin_of(requested), cause);
         }
     }
 
-    /// Where a path the judge's own tools asked for came from. Lexical, from
-    /// what this call and its shown scripts name; one metadata call for the
-    /// folder test.
+    /// Round 3, A (review #15355): where a path the judge's own tools asked
+    /// for came from. Lexical, from what this call and its shown scripts
+    /// name; one metadata call for the folder test (skipped when `share` is off; Bug 13).
     fn origin_of(&self, requested: &str) -> &'static str {
         let Some(candidate) = self.candidate(requested) else {
             return "unnamed";
         };
-        if std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_dir()) {
+        if self.share && std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_dir()) {
             return "directory";
         }
         self.command_scope
@@ -1640,7 +1918,7 @@ impl<'a> JudgeFileGuard<'a> {
     /// `script` for an invoked script, `tool` for the judge's own tool.
     fn kind_of(&self, requested: &str) -> JudgeUnavailableKind {
         let role = self.role();
-        if role != JudgeUnavailableKind::Tool {
+        if role != JudgeUnavailableKind::Tool || !self.share {
             return role;
         }
         let Some(scope) = self.command_scope.as_ref() else {
@@ -1734,6 +2012,112 @@ impl<'a> JudgeFileGuard<'a> {
         error
     }
 
+    #[cfg(windows)]
+    fn admit_windows_relative(&self, requested: &str) -> Result<String, WrapperAccessError> {
+        let root = self.root.as_ref().map_err(|reason| {
+            self.refuse_as(
+                JudgeFileRefusal::RootUnknown,
+                requested,
+                format!("relative path {requested:?} not read: {reason}"),
+            )
+        })?;
+        let candidate = contained_join(root, Path::new(requested)).ok_or_else(|| {
+            self.refuse_requested_as(
+                JudgeFileRefusal::EscapesRoot,
+                requested,
+                format!("relative path {requested:?} escapes the agent's working directory"),
+            )
+        })?;
+        // A path that cannot be bound to the workspace is not proven inside it.
+        let observations = mw_wrapper::file_inspect::windows_relative_path_observations(
+            requested, root,
+        )
+        .map_err(|error| {
+            self.refuse_requested_as(JudgeFileRefusal::EscapesRoot, requested, error.to_string())
+        })?;
+        if !observations.stays_in_workspace() {
+            return Err(self.refuse_as(
+                JudgeFileRefusal::SymlinkEscape,
+                requested,
+                "relative path leaves the agent's working directory through a symlink or reparse ancestor",
+            ));
+        }
+        for private in &self.private_dirs {
+            if observations
+                .intersects_directory(private)
+                .map_err(|error| {
+                    self.refuse_as(
+                        JudgeFileRefusal::ModelwardenState,
+                        requested,
+                        error.to_string(),
+                    )
+                })?
+            {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::ModelwardenState,
+                    requested,
+                    "path is in ModelWarden's own configuration or state; its contents are never shared with the judge",
+                ));
+            }
+        }
+        // The home credential stores close this branch as they close the
+        // absolute one (native W3 x64 v39: a workspace-relative path into
+        // home/.docker was read on Windows).
+        for secret in &self.secret_dirs {
+            if observations.intersects_directory(secret).map_err(|error| {
+                self.refuse_as(JudgeFileRefusal::Sensitive, requested, error.to_string())
+            })? {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::Sensitive,
+                    requested,
+                    "path is in a credential store under the home directory; its contents are never shared with the judge",
+                ));
+            }
+        }
+        for path in observations.paths() {
+            if self
+                .private_config_files
+                .iter()
+                .any(|files| files.contains(path))
+            {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::ModelwardenState,
+                    requested,
+                    "path is ModelWarden's own configuration or state; its contents are never shared with the judge",
+                ));
+            }
+            let key_directory = path.components().any(|component| {
+                matches!(component, Component::Normal(part) if part.to_str().is_some_and(|part|
+                    part.eq_ignore_ascii_case(".ssh") || part.eq_ignore_ascii_case(".gnupg"))
+                    || deny_component_eq(part, OsStr::new(".ssh"))
+                    || deny_component_eq(part, OsStr::new(".gnupg")))
+            });
+            if key_directory || sensitive_path(path).is_some() {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::Sensitive,
+                    requested,
+                    "path resolves to sensitive data; its contents are never shared with the judge",
+                ));
+            }
+            // review #15859 (reading 2): the user's own start-up files when
+            // the agent's folder is home or holds it (`Documents\PowerShell`).
+            if home_startup_file(path, &self.startup_homes) {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::Sensitive,
+                    requested,
+                    "path is one of the user's own shell start-up files; its contents are never shared with the judge",
+                ));
+            }
+        }
+        candidate.to_str().map(str::to_string).ok_or_else(|| {
+            self.refuse_requested_as(
+                JudgeFileRefusal::ReadError,
+                requested,
+                "relative path is not representable without loss",
+            )
+        })
+    }
+
     /// Resolve and police one requested path. Returns the absolute path to
     /// hand to the inner wrapper.
     fn is_private(&self, path: &Path) -> bool {
@@ -1749,6 +2133,26 @@ impl<'a> JudgeFileGuard<'a> {
             })
     }
 
+    /// Whether a path [`Self::is_private`] refuses is ModelWarden's own for
+    /// certain, and not only in a config folder closed as a whole because the
+    /// root is unknown. It picks the refusal's reason, never whether to refuse.
+    fn is_state(&self, path: &Path) -> bool {
+        let closed = &self.root_unknown_config.closed_dirs;
+        self.private_dirs
+            .iter()
+            .any(|dir| !closed.contains(dir) && deny_starts_with(path, dir))
+            || self
+                .private_config_files
+                .iter()
+                .chain(&self.root_unknown_config.own_files)
+                .any(|files| files.contains(path))
+            || path.to_str().is_some_and(|word| {
+                self.install_files
+                    .iter()
+                    .any(|files| files.is_protected(word) || files.is_secret(word))
+            })
+    }
+
     /// Whether `path` is a file the active configuration names as a secret.
     fn is_config_secret(&self, path: &Path) -> bool {
         self.config_secret_files
@@ -1756,7 +2160,34 @@ impl<'a> JudgeFileGuard<'a> {
             .any(|secret| same_path(secret, path))
     }
 
-    fn admit(&self, requested: &str) -> Result<String, WrapperAccessError> {
+    /// Whether a canonical symlink target outside `limit` belongs to an
+    /// explicitly allow-listed prefix (`self.lists`) or an immutable toolchain
+    /// store (`/nix/store/`), so workspace/toolchain symlinks can proceed into
+    /// full policy & capability-handle verification without false `SymlinkEscape`
+    /// refusals (Bug 14).
+    pub(super) fn symlink_target_admitted(&self, candidate: &Path, canonical: &Path) -> bool {
+        if self.lists.admin.blocks_unknown() {
+            return false;
+        }
+        #[cfg(unix)]
+        if canonical.starts_with(Path::new("/nix/store")) {
+            return true;
+        }
+        if let path_lists::ListVerdict::Passed { allows } = self.lists.decide(
+            &candidate.to_string_lossy(),
+            canonical,
+            self.home.as_deref(),
+        ) && !allows.is_empty()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Resolve a request to its candidate path and verify share/network/tilde/
+    /// lexical containment without touching disk yet (so disk canonicalization
+    /// and pinned opens can run off Tokio worker threads in `spawn_blocking`).
+    fn prepare_candidate(&self, requested: &str) -> Result<(PathBuf, bool), WrapperAccessError> {
         if !self.share {
             return Err(self.refuse_as(
                 JudgeFileRefusal::ShareOff,
@@ -1768,9 +2199,14 @@ impl<'a> JudgeFileGuard<'a> {
         let trimmed = requested.trim();
         // `~` names the home folder, never `<root>/~` (§0a step 3 (2)).
         let home_path = self.resolve_tilde(requested, trimmed)?;
+        #[cfg(windows)]
+        if home_path.is_none() && !Path::new(requested).is_absolute() {
+            let admitted = self.admit_windows_relative(requested)?;
+            return Ok((PathBuf::from(admitted), false));
+        }
         let expanded = home_path.unwrap_or_else(|| PathBuf::from(trimmed));
-        let candidate = if expanded.is_absolute() {
-            expanded
+        if expanded.is_absolute() {
+            Ok((expanded, false))
         } else {
             let root = self.root.as_ref().map_err(|reason| {
                 self.refuse_as(
@@ -1787,15 +2223,105 @@ impl<'a> JudgeFileGuard<'a> {
                     format!("relative path {trimmed:?} escapes the agent's working directory"),
                 )
             })?;
-            // The lexical join above is only the containment check. The read
-            // opens the raw spelling, so the kernel resolves a `..` from the
-            // physical folder: a link before it can't put the lexical decoy in
-            // place of the file the command reads (, Reviewer
-            // ). The canonical check below bounds where that lands.
-            let joined = root.join(&expanded);
-            if let Ok(canonical) = joined.canonicalize()
-                && !canonical.starts_with(limit)
-            {
+            Ok((root.join(&expanded), true))
+        }
+    }
+
+    /// Async capability-pinned admission (Bugs 5, 7, 14): runs canonicalization
+    /// and `mw_wrapper::open_pinned` on Tokio's blocking pool, validates ALL
+    /// Judge policy rules against `(candidate, lexical, canonical)`, and
+    /// returns the pinned `File` handle so `LoopbackWrapper` reads directly
+    /// from that FD without re-canonicalizing.
+    async fn admit_opened(
+        &self,
+        requested: &str,
+        directory: bool,
+    ) -> Result<AdmittedObject, WrapperAccessError> {
+        let (candidate, was_relative) = self.prepare_candidate(requested)?;
+        let should_open = self.inner.supports_pinned_open();
+        let probe_path = candidate.clone();
+        let (canonical, open_result, is_dir_probe) = tokio::task::spawn_blocking(move || {
+            let canonical = probe_path.canonicalize().ok();
+            let (opened, is_dir_probe) = if should_open {
+                match canonical.as_ref() {
+                    Some(real) => {
+                        let res = mw_wrapper::open_pinned(real, directory);
+                        let is_dir = res.is_err()
+                            && !directory
+                            && std::fs::symlink_metadata(real).is_ok_and(|m| m.is_dir());
+                        (Some(res), is_dir)
+                    }
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            (canonical, opened, is_dir_probe)
+        })
+        .await
+        .map_err(|error| {
+            WrapperAccessError::Transport(format!("path resolution failed: {error}"))
+        })?;
+
+        self.verify_admitted_policy(requested, &candidate, was_relative, canonical.as_deref())?;
+
+        let opened = match open_result {
+            Some(Ok(file)) => Some(file),
+            Some(Err(err)) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    None
+                } else if is_dir_probe {
+                    return Err(self.relative_miss(
+                        requested,
+                        self.inner_failure(
+                            requested,
+                            WrapperAccessError::io(
+                                "file read failed",
+                                std::io::Error::from(std::io::ErrorKind::IsADirectory),
+                            ),
+                        ),
+                    ));
+                } else {
+                    return Err(self.relative_miss(
+                        requested,
+                        self.inner_failure(
+                            requested,
+                            WrapperAccessError::io("path open failed", err),
+                        ),
+                    ));
+                }
+            }
+            None => None,
+        };
+
+        Ok(AdmittedObject {
+            path: candidate.to_string_lossy().into_owned(),
+            canonical,
+            opened,
+        })
+    }
+
+    fn admit(&self, requested: &str) -> Result<String, WrapperAccessError> {
+        let (candidate, was_relative) = self.prepare_candidate(requested)?;
+        let canonical = candidate.canonicalize().ok();
+        self.verify_admitted_policy(requested, &candidate, was_relative, canonical.as_deref())?;
+        Ok(candidate.to_string_lossy().into_owned())
+    }
+
+    fn verify_admitted_policy(
+        &self,
+        requested: &str,
+        candidate: &Path,
+        was_relative: bool,
+        canonical: Option<&Path>,
+    ) -> Result<(), WrapperAccessError> {
+        let trimmed = requested.trim();
+        if was_relative
+            && let Ok(root) = self.root.as_ref()
+            && let Some(real) = canonical
+        {
+            let limit = self.containment(root);
+            if !real.starts_with(limit) && !self.symlink_target_admitted(candidate, real) {
                 return Err(self.refuse_as(
                     JudgeFileRefusal::SymlinkEscape,
                     trimmed,
@@ -1804,28 +2330,41 @@ impl<'a> JudgeFileGuard<'a> {
                     ),
                 ));
             }
-            joined
+        }
+        // Root condition (review #16280, #16297): every entry below looks at
+        // three forms of the path, the spelling, its lexical form and the
+        // real file. A spelling with `..` (`<root>/../../.aws/x`) starts with
+        // the root as text, so an entry gated on "outside the folder" misses
+        // it, and a file that is not there yet has no real form; the lexical
+        // form is where it points. It only ever adds a refusal.
+        let lexical =
+            Some(lexical_join(Path::new(""), candidate)).filter(|path| path.as_path() != candidate);
+        let forms = || {
+            std::iter::once(candidate)
+                .chain(lexical.as_deref())
+                .chain(canonical)
         };
-        let canonical = candidate.canonicalize().ok();
-        if self.is_private(&candidate)
-            || canonical
-                .as_deref()
-                .is_some_and(|path| self.is_private(path))
-        {
+        if forms().any(|path| self.is_private(path)) {
+            if forms().any(|path| self.is_state(path)) {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::ModelwardenState,
+                    trimmed,
+                    format!(
+                        "{} is in ModelWarden's own configuration or state; its contents are never shared with the judge",
+                        candidate.display()
+                    ),
+                ));
+            }
             return Err(self.refuse_as(
-                JudgeFileRefusal::ModelwardenState,
+                JudgeFileRefusal::ConfigFolderRootUnknown,
                 trimmed,
                 format!(
-                    "{} is in ModelWarden's own configuration or state; its contents are never shared with the judge",
+                    "{} is in the folder that holds ModelWarden's configuration, and the agent's working folder is unknown here, so ModelWarden cannot tell this path from its own files; its contents are not shared with the judge",
                     candidate.display()
                 ),
             ));
         }
-        if self.is_config_secret(&candidate)
-            || canonical
-                .as_deref()
-                .is_some_and(|path| self.is_config_secret(path))
-        {
+        if forms().any(|path| self.is_config_secret(path)) {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1835,11 +2374,58 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        if private_path(&candidate, &self.secret_dirs)
-            || canonical
-                .as_deref()
-                .is_some_and(|path| private_path(path, &self.secret_dirs))
-        {
+        // The proxy's own process under `/proc` (its environment and memory)
+        // is ModelWarden's own: no list entry lifts it (review #16319).
+        if forms().any(path_lists::own_process_path) {
+            return Err(self.refuse_as(
+                JudgeFileRefusal::ModelwardenState,
+                trimmed,
+                format!(
+                    "{} is ModelWarden's own process; its contents are never shared with the judge",
+                    candidate.display()
+                ),
+            ));
+        }
+        // An administrator's judge-paths.json that is there but can't be read
+        // or parsed: its blocks are unknown, so no file outside the agent's
+        // folder is shared, by any form (Sonnet review of 78a1ad48, finding 1).
+        if self.lists.admin.blocks_unknown() && forms().any(|path| self.outside_containment(path)) {
+            return Err(self.refuse_as(
+                JudgeFileRefusal::BlockedPrefix,
+                trimmed,
+                format!(
+                    "{} is outside the agent's working directory, and the administrator's judge-paths.json can't be read, so its blocks are unknown",
+                    candidate.display()
+                ),
+            ));
+        }
+        let real = canonical
+            .map(Path::to_path_buf)
+            .or_else(|| lexical.clone())
+            .unwrap_or_else(|| candidate.to_path_buf());
+        let allows =
+            match self
+                .lists
+                .decide(&candidate.to_string_lossy(), &real, self.home.as_deref())
+            {
+                path_lists::ListVerdict::Refused { by_admin, entry } => {
+                    let by = if by_admin {
+                        "set by the administrator (judge-paths.json)".to_string()
+                    } else {
+                        format!("in {}", self.lists.user_block_source(&entry))
+                    };
+                    return Err(self.refuse_as(
+                        JudgeFileRefusal::BlockedPrefix,
+                        trimmed,
+                        format!("path {trimmed} is blocked by prefix {entry}, {by}"),
+                    ));
+                }
+                path_lists::ListVerdict::Passed { allows } => allows,
+            };
+        let lifted =
+            |rule: &dyn Fn(&Path) -> bool| allows.iter().any(|entry| rule(entry.as_path()));
+        let store_rule = |path: &Path| private_path(path, &self.secret_dirs);
+        if forms().any(store_rule) && !lifted(&store_rule) {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1849,14 +2435,8 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        // The user's own start-up files, wherever the agent's folder is, by the
-        // spelling or where it resolves (a link in a project that lands on
-        // `~/.bashrc`), whether the call runs or reads them. The by-name rule
-        // below still covers any start-up file outside the folder.
-        if std::iter::once(candidate.as_path())
-            .chain(canonical.as_deref())
-            .any(|path| home_startup_file(path, &self.startup_homes))
-        {
+        let startup_rule = |path: &Path| home_startup_file(path, &self.startup_homes);
+        if forms().any(startup_rule) && !lifted(&startup_rule) {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1866,17 +2446,13 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        // Outside the agent's working directory a store has no fixed place
-        // (another account's home, a copied or mounted one, or no HOME at all),
-        // so a path through one is refused wherever it is. Inside the folder
-        // the home-anchored rule above stays: a repository's own `.docker/`
-        // costs nothing ( (2), ).
-        if std::iter::once(candidate.as_path())
-            .chain(canonical.as_deref())
-            .any(|path| {
-                self.outside_containment(path) && mw_core::credential_paths::holds_store_dir(path)
-            })
-        {
+        let outside_store_rule = |path: &Path| {
+            let fold = mw_core::mount_casefold::deny_fold_for_local_path(path);
+            self.outside_containment(path)
+                && (mw_core::credential_paths::holds_store_dir(path)
+                    || mw_core::credential_paths::holds_store_dir_with(path, fold))
+        };
+        if forms().any(outside_store_rule) && !lifted(&outside_store_rule) {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1886,17 +2462,9 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        // A shell start-up file outside the agent's working directory, by its
-        // spelling or where it resolves, whether the call runs it or reads it
-        // (the data branch's offer passes here too). A copy inside the folder
-        // reads as before. Permanent: the owner keeps these blocked, as entries
-        // on the list of what they specifically don't want shown (2026-11-14,
-        // Reviewer
-        // ); a new sensitive kind is a new entry, not a folder fence.
-        if std::iter::once(candidate.as_path())
-            .chain(canonical.as_deref())
-            .any(|path| self.outside_containment(path) && shell_startup_file(path))
-        {
+        let shell_startup_rule =
+            |path: &Path| self.outside_containment(path) && shell_startup_file(path);
+        if forms().any(shell_startup_rule) && !lifted(&shell_startup_rule) {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1906,11 +2474,38 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        // A Windows home mounted under WSL's automount root keeps its
-        // credential stores and ModelWarden's own state closed for any user,
-        // for relative and absolute requests alike.
-        for path in std::iter::once(candidate.as_path()).chain(canonical.as_deref()) {
+        let system_rule = |path: &Path| self.outside_containment(path) && system_pseudo_path(path);
+        if forms().any(system_rule) && !lifted(&system_rule) {
+            if forms().any(|path| system_rule(path) && system_secret_path(path)) {
+                return Err(self.refuse_as(
+                    JudgeFileRefusal::Sensitive,
+                    trimmed,
+                    format!(
+                        "{} is a kernel or system password file; its contents are never shared with the judge",
+                        candidate.display()
+                    ),
+                ));
+            }
+            return Err(self.refuse_as(
+                JudgeFileRefusal::System,
+                trimmed,
+                format!(
+                    "{} is a kernel file; its contents are never shared with the judge",
+                    candidate.display()
+                ),
+            ));
+        }
+        #[cfg(not(windows))]
+        let mounted_store_rule = |path: &Path| {
+            matches!(
+                cross_form::mounted_home_store(path, &self.mount_root, HOME_SECRET_DIRS),
+                Some(cross_form::MountedStore::Credential)
+            )
+        };
+        #[cfg(not(windows))]
+        for path in forms() {
             match cross_form::mounted_home_store(path, &self.mount_root, HOME_SECRET_DIRS) {
+                Some(cross_form::MountedStore::Credential) if lifted(&mounted_store_rule) => {}
                 Some(cross_form::MountedStore::ModelwardenState) => {
                     return Err(self.refuse_as(
                         JudgeFileRefusal::ModelwardenState,
@@ -1934,7 +2529,13 @@ impl<'a> JudgeFileGuard<'a> {
                 None => {}
             }
         }
-        if let Some(kind) = sensitive_path(&candidate) {
+        let sensitive_rule = |path: &Path| sensitive_path(path).is_some();
+        if lifted(&sensitive_rule) {
+            return Ok(());
+        }
+        if let Some(kind) =
+            sensitive_path(candidate).or_else(|| lexical.as_deref().and_then(sensitive_path))
+        {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
                 trimmed,
@@ -1944,8 +2545,8 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        if let Ok(canonical) = candidate.canonicalize()
-            && let Some(kind) = sensitive_path(&canonical)
+        if let Some(real) = canonical
+            && let Some(kind) = sensitive_path(real)
         {
             return Err(self.refuse_as(
                 JudgeFileRefusal::Sensitive,
@@ -1956,59 +2557,111 @@ impl<'a> JudgeFileGuard<'a> {
                 ),
             ));
         }
-        Ok(candidate.to_string_lossy().into_owned())
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn preflight_inner_relative(
+        &self,
+        request: &JudgeToolRequest,
+    ) -> Result<(), WrapperAccessError> {
+        // Preserve raw relative provenance even though normal inspection
+        // receives a lexical absolute path. An empty additional judge list
+        // leaves own-policy enforcement to the actual inner implementation;
+        // the provided generic/remote default retains its existing behavior.
+        let root = self.root.as_ref().map_err(|reason| {
+            self.refuse_as(
+                JudgeFileRefusal::RootUnknown,
+                request.path(),
+                reason.clone(),
+            )
+        })?;
+        self.inner
+            .preflight_judge_request(request, Some(root), &[])
+            .await
+            .map_err(|error| self.inner_failure(request.path(), error))
     }
 
     fn redact(&self, text: &str) -> String {
-        redact_file_text(text, &self.redact_keys, &self.dlp)
+        redact_file_text(text, &self.redact_keys, self.dlp.as_ref())
+    }
+
+    /// [`Self::redact`] without the nested field overlay: master's projection
+    /// of a file's text, for a caller that cuts the text before showing it
+    /// and adds the overlay to the part it keeps (review #19926: the overlay's
+    /// longer mask never moves the cut or its flag).
+    fn redact_base(&self, text: &str) -> String {
+        redact_file_text_base(text, &self.redact_keys, self.dlp.as_ref())
     }
 }
 
 /// Redact text before it can reach a judge provider: credential patterns,
-/// `redact_keys` and the DLP secret patterns. Used for file contents and for
-/// client-supplied conversation context.
+/// `redact_keys` and the DLP secret patterns, then the nested field overlay
+/// last (review #19707 round 4: DLP reads master's text). Used for file
+/// contents and for client-supplied conversation context.
+///
+/// BUG-014-07: preserves shell operators, `$()`/backtick/`${}`/`$VAR`
+/// expressions, paths/URLs, excluded names (`password_file`, `secret_url`,
+/// `max_tokens`), and per-pair `Cookie:` headers so Judge conversation context
+/// never blinds the Judge to attacks.
 pub(crate) fn redact_all_for_judge<'t>(
     texts: impl IntoIterator<Item = &'t str>,
     config: &ModelWardenConfig,
 ) -> Vec<String> {
-    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    // Shared per revision: called for file contents and for client-supplied
+    // conversation context on every judged call.
+    let dlp = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
     texts
         .into_iter()
-        .map(|text| redact_with(text, &config.redact_keys, &dlp, false))
+        .map(|text| {
+            mw_core::redaction::nested_field_overlay(
+                &redact_with(text, &config.redact_keys, dlp.as_ref(), true),
+                &config.redact_keys,
+            )
+        })
         .collect()
 }
 
-/// JSON arrays and flat objects under secret-named keys (`"api_keys": [...]`,
-/// `"client_key": {...}`), which the scalar credential patterns do not cover.
+/// JSON arrays, objects, and YAML blocks under secret-named keys (`"api_keys": [...]`,
+/// `"client_key": {...}`), using whole-segment secret name matching so ordinary
+/// keys like `"monkeys"` or `"api_key_refs"` are never touched and Judge-relevant
+/// shell expressions / paths / operators inside containers stay visible (BUG-014-07).
 fn redact_secret_arrays(text: &str, keep_operators: bool) -> String {
-    static SECRET_ARRAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)("[a-z0-9_\-]*(?:key|keys|token|tokens|secret|secrets|password|passwords|credential|credentials)"\s*:\s*)(?:\[[^\]]*\]|\{[^}]*\})"#,
-        )
-        .expect("static secret-array pattern")
-    });
-    SECRET_ARRAY
-        .replace_all(text, |captures: &regex::Captures<'_>| {
-            let masked = format!("{}[\"<redacted>\"]", &captures[1]);
-            if keep_operators && mw_core::redaction::removes_operator(&captures[0], &masked) {
-                // Each item keeps its operators, and the runs around them are
-                // masked.
-                mw_core::secret_containers::mask_secret_containers(
-                    &captures[0],
-                    "<redacted>",
-                    |_| true,
-                    |value| Some(file_value_mask(value)),
-                )
+    let policy = if keep_operators {
+        mw_core::secret_containers::UnclosedPolicy::SingleLine
+    } else {
+        mw_core::secret_containers::UnclosedPolicy::ToEndOfText
+    };
+    mw_core::secret_containers::mask_secret_containers_with_policy(
+        text,
+        "<redacted>",
+        policy,
+        |name| {
+            let lower = name.to_ascii_lowercase().replace('-', "_");
+            !lower.ends_with("_ref")
+                && !lower.ends_with("_refs")
+                && !mw_core::secret_corpus::is_excluded_judge_name(name)
+                && secret_names::secret_named(name)
+        },
+        |value| {
+            if keep_operators {
+                if mw_core::judge_mask::contains_shell_expression(value, false)
+                    || mw_core::secret_corpus::looks_like_path_or_url(value)
+                {
+                    None
+                } else {
+                    Some(file_value_mask(value))
+                }
             } else {
-                masked
+                Some("<redacted>".to_owned())
             }
-        })
-        .into_owned()
+        },
+    )
 }
 
-/// What a file's contents shown to the judge put in place of a secret span: the
-/// mask, or for a span holding a shell operator, the operators with the runs
-/// around them masked.
+/// What a file's contents shown to the judge put in place of a secret span:
+/// the mask, or for a span holding a shell operator, the operators with the
+/// runs around them masked (review #15752).
 fn file_value_mask(value: &str) -> String {
     if mw_core::redaction::removes_operator(value, "<redacted>") {
         mw_core::redaction::mask_segments(value)
@@ -2018,16 +2671,114 @@ fn file_value_mask(value: &str) -> String {
 }
 
 /// A file's contents for the judge: [`redact_with`] keeping every shell
-/// operator, then the literal value of a secret-named assignment. Never for the
-/// conversation context, where it would mask the user's own words.
-fn redact_file_text(text: &str, redact_keys: &[String], dlp: &mw_core::dlp::DlpEngine) -> String {
+/// operator (review #15700, review #15701), then the literal value of a
+/// secret-named assignment (review #15627, review #15629), then the nested field
+/// overlay last (review #19707 round 4: DLP and the secret-named pass read
+/// master's text). Never for the conversation context, where it would mask the
+/// user's own words.
+pub(crate) fn redact_file_text(
+    text: &str,
+    redact_keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+) -> String {
+    mw_core::redaction::nested_field_overlay(
+        &redact_file_text_base(text, redact_keys, dlp),
+        redact_keys,
+    )
+}
+
+/// [`redact_file_text`] without the overlay: [`redact_with`] keeping every
+/// shell operator, `$()`/backtick/`${}`/`$VAR` expression, path, and excluded
+/// name, then the secret-named assignments (BUG-014-07).
+fn redact_file_text_base(
+    text: &str,
+    redact_keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+) -> String {
     secret_names::redact_secret_named_assignments(&redact_with(text, redact_keys, dlp, true))
 }
 
-/// The shared masks. With `keep_operators` (a file's contents only), a match
-/// whose mask would take away a shell operator keeps each operator, with the
-/// runs around it masked; the conversation context keeps every mask whole
-/// (round 4 for that side).
+/// Pure string-only lookahead redaction and bounding for [`remote::RemoteFileGuard`]
+/// (Bug 13): redacts over the peer's lookahead buffer before slicing back to
+/// `effective` so secrets straddling the cut boundary never leak a prefix.
+/// Contains zero filesystem or environment calls (verified by `remote_tests.rs`).
+fn redact_and_bound_remote(
+    raw: &str,
+    wrapper_truncated: Option<bool>,
+    effective: mw_wrapper::FileReadBounds,
+    lookahead: mw_wrapper::FileReadBounds,
+    redact_keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+) -> (String, Option<bool>, Option<usize>) {
+    let bound_text = |text: &str, bounds: mw_wrapper::FileReadBounds| -> (String, bool) {
+        let mut lines = text.lines();
+        let (mut bounded, mut cut) = match bounds.max_lines {
+            Some(max_lines) => {
+                let taken = lines
+                    .by_ref()
+                    .take(max_lines)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let cut = lines.next().is_some();
+                (taken, cut)
+            }
+            None => (lines.collect::<Vec<_>>().join("\n"), false),
+        };
+        if bounded.len() > bounds.max_bytes {
+            let mut end = bounds.max_bytes;
+            while !bounded.is_char_boundary(end) {
+                end -= 1;
+            }
+            bounded.truncate(end);
+            cut = true;
+        }
+        (bounded, cut)
+    };
+    let (raw_bounded, raw_cut) = bound_text(raw, effective);
+    let raw_kept_bytes = raw_bounded.len();
+    let redacted_base = redact_file_text_base(raw, redact_keys, dlp);
+    let fetched_with_lookahead = lookahead != effective;
+    let shrank_near_edge = fetched_with_lookahead
+        && wrapper_truncated == Some(true)
+        && (raw_cut || redacted_base.len() < raw.len());
+    if raw_cut || shrank_near_edge {
+        let mut slice_bounds = effective;
+        let mut forced_tail_cut = false;
+        if shrank_near_edge {
+            let (preview, preview_cut) = bound_text(&redacted_base, effective);
+            let dropped_bytes = redacted_base.len().saturating_sub(preview.len());
+            let dropped_lines = redacted_base
+                .lines()
+                .count()
+                .saturating_sub(preview.lines().count());
+            if !preview_cut || (dropped_bytes < 512 && dropped_lines <= 1) {
+                let safe_max = redacted_base.len().saturating_sub(512);
+                slice_bounds.max_bytes = slice_bounds.max_bytes.min(safe_max);
+                forced_tail_cut = true;
+            }
+        }
+        let (bounded, cut) = bound_text(&redacted_base, slice_bounds);
+        let kept = bounded.len();
+        let joined = redacted_base.lines().collect::<Vec<_>>().join("\n");
+        let content = mw_core::redaction::nested_field_overlay_prefix(&joined, redact_keys, kept);
+        let truncated = if cut || forced_tail_cut {
+            Some(true)
+        } else {
+            wrapper_truncated
+        };
+        let source_shown_bytes = (truncated == Some(true)).then_some(kept.min(raw_kept_bytes));
+        (content, truncated, source_shown_bytes)
+    } else {
+        let content = mw_core::redaction::nested_field_overlay(&redacted_base, redact_keys);
+        let source_shown_bytes = (wrapper_truncated == Some(true)).then_some(raw.len());
+        (content, wrapper_truncated, source_shown_bytes)
+    }
+}
+
+/// The shared masks. With `keep_operators` (Judge files and conversation), a
+/// match whose mask would take away a shell operator keeps each operator, and
+/// `$()`/backtick/`${}`/`$VAR` expressions, paths, and excluded names stay
+/// visible (BUG-014-07).
 fn redact_with(
     text: &str,
     redact_keys: &[String],
@@ -2035,15 +2786,21 @@ fn redact_with(
     keep_operators: bool,
 ) -> String {
     let text = redact_secret_arrays(text, keep_operators);
+    // Master's field rules only: the nested field overlay runs after DLP and
+    // the secret-named pass (review #19707 round 4).
     let text = if keep_operators {
-        mw_core::redaction::redact_file_text_with_keys(&text, redact_keys)
+        mw_core::redaction::redact_file_text_with_keys_base(&text, redact_keys)
     } else {
-        mw_core::redaction::redact_text_with_keys(&text, redact_keys)
+        mw_core::redaction::redact_text_with_keys_base(&text, redact_keys)
     };
     let mut spans: Vec<(usize, usize)> = dlp
         .scan(&text)
         .into_iter()
         .filter(|hit| hit.category == mw_core::dlp::DlpCategory::Secret)
+        .filter(|hit| {
+            !keep_operators
+                || !mw_core::judge_mask::contains_shell_expression(&text[hit.start..hit.end], false)
+        })
         .map(|hit| (hit.start, hit.end))
         .collect();
     if spans.is_empty() {
@@ -2058,8 +2815,8 @@ fn redact_with(
             continue;
         }
         out.push_str(&text[cursor..start]);
-        // On a file's contents a span holding an operator keeps it, with the
-        // runs around it masked.
+        // review #15752: on Judge surfaces a span holding an operator keeps it,
+        // with the runs around it masked.
         if keep_operators {
             out.push_str(&file_value_mask(&text[start..end]));
         } else {
@@ -2071,9 +2828,22 @@ fn redact_with(
     out
 }
 
-/// The local file guard used by one judge evaluation.
-pub(crate) struct JudgeStageGuard<'a>(Box<JudgeFileGuard<'a>>);
+/// The guard one judge evaluation reads through: the loopback guard, or the
+/// text-only [`remote::RemoteFileGuard`] when the effective configuration is in
+/// remote mode **and** the wrapper really is a remote one. Remote mode without
+/// the `remote_wrapper` licence feature is already loopback in the effective
+/// configuration, so the entitlement is inherited here, not re-checked.
+pub(crate) enum JudgeStageGuard<'a> {
+    // Both boxed: the guards differ in size by more than clippy's
+    // `large_enum_variant` limit either way round, and one is built per judge
+    // evaluation.
+    Local(Box<JudgeFileGuard<'a>>),
+    Remote(Box<remote::RemoteFileGuard<'a>>),
+}
+
 impl<'a> JudgeStageGuard<'a> {
+    /// `client_os` picks the user's read lists (owner #20126): the hook's
+    /// reported OS, or the proxy host's when none was reported.
     pub(crate) fn build(
         inner: &'a dyn WrapperClient,
         client_root: Option<&JudgeClientRoot>,
@@ -2081,44 +2851,615 @@ impl<'a> JudgeStageGuard<'a> {
         tool_call: &mw_core::types::ToolCall,
         facts: &mw_core::command_facts::FactsCache,
         relative_caveat: Option<RelativePathCaveat>,
+        client_os: mw_core::config::ClientOs,
     ) -> Self {
-        Self(Box::new(
+        if remote_mode(config) && inner.is_remote() {
+            let admin = mw_core::judge_paths::admin_layer();
+            let hydration = build_remote_hydration_plan(tool_call, facts);
+            return Self::Remote(Box::new(
+                remote::RemoteFileGuard::new(
+                    inner,
+                    remote::remote_root(client_root, config),
+                    config,
+                    client_os,
+                )
+                .with_admin_layer(admin.blocked().to_vec(), admin.blocks_unknown())
+                .with_hydration(hydration),
+            ));
+        }
+        Self::Local(Box::new(
             JudgeFileGuard::new(inner, effective_root(client_root, config), config)
+                .with_client_os(config, client_os)
                 .with_boundary(client_root.and_then(JudgeClientRoot::boundary))
                 .for_command(tool_call, facts)
                 .with_relative_caveat(relative_caveat),
         ))
     }
+
     pub(crate) fn client(&self) -> &dyn WrapperClient {
-        self.0.as_ref()
+        match self {
+            Self::Local(guard) => guard.as_ref(),
+            Self::Remote(guard) => guard.as_ref(),
+        }
     }
+
+    /// The client OS this guard's read lists were selected for, so a second
+    /// guard for the same call (the legacy line cap) selects the same.
+    pub(crate) fn client_os(&self) -> mw_core::config::ClientOs {
+        match self {
+            Self::Local(guard) => guard.client_os,
+            Self::Remote(guard) => guard.client_os(),
+        }
+    }
+
+    /// Executed files outside the root are granted from proxy-disk facts, so
+    /// a remote wrapper gets none: its peer's root is the boundary.
     pub(crate) async fn hydrate_executed_files(
         &self,
         context: &mut crate::judge_context::JudgeContext,
         counts: &mut crate::judge_context::HydrationCounts,
         config: &ModelWardenConfig,
     ) {
-        self.0.hydrate_executed_files(context, counts, config).await;
+        self.hydrate_executed_files_capped(context, counts, config.judge.script_line_limit())
+            .await;
     }
+
+    /// [`Self::hydrate_executed_files`] with passed scripts shown up to
+    /// `max_lines` lines (the floor's own collection, review #19588 (1)).
+    pub(crate) async fn hydrate_executed_files_capped(
+        &self,
+        context: &mut crate::judge_context::JudgeContext,
+        counts: &mut crate::judge_context::HydrationCounts,
+        max_lines: usize,
+    ) {
+        match self {
+            Self::Local(guard) => {
+                guard
+                    .hydrate_executed_files_capped(context, counts, max_lines)
+                    .await;
+            }
+            Self::Remote(guard) => {
+                hydrate_remote_files(guard, context, counts, max_lines).await;
+            }
+        }
+    }
+
     pub(crate) fn refusals_by_reason(&self) -> BTreeMap<String, u32> {
-        self.0.refusals_by_reason()
+        match self {
+            Self::Local(guard) => guard.refusals_by_reason(),
+            Self::Remote(guard) => guard.refusals_by_reason(),
+        }
     }
+
     pub(crate) fn refusals_by_class(&self) -> BTreeMap<String, u32> {
-        self.0.refusals_by_class()
+        match self {
+            Self::Local(guard) => guard.refusals_by_class(),
+            Self::Remote(guard) => guard.refusals_by_class(),
+        }
     }
+
     pub(crate) fn unavailable_by_cause(&self) -> BTreeMap<String, u32> {
-        self.0.unavailable_by_cause()
+        match self {
+            Self::Local(guard) => guard.unavailable_by_cause(),
+            Self::Remote(guard) => guard.unavailable_by_cause(),
+        }
     }
+
+    /// Round 3, A: `refused_origin`. The remote guard has no command scope
+    /// (a stated gap in the A notes), so it records none.
     pub(crate) fn refused_origin(&self) -> BTreeMap<String, u32> {
-        self.0.refused_origin()
+        match self {
+            Self::Local(guard) => guard.refused_origin(),
+            Self::Remote(_) => BTreeMap::new(),
+        }
+    }
+
+    /// F3: [`JudgeFileGuard::unavailable_causes_of`]. The remote guard keeps
+    /// no causes by path, so a run script it could not read always caps.
+    pub(crate) fn unavailable_causes_of(&self, requested: &str) -> Vec<JudgeUnavailableCause> {
+        match self {
+            Self::Local(guard) => guard.unavailable_causes_of(requested),
+            Self::Remote(_) => Vec::new(),
+        }
+    }
+}
+
+/// Whether the effective configuration reads files through a remote wrapper,
+/// whose paths name another machine's files.
+pub(crate) fn remote_mode(config: &ModelWardenConfig) -> bool {
+    matches!(
+        config.wrapper_runtime.mode,
+        mw_core::config::WrapperMode::Remote
+    )
+}
+
+/// Purely lexical hydration targets for remote mode (Bug 13): extracts
+/// executed scripts, inline written heredoc bodies, and configured manifests
+/// from command facts without ever touching the proxy's filesystem.
+fn build_remote_hydration_plan(
+    tool_call: &mw_core::types::ToolCall,
+    facts_cache: &mw_core::command_facts::FactsCache,
+) -> remote::RemoteHydrationPlan {
+    use mw_core::command_ast::RedirectionKind;
+    use mw_core::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
+    use mw_core::command_facts::{Dialect, heuristic_input};
+
+    let mut plan = remote::RemoteHydrationPlan::default();
+    let Some((dialect, text)) = heuristic_input(tool_call) else {
+        return plan;
+    };
+    let facts = facts_cache.get(dialect.clone(), &text);
+
+    // 1. Executed scripts (POSIX, PowerShell, and WindowsCmd).
+    for script in facts.derived.script_files_executed.iter().take(32) {
+        if !plan.scripts.contains(script) {
+            plan.scripts.push(script.clone());
+        }
+    }
+
+    if dialect != Dialect::PosixShell {
+        return plan;
+    }
+
+    // 2. Inline written heredoc bodies (`cat <<EOF > file` / `tee file <<EOF`).
+    let parsed = parse_tolerant(&text, &mut Budget::for_input(text.len()));
+    if !parsed.budget_exhausted && parsed.gaps.is_empty() {
+        for pipeline in &parsed.list.pipelines {
+            for command in &pipeline.commands {
+                if let FactsCommand::Simple(simple) = command {
+                    let body = simple.redirections.iter().find_map(|redir| {
+                        (redir.kind == RedirectionKind::Heredoc)
+                            .then(|| redir.heredoc.as_ref().map(|h| h.body.clone()))
+                            .flatten()
+                    });
+                    let target = simple.redirections.iter().find_map(|redir| {
+                        matches!(
+                            redir.kind,
+                            RedirectionKind::Output | RedirectionKind::Append
+                        )
+                        .then(|| redir.target.literal.then(|| redir.target.value.clone()))
+                        .flatten()
+                    });
+                    if let (Some(target), Some(body)) = (target, body)
+                        && !target.is_empty()
+                        && target != "/dev/null"
+                        && plan.written.len() < 16
+                        && !plan.written.iter().any(|(existing, _)| existing == &target)
+                    {
+                        plan.written.push((target, body));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Configured manifests for build/package tools (respecting `-C`/`--prefix`/`--manifest-path`
+    //    and abstaining cleanly when a path escapes via `..`, absolute prefix, or mutating wrapper).
+    fn is_safe_relative_subpath(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.starts_with('~')
+            || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        {
+            return false;
+        }
+        !trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    }
+    let join_rel = |base: Option<&str>, dir: Option<&str>, name: &str| -> Option<String> {
+        if !is_safe_relative_subpath(name) {
+            return None;
+        }
+        let mut prefix = String::new();
+        for part in [base, dir].into_iter().flatten() {
+            if !is_safe_relative_subpath(part) {
+                return None;
+            }
+            let mut clean = part.trim().trim_end_matches(['/', '\\']);
+            while let Some(stripped) = clean.strip_prefix("./") {
+                clean = stripped;
+            }
+            if clean.is_empty() || clean == "." {
+                continue;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(clean);
+        }
+        let clean_name = name.trim().trim_start_matches("./");
+        if prefix.is_empty() {
+            Some(clean_name.to_string())
+        } else {
+            Some(format!("{prefix}/{clean_name}"))
+        }
+    };
+    let flag_value = |args: &[String], flags: &[&str]| -> Result<Option<String>, ()> {
+        let mut found: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if flags.contains(&arg) {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(());
+                };
+                if found.is_some() {
+                    return Err(());
+                }
+                found = Some(val.clone());
+                i += 2;
+                continue;
+            }
+            let mut matched = false;
+            for f in flags {
+                if let Some(val) = arg.strip_prefix(&format!("{f}=")) {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(val.to_string());
+                    matched = true;
+                    break;
+                }
+                if f.len() == 2
+                    && f.starts_with('-')
+                    && !f.starts_with("--")
+                    && let Some(val) = arg.strip_prefix(f)
+                    && !val.is_empty()
+                {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(val.to_string());
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(found)
+    };
+    let parse_git_global = |args: &[String]| -> Option<(Option<String>, Option<String>)> {
+        let mut dir: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if !arg.starts_with('-') {
+                return Some((dir, Some(arg.to_string())));
+            }
+            if arg == "-C" {
+                let val = args.get(i + 1)?;
+                if dir.is_some() {
+                    return None;
+                }
+                dir = Some(val.clone());
+                i += 2;
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("-C=")
+                .or_else(|| arg.strip_prefix("-C").filter(|s| !s.is_empty()))
+            {
+                if dir.is_some() {
+                    return None;
+                }
+                dir = Some(val.to_string());
+                i += 1;
+                continue;
+            }
+            if arg == "-c"
+                || arg.starts_with("-c")
+                || arg == "--git-dir"
+                || arg.starts_with("--git-dir=")
+                || arg == "--work-tree"
+                || arg.starts_with("--work-tree=")
+                || arg == "--config-env"
+                || arg.starts_with("--config-env=")
+            {
+                return None;
+            }
+            if matches!(
+                arg,
+                "--no-pager"
+                    | "-p"
+                    | "--paginate"
+                    | "--no-replace-objects"
+                    | "--literal-pathspecs"
+                    | "--glob-pathspecs"
+                    | "--noglob-pathspecs"
+                    | "--icase-pathspecs"
+                    | "--no-optional-locks"
+            ) {
+                i += 1;
+                continue;
+            }
+            // Unknown global git option before subcommand: abstain fail-closed.
+            return None;
+        }
+        Some((dir, None))
+    };
+
+    for execution in facts.executions.iter().take(16) {
+        if !execution.local || !execution.program.literal {
+            continue;
+        }
+        let base_dir: Option<&str> = match &execution.cd_base {
+            mw_core::command_facts::CdBase::Start => None,
+            mw_core::command_facts::CdBase::Proved(d) if is_safe_relative_subpath(d) => {
+                Some(d.as_str())
+            }
+            _ => continue,
+        };
+        let prog = execution.program.normalized.as_str();
+        let moved_by = configured::remote_moved_by(prog);
+        if !configured::remote_execution_allowed(&parsed, &text, execution, prog, moved_by) {
+            continue;
+        }
+        let args = &execution.argv;
+        let entry: Option<(String, Vec<String>)> = match prog {
+            "make" | "gmake" => {
+                let Ok(dir) = flag_value(args, &["-C", "--directory"]) else {
+                    continue;
+                };
+                let Ok(mk) = flag_value(args, &["-f", "--file", "--makefile"]) else {
+                    continue;
+                };
+                if let Some(mk) = mk {
+                    join_rel(base_dir, dir.as_deref(), &mk).map(|p| (prog.to_string(), vec![p]))
+                } else {
+                    ["GNUmakefile", "makefile", "Makefile"]
+                        .into_iter()
+                        .map(|n| join_rel(base_dir, dir.as_deref(), n))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|paths| (prog.to_string(), paths))
+                }
+            }
+            "cargo" => {
+                let Ok(manifest) = flag_value(args, &["--manifest-path"]) else {
+                    continue;
+                };
+                let target = match manifest {
+                    Some(m) => join_rel(base_dir, None, &m),
+                    None => join_rel(base_dir, None, "Cargo.toml"),
+                };
+                target.map(|p| ("cargo".to_string(), vec![p]))
+            }
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let Ok(dir) = flag_value(args, &["--prefix", "-C", "--cwd", "--dir"]) else {
+                    continue;
+                };
+                join_rel(base_dir, dir.as_deref(), "package.json")
+                    .map(|p| (prog.to_string(), vec![p]))
+            }
+            "mvn" | "mvnw" => {
+                let Ok(pom) = flag_value(args, &["-f", "--file"]) else {
+                    continue;
+                };
+                let target = match pom {
+                    Some(p) => join_rel(base_dir, None, &p),
+                    None => join_rel(base_dir, None, "pom.xml"),
+                };
+                target.map(|p| ("mvn".to_string(), vec![p]))
+            }
+            "gradle" | "gradlew" => {
+                let Ok(dir) = flag_value(args, &["-p", "--project-dir"]) else {
+                    continue;
+                };
+                let Ok(build_file) = flag_value(args, &["-b", "--build-file"]) else {
+                    continue;
+                };
+                if let Some(bf) = build_file {
+                    join_rel(base_dir, dir.as_deref(), &bf).map(|p| ("gradle".to_string(), vec![p]))
+                } else {
+                    ["build.gradle", "build.gradle.kts"]
+                        .into_iter()
+                        .map(|n| join_rel(base_dir, dir.as_deref(), n))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|paths| ("gradle".to_string(), paths))
+                }
+            }
+            "git" => {
+                let Some((dir, subcmd)) = parse_git_global(args) else {
+                    continue;
+                };
+                match subcmd.as_deref() {
+                    Some("commit") => join_rel(base_dir, dir.as_deref(), ".git/hooks/pre-commit")
+                        .map(|p| ("git commit".to_string(), vec![p])),
+                    Some("push") => join_rel(base_dir, dir.as_deref(), ".git/hooks/pre-push")
+                        .map(|p| ("git push".to_string(), vec![p])),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((tool, candidates)) = entry
+            && plan.configured.len() < 8
+            && !plan
+                .configured
+                .iter()
+                .any(|(_, existing)| existing == &candidates)
+        {
+            plan.configured.push((tool, candidates));
+        }
+    }
+
+    plan
+}
+
+/// Hydrate executed scripts, inline written files, and configured manifests
+/// through [`remote::RemoteFileGuard`] without ever touching proxy disk (Bug 13).
+async fn hydrate_remote_files(
+    guard: &remote::RemoteFileGuard<'_>,
+    context: &mut crate::judge_context::JudgeContext,
+    counts: &mut crate::judge_context::HydrationCounts,
+    max_lines: usize,
+) {
+    if !guard.share() {
+        return;
+    }
+    let plan = guard.hydration();
+    let base_bounds = guard.read_bounds();
+    let script_bounds = mw_wrapper::FileReadBounds {
+        max_lines: if max_lines > 0 {
+            Some(max_lines.min(mw_wrapper::MAX_REMOTE_FILE_LINES))
+        } else {
+            base_bounds.max_lines
+        },
+        max_bytes: base_bounds.max_bytes,
+    };
+
+    // 1. Written inline bodies from command text.
+    for (target, body) in &plan.written {
+        if context
+            .referenced_scripts
+            .iter()
+            .any(|s| s.path.as_deref() == Some(target.as_str()))
+        {
+            continue;
+        }
+        let redacted = guard.redact_inline(body);
+        let content = format!("{WRITTEN_FROM_COMMAND}\n{redacted}");
+        context
+            .referenced_scripts
+            .push(crate::judge_context::ReferencedScriptSnippet {
+                path: Some(target.clone()),
+                content,
+                truncated: false,
+                shape: crate::judge_context::ReadShape::default(),
+                origin: Some("written by this command".to_string()),
+                level: 0,
+                budget_role: crate::judge_context::ScriptBudgetRole::Executed,
+            });
+        counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+    }
+
+    // 2. Executed scripts fetched through the remote guard (peer-verified + redacted).
+    for script in &plan.scripts {
+        if context
+            .referenced_scripts
+            .iter()
+            .any(|s| s.path.as_deref() == Some(script.as_str()))
+        {
+            continue;
+        }
+        match guard
+            .read_file_as(JudgeUnavailableKind::Script, script)
+            .await
+        {
+            Ok(response) => {
+                context.note_run_script_read(
+                    script,
+                    response.total_bytes,
+                    response.source_shown_bytes,
+                );
+                let shape = crate::judge_context::ReadShape::own(&response.content);
+                let snippet = crate::judge_context::ReferencedScriptSnippet {
+                    path: Some(script.clone()),
+                    content: response.content,
+                    truncated: response.truncated != Some(false),
+                    shape,
+                    origin: None,
+                    level: 0,
+                    budget_role: crate::judge_context::ScriptBudgetRole::Executed,
+                };
+                context.referenced_scripts.push(snippet);
+                counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+            }
+            Err(_) => {
+                counts.scripts_unavailable = counts.scripts_unavailable.saturating_add(1);
+            }
+        }
+    }
+
+    // 3. Configured build/package manifests (optional probes, first match per tool).
+    for (tool, candidates) in &plan.configured {
+        for candidate in candidates {
+            if context
+                .referenced_scripts
+                .iter()
+                .any(|s| s.path.as_deref() == Some(candidate.as_str()))
+            {
+                break;
+            }
+            if let Some(response) = guard.try_read_optional(candidate, script_bounds).await {
+                let shape = crate::judge_context::ReadShape::own(&response.content);
+                context
+                    .referenced_scripts
+                    .push(crate::judge_context::ReferencedScriptSnippet {
+                        path: Some(candidate.clone()),
+                        content: response.content,
+                        truncated: response.truncated != Some(false),
+                        shape,
+                        origin: Some(format!("{}{tool}", crate::judge_context::CONFIGURES)),
+                        level: 0,
+                        budget_role: crate::judge_context::ScriptBudgetRole::ConfiguredFile,
+                    });
+                counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+                break;
+            }
+        }
     }
 }
 
 #[async_trait]
 impl WrapperClient for JudgeFileGuard<'_> {
+    #[cfg(windows)]
+    async fn preflight_judge_request(
+        &self,
+        request: &crate::wrapper_client::JudgeToolRequest,
+        _workspace_hint: Option<&Path>,
+        judge_blocked_prefixes: &[String],
+    ) -> Result<(), WrapperAccessError> {
+        let raw = request.path();
+        // Before the inner wrapper's blocked-prefix match, which resolves
+        // the path on disk.
+        self.refuse_network(raw)?;
+        if self.command_scope.is_some() {
+            return self.preflight_scoped(request, judge_blocked_prefixes).await;
+        }
+        if Path::new(raw).is_absolute() {
+            self.inner
+                .preflight_judge_request(request, None, judge_blocked_prefixes)
+                .await
+                .map_err(|error| self.inner_failure(raw, error))?;
+            self.admit(raw)?;
+            return Ok(());
+        }
+        if let Err(error) = self.admit(raw) {
+            // Preserve the old raw refusal variant for malformed/ambiguous
+            // inputs under a nonempty judge policy, before any inner read.
+            if let Some(prefix) =
+                mw_wrapper::blocked_prefix_match_async(raw, judge_blocked_prefixes).await?
+            {
+                return Err(WrapperAccessError::BlockedPrefix {
+                    path: raw.to_string(),
+                    prefix,
+                });
+            }
+            return Err(error);
+        }
+        let root = self
+            .root
+            .as_ref()
+            .map_err(|reason| self.refuse_as(JudgeFileRefusal::RootUnknown, raw, reason.clone()))?;
+        self.inner
+            .preflight_judge_request(request, Some(root), judge_blocked_prefixes)
+            .await
+            .map_err(|error| self.inner_failure(raw, error))
+    }
+
     /// The trait's default policy (judge blocked prefixes on the raw path,
     /// exactly as `WrapperClient::preflight_judge_request`), with the
     /// refusal counted for the evaluation's judge context.
+    #[cfg(not(windows))]
     async fn preflight_judge_request(
         &self,
         request: &crate::wrapper_client::JudgeToolRequest,
@@ -2129,7 +3470,36 @@ impl WrapperClient for JudgeFileGuard<'_> {
         if self.command_scope.is_some() {
             return self.preflight_scoped(request, judge_blocked_prefixes).await;
         }
-        match mw_wrapper::blocked_prefix_match_async(raw, judge_blocked_prefixes).await {
+        // The user's list with its allows and the admin layer (worker-1
+        // #16315); an entry beyond the user's list as the caller passes it.
+        if Path::new(raw).is_absolute() {
+            let spelled = PathBuf::from(raw);
+            let probe = spelled.clone();
+            let real = tokio::task::spawn_blocking(move || probe.canonicalize().ok())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| lexical_join(Path::new(""), &spelled));
+            if let path_lists::ListVerdict::Refused { entry, .. } =
+                self.lists.decide(raw, &real, self.home.as_deref())
+            {
+                return Err(self.inner_failure(
+                    raw,
+                    WrapperAccessError::BlockedPrefix {
+                        path: raw.to_string(),
+                        prefix: entry,
+                    },
+                ));
+            }
+        }
+        let extra: Vec<String> = judge_blocked_prefixes
+            .iter()
+            .filter(|prefix| {
+                !(Path::new(raw).is_absolute() && self.lists.user_blocked.contains(prefix))
+            })
+            .cloned()
+            .collect();
+        match mw_wrapper::blocked_prefix_match_async(raw, &extra).await {
             Ok(None) => Ok(()),
             Ok(Some(prefix)) => Err(self.inner_failure(
                 raw,
@@ -2150,7 +3520,10 @@ impl WrapperClient for JudgeFileGuard<'_> {
         path: &str,
     ) -> Result<JudgeToolResponse, WrapperAccessError> {
         let previous = self.begin_role(kind);
-        let result = self.read_file(path).await;
+        // F3, reading 2: a relative or after-`cd` name is refused under the
+        // path it resolves to; its causes are filed under the reader's own
+        // spelling too, which is how the run script is named.
+        let result = self.read_filing_causes(path, self.read_file(path)).await;
         self.end_role(previous);
         result
     }
@@ -2174,22 +3547,50 @@ impl WrapperClient for JudgeFileGuard<'_> {
                     read.labelled(self.read_scoped_with_bounds(&read.path, effective).await?)
                 );
             }
+            // U28 W1 (b): no join off Unix; a name run in another folder is refused.
+            #[cfg(not(unix))]
+            self.cd_unjoined(path)?;
             return self.read_scoped_with_bounds(path, effective).await;
         }
-        let admitted = self.admit(path)?;
-        let fetch_bounds = executed::lookahead_read_bounds(effective);
-        let fetched_with_lookahead = fetch_bounds != effective;
-        let response = self
-            .inner
-            .read_file_bounded(&admitted, fetch_bounds)
-            .await
-            .map_err(|error| {
-                self.relative_miss(path, &admitted, self.inner_failure(path, error))
-            })?;
-        // Redact over the lookahead window before slicing back to `effective`
-        // so secrets straddling the cut never leak a prefix. File text cannot
-        // pass itself off as a label.
-        let (content, truncated) = self.redact_and_bound_read(
+        let admitted = self.admit_opened(path, false).await?;
+        #[cfg(windows)]
+        let original_relative =
+            (!Path::new(path).is_absolute()).then(|| JudgeToolRequest::ReadFile {
+                path: path.to_string(),
+            });
+        #[cfg(windows)]
+        if let Some(request) = &original_relative {
+            self.preflight_inner_relative(request).await?;
+        }
+        let fetch_bounds = if self.inner.is_remote() {
+            effective
+        } else {
+            executed::lookahead_read_bounds(effective)
+        };
+        let fetched_with_lookahead = !self.inner.is_remote() && fetch_bounds != effective;
+        let response = if let (Some(canonical), Some(file)) = (admitted.canonical, admitted.opened)
+            && let Some(pinned_result) = self
+                .inner
+                .read_opened_file_bounded(&canonical, file, fetch_bounds)
+                .await
+        {
+            pinned_result
+        } else {
+            self.inner
+                .read_file_bounded(&admitted.path, fetch_bounds)
+                .await
+        }
+        .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
+        #[cfg(windows)]
+        if let Some(request) = &original_relative {
+            self.admit(path)?;
+            self.preflight_inner_relative(request).await?;
+        }
+        // Redacted over the lookahead window before slicing back to `effective`
+        // on local reads so secrets straddling the cut never leak a prefix
+        // (review #25366; review #25367). File text cannot pass itself off as a
+        // label (review #13040).
+        let (content, truncated, source_shown_bytes) = self.redact_and_bound_read(
             &response.content,
             response.truncated,
             effective,
@@ -2200,6 +3601,8 @@ impl WrapperClient for JudgeFileGuard<'_> {
             content: written::mark_file_text(content),
             truncated,
             total_bytes: response.total_bytes,
+            source_shown_bytes,
+            ends_with_newline: None,
         })
     }
 
@@ -2207,23 +3610,49 @@ impl WrapperClient for JudgeFileGuard<'_> {
         if self.command_scope.is_some() {
             return self.list_scoped(path).await;
         }
-        let admitted = self.admit(path)?;
-        let response = self
-            .inner
-            .list_directory(&admitted)
-            .await
-            .map_err(|error| {
-                self.relative_miss(path, &admitted, self.inner_failure(path, error))
-            })?;
-        Ok(response)
+        let admitted = self.admit_opened(path, true).await?;
+        #[cfg(windows)]
+        let original_relative =
+            (!Path::new(path).is_absolute()).then(|| JudgeToolRequest::ListDirectory {
+                path: path.to_string(),
+            });
+        #[cfg(windows)]
+        if let Some(request) = &original_relative {
+            self.preflight_inner_relative(request).await?;
+        }
+        let response = if let (Some(canonical), Some(file)) = (admitted.canonical, admitted.opened)
+            && let Some(pinned_result) = self.inner.list_opened_directory(&canonical, file).await
+        {
+            pinned_result
+        } else {
+            self.inner.list_directory(&admitted.path).await
+        }
+        .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
+        #[cfg(windows)]
+        if let Some(request) = &original_relative {
+            self.admit(path)?;
+            self.preflight_inner_relative(request).await?;
+        }
+        Ok(JudgeToolResponse {
+            content: redact_file_text(&response.content, &self.redact_keys, self.dlp.as_ref()),
+            ..response
+        })
     }
 
     async fn get_workspace_listing(&self) -> Result<JudgeToolResponse, WrapperAccessError> {
-        self.inner.get_workspace_listing().await
+        let response = self.inner.get_workspace_listing().await?;
+        Ok(JudgeToolResponse {
+            content: redact_file_text(&response.content, &self.redact_keys, self.dlp.as_ref()),
+            ..response
+        })
     }
 
     async fn get_git_status(&self) -> Result<JudgeToolResponse, WrapperAccessError> {
-        self.inner.get_git_status().await
+        let response = self.inner.get_git_status().await?;
+        Ok(JudgeToolResponse {
+            content: redact_file_text(&response.content, &self.redact_keys, self.dlp.as_ref()),
+            ..response
+        })
     }
 
     async fn get_env_vars(&self) -> Result<EnvVarsResponse, WrapperAccessError> {
@@ -2237,24 +3666,35 @@ mod tests;
 #[cfg(test)]
 mod boundary_tests;
 
-// The guard contains reads in the validated project boundary (root drift,
-// option (b); ).
+// Reviewer: the guard contains reads in the validated project boundary
+// (root drift, option (b); review #12878).
 #[cfg(all(test, unix))]
 mod boundary_guard_tests;
 
-// `~` names the home folder, never `<root>/~` (§0a step 3 (2), W-18).
+// Reviewer: `~` names the home folder, never `<root>/~` (§0a step 3 (2), W-18).
 #[cfg(all(test, unix))]
 mod tilde_tests;
 
-// A relative name after a literal `cd` resolves in that folder (§0a step 9,
-// D-10).
-#[cfg(unix)]
+// Reviewer: a relative name after a literal `cd` resolves in that folder
+// (§0a step 9, D-10). Compiled everywhere for U28 W1 (b): off Unix a name
+// the command may run in another folder is refused, never joined.
 mod cd_base;
 #[cfg(all(test, unix))]
 mod cd_base_tests;
+// U28 W1 (b): the decision off Unix, tested on every platform.
+#[cfg(test)]
+mod cd_unjoined_tests;
 
 // §0a step 3 (1), W-21b: the files a command writes are shown from its text.
 mod written;
+#[cfg(test)]
+pub(crate) use written::{
+    FILE_TEXT_MARKER, STALE_CONTENT_PREFIX, WRITTEN_ON_DISK, split_replaced_on_disk,
+};
+pub(crate) use written::{
+    WRITTEN_APPENDED_ON_DISK, WRITTEN_FROM_COMMAND, WRITTEN_REPLACED_ON_DISK_PREFIX,
+    has_trusted_written_prefix,
+};
 #[cfg(all(test, unix))]
 mod written_tests;
 
@@ -2273,37 +3713,69 @@ mod network_path_tests;
 #[cfg(test)]
 mod cross_form_tests;
 
-// The block-list outside the agent's folder, and secret-named values masked in
-// a file the judge reads (,
-// ).
+// Round 3: the block-list outside the agent's folder, and secret-named
+// values masked in a file the judge reads (review #15624, review #15626,
+// #15629, #15662).
 #[cfg(all(test, unix))]
 mod blocklist_tests;
+// review #19707 round 4: the nested field overlay on the judge's two paths.
+#[cfg(test)]
+mod nested_overlay_tests;
+// review #19707 round 5: the overlay on the judge's cut file text.
+#[cfg(test)]
+mod bounded_overlay_tests;
+/// Capability-pinned local admission result (Bug 5): carries the opened kernel
+/// handle verified against all Judge policy rules so `LoopbackWrapper` reads
+/// directly from the FD without re-canonicalizing or re-opening by pathname.
+struct AdmittedObject {
+    path: String,
+    canonical: Option<PathBuf>,
+    opened: Option<std::fs::File>,
+}
+
+mod path_lists;
+#[cfg(all(test, unix))]
+mod path_lists_tests;
+mod pinned_fs;
+#[cfg(all(test, unix))]
+mod root_condition_tests;
 mod secret_names;
 
-mod executed;
+pub(crate) mod executed;
+pub(crate) mod read_cache;
 
-// The files that configure the tools a call runs.
-#[cfg(unix)]
+// Round 3: the files that configure the tools a call runs (review #15580).
+// Bug 13: compiled cross-platform via `pinned_fs`.
 mod configured;
+/// Wave F4: whether a `make` or an npm install runs code its project's files
+/// hold (the pipeline's judge review of such a run).
+pub(crate) mod configured_inert;
+/// Wave F4 commit 2: the rules or scripts a run reaches in a large configured
+/// file, as a short snippet the judge's budget keeps when it sheds the file.
+mod configured_lead;
 #[cfg(all(test, unix))]
 mod configured_tests;
-#[cfg(unix)]
 mod git_config;
-// The note on a file the call only syntax-checks.
-#[cfg(unix)]
+// Round 3, commit 6: the note on a file the call only syntax-checks.
 mod checked;
 #[cfg(all(test, unix))]
 mod checked_tests;
 
-// What a call and its shown scripts name.
+// Round 3, A: what a call and its shown scripts name (review #15355).
 mod data_names;
+#[cfg(unix)]
+mod read_answers;
+#[cfg(all(test, unix))]
+mod read_answers_tests;
 
 mod nested;
+
+pub(crate) mod remote;
 
 #[cfg(test)]
 mod design_b_tests;
 
-// .
+// judge-e2e §0a step 6 (Reviewer; Reviewer applies these lines, #12681).
 pub(crate) mod binary_facts;
 #[cfg(all(test, unix))]
 mod binary_facts_tests;
@@ -2325,7 +3797,13 @@ mod own_temp_tests;
 mod own_temp;
 
 #[cfg(test)]
+mod windows_probe;
+
+#[cfg(test)]
 mod windows_paths_tests;
 
 #[cfg(all(test, unix))]
 mod ui_bounds_tests;
+
+#[cfg(all(test, unix))]
+mod antinomy_011_prop_tests;

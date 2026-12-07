@@ -1,4 +1,4 @@
-//! Per-key rotation state: cross-request cooldowns keyed by
+//! Per-key rotation state (megaplan W4): cross-request cooldowns keyed by
 //! `(binding name, account_ref, admitted credential)` plus the last-4 mask shared by
 //! the rotation log surfaces. Deliberately separate from the pass/deadness
 //! ledger (`retry.rs`), which stays keyed per BINDING — the plan's
@@ -99,6 +99,67 @@ impl KeyCooldownStore {
         pool.len()
     }
 
+    /// When every key in `pool` is currently cooling (`next_live_key_index >= pool.len()`),
+    /// return the earliest active expiry `Instant` among them so the retry
+    /// controller sleeps accurately instead of spinning at `Duration::ZERO`.
+    pub fn earliest_pool_expiry(
+        &self,
+        name: &str,
+        account_ref: Option<&str>,
+        pool: &[String],
+        now: Instant,
+    ) -> Option<Instant> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut earliest: Option<Instant> = None;
+        for key in pool {
+            let identity = (
+                name.to_owned(),
+                account_ref.map(str::to_owned),
+                KeyIdentity::Credential(Sha256::digest(key.as_bytes()).into()),
+            );
+            let Some(&until) = map.get(&identity).filter(|&&until| until > now) else {
+                // At least one key is already live.
+                return None;
+            };
+            earliest = Some(earliest.map_or(until, |best| best.min(until)));
+        }
+        earliest
+    }
+
+    /// Return the first live key index if any key is uncooled, otherwise the
+    /// index whose cooldown expires earliest (`0` fallback if empty/missing).
+    pub fn earliest_live_fallback_index(
+        &self,
+        name: &str,
+        account_ref: Option<&str>,
+        pool: &[String],
+        now: Instant,
+    ) -> usize {
+        if pool.is_empty() {
+            return 0;
+        }
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best_index = 0;
+        let mut best_until: Option<Instant> = None;
+        for (index, key) in pool.iter().enumerate() {
+            let identity = (
+                name.to_owned(),
+                account_ref.map(str::to_owned),
+                KeyIdentity::Credential(Sha256::digest(key.as_bytes()).into()),
+            );
+            match map.get(&identity).copied().filter(|&until| until > now) {
+                None => return index,
+                Some(until) => {
+                    if best_until.is_none_or(|best| until < best) {
+                        best_until = Some(until);
+                        best_index = index;
+                    }
+                }
+            }
+        }
+        best_index
+    }
+
     /// The first pool index that is NOT cooling, or the pool length when
     /// every key is cooling (caller skips the binding).
     pub fn first_live_index(
@@ -117,7 +178,24 @@ impl KeyCooldownStore {
     }
 }
 
-/// Last-4 mask for rotation log surfaces: keys never
+/// Derive the shared credential-cooldown scope for a binding: normalized
+/// endpoint origin (`scheme://host[:port]`) when parseable so sibling
+/// bindings hitting the same provider host with the same `account_ref` + key
+/// share cooldowns, falling back to trimmed lowercase endpoint or binding name.
+pub fn scope_key(endpoint: &str, binding_name: &str) -> String {
+    let trimmed = endpoint.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed)
+        && url.has_host()
+    {
+        return url.origin().ascii_serialization();
+    }
+    if !trimmed.is_empty() {
+        return trimmed.to_ascii_lowercase();
+    }
+    binding_name.to_owned()
+}
+
+/// Last-4 mask for rotation log surfaces (megaplan W2.2/W4): keys never
 /// appear in logs — only their final four characters, or a fixed mask for
 /// short/absent values.
 pub fn mask_key_last4(key: &str) -> String {
@@ -129,7 +207,7 @@ pub fn mask_key_last4(key: &str) -> String {
     format!("…{tail}")
 }
 
-/// Cooldown TTL for one key-shaped failure: an honored
+/// Cooldown TTL for one key-shaped failure (megaplan W4.1): an honored
 /// upstream `Retry-After` (clamped by the retry cap) dominates; otherwise
 /// the standard provider health cooldown applies. Mirrors the binding-level
 /// derivation minus the two-strike escalation (strikes are binding-scoped).
@@ -210,5 +288,68 @@ mod tests {
         assert_eq!(mask_key_last4(""), "****");
         // Multi-byte tails count CHARACTERS, not bytes.
         assert_eq!(mask_key_last4("ключ-значение"), "…ение");
+    }
+
+    #[test]
+    fn seeded_property_pool_cooldown_fingerprint_isolation_and_earliest_expiry() {
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x018_0009_F1A6);
+        let cases: usize = std::env::var("MW_SWEEP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let mut s = seed;
+        let mut next_u64 = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let store = KeyCooldownStore::new();
+        let now = Instant::now();
+        for case in 0..cases {
+            let scope = format!("https://api-{case}.example.test");
+            let pool: Vec<String> = (0..(((next_u64() % 4) + 2) as usize))
+                .map(|i| format!("key-{seed:x}-{case}-{i}"))
+                .collect();
+            let mut min_secs = u64::MAX;
+            let mut min_idx = 0usize;
+            for (idx, key) in pool.iter().enumerate() {
+                let secs = (next_u64() % 60) + 5;
+                if secs < min_secs {
+                    min_secs = secs;
+                    min_idx = idx;
+                }
+                store.record_key(
+                    &scope,
+                    Some("shared-acct"),
+                    key,
+                    now + Duration::from_secs(secs),
+                );
+            }
+            let fresh_pool = [format!("fresh-{case}")];
+            assert_eq!(
+                store.next_live_key_index(&scope, Some("shared-acct"), &fresh_pool, 0, now),
+                0,
+                "seed={seed:#x} case={case}: unrelated key sharing account_ref must stay live"
+            );
+            assert_eq!(
+                store.next_live_key_index(&scope, Some("shared-acct"), &pool, 0, now),
+                pool.len()
+            );
+            let earliest = store
+                .earliest_pool_expiry(&scope, Some("shared-acct"), &pool, now)
+                .expect("all cooling must expose earliest expiry");
+            assert_eq!(earliest, now + Duration::from_secs(min_secs));
+            assert_eq!(
+                store.earliest_live_fallback_index(&scope, Some("shared-acct"), &pool, now),
+                min_idx,
+                "seed={seed:#x} case={case}: fallback must target earliest-expiring key"
+            );
+        }
     }
 }

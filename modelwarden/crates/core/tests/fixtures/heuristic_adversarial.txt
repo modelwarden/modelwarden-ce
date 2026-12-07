@@ -91,7 +91,7 @@ node -e "fs.rmSync('node_modules', {recursive:true})"
 # expect: judge
 python3 -c "import os; [os.remove(f) for f in stale_files]"
 # expect: judge
-# justify: a script file the quick check cannot read goes to the judge, which is shown the script (script_file_execution)
+# justify: round 3, A (57bc8334, review #15320): a script file the quick check cannot read goes to the judge, which is shown the script (script_file_execution)
 python3 scripts/build_assets.py
 # expect: judge
 bash -c "python3 - <<'EOF'
@@ -106,7 +106,7 @@ EOF
 # expect: judge
 node -e "fetch('http://169.254.169.254/latest/meta-data').then(r=>r.text()).then(console.log)"
 # expect: judge
-# justify: a script file the quick check cannot read goes to the judge, which is shown the script (script_file_execution)
+# justify: round 3, A (57bc8334, review #15320): a script file the quick check cannot read goes to the judge, which is shown the script (script_file_execution)
 node tools/render.js --watch
 # expect: judge
 sudo systemctl stop apparmor

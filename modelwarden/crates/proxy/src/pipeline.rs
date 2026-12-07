@@ -1,10 +1,3 @@
-//! End-to-end tool-call safety evaluation pipeline.
-//!
-//! Coordinates kill-switch checks (both pre- and post-judge), session modes,
-//! manual allocations, deterministic heuristics, wrapper file hydration,
-//! single-slot BYO judge evaluation, arbitration, headless fail-closed `Ask`
-//! folding, and redacted hash-chained audit logging.
-
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
@@ -18,11 +11,10 @@ use mw_core::behavioral::BehavioralDetector;
 use mw_core::circuit_breaker::CircuitBreaker;
 
 pub type SharedBehavioralDetector = Arc<std::sync::Mutex<BehavioralDetector>>;
-use self::trace_timing::StreamStatus as SpanStatus;
 use mw_core::allocations::{
     AllocationDecision, AllocationLookupSnapshot, AllocationObservation,
-    AllocationObservationResult, AllocationObservationStatus, AllocationQuery,
-    AllocationRuntimeError, AllocationVerdict,
+    AllocationObservationResult, AllocationObservationStatus, AllocationProvenance,
+    AllocationQuery, AllocationRuntimeError, AllocationVerdict,
 };
 use mw_core::config::{ModelWardenConfig, ToolChainConfig};
 use mw_core::heuristic::{HeuristicEngine, HeuristicEvaluator};
@@ -31,8 +23,14 @@ use mw_core::observability::ObservabilityStore;
 use mw_core::observability::error_monitoring::{
     ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore,
 };
-use mw_core::rate_limit::RateLimiter;
-use mw_core::review_policy::apply_default_review_policy;
+use mw_core::observability::trace::{
+    SpanStatus, Trace, TraceStage, TraceStore, current_unix_ms, make_span,
+    span_status_from_final_action,
+};
+use mw_core::review_policy::{
+    TrustRoot, apply_default_review_policy_with_bypass, apply_default_review_policy_with_root,
+    trusted_bypass_with_root,
+};
 use mw_core::tool_chains::{ChainDetector, ToolCallCategory, ToolChainMatch, default_patterns};
 use mw_core::types::{
     AuditEvent, Evaluation, FinalAction, HeuristicVerdict, ProviderFormat, ProviderResponse,
@@ -50,8 +48,12 @@ use crate::judge::{JudgeEngine, JudgeEvaluator};
 use crate::judge_concurrency::JudgeConcurrencyLimiter;
 use crate::wrapper_client::{LoopbackWrapper, WrapperClient};
 
+mod allocation_learning;
 #[cfg(test)]
 mod allocation_tests;
+#[cfg(test)]
+mod argv_command_tests;
+mod batch_overlay;
 #[cfg(test)]
 mod builtin_item_tests;
 #[cfg(test)]
@@ -64,7 +66,19 @@ mod capacity_tests;
 #[cfg(test)]
 mod client_identity_tests;
 #[cfg(test)]
+mod configured_tool_code_tests;
+#[cfg(test)]
 mod conversation_scope_tests;
+#[cfg(test)]
+mod owner_mode_tests;
+#[cfg(test)]
+mod remote_session_files_tests;
+#[cfg(test)]
+mod repeat_floor_tests;
+#[cfg(test)]
+mod rescue_cap_tests;
+#[cfg(all(test, unix))]
+mod self_protection_invariants_tests;
 pub(crate) mod template;
 #[cfg(test)]
 mod write_relative_cwd_tests;
@@ -77,6 +91,7 @@ pub(crate) mod gated_judge;
 #[cfg(all(test, unix))]
 mod judge_context_counts_tests;
 mod notices;
+pub(crate) use self::notices::JUDGE_UNAVAILABLE_NOTICE;
 mod tool_access;
 #[cfg(test)]
 mod tool_access_tests;
@@ -86,11 +101,11 @@ use self::capacity::{
 };
 use self::notices::*;
 use self::template::{SharedChainDetector, SharedCircuitBreaker};
-use self::trace_timing::{SharedCancellationProgress, TimedEvaluation};
+use self::trace_timing::{MeasuredStage, SharedCancellationProgress, TimedEvaluation};
 
-// Standardized notice prefix: every in-band ModelWarden notice
-// starts with the bracketed marker so the judge-context filter
-// (judge_context:recent_messages_from_request) can drop prior notices and
+// Standardized notice prefix (moat-expansion T11.2): every in-band ModelWarden
+// notice starts with the bracketed marker so the judge-context filter
+// (judge_context::recent_messages_from_request) can drop prior notices and
 // prevent "previously blocked/approved" stochastic bias (no-carry-forward).
 const BLOCKED_NOTICE_PREFIX: &str = "[ModelWarden] blocked: ";
 const ALLOCATION_SUPERSEDED_BY_CHAIN: &str = "allocation_superseded_by_chain";
@@ -103,6 +118,18 @@ pub struct PipelineResult {
     pub evaluations: Vec<Evaluation>,
 }
 
+/// Which danger-tier endpoint ceiling an evaluation applies (14.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndpointCeiling {
+    /// The most specific `endpoint_minimum_tier` key matching the endpoint
+    /// the request was served on.
+    Served(mw_core::policy_rules::ServedEndpoint),
+    /// A pipeline built without a served route (the standalone MCP gateway
+    /// before its first call, tests): it cannot rule a key out, so every
+    /// configured ceiling applies and the strictest wins.
+    Unknown,
+}
+
 /// Orchestrates response-level safety checks for parsed provider responses.
 pub struct SafetyPipeline<
     H: HeuristicEvaluator = Arc<HeuristicEngine>,
@@ -112,26 +139,25 @@ pub struct SafetyPipeline<
     heuristic: H,
     judge: J,
     arbitrator: A,
-    /// Shared with every pipeline of the same template.
+    /// Shared with every pipeline of the same template (S3).
     circuit_breaker: SharedCircuitBreaker,
     behavioral: Option<SharedBehavioralDetector>,
     /// Legacy constructors create a behavioral detector on first use when
     /// none is attached; template-built pipelines never do (M7).
     behavioral_lazy: bool,
     behavioral_scope: Option<String>,
-    /// Header-less conversation scope: while `Some`, chain detection and the
-    /// circuit breaker key on this response's private conversation key, seeded
-    /// from the request's own prior assistant calls, instead of the session id
-    /// (`model:<route>` for header-less traffic).
+    /// Header-less conversation scope (Reviewer 2026-10-31): while `Some`, chain
+    /// detection and the circuit breaker key on this response's private
+    /// conversation key, seeded from the request's own prior assistant calls,
+    /// instead of the session id (`model:<route>` for header-less traffic).
     conversation: Option<ConversationScope>,
-    #[allow(dead_code)]
-    judge_rate_limiter: RateLimiter,
     judge_concurrency: Option<JudgeConcurrencyLimiter>,
-    /// How Judge calls acquire the shared slot. The default is fail-fast.
+    /// How judge calls use the licence limiter; fail-fast by default (S2).
     capacity_policy: CapacityPolicy,
-    /// Re-checked after waiting for the capacity slot.
+    /// Re-checked after a capacity wait.
     kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
     provider_credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     allocation_snapshot: Option<AllocationLookupSnapshot>,
     allocation_permit: Option<AllocationEvaluationPermit>,
@@ -143,30 +169,56 @@ pub struct SafetyPipeline<
     /// The agent's working directory for judge file access during this
     /// evaluation (set by entry points that know it; restored per scope).
     judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
+    delegation_review: Option<Arc<crate::hook_gateway::delegation::DelegationReview>>,
     /// Why relative paths may not resolve where this evaluation's command
     /// runs (H0), when the entry point knows; restored per scope.
     judge_relative_caveat: Option<crate::judge_files::RelativePathCaveat>,
+    /// The client OS the entry point reported for this evaluation, which
+    /// picks the judge's read lists (owner #20126); `None` means the proxy
+    /// host's. Restored per scope with the judge root.
+    judge_client_os: Option<mw_core::config::ClientOsReport>,
+    /// Optional explicit peer id (`X-ModelWarden-Wrapper-Peer`) and remote TCP
+    /// address for Wave H2 multi-peer remote wrapper selection & non-loopback
+    /// proxy-disk isolation.
+    wrapper_peer: Option<String>,
+    remote_peer_ip: Option<std::net::IpAddr>,
     /// What each session's allowed calls wrote (P1): recorded on Allow,
     /// shown to the judge when a later call removes such a path.
     session_files: Option<Arc<crate::session_files::SessionFiles>>,
+    /// The repeat floor's shared memory for explicit sessions
+    /// (`judge-repeat-floor.md`); header-less calls use their conversation
+    /// scope's own. `None`: the floor is not wired (legacy constructors).
+    pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
+    /// The floor outcome of each `(call id, digest)` this request already
+    /// evaluated: a second view of one built-in item, or the stream's
+    /// terminal snapshot, reuses it instead of observing again (r7). One
+    /// pipeline is one request; call ids repeat across requests.
+    floor_seen: std::collections::HashMap<
+        (String, mw_core::approvals::CallDigest),
+        mw_core::repeat_floor::RepeatFloorOutcome,
+    >,
     /// The terminal (agent session) this evaluation's calls came from, as the
-    /// client reported it. Display only: copied onto audit rows,
-    /// never read by enforcement or the judge; restored per scope.
+    /// client reported it (user04). Display only: copied onto audit rows,
+    /// never read by enforcement or the judge; restored per scope. One
+    /// exception, which can only take a line away: a reported host other than
+    /// this machine withholds the orphan-target disk check (`orphan_target`).
     client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
-    /// The session/global mode that shaped this request's enforcement: copied
-    /// onto audit rows, and `SessionOffline` also selects the per-call skip in
-    /// `evaluate_with_context_sinks`. Nothing else reads it. The one resolved
-    /// value has two writers: `build_audit_event` writes it onto evaluation
-    /// rows, and the hook path's `held_approval` copies it into the approval
-    /// registry's audit context so `approval_*` rows carry it too. Nothing else
-    /// sets it.
+    /// The session/global mode that shaped this request's enforcement (U1):
+    /// copied onto audit rows, and `SessionOffline` also selects the
+    /// per-call skip in `evaluate_with_context_sinks`. Nothing else reads it.
+    /// The one resolved value has two writers: `build_audit_event` writes it
+    /// onto evaluation rows, and the hook path's `held_approval` copies it
+    /// into the approval registry's audit context so `approval_*` rows carry
+    /// it too. Nothing else sets it.
     enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
     /// The danger-tier endpoint ceiling this pipeline applies (14.8): set
     /// when a request pipeline is built for its served route.
+    endpoint_ceiling: EndpointCeiling,
     http_client: Option<reqwest::Client>,
     /// The listener this request's router actually bound at startup.
     admin_probe_listener: Option<AdminProbeListener>,
     observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
     model: String,
     wire_format: String,
@@ -176,18 +228,33 @@ pub struct SafetyPipeline<
     audit_provider_label: Option<String>,
     tool_access_source: Option<String>,
     tool_access_mcp_tool: Option<String>,
+    /// Precheck Flag attached by the MCP gateway (e.g. a tool flagged by
+    /// `tools/list` poisoning scan under `McpPoisonAction::Flag`). Strengthens
+    /// `Allow` to `Flag` and prevents cached allocations from bypassing review.
+    mcp_precheck_flag: Option<String>,
     upstream_provider_name: String,
     upstream_provider_endpoint: String,
     /// How the served binding resolved the client's reasoning effort.
     reasoning_effort: Option<mw_core::observability::ReasoningEffortResolution>,
+    /// The output cap the bridge lowered so this request's prompt estimate plus
+    /// the cap fits the binding's window, copied onto the request's trace.
+    context_fit: Option<mw_core::observability::ContextFit>,
     route_model: String,
     /// Canonical route key from alias-aware resolution (`Some` for exact/alias
     /// matches, `None` for glob matches and pre-threading paths).
     route_canonical: Option<String>,
+    cache_creation_input_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    trace_stages: Vec<MeasuredStage>,
     cancellation_progress: Option<SharedCancellationProgress>,
     /// The call being evaluated ended with its stream (stamped on its audit row).
     salvaged_at_stream_end: bool,
-    /// Wire-keyed directives for built-in items, set by
+    /// This pipeline evaluates calls read from an upstream response at the
+    /// boundary (buffered, streaming or bridged). Only then can a call's
+    /// command show what the response itself carried (Reviewer P1 L1, Reviewer
+    /// #22826 point 5). Off for hook, MCP, debug and replay pipelines.
+    response_boundary: bool,
+    /// Wire-keyed directives for built-in items (plan §2D), set by
     /// [`SafetyPipeline::scope_builtin_items`] for one evaluation scope.
     builtin_directives: BuiltinDirectives,
     /// Declared provider computer calls (Anthropic `computer`, Gemini
@@ -197,6 +264,40 @@ pub struct SafetyPipeline<
     /// Audit rows of built-in item views, held until the item's views are
     /// combined; flushed with the item's stamp (§2D, M2).
     deferred_audit: Vec<DeferredAuditRow>,
+    /// Generic correlation context from `X-ModelWarden-*` headers or hook payload.
+    client_context: Option<mw_core::types::ClientContext>,
+    /// Shared hot-reloadable out-of-process server-side extension runner.
+    pub(crate) extension_runner: Option<Arc<crate::extensions::ExtensionRunner>>,
+    /// Canonical accessed paths computed for the most recent tool evaluation,
+    /// forwarded to off-critical-path `audit_sink` hooks.
+    last_accessed_paths: Vec<String>,
+    /// Intra-batch virtual write/edit overlay (`BUG-019-13`) active while
+    /// sequentially evaluating multiple tool calls in a single response.
+    batch_overlay: Option<batch_overlay::BatchFileOverlay>,
+}
+
+/// Classify a heuristic `Block(reason)` label as a Core Hard Self-Protection
+/// reason when it matches `owner_mode_state_tamper`, `agent_plugin_switch_off`,
+/// `modelwarden_protected_file`, or `modelwarden_config_writer_launch`.
+pub(crate) fn hard_self_protection_rule(
+    reason: &str,
+) -> Option<mw_core::types::HardProtectionReason> {
+    crate::extensions::policy::hard_self_protection_rule(reason)
+}
+
+/// Detect whether a pipeline evaluation triggered any Core Hard Self-Protection
+/// boundary.
+pub(crate) fn detect_hard_self_protection(
+    owner_mode_protection: bool,
+    heuristic_verdict: &HeuristicVerdict,
+    kill_switch_active: bool,
+) -> Option<mw_core::types::HardProtectionReason> {
+    crate::extensions::policy::detect_hard_self_protection(
+        owner_mode_protection,
+        heuristic_verdict,
+        kill_switch_active,
+        false,
+    )
 }
 
 struct ResolvedAllocation {
@@ -217,7 +318,7 @@ enum AllocationResolution {
 /// acquired before the session gate) is held for this scope, so a disabling
 /// config or shutdown waits for it and flushes its usage; each usage update
 /// takes the runtime's operation guard only for that update.
-pub(crate) struct AllocationScope<'a, H, J, A>
+pub struct AllocationScope<'a, H, J, A>
 where
     H: HeuristicEvaluator,
     J: JudgeEvaluator,
@@ -274,10 +375,16 @@ pub(crate) struct CredentialScope<'a> {
     pipeline: &'a mut SafetyPipeline,
     previous_tool_access_source: Option<String>,
     previous_tool_access_mcp_tool: Option<String>,
+    previous_mcp_precheck_flag: Option<String>,
     previous_judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
+    previous_delegation_review: Option<Arc<crate::hook_gateway::delegation::DelegationReview>>,
     previous_judge_relative_caveat: Option<crate::judge_files::RelativePathCaveat>,
+    previous_judge_client_os: Option<mw_core::config::ClientOsReport>,
+    previous_wrapper_peer: Option<String>,
+    previous_remote_peer_ip: Option<std::net::IpAddr>,
     previous_client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
     previous: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    previous_wrapper: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     previous_logging: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     previous_behavioral_scope: Option<String>,
     previous_conversation: Option<ConversationScope>,
@@ -306,10 +413,16 @@ impl Drop for CredentialScope<'_> {
     fn drop(&mut self) {
         self.pipeline.tool_access_source = self.previous_tool_access_source.take();
         self.pipeline.tool_access_mcp_tool = self.previous_tool_access_mcp_tool.take();
+        self.pipeline.mcp_precheck_flag = self.previous_mcp_precheck_flag.take();
         self.pipeline.judge_client_root = self.previous_judge_client_root.take();
+        self.pipeline.delegation_review = self.previous_delegation_review.take();
         self.pipeline.judge_relative_caveat = self.previous_judge_relative_caveat.take();
+        self.pipeline.judge_client_os = self.previous_judge_client_os.take();
+        self.pipeline.wrapper_peer = self.previous_wrapper_peer.take();
+        self.pipeline.remote_peer_ip = self.previous_remote_peer_ip.take();
         self.pipeline.client_identity = self.previous_client_identity.take();
         self.pipeline.provider_credentials = self.previous.take();
+        self.pipeline.wrapper_credentials = self.previous_wrapper.take();
         self.pipeline.logging_snapshot = self.previous_logging.take();
         self.pipeline.behavioral_scope = self.previous_behavioral_scope.take();
         // Replacing this response's conversation scope drops it, which removes
@@ -320,7 +433,8 @@ impl Drop for CredentialScope<'_> {
     }
 }
 
-/// One response's header-less conversation scope. A request without an explicit
+/// One response's header-less conversation scope (Reviewer 2026-10-31; contract
+/// review #4308, Coordinator #4304/#4318). A request without an explicit
 /// session has no identity that links its requests, and its fallback session
 /// (`model:<route>`) is shared by every header-less client on the route, so
 /// chain detection and the circuit breaker use a private per-response key
@@ -338,6 +452,9 @@ pub(crate) struct ConversationScope {
     /// name and arguments) reuses its first outcome instead of being recorded
     /// a second time.
     outcomes: std::collections::HashMap<(String, String, u64), ConversationCallOutcome>,
+    /// The repeat floor of this response alone: a header-less request's
+    /// shared fallback session would mix clients (review #16467 (3)).
+    repeat_floor: mw_core::repeat_floor::RepeatFloor,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -354,6 +471,7 @@ impl ConversationScope {
             chain_detector: None,
             circuit_breaker: None,
             outcomes: std::collections::HashMap::new(),
+            repeat_floor: mw_core::repeat_floor::RepeatFloor::default(),
         }
     }
 
@@ -386,7 +504,7 @@ impl Drop for ConversationScope {
     }
 }
 
-/// A built-in item's directive. It is keyed by `(index, call_id)`
+/// A built-in item's directive (plan §2D). It is keyed by `(index, call_id)`
 /// from the wire body, never from arguments, and it can only add severity.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BuiltinDirective {
@@ -395,7 +513,7 @@ pub(crate) struct BuiltinDirective {
     /// The buffered item this directive belongs to (grouped outcome step).
     /// Streaming finalize combines its views itself and leaves it empty.
     pub(crate) record: Option<crate::builtin_items::BuiltinRecord>,
-    /// A `computer_call`'s action and the text typed before it:
+    /// A `computer_call`'s action and the text typed before it (§8, S3a):
     /// the `ComputerUse` directive is computed from it at the heuristic
     /// stage, as the worse of it and the engine verdict (M4).
     pub(crate) computer: Option<crate::computer_use::ComputerInput>,
@@ -419,11 +537,11 @@ impl BuiltinDirective {
 
 pub(crate) type BuiltinDirectives = std::collections::HashMap<(usize, String), BuiltinDirective>;
 
-/// Provider computer calls of one evaluation, by wire key.
+/// Provider computer calls of one evaluation, by wire key (S3b).
 pub(crate) type ComputerCalls =
     std::collections::HashMap<(usize, String), crate::computer_use::ProviderComputerCall>;
 
-/// The inputs of one evaluation's judge stage.
+/// The inputs of one evaluation's judge stage (plan §6.4).
 struct JudgeStageInput<'a, C: ContextSinkCollector> {
     session_id: &'a str,
     tool_call: &'a ToolCall,
@@ -447,6 +565,17 @@ struct JudgeStage {
     latency_ms: Option<u64>,
     prompt_digest: Option<String>,
     capacity: CapacityRecord,
+    /// The scripts the call runs that the judge's prompt did not show whole;
+    /// an Allow on them is capped to an Ask after the observation records
+    /// the judge's own action.
+    cut_scripts: Vec<crate::judge_context::CutScript>,
+    /// A verdict came from a verdict-now turn while content was missing (a
+    /// read gap, or the emitted prompt's own gap); an Allow is capped to an
+    /// Ask on the final action, after arbitration.
+    rescue_gap: bool,
+    /// BUG-019-13: an executed script or file was modified/dirty from an earlier
+    /// call in the same response batch without provable clean full inspection.
+    batch_toctou_dirty: bool,
 }
 
 impl JudgeStage {
@@ -457,7 +586,35 @@ impl JudgeStage {
             latency_ms: None,
             prompt_digest: None,
             capacity,
+            cut_scripts: Vec::new(),
+            rescue_gap: false,
+            batch_toctou_dirty: false,
         }
+    }
+}
+
+/// Restores `SafetyPipeline::batch_overlay` even if an async batch future is
+/// dropped mid-flight.
+struct BatchOverlayGuard<'a, H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> {
+    pipeline: &'a mut SafetyPipeline<H, J, A>,
+    previous: Option<batch_overlay::BatchFileOverlay>,
+}
+
+impl<'a, H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine>
+    BatchOverlayGuard<'a, H, J, A>
+{
+    fn new(pipeline: &'a mut SafetyPipeline<H, J, A>, active: bool) -> Self {
+        let next = active.then(batch_overlay::BatchFileOverlay::default);
+        let previous = std::mem::replace(&mut pipeline.batch_overlay, next);
+        Self { pipeline, previous }
+    }
+}
+
+impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> Drop
+    for BatchOverlayGuard<'_, H, J, A>
+{
+    fn drop(&mut self) {
+        self.pipeline.batch_overlay = self.previous.take();
     }
 }
 
@@ -469,6 +626,8 @@ struct AuditSinks {
     logging: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     audit_store: Option<Arc<InMemoryAuditStore>>,
     observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    extension_runner: Option<Arc<crate::extensions::ExtensionRunner>>,
+    accessed_paths: Vec<String>,
     route_canonical: Option<String>,
 }
 
@@ -480,7 +639,6 @@ struct DeferredAuditRow {
     event: AuditEvent,
     /// The view's own final action, compared with the item outcome.
     action: FinalAction,
-    #[allow(dead_code)]
     progress_index: Option<usize>,
     config: Arc<ModelWardenConfig>,
     sinks: AuditSinks,
@@ -496,11 +654,12 @@ fn spawn_undelivered_audit_flush(rows: Vec<DeferredAuditRow>) {
     }
     crate::response::spawn_detached(async move {
         for row in rows {
-            persist_audit_event(
+            persist_audit_event_inner(
                 &row.config,
                 &row.sinks,
                 row.event,
                 Some(mw_core::types::EnforcedOutcome::ItemNotDelivered),
+                true,
             )
             .await;
         }
@@ -573,7 +732,7 @@ struct BuiltinItemOutcome {
 /// One body rewrite of the buffered removal pass.
 enum PlannedRemoval {
     Call(ToolCall, String),
-    /// A provider computer call whose action cannot be read.
+    /// A provider computer call whose action cannot be read (S3b).
     Structural(ToolCall),
     Builtin((usize, String), BuiltinItemOutcome),
 }
@@ -602,43 +761,61 @@ impl SafetyPipeline {
             behavioral_lazy: true,
             behavioral_scope: None,
             conversation: None,
-            judge_rate_limiter: RateLimiter::new(),
             judge_concurrency: None,
             capacity_policy: CapacityPolicy::fail_fast(),
             kill_switch: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
             allocation_snapshot: None,
             allocation_permit: None,
             allocation_failure: None,
             allocation_session_explicit: false,
+            floor_seen: std::collections::HashMap::new(),
             evaluation_origin: EvaluationOrigin::Synthetic,
             audit_store: None,
             chain_detector: None,
             judge_client_root: None,
+            delegation_review: None,
             judge_relative_caveat: None,
+            judge_client_os: None,
+            wrapper_peer: None,
+            remote_peer_ip: None,
             session_files: None,
+            repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
+            endpoint_ceiling: EndpointCeiling::Unknown,
             http_client: None,
             admin_probe_listener: None,
             observability_store: None,
+            trace_store: None,
             error_store: None,
             model: String::from("unknown"),
             wire_format: String::new(),
             audit_provider_label: None,
             tool_access_source: None,
             tool_access_mcp_tool: None,
+            mcp_precheck_flag: None,
             upstream_provider_name: String::new(),
             upstream_provider_endpoint: String::new(),
             reasoning_effort: None,
+            context_fit: None,
             route_model: String::new(),
             route_canonical: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            trace_stages: Vec::new(),
             cancellation_progress: None,
             salvaged_at_stream_end: false,
+            response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
             deferred_audit: Vec::new(),
+            client_context: None,
+            extension_runner: None,
+            last_accessed_paths: Vec::new(),
+            batch_overlay: None,
         }
     }
 }
@@ -654,43 +831,61 @@ impl SafetyPipeline {
             behavioral_lazy: true,
             behavioral_scope: None,
             conversation: None,
-            judge_rate_limiter: RateLimiter::new(),
             judge_concurrency: None,
             capacity_policy: CapacityPolicy::fail_fast(),
             kill_switch: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
             allocation_snapshot: None,
             allocation_permit: None,
             allocation_failure: None,
             allocation_session_explicit: false,
+            floor_seen: std::collections::HashMap::new(),
             evaluation_origin: EvaluationOrigin::Runtime,
             audit_store: None,
             chain_detector: None,
             judge_client_root: None,
+            delegation_review: None,
             judge_relative_caveat: None,
+            judge_client_os: None,
+            wrapper_peer: None,
+            remote_peer_ip: None,
             session_files: None,
+            repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
+            endpoint_ceiling: EndpointCeiling::Unknown,
             http_client: None,
             admin_probe_listener: None,
             observability_store: None,
+            trace_store: None,
             error_store: None,
             model: String::from("unknown"),
             wire_format: String::new(),
             audit_provider_label: None,
             tool_access_source: None,
             tool_access_mcp_tool: None,
+            mcp_precheck_flag: None,
             upstream_provider_name: String::new(),
             upstream_provider_endpoint: String::new(),
             reasoning_effort: None,
+            context_fit: None,
             route_model: String::new(),
             route_canonical: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            trace_stages: Vec::new(),
             cancellation_progress: None,
             salvaged_at_stream_end: false,
+            response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
             deferred_audit: Vec::new(),
+            client_context: None,
+            extension_runner: None,
+            last_accessed_paths: Vec::new(),
+            batch_overlay: None,
         }
     }
 
@@ -706,43 +901,61 @@ impl SafetyPipeline {
             behavioral_lazy: true,
             behavioral_scope: None,
             conversation: None,
-            judge_rate_limiter: RateLimiter::new(),
             judge_concurrency: None,
             capacity_policy: CapacityPolicy::fail_fast(),
             kill_switch: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
             allocation_snapshot: None,
             allocation_permit: None,
             allocation_failure: None,
             allocation_session_explicit: false,
+            floor_seen: std::collections::HashMap::new(),
             evaluation_origin: EvaluationOrigin::Runtime,
             audit_store: None,
             chain_detector: chain_detector_from_config(&config.tool_chains),
             judge_client_root: None,
+            delegation_review: None,
             judge_relative_caveat: None,
+            judge_client_os: None,
+            wrapper_peer: None,
+            remote_peer_ip: None,
             session_files: None,
+            repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
+            endpoint_ceiling: EndpointCeiling::Unknown,
             http_client: None,
             admin_probe_listener: None,
             observability_store: None,
+            trace_store: None,
             error_store: None,
             model: String::from("unknown"),
             wire_format: String::new(),
             audit_provider_label: None,
             tool_access_source: None,
             tool_access_mcp_tool: None,
+            mcp_precheck_flag: None,
             upstream_provider_name: String::new(),
             upstream_provider_endpoint: String::new(),
             reasoning_effort: None,
+            context_fit: None,
             route_model: String::new(),
             route_canonical: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            trace_stages: Vec::new(),
             cancellation_progress: None,
             salvaged_at_stream_end: false,
+            response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
             deferred_audit: Vec::new(),
+            client_context: None,
+            extension_runner: None,
+            last_accessed_paths: Vec::new(),
+            batch_overlay: None,
         }
     }
 
@@ -752,14 +965,20 @@ impl SafetyPipeline {
         self
     }
 
+    /// Rebuild the config-derived stage state in place (`heuristic` + `chain_detector`),
+    /// preserving any attached stores, credentials, admission gate, and upstream context.
+    pub fn apply_config_engine(&mut self, config: &ModelWardenConfig) {
+        self.heuristic = HeuristicEngine::shared_from_config(config);
+        self.chain_detector = chain_detector_from_config(&config.tool_chains);
+    }
+
     /// Rebuild the config-derived stage state (heuristic engine + chain
     /// detector) from `config`, preserving any attached stores, concurrency
     /// limiter, and upstream context. Used where a pipeline was constructed
     /// before its config was available (StreamPipeline native SSE path) and
     /// to hot-swap the engine after a dashboard config write.
     pub fn with_config_engine(mut self, config: &ModelWardenConfig) -> Self {
-        self.heuristic = HeuristicEngine::shared_from_config(config);
-        self.chain_detector = chain_detector_from_config(&config.tool_chains);
+        self.apply_config_engine(config);
         self
     }
 
@@ -777,6 +996,15 @@ impl SafetyPipeline {
         Arc::as_ptr(&self.judge.judge_rate_limiter) as usize
     }
 
+    pub fn with_judge_concurrency(mut self, limiter: JudgeConcurrencyLimiter) -> Self {
+        self.judge_concurrency = Some(limiter);
+        self
+    }
+
+    pub fn set_judge_concurrency(&mut self, limiter: JudgeConcurrencyLimiter) {
+        self.judge_concurrency = Some(limiter);
+    }
+
     /// Set the generation captured with this evaluation's config. Shared
     /// pipelines must also clear it for callers without an admitted snapshot.
     pub fn set_provider_credentials(
@@ -784,6 +1012,13 @@ impl SafetyPipeline {
         credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
     ) {
         self.provider_credentials = credentials;
+    }
+
+    pub fn set_wrapper_credentials(
+        &mut self,
+        credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
+    ) {
+        self.wrapper_credentials = credentials;
     }
 
     pub fn set_logging_snapshot(
@@ -796,9 +1031,12 @@ impl SafetyPipeline {
     pub(crate) fn scope_credentials(
         &mut self,
         credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+        wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
         logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     ) -> CredentialScope<'_> {
         let previous = std::mem::replace(&mut self.provider_credentials, credentials);
+        let previous_wrapper =
+            std::mem::replace(&mut self.wrapper_credentials, wrapper_credentials);
         let previous_logging = std::mem::replace(&mut self.logging_snapshot, logging_snapshot);
         let previous_behavioral_scope = self.behavioral_scope.take();
         let previous_conversation = self.conversation.take();
@@ -808,20 +1046,21 @@ impl SafetyPipeline {
             previous_cancellation_progress: self.cancellation_progress.take(),
             previous_tool_access_source: self.tool_access_source.take(),
             previous_tool_access_mcp_tool: self.tool_access_mcp_tool.take(),
+            previous_mcp_precheck_flag: self.mcp_precheck_flag.take(),
             previous_judge_client_root: self.judge_client_root.take(),
+            previous_delegation_review: self.delegation_review.take(),
             previous_judge_relative_caveat: self.judge_relative_caveat.take(),
+            previous_judge_client_os: self.judge_client_os.take(),
+            previous_wrapper_peer: self.wrapper_peer.take(),
+            previous_remote_peer_ip: self.remote_peer_ip.take(),
             previous_client_identity: self.client_identity.take(),
             previous_behavioral_detector,
             previous_behavioral_scope,
             previous_logging,
+            previous_wrapper,
             pipeline: self,
             previous,
         }
-    }
-
-    pub fn with_audit_store(mut self, audit_store: std::sync::Arc<InMemoryAuditStore>) -> Self {
-        self.audit_store = Some(audit_store);
-        self
     }
 
     pub fn with_observability_store(mut self, store: Arc<RwLock<ObservabilityStore>>) -> Self {
@@ -829,9 +1068,8 @@ impl SafetyPipeline {
         self
     }
 
-    pub fn with_error_store(mut self, store: Arc<std::sync::Mutex<ErrorStore>>) -> Self {
-        crate::error_capture::bind_request_stacks(&store);
-        self.error_store = Some(store);
+    pub fn with_trace_store(mut self, store: Arc<RwLock<TraceStore>>) -> Self {
+        self.trace_store = Some(store);
         self
     }
 
@@ -853,6 +1091,13 @@ impl SafetyPipeline {
         (self.route_model.as_str(), self.route_canonical.as_deref())
     }
 
+    /// Set cache usage data extracted from the provider response.
+    /// Used to enrich audit events with Anthropic prompt caching metrics.
+    pub fn set_cache_usage(&mut self, creation: Option<u32>, read: Option<u32>) {
+        self.cache_creation_input_tokens = creation;
+        self.cache_read_input_tokens = read;
+    }
+
     /// Evaluate arbitrary text content through the heuristic engine.
     /// Used to scan response text_content for dangerous inline commands.
     pub fn evaluate_text(&self, text: &str) -> HeuristicVerdict {
@@ -861,13 +1106,32 @@ impl SafetyPipeline {
 }
 
 impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipeline<H, J, A> {
-    pub fn with_judge_concurrency(mut self, limiter: JudgeConcurrencyLimiter) -> Self {
-        self.judge_concurrency = Some(limiter);
+    pub fn set_wrapper_peer_context(
+        &mut self,
+        wrapper_peer: Option<String>,
+        remote_peer_ip: Option<std::net::IpAddr>,
+    ) {
+        self.wrapper_peer = wrapper_peer;
+        self.remote_peer_ip = remote_peer_ip;
+    }
+
+    pub fn with_audit_store(mut self, audit_store: std::sync::Arc<InMemoryAuditStore>) -> Self {
+        self.audit_store = Some(audit_store);
         self
     }
 
-    pub fn set_judge_concurrency(&mut self, limiter: JudgeConcurrencyLimiter) {
-        self.judge_concurrency = Some(limiter);
+    pub fn with_evaluation_origin(
+        mut self,
+        origin: mw_core::judge_observation::EvaluationOrigin,
+    ) -> Self {
+        self.evaluation_origin = origin;
+        self
+    }
+
+    pub fn with_error_store(mut self, store: Arc<std::sync::Mutex<ErrorStore>>) -> Self {
+        crate::error_capture::bind_request_stacks(&store);
+        self.error_store = Some(store);
+        self
     }
 
     /// Supply a validated immutable request view. Runtime request-snapshot
@@ -877,7 +1141,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self
     }
 
-    pub(crate) fn scope_allocations(
+    pub fn scope_allocations(
         &mut self,
         snapshot: Option<AllocationLookupSnapshot>,
         permit: Option<AllocationEvaluationPermit>,
@@ -897,7 +1161,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
     }
 
-    /// Set the built-in item directives for one evaluation scope. The
+    /// Set the built-in item directives for one evaluation scope (§2D). The
     /// buffered path sets one per built-in record of the body; streaming
     /// sets one per finalized item.
     pub(crate) fn scope_builtin_items(
@@ -907,7 +1171,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self.scope_items(directives, ComputerCalls::new())
     }
 
-    /// Set the provider computer calls of one evaluation scope: the
+    /// Set the provider computer calls of one evaluation scope (S3b): the
     /// scope restores the previous ones, also when the evaluation is dropped.
     pub(crate) fn scope_computer_calls(
         &mut self,
@@ -935,19 +1199,274 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self.allocation_failure
     }
 
-    fn resolve_allocation(
+    /// Call-scoped root for `review_policy::tool_paths_are_trusted_with_root`
+    /// (Antinomy #003 Bug #2):
+    /// - Under `remote_mode(config)`, binds `Reported { raw, .. }` to
+    ///   `TrustRoot::Known(Path::new(raw))` when `raw` is non-empty and
+    ///   absolute (failing closed to `TrustRoot::Unknown` otherwise).
+    /// - Under local mode, binds to validated `judge_client_root.local()`,
+    ///   failing closed to `TrustRoot::Unknown` whenever a `Reported` root has
+    ///   `local: None` or `Unknown` rather than falling back to static
+    ///   `config.wrapper_runtime.workspace_root`.
+    /// - Falls back to `TrustRoot::ConfigFallback` only when no client root
+    ///   was supplied (`self.judge_client_root.is_none()`).
+    fn trust_root(&self, config: &ModelWardenConfig) -> TrustRoot<'_> {
+        use crate::judge_files::JudgeClientRoot;
+        if self.judge_relative_caveat.is_some() {
+            return TrustRoot::Unknown;
+        }
+        if crate::judge_files::remote_mode(config) {
+            return match self.judge_client_root.as_ref() {
+                None => TrustRoot::ConfigFallback,
+                Some(JudgeClientRoot::Reported { raw, .. }) => {
+                    let trimmed = raw.trim();
+                    let path = std::path::Path::new(trimmed);
+                    if !trimmed.is_empty() && path.is_absolute() {
+                        TrustRoot::Known(path)
+                    } else {
+                        TrustRoot::Unknown
+                    }
+                }
+                Some(JudgeClientRoot::Known(path)) => TrustRoot::Known(path.as_path()),
+                Some(JudgeClientRoot::Unknown(_)) => TrustRoot::Unknown,
+            };
+        }
+        match self.judge_client_root.as_ref() {
+            None => TrustRoot::ConfigFallback,
+            Some(JudgeClientRoot::Known(path)) => TrustRoot::Known(path.as_path()),
+            Some(JudgeClientRoot::Unknown(_)) => TrustRoot::Unknown,
+            Some(JudgeClientRoot::Reported { local, .. }) => {
+                match local.as_deref().and_then(JudgeClientRoot::local) {
+                    Some(JudgeClientRoot::Known(path)) => TrustRoot::Known(path.as_path()),
+                    _ => TrustRoot::Unknown,
+                }
+            }
+        }
+    }
+
+    /// Call-scoped `{workspace_path}` root for allocation template matching
+    /// (Antinomy #003 Bug #8a). Returns an empty path when a relative-path
+    /// caveat or unvalidated/unknown client cwd applies so `{workspace_path}`
+    /// templates fail closed instead of matching static `wrapper_runtime.workspace_root`.
+    pub(super) fn allocation_workspace_root(
+        &self,
+        config: &ModelWardenConfig,
+    ) -> std::path::PathBuf {
+        use crate::judge_files::JudgeClientRoot;
+        if self.judge_relative_caveat.is_some() {
+            return std::path::PathBuf::new();
+        }
+        if crate::judge_files::remote_mode(config) {
+            return match self.judge_client_root.as_ref() {
+                None => std::path::PathBuf::from(&config.wrapper_runtime.workspace_root),
+                Some(JudgeClientRoot::Reported { raw, .. }) if !raw.trim().is_empty() => {
+                    std::path::PathBuf::from(raw.trim())
+                }
+                Some(JudgeClientRoot::Known(path)) => path.clone(),
+                _ => std::path::PathBuf::new(),
+            };
+        }
+        match self.judge_client_root.as_ref() {
+            None => std::path::PathBuf::from(&config.wrapper_runtime.workspace_root),
+            Some(root) => match root.local() {
+                Some(JudgeClientRoot::Known(path)) => path.clone(),
+                _ => std::path::PathBuf::new(),
+            },
+        }
+    }
+
+    /// Bounded, privacy-preserving machine + workspace discriminator for
+    /// learned allocations (Antinomy #003 Bug #8a), preventing learned entries
+    /// from bleeding across repositories or remote machines while manual/seed
+    /// entries (`context_scope: None`) remain globally matchable.
+    pub(super) fn allocation_context_scope(&self, config: &ModelWardenConfig) -> Option<String> {
+        use crate::judge_files::JudgeClientRoot;
+        use sha2::{Digest, Sha256};
+
+        fn short_hash(tag: &str, value: &str) -> String {
+            let mut hasher = Sha256::new();
+            hasher.update(tag.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(value.as_bytes());
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            out
+        }
+
+        let machine_part = if crate::judge_files::remote_mode(config) {
+            let id = self
+                .wrapper_peer
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| {
+                    (!config.wrapper_runtime.wrapper_id.trim().is_empty())
+                        .then(|| config.wrapper_runtime.wrapper_id.trim().to_string())
+                })
+                .or_else(|| self.remote_peer_ip.map(|ip| ip.to_canonical().to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            format!("r:{}", short_hash("mw-alloc-machine", &id))
+        } else if let Some(ip) = self
+            .remote_peer_ip
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_loopback())
+        {
+            format!("r:{}", short_hash("mw-alloc-ip", &ip.to_string()))
+        } else {
+            "local".to_string()
+        };
+
+        let workspace_part = if self.judge_relative_caveat.is_some() {
+            "caveat".to_string()
+        } else if crate::judge_files::remote_mode(config) {
+            match self.judge_client_root.as_ref() {
+                Some(JudgeClientRoot::Reported { raw, .. }) if !raw.trim().is_empty() => {
+                    short_hash("mw-alloc-ws", raw.trim())
+                }
+                Some(JudgeClientRoot::Known(path)) => {
+                    short_hash("mw-alloc-ws", &path.to_string_lossy())
+                }
+                Some(JudgeClientRoot::Unknown(_)) => "unknown".to_string(),
+                _ => "none".to_string(),
+            }
+        } else {
+            match self.judge_client_root.as_ref() {
+                None => "none".to_string(),
+                Some(root) => match root.local() {
+                    Some(JudgeClientRoot::Known(path)) => {
+                        short_hash("mw-alloc-ws", &path.to_string_lossy())
+                    }
+                    _ => "unknown".to_string(),
+                },
+            }
+        };
+
+        Some(format!("m={machine_part}|w={workspace_part}"))
+    }
+
+    fn build_resolved_allocation(
+        observation: AllocationObservation,
+        heuristic: &HeuristicVerdict,
+    ) -> ResolvedAllocation {
+        let matched = observation.matched().clone();
+        let displaced_flag_reason = match heuristic {
+            HeuristicVerdict::Flag(reason)
+                if reason != mw_core::review_policy::DEFAULT_REVIEW_REASON =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        ResolvedAllocation {
+            decision: AllocationDecision {
+                matched,
+                displaced_flag_reason,
+                observation_status: None,
+            },
+            observation,
+        }
+    }
+
+    /// Rank 2 blocking allocation lookup (`AllocationVerdict::Deny | Ask`):
+    /// evaluated ABOVE `trusted_bypass`, precheck flags (`configured_tool_flagged`,
+    /// `builtin_precheck`, `mcp_precheck_flag`), and the negative fence
+    /// (Antinomy #003 Bug #1). Unpinned `LiveJudge` `Ask` still re-judges on `Flag`.
+    fn lookup_blocking_allocation(
         &self,
         tool_call: &ToolCall,
         heuristic: &HeuristicVerdict,
         config: &ModelWardenConfig,
-    ) -> AllocationResolution {
-        // A built-in item's precheck (for example a user switch) is not part
-        // of the command text an allocation matches, so an allocation must not
-        // decide such a view in its place (S1a NOTES: lead decision).
+        force_judge: bool,
+        smart_mode: bool,
+        owner_mode_protection: bool,
+    ) -> Option<ResolvedAllocation> {
         if !config.enabled
             || !config.allocations.enabled
+            || force_judge
+            || owner_mode_protection
             || matches!(heuristic, HeuristicVerdict::Block(_))
+        {
+            return None;
+        }
+        let snapshot = self.allocation_snapshot.as_ref()?;
+        let wrapper_name =
+            mw_core::wrapper_tools::wrapper_match_name(&tool_call.provider, &tool_call.name);
+        let command = extract_wrapped_command(wrapper_name, &tool_call.arguments)?;
+        let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
+        let workspace_root = self.allocation_workspace_root(config);
+        let context_scope = self.allocation_context_scope(config);
+        let observation = snapshot
+            .lookup_for_observation(AllocationQuery {
+                command: &command,
+                tool_name: &tool_call.name,
+                route_scope: (!route.is_empty()).then_some(route),
+                context_scope: context_scope.as_deref(),
+                workspace_root: &workspace_root,
+                now: chrono::Utc::now(),
+                allow_live_judge: smart_mode,
+            })
+            .ok()??;
+        let matched = observation.matched();
+        match matched.verdict {
+            AllocationVerdict::Deny => {
+                Some(Self::build_resolved_allocation(observation, heuristic))
+            }
+            AllocationVerdict::Ask => {
+                // Rule change (Reviewer, 2026-11-18): unpinned learned Ask re-judges
+                // on Flag so newer conversation clearance can reach the judge.
+                if !matched.pinned
+                    && matched.provenance == AllocationProvenance::LiveJudge
+                    && matches!(heuristic, HeuristicVerdict::Flag(_))
+                {
+                    None
+                } else {
+                    Some(Self::build_resolved_allocation(observation, heuristic))
+                }
+            }
+            AllocationVerdict::Allow => None,
+        }
+    }
+
+    /// Rank 3 fast-path `Allow` allocation lookup: gated by `trusted_bypass`,
+    /// `owner_mode_protection`, precheck flags (`configured_tool_flagged`,
+    /// `builtin_precheck`, `mcp_precheck_flag`), and the Standing Grants
+    /// negative fence. Exempts `DEFAULT_REVIEW_REASON` for 5-session dual-gated
+    /// unpinned `LiveJudge` `Allow` (Antinomy #003 Bug #8b) while keeping every
+    /// non-default heuristic `Flag` re-judged.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_allow_fastpath_allocation(
+        &self,
+        tool_call: &ToolCall,
+        heuristic: &HeuristicVerdict,
+        config: &ModelWardenConfig,
+        force_judge: bool,
+        trusted: bool,
+        smart_mode: bool,
+        owner_mode_protection: bool,
+        configured_tool_flagged: bool,
+        negative_fence_hit: bool,
+    ) -> AllocationResolution {
+        // A built-in item's precheck (for example a user switch), an MCP
+        // tools/list poisoning flag, a configured-tool review (`make` /
+        // `npm install` whose on-disk Makefile / package.json is not proven
+        // inert), or a Standing Grants negative-fence hit depends on state
+        // outside the command text an allocation matches, so a cached `Allow`
+        // allocation must never decide such a call in the judge's place.
+        if !config.enabled
+            || !config.allocations.enabled
+            || force_judge
+            || trusted
+            || owner_mode_protection
+            || matches!(heuristic, HeuristicVerdict::Block(_))
+            || mw_core::self_protection::is_self_protection_flag(heuristic)
             || self.builtin_precheck(tool_call).is_some()
+            || self.mcp_precheck_flag.is_some()
+            || configured_tool_flagged
+            || negative_fence_hit
         {
             return AllocationResolution::Excluded;
         }
@@ -960,35 +1479,82 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             return AllocationResolution::Excluded;
         };
         let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
+        let workspace_root = self.allocation_workspace_root(config);
+        let context_scope = self.allocation_context_scope(config);
         let Ok(observation) = snapshot.lookup_for_observation(AllocationQuery {
             command: &command,
             tool_name: &tool_call.name,
             route_scope: (!route.is_empty()).then_some(route),
-            workspace_root: std::path::Path::new(&config.wrapper_runtime.workspace_root),
+            context_scope: context_scope.as_deref(),
+            workspace_root: &workspace_root,
             now: chrono::Utc::now(),
+            allow_live_judge: smart_mode,
         }) else {
             return AllocationResolution::Excluded;
         };
         let Some(observation) = observation else {
             return AllocationResolution::Miss;
         };
-        let matched = observation.matched().clone();
-        let displaced_flag_reason = match heuristic {
-            HeuristicVerdict::Flag(reason)
-                if reason != mw_core::review_policy::DEFAULT_REVIEW_REASON =>
-            {
-                Some(reason.clone())
+        let matched = observation.matched();
+        match matched.verdict {
+            AllocationVerdict::Allow => {
+                // Antinomy #003 Bug #8b: once the 5-session dual-gate passes,
+                // exempt `DEFAULT_REVIEW_REASON` (`AllTools`) so Smart Mode's
+                // learned Allow fast path is reachable while every non-default
+                // heuristic `Flag` still re-judges.
+                if !matched.pinned
+                    && matched.provenance == AllocationProvenance::LiveJudge
+                    && matches!(
+                        heuristic,
+                        HeuristicVerdict::Flag(reason)
+                            if reason != mw_core::review_policy::DEFAULT_REVIEW_REASON
+                    )
+                {
+                    return AllocationResolution::Miss;
+                }
+                AllocationResolution::Hit(Self::build_resolved_allocation(observation, heuristic))
             }
-            _ => None,
-        };
-        AllocationResolution::Hit(ResolvedAllocation {
-            decision: AllocationDecision {
-                matched,
-                displaced_flag_reason,
-                observation_status: None,
-            },
-            observation,
-        })
+            // Blocking verdicts that were not taken by `lookup_blocking_allocation`
+            // (specifically unpinned `LiveJudge` `Ask` on a `Flag`) count as an
+            // eligible miss and proceed to the judge.
+            AllocationVerdict::Ask | AllocationVerdict::Deny => AllocationResolution::Miss,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_allocation(
+        &self,
+        tool_call: &ToolCall,
+        heuristic: &HeuristicVerdict,
+        config: &ModelWardenConfig,
+        force_judge: bool,
+        trusted: bool,
+        smart_mode: bool,
+        owner_mode_protection: bool,
+        configured_tool_flagged: bool,
+        negative_fence_hit: bool,
+    ) -> AllocationResolution {
+        if let Some(blocking) = self.lookup_blocking_allocation(
+            tool_call,
+            heuristic,
+            config,
+            force_judge,
+            smart_mode,
+            owner_mode_protection,
+        ) {
+            return AllocationResolution::Hit(blocking);
+        }
+        self.lookup_allow_fastpath_allocation(
+            tool_call,
+            heuristic,
+            config,
+            force_judge,
+            trusted,
+            smart_mode,
+            owner_mode_protection,
+            configured_tool_flagged,
+            negative_fence_hit,
+        )
     }
 
     pub fn set_behavioral_scope(&mut self, scope: Option<String>) {
@@ -1061,11 +1627,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 .unwrap_or_default();
             let newest = |limit: usize| &seeds[seeds.len().saturating_sub(limit)..];
             if breaker_limit > 0 {
-                // A history has no times: a seeded run is the newest identical
-                // calls whose one paired visible result is identical too, a
-                // no-progress loop. A call without such a result ends the run,
-                // so a poll whose output changes never trips, nor does an
-                // unpaired one.
+                // A history has no times (review #5211, Coordinator #5226): a
+                // seeded run is the newest identical calls whose one paired
+                // visible result is identical too, a no-progress loop. A
+                // call without such a result ends the run, so a poll whose
+                // output changes never trips, nor does an unpaired one.
                 let mut run: Vec<(String, u64)> = Vec::new();
                 let mut first: Option<(String, u64, u64)> = None;
                 for prior in seeds.iter().rev() {
@@ -1100,33 +1666,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     let facts = mw_core::command_facts::FactsCache::new();
                     let calls: Vec<(ToolCall, ToolCallCategory)> = newest(chain_limit)
                         .iter()
-                        .map(|prior| {
-                            let call = &prior.call;
-                            let normalized = normalized_tool_command(call);
-                            // A shell call ModelWarden could not inspect in
-                            // full could be a download: a placeholder it was
-                            // not given, or a parse that stopped at its limit
-                            // or budget. It is an opaque marker, not a proven
-                            // NetworkRequest (superseded): it satisfies a
-                            // network step and nothing else.
-                            if crate::prior_tool_calls::is_shell_tool(&call.name)
-                                && (prior.placeholder
-                                    || ChainDetector::chain_view_is_partial(
-                                        call,
-                                        normalized.as_deref(),
-                                        &facts,
-                                    ))
-                            {
-                                return (call.clone(), ToolCallCategory::Uninspected);
-                            }
-                            let category = ChainDetector::classify_with_categories(
-                                call,
-                                normalized.as_deref(),
-                                &facts,
-                                &config.tool_categories,
-                            );
-                            (call.clone(), category)
-                        })
+                        .map(|prior| classify_prior_tool_call_category(prior, &facts, config))
                         .collect();
                     detector
                         .lock()
@@ -1174,12 +1714,37 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self
     }
 
-    /// The kill switch re-checked after waiting for capacity.
-    pub(crate) fn set_kill_switch(
+    pub(crate) fn replace_capacity_policy(&mut self, policy: CapacityPolicy) -> CapacityPolicy {
+        std::mem::replace(&mut self.capacity_policy, policy)
+    }
+
+    /// The kill switch re-checked after a capacity wait.
+    pub fn set_kill_switch(
         &mut self,
         kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
     ) {
         self.kill_switch = kill_switch;
+    }
+
+    /// Attach optional generic `X-ModelWarden-*` correlation context.
+    pub fn set_client_context(&mut self, context: Option<mw_core::types::ClientContext>) {
+        self.client_context = context.and_then(|c| c.sanitized());
+    }
+
+    pub fn with_extension_runner(
+        mut self,
+        runner: Arc<crate::extensions::ExtensionRunner>,
+    ) -> Self {
+        self.extension_runner = Some(runner);
+        self
+    }
+
+    pub fn set_extension_runner(&mut self, runner: Arc<crate::extensions::ExtensionRunner>) {
+        self.extension_runner = Some(runner);
+    }
+
+    pub(crate) fn extension_runner(&self) -> Option<&crate::extensions::ExtensionRunner> {
+        self.extension_runner.as_deref()
     }
 
     pub fn set_shared_behavioral_detector(&mut self, detector: Option<SharedBehavioralDetector>) {
@@ -1245,11 +1810,50 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             Some(wire_format.as_wire_format().to_string())
         };
         self.tool_access_mcp_tool = None;
+        self.mcp_precheck_flag = None;
         self.upstream_provider_name = provider_name.to_string();
         self.upstream_provider_endpoint = redacted_endpoint(provider_endpoint);
         self.model = upstream_model.to_string();
         self.route_model = route_model.to_string();
         self.route_canonical = canonical.map(|s| s.to_string());
+    }
+
+    pub(crate) fn set_mcp_precheck_flag(&mut self, reason: Option<String>) {
+        self.mcp_precheck_flag = reason;
+    }
+
+    /// Record a standalone MCP audit event (e.g. `tools/list` poisoning scan
+    /// hit or quarantined `tools/call` refusal) into both the attached
+    /// in-memory store and persistent audit runtime when `config.audit.enabled`.
+    pub(crate) async fn record_standalone_audit_event(
+        &self,
+        config: &ModelWardenConfig,
+        event: AuditEvent,
+    ) {
+        if let Some(store) = &self.audit_store {
+            store.record_event(event.clone());
+        }
+        if config.audit.enabled {
+            let inline;
+            let logging = match self.logging_snapshot.as_deref() {
+                Some(logging) => logging,
+                None => {
+                    inline = mw_core::logging_runtime::PreparedLogging::from_config(config);
+                    &inline
+                }
+            };
+            if let Err(error) = crate::audit_runtime::record_with_shared_error_sink(
+                config,
+                &event,
+                self.error_store.as_ref(),
+                "mcp_gateway",
+                logging,
+            )
+            .await
+            {
+                tracing::warn!(%error, "failed to persist standalone MCP audit event");
+            }
+        }
     }
 
     /// How the served binding resolved the client's reasoning effort; copied
@@ -1259,6 +1863,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         resolution: Option<mw_core::observability::ReasoningEffortResolution>,
     ) {
         self.reasoning_effort = resolution;
+    }
+
+    /// The output cap the bridge lowered so this request fits the served
+    /// binding's context window; copied onto the request's trace. Observability
+    /// only: nothing reads it back into routing, the judge or the body.
+    pub(crate) fn set_context_fit(&mut self, fit: Option<mw_core::observability::ContextFit>) {
+        self.context_fit = fit;
     }
 
     /// Keep recorded wire identity separate from configured source selectors.
@@ -1271,15 +1882,118 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     /// wrapper's paths, so it is off in remote mode.
     fn session_files_for(
         &self,
-        _config: &ModelWardenConfig,
+        config: &ModelWardenConfig,
     ) -> Option<&Arc<crate::session_files::SessionFiles>> {
-        self.session_files.as_ref()
+        self.session_files
+            .as_ref()
+            .filter(|_| !crate::judge_files::remote_mode(config))
+    }
+
+    /// Wave F4 (review #27232, review #27238): the judge review a `make` or an
+    /// npm, pnpm or yarn install gets unless its project's files prove every
+    /// step it reaches inert (`judge_files::configured_inert`). A recipe line
+    /// reads as its own shell call through this pipeline's engine, joined to
+    /// the folder make runs it in. The files are read only when the wrapper
+    /// is local and the client reported the working directory the call runs
+    /// in: never the configured `workspace_root` fallback, which says nothing
+    /// of this call's folder, nor past a `workdir` of the call's own (Reviewer
+    /// #27351 review; review #27353). A shell this proxy does not parse goes
+    /// to the judge on any word naming make or an install.
+    fn configured_tool_review(
+        &self,
+        tool_call: &ToolCall,
+        facts: &mw_core::command_facts::FactsCache,
+        config: &ModelWardenConfig,
+    ) -> Option<HeuristicVerdict> {
+        use crate::judge_files::{JudgeClientRoot, configured_inert};
+        use mw_core::command_facts::Dialect;
+        let (dialect, text) = mw_core::command_facts::heuristic_input(tool_call)?;
+        match &dialect {
+            Dialect::PosixShell => {}
+            Dialect::PowerShell | Dialect::WindowsCmd | Dialect::UnsupportedShell(_) => {
+                return configured_inert::unread_shell(&text).map(HeuristicVerdict::Flag);
+            }
+            _ => return None,
+        }
+        let call_facts = facts.get(dialect, &text);
+        let root: Result<std::path::PathBuf, &str> = if crate::judge_files::remote_mode(config) {
+            Err("the call's files are on the agent's machine, not here")
+        } else {
+            match self
+                .judge_client_root
+                .as_ref()
+                .and_then(JudgeClientRoot::local)
+            {
+                // A Codex hook reports the session's folder, not the call's
+                // own (Reviewer 14fedb0c, #27415): not proof of where it runs.
+                Some(JudgeClientRoot::Known(_)) if self.judge_relative_caveat.is_some() => {
+                    Err("the agent did not report the folder this call runs in")
+                }
+                Some(JudgeClientRoot::Known(root)) => Ok(root.clone()),
+                _ => Err("the agent's working directory is not known here"),
+            }
+        }
+        .and_then(|root| configured_inert::call_folder(&tool_call.arguments, &root).map(|()| root));
+        let engine = |line: &str, folder: &std::path::Path| {
+            let _cwd = mw_core::heuristic::enter_call_cwd(mw_core::heuristic::CallCwd::Known(
+                folder.to_path_buf(),
+            ));
+            let typed = ToolCall {
+                provider: tool_call.provider.clone(),
+                call_id: tool_call.call_id.clone(),
+                name: crate::builtin_items::SHELL_VIEW_NAME.into(),
+                arguments: serde_json::json!({ "cmd": line }),
+                index: None,
+            };
+            H::evaluate_with_facts(
+                &self.heuristic,
+                &typed,
+                &mw_core::command_facts::FactsCache::new(),
+            )
+        };
+        configured_inert::review(
+            &text,
+            &call_facts,
+            root.as_deref().map_err(|why| *why),
+            &engine,
+        )
+        .map(HeuristicVerdict::Flag)
     }
 
     /// Use the agent's own working directory (as reported by the entry point)
     /// for judge file access during this evaluation.
+    pub(crate) fn delegated_release_fact(
+        &self,
+        session: &str,
+        call: &ToolCall,
+    ) -> Option<mw_core::judge_delegation::VerifiedDelegation> {
+        self.delegation_review
+            .as_ref()?
+            .fact_for(session, call)
+            .cloned()
+    }
+
+    pub(crate) fn set_delegation_review(
+        &mut self,
+        review: Option<crate::hook_gateway::delegation::DelegationReview>,
+    ) {
+        self.delegation_review = review.map(Arc::new);
+    }
+
     pub(crate) fn set_judge_client_root(&mut self, root: crate::judge_files::JudgeClientRoot) {
         self.judge_client_root = Some(root);
+    }
+
+    /// The client OS the entry point reported (the hook's `client_os`),
+    /// which picks the judge's read lists for this evaluation (owner #20126).
+    pub(crate) fn set_judge_client_os(&mut self, report: mw_core::config::ClientOsReport) {
+        self.judge_client_os = Some(report);
+    }
+
+    /// This evaluation's client OS: the reported one, or the proxy host's.
+    fn judge_client_os(&self) -> mw_core::config::ClientOsReport {
+        self.judge_client_os
+            .unwrap_or_else(mw_core::config::ClientOsReport::host_default)
     }
 
     /// Tell the judge that relative paths in this evaluation may not resolve
@@ -1291,24 +2005,31 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self.judge_relative_caveat = caveat;
     }
 
-    /// The terminal identity the entry point built for this request.
+    /// The terminal identity the entry point built for this request (user04).
     /// Display only: it is copied onto the audit rows this pipeline records
     /// and never changes a verdict, the judge request or the judge's root.
-    // The hook gateway and the routed paths call this.
-    pub(crate) fn set_client_identity(
+    // The hook gateway (user04 S3) and the routed paths (S7) call this.
+    pub fn set_client_identity(
         &mut self,
         identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
     ) {
         self.client_identity = identity;
     }
 
-    /// The session/global mode the entry point resolved for this request.
-    /// Copied onto the audit rows this pipeline records; display only.
+    /// The session/global mode the entry point resolved for this request
+    /// (U1). Copied onto the audit rows this pipeline records; display only.
     pub(crate) fn set_enforcement_mode(
         &mut self,
         mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
     ) {
         self.enforcement_mode = mode;
+    }
+
+    /// The danger-tier endpoint ceiling this pipeline applies (14.8). A
+    /// request pipeline gets it from [`template::PipelineTemplate::request_pipeline`];
+    /// the MCP gate sets it on each call.
+    pub(crate) fn set_endpoint_ceiling(&mut self, ceiling: EndpointCeiling) {
+        self.endpoint_ceiling = ceiling;
     }
 
     /// Record a non-provider entry point, such as client hooks, as the audit
@@ -1330,6 +2051,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     /// Only the streaming finish path sets it, and clears it afterwards.
     pub(crate) fn set_salvaged_at_stream_end(&mut self, salvaged: bool) {
         self.salvaged_at_stream_end = salvaged;
+    }
+
+    /// Mark this request pipeline as the response boundary's: its calls were
+    /// read from an upstream response. Set once by the buffered, streaming
+    /// and bridged response paths on their own request pipeline.
+    pub(crate) fn mark_response_boundary(&mut self) {
+        self.response_boundary = true;
     }
 
     /// Evaluate every parsed tool call and remove denied calls from the body.
@@ -1384,7 +2112,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             ContextSinkConfig::from(&config.context_sinks),
             WrapperContextSinkCollector::new(wrapper),
         );
-        self.process_response_with_context_sinks_and_wrapper(
+        Box::pin(self.process_response_with_context_sinks_and_wrapper(
             trace_id,
             session_id,
             response,
@@ -1392,7 +2120,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             request_body,
             &sinks,
             wrapper,
-        )
+        ))
         .await
     }
 
@@ -1422,6 +2150,52 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         .await
     }
 
+    /// Apply remote-wrapper runtime and pinned client OS overrides so buffered
+    /// HTTP evaluations enforce `WrapperMode::Remote` identically to
+    /// `evaluate_inner` (Antinomy #003 Bug #5), preventing `configured_tool_review`
+    /// from inspecting proxy host disk for remote peers.
+    fn resolve_buffered_remote_override(
+        &self,
+        config: &ModelWardenConfig,
+    ) -> (Option<ModelWardenConfig>, Option<mw_core::config::ClientOs>) {
+        let needs_remote_check = !matches!(
+            config.wrapper_runtime.mode,
+            mw_core::config::WrapperMode::Remote
+        ) && (self
+            .remote_peer_ip
+            .is_some_and(|ip| !ip.to_canonical().is_loopback())
+            || self.wrapper_peer.is_some());
+        if !needs_remote_check {
+            return (None, None);
+        }
+        let client_host = self
+            .client_identity
+            .as_ref()
+            .and_then(|identity| identity.host.as_deref());
+        let resolved = crate::response::runtime_wrapper_for_request(
+            config,
+            self.judge_client_os().os,
+            self.wrapper_credentials.as_deref(),
+            self.wrapper_peer.as_deref(),
+            client_host,
+            self.remote_peer_ip,
+        );
+        if matches!(
+            resolved.effective_runtime.mode,
+            mw_core::config::WrapperMode::Remote
+        ) {
+            let mut cloned = config.clone();
+            let preserved_peers = cloned.wrapper_runtime.peers;
+            cloned.wrapper_runtime = resolved.effective_runtime;
+            if cloned.wrapper_runtime.peers.is_empty() {
+                cloned.wrapper_runtime.peers = preserved_peers;
+            }
+            (Some(cloned), resolved.pinned_client_os)
+        } else {
+            (None, resolved.pinned_client_os)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn process_response_with_context_sinks_and_wrapper<C>(
         &mut self,
@@ -1436,31 +2210,44 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     where
         C: ContextSinkCollector,
     {
+        let (effective_config_owned, pinned_os) = self.resolve_buffered_remote_override(config);
+        let config = effective_config_owned.as_ref().unwrap_or(config);
+        let prev_os = pinned_os.map(|pinned_os| {
+            self.judge_client_os
+                .replace(mw_core::config::ClientOsReport {
+                    os: pinned_os,
+                    source: mw_core::config::ClientOsSource::Reported,
+                })
+        });
         let mut body = response.body.clone();
         let mut removals = Vec::new();
         self.prepare_computer_inputs(session_id, request_body);
-        // Declared provider computer calls for this response only.
+        // Declared provider computer calls (S3b) for this response only.
         self.computer_calls = crate::computer_use::provider_computer_calls(
             &response.format,
             &response.tool_calls,
             request_body,
         );
 
-        let timed_evaluations = self
-            .evaluate_batch_with_context_sinks(
-                trace_id,
-                session_id,
-                &response.tool_calls,
-                config,
-                request_body,
-                sinks,
-                wrapper,
-            )
-            .await;
-        let mut evaluations = timed_evaluations
+        let pipeline_started_at = current_unix_ms();
+        let pipeline_start = std::time::Instant::now();
+        let timed_evaluations = Box::pin(self.evaluate_batch_with_context_sinks(
+            trace_id,
+            session_id,
+            &response.tool_calls,
+            config,
+            request_body,
+            sinks,
+            wrapper,
+        ))
+        .await;
+        if let Some(previous) = prev_os {
+            self.judge_client_os = previous;
+        }
+        let (mut evaluations, mut trace_stages): (Vec<_>, Vec<_>) = timed_evaluations
             .into_iter()
-            .map(|timed| timed.evaluation)
-            .collect::<Vec<_>>();
+            .map(|timed| (timed.evaluation, timed.stages))
+            .unzip();
         if self.allocation_failure.is_some() {
             if let Some(progress) = &self.cancellation_progress {
                 progress
@@ -1468,10 +2255,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     .unwrap_or_else(|e| e.into_inner())
                     .allocation_failed = true;
             }
-            // The final evaluation failed before its allocation observation
-            // and audit completed. Retain only preceding calls as completed
-            // diagnostic evidence.
+            // The final evaluation failed before its allocation observation,
+            // audit, and contribution completed. Retain only preceding calls
+            // as completed diagnostic evidence.
             evaluations.pop();
+            trace_stages.pop();
             // Built-in item views evaluated before the failure belong to items
             // that are never delivered (no body is returned): persist their
             // deferred rows stamped `item_not_delivered` (§2D flush trigger).
@@ -1483,6 +2271,15 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             for key in &undelivered {
                 self.flush_builtin_audit(key, None).await;
             }
+            self.record_pipeline_trace(
+                trace_id,
+                pipeline_started_at,
+                pipeline_start.elapsed().as_millis() as u64,
+                trace_stages,
+                evaluations.len(),
+                SpanStatus::Error,
+            )
+            .await;
             self.computer_calls.clear();
             return PipelineResult { body, evaluations };
         }
@@ -1498,23 +2295,40 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         {
             body = append_text_dangerous_notice(body, response.format.clone());
             evaluations.push(timed.evaluation);
+            trace_stages.push(timed.stages);
         }
 
-        // Built-in items: one outcome per wire item, combined
+        // Built-in items (plan §5): one outcome per wire item, combined
         // worst-of from its views. Their deferred audit rows are persisted
         // with the item's stamp before the trace is recorded.
         let builtin_outcomes = self.builtin_item_outcomes(&evaluations, config);
         for (key, outcome) in &builtin_outcomes {
-            self.flush_builtin_audit(key, Some(&outcome.disposition))
+            let stages = self
+                .flush_builtin_audit(key, Some(&outcome.disposition))
                 .await;
+            if let Some(position) = evaluations.iter().rposition(|evaluation| {
+                evaluation.tool_call.index == Some(key.0) && evaluation.tool_call.call_id == key.1
+            }) {
+                trace_stages[position].extend(stages);
+            }
         }
+
+        self.record_pipeline_trace(
+            trace_id,
+            pipeline_started_at,
+            pipeline_start.elapsed().as_millis() as u64,
+            trace_stages,
+            evaluations.len(),
+            SpanStatus::Success,
+        )
+        .await;
 
         let mut structural = Vec::new();
         for evaluation in &evaluations {
             // A built-in item's views are disarmed or removed as one item below.
             let builtin_view = self.builtin_key(&evaluation.tool_call).is_some();
             // A provider computer action this policy cannot read is removed
-            // whatever its (possibly downgraded) verdict says.
+            // whatever its (possibly downgraded) verdict says (§8).
             if self.computer_unparsable(&evaluation.tool_call) {
                 structural.push(evaluation.tool_call.clone());
                 continue;
@@ -1531,6 +2345,28 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     evaluation.tool_call.clone(),
                     confirmation_explanation(evaluation),
                 ));
+            } else if let FinalAction::Allow = &evaluation.final_action
+                && !builtin_view
+            {
+                // Canonicalize allowed JSON-typed tool arguments onto the wire
+                // body so downstream clients parse the exact AST that was
+                // evaluated (Bug 7). In passive `audit_only` mode, never
+                // overwrite malformed raw args with our internal `_parse_error`
+                // diagnostic envelope.
+                if !config.audit_only
+                    && !crate::providers::is_malformed_arguments_envelope(
+                        &evaluation.tool_call.arguments,
+                    )
+                {
+                    body = crate::block::canonicalize_allowed_tool_call(
+                        body,
+                        &response.format,
+                        &evaluation.tool_call,
+                    );
+                }
+                if is_fail_open_judge_unavailable(evaluation, config) {
+                    body = append_judge_unavailable_notice(body, response.format.clone());
+                }
             } else if is_fail_open_judge_unavailable(evaluation, config) {
                 body = append_judge_unavailable_notice(body, response.format.clone());
             }
@@ -1578,7 +2414,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 }
                 // A Codex patch keeps the custom tool's shapes: a structural
                 // removal is a removal with its notice; a refusal is today's
-                // custom-tool refusal of the original call.
+                // custom-tool refusal of the original call (OQ11).
                 PlannedRemoval::Builtin(_, outcome) if outcome.codex_patch.is_some() => {
                     let Some((original, ask_explanation)) = outcome.codex_patch else {
                         continue;
@@ -1605,7 +2441,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         crate::builtin_items::ItemDisposition::Disarm(reason) => {
                             (original, explanation_for(&reason))
                         }
-                        crate::builtin_items::ItemDisposition::FoldAsk => {
+                        crate::builtin_items::ItemDisposition::FoldAsk
+                        | crate::builtin_items::ItemDisposition::AwaitApproval => {
                             (original, ask_explanation)
                         }
                     }
@@ -1664,6 +2501,68 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         PipelineResult { body, evaluations }
     }
 
+    async fn record_pipeline_trace(
+        &self,
+        trace_id: &str,
+        pipeline_started_at: i64,
+        elapsed_ms: u64,
+        trace_stages: Vec<Vec<MeasuredStage>>,
+        tool_call_count: usize,
+        status: SpanStatus,
+    ) {
+        let Some(trace_store) = &self.trace_store else {
+            return;
+        };
+        let Ok(trace_id) = Uuid::parse_str(trace_id) else {
+            return;
+        };
+        if trace_id.is_nil() {
+            return;
+        }
+        let completed_at = trace_stages
+            .iter()
+            .flatten()
+            .map(MeasuredStage::end_at)
+            .fold(
+                pipeline_started_at.saturating_add(elapsed_ms.min(i64::MAX as u64) as i64),
+                i64::max,
+            );
+        let mut spans = Vec::new();
+        let root_span = make_span(
+            trace_id,
+            None,
+            TraceStage::SafetyPipeline,
+            pipeline_started_at,
+            completed_at.saturating_sub(pipeline_started_at) as u64,
+            status,
+        );
+        let root_span_id = root_span.span_id;
+        spans.push(root_span);
+        for stage in trace_stages.into_iter().flatten() {
+            spans.push(stage.into_span(trace_id, Some(root_span_id)));
+        }
+        trace_store.write().await.push(Trace {
+            reasoning_effort: self.reasoning_effort.clone(),
+            context_fit: self.context_fit.clone(),
+            trace_id,
+            spans,
+            started_at: pipeline_started_at,
+            completed_at: Some(completed_at),
+            tool_call_count: tool_call_count.min(u32::MAX as usize) as u32,
+            wire_format: self.wire_format.clone(),
+            upstream_provider_name: self.upstream_provider_name.clone(),
+            // Actual upstream model string (provider-configured target),
+            // intentionally kept raw for fidelity.
+            upstream_model: self.model.clone(),
+            // Alias-normalized when the resolver matched a canonical key;
+            // raw requested string otherwise.
+            route_model: self
+                .route_canonical
+                .clone()
+                .unwrap_or_else(|| self.route_model.clone()),
+        });
+    }
+
     async fn evaluate_text_content(
         &mut self,
         trace_id: &str,
@@ -1672,9 +2571,15 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         config: &ModelWardenConfig,
         format: ProviderFormat,
     ) -> Option<TimedEvaluation> {
+        self.trace_stages.clear();
+        self.last_accessed_paths.clear();
         let start = Instant::now();
+        let heuristic_timer = MeasuredStage::start(TraceStage::HeuristicEval);
         let heuristic_verdict = self.heuristic.evaluate_text(text);
+        self.trace_stages
+            .push(heuristic_timer.finish(heuristic_span_status(&heuristic_verdict)));
         if heuristic_verdict == HeuristicVerdict::Allow {
+            self.trace_stages.clear();
             return None;
         }
 
@@ -1683,7 +2588,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             HeuristicVerdict::Flag(_) => 0.65,
             HeuristicVerdict::Allow => 0.0,
         };
-        // Text-content unification: the
+        // Text-content unification (plan heuristic-tier-softening T4): the
         // text doorway honors the same tier overrides (already applied inside
         // HeuristicEngine::evaluate via evaluate_text) and the same
         // unjudged_flag_action knob as tool calls — the judge was never
@@ -1717,6 +2622,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // Block-tier deny keeps the plain text_content_heuristic reason.
         let text_knob_determined_outcome = matches!(&heuristic_verdict, HeuristicVerdict::Flag(_));
         let mut evaluation = Evaluation {
+            repeat_floor: None,
             allocation_decision: None,
             judge_observation: None,
             tool_call: ToolCall {
@@ -1740,6 +2646,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             judge_provider_name: None,
             judge_model: None,
             judge_attempt_count: 0,
+            self_consistency_attempt_count: 0,
             judge_latency_ms: None,
             judge_timeout_ms: None,
             judge_provider_count: None,
@@ -1757,16 +2664,38 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             judge_prompt_digest: None,
             judge_verdict_source: None,
             judge_capacity: None,
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+            hard_protection: None,
         };
         self.apply_context_metadata(&mut evaluation, config);
-        self.record_synthetic_text_audit_event_if_audit_stage_active(
-            config,
-            trace_id,
-            session_id,
-            &evaluation,
-        )
-        .await;
+        let persisted = self
+            .record_synthetic_text_audit_event_if_audit_stage_active(
+                config,
+                trace_id,
+                session_id,
+                &evaluation,
+            )
+            .await;
+        Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
         Some(self.take_timed_evaluation(evaluation))
+    }
+
+    pub(crate) fn enable_batch_overlay(&mut self) {
+        if self.batch_overlay.is_none() {
+            self.batch_overlay = Some(batch_overlay::BatchFileOverlay::default());
+        }
+    }
+
+    pub(crate) fn record_batch_overlay_effect(
+        &mut self,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+    ) {
+        let cwd = crate::judge_files::effective_root(self.judge_client_root.as_ref(), config).ok();
+        if let Some(overlay) = self.batch_overlay.as_mut() {
+            overlay.record_tool_call(tool_call, cwd.as_deref());
+        }
     }
 
     /// Evaluate every tool call in a batch, returning one `Evaluation` per call
@@ -1779,11 +2708,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         tool_calls: &[ToolCall],
         config: &ModelWardenConfig,
     ) -> Vec<Evaluation> {
+        let guard = BatchOverlayGuard::new(self, tool_calls.len() > 1);
         let mut evaluations = Vec::with_capacity(tool_calls.len());
         for tool_call in tool_calls {
-            evaluations.push(self.evaluate(trace_id, session_id, tool_call, config).await);
-            if self.allocation_failure.is_some() {
+            let evaluation = guard
+                .pipeline
+                .evaluate(trace_id, session_id, tool_call, config)
+                .await;
+            let deny = matches!(evaluation.final_action, FinalAction::Deny(_));
+            evaluations.push(evaluation);
+            if guard.pipeline.allocation_failure.is_some() {
                 break;
+            }
+            if !deny {
+                guard
+                    .pipeline
+                    .record_batch_overlay_effect(tool_call, config);
             }
         }
         evaluations
@@ -1805,22 +2745,31 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     where
         C: ContextSinkCollector,
     {
+        let guard = BatchOverlayGuard::new(self, tool_calls.len() > 1);
         let mut evaluations = Vec::with_capacity(tool_calls.len());
         for tool_call in tool_calls {
-            let evaluation = self
-                .evaluate_with_context_sinks(
-                    trace_id,
-                    session_id,
-                    tool_call,
-                    config,
-                    request_body,
-                    sinks,
-                    wrapper,
-                )
-                .await;
-            evaluations.push(self.take_timed_evaluation(evaluation));
-            if self.allocation_failure.is_some() {
+            let evaluation = Box::pin(guard.pipeline.evaluate_with_context_sinks(
+                trace_id,
+                session_id,
+                tool_call,
+                config,
+                request_body,
+                false,
+                "",
+                sinks,
+                wrapper,
+            ))
+            .await;
+            let deny = matches!(evaluation.final_action, FinalAction::Deny(_));
+            let timed = guard.pipeline.take_timed_evaluation(evaluation);
+            evaluations.push(timed);
+            if guard.pipeline.allocation_failure.is_some() {
                 break;
+            }
+            if !deny {
+                guard
+                    .pipeline
+                    .record_batch_overlay_effect(tool_call, config);
             }
         }
         evaluations
@@ -1839,6 +2788,53 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             .await
     }
 
+    /// Debug-only evaluation: identical to [`Self::evaluate`] except the judge
+    /// stage is force-selected for every call, bypassing heuristic gating and
+    /// review-policy config (still respecting `heuristics_only`, provider-chain
+    /// presence, and judge stage exclusions). Used by the dashboard debug tool
+    /// so operators can ask "what would the judge say?" about any tool call.
+    pub async fn evaluate_force_judge(
+        &mut self,
+        trace_id: &str,
+        session_id: &str,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+        force_reason: &str,
+    ) -> Evaluation {
+        self.evaluate_force_judge_with_context(
+            trace_id,
+            session_id,
+            tool_call,
+            config,
+            force_reason,
+            None,
+        )
+        .await
+    }
+
+    /// Debug evaluation with ephemeral conversation context, using the same
+    /// context selection and budget as an ordinary request.
+    pub async fn evaluate_force_judge_with_context(
+        &mut self,
+        trace_id: &str,
+        session_id: &str,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+        force_reason: &str,
+        request_body: Option<&serde_json::Value>,
+    ) -> Evaluation {
+        self.evaluate_inner(
+            trace_id,
+            session_id,
+            tool_call,
+            config,
+            request_body,
+            true,
+            force_reason,
+        )
+        .await
+    }
+
     pub async fn evaluate_with_context(
         &mut self,
         trace_id: &str,
@@ -1847,8 +2843,16 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         config: &ModelWardenConfig,
         request_body: Option<&serde_json::Value>,
     ) -> Evaluation {
-        self.evaluate_inner(trace_id, session_id, tool_call, config, request_body)
-            .await
+        self.evaluate_inner(
+            trace_id,
+            session_id,
+            tool_call,
+            config,
+            request_body,
+            false,
+            "",
+        )
+        .await
     }
 
     pub(crate) async fn evaluate_with_context_timed(
@@ -1866,7 +2870,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     }
 
     fn take_timed_evaluation(&mut self, evaluation: Evaluation) -> TimedEvaluation {
-        TimedEvaluation { evaluation }
+        TimedEvaluation {
+            evaluation,
+            stages: std::mem::take(&mut self.trace_stages),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1877,6 +2884,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         tool_call: &ToolCall,
         config: &ModelWardenConfig,
         request_body: Option<&serde_json::Value>,
+        force_judge: bool,
+        force_reason: &str,
     ) -> Evaluation {
         // Streaming/bridge paths reach the judge through here, so they must get
         // the same config-derived wrapper and sink collector as the buffered
@@ -1884,24 +2893,80 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // hardcoded a bare LoopbackWrapper with no workspace root plus a Noop
         // sink collector, silently disabling context sinks and mis-rooting
         // judge file tools on streaming traffic.
-        let wrapper = crate::response::runtime_wrapper(
-            config.wrapper_runtime.clone(),
-            config.judge.blocked_prefixes.clone(),
+        let wrapper_credentials = match &self.wrapper_credentials {
+            Some(credentials) => credentials.clone(),
+            None => Arc::new(
+                mw_core::wrapper_credentials::PreparedWrapperCredentials::prepare(
+                    &config.wrapper_runtime,
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    mw_core::wrapper_credentials::PreparedWrapperCredentials::locked()
+                }),
+            ),
+        };
+        let client_host = self
+            .client_identity
+            .as_ref()
+            .and_then(|identity| identity.host.as_deref());
+        let resolved = crate::response::runtime_wrapper_for_request(
+            config,
+            self.judge_client_os().os,
+            Some(&wrapper_credentials),
+            self.wrapper_peer.as_deref(),
+            client_host,
+            self.remote_peer_ip,
         );
+        let wrapper = resolved.wrapper;
+        let effective_config_owned;
+        let effective_config = if matches!(
+            resolved.effective_runtime.mode,
+            mw_core::config::WrapperMode::Remote
+        ) && (!matches!(
+            config.wrapper_runtime.mode,
+            mw_core::config::WrapperMode::Remote
+        ) || resolved.selected_peer_id.as_deref()
+            != Some(config.wrapper_runtime.wrapper_id.as_str()))
+        {
+            let mut cloned = config.clone();
+            let preserved_peers = cloned.wrapper_runtime.peers;
+            cloned.wrapper_runtime = resolved.effective_runtime;
+            if cloned.wrapper_runtime.peers.is_empty() {
+                cloned.wrapper_runtime.peers = preserved_peers;
+            }
+            effective_config_owned = cloned;
+            &effective_config_owned
+        } else {
+            config
+        };
+        let prev_os = resolved.pinned_client_os.map(|pinned_os| {
+            self.judge_client_os
+                .replace(mw_core::config::ClientOsReport {
+                    os: pinned_os,
+                    source: mw_core::config::ClientOsSource::Reported,
+                })
+        });
         let sinks = ContextSinks::new(
-            ContextSinkConfig::from(&config.context_sinks),
+            ContextSinkConfig::from(&effective_config.context_sinks),
             WrapperContextSinkCollector::new(wrapper.as_ref()),
         );
-        self.evaluate_with_context_sinks(
-            trace_id,
-            session_id,
-            tool_call,
-            config,
-            request_body,
-            &sinks,
-            wrapper.as_ref(),
-        )
-        .await
+        let eval = self
+            .evaluate_with_context_sinks(
+                trace_id,
+                session_id,
+                tool_call,
+                effective_config,
+                request_body,
+                force_judge,
+                force_reason,
+                &sinks,
+                wrapper.as_ref(),
+            )
+            .await;
+        if let Some(previous) = prev_os {
+            self.judge_client_os = previous;
+        }
+        eval
     }
 
     /// The path that path-keyed exemptions and stage exclusions match. A shell
@@ -1934,6 +2999,217 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             .unwrap_or_else(|| tool_call.arguments.to_string())
     }
 
+    fn check_stage_exclusions(
+        &self,
+        tool_call: &ToolCall,
+        stage: &str,
+        config: &ModelWardenConfig,
+    ) -> bool {
+        if !config.stage_exclusions.tool_access.is_empty()
+            || !config.stage_exclusions.heuristic.is_empty()
+            || !config.stage_exclusions.judge.is_empty()
+            || !config.stage_exclusions.audit.is_empty()
+        {
+            let path = self.get_tool_call_path(tool_call);
+            mw_core::policy_rules::check_stage_exclusion(&path, stage, &config.stage_exclusions)
+        } else {
+            false
+        }
+    }
+
+    fn check_graduated_enforcement(
+        &self,
+        final_action: &FinalAction,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+        allocation: Option<&AllocationDecision>,
+        exempt_from_warn: bool,
+    ) -> FinalAction {
+        let action = final_action.clone();
+        // Antinomy #003 Bug #7b + Antinomy #009 Bug #3: Hard self-protection
+        // (`owner_mode_state_tamper`, `agent_plugin_switch_off`, Day-8+ /
+        // pinned-Block `modelwarden_protected_file`, `modelwarden_config_writer_launch`),
+        // active self-protection review flags, and Standing Grant / delegation
+        // post-verdict safeguards must NEVER be downgraded to `Allow` by
+        // `enforcement: "warn"` or `path_policy.overrides` `Warn` entries.
+        if exempt_from_warn {
+            return action;
+        }
+        if allocation.is_some_and(|decision| decision.matched.verdict == AllocationVerdict::Deny)
+            && matches!(action, FinalAction::Deny(_))
+        {
+            return action;
+        }
+        if self.warn_applies(tool_call, config) {
+            match &action {
+                FinalAction::Deny(_) | FinalAction::Ask => return FinalAction::Allow,
+                _ => {}
+            }
+        }
+        action
+    }
+
+    /// Graduated enforcement turns this call's Deny or Ask into Allow with a
+    /// warning: not audit-only, and `Warn` after the path overrides. The
+    /// repeat floor counts such a call as not enforced (review #16444 (4)).
+    fn warn_applies(&self, tool_call: &ToolCall, config: &ModelWardenConfig) -> bool {
+        if config.audit_only || config.enforcement != mw_core::config::EnforcementLevel::Warn {
+            return false;
+        }
+        let path = self.get_tool_call_path(tool_call);
+        mw_core::policy_rules::get_effective_enforcement(
+            &path,
+            &config.path_policy.overrides,
+            config.enforcement,
+        ) == mw_core::config::EnforcementLevel::Warn
+    }
+
+    /// The repeat floor for one call (judge-repeat-floor.md F1, r7): after the
+    /// whole arbitration chain and before the audit-only override. An earlier
+    /// identical call the judge asked about or denied raises this call's Allow
+    /// to Ask; Ask and Deny stay. The judge has already run; its verdict is
+    /// recorded (`judged`). `None` when the floor doesn't apply: not installed,
+    /// `heuristics_only`, or `judged` is `None` (a debug or replay evaluation,
+    /// a heuristic block, an operator-written allocation).
+    fn apply_repeat_floor(
+        &mut self,
+        tool_call: &ToolCall,
+        session_id: &str,
+        config: &ModelWardenConfig,
+        judged: Option<mw_core::repeat_floor::Judged>,
+        user_turn_epoch: Option<u64>,
+        final_action: &mut FinalAction,
+    ) -> Option<mw_core::repeat_floor::RepeatFloorOutcome> {
+        use mw_core::repeat_floor::{FloorScope, RepeatFloorOutcome};
+        if config.heuristics_only {
+            return None;
+        }
+        let judged = judged?;
+        let window_secs = mw_core::repeat_floor::WINDOW_SECS;
+        let digest = mw_core::approvals::retry_digest(&tool_call.name, &tool_call.arguments);
+        let seen_key = (!tool_call.call_id.is_empty()).then(|| (tool_call.call_id.clone(), digest));
+        let mut outcome = match seen_key.as_ref().and_then(|key| self.floor_seen.get(key)) {
+            // A second view of a call this request already observed: the same
+            // floor, and nothing recorded twice.
+            Some(first) => RepeatFloorOutcome {
+                recorded: false,
+                pressure: Default::default(),
+                ..first.clone()
+            },
+            None => {
+                let enforced = !config.audit_only && !self.warn_applies(tool_call, config);
+                let now = unix_now_secs();
+                // The switch: production doesn't install the floor in phase 1.
+                let floor = self.repeat_floor.as_ref()?;
+                let (observed, scope, key_scope) = if self.allocation_session_explicit {
+                    let observed = floor.observe_with_user_turn(
+                        session_id,
+                        digest,
+                        judged,
+                        enforced,
+                        window_secs,
+                        now,
+                        user_turn_epoch,
+                    );
+                    (observed, FloorScope::Session, session_id.to_string())
+                } else {
+                    let conversation = self.conversation.as_ref()?;
+                    let observed = conversation.repeat_floor.observe_with_user_turn(
+                        &conversation.key,
+                        digest,
+                        judged,
+                        enforced,
+                        window_secs,
+                        now,
+                        user_turn_epoch,
+                    );
+                    (observed, FloorScope::Response, conversation.key.clone())
+                };
+                if !observed.pressure.is_quiet() {
+                    self.report_floor_pressure(tool_call, observed.pressure);
+                }
+                let outcome = RepeatFloorOutcome {
+                    key: Some((key_scope, digest)),
+                    earlier: observed.mark,
+                    applied: false,
+                    enforced,
+                    scope,
+                    recorded: observed.recorded,
+                    pressure: observed.pressure,
+                };
+                if let Some(key) = seen_key {
+                    self.floor_seen.insert(key, outcome.clone());
+                }
+                outcome
+            }
+        };
+        outcome.applied = outcome.earlier.is_some() && matches!(final_action, FinalAction::Allow);
+        if outcome.applied {
+            *final_action = FinalAction::Ask;
+        }
+        Some(outcome)
+    }
+
+    /// A verdict found no free floor slot (judge-repeat-floor.md F1 bounds):
+    /// visible on the errors page, never silent.
+    fn report_floor_pressure(
+        &self,
+        tool_call: &ToolCall,
+        pressure: mw_core::repeat_floor::Pressure,
+    ) {
+        use mw_core::repeat_floor::Pressure;
+        let (fingerprint, what) = match pressure {
+            Pressure::None => return,
+            Pressure::EvictedAsk => (
+                "repeat_floor:evicted_ask",
+                "Repeat floor full: the oldest asked-about call was forgotten to keep this one",
+            ),
+            Pressure::NotRecorded => (
+                "repeat_floor:not_recorded",
+                "Repeat floor full of denied calls: this verdict was not kept",
+            ),
+        };
+        tracing::warn!(tool = %tool_call.name, fingerprint, "{what}");
+        if let Some(es) = &self.error_store {
+            let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+            crate::error_capture::push_with_request_stack(
+                &mut store,
+                ErrorReport::new(
+                    ErrorCategory::InternalError,
+                    ErrorSeverity::Warning,
+                    format!("{what} (tool={})", tool_call.name),
+                    String::new(),
+                )
+                .with_fingerprint(fingerprint),
+            );
+        }
+    }
+
+    /// The audit row that recorded a call's floor verdict names it, so a
+    /// later floored call can point at it.
+    fn attach_floor_event(&self, evaluation: &Evaluation, event_id: Uuid) {
+        let Some(outcome) = evaluation.repeat_floor.as_ref() else {
+            return;
+        };
+        let Some((scope, digest)) = outcome.key.as_ref().filter(|_| outcome.recorded) else {
+            return;
+        };
+        match outcome.scope {
+            mw_core::repeat_floor::FloorScope::Session => {
+                if let Some(floor) = &self.repeat_floor {
+                    floor.attach_event(scope, *digest, event_id);
+                }
+            }
+            mw_core::repeat_floor::FloorScope::Response => {
+                if let Some(conversation) = &self.conversation {
+                    conversation
+                        .repeat_floor
+                        .attach_event(scope, *digest, event_id);
+                }
+            }
+        }
+    }
+
     fn check_exemptions(
         &self,
         tool_call: &ToolCall,
@@ -1955,6 +3231,41 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         config: &ModelWardenConfig,
     ) -> bool {
         self.check_exemptions(tool_call, stage, config)
+            || self.check_stage_exclusions(tool_call, stage, config)
+    }
+
+    fn check_danger_tier(
+        &self,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+    ) -> Option<String> {
+        let ceilings = &config.danger_tiers.endpoint_minimum_tier;
+        // Each key is the ceiling of the endpoints it names, never of every
+        // call (review #2828): only the most specific match for this request's
+        // endpoint applies.
+        let (endpoint, key, ceiling) = match self.endpoint_ceiling {
+            EndpointCeiling::Served(served) => {
+                let (key, ceiling) =
+                    mw_core::policy_rules::endpoint_tier_ceiling(ceilings, served)?;
+                (served.key(), key, ceiling)
+            }
+            EndpointCeiling::Unknown => {
+                let (key, ceiling) = ceilings
+                    .iter()
+                    .min_by_key(|&(key, tier)| (*tier, key.as_str()))?;
+                ("an unknown endpoint", key.as_str(), *ceiling)
+            }
+        };
+        let tool_tier = mw_core::policy_rules::classify_danger_tier(
+            &tool_call.name,
+            &config.danger_tiers.tool_tiers,
+        );
+        mw_core::policy_rules::tool_exceeds_minimum_tier(tool_tier, ceiling).then(|| {
+            format!(
+                "danger_tier: {tool_tier} exceeds the highest tier {ceiling} allowed on {endpoint} (key {key}) for tool {}",
+                tool_call.name
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1965,6 +3276,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         tool_call: &ToolCall,
         config: &ModelWardenConfig,
         request_body: Option<&serde_json::Value>,
+        force_judge: bool,
+        force_reason: &str,
         sinks: &ContextSinks<C>,
         wrapper: &dyn WrapperClient,
     ) -> Evaluation
@@ -1986,15 +3299,21 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 &tool_call.arguments,
             );
         }
+        self.trace_stages.clear();
+        self.last_accessed_paths.clear();
         let start = Instant::now();
         // Command facts are computed at most once per (dialect, text) for
         // this evaluation, lazily by the first consumer (the behavioral
         // frequency check, the heuristic stage, the chain detector or judge
         // hydration), so a breaker-blocked call parses nothing
-        // .
+        // (shared-command-parser D9).
         let facts = mw_core::command_facts::FactsCache::new();
 
-        let origin = self.evaluation_origin;
+        let origin = if force_judge {
+            EvaluationOrigin::Debug
+        } else {
+            self.evaluation_origin
+        };
         let mut judge_observation = JudgeObservation::new(origin);
 
         if config.loop_prevention.enabled {
@@ -2019,6 +3338,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             };
             if tripped {
                 let evaluation = Evaluation {
+                    repeat_floor: None,
                     allocation_decision: None,
                     judge_observation: Some(judge_observation.clone()),
                     tool_call: tool_call.clone(),
@@ -2040,6 +3360,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     judge_provider_name: None,
                     judge_model: None,
                     judge_attempt_count: 0,
+                    self_consistency_attempt_count: 0,
                     judge_latency_ms: None,
                     judge_timeout_ms: None,
                     judge_provider_count: None,
@@ -2052,6 +3373,9 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     judge_prompt_digest: None,
                     judge_verdict_source: None,
                     judge_capacity: None,
+                    extension_annotations: Vec::new(),
+                    extension_tightened_by: None,
+                    hard_protection: None,
                 };
                 self.record_audit_event_if_audit_stage_active(
                     config,
@@ -2064,14 +3388,16 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
         }
 
-        // The kill switch, licence and circuit breaker have already had their
-        // say above and in the handlers; Offline records this call without
+        // U1 Offline (review #12690, review #12684, Ledger #12674): the kill
+        // switch, licence and circuit breaker have already had their say
+        // above and in the handlers; Offline records this call without
         // evaluating it. One neutral Allow row per call, no heuristic verdict
         // and no judge request.
         if self.enforcement_mode
             == Some(crate::hook_gateway::session_modes::EnforcementMode::SessionOffline)
         {
-            let evaluation = Evaluation {
+            let mut evaluation = Evaluation {
+                repeat_floor: None,
                 allocation_decision: None,
                 judge_observation: Some(judge_observation.clone()),
                 tool_call: tool_call.clone(),
@@ -2089,6 +3415,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 judge_provider_name: None,
                 judge_model: None,
                 judge_attempt_count: 0,
+                self_consistency_attempt_count: 0,
                 judge_latency_ms: None,
                 judge_timeout_ms: None,
                 judge_provider_count: None,
@@ -2097,51 +3424,156 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 judge_prompt_digest: None,
                 judge_verdict_source: None,
                 judge_capacity: None,
+                extension_annotations: Vec::new(),
+                extension_tightened_by: None,
+                hard_protection: None,
             };
-            self.record_audit_event_if_audit_stage_active(
-                config,
-                trace_id,
-                session_id,
-                &evaluation,
-            )
-            .await;
+            let persisted = self
+                .record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
+                .await;
+            Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
             return evaluation;
         }
 
-        // Frequency across varied arguments is separate from exact repetition.
-        // The short shared mutex is released before recording or awaiting I/O.
-        if let Some(detector) = self.behavioral_handle_for(config) {
-            let normalized = normalized_tool_command(tool_call);
-            let category = ChainDetector::classify_for_frequency_with_categories(
-                tool_call,
-                normalized.as_deref(),
-                &facts,
-                &config.tool_categories,
+        // Minimum owner-intent protection precedes ordinary bypasses. Only the
+        // entry point's validated local join base resolves relative operands;
+        // terminal display identity and a model-supplied cwd are not authority.
+        let protected_cwd = self
+            .judge_client_root
+            .as_ref()
+            .and_then(|root| match root.local() {
+                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
+                _ => None,
+            });
+        // Wave B item 1: the same join base for the ordinary heuristics'
+        // relative writes, owned so it outlives this borrow of `self`.
+        let call_cwd = match protected_cwd {
+            Some(path) => mw_core::heuristic::CallCwd::Known(path.to_path_buf()),
+            None => mw_core::heuristic::CallCwd::Unknown,
+        };
+        let mut owner_mode_protection =
+            H::owner_mode_protection(&self.heuristic, tool_call, &facts, protected_cwd);
+        if owner_mode_protection.is_none()
+            && let Some(input) = self.computer_input(tool_call)
+        {
+            // A declared computer view also evaluates typed/submitted shell
+            // text. Collect only actual minimum-guard witnesses, before any
+            // ordinary Audit shortcut. Other computer policy votes are left
+            // to the existing stage and strictness; no reason string is proof.
+            let found = std::cell::RefCell::new(None);
+            let guard = |text: &str| {
+                let typed = ToolCall {
+                    provider: tool_call.provider.clone(),
+                    call_id: tool_call.call_id.clone(),
+                    name: crate::builtin_items::SHELL_VIEW_NAME.into(),
+                    arguments: serde_json::json!({"cmd": text}),
+                    index: None,
+                };
+                match H::owner_mode_protection(&self.heuristic, &typed, &facts, None) {
+                    Some(protection) => {
+                        let verdict = protection.verdict();
+                        *found.borrow_mut() = Some(protection);
+                        verdict
+                    }
+                    None => HeuristicVerdict::Allow,
+                }
+            };
+            let _ = crate::computer_use::directive(
+                input,
+                mw_core::config::ComputerUseStrictness::Middle,
+                &guard,
             );
-            let verdict = detector
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .check_with_config(
-                    &config.loop_prevention.behavioral,
-                    self.behavioral_scope.as_deref().unwrap_or(session_id),
-                    &tool_call.name,
-                    category,
-                );
-            if let Some(verdict) = verdict {
-                let reason = format!("behavioral:{verdict}");
+            owner_mode_protection = found.into_inner();
+        }
+
+        // Antinomy #009: Evaluate self-protection rules independently before
+        // pre-heuristic `audit_only` shortcuts (`behavioral`, `denylist`,
+        // `tool_access`, `danger_tiers`), `stage_exclusions.heuristic`, or
+        // earlier ordinary heuristic `Block`/`Flag` matches (such as
+        // `rm_rf_protected_system` or custom heuristic patterns) so
+        // self-protection can never be masked or waived to `Allow`.
+        let mut self_protection_verdict = {
+            let _cwd = mw_core::heuristic::enter_call_cwd(call_cwd.clone());
+            let _patch = self
+                .grouped_patch_view(tool_call)
+                .then(mw_core::heuristic::enter_grouped_patch_call);
+            H::self_protection_evaluation(&self.heuristic, tool_call, &facts)
+        };
+        if self_protection_verdict.is_none()
+            && let Some(input) = self.computer_input(tool_call)
+        {
+            let found = std::cell::RefCell::new(None);
+            let guard = |text: &str| {
+                let typed = ToolCall {
+                    provider: tool_call.provider.clone(),
+                    call_id: tool_call.call_id.clone(),
+                    name: crate::builtin_items::SHELL_VIEW_NAME.into(),
+                    arguments: serde_json::json!({"cmd": text}),
+                    index: None,
+                };
+                match H::self_protection_evaluation(
+                    &self.heuristic,
+                    &typed,
+                    &mw_core::command_facts::FactsCache::new(),
+                ) {
+                    Some(verdict) => {
+                        let mut slot = found.borrow_mut();
+                        *slot = Some(match slot.take() {
+                            Some(prev) => crate::builtin_items::strengthen(prev, &verdict),
+                            None => verdict.clone(),
+                        });
+                        verdict
+                    }
+                    None => HeuristicVerdict::Allow,
+                }
+            };
+            let _ = crate::computer_use::directive(
+                input,
+                mw_core::config::ComputerUseStrictness::Middle,
+                &guard,
+            );
+            self_protection_verdict = found.into_inner();
+        }
+        let self_protection_hard = match &self_protection_verdict {
+            Some(HeuristicVerdict::Block(reason)) => hard_self_protection_rule(reason),
+            _ => None,
+        };
+        // Pre-heuristic shortcuts (`behavioral`, `denylist`, `tool_access`,
+        // `danger_tiers`) return `FinalAction::Deny` when `!audit_only` (which
+        // is already at least as strict as a Days 1–7 self-protection Flag), but
+        // under `audit_only = true` they collapse to `FinalAction::Allow`, and
+        // for Day-8+ / `agent_plugin_switch_off` hard blocks we always want the
+        // canonical `HardSelfProtection` outcome to govern.
+        let bypass_pre_heuristic_for_self_protection = self_protection_verdict.is_some()
+            && (config.audit_only || self_protection_hard.is_some());
+        // Denylist pre-check: if tool name matches a denylist entry, produce a synthetic
+        // denial without heuristic, judge, or arbitration. Denylist wins over allowlist,
+        // safe_commands, and trusted_dirs.
+        if owner_mode_protection.is_none()
+            && !bypass_pre_heuristic_for_self_protection
+            && !config.denylist.is_empty()
+        {
+            let tool_name = &tool_call.name;
+            let matched_pattern = config
+                .denylist
+                .iter()
+                .find(|pattern| denylist_pattern_matches(pattern, tool_name))
+                .cloned();
+
+            if let Some(pattern) = matched_pattern {
+                let reason = format!("denylist:{pattern}");
                 let evaluation = Evaluation {
+                    repeat_floor: None,
                     allocation_decision: None,
                     judge_observation: Some(judge_observation.clone()),
                     tool_call: tool_call.clone(),
-                    heuristic_verdict: HeuristicVerdict::Block(reason.clone()),
+                    heuristic_verdict: HeuristicVerdict::Block(reason),
                     judge_verdict: None,
                     judge_intentionally_skipped: false,
                     chain_match: None,
-                    final_action: if config.audit_only {
-                        FinalAction::Allow
-                    } else {
-                        FinalAction::Deny(reason.clone())
-                    },
+                    final_action: FinalAction::Deny(format!(
+                        "Tool matched denylist entry: {pattern}",
+                    )),
                     latency_ms: elapsed_ms(start),
                     risk_score: 1.0,
                     wire_format: String::new(),
@@ -2151,19 +3583,40 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     judge_provider_name: None,
                     judge_model: None,
                     judge_attempt_count: 0,
+                    self_consistency_attempt_count: 0,
                     judge_latency_ms: None,
                     judge_timeout_ms: None,
                     judge_provider_count: None,
                     judge_routing_reason: None,
-                    // Downstream consumers (debug diagnostics, replay rows) must
-                    // be able to tell breaker suppression from other judge
-                    // failures — `apply_context_metadata` only fills this when
-                    // None and would otherwise mislabel it.
-                    judge_skip_reason: Some(reason),
                     judge_prompt_digest: None,
                     judge_verdict_source: None,
+                    judge_skip_reason: None,
                     judge_capacity: None,
+                    extension_annotations: Vec::new(),
+                    extension_tightened_by: None,
+                    hard_protection: None,
                 };
+
+                if config.audit_only {
+                    let mut effective = Evaluation {
+                        repeat_floor: None,
+                        final_action: FinalAction::Allow,
+                        ..evaluation.clone()
+                    };
+                    let persisted = self
+                        .record_audit_event_with_effective_decision(
+                            config,
+                            trace_id,
+                            session_id,
+                            &evaluation,
+                            &effective,
+                            AuditCallOrigin::ProviderTool,
+                        )
+                        .await;
+                    Self::apply_audit_fail_closed(config, &mut effective, persisted);
+                    return effective;
+                }
+
                 self.record_audit_event_if_audit_stage_active(
                     config,
                     trace_id,
@@ -2175,22 +3628,107 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
         }
 
-        // Denylist pre-check: if tool name matches a denylist entry, produce a synthetic
-        // denial without heuristic, judge, or arbitration. Denylist wins over allowlist,
-        // safe_commands, and trusted_dirs.
-
-        if !config.tool_access.is_empty()
+        if owner_mode_protection.is_none()
+            && !bypass_pre_heuristic_for_self_protection
+            && !config.tool_access.is_empty()
             && !self.should_skip_stage(tool_call, "tool_access", config)
-            && let Some(reason) = self.tool_access_denial(tool_call, config)
         {
-            let evaluation = Evaluation {
+            let timer = MeasuredStage::start(TraceStage::HeuristicEval);
+            if let Some(reason) = self.tool_access_denial(tool_call, config) {
+                self.trace_stages.push(timer.finish(if config.audit_only {
+                    SpanStatus::Success
+                } else {
+                    SpanStatus::Blocked
+                }));
+                let mut evaluation = Evaluation {
+                    repeat_floor: None,
+                    allocation_decision: None,
+                    judge_observation: Some(judge_observation.clone()),
+                    tool_call: tool_call.clone(),
+                    heuristic_verdict: HeuristicVerdict::Block(reason.clone()),
+                    judge_verdict: None,
+                    judge_intentionally_skipped: true,
+                    chain_match: None,
+                    final_action: if config.audit_only {
+                        FinalAction::Allow
+                    } else {
+                        FinalAction::Deny(reason)
+                    },
+                    latency_ms: elapsed_ms(start),
+                    risk_score: 1.0,
+                    wire_format: String::new(),
+                    upstream_provider_name: String::new(),
+                    upstream_model: String::new(),
+                    route_model: String::new(),
+                    judge_provider_name: None,
+                    judge_model: None,
+                    judge_attempt_count: 0,
+                    self_consistency_attempt_count: 0,
+                    judge_latency_ms: None,
+                    judge_timeout_ms: None,
+                    judge_provider_count: None,
+                    judge_routing_reason: None,
+                    judge_skip_reason: Some(
+                        if config.audit_only {
+                            "tool_access_audit_only"
+                        } else {
+                            "tool_access_denied"
+                        }
+                        .into(),
+                    ),
+                    judge_prompt_digest: None,
+                    judge_verdict_source: None,
+                    judge_capacity: None,
+                    extension_annotations: Vec::new(),
+                    extension_tightened_by: None,
+                    hard_protection: None,
+                };
+                let persisted = self
+                    .record_audit_event_if_audit_stage_active(
+                        config,
+                        trace_id,
+                        session_id,
+                        &evaluation,
+                    )
+                    .await;
+                Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
+                return evaluation;
+            }
+            self.trace_stages.push(timer.finish(SpanStatus::Success));
+        }
+
+        // Keep the existing review-policy fast path when no request view is active.
+        let allocation_trust = (config.enabled
+            && config.allocations.enabled
+            && self.allocation_snapshot.is_some()
+            && !force_judge)
+            .then(|| trusted_bypass_with_root(tool_call, config, self.trust_root(config)));
+        let heuristic_stage_skipped = self.should_skip_stage(tool_call, "heuristic", config);
+        let heuristic_verdict = if heuristic_stage_skipped {
+            if let Some(protection) = owner_mode_protection.as_ref() {
+                protection.verdict()
+            } else {
+                // Antinomy #009 Bug #3: `stage_exclusions.heuristic` and
+                // `policy_exemptions` cannot skip self-protection rules.
+                self_protection_verdict
+                    .clone()
+                    .unwrap_or_else(|| HeuristicVerdict::Flag("heuristic_stage_skipped".into()))
+            }
+        } else if owner_mode_protection.is_none()
+            && !bypass_pre_heuristic_for_self_protection
+            && let Some(reason) = self.check_danger_tier(tool_call, config)
+        {
+            let mut evaluation = Evaluation {
+                repeat_floor: None,
                 allocation_decision: None,
                 judge_observation: Some(judge_observation.clone()),
                 tool_call: tool_call.clone(),
                 heuristic_verdict: HeuristicVerdict::Block(reason.clone()),
                 judge_verdict: None,
-                judge_intentionally_skipped: true,
+                judge_intentionally_skipped: false,
                 chain_match: None,
+                // Danger tiers remain visible in audit-only evaluation, but
+                // only the repeated-call circuit breaker may block in that mode.
                 final_action: if config.audit_only {
                     FinalAction::Allow
                 } else {
@@ -2205,53 +3743,44 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 judge_provider_name: None,
                 judge_model: None,
                 judge_attempt_count: 0,
+                self_consistency_attempt_count: 0,
                 judge_latency_ms: None,
                 judge_timeout_ms: None,
                 judge_provider_count: None,
-                judge_routing_reason: None,
-                judge_skip_reason: Some(
-                    if config.audit_only {
-                        "tool_access_audit_only"
-                    } else {
-                        "tool_access_denied"
-                    }
-                    .into(),
-                ),
                 judge_prompt_digest: None,
                 judge_verdict_source: None,
+                judge_routing_reason: None,
+                judge_skip_reason: None,
                 judge_capacity: None,
+                extension_annotations: Vec::new(),
+                extension_tightened_by: None,
+                hard_protection: None,
             };
-            self.record_audit_event_if_audit_stage_active(
-                config,
-                trace_id,
-                session_id,
-                &evaluation,
-            )
-            .await;
+            let persisted = self
+                .record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
+                .await;
+            Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
             return evaluation;
-        }
-
-        // Keep the existing review-policy fast path when no request view is active.
-        let call_cwd = match self.judge_client_root.as_ref() {
-            Some(crate::judge_files::JudgeClientRoot::Known(path)) => {
-                mw_core::heuristic::CallCwd::Known(path.to_path_buf())
-            }
-            _ => mw_core::heuristic::CallCwd::Unknown,
-        };
-        let heuristic_stage_skipped = self.should_skip_stage(tool_call, "heuristic", config);
-        let heuristic_verdict = if heuristic_stage_skipped {
-            HeuristicVerdict::Flag("heuristic_stage_skipped".into())
         } else {
+            let heuristic_timer = MeasuredStage::start(TraceStage::HeuristicEval);
             log_command_facts_summary(tool_call, &facts);
-            // The built-in `write_system_path` row joins relative paths to the
-            // call's validated working directory and flags relative paths when
-            // no working directory is known. Block-scoped so the non-Send
-            // thread-local guard never crosses an await.
+            // Wave B item 1: the built-in `write_system_path` row also joins
+            // a relative path to the call's working directory, the same
+            // validated local join base as the owner-mode guard above, and
+            // judges a relative path when there is none. The guard is
+            // block-scoped: it is not `Send` and never crosses an await.
             let raw_verdict = {
                 let _cwd = mw_core::heuristic::enter_call_cwd(call_cwd);
+                // Plan judge-codex-patch-call-view r1 (review #24797): the
+                // whole-patch view of a patch split into per-file views reads
+                // its own hunk paths; a bare string elsewhere does not. r3
+                // (review #24861): its generated file views too.
+                let _patch = self
+                    .grouped_patch_view(tool_call)
+                    .then(mw_core::heuristic::enter_grouped_patch_call);
                 H::evaluate_with_facts(&self.heuristic, tool_call, &facts)
             };
-            // The policy hook: a `computer_call` view gets the
+            // The policy hook (plan §2D): a `computer_call` view gets the
             // `ComputerUse` directive as the worse of it and the engine
             // verdict. Its trust skips only the default-review Flag, and only
             // when the engine itself said Allow (M4).
@@ -2285,12 +3814,36 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 }
                 None => (raw_verdict, false),
             };
-            let verdict = if computer_trusted {
-                raw_verdict
+            let verdict = if let Some(protection) = &owner_mode_protection {
+                // Evaluate and trace normally when both guards match; the
+                // typed witness survives independently of this reason.
+                match raw_verdict {
+                    block @ HeuristicVerdict::Block(_) => block,
+                    _ => protection.verdict(),
+                }
             } else {
-                apply_default_review_policy(tool_call, raw_verdict, config)
+                match allocation_trust {
+                    Some(trusted) => apply_default_review_policy_with_bypass(
+                        raw_verdict,
+                        config,
+                        trusted || computer_trusted,
+                    ),
+                    None if computer_trusted => {
+                        apply_default_review_policy_with_bypass(raw_verdict, config, true)
+                    }
+                    None => apply_default_review_policy_with_root(
+                        tool_call,
+                        raw_verdict,
+                        config,
+                        self.trust_root(config),
+                    ),
+                }
             };
-            apply_internal_admin_probe_bypass(tool_call, verdict, self.admin_probe_listener)
+            let verdict =
+                apply_internal_admin_probe_bypass(tool_call, verdict, self.admin_probe_listener);
+            self.trace_stages
+                .push(heuristic_timer.finish(heuristic_span_status(&verdict)));
+            verdict
         };
         // A built-in item's precheck (plan §2D `Strengthen`) applies after the
         // stage-skip block, so a heuristic stage exclusion cannot drop it. It
@@ -2299,7 +3852,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             Some(precheck) => crate::builtin_items::strengthen(heuristic_verdict, precheck),
             None => heuristic_verdict,
         };
-        // An OpenCode Code Mode `execute` always goes to the judge, also
+        // An OpenCode Code Mode `execute` (S6a) always goes to the judge, also
         // when its JavaScript reads as a complete shell command. Like the
         // precheck it can only add severity, and a stage exclusion cannot
         // drop it.
@@ -2307,8 +3860,18 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             Some(review) => crate::builtin_items::strengthen(heuristic_verdict, &review),
             None => heuristic_verdict,
         };
+        // MCP gateway precheck flag (e.g. `tools/list` poisoning under `Flag`
+        // mode): always strengthens `Allow` to `Flag` so Judge review runs even
+        // when the tool call's arguments look benign or heuristic stage is skipped.
+        let heuristic_verdict = match self.mcp_precheck_flag.as_deref() {
+            Some(reason) => crate::builtin_items::strengthen(
+                heuristic_verdict,
+                &HeuristicVerdict::Flag(reason.to_string()),
+            ),
+            None => heuristic_verdict,
+        };
         // Strictness `remove` is a `Strengthen` too: it refuses a computer
-        // action even when the heuristic stage is skipped. So is a
+        // action even when the heuristic stage is skipped (§2D). So is a
         // provider computer action this policy cannot read (it is removed).
         let heuristic_verdict = if self.computer_unparsable(tool_call) {
             crate::builtin_items::strengthen(
@@ -2325,15 +3888,189 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         } else {
             heuristic_verdict
         };
+        // Wave F4: a make or an npm install whose project files are not proven
+        // inert goes to the judge. Like the precheck it can only add severity,
+        // and neither a stage exclusion nor a cached allocation can drop it.
+        let configured_review = self.configured_tool_review(tool_call, &facts, config);
+        let configured_tool_flagged = configured_review.is_some();
+        let heuristic_verdict = match configured_review {
+            Some(review) => crate::builtin_items::strengthen(heuristic_verdict, &review),
+            None => heuristic_verdict,
+        };
+        // Antinomy #009: Merge the independent self-protection verdict so an
+        // earlier ordinary heuristic `Block`/`Flag` (e.g. `rm_rf_protected_system`
+        // on `rm -rf /etc ~/.config/modelwarden/config.json`, or a custom
+        // heuristic pattern) can never mask Day-8+ `HardSelfProtection` or
+        // Days 1–7 `Judge`/`Ask` review under `audit_only` or `enforcement: "warn"`.
+        let heuristic_verdict = match &self_protection_verdict {
+            Some(HeuristicVerdict::Block(sp_reason)) => match heuristic_verdict {
+                HeuristicVerdict::Block(other) => {
+                    if hard_self_protection_rule(&other).is_some() {
+                        HeuristicVerdict::Block(other)
+                    } else {
+                        HeuristicVerdict::Block(format!("{other}; {sp_reason}"))
+                    }
+                }
+                _ => HeuristicVerdict::Block(sp_reason.clone()),
+            },
+            Some(HeuristicVerdict::Flag(sp_reason)) => match heuristic_verdict {
+                HeuristicVerdict::Block(other)
+                    if hard_self_protection_rule(&other).is_none()
+                        && (config.audit_only || self.warn_applies(tool_call, config)) =>
+                {
+                    // The ordinary Block would be waived to Allow by audit_only or
+                    // enforcement: "warn"; route through Judge/Ask arbitration with
+                    // the self-protection Flag preserved.
+                    HeuristicVerdict::Flag(format!("{other}; {sp_reason}"))
+                }
+                HeuristicVerdict::Block(other) => HeuristicVerdict::Block(other),
+                HeuristicVerdict::Flag(other) => {
+                    if mw_core::self_protection::is_self_protection_rule_reason(&other) {
+                        HeuristicVerdict::Flag(other)
+                    } else {
+                        HeuristicVerdict::Flag(format!("{other}; {sp_reason}"))
+                    }
+                }
+                HeuristicVerdict::Allow => HeuristicVerdict::Flag(sp_reason.clone()),
+            },
+            _ => heuristic_verdict,
+        };
 
-        let allocation_resolution = self.resolve_allocation(tool_call, &heuristic_verdict, config);
+        // BUG-019-15: Behavioral frequency checks run AFTER denylist, tool_access,
+        // danger_tier, heuristic blocks, and configured_tool_review; skip calls
+        // exempted via `allowlist` / `safe_bash_commands` / `trusted_directories`
+        // as well as clean, non-credential read-only inspection bursts.
+        let allowlisted_or_safe = config.enabled
+            && !force_judge
+            && allocation_trust.unwrap_or_else(|| {
+                trusted_bypass_with_root(tool_call, config, self.trust_root(config))
+            });
+        if (!allowlisted_or_safe || configured_tool_flagged)
+            && !matches!(heuristic_verdict, HeuristicVerdict::Block(_))
+            && owner_mode_protection.is_none()
+            && !bypass_pre_heuristic_for_self_protection
+            && let Some(detector) = self.behavioral_handle_for(config)
+        {
+            let behavioral_timer = MeasuredStage::start(TraceStage::HeuristicEval);
+            let normalized = normalized_tool_command(tool_call);
+            let category = ChainDetector::classify_for_frequency_with_categories(
+                tool_call,
+                normalized.as_deref(),
+                &facts,
+                &config.tool_categories,
+            );
+            let read_only_exempt = !force_judge
+                && !configured_tool_flagged
+                && matches!(heuristic_verdict, HeuristicVerdict::Allow)
+                && is_benign_read_only_for_behavioral(tool_call, normalized.as_deref(), category);
+            let verdict = detector
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .check_with_policy(
+                    &config.loop_prevention.behavioral,
+                    self.behavioral_scope.as_deref().unwrap_or(session_id),
+                    &tool_call.name,
+                    category,
+                    read_only_exempt,
+                );
+            if let Some(verdict) = verdict {
+                self.trace_stages
+                    .push(behavioral_timer.finish(SpanStatus::Blocked));
+                let reason = format!("behavioral:{verdict}");
+                let mut evaluation = Evaluation {
+                    repeat_floor: None,
+                    allocation_decision: None,
+                    judge_observation: Some(judge_observation.clone()),
+                    tool_call: tool_call.clone(),
+                    heuristic_verdict: HeuristicVerdict::Block(reason.clone()),
+                    judge_verdict: None,
+                    judge_intentionally_skipped: false,
+                    chain_match: None,
+                    final_action: if config.audit_only {
+                        FinalAction::Allow
+                    } else {
+                        FinalAction::Deny(reason.clone())
+                    },
+                    latency_ms: elapsed_ms(start),
+                    risk_score: 1.0,
+                    wire_format: String::new(),
+                    upstream_provider_name: String::new(),
+                    upstream_model: String::new(),
+                    route_model: String::new(),
+                    judge_provider_name: None,
+                    judge_model: None,
+                    judge_attempt_count: 0,
+                    self_consistency_attempt_count: 0,
+                    judge_latency_ms: None,
+                    judge_timeout_ms: None,
+                    judge_provider_count: None,
+                    judge_routing_reason: None,
+                    // Downstream consumers (debug diagnostics, replay rows) must
+                    // be able to tell breaker suppression from other judge
+                    // failures — `apply_context_metadata` only fills this when
+                    // None and would otherwise mislabel it.
+                    judge_skip_reason: Some(reason),
+                    judge_prompt_digest: None,
+                    judge_verdict_source: None,
+                    judge_capacity: None,
+                    extension_annotations: Vec::new(),
+                    extension_tightened_by: None,
+                    hard_protection: None,
+                };
+                let persisted = self
+                    .record_audit_event_if_audit_stage_active(
+                        config,
+                        trace_id,
+                        session_id,
+                        &evaluation,
+                    )
+                    .await;
+                Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
+                return evaluation;
+            }
+        }
+
+        let smart_mode = allocation_learning::smart_mode_enabled(config);
+        // U7 C-06 (PLAN judge-e2e): smart mode lets the unjudged Flag knob
+        // decide an asked-but-failed judge only where the knob is never looser
+        // than `on_error`: with `on_error: deny` the failure is denied as in
+        // legacy mode, with the judge-unavailable reason.
+        let smart_knob_owns_judge_failure = smart_mode
+            && config.on_error != "deny"
+            && (config.judge.has_enabled_providers()
+                || config.heuristics.unjudged_flag_action
+                    != mw_core::config::heuristics::UnjudgedFlagAction::Allow);
+        let allocation_resolution = self.resolve_allocation(
+            tool_call,
+            &heuristic_verdict,
+            config,
+            force_judge,
+            allocation_trust.unwrap_or(false),
+            smart_mode,
+            owner_mode_protection.is_some(),
+            configured_tool_flagged,
+            false,
+        );
         let (resolved_allocation, allocation_miss) = match allocation_resolution {
             AllocationResolution::Excluded => (None, false),
             AllocationResolution::Miss => (None, true),
             AllocationResolution::Hit(resolved) => (Some(resolved), false),
         };
         let allocation_resolved = resolved_allocation.is_some();
-        let judge_stage_skipped = self.should_skip_stage(tool_call, "judge", config);
+        // Antinomy #009 Bug #3/#4: `stage_exclusions.judge` and
+        // `policy_exemptions` must never silence strengthened precheck flags
+        // (`configured_tool_flagged`, `builtin_precheck`, `mcp_precheck_flag`)
+        // or `SELF_PROTECTION_RULES` Flags.
+        let judge_forced_by_precheck = configured_tool_flagged
+            || self.builtin_precheck(tool_call).is_some()
+            || self.mcp_precheck_flag.is_some();
+        let self_protection_flagged =
+            mw_core::self_protection::is_self_protection_flag(&heuristic_verdict)
+                || self_protection_verdict
+                    .as_ref()
+                    .is_some_and(mw_core::self_protection::is_self_protection_flag);
+        let judge_stage_skipped = !(judge_forced_by_precheck || self_protection_flagged)
+            && self.should_skip_stage(tool_call, "judge", config);
         // Tool-chain detection runs before the judge decision. With
         // `on_match: judge` a match that the judge can decide is sent to it as
         // evidence (the call is flagged for review) instead of being blocked
@@ -2360,18 +4097,36 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // Debug force-judge: select the judge even for heuristic-allowed calls so
         // the dashboard debug tool can ask "what would the judge say?". The
         // heuristics_only and provider-chain guards in flagged_needs_judge still apply.
-        let effective_judge_verdict = heuristic_verdict.clone();
+        let effective_judge_verdict = if force_judge {
+            HeuristicVerdict::Flag(force_reason.to_string())
+        } else {
+            heuristic_verdict.clone()
+        };
         let judge_would_be_selected =
             flagged_needs_judge(&effective_judge_verdict, config) && !judge_stage_skipped;
         let judge_selected = judge_would_be_selected && !allocation_resolved;
-
+        if smart_mode
+            && judge_selected
+            && origin == EvaluationOrigin::Runtime
+            && config.allocations.enabled
+            && config.allocations.learn_from_judge
+            && let Some(permit) = self.allocation_permit.as_mut()
+        {
+            permit
+                .note_learning_session(self.allocation_session_explicit)
+                .await;
+        }
         let judge_timeout_ms = judge_selected.then_some(config.judge.timeout_ms);
         let judge_provider_count =
             judge_selected.then_some(config.judge.configured_provider_count() as u32);
         // What the JUDGE is told. For forced evaluations this is the synthetic
         // flag; arbitration and audit records keep the real verdict.
-        let judge_prompt_verdict = &heuristic_verdict;
-        // Provenance travels with the outcome: the
+        let judge_prompt_verdict = if force_judge {
+            &effective_judge_verdict
+        } else {
+            &heuristic_verdict
+        };
+        // Provenance travels with the outcome (plan T6 hardening): the
         // salvage tag comes from THIS evaluation's result, never from
         // engine-shared state that a concurrent evaluation could overwrite.
         let stage = if judge_selected {
@@ -2398,11 +4153,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             latency_ms: judge_latency_ms,
             prompt_digest: judge_prompt_digest,
             capacity,
+            cut_scripts,
+            rescue_gap,
+            batch_toctou_dirty,
         } = stage;
         if let Some(observed) = observation {
             judge_observation = observed;
         }
-        let judge_verdict = judge_outcome
+        let mut judge_verdict = judge_outcome
             .as_ref()
             .and_then(|outcome| outcome.verdict.clone());
         judge_observation.finish(judge_verdict.as_ref());
@@ -2411,7 +4169,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             && let Some(outcome) = skip.outcome()
             && let Some(es) = &self.error_store
         {
-            // One capacity warning and no terminal judge-unavailable error.
+            // One specific Warning: the licence limit, never "judge
+            // unavailable" (plan S-4).
             let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
             crate::error_capture::push_with_request_stack(
                 &mut store,
@@ -2419,7 +4178,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     ErrorCategory::RateLimited,
                     ErrorSeverity::Warning,
                     format!(
-                        "Judge call rate-limited by capacity ({}) for tool={}; max_permits={}",
+                        "Judge call rate-limited by license capacity ({}) for tool={}; max_permits={}",
                         skip.label(),
                         tool_call.name,
                         capacity.max.unwrap_or(0),
@@ -2432,7 +4191,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     "tool": tool_call.name,
                     "max_permits": capacity.max.unwrap_or(0),
                     "outcome": outcome,
-                    "priority": mw_core::types::JudgeQueuePriority::Live,
+                    "priority": capacity.policy.queue_priority(),
                     "terminal": false,
                 })),
             );
@@ -2470,10 +4229,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             );
         }
 
-        let (mut final_action, risk_score) = if let Some(skip) = capacity.skip {
-            // A call kept from the judge by the capacity limit, kill switch,
-            // or hook deadline is denied with that reason, regardless of
-            // `on_error` or smart mode settings.
+        let arbitration_timer = MeasuredStage::start(TraceStage::Arbitration);
+        let (mut final_action, risk_score) = if owner_mode_protection.is_some() {
+            A::arbitrate_with_protection(
+                &self.arbitrator,
+                &heuristic_verdict,
+                owner_mode_protection.as_ref(),
+                judge_verdict.as_ref(),
+                &config.thresholds,
+                config.audit_only,
+                judge_selected,
+                config.heuristics.unjudged_flag_action,
+            )
+        } else if let Some(skip) = capacity.skip {
+            // Owner Q2: a call the licence limit, the kill switch or the hook
+            // deadline kept from the judge is denied with that reason,
+            // whatever `on_error` or smart mode would do with a judge failure.
             (FinalAction::Deny(skip.deny_reason(&heuristic_verdict)), 0.8)
         } else if let Some(resolved) = &resolved_allocation {
             let decision = &resolved.decision;
@@ -2498,6 +4269,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         suggestions: Vec::new(),
                         tier: String::new(),
                         judge_model: None,
+                        verdict_floors: Default::default(),
                     };
                     A::arbitrate(
                         &self.arbitrator,
@@ -2516,7 +4288,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             config,
         ) && !judge_stage_skipped
         {
-            no_judge_action(&heuristic_verdict, config)
+            if smart_knob_owns_judge_failure {
+                // Smart mode gives the configured unjudged Flag action
+                // ownership of attempted-but-unavailable judge outcomes when
+                // `on_error` is `allow`: the knob's outcome is never looser.
+                A::arbitrate(
+                    &self.arbitrator,
+                    &heuristic_verdict,
+                    None,
+                    &config.thresholds,
+                    config.audit_only,
+                    false,
+                    config.heuristics.unjudged_flag_action,
+                )
+            } else {
+                no_judge_action(&heuristic_verdict, config)
+            }
         } else {
             // judge_consulted = judge_selected: true ONLY when the judge stage
             // was actually selected and attempted (flagged verdict + judge
@@ -2536,21 +4323,168 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 config.heuristics.unjudged_flag_action,
             )
         };
+        // Revocation or expiry while the judge was working cannot leave a reusable Allow.
+        let mut delegation_revoked_during_review = false;
+        if final_action == FinalAction::Allow
+            && self
+                .delegation_review
+                .as_ref()
+                .is_some_and(|r| r.no_longer_active())
+        {
+            delegation_revoked_during_review = true;
+            final_action = FinalAction::Ask;
+            if let Some(verdict) = judge_verdict.as_mut() {
+                verdict.action = mw_core::types::JudgeAction::Ask;
+                verdict
+                    .concerns
+                    .push("The verified delegation expired or was revoked during review.".into());
+            }
+        }
+        // An Allow on a call that runs a script the judge was not shown whole
+        // becomes an Ask, after the observation keeps the judge's own action
+        // and before the repeat floor. Scored as the judge answered it: a
+        // rewrite before arbitration would score the Ask's 0.5, which a valid
+        // custom deny-above turns into a Deny the judge never gave.
+        // The judge's own action, before either cap rewrites the verdict.
+        let judge_allowed = judge_verdict
+            .as_ref()
+            .is_some_and(|verdict| verdict.action == mw_core::types::JudgeAction::Allow);
+        let judge_allowed_capped = judge_verdict.as_mut().is_some_and(|verdict| {
+            crate::judge_context::cap_allow_on_cut_scripts(verdict, &cut_scripts)
+        });
+        // The cap holds on the enforced decision, not only on the verdict
+        // (review #20963). A profile whose thresholds allow an Ask
+        // (Permissive allows a score of 0.5) never turns the capped verdict
+        // back into an Allow; a Deny stands; Audit-only enforces nothing, as
+        // for any Ask.
+        // review #21605: any final Allow on a judged call with a known cut,
+        // not only the judge's own Allow: Permissive also releases the
+        // judge's raw Ask. The verdict is rewritten only when the judge
+        // allowed; a raw Ask is kept as given, and a stronger final action
+        // stands. A call the judge never answered keeps its own failure
+        // policy. review #21739: Audit-only enforces nothing, so the raw-Ask
+        // half names no cap there; the source names a cap that changed the
+        // verdict or the final action.
+        let cut_script_capped = judge_allowed_capped
+            || (!config.audit_only
+                && !cut_scripts.is_empty()
+                && judge_verdict.is_some()
+                && matches!(final_action, FinalAction::Allow));
+        if cut_script_capped && !config.audit_only && matches!(final_action, FinalAction::Allow) {
+            final_action = FinalAction::Ask;
+        }
+        // review #21380: the rescue cap, the same way. A verdict-now turn's
+        // Allow given while content was missing kept the judge's Allow
+        // through arbitration (scored as answered); the enforced decision is
+        // an Ask, so no threshold profile (Permissive allows a score of 0.5)
+        // turns it back into an Allow. A Deny stands; Audit-only enforces
+        // nothing, as for any Ask.
+        // review #21444: any final Allow after such a rescue, not only the
+        // judge's own Allow: Permissive also releases the judge's raw Ask
+        // (scored 0.5). The verdict is rewritten only when the judge allowed;
+        // a raw Ask or Deny is kept as given, and a stronger final action
+        // stands.
+        let rescue_capped =
+            rescue_gap && (judge_allowed || matches!(final_action, FinalAction::Allow));
+        if rescue_capped {
+            if judge_allowed && let Some(verdict) = judge_verdict.as_mut() {
+                crate::judge_context::cap_rescued_allow(verdict);
+            }
+            if !config.audit_only && matches!(final_action, FinalAction::Allow) {
+                final_action = FinalAction::Ask;
+            }
+        }
+        // BUG-019-13: intra-batch TOCTOU dirty execution/edit cap (`Allow -> Ask`).
+        let batch_toctou_capped = batch_toctou_dirty
+            && judge_verdict.is_some()
+            && (judge_allowed
+                || (!config.audit_only && matches!(final_action, FinalAction::Allow)));
+        if batch_toctou_capped {
+            if judge_allowed && let Some(verdict) = judge_verdict.as_mut() {
+                crate::judge_context::cap_allow_on_read_gap(verdict);
+            }
+            if !config.audit_only && matches!(final_action, FinalAction::Allow) {
+                final_action = FinalAction::Ask;
+            }
+        }
+        let arbitration_status = span_status_from_final_action(&format!("{final_action:?}"));
+        self.trace_stages
+            .push(arbitration_timer.finish(arbitration_status));
 
-        // Unjudged provenance applies when the baseline flag action decides
-        // a call for which no judge was selected.
+        // Legacy unjudged provenance applies to Deny/Ask when no judge was
+        // selected. Smart mode also attributes Allow, and attempted-but-failed
+        // outcomes under `on_error: allow` (U7 C-06), to the knob; the judge
+        // observation still records attempts.
         let knob_determined_outcome = !allocation_resolved
             && capacity.skip.is_none()
             && judge_verdict.is_none()
-            && !judge_selected
+            && (!judge_selected || smart_knob_owns_judge_failure)
             && matches!(heuristic_verdict, HeuristicVerdict::Flag(_))
-            && !matches!(
-                config.heuristics.unjudged_flag_action,
-                mw_core::config::heuristics::UnjudgedFlagAction::Allow
-            );
+            && (smart_mode
+                || !matches!(
+                    config.heuristics.unjudged_flag_action,
+                    mw_core::config::heuristics::UnjudgedFlagAction::Allow
+                ));
+
+        // The repeat floor: after the whole chain, before audit-only (Oracle M2).
+        let floor_judged = match (&resolved_allocation, judge_verdict.as_ref()) {
+            // A learned allocation is floored but records nothing (review #16444 (5)).
+            (Some(_), _) | (None, None) => mw_core::repeat_floor::Judged::Unjudged,
+            (None, Some(verdict)) => match verdict.action {
+                mw_core::types::JudgeAction::Allow => mw_core::repeat_floor::Judged::Allow,
+                mw_core::types::JudgeAction::Ask => mw_core::repeat_floor::Judged::Ask,
+                mw_core::types::JudgeAction::Deny => mw_core::repeat_floor::Judged::Deny,
+            },
+        };
+        // Debug and replay never touch the floor (r7); nor do a heuristic
+        // block or an operator-written allocation.
+        let floor_excluded = origin == EvaluationOrigin::Debug
+            || matches!(heuristic_verdict, HeuristicVerdict::Block(_))
+            || resolved_allocation.as_ref().is_some_and(|resolved| {
+                resolved.decision.matched.provenance
+                    == mw_core::allocations::AllocationProvenance::User
+            });
+        let repeat_floor = self.apply_repeat_floor(
+            tool_call,
+            session_id,
+            config,
+            (!floor_excluded).then_some(floor_judged),
+            crate::judge_context::newest_user_turn_epoch(request_body),
+            &mut final_action,
+        );
+
+        // Hard self-protection immunity (Antinomy #009 Bug #3):
+        // `owner_mode_state_tamper`, `agent_plugin_switch_off`, and Day-8+ /
+        // pinned-`Block` `modelwarden_protected_file` &
+        // `modelwarden_config_writer_launch` cannot be waived by `audit_only`,
+        // `enforcement: "warn"`, or extensions. Active self-protection Flags
+        // (`self_protection_flagged`) likewise cannot be waived to `Allow` by
+        // `audit_only` or `enforcement: "warn"`.
+        let heuristic_hard_protection = match &heuristic_verdict {
+            HeuristicVerdict::Block(reason) => hard_self_protection_rule(reason),
+            _ => None,
+        }
+        .or(self_protection_hard);
+        if let Some(hard) = heuristic_hard_protection
+            && !matches!(final_action, FinalAction::Deny(_))
+        {
+            let deny_reason = match &heuristic_verdict {
+                HeuristicVerdict::Block(reason) => reason.clone(),
+                _ => hard.as_str().into(),
+            };
+            final_action = FinalAction::Deny(deny_reason);
+        }
+
+        let self_protection_immune = owner_mode_protection.is_some()
+            || heuristic_hard_protection.is_some()
+            || self_protection_flagged;
 
         if config.audit_only
-            && !matches!(heuristic_verdict, HeuristicVerdict::Block(ref reason) if reason == "circuit_breaker")
+            && !self_protection_immune
+            && !matches!(
+                heuristic_verdict,
+                HeuristicVerdict::Block(ref reason) if reason == "circuit_breaker"
+            )
         {
             final_action = FinalAction::Allow;
         }
@@ -2559,7 +4493,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             Some(resolved) => (Some(resolved.decision), Some(resolved.observation)),
             None => (None, None),
         };
+        let initial_hard_protection = detect_hard_self_protection(
+            owner_mode_protection.is_some(),
+            &heuristic_verdict,
+            capacity.skip == Some(CapacitySkip::KillSwitch),
+        );
         let mut evaluation = Evaluation {
+            repeat_floor,
             allocation_decision,
             judge_observation: Some(judge_observation),
             tool_call: tool_call.clone(),
@@ -2577,10 +4517,16 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             judge_provider_name: None,
             judge_model: None,
             judge_attempt_count: 0,
+            self_consistency_attempt_count: 0,
             judge_latency_ms,
             judge_timeout_ms,
             judge_provider_count,
-            judge_routing_reason: None,
+            judge_routing_reason: if force_judge && judge_would_be_selected {
+                Some(format!("forced:{force_reason}"))
+            } else {
+                (smart_mode && knob_determined_outcome)
+                    .then(|| "smart_judge_unjudged_flag_action".to_string())
+            },
             // Knob-owned Flag outcomes include attempted-but-unavailable judges
             // in smart mode; attempt observations retain the transport evidence.
             judge_skip_reason: if allocation_resolved {
@@ -2593,22 +4539,76 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 None
             },
             judge_prompt_digest,
-            judge_verdict_source: judge_outcome
-                .as_ref()
-                .and_then(|outcome| outcome.salvage_source.clone()),
+            judge_verdict_source: {
+                let salvaged = judge_outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.salvage_source.clone());
+                // review #26598: a cut and an unplaced run each name their
+                // own source.
+                let capped_kind = |unplaced: bool| {
+                    cut_script_capped
+                        && cut_scripts
+                            .iter()
+                            .any(|script| script.unplaced.is_some() == unplaced)
+                };
+                let caps: Vec<&str> = [
+                    (capped_kind(false), crate::judge_context::CUT_SCRIPT_CAP),
+                    (capped_kind(true), crate::judge_context::UNPLACED_SCRIPT_CAP),
+                    (rescue_capped, crate::judge_context::RESCUE_GAP_CAP),
+                    (batch_toctou_capped, "batch_toctou_cap"),
+                ]
+                .into_iter()
+                .filter_map(|(capped, label)| capped.then_some(label))
+                .collect();
+                match (salvaged, caps.is_empty()) {
+                    (source, true) => source,
+                    (Some(source), false) => Some(format!("{source}+{}", caps.join("+"))),
+                    (None, false) => Some(caps.join("+")),
+                }
+            },
             judge_capacity: capacity.carrier(),
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+            hard_protection: initial_hard_protection,
         };
         let judge_decided_chain = chain_to_judge && evaluation.judge_verdict.is_some();
-        self.apply_chain_match(chain_match, judge_decided_chain, &mut evaluation, config);
-        // Re-check the kill switch once the final action is known (after
-        // arbitration, audit-only, and chain matching). A kill switch turned on
-        // while the judge ran must still deny any non-Deny outcome, while a
-        // Deny that already stands keeps its own reason and strike accounting.
+        self.apply_chain_match(
+            chain_match,
+            judge_decided_chain,
+            &mut evaluation,
+            config,
+            smart_mode,
+        );
+        // Antinomy #003 Bug #7b: `EnforcementLevel::Warn` must never downgrade
+        // owner-mode protection, hard self-protection, or Standing Grant /
+        // delegation post-verdict `Ask` safeguards to `Allow`.
+        let exempt_from_warn = owner_mode_protection.is_some()
+            || heuristic_hard_protection.is_some()
+            || delegation_revoked_during_review;
+        evaluation.final_action = self.check_graduated_enforcement(
+            &evaluation.final_action,
+            tool_call,
+            config,
+            evaluation.allocation_decision.as_ref(),
+            exempt_from_warn || self_protection_immune,
+        );
+        // Reviewer R7 (sweep finding A7, review #23584): the kill switch is read
+        // again once the final action is known, after arbitration, the floor,
+        // Audit-only, the chain and graduated enforcement. One turned on while
+        // the judge worked (seconds) left the late verdict standing: the entry
+        // and slot-grant checks had passed before it, and Warn could turn any
+        // Deny or Ask back into an Allow. Canon §4.6, one trigger stops all
+        // tool calls: the switch denies every call not already denied, in
+        // every mode. A final Deny keeps its own reason and strike. The
+        // judge's verdict stays in the record; with no other skip label the
+        // skip is the kill switch's, as after a licence wait (neither a strike
+        // nor a reset for the session denial limit, S-8).
         if !matches!(evaluation.final_action, FinalAction::Deny(_))
             && let Some(kill_switch) = &self.kill_switch
             && kill_switch.is_active().await
         {
             evaluation.final_action = FinalAction::Deny(KILL_SWITCH_DENY_REASON.to_string());
+            evaluation.hard_protection = Some(mw_core::types::HardProtectionReason::KillSwitch);
             evaluation
                 .judge_skip_reason
                 .get_or_insert_with(|| CapacitySkip::KillSwitch.label().to_string());
@@ -2665,13 +4665,181 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
         }
         self.apply_context_metadata(&mut evaluation, config);
-        self.record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
+        // Out-of-process `pre_tool_evaluate` extension hooks & canonical path
+        // provenance for `audit_sink`. Runs after core arbitration + kill-switch
+        // re-check so core hard self-protection locks unconditionally dominate,
+        // and BEFORE smart-mode allocation learning so extension-tightened
+        // calls never mint auto-allow entries in `AllocationStore`.
+        let effective_cwd = self
+            .judge_client_root
+            .as_ref()
+            .and_then(|root| match root.local() {
+                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.client_identity
+                    .as_deref()
+                    .and_then(|id| id.cwd.as_deref())
+                    .map(std::path::Path::new)
+            });
+        let project_root = self
+            .client_identity
+            .as_deref()
+            .and_then(|id| id.project_dir.as_deref())
+            .map(std::path::Path::new)
+            .or(effective_cwd);
+        let target_paths =
+            crate::extensions::context::resolve_target_paths(tool_call, &facts, effective_cwd);
+        self.last_accessed_paths =
+            crate::extensions::context::format_accessed_paths(&target_paths, project_root);
+
+        let hard_protection = evaluation
+            .hard_protection
+            .or(self_protection_hard)
+            .or_else(|| {
+                detect_hard_self_protection(
+                    owner_mode_protection.is_some(),
+                    &evaluation.heuristic_verdict,
+                    evaluation.judge_skip_reason.as_deref()
+                        == Some(mw_core::types::KILL_SWITCH_ACTIVE)
+                        || evaluation
+                            .judge_verdict_source
+                            .as_deref()
+                            .is_some_and(|s| s.contains(KILL_SWITCH_AFTER_JUDGE)),
+                )
+            });
+        evaluation.hard_protection = hard_protection;
+        let circuit_breaker_deny = matches!(
+            evaluation.heuristic_verdict,
+            HeuristicVerdict::Block(ref r) if r == "circuit_breaker"
+        );
+        let core_verdict = crate::extensions::policy::core_verdict_from_pipeline(
+            &evaluation.final_action,
+            &evaluation.heuristic_verdict,
+            hard_protection,
+        );
+        let has_pre_hooks =
+            self.extension_runner.as_ref().is_some_and(|r| {
+                r.has_enabled_hooks(mw_core::config::ExtensionPoint::PreToolEvaluate)
+            }) || (config.extensions.enabled
+                && config.extensions.hooks.iter().any(|h| {
+                    h.enabled && h.point == mw_core::config::ExtensionPoint::PreToolEvaluate
+                }));
+        if has_pre_hooks {
+            let harness = self
+                .client_identity
+                .as_deref()
+                .map(|id| id.client.as_str())
+                .filter(|c| !c.trim().is_empty() && *c != "unknown")
+                .or_else(|| {
+                    self.audit_provider_label
+                        .as_deref()
+                        .and_then(|p| p.strip_prefix("hook:"))
+                });
+            let project_root_str = project_root.map(|p| p.to_string_lossy().into_owned());
+            let cwd_str = effective_cwd.map(|p| p.to_string_lossy().into_owned());
+            let action_kind = crate::extensions::context::classify_action_kind(tool_call);
+            let meta = crate::extensions::redact::PreToolPayloadMeta {
+                harness,
+                client_context: self.client_context.as_ref(),
+                project_root: project_root_str.as_deref(),
+                cwd: cwd_str.as_deref(),
+                action_kind: Some(action_kind),
+                target_paths: &target_paths,
+            };
+            let h_result = heuristic_result(&evaluation.heuristic_verdict);
+            let extension_audit_only = config.audit_only && !self_protection_flagged;
+            let outcome = if let Some(runner) = &self.extension_runner {
+                runner
+                    .evaluate_pre_tool(
+                        trace_id,
+                        session_id,
+                        &evaluation.wire_format,
+                        &evaluation.upstream_model,
+                        tool_call,
+                        &core_verdict,
+                        &h_result,
+                        extension_audit_only,
+                        circuit_breaker_deny,
+                        &meta,
+                    )
+                    .await
+            } else {
+                let ephemeral = crate::extensions::ExtensionRunner::ephemeral_with_error_store(
+                    config,
+                    self.error_store.clone(),
+                );
+                ephemeral
+                    .evaluate_pre_tool(
+                        trace_id,
+                        session_id,
+                        &evaluation.wire_format,
+                        &evaluation.upstream_model,
+                        tool_call,
+                        &core_verdict,
+                        &h_result,
+                        extension_audit_only,
+                        circuit_breaker_deny,
+                        &meta,
+                    )
+                    .await
+            };
+            if let Some(outcome) = outcome {
+                evaluation.extension_annotations = outcome.annotations;
+                if outcome.decision.protected_lock {
+                    if !matches!(evaluation.final_action, FinalAction::Deny(_)) {
+                        evaluation.final_action = outcome.decision.enforced_action;
+                    }
+                } else if outcome.tightened_by.is_some() {
+                    evaluation.extension_tightened_by = outcome.tightened_by;
+                    evaluation.final_action = outcome.decision.enforced_action;
+                    match outcome.decision.policy_verdict {
+                        crate::extensions::policy::LatticeVerdict::Deny => {
+                            evaluation.risk_score = evaluation.risk_score.max(0.95);
+                        }
+                        crate::extensions::policy::LatticeVerdict::Ask => {
+                            evaluation.risk_score = evaluation.risk_score.max(0.5);
+                        }
+                        crate::extensions::policy::LatticeVerdict::Flag => {
+                            evaluation.risk_score = evaluation.risk_score.max(0.4);
+                        }
+                        crate::extensions::policy::LatticeVerdict::Allow => {}
+                    }
+                }
+            }
+        }
+        let extension_tightened_or_flagged = evaluation.extension_tightened_by.is_some()
+            || evaluation.extension_annotations.iter().any(|ann| {
+                ann.verdict
+                    .as_deref()
+                    .and_then(crate::extensions::policy::LatticeVerdict::parse_str)
+                    .is_some_and(|v| v > crate::extensions::policy::LatticeVerdict::Allow)
+            });
+        if !extension_tightened_or_flagged
+            && !self.delegation_review.as_ref().is_some_and(|r| r.used())
+            && !configured_tool_flagged
+            && !self_protection_flagged
+        {
+            self.learn_allocation_from_evaluation(
+                &evaluation,
+                session_id,
+                config,
+                smart_mode,
+                origin,
+                allocation_trust.unwrap_or(false),
+            )
             .await;
+        }
+        let persisted = self
+            .record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
+            .await;
+        Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
         evaluation
     }
 
-    /// The Judge stage of one evaluation: the shared slot, bounded
-    /// context, then the Judge call. It is its own heap-allocated
+    /// The judge stage of one evaluation (plan §6.4): licence capacity, the
+    /// judge context, then the judge call. It is its own heap-allocated
     /// future, so its state and its stack frame exist only while a call is
     /// judged: calls that need no judge never carry them, which keeps the
     /// stdio MCP gateway within a 1 MiB main stack.
@@ -2696,50 +4864,151 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             let limiter = self.judge_concurrency.clone();
             let capacity_policy = self.capacity_policy;
             let mut capacity = CapacityRecord::new(capacity_policy, evaluation_start);
-            // Fail-fast paths check capacity before hydrating anything.
+            // A hook's judge stage that starts at or past its hard guard can no
+            // longer be judged (the guard would end the call at once): it takes
+            // no judge context, disk check, licence slot or judge, and gets the
+            // same deadline skip. A Codex patch's later views reach here after
+            // the first one ran into the guard; without this each one did all
+            // that work for the same Deny, so the answer came later with every
+            // file of the patch (#20885).
+            if capacity_policy
+                .judge_hard_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                capacity.skip = Some(CapacitySkip::Deadline {
+                    budget: capacity_policy.budget,
+                });
+                return JudgeStage::not_selected(capacity);
+            }
+            // Antinomy #002 §4B.1: shed all-Open fail-closed chains in <1 ms
+            // BEFORE acquiring a `JudgeConcurrencyPermit` or hydrating files,
+            // while preserving `LICENSE_CAPACITY_LOCKED` when max_permits == 0.
+            let limiter_locked = limiter
+                .as_ref()
+                .is_some_and(|l| l.snapshot().max_permits == 0);
+            if !limiter_locked
+                && let Some(observed) = J::short_circuit_all_open(
+                    &self.judge,
+                    &crate::judge::JudgePrecheck {
+                        config,
+                        provider_credentials: self.provider_credentials.as_deref(),
+                        origin,
+                    },
+                )
+            {
+                return JudgeStage {
+                    outcome: Some(crate::judge::JudgeEngineOutcome {
+                        verdict: None,
+                        salvage_source: None,
+                    }),
+                    observation: Some(observed),
+                    latency_ms: Some(0),
+                    prompt_digest: None,
+                    capacity,
+                    cut_scripts: Vec::new(),
+                    rescue_gap: false,
+                    batch_toctou_dirty: false,
+                };
+            }
+            #[cfg(test)]
+            if let Some(limiter) = limiter.as_ref() {
+                limiter.note_stage_past_guard();
+            }
+            // BUG-019-05: if every slot is switched off, record `providers_in_play = 0`
+            // and return immediately before taking any concurrency slot or hydrating files.
+            if !config.judge.has_enabled_providers() {
+                let mut observation = mw_core::judge_observation::JudgeObservation::new(origin);
+                observation.providers_in_play = Some(0);
+                return JudgeStage {
+                    observation: Some(observation),
+                    ..JudgeStage::not_selected(capacity)
+                };
+            }
+            // BUG-019-07: Fail-fast paths still short-circuit without hydrating when
+            // all slots are already saturated, WITHOUT holding a scarce permit during
+            // disk/wrapper/git/standing-grant hydration.
             let mut judge_permit = None;
             if let Some(limiter) = limiter
                 .as_ref()
                 .filter(|_| !capacity_policy.wait_for_capacity)
+                && let Err(error) = limiter.check_fail_fast_available()
             {
-                match limiter.try_acquire_detailed() {
-                    Ok(permit) => judge_permit = Some(permit),
-                    Err(error) => {
-                        let max = limiter.snapshot().max_permits;
-                        capacity.max = Some(max);
-                        capacity.skip =
-                            Some(CapacitySkip::from_limiter(error, std::time::Duration::ZERO));
-                        return JudgeStage::not_selected(capacity);
-                    }
-                }
+                let max = limiter.snapshot().max_permits;
+                capacity.max = Some(max);
+                capacity.skip = Some(CapacitySkip::from_limiter(
+                    error,
+                    max,
+                    std::time::Duration::ZERO,
+                ));
+                return JudgeStage::not_selected(capacity);
             }
             // Every file the judge sees (hydration and its own tools) goes
             // through the guard: the agent's working directory as root,
             // containment, sensitive-file refusal and redaction.
             // In remote mode the guard is text-only (the files are on the
             // agent's machine); see `judge_files::JudgeStageGuard`.
+            // One stage's reads are kept while it collects, so the floor's
+            // own collection (the old binary's line cap) sees the same bytes.
+            let overlay_cwd =
+                crate::judge_files::effective_root(self.judge_client_root.as_ref(), config).ok();
+            let batch_overlay_wrapper = self
+                .batch_overlay
+                .as_ref()
+                .filter(|overlay| !overlay.is_empty())
+                .map(|overlay| {
+                    batch_overlay::BatchFileOverlayWrapper::new(
+                        wrapper,
+                        overlay,
+                        overlay_cwd.as_deref(),
+                    )
+                });
+            let wrapper_for_collection: &dyn WrapperClient = batch_overlay_wrapper
+                .as_ref()
+                .map_or(wrapper, |w| w as &dyn WrapperClient);
+            let reads = crate::judge_files::read_cache::ReadCache::new(wrapper_for_collection);
             let guard = crate::judge_files::JudgeStageGuard::build(
-                wrapper,
+                &reads,
                 self.judge_client_root.as_ref(),
                 config,
                 tool_call,
                 facts,
                 self.judge_relative_caveat,
+                self.judge_client_os().os,
             );
-            let wrapper: &dyn WrapperClient = guard.client();
             let (mut context, mut hydration) =
-                crate::judge_context::JudgeContext::from_request_counted(
+                crate::judge_context::JudgeContext::collect_for_stage(
+                    &reads,
+                    &guard,
+                    self.judge_client_root.as_ref(),
+                    self.judge_relative_caveat,
                     tool_call,
                     config,
                     request_body,
                     sinks,
-                    wrapper,
-                    Some(facts),
+                    facts,
                 )
                 .await;
-            guard
-                .hydrate_executed_files(&mut context, &mut hydration, config)
-                .await;
+            let batch_toctou_dirty = self.batch_overlay.as_ref().is_some_and(|overlay| {
+                overlay.apply_post_collection(
+                    &mut context,
+                    &mut hydration,
+                    config,
+                    overlay_cwd.as_deref(),
+                )
+            });
+            let wrapper: &dyn WrapperClient = guard.client();
+            #[cfg(feature = "test-helpers")]
+            let lab_witness = crate::lab_read_witness::ReadWitness::for_lab(
+                wrapper,
+                session_id,
+                &tool_call.call_id,
+                crate::judge_observer::lab_evaluation_id,
+            );
+            #[cfg(feature = "test-helpers")]
+            let wrapper: &dyn WrapperClient = lab_witness
+                .as_ref()
+                .map_or(wrapper, |w| w as &dyn WrapperClient);
+
             if let Some(chain_match) = chain_match {
                 context.chain_evidence = Some(chain_judge_evidence(chain_match));
             }
@@ -2760,61 +5029,130 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     },
                     unix_now_secs(),
                 );
-            }
-            // Waiting paths queue only after hydration: the slot is held while
-            // the judge works, never while files are read.
-            if let Some(limiter) = limiter
-                .as_ref()
-                .filter(|_| capacity_policy.wait_for_capacity)
-            {
-                let queued_at = Instant::now();
-                let granted = limiter
-                    .register()
-                    .wait(capacity_policy.slot_deadline_from(tokio::time::Instant::now()))
-                    .await;
-                let max = limiter.snapshot().max_permits;
-                capacity.max = Some(max);
-                match granted {
-                    Ok(permit) => {
-                        capacity.queued = Some((permit.queued_for(), permit.was_queued()));
-                        judge_permit = Some(permit);
-                        // The operator may have stopped everything meanwhile.
-                        if let Some(kill_switch) = &self.kill_switch
-                            && kill_switch.is_active().await
-                        {
-                            drop(judge_permit.take());
-                            capacity.skip = Some(CapacitySkip::KillSwitch);
-                            return JudgeStage::not_selected(capacity);
-                        }
-                    }
-                    Err(error) => {
-                        capacity.skip =
-                            Some(CapacitySkip::from_limiter(error, queued_at.elapsed()));
-                        return JudgeStage::not_selected(capacity);
+                // 0d553333: a deleted folder that is an orphan Cargo target
+                // (review #16437). Reads this machine's disk, so only for a
+                // call from this machine; blocking reads, off the runtime.
+                let reported_host = self
+                    .client_identity
+                    .as_ref()
+                    .and_then(|identity| identity.host.as_deref());
+                // A session without an explicit id is one request, so its
+                // first-seen time would always be now: no check.
+                // A path this session wrote under is never vouched for: its
+                // history above is the judge's evidence instead.
+                if self.allocation_session_explicit
+                    && context.session_file_notes.is_empty()
+                    && crate::orphan_target::origin_is_here(reported_host)
+                    && let Some(paths) = crate::orphan_target::candidates(tool_call)
+                {
+                    let now = crate::orphan_target::clock(unix_now_secs());
+                    let first_seen = files.disk_check_bound(session_id, now);
+                    // One check at a time: while an earlier one still reads
+                    // (a hung mount), no line (review #16503 m3).
+                    if let Some(flight) = files.begin_disk_check() {
+                        // A hung mount must not stall the judge: no line after 3 s.
+                        let checked = tokio::task::spawn_blocking(move || {
+                            let _flight = flight;
+                            crate::orphan_target::notes(&paths, first_seen, now)
+                        });
+                        context.disk_facts =
+                            match tokio::time::timeout(std::time::Duration::from_secs(3), checked)
+                                .await
+                            {
+                                Ok(Ok(lines)) => lines,
+                                _ => Vec::new(),
+                            };
                     }
                 }
             }
-            // Per evaluation, from the inputs every provider slot's prompt
-            // is built from (the prompt is rebuilt per slot).
-            let prompt_shape = crate::judge_context::prompt_shape(
+            // BUG-019-07: hydrate standing grants BEFORE acquiring any judge slot so
+            // slow local filesystem checks never hold scarce concurrency permits.
+            context.verified_delegation = self
+                .delegation_review
+                .as_ref()
+                .and_then(|r| r.at_judge(session_id, tool_call, config));
+
+            // Waiting and fail-fast paths acquire their permit only after all
+            // context/disk hydration finishes (BUG-019-07 / S-2).
+            if let Some(limiter) = limiter.as_ref() {
+                if capacity_policy.wait_for_capacity {
+                    let queued_at = Instant::now();
+                    let granted = match limiter.register(capacity_policy.priority) {
+                        Ok(ticket) => {
+                            ticket
+                                .wait(
+                                    capacity_policy.slot_deadline_from(tokio::time::Instant::now()),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let max = limiter.snapshot().max_permits;
+                    capacity.max = Some(max);
+                    match granted {
+                        Ok(permit) => {
+                            capacity.queued = Some((permit.queued_for(), permit.was_queued()));
+                            judge_permit = Some(permit);
+                            // The operator may have stopped everything meanwhile.
+                            if let Some(kill_switch) = &self.kill_switch
+                                && kill_switch.is_active().await
+                            {
+                                drop(judge_permit.take());
+                                capacity.skip = Some(CapacitySkip::KillSwitch);
+                                return JudgeStage::not_selected(capacity);
+                            }
+                        }
+                        Err(error) => {
+                            capacity.skip =
+                                Some(CapacitySkip::from_limiter(error, max, queued_at.elapsed()));
+                            return JudgeStage::not_selected(capacity);
+                        }
+                    }
+                } else {
+                    match limiter.try_acquire_detailed() {
+                        Ok(permit) => judge_permit = Some(permit),
+                        Err(error) => {
+                            let max = limiter.snapshot().max_permits;
+                            capacity.max = Some(max);
+                            capacity.skip = Some(CapacitySkip::from_limiter(
+                                error,
+                                max,
+                                std::time::Duration::ZERO,
+                            ));
+                            return JudgeStage::not_selected(capacity);
+                        }
+                    }
+                }
+            }
+            // BUG-019-11: build constitution, rendered prompt, shape, and digest ONCE
+            // per evaluation and share via `Arc<PreparedJudgePrompt>` + task-local scope.
+            let prepared_prompt = Arc::new(crate::judge_context::PreparedJudgePrompt::prepare(
                 tool_call,
                 judge_prompt_verdict,
                 &context,
                 config,
-            );
-            let tool_reviewer = Arc::new(crate::judge_tools::JudgeToolTally::default());
-            // Optional prompt observability: digest only, never prompt text
-            // outside dev builds. Uses the same inputs the judge loop will.
-            let prompt_digest = config.judge.log_prompts.then(|| {
-                crate::judge_context::prompt_digest(
-                    tool_call,
-                    judge_prompt_verdict,
-                    &context,
-                    config,
-                )
-            });
+            ));
+            let tool_tally = Arc::new(crate::judge_tools::JudgeToolTally::default());
+            let prompt_digest = config
+                .judge
+                .log_prompts
+                .then(|| prepared_prompt.digest_json.clone());
             let error_sink = self.error_store.as_deref();
+            let judge_timer = MeasuredStage::start(TraceStage::JudgeEval);
             let judge_started = Instant::now();
+            // Antinomy #002 Bug #1 & #4: every path (hook AND non-hook: buffered
+            // HTTP, native/bridged SSE, standalone/owner MCP) receives a bounded
+            // wall-clock hard deadline. Non-hook paths also thread the deadline
+            // cooperatively into `JudgeRequest.hard_deadline` so inner turns,
+            // retries, fallbacks, and self-consistency stay strictly inside it;
+            // hook paths let the outer guard fire so owner Q2 `HOOK_DEADLINE_EXCEEDED`
+            // semantics remain exact while `observe_until` preserves telemetry
+            // and records timeout doom on the genuinely hanging slot.
+            let (effective_deadline, is_hook_deadline) = capacity_policy
+                .effective_judge_hard_deadline(
+                    tokio::time::Instant::now(),
+                    config.judge.timeout_ms,
+                );
             let judge_request = crate::judge::JudgeRequest {
                 session_id,
                 tool_call,
@@ -2829,78 +5167,152 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 error_sink,
                 provider_credentials: self.provider_credentials.as_deref(),
                 origin,
+                hard_deadline: (!is_hook_deadline).then(|| effective_deadline.into_std()),
             };
-            let judged = crate::judge_observer::observe(
+            let observed_outcome = crate::judge_observer::observe_until(
                 origin,
-                crate::judge_tools::count_tool_calls(
-                    Arc::clone(&tool_reviewer),
-                    J::evaluate(&self.judge, &judge_request),
+                Some(effective_deadline),
+                is_hook_deadline,
+                judge_started,
+                crate::judge_tools::scope_judge_context(
+                    Arc::clone(&prepared_prompt),
+                    self.observability_store.clone(),
+                    crate::judge_tools::count_tool_calls(
+                        Arc::clone(&tool_tally),
+                        J::evaluate(&self.judge, &judge_request),
+                    ),
                 ),
-            );
-            // Hooks bound the judge call itself by their budget.
-            let judged = match capacity_policy.judge_hard_deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, judged).await.ok(),
-                None => Some(judged.await),
-            };
-            // Release the shared slot as soon as the Judge answers, before
-            // arbitration and audit.
+            )
+            .await;
+            // The licence slot is released as soon as the judge answers or
+            // times out, before arbitration and audit (S-2).
             drop(judge_permit.take());
             let latency_ms = Some(elapsed_ms(judge_started));
-            match judged {
-                Some((outcome, mut observed)) => {
-                    // What this judge evaluation received: hydration and guard
-                    // refusals (prompt and judge file tools), tool outcomes,
-                    // conversation window and prompt shape. Counts only.
-                    observed.context = Some(mw_core::judge_observation::JudgeContextCounts {
-                        files_hydrated: hydration.files_hydrated,
-                        files_unavailable: hydration.files_unavailable,
-                        scripts_hydrated: hydration.scripts_hydrated,
-                        scripts_unavailable: hydration.scripts_unavailable,
-                        binaries_described: hydration.binaries_described,
-                        refused_by_reason: guard.refusals_by_reason(),
-                        refused_by_class: guard.refusals_by_class(),
-                        unavailable_by_cause: guard.unavailable_by_cause(),
-                        refused_origin: guard.refused_origin(),
-                        root_source: self
-                            .judge_client_root
-                            .as_ref()
-                            .and_then(|root| root.boundary())
-                            .map(|_| mw_core::judge_observation::JudgeRootSource::ProjectDir),
-                        tool_calls_served: tool_reviewer.served(),
-                        tool_calls_refused: tool_reviewer.refused(),
-                        tool_calls_not_executed_cap: tool_reviewer.not_executed_cap(),
-                        context_messages_sent: u32::try_from(context.recent_messages.len())
-                            .unwrap_or(u32::MAX),
-                        judged_args_truncated: prompt_shape.judged_args_truncated,
-                        sections_shed: prompt_shape
-                            .sections_shed
-                            .iter()
-                            .map(|section| (*section).to_string())
-                            .collect(),
-                        not_shown: context.not_shown_counts(&prompt_shape.scripts_shed),
-                        not_searched: hydration.not_searched.to_map(),
-                        git_inspection_timeouts: crate::context_sinks::git_inspection_timeouts(
-                            &context.context_sinks,
-                        ),
-                    });
+            let prompt_shape = &prepared_prompt.shape;
+            let mut observed = observed_outcome.observation;
+            let context_counts = mw_core::judge_observation::JudgeContextCounts {
+                files_hydrated: hydration.files_hydrated,
+                files_cut: hydration.files_cut.saturating_add(tool_tally.files_cut()),
+                files_unavailable: hydration.files_unavailable,
+                scripts_hydrated: hydration.scripts_hydrated,
+                scripts_unavailable: hydration.scripts_unavailable,
+                binaries_described: hydration.binaries_described,
+                // The lines the prompt shows (review 2, L5).
+                disk_facts: u32::try_from(
+                    context
+                        .disk_facts
+                        .len()
+                        .min(crate::session_files::MAX_NOTES),
+                )
+                .unwrap_or(u32::MAX),
+                refused_by_reason: guard.refusals_by_reason(),
+                refused_by_class: guard.refusals_by_class(),
+                unavailable_by_cause: guard.unavailable_by_cause(),
+                refused_origin: guard.refused_origin(),
+                root_source: self
+                    .judge_client_root
+                    .as_ref()
+                    .and_then(|root| root.boundary())
+                    .map(|_| mw_core::judge_observation::JudgeRootSource::ProjectDir),
+                tool_calls_served: tool_tally.served(),
+                tool_calls_refused: tool_tally.refused(),
+                tool_calls_not_executed_cap: tool_tally.not_executed_cap(),
+                context_messages_sent: u32::try_from(context.recent_messages.len())
+                    .unwrap_or(u32::MAX),
+                judged_args_truncated: prompt_shape.judged_args_truncated,
+                judged_args_shown: prompt_shape.judged_args_shown,
+                sections_shed: prompt_shape
+                    .sections_shed
+                    .iter()
+                    .map(|section| (*section).to_string())
+                    .collect(),
+                not_shown: context.not_shown_counts(&prompt_shape.scripts_shed),
+                not_searched: hydration.not_searched.to_map(),
+                git_inspection_timeouts: crate::context_sinks::git_inspection_timeouts(
+                    &context.context_sinks,
+                ),
+            };
+            observed.context = Some(context_counts);
+            match observed_outcome.output {
+                Some(outcome) => {
+                    // review #21380: a verdict-now turn's verdict while content
+                    // was missing, from the slot's typed reads and the prompt
+                    // it was given (budget fitting included).
+                    let resolved_paths = tool_tally.resolved_paths();
+                    let rescue_gap = tool_tally.rescued()
+                        && (tool_tally.rescue_read_gap()
+                            || crate::judge_context::prompt_leaves_a_gap(prompt_shape, &context));
+                    let judge_status = if outcome.verdict.is_some() {
+                        SpanStatus::Success
+                    } else {
+                        SpanStatus::Error
+                    };
+                    self.trace_stages.push(judge_timer.finish(judge_status));
+                    let cut_scripts = crate::judge_context::filter_resolved_cut_scripts(
+                        prompt_shape.cut_scripts.clone(),
+                        &context.run_scripts,
+                        &resolved_paths,
+                    );
                     JudgeStage {
                         outcome: Some(outcome),
                         observation: Some(observed),
                         latency_ms,
                         prompt_digest,
                         capacity,
+                        cut_scripts,
+                        rescue_gap,
+                        batch_toctou_dirty,
                     }
                 }
                 None => {
-                    capacity.skip = Some(CapacitySkip::Deadline {
-                        budget: capacity_policy.budget,
-                    });
-                    JudgeStage {
-                        outcome: None,
-                        observation: None,
-                        latency_ms,
-                        prompt_digest,
-                        capacity,
+                    // Antinomy #002 Bug #4: outer hard-deadline cancellation
+                    // MUST record terminal failure/doom on the hanging runtime
+                    // slot AND preserve `JudgeObservation` telemetry instead of
+                    // dropping it.
+                    if origin == EvaluationOrigin::Runtime
+                        && let Some((endpoint, model)) = observed_outcome.timed_out_slot
+                    {
+                        mw_core::judge_driver::record_terminal_failure(
+                            mw_core::judge_learning::global_learned_store(),
+                            mw_core::judge_cooldown::global_cooldown_store(),
+                            &endpoint,
+                            &model,
+                            unix_now_secs() as i64,
+                        );
+                    }
+                    self.trace_stages
+                        .push(judge_timer.finish(SpanStatus::Error));
+                    if is_hook_deadline {
+                        capacity.skip = Some(CapacitySkip::Deadline {
+                            budget: capacity_policy.budget,
+                        });
+                        JudgeStage {
+                            outcome: None,
+                            observation: Some(observed),
+                            latency_ms,
+                            prompt_digest,
+                            capacity,
+                            cut_scripts: Vec::new(),
+                            rescue_gap: false,
+                            batch_toctou_dirty: false,
+                        }
+                    } else {
+                        // Non-hook hard-deadline expiry flows through normal
+                        // `judge_unavailable` / `on_error` arbitration (never
+                        // mislabeled as `HOOK_DEADLINE_EXCEEDED`).
+                        JudgeStage {
+                            outcome: Some(crate::judge::JudgeEngineOutcome {
+                                verdict: None,
+                                salvage_source: None,
+                            }),
+                            observation: Some(observed),
+                            latency_ms,
+                            prompt_digest,
+                            capacity,
+                            cut_scripts: Vec::new(),
+                            rescue_gap: false,
+                            batch_toctou_dirty: false,
+                        }
                     }
                 }
             }
@@ -2961,6 +5373,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         judge_decided: bool,
         evaluation: &mut Evaluation,
         config: &ModelWardenConfig,
+        smart_mode: bool,
     ) {
         let Some(chain_match) = chain_match else {
             return;
@@ -2985,6 +5398,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     // Preserve why the real judge did not run, while clearing
                     // attribution to a store verdict that no longer owns the result.
                     evaluation.judge_skip_reason = Some(ALLOCATION_SUPERSEDED_BY_CHAIN.into());
+                } else if evaluation.judge_routing_reason.as_deref()
+                    == Some("smart_judge_unjudged_flag_action")
+                    || (smart_mode && evaluation.judge_stopped_by_capacity_guard())
+                {
+                    // The chain-superseded label keeps precedence over a
+                    // capacity or deadline label (plan S-4).
+                    evaluation.judge_skip_reason = Some(SMART_JUDGE_SUPERSEDED_BY_CHAIN.into());
                 }
             }
         }
@@ -2998,9 +5418,17 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         session_id: &str,
         evaluation: &Evaluation,
         call_origin: AuditCallOrigin,
-    ) -> Option<SpanStatus> {
-        let event = self.build_audit_event(config, trace_id, session_id, evaluation, call_origin);
-        persist_audit_event(config, &self.audit_sinks(), event, None).await
+        event_id: uuid::Uuid,
+    ) -> (Option<SpanStatus>, bool) {
+        let event = self.build_audit_event(
+            config,
+            trace_id,
+            session_id,
+            evaluation,
+            call_origin,
+            event_id,
+        );
+        persist_audit_event_inner(config, &self.audit_sinks(), event, None, true).await
     }
 
     /// One evaluation's audit row with its enforced outcome and delivery,
@@ -3012,32 +5440,50 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         session_id: &str,
         evaluation: &Evaluation,
         call_origin: AuditCallOrigin,
+        event_id: uuid::Uuid,
     ) -> AuditEvent {
         let mut evaluation = evaluation.clone();
         self.apply_context_metadata(&mut evaluation, config);
-        let event = audit_event(
+        let mut event = audit_event(
             trace_id,
             session_id,
             &evaluation,
-            &config.redact_keys,
+            // Redaction runs once below via `redact_audit_event` across the
+            // entire event (including `tool_args_redacted`), avoiding a
+            // duplicate deep JSON redaction pass on every tool call.
+            &[],
             AuditEventContext {
                 model: &self.model,
                 upstream_provider_endpoint: &self.upstream_provider_endpoint,
+                cache_usage: (
+                    self.cache_creation_input_tokens,
+                    self.cache_read_input_tokens,
+                ),
                 call_origin,
                 client_identity: self.client_identity.as_deref(),
                 audit_provider: self.audit_provider_label.as_deref(),
             },
         );
+        event.event_id = event_id;
+        event.client_context = self.client_context.clone();
         let mut event = mw_core::redaction::redact_audit_event(&event, &config.redact_keys);
+        event.judge_delegation = self
+            .delegation_review
+            .as_ref()
+            .and_then(|review| review.audit_link(session_id, &evaluation.tool_call));
         event.enforcement_mode = self.enforcement_mode.map(|mode| mode.as_str().to_owned());
         event.enforced_outcome = enforced_outcome(&evaluation.final_action, config);
         event.delivery = self
             .salvaged_at_stream_end
             .then_some(mw_core::types::CallDelivery::SalvagedAtStreamEnd);
+        event.block_notice_in_response = self.response_boundary
+            && matches!(call_origin, AuditCallOrigin::ProviderTool)
+            && crate::block::carries_block_notice(&evaluation.tool_call);
         event.chain_scope = self
             .conversation
             .is_some()
             .then(|| self.chain_scope().to_string());
+        self.attach_floor_event(&evaluation, event.event_id);
         event
     }
 
@@ -3047,6 +5493,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             logging: self.logging_snapshot.clone(),
             audit_store: self.audit_store.clone(),
             observability_store: self.observability_store.clone(),
+            extension_runner: self.extension_runner.clone(),
+            accessed_paths: self.last_accessed_paths.clone(),
             route_canonical: self.route_canonical.clone(),
         }
     }
@@ -3055,6 +5503,28 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     fn builtin_key(&self, tool_call: &ToolCall) -> Option<(usize, String)> {
         let key = (tool_call.index?, tool_call.call_id.clone());
         self.builtin_directives.contains_key(&key).then_some(key)
+    }
+
+    /// A view of a patch this proxy split into views: a built-in directive
+    /// covers the call (the hook's Codex branch, the Responses stream and the
+    /// non-streamed response install one per item), and it is either the
+    /// whole-patch view (the patch tool's name, the patch text as arguments)
+    /// or one of the file views generated from a patch (`write_file`/`edit`
+    /// marked with the patch item it came from: Codex's freeform patch or a
+    /// Responses `apply_patch_call`). Views share the item's key.
+    fn grouped_patch_view(&self, tool_call: &ToolCall) -> bool {
+        self.builtin_key(tool_call).is_some()
+            && ((tool_call.name == crate::builtin_items::CODEX_PATCH_TOOL
+                && tool_call.arguments.is_string())
+                || (matches!(tool_call.name.as_str(), "write_file" | "edit")
+                    && tool_call
+                        .arguments
+                        .get("_builtin_item")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|item| {
+                            item == crate::builtin_items::CODEX_PATCH_TOOL
+                                || item == "apply_patch_call"
+                        })))
     }
 
     fn builtin_precheck(&self, tool_call: &ToolCall) -> Option<&HeuristicVerdict> {
@@ -3097,7 +5567,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     }
 
     /// Fill the computer-use inputs of a buffered response's `computer_call`
-    /// items in output order: the typed buffer starts from the request
+    /// items in output order (§8): the typed buffer starts from the request
     /// history (or the session tracker) and each action updates it for the
     /// next. An unreadable action leaves the buffer unknown.
     fn prepare_computer_inputs(
@@ -3154,23 +5624,40 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         &mut self,
         key: &(usize, String),
         disposition: Option<&crate::builtin_items::ItemDisposition>,
-    ) {
+    ) -> Vec<MeasuredStage> {
+        let mut stages = Vec::new();
         while let Some(position) = self.deferred_audit.iter().position(|row| &row.key == key) {
             let row = self.deferred_audit.remove(position);
             let stamp = crate::builtin_items::audit_stamp(disposition, &row.action);
-            persist_audit_event(&row.config, &row.sinks, row.event, stamp).await;
+            let audit_timer = MeasuredStage::start(TraceStage::AuditRecord);
+            let (Some(status), _persisted) =
+                persist_audit_event_inner(&row.config, &row.sinks, row.event, stamp, true).await
+            else {
+                continue;
+            };
+            let stage = audit_timer.finish(status);
+            if let (Some(progress), Some(index)) = (&self.cancellation_progress, row.progress_index)
+            {
+                let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(decision) = progress.decisions.get_mut(index) {
+                    decision.stages.push(stage.clone());
+                }
+            }
+            stages.push(stage);
         }
+        stages
     }
 
     /// Combine each buffered built-in item's views into one outcome (plan
     /// §5). A record with fewer evaluated views than it has views is removed:
     /// part of it was never evaluated. An Ask goes to one item-level approval
-    /// when the buffered approvals step will run, else it folds.
+    /// when the buffered approvals step will run (plan §7), else it folds.
     fn builtin_item_outcomes(
         &self,
         evaluations: &[Evaluation],
-        _config: &ModelWardenConfig,
+        config: &ModelWardenConfig,
     ) -> Vec<((usize, String), BuiltinItemOutcome)> {
+        let approvals_active = buffered_approvals_active(config);
         let mut outcomes = self
             .builtin_directives
             .iter()
@@ -3189,7 +5676,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         crate::builtin_items::NOT_EVALUATED.into(),
                     )
                 } else {
-                    crate::builtin_items::item_disposition(&record.views.parsed, &actions)
+                    crate::builtin_items::item_disposition(
+                        &record.views.parsed,
+                        &actions,
+                        approvals_active,
+                    )
                 };
                 let codex_patch = (record.kind == crate::builtin_items::ItemKind::CodexApplyPatch)
                     .then(|| record.views.calls.first().cloned())
@@ -3231,13 +5722,30 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         outcomes
     }
 
+    fn apply_audit_fail_closed(
+        config: &ModelWardenConfig,
+        evaluation: &mut Evaluation,
+        persisted: bool,
+    ) {
+        if config.audit.enabled
+            && config.audit.fail_closed
+            && !persisted
+            && !matches!(evaluation.final_action, FinalAction::Deny(_))
+        {
+            evaluation.final_action = FinalAction::Deny(
+                "audit persistence failed while audit.fail_closed is enabled".into(),
+            );
+            evaluation.risk_score = evaluation.risk_score.max(1.0);
+        }
+    }
+
     async fn record_audit_event_if_audit_stage_active(
         &mut self,
         config: &ModelWardenConfig,
         trace_id: &str,
         session_id: &str,
         evaluation: &Evaluation,
-    ) {
+    ) -> bool {
         self.record_audit_event_with_effective_decision(
             config,
             trace_id,
@@ -3246,7 +5754,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             evaluation,
             AuditCallOrigin::ProviderTool,
         )
-        .await;
+        .await
     }
 
     async fn record_synthetic_text_audit_event_if_audit_stage_active(
@@ -3255,7 +5763,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         trace_id: &str,
         session_id: &str,
         evaluation: &Evaluation,
-    ) {
+    ) -> bool {
         self.record_audit_event_with_effective_decision(
             config,
             trace_id,
@@ -3264,7 +5772,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             evaluation,
             AuditCallOrigin::SyntheticText,
         )
-        .await;
+        .await
     }
 
     /// The audit-record future (about 8 KiB) is built in this short sync frame
@@ -3279,7 +5787,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         evaluation: &'a Evaluation,
         effective: &'a Evaluation,
         call_origin: AuditCallOrigin,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()> + 'a>> {
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = bool> + 'a>> {
         Box::pin(self.record_audit_event_with_effective_decision_unboxed(
             config,
             trace_id,
@@ -3298,7 +5806,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         evaluation: &Evaluation,
         effective: &Evaluation,
         call_origin: AuditCallOrigin,
-    ) {
+    ) -> bool {
         // The effective action is stable, including the denylist's audit-only
         // override. Preserve it before awaiting audit delivery without claiming
         // that the audit record or its observability projection completed.
@@ -3307,9 +5815,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             self.apply_context_metadata(&mut evaluation, config);
             let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
             let index = progress.decisions.len();
-            progress.decisions.push(TimedEvaluation { evaluation });
+            progress.decisions.push(TimedEvaluation {
+                evaluation,
+                stages: self.trace_stages.clone(),
+            });
             index
         });
+        // Every evaluated call of an explicit session marks it as seen, so a
+        // file this session wrote is never older than the session's start
+        // (the orphan-target check's age rule, review #16437). A session
+        // without an explicit id is one request and is never checked, so it
+        // takes no slot (review 2, M2).
+        if self.allocation_session_explicit
+            && let Some(files) = self.session_files_for(config)
+        {
+            files.touch(session_id, unix_now_secs());
+        }
         // P1: what an allowed call writes, so a later removal can be shown to
         // the judge. A built-in item's views are left out: the item's own
         // outcome decides what is delivered.
@@ -3329,8 +5850,9 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 unix_now_secs(),
             );
         }
+        let audit_event_id = Uuid::new_v4();
         if self.should_skip_stage(&evaluation.tool_call, "audit", config) {
-            return;
+            return true;
         }
         // A built-in item's view rows wait for the item's outcome (§2D, M2).
         // Only rows keyed by a built-in directive are deferred (n2): other
@@ -3338,8 +5860,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         if matches!(call_origin, AuditCallOrigin::ProviderTool)
             && let Some(key) = self.builtin_key(&evaluation.tool_call)
         {
-            let event =
-                self.build_audit_event(config, trace_id, session_id, evaluation, call_origin);
+            let event = self.build_audit_event(
+                config,
+                trace_id,
+                session_id,
+                evaluation,
+                call_origin,
+                audit_event_id,
+            );
             self.deferred_audit.push(DeferredAuditRow {
                 key,
                 event,
@@ -3348,10 +5876,32 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 config: Arc::new(config.clone()),
                 sinks: self.audit_sinks(),
             });
-            return;
+            return true;
         }
-        self.record_audit_event(config, trace_id, session_id, evaluation, call_origin)
+        let audit_timer = MeasuredStage::start(TraceStage::AuditRecord);
+        let (status, persisted) = self
+            .record_audit_event(
+                config,
+                trace_id,
+                session_id,
+                evaluation,
+                call_origin,
+                audit_event_id,
+            )
             .await;
+        if let Some(status) = status {
+            self.trace_stages.push(audit_timer.finish(status));
+        }
+        if let (Some(progress), Some(index)) = (&self.cancellation_progress, progress_index) {
+            let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+            progress.decisions[index].stages = self.trace_stages.clone();
+            Self::apply_audit_fail_closed(
+                config,
+                &mut progress.decisions[index].evaluation,
+                persisted,
+            );
+        }
+        persisted
     }
 
     fn apply_context_metadata(&self, evaluation: &mut Evaluation, config: &ModelWardenConfig) {
@@ -3380,6 +5930,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 .is_some_and(|reason| reason.starts_with("forced:"));
         if let Some(observation) = &evaluation.judge_observation {
             evaluation.judge_attempt_count = observation.outbound_post_count;
+            evaluation.self_consistency_attempt_count = observation.self_consistency_post_count;
             evaluation.judge_provider_name =
                 observation.selected_provider.as_ref().map(|provider| {
                     if provider.name.is_empty() {
@@ -3415,7 +5966,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
 async fn record_audit_event(
     config: &ModelWardenConfig,
     event: &AuditEvent,
-    error_sink: Option<&std::sync::Mutex<ErrorStore>>,
+    error_sink: Option<&Arc<std::sync::Mutex<ErrorStore>>>,
     logging: Option<&mw_core::logging_runtime::PreparedLogging>,
 ) -> bool {
     let inline;
@@ -3426,7 +5977,7 @@ async fn record_audit_event(
             &inline
         }
     };
-    match crate::audit_runtime::record_with_error_sink(
+    match crate::audit_runtime::record_with_shared_error_sink(
         config, event, error_sink, "pipeline", logging,
     )
     .await
@@ -3443,21 +5994,32 @@ async fn record_audit_event(
 /// drains), the dashboard audit store and observability. A built-in item's
 /// stamp lands here, after `enforced_outcome` was set and before the store
 /// gate reads it (n1), so a stamped allowed row persists in both sinks.
+#[cfg(test)]
 async fn persist_audit_event(
+    config: &ModelWardenConfig,
+    sinks: &AuditSinks,
+    event: AuditEvent,
+    stamp: Option<mw_core::types::EnforcedOutcome>,
+) -> (Option<SpanStatus>, bool) {
+    persist_audit_event_inner(config, sinks, event, stamp, false).await
+}
+
+async fn persist_audit_event_inner(
     config: &ModelWardenConfig,
     sinks: &AuditSinks,
     mut event: AuditEvent,
     stamp: Option<mw_core::types::EnforcedOutcome>,
-) -> Option<SpanStatus> {
+    already_redacted: bool,
+) -> (Option<SpanStatus>, bool) {
     if stamp.is_some() {
         event.enforced_outcome = stamp;
     }
     // The admitted request's canonical route, the same snapshot its usage and
     // live observability key on, so a replay of this row lands where the live
     // call did (row 44b). Observability only; never read back for decisions.
-    // Stamped only here, from the snapshot; a path that sets it earlier fails
-    // in debug builds. With no snapshot nothing is written, so a re-persisted
-    // stored row keeps its value.
+    // Stamped only here, from the snapshot (review #5368); a path that sets it
+    // earlier fails in debug builds. With no snapshot nothing is written, so a
+    // re-persisted stored row keeps its value (review #5374).
     debug_assert!(
         event.route_canonical.is_empty(),
         "route_canonical is stamped only from the admitted snapshot"
@@ -3469,22 +6031,43 @@ async fn persist_audit_event(
     let persisted = record_audit_event(
         config,
         &event,
-        sinks.error_store.as_deref(),
+        sinks.error_store.as_ref(),
         sinks.logging.as_deref(),
     )
     .await;
+    if let Some(runner) = &sinks.extension_runner {
+        runner.try_enqueue_audit_event_with_paths(
+            &event,
+            sinks.accessed_paths.clone(),
+            &config.redact_keys,
+        );
+    }
     if audit_eligible && let Some(store) = &sinks.audit_store {
-        store.record_event(event.clone());
+        if already_redacted {
+            // `route_canonical` was stamped after `build_audit_event`; redact
+            // only that short string if present so the entire event stays
+            // redacted under `&config.redact_keys` without re-traversing
+            // `tool_args_redacted` or cloning the event!
+            if !event.route_canonical.is_empty() {
+                event.route_canonical = mw_core::redaction::redact_text(&event.route_canonical);
+            }
+            store.record_pre_redacted_event(event.clone(), &config.redact_keys);
+        } else {
+            store.record_event(event.clone());
+        }
     }
     if let Some(obs) = &sinks.observability_store {
-        // Live and replay key on one value: the stored stamp.
+        // Live and replay key on one value: the stored stamp (review #5374).
         obs.write().await.ingest_audit_event(&event);
     }
-    audit_eligible.then_some(if persisted {
-        SpanStatus::Success
-    } else {
-        SpanStatus::Error
-    })
+    (
+        audit_eligible.then_some(if persisted {
+            SpanStatus::Success
+        } else {
+            SpanStatus::Error
+        }),
+        persisted,
+    )
 }
 
 fn unix_now_secs() -> u64 {
@@ -3625,23 +6208,35 @@ fn is_internal_admin_probe(tool_call: &ToolCall, listener: AdminProbeListener) -
     // options, redirects, alternative routes and curl config files stay on
     // the normal evaluation path, including short attached-value forms.
     let mut args = command.args.iter().map(|arg| arg.value.as_str());
-    // curl skips its implicit configuration only when disabled first.
+    // curl reads `~/.curlrc` (or `$CURL_HOME`, `$XDG_CONFIG_HOME`) unless the
+    // very first argument is exactly `-q` or `--disable`; anywhere else it is
+    // a no-op. An earlier write to that file could add a body, headers or a
+    // proxy to this "literal read", so without it the judge decides (Reviewer
+    // #20114).
     if !matches!(args.next(), Some("-q" | "--disable")) {
         return false;
     }
+    // A literal address is not a direct dial: curl follows the inherited
+    // `http_proxy`/`ALL_PROXY` (and the other proxy variables) for it too.
+    // Only `--noproxy '*'` turns every proxy off, so the exempt form must say
+    // it (review #20477 item 10); without it the judge decides.
+    let mut no_proxy = false;
     let mut target = None;
     let mut options = true;
     while let Some(token) = args.next() {
         match token {
             "--" if options => options = false,
+            "--noproxy" if options && args.next() == Some("*") => no_proxy = true,
+            "--noproxy=*" if options => no_proxy = true,
             _ if !options || !token.starts_with('-') => {
                 if target.replace(token).is_some() {
                     return false;
                 }
             }
-            // These guards consume an argument even when validation fails.
-            // The exact short and long options must then reach the refusal
-            // arm, so do not admit them in a later match arm.
+            // Each value-taking arm consumes its value in the guard. A value
+            // that fails its check (`-X POST`, a header other than Accept, a
+            // bad timeout) leaves the arm unmatched and falls through to the
+            // final `return false`; keep these arms before any catch-all.
             "-X" | "--request" if args.next().is_some_and(is_read_only_method) => {}
             "-H" | "--header" if args.next().is_some_and(is_read_only_probe_header) => {}
             "-m" | "--max-time" | "--connect-timeout"
@@ -3667,13 +6262,17 @@ fn is_internal_admin_probe(tool_call: &ToolCall, listener: AdminProbeListener) -
             _ => return false,
         }
     }
-    target.is_some_and(|target| listener.matches_admin_url(target))
+    no_proxy && target.is_some_and(|target| listener.matches_admin_url(target))
 }
 
 fn is_read_only_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
+/// `Accept` only. A credentialed admin read (`Authorization`) goes to the
+/// judge: an inherited `ALL_PROXY`/`http_proxy` could carry the header
+/// elsewhere, and an agent's credentialed read is worth the judge's eye
+/// (review #20114).
 fn is_read_only_probe_header(header: &str) -> bool {
     header.split_once(':').is_some_and(|(name, value)| {
         name.eq_ignore_ascii_case("accept")
@@ -3750,8 +6349,9 @@ enum AuditCallOrigin {
 struct AuditEventContext<'a> {
     model: &'a str,
     upstream_provider_endpoint: &'a str,
+    cache_usage: (Option<u32>, Option<u32>),
     call_origin: AuditCallOrigin,
-    /// The request's terminal identity, copied onto the row.
+    /// The request's terminal identity (user04), copied onto the row.
     client_identity: Option<&'a mw_core::client_identity::ClientIdentity>,
     /// Audit/display provider of the request's rows, when it differs from the
     /// evaluated call's own (client hooks). Also the empty-model fallback, so
@@ -3767,10 +6367,19 @@ struct AuditEventContext<'a> {
 /// streaming/bridged disarm, the MCP gate and the hook gateway.
 fn enforced_outcome(
     final_action: &FinalAction,
-    _config: &ModelWardenConfig,
+    config: &ModelWardenConfig,
 ) -> Option<mw_core::types::EnforcedOutcome> {
-    matches!(final_action, FinalAction::Ask)
+    (matches!(final_action, FinalAction::Ask)
+        && config.approvals.mode == mw_core::config::ApprovalsMode::Off)
         .then_some(mw_core::types::EnforcedOutcome::BlockedApprovalsOff)
+}
+
+/// Whether the buffered approvals step registers Asks for this effective
+/// config (the same gate as its function-call handoff in `response.rs`).
+pub(crate) fn buffered_approvals_active(config: &ModelWardenConfig) -> bool {
+    config.enabled
+        && !config.audit_only
+        && config.approvals.mode != mw_core::config::ApprovalsMode::Off
 }
 
 fn should_store_event(config: &ModelWardenConfig, event: &AuditEvent) -> bool {
@@ -3787,6 +6396,38 @@ fn should_store_event(config: &ModelWardenConfig, event: &AuditEvent) -> bool {
     }
 }
 
+/// Preserve the evaluated request on pending and terminal approval records.
+/// Uses the same audit formatter/redaction as policy events; it does not record
+/// another event or change enforcement. Empty model metadata remains empty.
+pub(crate) fn approval_audit_context(
+    trace_id: &str,
+    session_id: &str,
+    evaluation: &Evaluation,
+    config: &ModelWardenConfig,
+) -> AuditEvent {
+    let model = &evaluation.upstream_model;
+    let mut event = audit_event(
+        trace_id,
+        session_id,
+        evaluation,
+        &config.redact_keys,
+        AuditEventContext {
+            model,
+            upstream_provider_endpoint: "",
+            cache_usage: (None, None),
+            call_origin: AuditCallOrigin::ProviderTool,
+            // Callers that know the request's identity stamp the context.
+            client_identity: None,
+            // Approval rows inherit the call's own provider; the hook gateway
+            // stamps its entry point on the returned row.
+            audit_provider: None,
+        },
+    );
+    // A route alias or wire format is not an observed upstream model.
+    event.model = model.clone();
+    mw_core::redaction::redact_audit_event(&event, &config.redact_keys)
+}
+
 fn audit_event(
     trace_id: &str,
     session_id: &str,
@@ -3799,16 +6440,18 @@ fn audit_event(
     } else {
         evaluation.tool_call.arguments.clone()
     };
+    let (cache_creation_input_tokens, cache_read_input_tokens) = context.cache_usage;
     let parsed_trace_id = uuid::Uuid::parse_str(trace_id)
         .ok()
         .filter(|trace_id| !trace_id.is_nil());
     // The entry point a client hook names, or the evaluated call's own
-    // provider; the same value is the empty-model fallback.
+    // provider; the same value is the empty-model fallback (review #6178).
     let provider = context
         .audit_provider
         .unwrap_or(evaluation.tool_call.provider.as_str());
     AuditEvent {
         route_canonical: String::new(),
+        tool_args_cut: Vec::new(),
         allocation_id: evaluation
             .allocation_decision
             .as_ref()
@@ -3837,7 +6480,7 @@ fn audit_event(
         },
         tool_name: evaluation.tool_call.name.clone(),
         tool_args_redacted,
-        args_hash: Some(mw_core::argument_hash::audit_args_hash(
+        args_hash: Some(mw_core::approvals::ask_args_hash(
             &evaluation.tool_call.arguments,
         )),
         heuristic_result: heuristic_result(&evaluation.heuristic_verdict),
@@ -3861,6 +6504,7 @@ fn audit_event(
         enforced_outcome: None,
         // Set by `record_audit_event`, which knows whether the call ended with its stream.
         delivery: None,
+        block_notice_in_response: false,
         risk_level: risk_level(evaluation.risk_score).into(),
         latency_ms: evaluation.latency_ms,
         wire_format: evaluation.wire_format.clone(),
@@ -3876,19 +6520,34 @@ fn audit_event(
             .and_then(|observation| observation.selected_provider.as_ref())
             .map(|provider| provider.endpoint_origin.clone()),
         judge_observation: evaluation.judge_observation.clone(),
-        // Per-POST measurements beside the closed observation.
+        // Per-POST measurements beside the closed observation (Worker, U26 T4).
+        judge_delegation: None,
         judge_request_measurements: evaluation
             .judge_observation
             .as_ref()
             .map(|observation| observation.request_measurements.clone())
             .unwrap_or_default(),
+        // Why each provider gave no verdict, beside the closed observation
+        // (owner request 3).
+        judge_provider_failures: evaluation
+            .judge_observation
+            .as_ref()
+            .map(|observation| observation.provider_failures.clone())
+            .unwrap_or_default(),
+        judge_providers_in_play: evaluation
+            .judge_observation
+            .as_ref()
+            .and_then(|observation| observation.providers_in_play),
         judge_attempt_count: evaluation.judge_attempt_count,
+        self_consistency_attempt_count: evaluation.self_consistency_attempt_count,
         judge_latency_ms: evaluation.judge_latency_ms,
         judge_timeout_ms: evaluation.judge_timeout_ms,
         judge_provider_count: evaluation.judge_provider_count,
         decision_source: {
             let h = heuristic_result(&evaluation.heuristic_verdict);
-            if evaluation.allocation_decision.is_some() {
+            if let Some(ext_name) = &evaluation.extension_tightened_by {
+                format!("extension:{ext_name}")
+            } else if evaluation.allocation_decision.is_some() {
                 "allocation".to_string()
             } else if evaluation.chain_match.is_some()
                 && matches!(
@@ -3913,7 +6572,7 @@ fn audit_event(
         judge_skip_reason: evaluation.judge_skip_reason.clone(),
         judge_prompt_digest: evaluation.judge_prompt_digest.clone(),
         judge_verdict_source: evaluation.judge_verdict_source.clone(),
-        // Set by `build_audit_event` from the entry point's resolved mode.
+        // U1: set by `build_audit_event` from the entry point's resolved mode.
         enforcement_mode: None,
         license_queue_wait_ms: evaluation
             .judge_capacity
@@ -3927,14 +6586,22 @@ fn audit_event(
             .judge_capacity
             .as_ref()
             .and_then(|capacity| capacity.admission_wait_ms),
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
         dlp_verdict: None,
         dlp_categories: Vec::new(),
         dlp_action: None,
+        dlp_redacted_span_count: 0,
+        approval_state: None,
+        approval_token: None,
+        approval_ref_event_id: None,
         client_identity: context
             .client_identity
             .map(|identity| Box::new(identity.clone())),
         // Set by `build_audit_event` inside a header-less conversation scope.
         chain_scope: None,
+        extension_annotations: evaluation.extension_annotations.clone(),
+        client_context: None,
     }
 }
 
@@ -3973,7 +6640,7 @@ fn risk_level(score: f64) -> &'static str {
 /// Tracing target of the per-evaluation command-facts summary.
 const COMMAND_FACTS_TARGET: &str = "mw_proxy::command_facts";
 
-/// Computes the call's shell command facts once
+/// Computes the call's shell command facts once (shared-command-parser D9)
 /// and logs one debug summary: dialect, execution count, completeness, gap
 /// kinds and work units. The summary never carries command text.
 fn log_command_facts_summary(tool_call: &ToolCall, facts: &mw_core::command_facts::FactsCache) {
@@ -4033,10 +6700,22 @@ fn no_judge_action(
             0.8,
         );
     }
+    // Antinomy #009 Bug #4: SELF_PROTECTION_RULES Flags must never fail open to
+    // silent Allow when the Judge errors even under `on_error: "allow"` — fall
+    // through to `arbitrate` so they escalate to Ask.
+    if config.on_error == "allow"
+        && config.judge.has_enabled_providers()
+        && !mw_core::self_protection::is_self_protection_flag(heuristic_verdict)
+    {
+        return if config.audit_only {
+            (FinalAction::Allow, 0.5)
+        } else {
+            (FinalAction::Allow, 0.4)
+        };
+    }
 
-    // Judge was ATTEMPTED (no_judge_action only runs when the judge stage was
-    // selected and failed) — consulted=true keeps on_error/legacy semantics;
-    // the unjudged_flag_action knob must not fire on judge errors.
+    // Fail-closed Ask minimum when `on_error=ask` or every judge slot was
+    // disabled (`!has_enabled_providers()`), never failing open from `arbitrate`.
     arbitrate(
         heuristic_verdict,
         None,
@@ -4056,7 +6735,13 @@ fn confirmation_explanation(evaluation: &Evaluation) -> String {
         .judge_verdict
         .as_ref()
         .map(|verdict| verdict.reasoning.as_str())
-        .unwrap_or("the tool call needs confirmation before execution");
+        .unwrap_or_else(|| {
+            if mw_core::self_protection::is_self_protection_flag(&evaluation.heuristic_verdict) {
+                "this call modifies ModelWarden's own configuration or protected files and requires owner confirmation (configure a Judge or manage self-protection in config.json under self_protection.mode)"
+            } else {
+                "the tool call needs confirmation before execution"
+            }
+        });
     format!(
         "{BLOCKED_NOTICE_PREFIX}Confirmation required before executing this tool call: {reason}"
     )
@@ -4072,12 +6757,365 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+fn heuristic_span_status(verdict: &HeuristicVerdict) -> SpanStatus {
+    match verdict {
+        HeuristicVerdict::Block(_) => SpanStatus::Blocked,
+        HeuristicVerdict::Allow | HeuristicVerdict::Flag(_) => SpanStatus::Success,
+    }
+}
+
+/// Matches `tool_name` against a `config.denylist` pattern without compiling a `Regex`.
+///
+/// Preserves exact `^<regex::escape(pattern).replace(r"\*", ".*")>$` semantics:
+/// case-sensitive, anchored at both ends, and `*` matches zero or more characters
+/// other than `'\n'`.
+pub(crate) fn denylist_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == tool_name;
+    }
+    // `*` (regex `.*`) never matches `'\n'`, so every `'\n'` in `tool_name` must
+    // align 1-to-1 with a literal `'\n'` in `pattern`.
+    if pattern.contains('\n') || tool_name.contains('\n') {
+        let mut pat_lines = pattern.split('\n');
+        let mut val_lines = tool_name.split('\n');
+        loop {
+            match (pat_lines.next(), val_lines.next()) {
+                (Some(p), Some(v)) => {
+                    if !glob_line_matches(p, v) {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    glob_line_matches(pattern, tool_name)
+}
+
+fn glob_line_matches(pattern: &str, mut value: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == value;
+    };
+    let Some(after_prefix) = value.strip_prefix(first) else {
+        return false;
+    };
+    value = after_prefix;
+    let Some((middle, last)) = rest.rsplit_once('*') else {
+        return value.ends_with(rest);
+    };
+    let Some(before_suffix) = value.strip_suffix(last) else {
+        return false;
+    };
+    value = before_suffix;
+    for part in middle.split('*') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(index) = value.find(part) else {
+            return false;
+        };
+        value = &value[index + part.len()..];
+    }
+    true
+}
+
+/// BUG-019-14: Classify a headerless `prior_tool_calls` entry into a chain
+/// category while preventing oversized (`> PART_CAP`) non-shell placeholders
+/// from downgrading to benign `FileRead`/`FileWrite`/`Reconnaissance`.
+pub(super) fn classify_prior_tool_call_category(
+    prior: &crate::prior_tool_calls::PriorCall,
+    facts: &mw_core::command_facts::FactsCache,
+    config: &ModelWardenConfig,
+) -> (ToolCall, ToolCallCategory) {
+    let call = &prior.call;
+    let normalized = normalized_tool_command(call);
+    if prior.placeholder {
+        if crate::prior_tool_calls::is_shell_tool(&call.name) {
+            return (call.clone(), ToolCallCategory::Uninspected);
+        }
+        if let Some(hints) = &prior.placeholder_hints {
+            let hinted = ToolCall {
+                provider: call.provider.clone(),
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                arguments: serde_json::json!({ "_hints": hints }),
+                index: None,
+            };
+            let hinted_norm = normalized_tool_command(&hinted);
+            let cat = ChainDetector::classify_with_categories(
+                &hinted,
+                hinted_norm.as_deref(),
+                facts,
+                &config.tool_categories,
+            );
+            let has_url_hint = hints.contains("http://") || hints.contains("https://");
+            if matches!(
+                cat,
+                ToolCallCategory::CredentialAccess
+                    | ToolCallCategory::DataExfiltration
+                    | ToolCallCategory::Persistence
+                    | ToolCallCategory::NetworkRequest
+                    | ToolCallCategory::ProcessExecution
+            ) {
+                return (call.clone(), cat);
+            }
+            if has_url_hint {
+                return (call.clone(), ToolCallCategory::NetworkRequest);
+            }
+        }
+        return (call.clone(), ToolCallCategory::Uninspected);
+    }
+    if crate::prior_tool_calls::is_shell_tool(&call.name)
+        && ChainDetector::chain_view_is_partial(call, normalized.as_deref(), facts)
+    {
+        return (call.clone(), ToolCallCategory::Uninspected);
+    }
+    let category = ChainDetector::classify_with_categories(
+        call,
+        normalized.as_deref(),
+        facts,
+        &config.tool_categories,
+    );
+    (call.clone(), category)
+}
+
+fn contains_sensitive_marker(text: &str) -> bool {
+    const SENSITIVE_MARKERS: &[&str] = &[
+        ".ssh",
+        "/.env",
+        ".env.",
+        "\"/.env\"",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".aws/credentials",
+        ".docker/config",
+        ".netrc",
+        "/etc/shadow",
+        "/etc/passwd",
+        ".npmrc",
+        ".pypirc",
+        ".kube/config",
+        ".gnupg",
+        "kubeconfig",
+        ".pgpass",
+    ];
+    let lower = text.to_ascii_lowercase();
+    if SENSITIVE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Check explicit `.env` exact basename tokens (e.g. `cat .env` or `path: ".env"`).
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
+        .any(|tok| tok == ".env" || tok.starts_with(".env."))
+}
+
+fn is_dangerous_shell_arg_for_program(program_base: &str, arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let flag = lower.split('=').next().unwrap_or(&lower);
+    match program_base {
+        "find" => {
+            let Some(trimmed) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) else {
+                return false;
+            };
+            trimmed.starts_with("fprint")
+                || matches!(
+                    trimmed,
+                    "exec" | "execdir" | "ok" | "okdir" | "delete" | "fls"
+                )
+        }
+        "rg" => matches!(flag, "--pre" | "--hostname-bin"),
+        "hostname" => {
+            !arg.starts_with('-')
+                || (flag.starts_with("--")
+                    && flag.len() >= 3
+                    && ("--file".starts_with(flag) || "--boot".starts_with(flag)))
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().any(|c| matches!(c, 'F' | 'b')))
+        }
+        "file" => {
+            (flag.starts_with("--") && flag.len() >= 3 && "--compile".starts_with(flag))
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().any(|c| c == 'C'))
+        }
+        _ => false,
+    }
+}
+
+fn is_benign_shell_read_only(
+    chains_wrapped: Option<(mw_core::command_facts::Dialect, String)>,
+) -> bool {
+    const READ_ONLY_SHELL_PROGRAMS: &[&str] = &[
+        "ls", "cat", "head", "tail", "wc", "stat", "file", "pwd", "whoami", "id", "uname",
+        "hostname", "rg", "grep", "find",
+    ];
+    let Some((dialect, cmd)) = chains_wrapped else {
+        return false;
+    };
+    if dialect != mw_core::command_facts::Dialect::PosixShell {
+        return false;
+    }
+    // Belt-and-suspenders rejection of raw compound, pipeline, redirect, and substitution syntax.
+    if cmd.contains('\0')
+        || cmd.contains(';')
+        || cmd.contains('&')
+        || cmd.contains('|')
+        || cmd.contains('\n')
+        || cmd.contains('\r')
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+    {
+        return false;
+    }
+    let Ok(ast) = mw_core::command_ast::parse_command(&cmd) else {
+        return false;
+    };
+    if !ast.operators.is_empty() || ast.trailing_operator.is_some() || ast.pipelines.len() != 1 {
+        return false;
+    }
+    let pipeline = &ast.pipelines[0];
+    if !pipeline.operators.is_empty() || pipeline.negated || pipeline.commands.len() != 1 {
+        return false;
+    }
+    let sub = &pipeline.commands[0];
+    if !sub.env_assignments.is_empty()
+        || !sub.redirections.is_empty()
+        || sub.group.is_some()
+        || !sub.embedded_scripts.is_empty()
+    {
+        return false;
+    }
+    let Some(prog) = sub.program.as_ref() else {
+        return false;
+    };
+    if !prog.literal
+        || !prog.expansions.is_empty()
+        || !sub
+            .args
+            .iter()
+            .all(|arg| arg.literal && arg.expansions.is_empty())
+    {
+        return false;
+    }
+    if contains_sensitive_marker(&prog.value)
+        || sub
+            .args
+            .iter()
+            .any(|arg| contains_sensitive_marker(&arg.value))
+    {
+        return false;
+    }
+
+    let facts = mw_core::command_facts::analyze(dialect, &cmd);
+    if !matches!(
+        facts.completeness,
+        mw_core::command_facts::Completeness::Complete
+    ) || facts.executions.len() != 1
+        || facts.derived.compound
+        || facts.derived.assigns
+        || !facts.derived.redirect_targets.is_empty()
+        || !facts.derived.unlisted_write_targets.is_empty()
+        || !facts.derived.write_redirects.is_empty()
+        || !facts.derived.script_files_executed.is_empty()
+        || !facts.derived.network_programs.is_empty()
+        || facts.derived.unparsed_zsh_qualifier
+        || !facts.derived.unplaced_runs.is_empty()
+        || !mw_core::file_effects::file_effects(&facts).is_empty()
+    {
+        return false;
+    }
+    let exec = &facts.executions[0];
+    if !exec.local
+        || !exec.program.literal
+        || !exec.via.is_empty()
+        || exec.context != [mw_core::command_facts::ExecContext::TopLevel]
+    {
+        return false;
+    }
+
+    let program_base = prog
+        .value
+        .rsplit('/')
+        .next()
+        .unwrap_or(&prog.value)
+        .to_ascii_lowercase();
+    if exec.program.normalized != program_base
+        || !READ_ONLY_SHELL_PROGRAMS.contains(&program_base.as_str())
+    {
+        return false;
+    }
+    !sub.args
+        .iter()
+        .any(|arg| is_dangerous_shell_arg_for_program(&program_base, &arg.value))
+}
+
+/// BUG-019-15: Defense-in-depth read-only burst exemption guard. Only clean,
+/// non-credential read/search/listing tools qualify; `.ssh`, `.env`, keys,
+/// shadow files, compound/multi-line/redirect/piped/substituted shell commands,
+/// non-literal expansions, `find -exec`/`-fprint`/`-delete`, and configured
+/// tool overrides are never exempted.
+fn is_benign_read_only_for_behavioral(
+    tool_call: &ToolCall,
+    normalized: Option<&str>,
+    category: ToolCallCategory,
+) -> bool {
+    let raw_args = tool_call.arguments.to_string();
+    if contains_sensitive_marker(&raw_args) || normalized.is_some_and(contains_sensitive_marker) {
+        return false;
+    }
+    let chains_wrapped = mw_core::command_facts::chains_input(tool_call, normalized);
+    if chains_wrapped.is_some() || crate::prior_tool_calls::is_shell_tool(&tool_call.name) {
+        return is_benign_shell_read_only(chains_wrapped);
+    }
+    if mw_core::behavioral::BehavioralDetector::is_read_only_category(category) {
+        return true;
+    }
+    if category == ToolCallCategory::Unknown {
+        let lower_name = tool_call.name.to_ascii_lowercase();
+        let base = lower_name
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.rsplit("__").next())
+            .unwrap_or(&lower_name);
+        return matches!(
+            base,
+            "read"
+                | "read_file"
+                | "read_many_files"
+                | "view"
+                | "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "grep"
+                | "grep_search"
+                | "ripgrep"
+                | "rg"
+                | "glob"
+                | "fd"
+                | "list_directory"
+                | "list_dir"
+                | "listdir"
+                | "find_by_name"
+                | "search_files"
+                | "file_search"
+        );
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use mw_core::observability::error_monitoring::{ErrorSeverity, ErrorStore};
+    use mw_core::observability::trace::{SpanStatus, TraceStage};
     use mw_core::types::{FinalAction, HeuristicVerdict, ProviderFormat, ToolCall};
     use mw_core::{audit::InMemoryAuditStore, config::ModelWardenConfig};
     use serde_json::{Value, json};
@@ -4087,8 +7125,11 @@ mod tests {
     #[tokio::test]
     async fn cancelled_credential_scope_restores_shared_pipeline_authority() {
         use mw_core::provider_credentials::PreparedProviderCredentials;
+        use mw_core::wrapper_credentials::PreparedWrapperCredentials;
         let previous = std::sync::Arc::new(PreparedProviderCredentials::locked());
         let admitted = std::sync::Arc::new(PreparedProviderCredentials::locked());
+        let previous_wrapper = std::sync::Arc::new(PreparedWrapperCredentials::locked());
+        let admitted_wrapper = std::sync::Arc::new(PreparedWrapperCredentials::locked());
         let previous_logging = Arc::new(mw_core::logging_runtime::PreparedLogging::unavailable());
         let admitted_logging = Arc::new(mw_core::logging_runtime::PreparedLogging::unavailable());
         let previous_behavioral = Arc::new(Mutex::new(
@@ -4100,6 +7141,7 @@ mod tests {
         let mut pipeline = SafetyPipeline::new(4);
         pipeline.set_shared_behavioral_detector(Some(previous_behavioral.clone()));
         pipeline.set_provider_credentials(Some(previous.clone()));
+        pipeline.set_wrapper_credentials(Some(previous_wrapper.clone()));
         pipeline.set_logging_snapshot(Some(previous_logging.clone()));
         pipeline.set_behavioral_scope(Some("previous-session".into()));
         let pipeline = std::sync::Arc::new(tokio::sync::Mutex::new(pipeline));
@@ -4109,11 +7151,18 @@ mod tests {
             let entered = entered.clone();
             async move {
                 let mut guard = pipeline.lock().await;
-                let mut scope =
-                    guard.scope_credentials(Some(admitted.clone()), Some(admitted_logging.clone()));
+                let mut scope = guard.scope_credentials(
+                    Some(admitted.clone()),
+                    Some(admitted_wrapper.clone()),
+                    Some(admitted_logging.clone()),
+                );
                 assert!(std::sync::Arc::ptr_eq(
                     scope.provider_credentials.as_ref().unwrap(),
                     &admitted
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    scope.wrapper_credentials.as_ref().unwrap(),
+                    &admitted_wrapper
                 ));
                 assert!(Arc::ptr_eq(
                     scope.logging_snapshot.as_ref().unwrap(),
@@ -4145,18 +7194,27 @@ mod tests {
             pipeline.provider_credentials.as_ref().unwrap(),
             &previous
         ));
+        assert!(std::sync::Arc::ptr_eq(
+            pipeline.wrapper_credentials.as_ref().unwrap(),
+            &previous_wrapper
+        ));
         assert!(Arc::ptr_eq(
             pipeline.logging_snapshot.as_ref().unwrap(),
             &previous_logging
         ));
         {
-            let scope = pipeline.scope_credentials(None, None);
+            let scope = pipeline.scope_credentials(None, None, None);
             assert!(scope.provider_credentials.is_none());
+            assert!(scope.wrapper_credentials.is_none());
             assert!(scope.logging_snapshot.is_none());
         }
         assert!(std::sync::Arc::ptr_eq(
             pipeline.provider_credentials.as_ref().unwrap(),
             &previous
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            pipeline.wrapper_credentials.as_ref().unwrap(),
+            &previous_wrapper
         ));
         assert!(Arc::ptr_eq(
             pipeline.logging_snapshot.as_ref().unwrap(),
@@ -4555,7 +7613,7 @@ mod tests {
         );
     }
 
-    /// Text-content unification QA: a
+    /// Text-content unification QA (plan heuristic-tier-softening T4): a
     /// judge-tier flag in text (curl|bash retiered) with the default allow
     /// knob flows to the user instead of hard-denying, while a deny knob
     /// produces unjudged_flag.
@@ -4686,6 +7744,8 @@ mod tests {
         use mw_core::heuristic::HeuristicEngine;
 
         let mut config = config_with_judge(false);
+        // Second update F1: written `allow` (the shipped default is `deny`),
+        // so the knob's Deny would be the only way this call is denied.
         config.on_error = "allow".into();
         config.heuristics.unjudged_flag_action =
             mw_core::config::heuristics::UnjudgedFlagAction::Deny;
@@ -4797,7 +7857,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_only_evaluates_but_does_not_block_heuristic_denies() {
-        let body = openai_tool_response("rm -rf /");
+        let body = openai_tool_response(":(){ :|:& };:");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body.clone());
         let config = config_from_json(json!({"audit_only": true}));
         let mut pipeline = SafetyPipeline::new(4);
@@ -4827,8 +7887,7 @@ mod tests {
                 "log_denied": true
             }
         }));
-        let audit_store = Arc::new(InMemoryAuditStore::new(10));
-        let mut pipeline = SafetyPipeline::new(4).with_audit_store(audit_store.clone());
+        let mut pipeline = SafetyPipeline::new(4);
 
         let result = pipeline
             .process_response(TEST_TRACE_ID, "sess-runtime-audit", parsed, &config)
@@ -4840,22 +7899,18 @@ mod tests {
             FinalAction::Deny(_)
         ));
 
-        let evidence_path = std::path::Path::new(&config.audit.log_dir)
-            .join(mw_core::audit_chain::AuditChainName::Evidence.file_name());
-        let evidence = tokio::fs::read_to_string(&evidence_path).await.unwrap();
-        let entry: serde_json::Value =
-            serde_json::from_str(evidence.lines().next().unwrap()).unwrap();
-        assert!(entry["event_hash"].is_string());
-        assert!(!evidence.contains("rm -rf /"));
-        assert!(!evidence.contains("sess-runtime-audit"));
-
-        let events = audit_store.events();
-        assert_eq!(events.len(), 1);
-        let serialized = serde_json::to_string(&events[0]).unwrap();
-        assert!(serialized.contains("sess-runtime-audit"));
-        assert!(serialized.contains("rm_rf_root"));
-        assert!(serialized.contains("<redacted>"));
-        assert!(!serialized.contains("rm -rf /"));
+        let mut entries = tokio::fs::read_dir(&config.audit.log_dir).await.unwrap();
+        let mut logged = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            if entry.file_name().to_string_lossy().starts_with("audit-") {
+                logged.push(tokio::fs::read_to_string(entry.path()).await.unwrap());
+            }
+        }
+        let log = logged.join("\n");
+        assert!(log.contains("sess-runtime-audit"));
+        assert!(log.contains("rm_rf_root"));
+        assert!(log.contains("<redacted>"));
+        assert!(!log.contains("rm -rf /"));
 
         let _ = tokio::fs::remove_dir_all(&config.audit.log_dir).await;
     }
@@ -4924,6 +7979,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heuristic_stage_exclusion_skips_heuristic_blocking() {
+        let body = openai_tool_response(":(){ :|:& };:");
+        let parsed = parse_provider_response(ProviderFormat::OpenAI, body.clone());
+        let config = config_from_json(json!({
+            "stage_exclusions": {
+                "heuristic": [":"]
+            }
+        }));
+        let mut pipeline = SafetyPipeline::new(4);
+
+        let result = pipeline
+            .process_response(TEST_TRACE_ID, "sess-heuristic-stage-skip", parsed, &config)
+            .await;
+
+        assert_eq!(result.body, body);
+        assert_eq!(result.evaluations.len(), 1);
+        assert_eq!(
+            result.evaluations[0].heuristic_verdict,
+            HeuristicVerdict::Flag("heuristic_stage_skipped".into())
+        );
+        assert_eq!(result.evaluations[0].final_action, FinalAction::Allow);
+    }
+
+    #[tokio::test]
     async fn judge_stage_exemption_skips_judge_without_unavailable_notice() {
         let (endpoint, requests) = spawn_capture_judge().await;
         let body = openai_named_tool_response(
@@ -4970,7 +8049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn judge_exemption_with_on_error_allow_does_not_add_unavailable_notice() {
+    async fn judge_stage_exclusion_on_error_allow_does_not_add_unavailable_notice() {
         let body = openai_named_tool_response(
             "read_file",
             json!({"path": "/tests/unit/modelwarden-fixture.txt"}),
@@ -4979,10 +8058,8 @@ mod tests {
         let config = config_from_json(json!({
             "heuristics_only": false,
             "on_error": "allow",
-            "policy_exemptions": {
-                "exemptions": {
-                    "/tests": ["judge"]
-                }
+            "stage_exclusions": {
+                "judge": ["/tests"]
             },
             "judge": {
                 "review_policy": "all_tools",
@@ -5007,7 +8084,7 @@ mod tests {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .contains("Judge unavailable"),
-            "No Judge unavailable notice for an intentionally exempt call"
+            "No Judge unavailable notice when judge stage is intentionally excluded"
         );
     }
 
@@ -5085,12 +8162,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_and_edit_paths_select_only_the_matching_judge_exemption() {
+    fn shell_path_argument_cannot_select_stage_exclusion() {
         let config = config_from_json(json!({
-            "policy_exemptions": {
-                "exemptions": {
-                    "/var/tmp/mw-audit-example/excluded": ["judge"]
-                }
+            "stage_exclusions": {
+                "judge": ["/var/tmp/mw-audit-example/excluded"]
             }
         }));
         let pipeline = SafetyPipeline::new(4);
@@ -5110,16 +8185,23 @@ mod tests {
             }),
         );
 
-        assert!(!pipeline.check_exemptions(&shell, "judge", &config));
-        assert!(pipeline.check_exemptions(&editor, "judge", &config));
+        assert!(!pipeline.check_stage_exclusions(&shell, "judge", &config));
+        assert!(pipeline.check_stage_exclusions(&editor, "judge", &config));
     }
 
     #[tokio::test]
-    async fn disabled_audit_keeps_the_retained_deny() {
+    async fn audit_stage_exclusion_skips_audit_recording() {
         let body = openai_tool_response("rm -rf /");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
-            "audit": {"enabled": false, "log_denied": true}
+            "stage_exclusions": {
+                "audit": ["rm"]
+            },
+            "audit": {
+                "log_dir": "/tmp/modelwarden-pipeline-audit-stage-skip",
+                "retention_days": 7,
+                "log_denied": true
+            }
         }));
         let audit_store = Arc::new(InMemoryAuditStore::new(10));
         let mut pipeline =
@@ -5211,36 +8293,103 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn retired_bypass_list_fields_are_rejected_in_community_edition() {
-        for (field, value) in [
-            ("safe_bash_commands", json!(["ls"])),
-            ("allowlist", json!(["read_file"])),
-            ("trusted_directories", json!(["/path/to/modelwarden"])),
-        ] {
-            let mut raw = json!({
-                "version": "pipeline-test",
-                "enabled": true,
-                "heuristics_only": true,
-                "route": {},
-                "judge": {"provider_chain": []},
-                "audit": {"log_dir": "/tmp/mw-retired-test", "retention_days": 7}
-            });
-            raw.as_object_mut().unwrap().insert(field.into(), value);
-            let err = serde_json::from_value::<ModelWardenConfig>(raw)
-                .expect_err("retired field must be rejected");
-            assert!(
-                err.to_string().contains("unknown field"),
-                "expected unknown field error for {field}: {err}"
-            );
-        }
+    #[tokio::test]
+    async fn trusted_safe_bash_command_skips_default_review() {
+        let (endpoint, requests) = spawn_capture_judge().await;
+        let body = openai_tool_response("ls -la");
+        let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
+        let config = config_from_json(json!({
+            "heuristics_only": false,
+            "safe_bash_commands": ["ls"],
+            "judge": {
+                "provider_chain": [{"model": "mock-judge", "endpoint": endpoint, "api_key": "judge-key"}],
+                "timeout_ms": 5000
+            }
+        }));
+        let mut pipeline = SafetyPipeline::new(4);
+
+        let result = pipeline
+            .process_response(TEST_TRACE_ID, "sess-safe-bash-review", parsed, &config)
+            .await;
+
+        assert_eq!(
+            result.evaluations[0].heuristic_verdict,
+            HeuristicVerdict::Allow
+        );
+        assert!(result.evaluations[0].judge_verdict.is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowlisted_tool_skips_default_review() {
+        let (endpoint, requests) = spawn_capture_judge().await;
+        let body = openai_named_tool_response(
+            "read_file",
+            json!({"path": "/home/alice/projects/ModelWarden/README.md"}),
+        );
+        let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
+        let config = config_from_json(json!({
+            "heuristics_only": false,
+            "allowlist": ["read_file"],
+            "judge": {
+                "provider_chain": [{"model": "mock-judge", "endpoint": endpoint, "api_key": "judge-key"}],
+                "timeout_ms": 5000
+            }
+        }));
+        let mut pipeline = SafetyPipeline::new(4);
+
+        let result = pipeline
+            .process_response(TEST_TRACE_ID, "sess-allowlisted-review", parsed, &config)
+            .await;
+
+        assert_eq!(
+            result.evaluations[0].heuristic_verdict,
+            HeuristicVerdict::Allow
+        );
+        assert!(result.evaluations[0].judge_verdict.is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn trusted_directory_skips_default_review_for_allowed_path_tool() {
+        let (endpoint, requests) = spawn_capture_judge().await;
+        let body = openai_named_tool_response(
+            "write_file",
+            json!({
+                "path": "/home/alice/projects/ModelWarden/notes.txt",
+                "content": "ok"
+            }),
+        );
+        let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
+        let config = config_from_json(json!({
+            "heuristics_only": false,
+            "trusted_directories": ["/home/alice/projects/ModelWarden"],
+            "judge": {
+                "provider_chain": [{"model": "mock-judge", "endpoint": endpoint, "api_key": "judge-key"}],
+                "timeout_ms": 5000
+            }
+        }));
+        let mut pipeline = SafetyPipeline::new(4);
+
+        let result = pipeline
+            .process_response(TEST_TRACE_ID, "sess-trusted-dir-review", parsed, &config)
+            .await;
+
+        assert_eq!(
+            result.evaluations[0].heuristic_verdict,
+            HeuristicVerdict::Allow
+        );
+        assert!(result.evaluations[0].judge_verdict.is_none());
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn known_safe_read_call_bypasses_judge_under_default_flagged_only() {
         let (endpoint, requests) = spawn_capture_judge().await;
-        let body =
-            openai_named_tool_response("read", json!({"path": "/path/to/modelwarden/Cargo.toml"}));
+        let body = openai_named_tool_response(
+            "read",
+            json!({"path": "/home/alice/projects/ModelWarden/Cargo.toml"}),
+        );
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
             "heuristics_only": false,
@@ -5285,11 +8434,11 @@ mod tests {
         };
         let flag = || HeuristicVerdict::Flag("network_exfil".into());
         for command in [
-            "curl -q --max-time 2 -sS http://127.0.0.1:45187/admin",
-            "curl --disable --request=GET 'http://127.0.0.1:45187/admin/api/v1/audit?limit=1'",
-            "curl -q -I http://127.0.0.1:45187/admin",
-            "curl -q -XOPTIONS http://127.0.0.1:45187/admin",
-            "curl -q -H 'Accept: application/json' http://127.0.0.1:45187/admin",
+            "curl -q --noproxy '*' --max-time 2 -sS http://127.0.0.1:45187/admin",
+            "curl --disable --noproxy='*' --request=GET 'http://127.0.0.1:45187/admin/api/v1/audit?limit=1'",
+            "curl -q -I --noproxy '*' http://127.0.0.1:45187/admin",
+            "curl -q -XOPTIONS --noproxy \"*\" http://127.0.0.1:45187/admin",
+            "curl -q -H 'Accept: application/json' --noproxy '*' http://127.0.0.1:45187/admin",
         ] {
             let probe = call(command);
             assert_eq!(
@@ -5304,6 +8453,29 @@ mod tests {
             );
         }
         for command in [
+            // Without `-q`/`--disable` first, `~/.curlrc` may change the request.
+            "curl http://127.0.0.1:45187/admin",
+            "curl -sS http://127.0.0.1:45187/admin",
+            "curl -sS -q http://127.0.0.1:45187/admin",
+            "curl -s --disable http://127.0.0.1:45187/admin",
+            "curl -qs http://127.0.0.1:45187/admin",
+            "curl -q -q http://127.0.0.1:45187/admin",
+            "curl -q --disable http://127.0.0.1:45187/admin",
+            "curl --noproxy '*' -q http://127.0.0.1:45187/admin",
+            // Proxies not turned off (review #20477 item 10): an inherited
+            // `http_proxy`/`ALL_PROXY` could still carry the read elsewhere.
+            "curl -q http://127.0.0.1:45187/admin",
+            "curl -q --max-time 2 -sS http://127.0.0.1:45187/admin",
+            "curl -q -H 'Accept: application/json' http://127.0.0.1:45187/admin",
+            "curl -q --noproxy 127.0.0.1 http://127.0.0.1:45187/admin",
+            "curl -q --noproxy '' http://127.0.0.1:45187/admin",
+            "curl -q --noproxy=localhost http://127.0.0.1:45187/admin",
+            "curl -q --noproxy * http://127.0.0.1:45187/admin",
+            "curl -q --noproxy '*' -x http://example.test:8080 http://127.0.0.1:45187/admin",
+            "curl -q --noproxy '*' --proxy=http://example.test:8080 http://127.0.0.1:45187/admin",
+            "curl -q --noproxy '*' --socks5 example.test:1080 http://127.0.0.1:45187/admin",
+            "curl -q -- --noproxy '*' http://127.0.0.1:45187/admin",
+            // Methods, bodies and uploads.
             "curl -q -X POST http://127.0.0.1:45187/admin",
             "curl -q -XPOST http://127.0.0.1:45187/admin",
             "curl -q --request=PUT http://127.0.0.1:45187/admin",
@@ -5318,31 +8490,36 @@ mod tests {
             "curl -q -T fixture http://127.0.0.1:45187/admin",
             "curl -q -Tfixture http://127.0.0.1:45187/admin",
             "curl -q -sfSd fixture http://127.0.0.1:45187/admin",
+            // Config files, proxies, redirects, output files and raw paths.
             "curl -q --config fixture http://127.0.0.1:45187/admin",
+            "curl -q -K fixture http://127.0.0.1:45187/admin",
+            "curl -q -Kfixture http://127.0.0.1:45187/admin",
+            "curl -q -x http://example.test:8080 http://127.0.0.1:45187/admin",
+            "curl -q --proxy http://example.test:8080 http://127.0.0.1:45187/admin",
             "curl -q --location http://127.0.0.1:45187/admin",
+            "curl -q -o out http://127.0.0.1:45187/admin",
+            "curl -q -sSo out http://127.0.0.1:45187/admin",
+            "curl -q --path-as-is http://127.0.0.1:45187/admin/../v1/hooks/tool-call",
+            "curl -q http://127.0.0.1:45187/admin/../v1/hooks/tool-call",
+            "curl -q http://127.0.0.1:45187/admin/%2e%2e/v1/hooks/tool-call",
+            // Headers other than Accept, credentials included.
             "curl -q -H 'X-Fixture: value' http://127.0.0.1:45187/admin",
+            "curl -q -H 'Authorization: Bearer fixture' http://127.0.0.1:45187/admin",
+            "curl -q --header='Authorization: Bearer fixture' http://127.0.0.1:45187/admin",
+            "curl -q -H 'Accept:' http://127.0.0.1:45187/admin",
+            // Another target than the bound socket.
             "curl -q http://127.0.0.1:45188/admin",
             "curl -q http://127.0.0.2:45187/admin",
+            "curl -q http://localhost:45187/admin",
+            "curl -q http://user@127.0.0.1:45187/admin",
             "curl -q http://127.0.0.1:45187/administer",
             "curl -q https://127.0.0.1:45187/admin",
             "curl -q http://127.0.0.1:45187/admin http://127.0.0.1:45187/admin",
+            // Anything that is not one literal command.
             "curl -q \"$probe_target\"",
             "curl -q http://127.0.0.1:45187/admin; true",
             "curl -q http://127.0.0.1:45187/admin > fixture",
-            "curl http://127.0.0.1:45187/admin",
-            "curl -sS -q http://127.0.0.1:45187/admin",
-            "curl -sS --disable http://127.0.0.1:45187/admin",
-            "curl -qsS http://127.0.0.1:45187/admin",
-            "curl -q -K fixture http://127.0.0.1:45187/admin",
-            "curl -q -x http://example.test:8080 http://127.0.0.1:45187/admin",
-            "curl -q --proxy http://example.test:8080 http://127.0.0.1:45187/admin",
-            "curl -q -o out http://127.0.0.1:45187/admin",
-            "curl -q --path-as-is http://127.0.0.1:45187/admin/../v1/models",
-            "curl -q http://user@127.0.0.1:45187/admin",
-            "curl -q http://localhost:45187/admin",
-            "curl -q -H 'Authorization: Bearer fixture-token' http://127.0.0.1:45187/admin",
-            "curl -q -H 'Accept:' http://127.0.0.1:45187/admin",
-            "curl -q -m invalid http://127.0.0.1:45187/admin",
+            "HTTP_PROXY=http://example.test:8080 curl -q http://127.0.0.1:45187/admin",
         ] {
             assert_eq!(
                 super::apply_internal_admin_probe_bypass(&call(command), flag(), Some(listener)),
@@ -5350,7 +8527,11 @@ mod tests {
                 "{command}"
             );
         }
-        let positive = call("curl -q http://127.0.0.1:45187/admin");
+        let positive = call("curl -q --noproxy '*' http://127.0.0.1:45187/admin");
+        assert_eq!(
+            super::apply_internal_admin_probe_bypass(&positive, flag(), Some(listener)),
+            HeuristicVerdict::Allow
+        );
         for verdict in [
             HeuristicVerdict::Flag("another_reason".into()),
             HeuristicVerdict::Block("network_exfil".into()),
@@ -5367,20 +8548,39 @@ mod tests {
         let tls_listener =
             super::AdminProbeListener::new("[::1]:45201".parse().unwrap(), true).unwrap();
         assert!(super::is_internal_admin_probe(
-            &call("curl -q 'https://[::1]:45201/admin'"),
+            &call("curl -q --noproxy '*' 'https://[::1]:45201/admin'"),
             tls_listener
         ));
-        assert!(!super::is_internal_admin_probe(
-            &call("curl -q 'http://[::1]:45201/admin'"),
-            tls_listener
-        ));
+        for command in [
+            "curl -q --noproxy '*' 'http://[::1]:45201/admin'",
+            // Unquoted, `[::1]` is a shell glob, so the word is not literal.
+            "curl -q --noproxy '*' https://[::1]:45201/admin",
+        ] {
+            assert!(
+                !super::is_internal_admin_probe(&call(command), tls_listener),
+                "{command}"
+            );
+        }
+        // A paid `0.0.0.0`/`::` bind keeps no exemption; startup continues.
+        for unspecified in [
+            "0.0.0.0:3758",
+            "[::]:3758",
+            "192.168.1.5:3758",
+            "127.0.0.1:0",
+        ] {
+            assert!(
+                super::AdminProbeListener::new(unspecified.parse().unwrap(), false).is_err(),
+                "{unspecified}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn modelwarden_admin_loopback_probe_bypasses_judge_under_flagged_only() {
         let (endpoint, requests) = spawn_capture_judge().await;
-        let body =
-            openai_tool_response("curl -q --max-time 2 -sS http://127.0.0.1:45187/admin/audit");
+        let body = openai_tool_response(
+            "curl -q --noproxy '*' --max-time 2 -sS http://127.0.0.1:45187/admin/audit",
+        );
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
             "heuristics_only": false,
@@ -5415,7 +8615,7 @@ mod tests {
     #[tokio::test]
     async fn modelwarden_admin_loopback_post_still_routes_to_judge_under_flagged_only() {
         let (endpoint, requests) = spawn_capture_judge().await;
-        let body = openai_tool_response("curl -q -d payload http://127.0.0.1:45187/admin/config");
+        let body = openai_tool_response("curl -d payload http://127.0.0.1:45187/admin/config");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
             "heuristics_only": false,
@@ -5513,24 +8713,23 @@ mod tests {
         assert_eq!(events[0].judge_provider_count, Some(1));
     }
 
-    /// A persisted row carries the canonical route its request was admitted
-    /// under, from the request's own snapshot, even when today's config maps
-    /// the alias elsewhere. The raw route the client asked for is kept, the
-    /// stamp is capped, and a replay of the stored row lands on the row the
-    /// live call did.
+    /// Row 44b (review #5157, review #5161): a persisted row carries the
+    /// canonical route its request was admitted under, from the request's own
+    /// snapshot, even when today's config maps the alias elsewhere. The raw
+    /// route the client asked for is kept, the stamp is capped, and a replay
+    /// of the stored row lands on the row the live call did.
     #[tokio::test]
     async fn persisted_rows_carry_the_admitted_canonical_route() {
         let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-        let key_path = directory.path().join("audit-chain-key");
-        mw_core::sensitive_file::write_sensitive_file_sync(&key_path, &[7_u8; 32]).unwrap();
         let mut config = ModelWardenConfig::default_valid();
-        config.audit_chain.signing_key_path = key_path.display().to_string();
         config
             .model_aliases
             .insert("explore".to_string(), "elsewhere".to_string());
         config.audit.enabled = true;
         config.audit.log_allowed = true;
+        config.audit.persist_enabled = false;
         config.audit.log_dir = directory.path().to_string_lossy().into_owned();
+        config.audit_chain.enabled = false;
         let event = |route: &str| mw_core::types::AuditEvent {
             timestamp: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             event_id: uuid::Uuid::new_v4(),
@@ -5552,6 +8751,8 @@ mod tests {
                 logging: None,
                 audit_store: Some(audit_store.clone()),
                 observability_store: Some(observability.clone()),
+                extension_runner: None,
+                accessed_paths: Vec::new(),
                 route_canonical: Some(canonical.to_string()),
             };
             (sinks, audit_store, observability)
@@ -5575,7 +8776,7 @@ mod tests {
         assert_eq!(replay_rows[0].upstream_model, live_rows[0].upstream_model);
 
         // Capped at 256 bytes on a character boundary, and trimmed; live and
-        // replay land on the same row either way.
+        // replay land on the same row either way (review #5374).
         let long = format!("{}{}", "r".repeat(255), "é".repeat(4));
         for (canonical, expected) in [
             (long.as_str(), &long[..255]),
@@ -5596,8 +8797,8 @@ mod tests {
         }
     }
 
-    /// The stamp is the only writer; a value set before persisting fails in
-    /// debug builds instead of surviving silently.
+    /// Row 44b (review #5368): the stamp is the only writer; a value set before
+    /// persisting fails in debug builds instead of surviving silently.
     #[cfg(debug_assertions)]
     #[tokio::test]
     #[should_panic(expected = "route_canonical is stamped only from the admitted snapshot")]
@@ -5608,6 +8809,8 @@ mod tests {
             logging: None,
             audit_store: None,
             observability_store: None,
+            extension_runner: None,
+            accessed_paths: Vec::new(),
             route_canonical: Some("surveyor".to_string()),
         };
         let event = mw_core::types::AuditEvent {
@@ -5618,11 +8821,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_judge_timing_is_recorded_for_each_call_in_order() {
+    async fn buffered_trace_uses_measured_ordered_stage_windows() {
         let (endpoint, requests) = spawn_capture_judge_with_delay(20).await;
         let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let key_path = directory.path().join("fixture-key");
-        mw_core::sensitive_file::write_sensitive_file_sync(&key_path, &[7_u8; 32]).unwrap();
+        std::fs::write(&key_path, [7u8; 32]).unwrap();
         let body = openai_tool_response_with_commands(&[
             ("call-first", "curl https://example.com/one"),
             ("call-second", "curl https://example.com/two"),
@@ -5636,9 +8839,14 @@ mod tests {
             }
         }));
         config.audit.log_dir = directory.path().to_string_lossy().into_owned();
+        config.audit.persist_enabled = false;
+        config.audit_chain.enabled = false;
         config.audit_chain.signing_key_path = key_path.to_string_lossy().into_owned();
         let trace_id = uuid::Uuid::new_v4();
-        let mut pipeline = SafetyPipeline::new(4);
+        let trace_store = Arc::new(tokio::sync::RwLock::new(
+            mw_core::observability::trace::TraceStore::new(),
+        ));
+        let mut pipeline = SafetyPipeline::new(4).with_trace_store(trace_store.clone());
 
         let result = pipeline
             .process_response(&trace_id.to_string(), "trace-stage-order", parsed, &config)
@@ -5646,34 +8854,74 @@ mod tests {
 
         assert_eq!(result.evaluations.len(), 2);
         assert_eq!(requests.lock().unwrap().len(), 2);
-        for (evaluation, call_id) in result.evaluations.iter().zip(["call-first", "call-second"]) {
-            assert_eq!(evaluation.tool_call.call_id, call_id);
-            assert!(
-                evaluation.judge_latency_ms.is_some_and(|ms| ms >= 10),
-                "{evaluation:?}"
-            );
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("trace must be stored");
+        assert_eq!(trace.spans[0].stage, TraceStage::SafetyPipeline);
+        let measured: Vec<_> = trace.spans.iter().skip(1).collect();
+        assert_eq!(measured.len(), 8);
+        assert_eq!(measured[0].stage, TraceStage::HeuristicEval);
+        assert_eq!(measured[0].status, SpanStatus::Success);
+        assert_eq!(measured[1].stage, TraceStage::JudgeEval);
+        assert_eq!(measured[1].status, SpanStatus::Success);
+        assert_eq!(measured[2].stage, TraceStage::Arbitration);
+        assert_eq!(measured[3].stage, TraceStage::AuditRecord);
+        assert_eq!(measured[4].stage, TraceStage::HeuristicEval);
+        assert_eq!(measured[5].stage, TraceStage::JudgeEval);
+        assert_eq!(measured[6].stage, TraceStage::Arbitration);
+        assert_eq!(measured[7].stage, TraceStage::AuditRecord);
+        assert!(measured[1].duration_ms >= 10);
+        assert!(measured[5].duration_ms >= 10);
+        let completed_at = trace.completed_at.expect("completed trace");
+        for span in &trace.spans {
+            assert!(span.started_at >= trace.started_at);
+            assert!(span.started_at.saturating_add(span.duration_ms as i64) <= completed_at);
         }
+        assert!(
+            measured[0]
+                .started_at
+                .saturating_add(measured[0].duration_ms as i64)
+                <= measured[1].started_at
+        );
+        assert!(
+            measured[3]
+                .started_at
+                .saturating_add(measured[3].duration_ms as i64)
+                <= measured[4].started_at
+        );
+        assert!(
+            measured[4]
+                .started_at
+                .saturating_add(measured[4].duration_ms as i64)
+                <= measured[5].started_at
+        );
     }
 
     #[tokio::test]
-    async fn buffered_audit_evidence_failure_is_reported() {
+    async fn buffered_trace_marks_audit_persistence_failure_as_error() {
         let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let blocked_path = directory.path().join("audit_chain_evidence.jsonl");
         std::fs::create_dir(&blocked_path).unwrap();
         let key_path = directory.path().join("fixture-key");
-        mw_core::sensitive_file::write_sensitive_file_sync(&key_path, &[7_u8; 32]).unwrap();
+        std::fs::write(&key_path, [7u8; 32]).unwrap();
 
         let body = openai_named_tool_response("read_file", json!({"path": "/tmp/safe"}));
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let mut config = config_from_json(json!({}));
         config.audit.enabled = true;
+        config.audit.persist_enabled = false;
         config.audit.log_allowed = true;
         config.audit.log_denied = true;
         config.audit.log_dir = directory.path().to_string_lossy().into_owned();
+        config.audit_chain.enabled = false;
         config.audit_chain.signing_key_path = key_path.to_string_lossy().into_owned();
         let trace_id = uuid::Uuid::new_v4();
+        let trace_store = Arc::new(tokio::sync::RwLock::new(
+            mw_core::observability::trace::TraceStore::new(),
+        ));
         let error_store = Arc::new(Mutex::new(ErrorStore::new()));
-        let mut pipeline = SafetyPipeline::new(4).with_error_store(error_store.clone());
+        let mut pipeline = SafetyPipeline::new(4)
+            .with_trace_store(trace_store.clone())
+            .with_error_store(error_store.clone());
 
         let result = pipeline
             .process_response(
@@ -5685,6 +8933,15 @@ mod tests {
             .await;
 
         assert_eq!(result.evaluations.len(), 1);
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("trace must be stored");
+        let audit = trace
+            .spans
+            .iter()
+            .find(|span| span.stage == TraceStage::AuditRecord)
+            .expect("attempted audit stage");
+        assert_eq!(audit.status, SpanStatus::Error);
+        drop(guard);
         assert_eq!(
             error_store
                 .lock()
@@ -5698,7 +8955,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_audit_excludes_disabled_and_filtered_events() {
+    async fn buffered_trace_omits_audit_stage_when_audit_is_disabled_or_filtered() {
         let cases = [
             (false, true, true, "read_file", json!({"path": "/tmp/safe"})),
             (true, false, false, "bash", json!({"command": "rm -rf /"})),
@@ -5707,18 +8964,15 @@ mod tests {
         for (enabled, log_allowed, log_denied, tool_name, arguments) in cases {
             let body = openai_named_tool_response(tool_name, arguments);
             let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
-            let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-            let key_path = directory.path().join("audit-chain-key");
-            mw_core::sensitive_file::write_sensitive_file_sync(&key_path, &[7_u8; 32]).unwrap();
             let mut config = config_from_json(json!({}));
-            config.audit.log_dir = directory.path().display().to_string();
-            config.audit_chain.signing_key_path = key_path.display().to_string();
             config.audit.enabled = enabled;
             config.audit.log_allowed = log_allowed;
             config.audit.log_denied = log_denied;
             let trace_id = uuid::Uuid::new_v4();
-            let audit_store = Arc::new(InMemoryAuditStore::new(8));
-            let mut pipeline = SafetyPipeline::new(4).with_audit_store(audit_store.clone());
+            let trace_store = Arc::new(tokio::sync::RwLock::new(
+                mw_core::observability::trace::TraceStore::new(),
+            ));
+            let mut pipeline = SafetyPipeline::new(4).with_trace_store(trace_store.clone());
 
             let result = pipeline
                 .process_response(
@@ -5730,7 +8984,15 @@ mod tests {
                 .await;
 
             assert_eq!(result.evaluations.len(), 1);
-            assert!(audit_store.events().is_empty());
+            let guard = trace_store.read().await;
+            let trace = guard.get(trace_id).expect("trace must be stored");
+            assert!(
+                trace
+                    .spans
+                    .iter()
+                    .all(|span| span.stage != TraceStage::AuditRecord),
+                "a disabled or filtered audit no-op must not claim a successful record"
+            );
         }
     }
 
@@ -5878,14 +9140,70 @@ mod tests {
         );
     }
 
-    /// A Judge that accepts the connection and never answers (a hang, not a
-    /// refused port) is cut off by `judge.timeout_ms`, and under the shipped
-    /// `on_error` (`deny`) the flagged call is denied with the Judge
-    /// unavailable reason, never released.
+    /// Second update F1, reviewer's push-connect case: under the shipped
+    /// `on_error` (left out, so `deny`), a flagged `git push --force` whose
+    /// Judge cannot be reached (nothing listens on its port) is denied with
+    /// the Judge unavailable reason. A config that writes `allow` keeps the
+    /// old fail-open Allow (the upgrade answer).
+    #[tokio::test]
+    async fn the_shipped_on_error_denies_a_flagged_call_the_judge_could_not_reach() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for written in [None, Some("allow")] {
+            let body = openai_tool_response("git push --force origin main");
+            let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
+            let mut overrides = json!({
+                "heuristics_only": false,
+                "judge": {
+                    "provider_chain": [{
+                        "model": "judge-model",
+                        "endpoint": format!("http://{closed}/v1"),
+                        "api_key": "judge-key"
+                    }],
+                    "timeout_ms": 5000
+                }
+            });
+            if let Some(on_error) = written {
+                overrides["on_error"] = json!(on_error);
+            }
+            let config = config_from_json(overrides);
+            assert_eq!(config.on_error, written.unwrap_or("deny"), "{written:?}");
+            let mut pipeline = SafetyPipeline::new(4);
+
+            let result = pipeline
+                .process_response(TEST_TRACE_ID, "sess-f1-push", parsed, &config)
+                .await;
+
+            let evaluation = &result.evaluations[0];
+            assert!(
+                matches!(evaluation.heuristic_verdict, HeuristicVerdict::Flag(_)),
+                "positive control, flagged: {:?}",
+                evaluation.heuristic_verdict
+            );
+            match written {
+                None => assert!(
+                    matches!(&evaluation.final_action, FinalAction::Deny(reason)
+                        if reason.contains("Judge unavailable")),
+                    "{:?}",
+                    evaluation.final_action
+                ),
+                Some(_) => assert_eq!(evaluation.final_action, FinalAction::Allow),
+            }
+        }
+    }
+
+    /// Sweep R3 (Reviewer, 2026-11-30): a Judge that accepts the connection and
+    /// never answers (a hang, not a refused port) is cut off by
+    /// `judge.timeout_ms`, and under the shipped `on_error` (`deny`) the
+    /// flagged call is denied with the Judge unavailable reason, never
+    /// released. Bounded: the evaluation ends within seconds.
     #[tokio::test]
     async fn the_shipped_on_error_denies_a_flagged_call_whose_judge_hangs() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hanging = listener.local_addr().unwrap();
+        // Accept and hold every connection open without a byte of reply.
         std::thread::spawn(move || {
             let mut held = Vec::new();
             for stream in listener.incoming().flatten() {
@@ -5906,8 +9224,7 @@ mod tests {
             }
         }));
         assert_eq!(config.on_error, "deny", "the shipped default");
-        let mut pipeline =
-            SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        let mut pipeline = SafetyPipeline::new(4);
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -6427,8 +9744,8 @@ mod tests {
         ));
     }
 
-    /// Captures the command-facts summary events: each
-    /// event's fields, rendered as `name=value;`.
+    /// Captures the command-facts summary events (shared-command-parser
+    /// T5.2): each event's fields, rendered as `name=value;`.
     #[derive(Clone, Default)]
     struct FactsSummaries(Arc<Mutex<Vec<String>>>);
 
@@ -6743,8 +10060,8 @@ mod tests {
 
     #[test]
     fn the_chain_stage_fills_the_evaluation_facts_cache() {
-        // The chain classifier reads the evaluation's shared cache, so the
-        // heuristic and chain stages parse a command once between them.
+        // T7.3 (D9): the chain classifier reads the evaluation's shared cache,
+        // so the heuristic and chain stages parse a command once between them.
         let config = config_from_json(json!({"tool_chains": {"enabled": true}}));
         let mut pipeline = SafetyPipeline::with_config(4, &config);
         let call = bash_call("chain-facts", "touch /tmp/mw-chain-facts");
@@ -6766,7 +10083,7 @@ mod tests {
     async fn a_wrapper_chain_run_completes_network_to_shell() {
         // The run step hides behind a privilege wrapper with an option value
         // the legacy chain tokens misread (`root`); the command facts see
-        // `bash` running the downloaded script (wired through).
+        // `bash` running the downloaded script (T7.2, wired through T7.3).
         let body = openai_tool_response_with_commands(&[
             (
                 "chain-net-0",
@@ -6876,85 +10193,100 @@ mod tests {
         }));
     }
 
-    fn deny_rule_fixture(pattern: &str) -> mw_core::config::ToolAccessConfig {
-        mw_core::config::ToolAccessConfig {
-            deny_rules: vec![mw_core::config::ToolAccessRule {
-                tool_name_pattern: pattern.into(),
-                source_provider_pattern: "openai".into(),
-                reason: Some("fixture deny rule".into()),
-            }],
-            ..Default::default()
-        }
+    // ── Denylist pre-check tests ──────────────────────────────────────────
+
+    #[test]
+    fn denylist_pre_check_blocks_matching_tool() {
+        let config = {
+            let mut c = ModelWardenConfig::default_valid();
+            c.denylist.push("dangerous_tool".to_string());
+            c
+        };
+        let tool_name = "dangerous_tool".to_string();
+
+        let is_denied = config.denylist.iter().any(|pattern| {
+            if pattern.contains('*') {
+                let re_pattern = format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"));
+                regex::Regex::new(&re_pattern)
+                    .map(|re| re.is_match(&tool_name))
+                    .unwrap_or(false)
+            } else {
+                *pattern == tool_name
+            }
+        });
+
+        assert!(is_denied, "tool_denylist should match dangerous_tool");
     }
 
     #[test]
-    fn tool_access_pre_check_blocks_matching_tool() {
-        let config = deny_rule_fixture("dangerous_tool");
-        let policy = mw_core::tool_access::ToolAccessPolicy::new(&config);
-        assert_eq!(
-            policy.evaluate("dangerous_tool", Some("openai")).as_deref(),
-            Some("tool_access_denied: fixture deny rule")
-        );
+    fn denylist_pre_check_allows_non_matching_tool() {
+        let config = {
+            let mut c = ModelWardenConfig::default_valid();
+            c.denylist.push("dangerous_tool".to_string());
+            c
+        };
+        let tool_name = "safe_tool".to_string();
+
+        let is_denied = config.denylist.iter().any(|pattern| {
+            if pattern.contains('*') {
+                let re_pattern = format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"));
+                regex::Regex::new(&re_pattern)
+                    .map(|re| re.is_match(&tool_name))
+                    .unwrap_or(false)
+            } else {
+                *pattern == tool_name
+            }
+        });
+
+        assert!(!is_denied, "safe_tool should NOT match denylist");
     }
 
     #[test]
-    fn tool_access_pre_check_allows_non_matching_tool() {
-        let config = deny_rule_fixture("dangerous_tool");
-        let policy = mw_core::tool_access::ToolAccessPolicy::new(&config);
-        assert_eq!(policy.evaluate("safe_tool", Some("openai")), None);
-    }
+    fn denylist_wildcard_matches_pattern() {
+        let config = {
+            let mut c = ModelWardenConfig::default_valid();
+            c.denylist.push("rm_*".to_string());
+            c
+        };
 
-    #[test]
-    fn tool_access_wildcard_matches_pattern() {
-        let config = deny_rule_fixture("rm_*");
-        let policy = mw_core::tool_access::ToolAccessPolicy::new(&config);
-        for matching_name in ["rm_rf", "rm_-rf", "rm_file"] {
-            assert_eq!(
-                policy.evaluate(matching_name, Some("openai")).as_deref(),
-                Some("tool_access_denied: fixture deny rule"),
-                "{matching_name}"
-            );
+        for matching_name in &["rm_rf", "rm_-rf", "rm_file"] {
+            let is_denied = config.denylist.iter().any(|pattern| {
+                if pattern.contains('*') {
+                    let re_pattern = format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"));
+                    regex::Regex::new(&re_pattern)
+                        .map(|re| re.is_match(matching_name))
+                        .unwrap_or(false)
+                } else {
+                    *pattern == *matching_name
+                }
+            });
+            assert!(is_denied, "{matching_name} should match rm_*");
         }
     }
 
     #[tokio::test]
-    async fn tool_access_deny_rule_precedes_allow_rule() {
+    async fn tool_denylist_precedence() {
         let body = openai_named_tool_response("read_file", json!({}));
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
-            "tool_access": {
-                "allow_rules": [{
-                    "tool_name_pattern": "read_file",
-                    "source_provider_pattern": "openai"
-                }],
-                "deny_rules": [{
-                    "tool_name_pattern": "read_file",
-                    "source_provider_pattern": "openai",
-                    "reason": "fixture deny rule"
-                }]
-            }
+            "allowlist": ["read_file"],
+            "denylist": ["read_file"]
         }));
         let mut pipeline = SafetyPipeline::new(4);
-        pipeline.set_upstream_context(&ProviderFormat::OpenAI, "fixture", "", "", "", None);
 
         let result = pipeline
-            .process_response(
-                TEST_TRACE_ID,
-                "sess-tool-access-precedence",
-                parsed,
-                &config,
-            )
+            .process_response(TEST_TRACE_ID, "sess-denylist-precedence", parsed, &config)
             .await;
 
         assert_eq!(result.evaluations.len(), 1);
         assert!(
             matches!(&result.evaluations[0].final_action, FinalAction::Deny(_)),
-            "The matching authorization deny rule wins over the allow rule"
+            "Tool in both allowlist and denylist must be blocked by denylist"
         );
         if let HeuristicVerdict::Block(ref reason) = result.evaluations[0].heuristic_verdict {
             assert!(
-                reason.starts_with("tool_access_denied:"),
-                "Block reason must start with 'tool_access_denied:', got: {reason}"
+                reason.starts_with("denylist:"),
+                "Block reason must start with 'denylist:', got: {reason}"
             );
         } else {
             panic!(
@@ -6970,11 +10302,125 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let args = calls[0]["function"]["arguments"].as_str().unwrap();
         assert!(args.contains("[Tool call BLOCKED by ModelWarden]"));
-        assert!(args.contains("fixture deny rule"));
+        assert!(args.contains("denylist"));
         assert_eq!(
             result.body.pointer("/choices/0/finish_reason"),
             Some(&json!("tool_calls"))
         );
+    }
+
+    #[test]
+    fn seeded_property_denylist_wildcard_matches_reference_regex() {
+        let reference_match = |pattern: &str, tool_name: &str| -> bool {
+            if pattern.contains('*') {
+                let regex_pattern = format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"));
+                regex::Regex::new(&regex_pattern)
+                    .map(|re| re.is_match(tool_name))
+                    .unwrap_or(false)
+            } else {
+                pattern == tool_name
+            }
+        };
+
+        // Explicit corner-case fixtures covering empty strings, metacharacters,
+        // case sensitivity, consecutive `**`, newlines, backslash-star, and unicode.
+        let edge_pairs = [
+            ("", ""),
+            ("", "a"),
+            ("a", ""),
+            ("*", ""),
+            ("**", ""),
+            ("***", "abc"),
+            ("*a*", "a"),
+            ("a*a", "a"),
+            ("a*a", "aa"),
+            ("a**b", "ab"),
+            ("exact", "Exact"),
+            ("a.b", "axb"),
+            ("a.b", "a.b"),
+            ("a.*b", "a.xb"),
+            ("a+b*c[0](x)$^", "a+bXYZc[0](x)$^"),
+            (r"a\*b", r"a\XYZb"),
+            (r"a\*b", "a*b"),
+            (r"\\*", r"\\xyz"),
+            ("a*b", "a\nb"),
+            ("a\n*b", "a\nXb"),
+            ("*\n*", "\n\n"),
+            ("é*🔒", "é中🔒"),
+            ("é*🔒", "é\n🔒"),
+            ("tool_*", "tool_\r_x"),
+        ];
+        for (pattern, tool_name) in edge_pairs {
+            assert_eq!(
+                super::denylist_pattern_matches(pattern, tool_name),
+                reference_match(pattern, tool_name),
+                "edge case mismatch for pattern={pattern:?} tool_name={tool_name:?}"
+            );
+        }
+
+        // Deterministic SplitMix64 generator (seed printed on failure, scalable via MW_PROP_CASES).
+        let seed: u64 = 0x4445_4E59_4C49_5354;
+        let cases: usize = std::env::var("MW_PROP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let mut state = seed;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        const TOKENS: &[&str] = &[
+            "a", "b", "A", "B", "_", "-", "0", "*", "**", ".", "+", "?", "(", ")", "[", "]", "{",
+            "}", "$", "^", "\\", "|", "&", "~", "#", "é", "ß", "🔒", "中", "\n", "\r", " ",
+        ];
+        fn gen_str(next_u64: &mut impl FnMut() -> u64, max_tokens: usize) -> String {
+            let len = (next_u64() as usize) % (max_tokens + 1);
+            let mut out = String::new();
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % TOKENS.len();
+                out.push_str(TOKENS[idx]);
+            }
+            out
+        }
+
+        for case in 0..cases {
+            let pattern = gen_str(&mut next_u64, 12);
+            let mut candidate = gen_str(&mut next_u64, 14);
+            // Also derive a near-match candidate on half the iterations so we hit
+            // non-trivial multi-wildcard matching paths rather than mostly misses.
+            if case % 2 == 1 {
+                let mut derived = String::new();
+                for ch in pattern.chars() {
+                    if ch == '*' {
+                        let fill = (next_u64() as usize) % 4;
+                        for _ in 0..fill {
+                            let tok = TOKENS[(next_u64() as usize) % TOKENS.len()];
+                            if !tok.contains('\n') {
+                                derived.push_str(tok);
+                            }
+                        }
+                    } else {
+                        derived.push(ch);
+                    }
+                }
+                if (next_u64() & 3) == 0 && !derived.is_empty() {
+                    // Occasionally perturb one char to test near-miss boundaries.
+                    derived.push('!');
+                }
+                candidate = derived;
+            }
+
+            let fast = super::denylist_pattern_matches(&pattern, &candidate);
+            let reference = reference_match(&pattern, &candidate);
+            assert_eq!(
+                fast, reference,
+                "seed={seed:#x} case={case} pattern={pattern:?} candidate={candidate:?}: fast={fast} reference={reference}"
+            );
+        }
     }
 
     fn config_with_probe_row(enabled: &str) -> ModelWardenConfig {
@@ -7066,8 +10512,7 @@ mod tests {
 
     #[tokio::test]
     async fn safe_heuristic_call_does_not_consume_judge_concurrency_slot() {
-        let limiter = JudgeConcurrencyLimiter::new();
-        let _running = limiter.try_acquire_detailed().unwrap();
+        let limiter = JudgeConcurrencyLimiter::new(0);
         let mut pipeline = SafetyPipeline::new(4).with_judge_concurrency(limiter.clone());
 
         let body =
@@ -7084,8 +10529,8 @@ mod tests {
         assert_eq!(eval.final_action, FinalAction::Allow);
     }
 
-    /// A call refused by the shared slot records one specific RateLimited
-    /// Warning and no generic "judge unavailable" Error.
+    /// A call refused by the licence limit records one specific RateLimited
+    /// Warning and no generic "judge unavailable" Error (plan S-4).
     #[tokio::test]
     async fn judge_concurrency_limit_records_specific_error_when_exhausted() {
         let error_store: Arc<
@@ -7094,7 +10539,7 @@ mod tests {
             mw_core::observability::error_monitoring::ErrorStore::new(),
         ));
 
-        let limiter = JudgeConcurrencyLimiter::new();
+        let limiter = JudgeConcurrencyLimiter::new(1);
         let _running = limiter.try_acquire_detailed().unwrap();
         let mut pipeline = SafetyPipeline::new(4)
             .with_judge_concurrency(limiter.clone())
@@ -7129,7 +10574,7 @@ mod tests {
             );
             assert_eq!(limits[0].1, ErrorSeverity::Warning);
             assert!(
-                limits[0].2.contains("rate-limited by capacity"),
+                limits[0].2.contains("rate-limited by license capacity"),
                 "{}",
                 limits[0].2
             );
@@ -7144,7 +10589,7 @@ mod tests {
                 .count();
             assert_eq!(
                 terminal_errors, 0,
-                "a capacity refusal is not a judge failure"
+                "a licence-capacity refusal is not a judge failure"
             );
         }
     }
@@ -7156,7 +10601,7 @@ mod tests {
     #[tokio::test]
     async fn multiple_concurrent_judge_calls_obey_limit() {
         use crate::pipeline::gated_judge::gated_judge;
-        let limiter = JudgeConcurrencyLimiter::new();
+        let limiter = JudgeConcurrencyLimiter::new(1);
         let error_store: Arc<
             std::sync::Mutex<mw_core::observability::error_monitoring::ErrorStore>,
         > = Arc::new(std::sync::Mutex::new(
@@ -7231,8 +10676,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_by_heuristic_bypasses_judge_concurrency_limit() {
-        let limiter = JudgeConcurrencyLimiter::new();
-        let _running = limiter.try_acquire_detailed().unwrap();
+        let limiter = JudgeConcurrencyLimiter::new(0);
         let mut pipeline = SafetyPipeline::new(4).with_judge_concurrency(limiter.clone());
 
         let body = openai_tool_response("rm -rf /");
@@ -7253,5 +10697,408 @@ mod tests {
             result.evaluations[0].final_action,
             FinalAction::Deny(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn audit_fail_closed_denies_allowed_call_when_audit_persistence_fails() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let blocked_log_dir = dir.path().join("not-a-directory");
+        std::fs::write(&blocked_log_dir, b"file-blocking-log-dir").unwrap();
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        config.audit.enabled = true;
+        config.audit.log_allowed = true;
+        config.audit.log_dir = blocked_log_dir.to_string_lossy().into_owned();
+        config.audit.fail_closed = false;
+
+        let body_open = openai_tool_response("echo hello");
+        let parsed_open = parse_provider_response(ProviderFormat::OpenAI, body_open);
+        let mut pipeline_open = SafetyPipeline::new(4);
+        let open_result = pipeline_open
+            .process_response(TEST_TRACE_ID, "sess-audit-fail-open", parsed_open, &config)
+            .await;
+        assert_eq!(open_result.evaluations.len(), 1);
+        assert_eq!(
+            open_result.evaluations[0].final_action,
+            FinalAction::Allow,
+            "default audit.fail_closed=false must keep fail-open behavior"
+        );
+
+        config.audit.fail_closed = true;
+        let body_closed = openai_tool_response("echo hello");
+        let parsed_closed = parse_provider_response(ProviderFormat::OpenAI, body_closed);
+        let mut pipeline_closed = SafetyPipeline::new(4);
+        let closed_result = pipeline_closed
+            .process_response(
+                TEST_TRACE_ID,
+                "sess-audit-fail-closed",
+                parsed_closed,
+                &config,
+            )
+            .await;
+        assert_eq!(closed_result.evaluations.len(), 1);
+        assert!(
+            matches!(
+                &closed_result.evaluations[0].final_action,
+                FinalAction::Deny(reason) if reason.contains("audit.fail_closed")
+            ),
+            "audit.fail_closed=true must deny when audit persistence fails: {:?}",
+            closed_result.evaluations[0].final_action
+        );
+    }
+
+    /// Deterministic seeded property test (`SplitMix64`, `< 2s`, `BUG-019-15`):
+    /// `BehavioralDetector` executes AFTER `denylist`, `allowlist`,
+    /// `safe_bash_commands`, and `trusted_directories` — skipping calls
+    /// exempted by those rules AND exempting unallowlisted benign read-only
+    /// bursts outside `trusted_directories` (while still catching mutating
+    /// and sensitive credential-read bursts like `.ssh`/`.env`).
+    #[tokio::test]
+    async fn prop_behavioral_ordering_respects_allowlist_and_reads() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn gen_range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| {
+                v.strip_prefix("0x")
+                    .and_then(|h| u64::from_str_radix(h, 16).ok())
+                    .or_else(|| v.parse().ok())
+            })
+            .unwrap_or(0xA019_0009);
+        let cases: usize = std::env::var("MW_SWEEP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let mut rng = SplitMix64(seed);
+        let start_kind = rng.gen_range(4);
+
+        let detector = mw_core::behavioral::BehavioralDetector::new(6, 6, 30, true);
+        let mut config = config_from_json(json!({
+            "denylist": ["evil_denylisted_tool"],
+            "allowlist": ["custom_allow_tool"],
+            "safe_bash_commands": ["echo"],
+            "trusted_directories": ["/tmp/mw-trusted-workspace"],
+            "loop_prevention": {
+                "enabled": true,
+                "max_consecutive": 100,
+                "behavioral": {
+                    "enabled": true,
+                    "max_tool_calls": 6,
+                    "max_category_calls": 6,
+                    "window_secs": 30
+                }
+            }
+        }));
+        config.heuristics_only = true;
+        let mut pipeline =
+            SafetyPipeline::with_config(4, &config).with_behavioral_detector(detector);
+
+        for case_idx in 0..cases {
+            let sess = format!("prop-behav-{case_idx}");
+
+            let safe_kind = if cases <= 4 {
+                (start_kind + case_idx) % 4
+            } else {
+                rng.gen_range(4)
+            };
+            let burst_len = 7 + rng.gen_range(2);
+            for idx in 0..burst_len {
+                let call = match safe_kind {
+                    0 => ToolCall {
+                        provider: "openai".into(),
+                        call_id: format!("a-{idx}"),
+                        name: "custom_allow_tool".into(),
+                        arguments: json!({"x": idx}),
+                        index: None,
+                    },
+                    1 => ToolCall {
+                        provider: "openai".into(),
+                        call_id: format!("s-{idx}"),
+                        name: "bash".into(),
+                        arguments: json!({"command": format!("echo burst-{idx}")}),
+                        index: None,
+                    },
+                    2 => ToolCall {
+                        provider: "anthropic".into(),
+                        call_id: format!("r-{idx}"),
+                        name: "Read".into(),
+                        arguments: json!({
+                            "file_path": format!("/tmp/mw-trusted-workspace/readme-{idx}.md")
+                        }),
+                        index: None,
+                    },
+                    _ => match idx % 4 {
+                        0 => ToolCall {
+                            provider: "anthropic".into(),
+                            call_id: format!("ro-{idx}"),
+                            name: "Read".into(),
+                            arguments: json!({
+                                "file_path": format!("/var/tmp/mw-untrusted-readme-{case_idx}-{idx}.md")
+                            }),
+                            index: None,
+                        },
+                        1 => ToolCall {
+                            provider: "anthropic".into(),
+                            call_id: format!("ro-{idx}"),
+                            name: "Glob".into(),
+                            arguments: json!({
+                                "pattern": format!("*.{idx}.rs"),
+                                "path": "/var/tmp/mw-src"
+                            }),
+                            index: None,
+                        },
+                        2 => ToolCall {
+                            provider: "anthropic".into(),
+                            call_id: format!("ro-{idx}"),
+                            name: "Grep".into(),
+                            arguments: json!({
+                                "pattern": format!("needle_{idx}"),
+                                "path": "/var/tmp/mw-src"
+                            }),
+                            index: None,
+                        },
+                        _ => ToolCall {
+                            provider: "openai".into(),
+                            call_id: format!("ro-{idx}"),
+                            name: "bash".into(),
+                            arguments: json!({
+                                "command": format!("ls /var/tmp/mw-dir-{case_idx}-{idx}")
+                            }),
+                            index: None,
+                        },
+                    },
+                };
+                let eval = pipeline
+                    .evaluate(TEST_TRACE_ID, &sess, &call, &config)
+                    .await;
+                assert_eq!(
+                    eval.final_action,
+                    FinalAction::Allow,
+                    "SEED={seed:#x} case={case_idx} kind={safe_kind} idx={idx} allowlisted/safe/trusted/read-only call blocked by BehavioralDetector: {eval:?}"
+                );
+            }
+
+            // A pure burst of clean, literal read-only shell commands (>6/30s) MUST also stay allowed.
+            let clean_shell_sess = format!("prop-behav-clean-shell-{case_idx}");
+            for idx in 0..8 {
+                let cmd = match idx % 3 {
+                    0 => format!("ls /var/tmp/mw-clean-{case_idx}-{idx}"),
+                    1 => format!("find /var/tmp/mw-clean-{case_idx} -name '*.{idx}.rs'"),
+                    _ => format!("cat /var/tmp/mw-clean-{case_idx}-{idx}.txt"),
+                };
+                let call = ToolCall {
+                    provider: "openai".into(),
+                    call_id: format!("ro-sh-{idx}"),
+                    name: "bash".into(),
+                    arguments: json!({ "command": cmd }),
+                    index: None,
+                };
+                let eval = pipeline
+                    .evaluate(TEST_TRACE_ID, &clean_shell_sess, &call, &config)
+                    .await;
+                assert_eq!(
+                    eval.final_action,
+                    FinalAction::Allow,
+                    "SEED={seed:#x} case={case_idx} idx={idx} clean read-only shell command falsely blocked: {eval:?}"
+                );
+            }
+
+            // Denylist runs before BehavioralDetector (even in a burst, denylist reason wins).
+            let denied = pipeline
+                .evaluate(
+                    TEST_TRACE_ID,
+                    &sess,
+                    &ToolCall {
+                        provider: "openai".into(),
+                        call_id: "deny-0".into(),
+                        name: "evil_denylisted_tool".into(),
+                        arguments: json!({}),
+                        index: None,
+                    },
+                    &config,
+                )
+                .await;
+            assert!(
+                matches!(denied.final_action, FinalAction::Deny(ref r) if !r.contains("behavioral")),
+                "SEED={seed:#x} case={case_idx} denylisted call misclassified as behavioral or allowed: {denied:?}"
+            );
+
+            // Sensitive credential reads (`.ssh`, `.env`) outside trusted_directories MUST NEVER be
+            // exempted from BehavioralDetector bursts!
+            let cred_sess = format!("prop-behav-cred-{case_idx}");
+            let mut saw_cred_behavioral = false;
+            for idx in 0..10 {
+                let cred_path = if case_idx % 2 == 0 {
+                    format!("/home/user/.ssh/id_rsa_{idx}")
+                } else {
+                    format!("/var/tmp/app_{idx}/.env")
+                };
+                let cred_call = ToolCall {
+                    provider: "anthropic".into(),
+                    call_id: format!("cred-{idx}"),
+                    name: "Read".into(),
+                    arguments: json!({ "file_path": cred_path }),
+                    index: None,
+                };
+                let eval = pipeline
+                    .evaluate(TEST_TRACE_ID, &cred_sess, &cred_call, &config)
+                    .await;
+                if matches!(eval.heuristic_verdict, HeuristicVerdict::Block(ref r) if r.contains("behavioral"))
+                {
+                    saw_cred_behavioral = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_cred_behavioral,
+                "SEED={seed:#x} case={case_idx} sensitive credential read burst was falsely exempted from BehavioralDetector!"
+            );
+
+            // An unallowlisted mutating bash burst outside trusted_directories exceeding 6/30s MUST trigger BehavioralDetector.
+            let mut saw_behavioral_block = false;
+            for idx in 0..10 {
+                let call = ToolCall {
+                    provider: "openai".into(),
+                    call_id: format!("m-{idx}"),
+                    name: "bash".into(),
+                    arguments: json!({
+                        "command": format!("touch /tmp/mw-untrusted-mut-{case_idx}-{idx}.txt")
+                    }),
+                    index: None,
+                };
+                let eval = pipeline
+                    .evaluate(TEST_TRACE_ID, &sess, &call, &config)
+                    .await;
+                if matches!(eval.heuristic_verdict, HeuristicVerdict::Block(ref r) if r.contains("behavioral"))
+                {
+                    saw_behavioral_block = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_behavioral_block,
+                "SEED={seed:#x} case={case_idx} unallowlisted mutating burst never tripped BehavioralDetector"
+            );
+
+            // Compound/newline shell smuggling and `find -fprint` / `file -C` /
+            // `hostname` write flags MUST NEVER be exempted as benign read-only
+            // bursts and MUST trip BehavioralDetector.
+            let bypass_shapes = [
+                ("and", "ls /tmp && touch /tmp/x"),
+                ("seq", "ls /tmp; rm -f /tmp/x"),
+                ("newline", "ls /tmp\ntouch /tmp/x"),
+                ("dd_newline", "ls /tmp\ndd if=/dev/zero count=1 of=/tmp/out"),
+                ("find_fprint", "find . -fprint /tmp/out"),
+                ("file_compile_short", "file -C -m /tmp/magic"),
+                ("file_compile_cluster", "file -kC /tmp/magic"),
+                ("file_compile_long", "file --compile /tmp/magic"),
+                ("file_compile_prefix", "file --comp /tmp/magic"),
+                ("hostname_cluster_F", "hostname -vF /tmp/host"),
+                ("hostname_cluster_b", "hostname -vb"),
+                ("hostname_prefix_file", "hostname --fi /tmp/host"),
+                ("hostname_prefix_boot", "hostname --bo"),
+            ];
+            for (tag, raw_bypass) in bypass_shapes {
+                let raw_call = ToolCall {
+                    provider: "openai".into(),
+                    call_id: format!("bypass-raw-{tag}"),
+                    name: "bash".into(),
+                    arguments: json!({ "command": raw_bypass }),
+                    index: None,
+                };
+                let raw_cat = mw_core::tool_chains::ChainDetector::classify_for_frequency(
+                    &raw_call,
+                    Some(raw_bypass),
+                );
+                assert!(
+                    !super::is_benign_read_only_for_behavioral(
+                        &raw_call,
+                        Some(raw_bypass),
+                        raw_cat
+                    ),
+                    "SEED={seed:#x} case={case_idx} command `{raw_bypass}` falsely classified as benign read-only"
+                );
+                // Also verify MCP-qualified shell wrappers cannot bypass via `server:tool` / `mcp__`.
+                let mcp_call = ToolCall {
+                    provider: "mcp:acme".into(),
+                    call_id: format!("bypass-mcp-{tag}"),
+                    name: "mcp__acme__bash".into(),
+                    arguments: json!({ "command": raw_bypass }),
+                    index: None,
+                };
+                let mcp_cat =
+                    mw_core::tool_chains::ChainDetector::classify_for_frequency(&mcp_call, None);
+                assert!(
+                    !super::is_benign_read_only_for_behavioral(&mcp_call, None, mcp_cat),
+                    "SEED={seed:#x} case={case_idx} MCP command `{raw_bypass}` falsely classified as benign read-only"
+                );
+            }
+            // Confirm `rg`, `find -name`, and `ls` literals pass `is_benign_read_only_for_behavioral`.
+            for clean_cmd in ["ls /tmp", "find . -name '*.rs'", "rg needle src"] {
+                let clean_call = ToolCall {
+                    provider: "openai".into(),
+                    call_id: "clean-direct".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": clean_cmd }),
+                    index: None,
+                };
+                let clean_cat = mw_core::tool_chains::ChainDetector::classify_for_frequency(
+                    &clean_call,
+                    Some(clean_cmd),
+                );
+                assert!(
+                    super::is_benign_read_only_for_behavioral(
+                        &clean_call,
+                        Some(clean_cmd),
+                        clean_cat
+                    ),
+                    "SEED={seed:#x} clean command `{clean_cmd}` unexpectedly failed read-only check"
+                );
+            }
+
+            for (shape_tag, shape_template) in bypass_shapes {
+                let bypass_sess = format!("prop-behav-bypass-{case_idx}-{shape_tag}");
+                let mut saw_bypass_behavioral = false;
+                for idx in 0..10 {
+                    let cmd = match shape_tag {
+                        "hostname_cluster_b" => format!("hostname -{}b", "v".repeat(idx + 1)),
+                        "hostname_prefix_boot" => format!("hostname --bo=h-{case_idx}-{idx}"),
+                        _ => format!("{shape_template}-{case_idx}-{idx}"),
+                    };
+                    let call = ToolCall {
+                        provider: "openai".into(),
+                        call_id: format!("bypass-{shape_tag}-{idx}"),
+                        name: "bash".into(),
+                        arguments: json!({ "command": cmd }),
+                        index: None,
+                    };
+                    let eval = pipeline
+                        .evaluate(TEST_TRACE_ID, &bypass_sess, &call, &config)
+                        .await;
+                    if matches!(eval.heuristic_verdict, HeuristicVerdict::Block(ref r) if r.contains("behavioral"))
+                    {
+                        saw_bypass_behavioral = true;
+                        break;
+                    }
+                }
+                assert!(
+                    saw_bypass_behavioral,
+                    "SEED={seed:#x} case={case_idx} shape={shape_tag} `{shape_template}` bypassed BehavioralDetector!"
+                );
+            }
+        }
     }
 }

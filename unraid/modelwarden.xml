@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>ModelWarden</Name>
+  <!-- Uses the official modelwarden/modelwarden:latest image (see https://modelwarden.ai/docs/docker#unraid). -->
+  <Repository>modelwarden/modelwarden:latest</Repository>
+  <Registry/>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://modelwarden.ai</Support>
+  <Project>https://modelwarden.ai</Project>
+  <Overview>ModelWarden is a safety proxy for AI coding agents. It checks the tool calls that models return, blocks dangerous ones and keeps an audit log. This container serves the proxy and its dashboard over HTTPS on port 3758, so other machines can use it; that needs a Professional or Enterprise licence token. Fill in the licence token and the name or IP address your clients use, then click Apply. The appdata folder is prepared automatically. To see the generated dashboard password and API key, open the container's Console and type: mw-credentials. Then open the WebUI and accept the browser's warning about the self-signed certificate. Running New Permissions on appdata later is safe: the container repairs its own file permissions on every start.</Overview>
+  <Category>Security: Network:Proxy</Category>
+  <WebUI>https://[IP]:[PORT:3758]/admin/</WebUI>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams>--read-only --tmpfs /tmp --cap-drop=ALL --cap-add=CHOWN --cap-add=FOWNER --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Requires the modelwarden/modelwarden:latest image (see https://modelwarden.ai/docs/docker#unraid). Remote access needs a Professional or Enterprise licence.</Requires>
+  <Config Name="HTTPS port" Target="3758" Default="3758" Mode="tcp" Description="Proxy and dashboard (HTTPS). Ignored on br0 or other custom networks, where the container has its own IP address." Type="Port" Display="always" Required="true" Mask="false">3758</Config>
+  <Config Name="Appdata" Target="/var/lib/modelwarden" Default="/mnt/user/appdata/modelwarden" Mode="rw" Description="Configuration, credentials, licence state, certificate and audit logs." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/modelwarden</Config>
+  <Config Name="Licence token" Target="MW_LICENSE_TOKEN" Default="" Mode="" Description="Professional or Enterprise licence token from the ModelWarden portal." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Server name or IP" Target="MW_TLS_SAN" Default="" Mode="" Description="The name or IP address your clients use to reach this container, for example server.local or 192.0.2.10 (on br0: the container's own IP). Comma-separated if several. Used for the HTTPS certificate, and the exact names may also open the dashboard (wildcards are not). Without a name here or in Dashboard names, the WebUI answers on localhost only." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Dashboard names" Target="MW_DASHBOARD_HOSTS" Default="" Mode="" Description="Optional. More comma-separated exact names or IP addresses that may open the dashboard, without ports or wildcards. Used on the first start, and on later starts while the list is still empty." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID that owns the appdata files (Unraid: 99, nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID for the appdata files (Unraid: 100, users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Client API key" Target="MW_API_KEY" Default="" Mode="" Description="Optional. Leave empty to generate one on first start." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Dashboard password" Target="MW_DASHBOARD_PASSWORD" Default="" Mode="" Description="Optional. Leave empty to generate one on first start." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+</Container>

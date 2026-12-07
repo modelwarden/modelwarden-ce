@@ -1,4 +1,4 @@
-//! Wrapper registry. Commands use harmless
+//! Wrapper registry (shared-command-parser plan T2.2). Commands use harmless
 //! placeholders only.
 
 use mw_core::command_facts::analyze;
@@ -303,8 +303,8 @@ fn registry_covers_all_legacy_tables() {
             missing.push(format!("{name} (wrapper_tools::PRIVESC_TOOLS)"));
         }
     }
-    // The walker hops every shared precommand word, and zsh's `repeat`, so the
-    // readers stay aligned with the wrapper registry.
+    // review #17520, review #17522: the walker hops every shared precommand
+    // word, and zsh's `repeat`, so the readers can't drift apart again.
     for name in mw_core::wrapper_tools::SHELL_PRECOMMAND_WORDS
         .iter()
         .chain(&["repeat"])
@@ -356,14 +356,23 @@ fn pinned_env_split_string_is_split_argv() {
             offset: "--split-string=".len()
         }
     );
-    // Not modelled: a dynamic payload, a missing operand, a clustered option.
-    for command in [
-        "env -S \"$MWX\"",
-        "env -S\"$MWX\"",
-        "env -S",
-        "env -iS 'mwmarkercmd'",
-        "env -vS'mwmarkercmd'",
-    ] {
+    // Clustered `-S` options and valued options before `-S` resolve to SplitArgv (Bug 10).
+    assert_eq!(
+        payload("env -iS 'mwmarkercmd'"),
+        Payload::SplitArgv {
+            index: 2,
+            offset: 0
+        }
+    );
+    assert_eq!(
+        payload("env -vS'mwmarkercmd'"),
+        Payload::SplitArgv {
+            index: 1,
+            offset: 3
+        }
+    );
+    // Not modelled: a dynamic payload or a missing operand.
+    for command in ["env -S \"$MWX\"", "env -S\"$MWX\"", "env -S"] {
         assert!(
             matches!(
                 payload(command),
@@ -461,8 +470,6 @@ fn env_split_string_that_cannot_be_modelled_exactly_is_incomplete() {
         "env -S 'mwtool #mwmarkercmd'",
         "env -S \"mwtool 'mwmarkercmd\"",
         "env -S '-S mwmarkercmd'",
-        "env -iS 'mwmarkercmd'",
-        "env -vS'mwmarkercmd'",
     ] {
         let facts = analyze(Dialect::PosixShell, command);
         let Completeness::Partial(gaps) = &facts.completeness else {
@@ -749,21 +756,29 @@ fn plain_and_dynamic_programs_are_not_wrappers() {
 }
 
 #[test]
-fn env_unset_before_split_string_fails_closed() {
-    // A split string after a valued `env` option is not modelled; the call is
-    // incomplete rather than guessed.
-    let facts = analyze(Dialect::PosixShell, "env -u MWV -S 'mwmarkercmd --go'");
-    assert!(
-        matches!(&facts.completeness, Completeness::Partial(gaps)
-            if gaps.iter().any(|gap| gap.kind == GapKind::IncompleteWrapper)),
-        "{:?}",
-        facts.completeness
-    );
+fn env_unset_before_split_string_resolves_inner_command() {
+    // Bug 10: valued `env` options (`-u`, `-C`, `--unset`, etc.) and short
+    // clusters (`-iS`, `-vS`) advance to `-S` so inner executions are visible.
+    for command in [
+        "env -u MWV -S 'mwmarkercmd --go'",
+        "env -iS 'mwmarkercmd --go'",
+        "env -vS'mwmarkercmd --go'",
+    ] {
+        let facts = analyze(Dialect::PosixShell, command);
+        assert!(
+            facts
+                .executions
+                .iter()
+                .any(|e| e.program.normalized == "mwmarkercmd"),
+            "{command}: {:?}",
+            facts.executions
+        );
+    }
 }
 
 #[test]
 fn sudo_assignments_are_not_the_program() {
-    // `sudo VAR=value PROGRAM` runs PROGRAM.
+    // Wave F (blind review MAJOR 1): `sudo VAR=value PROGRAM` runs PROGRAM.
     let facts = analyze(
         Dialect::PosixShell,
         "sudo MWV=1 mwmarkercmd --go; sudo -u mwuser MWV=1 MWW=2 mwmarkertwo",

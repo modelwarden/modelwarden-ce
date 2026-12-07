@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./hooks/session-start.mjs",
+        "command": "sh ./hooks/run-hook.sh session-start",
         "timeout": 15
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ./hooks/pre-invocation.mjs",
+        "command": "sh ./hooks/run-hook.sh pre-invocation",
         "timeout": 15
       }
     ],
@@ -20,8 +20,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./hooks/pre-tool-use.mjs",
-            "timeout": 3600
+            "command": "sh ./hooks/run-hook.sh pre-tool-use",
+            "timeout": 3600,
+            "onFailure": "block"
           }
         ]
       }
@@ -32,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./hooks/tool-outcome.mjs",
+            "command": "sh ./hooks/run-hook.sh tool-outcome",
             "timeout": 15
           }
         ]

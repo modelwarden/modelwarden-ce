@@ -1,5 +1,5 @@
 //! Streamed Responses events for a Responses client on a Chat Completions
-//! upstream.
+//! upstream (plan `streaming-chat-to-responses-bridge`, slices S1 and S2).
 //!
 //! Safety stays with the native Chat path. `provider_response` runs the
 //! upstream through `StreamPipeline(OpenAI)` and its response driver, which
@@ -8,17 +8,17 @@
 //! Responses events. It decides what may surface, when the stream ends and
 //! how items are identified:
 //! - only `choices[0].delta` content and tool calls, `finish_reason` and
-//!   top-level `usage` are read; ModelWarden notices become their
-//!   own message items;
+//!   top-level `usage` are read (plan §3.1); ModelWarden notices become their
+//!   own message items (§3.3);
 //! - each tool call becomes one complete `function_call` item, emitted when
-//!   its run closes, so `added` and `done` carry the same identity;
+//!   its run closes, so `added` and `done` carry the same identity (§3.4);
 //! - the terminal is emitted once, after the inner body has ended, so native
-//!   finalization has already run;
+//!   finalization has already run (R1);
 //! - an encoder failure discards every event staged from the inner chunk
 //!   that caused it, reports once, drops the inner body and ends the client
-//!   stream with an error.
+//!   stream with an error (R6).
 //!
-//! Tool identity. The pipeline releases each evaluated call as one
+//! Tool identity (§3.4, J1). The pipeline releases each evaluated call as one
 //! contiguous run inside one inner chunk, keyed by the Chat index (legacy
 //! `function_call` runs use `LEGACY_FUNCTION_CALL_INDEX`). A remapped index
 //! collision cannot be attributed from the client side, so every visible
@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::protocol_bridge::ResponsesToolNames;
-use crate::stream_sse::{next_complete_sse_event_bounds, parse_sse};
+use crate::stream_sse::next_complete_sse_event_bounds;
 use crate::streaming::LEGACY_FUNCTION_CALL_INDEX;
 use crate::token_usage::{NativeStreamDisposition, classify_terminal};
 
@@ -55,7 +55,8 @@ const IN_BAND_FAILURE_MESSAGE: &str = "upstream returned an in-band stream failu
 const FINISH_FAILURE_MESSAGE: &str = "upstream ended the stream with an error finish reason";
 const ENCODER_FAILURE_MESSAGE: &str =
     "ModelWarden stopped this response: the upstream stream could not be translated safely";
-/// Prefix for notices synthesized by the pipeline.
+/// Every notice the pipeline, the approvals runtime, DLP and the license
+/// runtime synthesize starts with this prefix.
 const NOTICE_PREFIX: &str = "[ModelWarden";
 /// `streaming.rs` `JUDGE_UNAVAILABLE_TEXT` (private there).
 const JUDGE_UNAVAILABLE_TEXT: &str = "[Judge unavailable]";
@@ -127,17 +128,17 @@ impl Driver {
                     Ok(staged) => return Ok(Some(Bytes::from(staged))),
                     Err(trip) => return Ok(Some(self.trip(trip))),
                 },
-                // Read errors, idle timeouts, limits, allocation failures and
-                // the denial-limit drop are already reported and finalized by
-                // the native driver. Native clients get the same signal: no
-                // synthetic event.
+                // R5: read errors, idle timeouts, limits, allocation failures
+                // and the denial-limit drop are already reported and
+                // finalized by the native driver. Native clients get the same
+                // signal: no synthetic event.
                 Some(Err(error)) => {
                     self.release_source();
                     flush_before_error().await;
                     return Err(io::Error::other(error));
                 }
-                // The native driver finalized trace, usage and replay before it
-                // ended the body.
+                // R1: the native driver finalized trace, usage and replay
+                // before it ended the body.
                 None => {
                     self.release_source();
                     return match self.encoder.finish() {
@@ -154,9 +155,9 @@ impl Driver {
         self.source = Box::pin(futures::stream::empty());
     }
 
-    /// Report and terminate, then drop the inner body. Dropping it before its
-    /// end cancels the native stream (replay 499, trace `Skipped`); after its
-    /// end, native finalization has already recorded its outcome.
+    /// R6: report and terminate, then drop the inner body. Dropping it before
+    /// its end cancels the native stream (replay 499, trace `Skipped`); after
+    /// its end, native finalization has already recorded its outcome.
     fn trip(&mut self, trip: Trip) -> Bytes {
         let failed = self.encoder.fail(trip);
         self.release_source();
@@ -168,22 +169,24 @@ impl Driver {
     }
 }
 
-/// Let the server write what the body already yielded before an error ends it.
-/// hyper's HTTP/1 dispatcher returns a body error before it flushes its write
-/// buffer, so an event yielded in the same poll (the, or the last chunk before
-/// an inner error) would never reach the client. One pending poll lets it flush
-/// first.
+/// Let the server write what the body already yielded before an error ends
+/// it. hyper's HTTP/1 dispatcher returns a body error before it flushes its
+/// write buffer, so an event yielded in the same poll (the R6
+/// `response.failed`, or the last chunk before an inner error) would never
+/// reach the client. One pending poll lets it flush first.
 async fn flush_before_error() {
     tokio::task::yield_now().await;
 }
 
-/// Encoder-owned failures.
+/// Encoder-owned failures (R6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trip {
     IncompleteEventTooLarge,
     SnapshotTooLarge,
     OutputItemLimit,
     ToolIdentityAmbiguous,
+    InvalidUtf8,
+    MalformedToolArguments,
 }
 
 impl Trip {
@@ -193,6 +196,8 @@ impl Trip {
             Self::SnapshotTooLarge => "snapshot_too_large",
             Self::OutputItemLimit => "output_item_limit",
             Self::ToolIdentityAmbiguous => "tool_identity_ambiguous",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::MalformedToolArguments => "malformed_tool_arguments",
         }
     }
 
@@ -205,6 +210,10 @@ impl Trip {
             Self::OutputItemLimit => "the response exceeded the output item limit",
             Self::ToolIdentityAmbiguous => {
                 "the upstream's tool calls cannot be matched to their evaluated calls (an index reused, a name changed or missing)"
+            }
+            Self::InvalidUtf8 => "the upstream SSE frame contained invalid UTF-8 bytes",
+            Self::MalformedToolArguments => {
+                "the tool call arguments failed strict canonical JSON object validation"
             }
         }
     }
@@ -219,7 +228,7 @@ enum Terminal {
 
 enum Flow {
     Continue,
-    /// A classified failure frame: the rest of the input is ignored.
+    /// A classified failure frame: the rest of the input is ignored (R3).
     Stop,
 }
 
@@ -350,6 +359,7 @@ struct Encoder {
     max_items: usize,
     usage: Option<Value>,
     finish_reason: Option<Value>,
+    saw_done: bool,
     /// Native first-terminal rule: classification stops at `[DONE]` or at
     /// the first failure frame (`token_usage::observe_sse_event`).
     terminal_classified: bool,
@@ -377,6 +387,7 @@ impl Encoder {
             max_items: MAX_OUTPUT_ITEMS,
             usage: None,
             finish_reason: None,
+            saw_done: false,
             terminal_classified: false,
             failed: false,
             ignored_tool_shape_reported: false,
@@ -389,8 +400,8 @@ impl Encoder {
     fn chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>, Trip> {
         self.bytes_received = self.bytes_received.saturating_add(chunk.len());
         if self.failed {
-            // Keep draining so the native driver finalizes its Error outcome;
-            // nothing after a failure frame surfaces.
+            // R3: keep draining so the native driver finalizes its Error
+            // outcome; nothing after a failure frame surfaces.
             return Ok(Vec::new());
         }
         let checkpoint = self.checkpoint();
@@ -426,28 +437,42 @@ impl Encoder {
         Ok(staged)
     }
 
-    /// The inner body ended. Emit exactly one terminal.
+    /// R1: the inner body ended. Emit exactly one terminal.
     fn finish(&mut self) -> Result<Vec<u8>, Trip> {
         let checkpoint = self.checkpoint();
         let mut out = Vec::new();
         let suffix = std::mem::take(&mut self.pending);
-        // An unterminated suffix is parsed for surfaceable fields only. Native
-        // never classifies it (n4), so neither does the encoder.
+        let mut truncated_suffix = false;
         if !self.failed {
-            let surfaced = if suffix.is_empty() {
-                Ok(Flow::Continue)
-            } else {
-                self.frame(&suffix, false, &mut out)
-            };
-            if let Err(trip) = surfaced.and_then(|_| self.batch_boundary(&mut out)) {
-                self.restore(checkpoint);
-                return Err(trip);
+            if !suffix.is_empty() {
+                if crate::stream_sse::is_one_complete_sse_event(&suffix) {
+                    if let Err(trip) = self.frame(&suffix, true, &mut out) {
+                        self.restore(checkpoint);
+                        return Err(trip);
+                    }
+                } else {
+                    // Fail closed on truncated trailing bytes: never salvage
+                    // an unterminated suffix or mask it as completed.
+                    truncated_suffix = true;
+                }
+            }
+            if !self.failed && !truncated_suffix && (self.finish_reason.is_some() || self.saw_done)
+            {
+                if let Err(trip) = self.batch_boundary(&mut out) {
+                    self.restore(checkpoint);
+                    return Err(trip);
+                }
+            } else if !self.failed {
+                // Abrupt EOF without finish_reason or [DONE]: drop any
+                // unclosed tool runs rather than releasing incomplete calls.
+                self.open_tool = None;
+                self.bypass_runs.clear();
             }
         }
         let terminal = if self.failed {
             Terminal::Failed(IN_BAND_FAILURE_MESSAGE)
         } else {
-            finish_terminal(self.finish_reason.as_ref())
+            finish_terminal(self.finish_reason.as_ref(), self.saw_done, truncated_suffix)
         };
         if terminal == Terminal::Failed(FINISH_FAILURE_MESSAGE) {
             // Native does not classify these finish reasons: it records
@@ -480,15 +505,19 @@ impl Encoder {
     }
 
     fn frame(&mut self, raw: &[u8], framed: bool, out: &mut Vec<u8>) -> Result<Flow, Trip> {
-        let Some(sse) = parse_sse(raw) else {
-            // Hold pings and other comment frames go out verbatim, in order,
-            // without a sequence number. An unterminated suffix is never
-            // forwarded: the terminal event would continue its line.
-            if framed && is_comment_frame(raw) {
-                self.ensure_created(out);
-                out.extend_from_slice(raw);
+        let sse = match crate::stream_sse::parse_sse_strict(raw) {
+            Ok(Some(sse)) => sse,
+            Ok(None) => {
+                // Hold pings and other comment frames go out verbatim, in order,
+                // without a sequence number. An unterminated suffix is never
+                // forwarded: the terminal event would continue its line.
+                if framed && is_comment_frame(raw) {
+                    self.ensure_created(out);
+                    out.extend_from_slice(raw);
+                }
+                return Ok(Flow::Continue);
             }
-            return Ok(Flow::Continue);
+            Err(_) => return Err(Trip::InvalidUtf8),
         };
         let data = sse.data.trim();
         let value = serde_json::from_str::<Value>(data).ok();
@@ -524,6 +553,7 @@ impl Encoder {
             }
         }
         if data == "[DONE]" {
+            self.saw_done = true;
             self.batch_boundary(out)?;
             return Ok(Flow::Continue);
         }
@@ -582,7 +612,7 @@ impl Encoder {
         Ok(Flow::Continue)
     }
 
-    /// Contiguous mode: one open run; a key change closes it; a
+    /// Contiguous mode (§3.4): one open run; a key change closes it; a
     /// pipeline disarm frame is a complete call; a key whose run already
     /// closed in this batch can only be a second, remapped call (rule 3).
     fn contiguous_tool(&mut self, frame: ToolFrame, out: &mut Vec<u8>) -> Result<(), Trip> {
@@ -658,12 +688,26 @@ impl Encoder {
             Some((namespace, name)) => (namespace.map(str::to_owned), name.to_owned()),
             None => (None, chat_name),
         };
+        let canonical_arguments = if self.context.contiguous_tools {
+            if run.arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                match crate::providers::parse_json_strict_value(&run.arguments) {
+                    Ok(val) if val.is_object() => {
+                        serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
+                    }
+                    _ => return Err(Trip::MalformedToolArguments),
+                }
+            }
+        } else {
+            run.arguments
+        };
         let call = CallItem {
             id: format!("fc_mw_{}", Uuid::new_v4()),
             call_id,
             name,
             namespace,
-            arguments: run.arguments,
+            arguments: canonical_arguments,
             thought_signature: run.thought_signature,
         };
         let added = call_json(&call, "in_progress", "");
@@ -853,7 +897,7 @@ impl Encoder {
         self.push(out, event, json!({"response": response}));
     }
 
-    /// `response.created` precedes every event and forwarded comment.
+    /// R0: `response.created` precedes every event and forwarded comment.
     fn ensure_created(&mut self, out: &mut Vec<u8>) {
         if self.created {
             return;
@@ -999,21 +1043,27 @@ fn item_json(item: &Item) -> Value {
     }
 }
 
-/// Plan §3.3 finish table. `None` is a clean end without a finish reason:
-/// native treats a clean EOF as success (M3).
-fn finish_terminal(reason: Option<&Value>) -> Terminal {
+/// Plan §3.3 + Antinomy #010 Bug 8 finish table. An abrupt EOF with neither
+/// `finish_reason` nor `[DONE]` (or an unterminated trailing suffix) must NEVER
+/// be masked as `Completed` — it reports `Incomplete(Some("stream_truncated"))`.
+fn finish_terminal(reason: Option<&Value>, saw_done: bool, truncated_suffix: bool) -> Terminal {
+    if truncated_suffix {
+        return Terminal::Incomplete(Some("stream_truncated"));
+    }
     match reason.map(Value::as_str) {
-        None | Some(Some("stop" | "tool_calls" | "function_call")) => Terminal::Completed,
+        Some(Some("stop" | "tool_calls" | "function_call")) => Terminal::Completed,
         Some(Some("length")) => Terminal::Incomplete(Some("max_output_tokens")),
         Some(Some("content_filter" | "sensitive")) => Terminal::Incomplete(Some("content_filter")),
         Some(Some("network_error" | "error")) => Terminal::Failed(FINISH_FAILURE_MESSAGE),
         Some(_) => Terminal::Incomplete(None),
+        None if saw_done => Terminal::Completed,
+        None => Terminal::Incomplete(Some("stream_truncated")),
     }
 }
 
 /// Complete-or-omitted usage (M5): all three totals as integers, details only
 /// when numeric. The non-streamed bridge uses it too, so a Responses client
-/// reads the same usage either way.
+/// reads the same usage either way (Worker/Gemini-Live defect 7).
 pub(crate) fn responses_usage(usage: &Value) -> Option<Value> {
     let input = usage.get("prompt_tokens")?.as_u64()?;
     let output = usage.get("completion_tokens")?.as_u64()?;
@@ -1116,7 +1166,7 @@ fn arguments_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Tool data outside `choices[0].delta`: other choices, any
+/// Tool data outside `choices[0].delta` (plan §3.1): other choices, any
 /// `message` snapshot, or top-level fields. Never surfaced.
 fn carries_ignored_tool_shape(value: &Value) -> bool {
     carries_tool_fields(value)
@@ -1219,7 +1269,7 @@ mod tests {
         )
     }
 
-    // ── Real pipeline output ──
+    // ── Real pipeline output (plan §7 fixture rule) ──
 
     fn safety_config() -> ModelWardenConfig {
         let mut config = ModelWardenConfig::default_valid();
@@ -1643,7 +1693,7 @@ mod tests {
 
     #[tokio::test]
     async fn notice_after_done_becomes_an_item_before_the_single_terminal() {
-        // Non-native sources append the DLP notice after the first
+        // Non-native sources append the license/DLP notice after the first
         // upstream chunk's output, here after `[DONE]` (M1). A duplicate
         // `[DONE]` must not produce a second terminal.
         let mut chunks = pipeline_chunks(&[[
@@ -1695,7 +1745,7 @@ mod tests {
         );
     }
 
-    // ── Surface rules ──
+    // ── Surface rules (§3.1) ──
 
     #[tokio::test]
     async fn removed_tool_shapes_surface_only_the_native_notice() {
@@ -1802,7 +1852,7 @@ mod tests {
         assert!(run.reports.is_empty());
     }
 
-    // ── S2 tool items ──
+    // ── S2 tool items (§3.4) ──
 
     /// One raw upstream `delta.tool_calls` fragment.
     fn tool_frame(
@@ -1908,8 +1958,8 @@ mod tests {
         );
     }
 
-    /// One report, a failed terminal, an error, and no `function_call` from the
-    /// tripped chunk.
+    /// R6 `tool_identity_ambiguous`: one report, a failed terminal, an error,
+    /// and no `function_call` from the tripped chunk.
     fn assert_identity_trip(run: &Run) {
         assert_well_formed(run);
         let terminal = run.terminal();
@@ -1923,15 +1973,6 @@ mod tests {
         assert_eq!(reports[0].severity, ErrorSeverity::Error);
         assert_eq!(reports[0].category, ErrorCategory::UpstreamError);
         assert!(run.error.is_some(), "the client stream ends with an error");
-    }
-
-    async fn identity_trip_for(upstream: &[String]) -> Run {
-        let (chunks, _) = pipeline_run(upstream).await;
-        let run = run(chunks).await;
-        assert_identity_trip(&run);
-        assert!(calls(&run).is_empty(), "{}", run.text());
-        assert!(!run.text().contains("function_call"), "{}", run.text());
-        run
     }
 
     #[tokio::test]
@@ -2095,9 +2136,11 @@ mod tests {
         assert_delivers_audited(&calls[1], &audited[1]);
     }
 
-    /// J1 pinned unit: `[idx0 A][idx0 B][idx1 C ""][idx1 c-args]`. The
-    /// pipeline evaluates A, B(b1 + c-args) and C(""); no call may reach the
-    /// client and no event from that chunk is written.
+    /// J1 pinned unit: visible index collisions arriving directly at the encoder
+    /// fail closed (`tool_identity_ambiguous`), and no call from that chunk is
+    /// written. (Note: `StreamPipeline` itself now resolves index collisions by
+    /// synthesizing relocated indices per Antinomy #010 Bug 3; the encoder keeps
+    /// its own independent collision trip as defense-in-depth.)
     #[tokio::test]
     async fn pinned_index_collision_fails_closed() {
         let upstream = |a: &str| {
@@ -2116,11 +2159,14 @@ mod tests {
             ]
             .concat()
         };
-        let run = identity_trip_for(&[upstream(ALLOWED_COMMAND)]).await;
-        assert_eq!(run.types(), ["response.created", "response.failed"]);
-        // A denied: its disarm closes key 0, so B's run trips rule 3.
-        let run = identity_trip_for(&[upstream(DENIED_COMMAND)]).await;
-        assert_eq!(run.types(), ["response.created", "response.failed"]);
+        let allowed_run = run(vec![upstream(ALLOWED_COMMAND).into_bytes()]).await;
+        assert_identity_trip(&allowed_run);
+        assert!(calls(&allowed_run).is_empty(), "{}", allowed_run.text());
+        assert_eq!(allowed_run.types(), ["response.created", "response.failed"]);
+        let denied_run = run(vec![upstream(DENIED_COMMAND).into_bytes()]).await;
+        assert_identity_trip(&denied_run);
+        assert!(calls(&denied_run).is_empty(), "{}", denied_run.text());
+        assert_eq!(denied_run.types(), ["response.created", "response.failed"]);
     }
 
     #[tokio::test]
@@ -2208,8 +2254,7 @@ mod tests {
             let mut upstream = frames.concat();
             upstream.push_str(&finish_frame("tool_calls"));
             upstream.push_str(DONE);
-            let (chunks, _) = pipeline_run(&[upstream]).await;
-            let run = run(chunks).await;
+            let run = run(vec![upstream.into_bytes()]).await;
             assert_eq!(
                 run.reports_for("tool_identity_ambiguous").len(),
                 1,
@@ -2219,26 +2264,28 @@ mod tests {
             assert!(calls(&run).is_empty(), "{name}: {}", run.text());
         }
         // Rule 5: a call that never gets a name.
-        identity_trip_for(&[[
+        let nameless = [
             tool_frame(Some(0), Some("call_x"), None, Some(&shell("echo nameless"))),
             finish_frame("tool_calls"),
             DONE.into(),
         ]
-        .concat()])
-        .await;
+        .concat();
+        let run = run(vec![nameless.into_bytes()]).await;
+        assert_identity_trip(&run);
+        assert!(calls(&run).is_empty(), "{}", run.text());
     }
 
     /// Rule 3 also holds when the anchor's run left in an earlier inner chunk
     /// (as after a hold and resume).
     #[tokio::test]
     async fn anchor_released_in_an_earlier_chunk_still_trips() {
-        let (chunks, _) = pipeline_run(&[[
-            tool_frame(
-                Some(0),
-                Some("call_a"),
-                Some("bash"),
-                Some(&shell("echo a")),
-            ),
+        let chunk_a = tool_frame(
+            Some(0),
+            Some("call_a"),
+            Some("bash"),
+            Some(&shell("echo a")),
+        );
+        let chunk_b = [
             tool_frame(
                 Some(0),
                 Some("call_b"),
@@ -2248,22 +2295,8 @@ mod tests {
             finish_frame("tool_calls"),
             DONE.into(),
         ]
-        .concat()])
-        .await;
-        assert_eq!(chunks.len(), 1);
-        let whole = &chunks[0];
-        let mut split = None;
-        let mut offset = 0;
-        while let Some((start, end)) = next_complete_sse_event_bounds(whole, offset) {
-            if split.is_none()
-                && String::from_utf8_lossy(&whole[start..end]).contains("exec_command")
-            {
-                split = Some(start);
-            }
-            offset = end;
-        }
-        let split = split.expect("the second call's frame");
-        let run = run(vec![whole[..split].to_vec(), whole[split..].to_vec()]).await;
+        .concat();
+        let run = run(vec![chunk_a.into_bytes(), chunk_b.into_bytes()]).await;
         assert_identity_trip(&run);
         let calls = calls(&run);
         assert_eq!(calls.len(), 1, "the anchor delivered before the trip");
@@ -2272,8 +2305,8 @@ mod tests {
 
     #[tokio::test]
     async fn trip_keeps_earlier_chunks_and_closes_their_message() {
-        let chunks = pipeline_chunks(&[
-            text_frame("Checking."),
+        let chunks = vec![
+            text_frame("Checking.").into_bytes(),
             [
                 text_frame(" more"),
                 tool_frame(
@@ -2291,9 +2324,9 @@ mod tests {
                 finish_frame("tool_calls"),
                 DONE.into(),
             ]
-            .concat(),
-        ])
-        .await;
+            .concat()
+            .into_bytes(),
+        ];
         assert_eq!(chunks.len(), 2);
         let run = run(chunks).await;
         assert_identity_trip(&run);
@@ -2435,8 +2468,8 @@ mod tests {
         let delivered = calls(&continued);
         assert_eq!(delivered[0]["call_id"], "call_x");
         assert_eq!(
-            audited[0].call_id, "",
-            "residual 3: the audit keeps the empty id"
+            audited[0].call_id, "call_x",
+            "empty continuation id never clobbers the call's real call_id"
         );
         assert_eq!(call_arguments(&delivered[0]), audited[0].arguments);
 
@@ -2813,43 +2846,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unterminated_text_suffix_is_parsed_at_the_end() {
-        // The pipeline forwards an unterminated EOF suffix from `finish`.
+    async fn unterminated_text_suffix_reports_incomplete_truncated() {
         let suffix = format!(
             "data: {}",
             json!({"choices": [{"index": 0, "delta": {"content": "tail"}}]})
         );
         let chunks = pipeline_chunks(&[[text_frame("head "), suffix].concat()]).await;
-        assert_eq!(chunks.len(), 2, "suffix arrives in the EOF chunk");
         let run = run(chunks).await;
         assert_well_formed(&run);
-        assert_eq!(output_texts(&run), ["head tail"]);
-        assert_eq!(run.terminal()["type"], "response.completed");
+        assert_eq!(output_texts(&run), ["head "]);
+        assert_eq!(run.terminal()["type"], "response.incomplete");
+        assert_eq!(
+            run.terminal()["response"]["incomplete_details"],
+            json!({"reason": "stream_truncated"})
+        );
     }
 
     #[tokio::test]
-    async fn unterminated_failure_suffix_is_not_a_failure() {
+    async fn unterminated_failure_suffix_reports_incomplete_truncated() {
         let suffix = format!("data: {}", json!({"error": {"message": "secret-canary"}}));
         let chunks = pipeline_chunks(&[[text_frame("whole"), suffix].concat()]).await;
         let run = run(chunks).await;
         assert_well_formed(&run);
-        assert_eq!(run.terminal()["type"], "response.completed");
+        assert_eq!(run.terminal()["type"], "response.incomplete");
+        assert_eq!(
+            run.terminal()["response"]["incomplete_details"],
+            json!({"reason": "stream_truncated"})
+        );
         assert!(!run.text().contains("secret-canary"));
         assert!(run.reports.is_empty());
     }
 
     #[tokio::test]
-    async fn clean_end_without_finish_or_done_completes() {
+    async fn abrupt_eof_without_finish_or_done_is_incomplete() {
         let chunks = pipeline_chunks(&[text_frame("no terminal frame")]).await;
         let run = run(chunks).await;
         assert_well_formed(&run);
-        assert_eq!(run.terminal()["type"], "response.completed");
+        assert_eq!(run.terminal()["type"], "response.incomplete");
+        assert_eq!(
+            run.terminal()["response"]["incomplete_details"],
+            json!({"reason": "stream_truncated"})
+        );
         let empty = run_encoder(Encoder::new(context()), Vec::new()).await;
         assert_well_formed(&empty);
-        assert_eq!(empty.types(), ["response.created", "response.completed"]);
+        assert_eq!(empty.types(), ["response.created", "response.incomplete"]);
+        let done_only =
+            run_encoder(Encoder::new(context()), vec![Ok(DONE.as_bytes().to_vec())]).await;
+        assert_well_formed(&done_only);
+        assert_eq!(
+            done_only.types(),
+            ["response.created", "response.completed"]
+        );
     }
 
-    // ── Finish values ──
+    // ── Finish values (§3.3) ──
 
     #[tokio::test]
     async fn finish_reasons_map_to_terminals() {
@@ -3020,5 +3070,73 @@ mod tests {
         assert_well_formed(&run);
         assert_eq!(output_texts(&run), ["split across reads"]);
         assert!(run.reports.is_empty());
+    }
+
+    // ── Line ends (review #27036) ──
+
+    /// The Responses encoder's row of the line-end sweep: whatever the Chat
+    /// stream's line ends and chunking, and when its last event ends in a lone
+    /// CR at the body's end too, the client reads the LF stream's events, the
+    /// stream ends the same way, and the same faults are reported. The rows end
+    /// in `[DONE]`, in a usage frame and in an in-band failure frame, so the last
+    /// event decides the terminal.
+    #[tokio::test]
+    async fn every_line_end_gives_the_client_the_lf_streams_events() {
+        use crate::stream_sse::line_end_sweep::{chunks, events, mixed, shown, sweep};
+        let usage = json!({"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3});
+        let rows = [
+            [
+                text_frame("Hello "),
+                text_frame("world"),
+                finish_frame("stop"),
+                DONE.into(),
+            ]
+            .concat(),
+            [
+                text_frame("Hello"),
+                finish_frame("stop"),
+                usage_frame(usage),
+            ]
+            .concat(),
+            [
+                text_frame("Hello"),
+                format!(
+                    "data: {}\n\n",
+                    json!({"error": {"message": "upstream overloaded", "type": "server_error"}})
+                ),
+            ]
+            .concat(),
+        ];
+        let read = |run: &Run| {
+            let faults: Vec<Option<String>> = run
+                .reports
+                .iter()
+                .map(|report| report.fingerprint.clone())
+                .collect();
+            (events(run.text().as_bytes()), run.error.clone(), faults)
+        };
+        let (seed, mut rng, cases) = sweep(16);
+        for lf in rows {
+            let baseline =
+                run_encoder(Encoder::new(context()), vec![Ok(lf.clone().into_bytes())]).await;
+            assert_eq!(baseline.error, None, "the LF stream completes");
+            let expected = read(&baseline);
+            for case in 0..cases {
+                let stream = mixed(lf.as_bytes(), &mut rng, case % 2 == 0);
+                let pieces = chunks(&stream, &mut rng);
+                let sizes: Vec<usize> = pieces.iter().map(Vec::len).collect();
+                let run = run_encoder(
+                    Encoder::new(context()),
+                    pieces.into_iter().map(Ok).collect(),
+                )
+                .await;
+                assert_eq!(
+                    read(&run),
+                    expected,
+                    "seed={seed} case={case}: {} cut {sizes:?}",
+                    shown(&stream)
+                );
+            }
+        }
     }
 }

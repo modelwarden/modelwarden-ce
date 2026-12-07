@@ -33,7 +33,7 @@ fn a_vibe_plugin_path_is_the_component_pair_in_every_scope() {
         // Our repository source: its `plugins` component is followed by
         // `vibe_plugin`, not by the plugin name.
         "plugins/vibe_plugin/modelwarden-vibe/plugin.json",
-        "/path/to/modelwarden/modelwarden/plugins/vibe_plugin/modelwarden-vibe/plugin.json",
+        "/home/alice/projects/ModelWarden/modelwarden/plugins/vibe_plugin/modelwarden-vibe/plugin.json",
         // Another plugin, and a file that only mentions the name.
         "~/.vibe/plugins/someone-else/plugin.json",
         "~/.vibe/plugins/modelwarden-vibe-backup/plugin.json",
@@ -413,10 +413,11 @@ fn run_typescript_that_only_names_the_path_is_not_a_switch_off() {
     }
 }
 
-/// M2: the row-8 scan has a budget, so unclosed calls cannot make it quadratic.
-/// 256 KiB of `fs.rm(` is 43 690 candidates, each scanning to the end of the
-/// text: past `4 ×` the code's length the code is the judge's, and the counter
-/// says so without timing the run.
+/// M2: the row-8 scan has a budget, so unclosed calls cannot make it
+/// quadratic. 256 KiB of `fs.rm(` is 43 690 candidates, each scanning to the
+/// end of the text: past `4 ×` the code's length the code is the judge's (DV1
+/// already flags every `run_typescript`), and the counter says so without
+/// timing the run.
 #[test]
 fn a_run_typescript_scan_stops_at_its_budget() {
     let code = "fs.rm(".repeat((256 * 1024) / 6);
@@ -557,7 +558,8 @@ fn every_hooks_case_vibes_parser_rejects_is_invalid_here() {
     );
 }
 
-/// What python-dotenv's `parse_binding` reads as a key, case-folded.
+/// Row 5's binding reader (parity row 1, review #21984 point 3): what
+/// python-dotenv's `parse_binding` reads as a key, case-folded.
 #[test]
 fn a_dotenv_binding_is_read_as_python_dotenv_reads_it() {
     for text in [
@@ -585,8 +587,8 @@ fn a_dotenv_binding_is_read_as_python_dotenv_reads_it() {
     }
 }
 
-/// An edit's fragment names a variable as a word, case-folded: the uncommenting
-/// edit counts; a longer name does not.
+/// An edit's fragment names a variable as a word, case-folded (review #21990
+/// point 1): the uncommenting edit counts; a longer name does not.
 #[test]
 fn an_edit_fragment_names_a_variable_only_as_a_word() {
     for text in [

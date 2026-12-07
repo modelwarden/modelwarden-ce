@@ -1,9 +1,9 @@
 //! The compiled engine and the state shared by every pipeline built for one
-//! configuration: heuristic engine, judge engine with its
+//! configuration (plan §6.1, S3): heuristic engine, judge engine with its
 //! per-session budget, circuit breaker and tool-chain history behind short
 //! std locks, stores and the licence limiter. A per-request pipeline built
 //! from the template shares all of it, so cross-call loop, chain and budget
-//! history spans requests as on the global pipeline it replaced.
+//! history spans requests as on the global pipeline it replaced (S6).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,6 +17,7 @@ use mw_core::judge_observation::EvaluationOrigin;
 use mw_core::kill_switch::KillSwitchState;
 use mw_core::observability::ObservabilityStore;
 use mw_core::observability::error_monitoring::ErrorStore;
+use mw_core::observability::trace::TraceStore;
 use mw_core::tool_chains::ChainDetector;
 use tokio::sync::RwLock;
 
@@ -34,7 +35,7 @@ pub(crate) type SharedChainDetector = Arc<std::sync::Mutex<ChainDetector>>;
 /// core rate limiter does).
 const GATE_PRUNE_INTERVAL: u32 = 1024;
 
-/// Per-session FIFO gates for request units. S4 acquires them at
+/// Per-session FIFO gates for request units (plan §6.2). S4 acquires them at
 /// the call sites; publications carry them over to the next template.
 #[derive(Default)]
 pub(crate) struct SessionGates {
@@ -87,10 +88,15 @@ pub(crate) struct TemplateParts {
     pub(crate) audit_store: Option<Arc<InMemoryAuditStore>>,
     pub(crate) http_client: Option<reqwest::Client>,
     pub(crate) observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    pub(crate) trace_store: Option<Arc<RwLock<TraceStore>>>,
     pub(crate) error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
     pub(crate) kill_switch: Option<Arc<KillSwitchState>>,
     /// What each session's allowed calls wrote (P1), shared by every pipeline.
     pub(crate) session_files: Option<Arc<crate::session_files::SessionFiles>>,
+    /// The repeat floor's shared memory for explicit sessions.
+    pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
+    /// Shared hot-reloadable out-of-process server-side extension runner.
+    pub(crate) extension_runner: Option<Arc<crate::extensions::ExtensionRunner>>,
 }
 
 /// One configuration's engine and shared state.
@@ -108,8 +114,28 @@ pub(crate) struct PipelineTemplate {
 }
 
 impl PipelineTemplate {
+    /// The trace store every pipeline built from this template writes to.
+    ///
+    /// The empty-call shortcut writes its own trace through it, so a request
+    /// whose output cap was fitted has a record without entering the pipeline.
+    pub(crate) fn trace_store(&self) -> Option<Arc<RwLock<TraceStore>>> {
+        self.parts.trace_store.clone()
+    }
+
+    pub(crate) fn extension_runner(&self) -> Option<&Arc<crate::extensions::ExtensionRunner>> {
+        self.parts.extension_runner.as_ref()
+    }
+
+    pub(crate) fn audit_store(&self) -> Option<&Arc<InMemoryAuditStore>> {
+        self.parts.audit_store.as_ref()
+    }
+
+    pub(crate) fn error_store(&self) -> Option<&Arc<std::sync::Mutex<ErrorStore>>> {
+        self.parts.error_store.as_ref()
+    }
+
     /// Compile `config`'s engine with fresh breaker, chain and judge-budget
-    /// state, as a rebuild of the global pipeline did before S6. The
+    /// state, as a rebuild of the global pipeline did before S6 (D-Q9). The
     /// session gates of the previous template are carried over.
     pub(crate) fn from_config(
         config: &ModelWardenConfig,
@@ -119,6 +145,10 @@ impl PipelineTemplate {
     ) -> Self {
         Self {
             heuristic: HeuristicEngine::shared_from_config(config),
+            // Leaves `http_client: None` so every judge turn and
+            // self-consistency round reuses the process-wide pooled
+            // `shared_judge_http_client()` (`Policy::none()`) rather than
+            // `parts.http_client` (`same_origin_redirects()`).
             judge: JudgeEngine::new(),
             circuit_breaker: Arc::new(std::sync::Mutex::new(CircuitBreaker::new(
                 config.loop_prevention.max_consecutive,
@@ -141,9 +171,11 @@ impl PipelineTemplate {
         &self,
         behavioral: Option<SharedBehavioralDetector>,
         policy: CapacityPolicy,
+        ceiling: super::EndpointCeiling,
     ) -> SafetyPipeline {
         // Every engine field is replaced below by the template's shared one.
         let mut pipeline = SafetyPipeline::new(0).with_capacity_policy(policy);
+        pipeline.endpoint_ceiling = ceiling;
         pipeline.heuristic = Arc::clone(&self.heuristic);
         pipeline.judge = self.judge.clone();
         pipeline.circuit_breaker = Arc::clone(&self.circuit_breaker);
@@ -157,7 +189,10 @@ impl PipelineTemplate {
         pipeline.http_client = self.parts.http_client.clone();
         pipeline.admin_probe_listener = self.admin_probe_listener.get().copied();
         pipeline.observability_store = self.parts.observability_store.clone();
+        pipeline.trace_store = self.parts.trace_store.clone();
         pipeline.session_files = self.parts.session_files.clone();
+        pipeline.repeat_floor = self.parts.repeat_floor.clone();
+        pipeline.extension_runner = self.parts.extension_runner.clone();
         if let Some(store) = &self.parts.error_store {
             pipeline = pipeline.with_error_store(Arc::clone(store));
         }
@@ -175,13 +210,16 @@ impl PipelineTemplate {
 
 #[cfg(test)]
 impl TemplateParts {
-    /// Attach audit, errors and the kill switch without a capacity limiter.
+    /// The stores test fixtures attach: audit, errors and the kill switch,
+    /// without the licence limiter (calls are not capped).
     pub(crate) fn test_stores(state: &crate::server::AppState) -> Self {
         Self {
             audit_store: Some(state.audit_store.clone()),
             error_store: Some(state.error_store.clone()),
             kill_switch: Some(state.kill_switch.clone()),
             session_files: Some(state.session_files.clone()),
+            repeat_floor: state.repeat_floor.clone(),
+            extension_runner: Some(state.extension_runner.clone()),
             ..Self::default()
         }
     }
@@ -210,10 +248,11 @@ pub(crate) async fn install_for_test(
 /// with (the current template and the shared behavioral detector).
 #[cfg(test)]
 pub(crate) fn request_pipeline_for_test(state: &crate::server::AppState) -> SafetyPipeline {
-    state
-        .pipeline_templates
-        .current()
-        .request_pipeline(state.behavioral.snapshot(), CapacityPolicy::fail_fast())
+    state.pipeline_templates.current().request_pipeline(
+        state.behavioral.snapshot(),
+        CapacityPolicy::fail_fast(),
+        crate::pipeline::EndpointCeiling::Unknown,
+    )
 }
 
 /// Test fixtures: a template for `config` and `parts`, outside any state.
@@ -231,7 +270,7 @@ pub(crate) fn template_for_test(
 }
 
 /// The current template, swapped by engine-changing publications inside the
-/// active config's write section.
+/// active config's write section (plan S-5).
 #[derive(Clone)]
 pub(crate) struct PipelineTemplates {
     current: Arc<std::sync::RwLock<Arc<PipelineTemplate>>>,
@@ -253,7 +292,7 @@ impl PipelineTemplates {
         )
     }
 
-    /// Admissions compare it after their waits (plan, §6.7).
+    /// Admissions compare it after their waits (plan S-5, §6.7).
     pub(crate) fn generation(&self) -> u64 {
         self.current().generation()
     }
@@ -335,7 +374,11 @@ mod tests {
     }
 
     fn request(template: &PipelineTemplate) -> SafetyPipeline {
-        template.request_pipeline(None, CapacityPolicy::fail_fast())
+        template.request_pipeline(
+            None,
+            CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
+        )
     }
 
     fn breaker_tripped(evaluation: &Evaluation) -> bool {
@@ -431,7 +474,7 @@ mod tests {
     }
 
     /// An engine-changing publication builds a new template: fresh breaker,
-    /// chain and budget state, as a rebuild of the global pipeline did.
+    /// chain and budget state, as a rebuild of the global pipeline did (D-Q9).
     /// Pipelines of the previous template keep their own state.
     #[tokio::test]
     async fn template_swap_resets_session_state_like_a_rebuild() {
@@ -508,8 +551,11 @@ mod tests {
             &config.loop_prevention.behavioral,
         )));
         let template = template(&config);
-        let mut pipeline =
-            template.request_pipeline(Some(Arc::clone(&shared)), CapacityPolicy::fail_fast());
+        let mut pipeline = template.request_pipeline(
+            Some(Arc::clone(&shared)),
+            CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
+        );
         let handle = pipeline.behavioral_handle_for(&config).unwrap();
         assert!(Arc::ptr_eq(&shared, &handle));
     }
@@ -525,7 +571,10 @@ mod tests {
                 &mut pipeline,
                 &config,
                 "behavioral",
-                &call(&format!("read-{index}"), &format!("cat /tmp/file-{index}")),
+                &call(
+                    &format!("write-{index}"),
+                    &format!("touch /tmp/file-{index}"),
+                ),
             )
             .await;
             assert!(
@@ -541,10 +590,16 @@ mod tests {
         let shared = Arc::new(std::sync::Mutex::new(BehavioralDetector::from_config(
             &config.loop_prevention.behavioral,
         )));
-        let mut first =
-            template.request_pipeline(Some(Arc::clone(&shared)), CapacityPolicy::fail_fast());
-        let mut second =
-            template.request_pipeline(Some(Arc::clone(&shared)), CapacityPolicy::fail_fast());
+        let mut first = template.request_pipeline(
+            Some(Arc::clone(&shared)),
+            CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
+        );
+        let mut second = template.request_pipeline(
+            Some(Arc::clone(&shared)),
+            CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
+        );
         assert!(Arc::ptr_eq(
             &shared,
             &first.behavioral_handle_for(&config).unwrap()
@@ -553,14 +608,14 @@ mod tests {
             &mut first,
             &config,
             "behavioral-shared",
-            &call("a", "cat /tmp/a"),
+            &call("a", "touch /tmp/a"),
         )
         .await;
         let denied = run(
             &mut second,
             &config,
             "behavioral-shared",
-            &call("b", "cat /tmp/b"),
+            &call("b", "touch /tmp/b"),
         )
         .await;
         assert!(

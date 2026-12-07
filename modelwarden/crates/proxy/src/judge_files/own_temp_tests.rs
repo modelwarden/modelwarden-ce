@@ -1,10 +1,11 @@
-//! The agent's own file in a shared temporary folder (root-owned, sticky,
-//! world-writable: `/tmp`, `/var/tmp`) is shown to the judge, one file at a
-//! time. The final name must not be a link; the file must be a plain file of
-//! this user's with one link; every folder between it and the shared folder
-//! must be this user's and not world-writable; the block-list still wins. Read
-//! through a scoped guard, the way the pipeline does, with a command that does
-//! not execute the file.
+//! Reviewer, PLAN judge-e2e §0a step 5 (D-11's narrow roots): the agent's own
+//! file in a shared temporary folder (root-owned, sticky, world-writable:
+//! `/tmp`, `/var/tmp`) is shown to the judge, one file at a time. The final
+//! name must not be a link; the file must be a plain file of this user's with
+//! one link; every folder between it and the shared folder must be this
+//! user's and not world-writable; the block-list still wins. Read through a
+//! scoped guard, the way the pipeline does, with a command that does not
+//! execute the file.
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use serde_json::json;
@@ -26,8 +27,9 @@ fn config() -> ModelWardenConfig {
 }
 
 /// A guard scoped to `command`, as `JudgeStageGuard::build` makes. The rule
-/// reads only a path the call names ( (2)), so each test's command names the
-/// files it reads, with `cat` (a read, not an executed grant).
+/// reads only a path the call names (review #12868 (2)), so each test's
+/// command names the files it reads, with `cat` (a read, not an executed
+/// grant).
 fn scoped<'a>(
     inner: &'a dyn mw_wrapper::WrapperClient,
     root: &Path,
@@ -135,10 +137,10 @@ async fn the_agents_own_file_in_a_shared_temp_folder_is_shown() {
     );
 }
 
-/// The agent names its scratch once and builds the rest from it (`SP=…;
-/// R=$SP/gen; … $R/match.py`), in a loop. The judge's read of the named file is
-/// shown; the same names given only as a prefix assignment, which the command's
-/// words expand before, are not.
+/// review #13927 (live Ask `c9e7083b`): the agent names its scratch once and
+/// builds the rest from it (`SP=…; R=$SP/gen; … $R/match.py`), in a loop.
+/// The judge's read of the named file is shown; the same names given only as
+/// a prefix assignment, which the command's words expand before, are not.
 #[tokio::test]
 async fn a_file_named_through_a_chained_assignment_is_shown() {
     let _rule = super::own_temp::enable_for_test();
@@ -161,23 +163,25 @@ async fn a_file_named_through_a_chained_assignment_is_shown() {
         "print('mw-step5-chain')"
     );
 
+    // A prefix assignment names nothing for the shell's own expansion. Root
+    // condition (review #16300): an unnamed own temp file reads all the same
+    // when the judge asks, under step 5's checks.
     let prefix = format!("R={}/gen cat $R/match.py", scratch.display());
     let guard = scoped(&inner, &root, &config, &prefix);
-    let error = read(&guard, &nested).await.unwrap_err();
-    assert!(
-        error.contains("outside the agent's working directory"),
-        "{error}"
+    assert_eq!(
+        read(&guard, &nested).await.unwrap(),
+        "print('mw-step5-chain')"
     );
-    assert!(!error.contains("mw-step5-chain"), "{error}");
 }
 
-/// After `cd S &&` into the agent's own scratch, the judge's own read of
-/// `S/name` (a word of the command, joined as spelled) is named, also through a
-/// `..` that stays in the scratch. Refused: a `cd` folder with a `.`/`..`
-/// component (the shell's logical `cd` and the kernel's join can disagree), a
-/// join that reaches a world-writable folder (the grant's canonical check, not
-/// the join rule), and a name with an expansion. `cat` reads but runs nothing,
-/// so the executed-file grant (§0a step 4) names none of these paths: only the
+/// review #13927, review #13923, #13930: after `cd S &&` into the agent's own
+/// scratch, the judge's own read of `S/name` (a word of the command, joined
+/// as spelled) is named, also through a `..` that stays in the scratch.
+/// Refused: a `cd` folder with a `.`/`..` component (the shell's logical
+/// `cd` and the kernel's join can disagree), a join that reaches a
+/// world-writable folder (the grant's canonical check, not the join rule),
+/// and a name with an expansion. `cat` reads but runs nothing, so the
+/// executed-file grant (§0a step 4) names none of these paths: only the
 /// join does.
 #[tokio::test]
 async fn a_name_run_after_a_cd_into_own_scratch_is_named() {
@@ -222,20 +226,34 @@ async fn a_name_run_after_a_cd_into_own_scratch_is_named() {
             wrong.push(format!("not shown: {command} / {path}: {seen:?}"));
         }
     }
+    // Root condition (review #16300): the judge's own read of a spelling with a
+    // `.` or `..` component is the kernel's file under step 5's checks on that
+    // real file, as a dotted read inside the root always was. Here the kernel
+    // and the shell's logical `cd` agree (no link in the way): the same file.
     for (command, path) in [
-        // The `.`/`..` component rule. A `..` after a folder name never gives a
-        // proved base (mw-core's `unambiguous_cd_path`), so `.` and a leading
-        // `/..` are the forms that reach the join; only the component rule
-        // refuses these.
         (format!("cd {s}/. && cat x.py"), format!("{s}/./x.py")),
         (format!("cd /..{s} && cat x.py"), format!("/..{s}/x.py")),
-        // Refused before the join: no proved base.
         (
             format!("cd {s}/run/.. && cat x.py"),
             format!("{s}/run/../x.py"),
         ),
-        // No proved base either, and the kernel's join is `/tmp/x.py`, not the
-        // `S/x.py` the shell's logical `cd` runs.
+        // A name with an expansion is not joined; the absolute path is still
+        // the user's own plain file, read under step 5's checks.
+        (format!("cd {s} && cat $n.py"), format!("{s}/x.py")),
+    ] {
+        let guard = scoped(&inner, &root, &config, &command);
+        let seen = read(&guard, Path::new(&path)).await;
+        if !seen
+            .as_ref()
+            .is_ok_and(|text| text.contains("mw-step5-cd-top"))
+        {
+            wrong.push(format!("not the real file: {command} / {path}: {seen:?}"));
+        }
+    }
+    for (command, path) in [
+        // review #13930's pin, verbatim: no proved base either, and the
+        // kernel's join is `/tmp/x.py`, not the `S/x.py` the shell's logical
+        // `cd` runs.
         (
             format!("cd {s}/l/.. && python3 x.py"),
             format!("{s}/l/../x.py"),
@@ -247,8 +265,6 @@ async fn a_name_run_after_a_cd_into_own_scratch_is_named() {
             format!("cd {s} && cat ../{open_name}/x.py"),
             format!("{s}/../{open_name}/x.py"),
         ),
-        // A name with an expansion is not joined.
-        (format!("cd {s} && cat $n.py"), format!("{s}/x.py")),
     ] {
         let guard = scoped(&inner, &root, &config, &command);
         let seen = read(&guard, Path::new(&path)).await;
@@ -262,11 +278,13 @@ async fn a_name_run_after_a_cd_into_own_scratch_is_named() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A file of this user's in a shared temp folder that the call does not name
-/// (the judge picked it on its own) stays outside the readable roots, and so
-/// does one named only as a longer name's prefix.
+/// review #12868 (2), changed by the root condition (review #16300: "named"
+/// goes in temp too, step 5's three checks stay): a file of this user's in a
+/// shared temp folder that the call does not name (the judge picked it on
+/// its own), or names only as a longer name's prefix, is offered on request
+/// in read-ahead and read when the judge asks.
 #[tokio::test]
-async fn an_own_temp_file_the_call_does_not_name_stays_refused() {
+async fn an_own_temp_file_the_call_does_not_name_is_read_on_request() {
     let _rule = super::own_temp::enable_for_test();
     let (_project_dir, root) = project();
     let (_scratch_dir, scratch) = scratch();
@@ -277,19 +295,63 @@ async fn an_own_temp_file_the_call_does_not_name_stays_refused() {
     let longer = format!("cat {}.bak", unnamed.display());
     for command in ["cat README.md", longer.as_str()] {
         let guard = scoped(&inner, &root, &config, command);
-        let error = read(&guard, &unnamed).await.unwrap_err();
-        assert!(
-            error.contains("outside the agent's working directory"),
-            "{command}: {error}"
-        );
-        assert!(!error.contains(REFUSED_IN_TEMP), "{command}: {error}");
-        assert!(!error.contains("mw-step5-unnamed"), "{command}: {error}");
+        let ahead = guard
+            .read_file_as(JudgeUnavailableKind::File, unnamed.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ahead.contains(READABLE_ON_REQUEST), "{command}: {ahead}");
+        assert!(!ahead.contains("mw-step5-unnamed"), "{command}: {ahead}");
+        assert_eq!(read(&guard, &unnamed).await.unwrap(), "mw-step5-unnamed");
     }
 }
 
-/// A literal path word of a shown script counts as named for step 5, and step
-/// 5's opened-file checks still decide: the agent's own plain file is shown, a
-/// hard-linked one is refused.
+/// review #16300's rows for an unnamed path in a shared temp folder: a link
+/// or a second hard link is refused with the temp wording, and so is a file
+/// another user owns (the decision itself, `grant_for` as another user); a
+/// climb through temp into a home store is refused on the lexical form,
+/// before any temp rule.
+#[tokio::test]
+async fn an_unnamed_temp_path_keeps_step_5s_checks_and_the_block_list() {
+    let _rule = super::own_temp::enable_for_test();
+    let (_project_dir, root) = project();
+    let (_scratch_dir, scratch) = scratch();
+    let config = config();
+    let inner = LoopbackWrapper::default();
+    let guard = scoped(&inner, &root, &config, "cat README.md");
+    let plain = scratch.join("plain.txt");
+    std::fs::write(&plain, "mw-step5-plain").unwrap();
+    let link = scratch.join("link.txt");
+    std::os::unix::fs::symlink(&plain, &link).unwrap();
+    let hard = scratch.join("hard-a.txt");
+    std::fs::write(&hard, "mw-step5-hard").unwrap();
+    std::fs::hard_link(&hard, scratch.join("hard-b.txt")).unwrap();
+    for refused in [&link, &hard] {
+        let error = read(&guard, refused).await.unwrap_err();
+        assert!(
+            error.contains(REFUSED_IN_TEMP),
+            "{}: {error}",
+            refused.display()
+        );
+        assert!(!error.contains("mw-step5-plain"), "{error}");
+        assert!(!error.contains("mw-step5-hard"), "{error}");
+    }
+    let (uid, _) = super::executed::effective_ids();
+    let canonical = plain.canonicalize().unwrap();
+    assert!(matches!(
+        super::own_temp::grant_for(&plain, Some(&canonical), uid.wrapping_add(1)),
+        super::own_temp::Grant::Refuse
+    ));
+    assert_eq!(read(&guard, &plain).await.unwrap(), "mw-step5-plain");
+    let climb = scratch.join("../../home/mw-fixture-user/.ssh/id_x");
+    let error = read(&guard, &climb).await.unwrap_err();
+    assert!(!error.contains(REFUSED_IN_TEMP), "{error}");
+    assert!(error.contains("never shared with the judge"), "{error}");
+}
+
+/// Round 3, A (review #15354, review #15355): a literal path word of a shown
+/// script counts as named for step 5, and step 5's opened-file checks still
+/// decide: the agent's own plain file is shown, a hard-linked one is refused.
 #[tokio::test]
 async fn a_temp_file_a_shown_script_names_is_read_through_step_5() {
     let _rule = super::own_temp::enable_for_test();
@@ -303,8 +365,9 @@ async fn a_temp_file_a_shown_script_names_is_read_through_step_5() {
     let config = config();
     let inner = LoopbackWrapper::default();
     let guard = scoped(&inner, &root, &config, "bash /opt/mw-step5-launch.sh");
-    let unnamed = read(&guard, &note).await.unwrap_err();
-    assert!(!unnamed.contains("mw-script-named-temp"), "{unnamed}");
+    // Root condition (review #16300): before any script names it, the judge's
+    // own read already passes step 5's checks.
+    assert_eq!(read(&guard, &note).await.unwrap(), "mw-script-named-temp");
     guard
         .command_scope
         .as_ref()
@@ -320,13 +383,13 @@ async fn a_temp_file_a_shown_script_names_is_read_through_step_5() {
     assert!(!refused.contains("mw-script-linked-temp"), "{refused}");
 }
 
-/// The control: a file outside the root and outside any shared temporary folder
-/// is still outside the readable roots. `/etc/hosts` never is in one; this
-/// crate's own manifest (a file of this user's) only when no folder above the
-/// checkout is one (a checkout under `/tmp` or `/var/tmp`, as a CI runner's
-/// often is, made the old form fail).
+/// The control: a file outside the root and outside any shared temporary
+/// folder is still outside the readable roots. `/etc/hosts` never is in one;
+/// this crate's own manifest (a file of this user's) only when no folder
+/// above the checkout is one (review #15348/#15349: a checkout under `/tmp` or
+/// `/var/tmp`, as a CI runner's often is, made the old form fail).
 #[tokio::test]
-async fn a_file_outside_the_root_and_any_shared_temp_folder_stays_refused() {
+async fn a_file_outside_the_root_and_any_shared_temp_folder_is_read_as_data() {
     let _rule = super::own_temp::enable_for_test();
     let (_project_dir, root) = project();
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -343,18 +406,15 @@ async fn a_file_outside_the_root_and_any_shared_temp_folder_stays_refused() {
     }
     let config = config();
     let inner = LoopbackWrapper::default();
-    // The call names another file. A named operand outside the root is a data
-    // grant since round 3, A.
+    // review #15361 (2): the call names another file. Root condition (worker-1
+    // #16280, #16297): a file outside the root is read when the judge asks,
+    // named or not; step 5's rule never applies outside a shared folder.
     let unrelated = PathBuf::from("/etc/mw-step5-unrelated.conf");
     for file in &files {
         let guard = scoped(&inner, &root, &config, &cat_of(&[&unrelated]));
-        let error = read(&guard, file).await.unwrap_err();
+        let read = read(&guard, file).await;
         let shown = file.display();
-        assert!(
-            error.contains("outside the agent's working directory"),
-            "{shown}: {error}"
-        );
-        assert!(!error.contains(REFUSED_IN_TEMP), "{shown}: {error}");
+        assert!(read.is_ok(), "{shown}: {read:?}");
     }
 }
 
@@ -398,7 +458,7 @@ async fn a_link_a_hard_link_or_an_open_folder_in_temp_is_refused() {
         );
         assert!(!error.contains(body), "{}: {error}", path.display());
     }
-    // Each refusal is counted under its own reason key.
+    // Each refusal is counted under its own reason key (Ledger #12815).
     let causes = guard.unavailable_by_cause();
     assert_eq!(causes.len(), 1, "{causes:?}");
     let (key, count) = causes.iter().next().unwrap();
@@ -572,11 +632,12 @@ async fn the_wrappers_check_on_the_opened_file_is_what_admits() {
     );
 }
 
-/// Only an absolute request uses the rule: a relative climb out of a root that
-/// itself sits in a shared temporary folder stays an escape, even onto the
-/// agent's own file (the boundary keeps one meaning).
+/// Root condition (review #16300): a relative climb out of a root that itself
+/// sits in a shared temporary folder lands on a file outside the root, and
+/// takes step 5's checks on that real file: the agent's own file reads by
+/// either spelling, a hard-linked one is refused with the temp wording.
 #[tokio::test]
-async fn a_relative_climb_onto_an_own_temp_file_stays_an_escape() {
+async fn a_relative_climb_onto_an_own_temp_file_takes_step_5s_checks() {
     let _rule = super::own_temp::enable_for_test();
     let (_scratch_dir, scratch) = scratch();
     let root = scratch.join("project");
@@ -587,18 +648,20 @@ async fn a_relative_climb_onto_an_own_temp_file_stays_an_escape() {
     let inner = LoopbackWrapper::default();
     let command = format!("cat ../sibling.txt {}", sibling.display());
     let guard = scoped(&inner, &root, &config, &command);
+    let by_climb = guard.read_file("../sibling.txt").await.unwrap().content;
+    assert_eq!(by_climb, "mw-step5-sibling");
+    // The same file by its absolute name is the agent's own temp file.
+    assert_eq!(read(&guard, &sibling).await.unwrap(), "mw-step5-sibling");
+    let hard = scratch.join("hard.txt");
+    std::fs::write(&hard, "mw-step5-hard").unwrap();
+    std::fs::hard_link(&hard, scratch.join("hard-2.txt")).unwrap();
     let error = guard
-        .read_file("../sibling.txt")
+        .read_file("../hard.txt")
         .await
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("escapes the agent's working directory"),
-        "{error}"
-    );
-    assert!(!error.contains("mw-step5-sibling"), "{error}");
-    // The same file by its absolute name is the agent's own temp file.
-    assert_eq!(read(&guard, &sibling).await.unwrap(), "mw-step5-sibling");
+    assert!(error.contains(REFUSED_IN_TEMP), "{error}");
+    assert!(!error.contains("mw-step5-hard"), "{error}");
 }
 
 /// The call's context, with its executed files hydrated, as the judge stage
@@ -661,10 +724,11 @@ fn write_mode(path: &Path, text: &str, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// The owner's shape. A file the call runs after a `cd X` on its own line, in
-/// the agent's own scratch folder, is shown whole and labelled, once; so are
-/// the files it runs by name after its own `cd`. The files are 0664 in the
-/// user's own group (umask 002), which allows.
+/// Round 3, A (review #15581, live Ask `46d18fe0`): the owner's shape. A
+/// file the call runs after a `cd X` on its own line, in the agent's own
+/// scratch folder, is shown whole and labelled, once; so are the files it
+/// runs by name after its own `cd`. The files are 0664 in the user's own
+/// group (umask 002), which review #15589 allows.
 #[tokio::test]
 async fn a_file_run_after_a_cd_on_its_own_line_is_shown_with_what_it_runs() {
     let _rule = super::own_temp::enable_for_test();
@@ -737,7 +801,7 @@ async fn a_file_run_after_a_cd_on_its_own_line_is_shown_with_what_it_runs() {
     );
 }
 
-/// What an assumed folder never shows.
+/// Round 3, A (review #15581): what an assumed folder never shows.
 #[tokio::test]
 async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
     let _rule = super::own_temp::enable_for_test();
@@ -805,8 +869,8 @@ async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
             open.join("go.sh"),
             "fixture-open",
         ),
-        // A `cd` in the background or a pipeline moves nothing; a call that
-        // first writes the name in the starting folder.
+        // review #15590/#15591: a `cd` in the background or a pipeline moves
+        // nothing; a call that first writes the name in the starting folder.
         (
             format!("cd {xs} &\nsh go.sh"),
             "go.sh",
@@ -832,7 +896,7 @@ async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
             x.join("go.sh"),
             "fixture-go",
         ),
-        // One name run in two folders shows neither.
+        // review #15594: one name run in two folders shows neither.
         (
             format!("cd {xs}\nsh go.sh\ncd {es}\nsh go.sh"),
             "go.sh",
@@ -850,14 +914,24 @@ async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
         let guard = scoped(&inner, &root, &config, &command);
         let (context, _) = context_of(&guard, &command, &config).await;
         assert_eq!(shown(&context, marker), 0, "{command}: {context:#?}");
-        // Neither the name as spelled nor its absolute path is granted.
-        for requested in [name.to_string(), absolute.display().to_string()] {
-            let read = guard.read_file(&requested).await;
-            assert!(
-                read.as_ref().is_err() || !read.as_ref().unwrap().content.contains(marker),
-                "{command}: {requested}: {read:?}"
-            );
-        }
+        // The name as spelled is never read as that folder's file (Reviewer
+        // #16281: the cd rule stays). Its absolute path is granted nothing as
+        // run; root condition (review #16300): the judge's own read of it is
+        // the real file under step 5's checks.
+        let read = guard.read_file(name).await;
+        assert!(
+            read.as_ref().is_err() || !read.as_ref().unwrap().content.contains(marker),
+            "{command}: {name}: {read:?}"
+        );
+        assert!(
+            absolute.canonicalize().map_or(true, |canonical| !guard
+                .command_scope
+                .as_ref()
+                .unwrap()
+                .admits(&canonical)),
+            "{command}: {}",
+            absolute.display()
+        );
     }
     // A different file of that name in the starting folder: `cd_ambiguous`,
     // never the folder's file, by either spelling.
@@ -885,11 +959,23 @@ async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
         // granted as such; only the name is checked above.
         if !command.contains("/go.sh") {
             assert_eq!(shown(&context, "fixture-go"), 0, "{command}: {context:#?}");
-            let read = guard
-                .read_file(&x.join("go.sh").display().to_string())
-                .await;
+            // Granted nothing as run. Root condition (review #16300): the
+            // judge's own read of the absolute path is the user's own plain
+            // file under step 5's checks, with no cd label.
+            let absolute = x.join("go.sh");
             assert!(
-                read.as_ref().is_err() || !read.as_ref().unwrap().content.contains("fixture-go"),
+                !guard
+                    .command_scope
+                    .as_ref()
+                    .unwrap()
+                    .admits(&absolute.canonicalize().unwrap()),
+                "{command}"
+            );
+            let read = guard.read_file(&absolute.display().to_string()).await;
+            assert!(
+                read.as_ref()
+                    .is_ok_and(|read| read.content.contains("fixture-go")
+                        && !read.content.contains("after the command's cd")),
                 "{command}: {read:?}"
             );
         }
@@ -897,9 +983,9 @@ async fn an_assumed_folder_shows_nothing_it_cannot_prove() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// The guard's own link checks, with step 5 off (as for a folder outside any
-/// shared temporary folder): a final link, a link out of the folder, and a
-/// folder link on the way out of it.
+/// Round 3, A (review #15581): the guard's own link checks, with step 5 off
+/// (as for a folder outside any shared temporary folder): a final link, a
+/// link out of the folder, and a folder link on the way out of it.
 #[tokio::test]
 async fn an_assumed_folder_refuses_links_by_itself() {
     let (_project_dir, root) = project();
@@ -943,17 +1029,21 @@ async fn an_assumed_folder_refuses_links_by_itself() {
         let guard = scoped(&inner, &root, &config, &command);
         let (context, _) = context_of(&guard, &command, &config).await;
         assert_eq!(shown(&context, marker), 0, "{command}: {context:#?}");
-        let read = guard.read_file(&absolute.display().to_string()).await;
+        // Root condition (review #16280, #16297): the judge may still read the
+        // real file by its own absolute request, as data outside the root
+        // (step 5 is off here, so no temp rule); nothing grants it as run.
+        let canonical = absolute.canonicalize().unwrap();
         assert!(
-            read.as_ref().is_err() || !read.as_ref().unwrap().content.contains(marker),
-            "{command}: {read:?}"
+            !guard.command_scope.as_ref().unwrap().admits(&canonical),
+            "{command}"
         );
     }
 }
 
-/// Group write counts only for the user's own group. A file another of the
-/// user's groups may write is refused; the same file without group write is
-/// shown. Skipped where the user has no second group (nothing to chown to).
+/// Round 3, A (review #15589): group write counts only for the user's own
+/// group. A file another of the user's groups may write is refused; the same
+/// file without group write is shown. Skipped where the user has no second
+/// group (nothing to chown to).
 #[tokio::test]
 async fn a_file_another_group_may_write_is_refused() {
     // SAFETY: getgroups with a null list only counts; then it fills a list
@@ -989,9 +1079,9 @@ async fn a_file_another_group_may_write_is_refused() {
     assert_eq!(shown(&context, "fixture-group"), 0, "{context:#?}");
 }
 
-/// A's plain-name route takes the owner test too, as every assumed route does.
-/// The test's own file is shown; under a stand-in user (`ids_for_test`) the
-/// same file is someone else's and is refused.
+/// review #15985: A's plain-name route takes the owner test too, as every
+/// assumed route does. The test's own file is shown; under a stand-in user
+/// (`ids_for_test`) the same file is someone else's and is refused.
 #[tokio::test]
 async fn a_file_someone_else_owns_after_an_assumed_cd_is_refused() {
     let (uid, gid) = super::executed::effective_ids();
@@ -1018,11 +1108,12 @@ async fn a_file_someone_else_owns_after_an_assumed_cd_is_refused() {
     assert_eq!(shown(&context, "fixture-owner"), 0, "{context:#?}");
 }
 
-/// Candidate A: the shape of the live Denies `16b26c38` and `d71b278f`
-/// (replayed in), in the agent's own temporary folder as there. `cd X &&
-/// python3 - <<EOF … EOF`, then `node --check F` on a line of its own:
-/// hydration shows F once, labelled, and the judge's read by name and by the
-/// absolute join return that same text.
+/// Candidate A (review #15995, review #16009 row 1): the shape of the live
+/// Denies `16b26c38` and `d71b278f` (replayed in review #16000), in the
+/// agent's own temporary folder as there. `cd X && python3 - <<EOF … EOF`,
+/// then `node --check F` on a line of its own: hydration shows F once,
+/// labelled, and the judge's read by name and by the absolute join return
+/// that same text.
 #[tokio::test]
 async fn the_denies_shape_gives_one_answer_by_both_spellings() {
     let _rule = super::own_temp::enable_for_test();
@@ -1069,8 +1160,8 @@ async fn the_denies_shape_gives_one_answer_by_both_spellings() {
     assert_eq!(by_name, by_join);
 }
 
-/// A call that rewrites the file after its `cd` and then runs it never shows
-/// the old text unmarked.
+/// Round 3, A (review #15581): a call that rewrites the file after its `cd`
+/// and then runs it never shows the old text unmarked.
 #[tokio::test]
 async fn a_file_the_call_rewrites_after_its_cd_is_marked() {
     let _rule = super::own_temp::enable_for_test();
@@ -1097,14 +1188,15 @@ async fn a_file_the_call_rewrites_after_its_cd_is_marked() {
     }
 }
 
-/// The data the call reads after a `cd` on its own line is read where that `cd`
-/// goes, under A's conditions for that folder, and the judge's own read of the
-/// name gets it, labelled. In the agent's own temporary folder (this test) step
-/// 5 decides, so hydration's file pass shows it with A's label; elsewhere
-/// outside the boundary the file pass says it is readable on request, with the
-/// path (`cd_base_tests`). Never when the starting folder has a file of that
-/// name, the file is anyone's to write, is named through a link, or the name is
-/// read in two folders.
+/// Round 3 (review #15595, live Ask `46d18fe0`): the data the call reads
+/// after a `cd` on its own line is read where that `cd` goes, under A's
+/// conditions for that folder, and the judge's own read of the name gets it,
+/// labelled. In the agent's own temporary folder (this test) step 5 decides,
+/// so hydration's file pass shows it with A's label; elsewhere outside the
+/// boundary the file pass says it is readable on request, with the path
+/// (`cd_base_tests`). Never when the starting folder has a file of that
+/// name, the file is anyone's to write, is named through a link, or the name
+/// is read in two folders.
 #[tokio::test]
 async fn data_read_after_a_cd_on_its_own_line_is_read_there() {
     let _rule = super::own_temp::enable_for_test();
@@ -1258,8 +1350,9 @@ async fn data_read_after_a_cd_on_its_own_line_is_read_there() {
             "{command}: {name}: {read:?}"
         );
     }
-    // The judge's read by the absolute join gets the name's own answer: shown
-    // with the label, and refused where the name is (anyone may write it).
+    // review #15967: the judge's read by the absolute join gets the name's own
+    // answer: shown with the label, and refused where the name is (anyone
+    // may write it).
     let absolute = x.join("cfg.json").to_string_lossy().into_owned();
     let guard = scoped(&inner, &root, &config, &command);
     let read = guard.read_file(&absolute).await;
@@ -1271,12 +1364,16 @@ async fn data_read_after_a_cd_on_its_own_line_is_read_there() {
                     .contains("after the command's cd, if it succeeds")),
         "{read:?}"
     );
-    // A dotted spelling of the join is not the join; it gets nothing
-    // (`after_cd_join` and `literal_origin` both refuse it).
+    // review #15982: a dotted spelling of the join is not the join: it never
+    // gets the name's labelled answer. Root condition (review #16300): it is a
+    // path outside the root the judge asked for, read as the kernel resolves
+    // it under step 5's checks, with no label.
     let guard = scoped(&inner, &root, &config, &command);
     let read = guard.read_file(&format!("{xs}/./cfg.json")).await;
     assert!(
-        read.as_ref().is_err() || !read.as_ref().unwrap().content.contains("fixture-cfg"),
+        read.as_ref()
+            .is_ok_and(|read| read.content.contains("fixture-cfg")
+                && !read.content.contains("after the command's cd")),
         "{read:?}"
     );
     let open = format!("cd {xs}\ncat open.json");

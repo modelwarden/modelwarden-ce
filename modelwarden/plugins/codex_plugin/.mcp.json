@@ -10,9 +10,6 @@
       "enabled_tools": [
         "modelwarden_health",
         "modelwarden_models",
-        "modelwarden_provider_status",
-        "modelwarden_audit_recent",
-        "modelwarden_errors_recent",
         "modelwarden_codex_status",
         "modelwarden_codex_setup",
         "modelwarden_codex_select",
@@ -52,8 +49,6 @@
         "MODELWARDEN_BASE_URL",
         "MODELWARDEN_CLIENT_API_KEY",
         "MODELWARDEN_CLIENT_API_KEY_FILE",
-        "MODELWARDEN_ADMIN_BEARER",
-        "MODELWARDEN_ADMIN_BEARER_FILE",
         "MODELWARDEN_CODEX_HOME",
         "CODEX_HOME",
         "MODELWARDEN_MCP_CONNECT_TIMEOUT_SECONDS",

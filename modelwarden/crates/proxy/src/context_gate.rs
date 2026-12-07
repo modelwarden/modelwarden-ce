@@ -4,7 +4,8 @@
 //! therefore useful diagnostic evidence, not an authoritative token count.
 //! The pre-flight gate only removes a binding when the effective output
 //! reserve alone is already larger than the binding's context window. Input
-//! overflow remains provider-authoritative through the existing provider/bridge 400 path.
+//! overflow remains provider-authoritative through the existing reactive 400
+//! failover path.
 
 use std::io::{self, Write};
 
@@ -210,17 +211,17 @@ impl ContextRequest {
     /// Builds only variants that can affect a positive-window binding in the
     /// resolved set. Unknown and zero windows cannot hard-gate and therefore
     /// incur no conversion or serialization work.
-    pub(crate) fn for_binding(
+    pub(crate) fn for_providers(
         client_protocol: WireProtocol,
         body: &Value,
-        entry: &ProviderEntry,
+        providers: &[ProviderEntry],
     ) -> Self {
         let client_reserve = parse_output_reserve(client_protocol, body);
         Self::from_parsed_for_targets(
             client_protocol,
             body,
             client_reserve,
-            TargetProtocols::for_binding(client_reserve, entry),
+            TargetProtocols::for_providers(client_reserve, providers),
         )
     }
 
@@ -228,16 +229,16 @@ impl ContextRequest {
     /// positive-window stage binding's target protocol is present. Historical
     /// image stripping or a cooldown bypass that restores a new target builds
     /// a fresh snapshot from the actual body dispatched for that stage.
-    pub(crate) fn for_stage_binding(
+    pub(crate) fn for_stage_providers(
         self,
         client_protocol: WireProtocol,
         original: Option<&Value>,
         stage: Option<&Value>,
-        entry: &ProviderEntry,
+        providers: &[ProviderEntry],
     ) -> Self {
         let body = stage.or(original).unwrap_or(&Value::Null);
         let client_reserve = parse_output_reserve(client_protocol, body);
-        let targets = TargetProtocols::for_binding(client_reserve, entry);
+        let targets = TargetProtocols::for_providers(client_reserve, providers);
         let body_changed = matches!((stage, original), (Some(stage), Some(original)) if stage != original)
             || matches!((stage, original), (Some(_), None));
         if !body_changed && self.covers(targets) {
@@ -373,22 +374,25 @@ impl TargetProtocols {
         messages: true,
     };
 
-    fn for_binding(client_reserve: OutputReserve, entry: &ProviderEntry) -> Self {
+    fn for_providers(client_reserve: OutputReserve, providers: &[ProviderEntry]) -> Self {
         let mut targets = Self::default();
-        let Some(limit) = entry.context_window.filter(|limit| *limit > 0) else {
-            return targets;
-        };
-        if crate::forward::is_chatgpt_subscription_backend(entry) {
-            return targets;
-        }
-        let effective = crate::protocol_bridge::effective_provider_protocol(entry);
-        targets.insert(effective);
-        if crate::protocol_bridge::transport_family_can_vary(entry)
-            && matches!(client_reserve, OutputReserve::Explicit(tokens) if tokens > limit)
-        {
-            // Both possible transport families must prove the same reserve gate.
-            targets.chat = true;
-            targets.messages = true;
+        for entry in providers.iter().filter(|entry| {
+            entry.context_window.is_some_and(|limit| limit > 0)
+                && !crate::forward::is_chatgpt_subscription_backend(entry)
+        }) {
+            let effective = crate::protocol_bridge::effective_provider_protocol(entry);
+            targets.insert(effective);
+            if !crate::protocol_bridge::transport_family_can_vary(entry) {
+                continue;
+            }
+            let limit = entry.context_window.expect("filtered positive window");
+            if matches!(client_reserve, OutputReserve::Explicit(tokens) if tokens > limit) {
+                // Protocol conversion preserves a valid explicit reservation
+                // across both flip-eligible families. Actual exclusion still
+                // requires both converted estimates to prove the same gate.
+                targets.chat = true;
+                targets.messages = true;
+            }
         }
         targets
     }
@@ -408,22 +412,35 @@ impl TargetProtocols {
 
 /// Applies only proven hard skips. Approximate input estimates remain
 /// advisory and therefore cannot remove a provider binding.
-pub(crate) fn context_skip(entry: &ProviderEntry, request: &ContextRequest) -> Option<ContextSkip> {
-    entry.context_window.and_then(|limit| {
-        (limit > 0)
-            .then(|| request.hard_gate_for_entry(entry, limit))
-            .flatten()
-            .map(|(estimate, output_reserve, basis, effective)| ContextSkip {
-                limit,
-                limit_source: entry.context_window_source.unwrap_or_default(),
-                input_estimate: estimate.input_estimate,
-                output_reserve,
-                method: estimate.method,
-                confidence: estimate.confidence,
-                basis,
-                effective_transport: effective.into(),
-            })
-    })
+pub(crate) fn apply_context_gate(
+    providers: Vec<ProviderEntry>,
+    request: &ContextRequest,
+) -> (Vec<ProviderEntry>, Vec<(ProviderEntry, ContextSkip)>) {
+    let mut survivors = Vec::new();
+    let mut undersized = Vec::new();
+    for entry in providers {
+        let skip = entry.context_window.and_then(|limit| {
+            (limit > 0)
+                .then(|| request.hard_gate_for_entry(&entry, limit))
+                .flatten()
+                .map(|(estimate, output_reserve, basis, effective)| ContextSkip {
+                    limit,
+                    limit_source: entry.context_window_source.unwrap_or_default(),
+                    input_estimate: estimate.input_estimate,
+                    output_reserve,
+                    method: estimate.method,
+                    confidence: estimate.confidence,
+                    basis,
+                    effective_transport: effective.into(),
+                })
+        });
+        if let Some(skip) = skip {
+            undersized.push((entry, skip));
+        } else {
+            survivors.push(entry);
+        }
+    }
+    (survivors, undersized)
 }
 
 fn estimate_target(
@@ -677,13 +694,16 @@ mod tests {
                 "max_completion_tokens": 128_000
             }),
         );
-        let skipped = context_skip(
-            &entry(mw_core::types::ProviderFormat::OpenAI, Some(1_000_000)),
+        let (survivors, skipped) = apply_context_gate(
+            vec![entry(
+                mw_core::types::ProviderFormat::OpenAI,
+                Some(1_000_000),
+            )],
             &request,
         );
-
+        assert_eq!(survivors.len(), 1);
         assert!(request.chat.expect("chat estimate").input_estimate > 700_000);
-        assert!(skipped.is_none());
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -698,7 +718,11 @@ mod tests {
         ALLOCATION_COUNT.set(0);
         GROSS_ALLOCATED_BYTES.set(0);
         COUNT_ALLOCATIONS.set(true);
-        let request = ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            std::slice::from_ref(&provider),
+        );
         COUNT_ALLOCATIONS.set(false);
 
         assert!(request.chat.is_some());
@@ -722,18 +746,18 @@ mod tests {
             Some(1_000_000),
         );
 
-        std::hint::black_box(ContextRequest::for_binding(
+        std::hint::black_box(ContextRequest::for_providers(
             WireProtocol::ChatCompletions,
             &body,
-            &provider,
+            std::slice::from_ref(&provider),
         ));
         ALLOCATION_COUNT.set(0);
         GROSS_ALLOCATED_BYTES.set(0);
         COUNT_ALLOCATIONS.set(true);
-        let request = std::hint::black_box(ContextRequest::for_binding(
+        let request = std::hint::black_box(ContextRequest::for_providers(
             WireProtocol::ChatCompletions,
             &body,
-            &provider,
+            std::slice::from_ref(&provider),
         ));
         COUNT_ALLOCATIONS.set(false);
         std::hint::black_box(request);
@@ -768,17 +792,17 @@ mod tests {
             WireProtocol::Responses,
             &json!({"model": "route", "input": "hi", "max_output_tokens": 257}),
         );
-        let skipped = context_skip(
-            &entry(mw_core::types::ProviderFormat::OpenAIResponses, Some(256)),
+        let (survivors, skipped) = apply_context_gate(
+            vec![entry(
+                mw_core::types::ProviderFormat::OpenAIResponses,
+                Some(256),
+            )],
             &request,
         );
-
-        assert!(skipped.is_some());
-        assert_eq!(skipped.unwrap().output_reserve, 257);
-        assert_eq!(
-            skipped.unwrap().basis,
-            ContextGateBasis::ExplicitOutputReserve
-        );
+        assert!(survivors.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1.output_reserve, 257);
+        assert_eq!(skipped[0].1.basis, ContextGateBasis::ExplicitOutputReserve);
     }
 
     #[test]
@@ -802,25 +826,26 @@ mod tests {
                 entry(mw_core::types::ProviderFormat::OpenAIResponses, Some(256));
             subscription.chatgpt_subscription = true;
 
-            let skipped = context_skip(&subscription, &request);
+            let (survivors, skipped) = apply_context_gate(vec![subscription], &request);
 
-            assert!(skipped.is_none(), "{client_protocol:?}");
+            assert_eq!(survivors.len(), 1, "{client_protocol:?}");
+            assert!(skipped.is_empty(), "{client_protocol:?}");
         }
 
         let request = ContextRequest::from_parsed(
             WireProtocol::Responses,
             &json!({"model": "route", "input": [], "max_output_tokens": 257}),
         );
-        let skipped = context_skip(
-            &entry(mw_core::types::ProviderFormat::OpenAIResponses, Some(256)),
+        let (survivors, skipped) = apply_context_gate(
+            vec![entry(
+                mw_core::types::ProviderFormat::OpenAIResponses,
+                Some(256),
+            )],
             &request,
         );
-
-        assert!(skipped.is_some());
-        assert_eq!(
-            skipped.unwrap().basis,
-            ContextGateBasis::ExplicitOutputReserve
-        );
+        assert!(survivors.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1.basis, ContextGateBasis::ExplicitOutputReserve);
     }
 
     #[test]
@@ -831,12 +856,16 @@ mod tests {
         );
         let mut stable_messages = entry(mw_core::types::ProviderFormat::Anthropic, Some(1_024));
         stable_messages.transparent_forward = true;
-        let ordinary = entry(mw_core::types::ProviderFormat::OpenAI, Some(1_024));
-        assert!(context_skip(&ordinary, &request).is_none());
-        let skipped = context_skip(&stable_messages, &request)
-            .expect("stable bridge reserve proves exclusion");
-        assert_eq!(skipped.output_reserve, 4_096);
-        assert_eq!(skipped.basis, ContextGateBasis::BridgeOutputDefault);
+        let providers = vec![
+            entry(mw_core::types::ProviderFormat::OpenAI, Some(1_024)),
+            stable_messages,
+        ];
+        let (survivors, skipped) = apply_context_gate(providers, &request);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].format, mw_core::types::ProviderFormat::OpenAI);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1.output_reserve, 4_096);
+        assert_eq!(skipped[0].1.basis, ContextGateBasis::BridgeOutputDefault);
     }
 
     #[test]
@@ -855,11 +884,16 @@ mod tests {
         ] {
             let mut provider = entry(target_format, Some(256));
             provider.transparent_forward = true;
-            let request = ContextRequest::for_binding(client_protocol, &body, &provider);
+            let request = ContextRequest::for_providers(
+                client_protocol,
+                &body,
+                std::slice::from_ref(&provider),
+            );
 
-            let skipped = context_skip(&provider, &request);
+            let (survivors, skipped) = apply_context_gate(vec![provider], &request);
 
-            assert!(skipped.is_none(), "{client_protocol:?}: {body}");
+            assert_eq!(survivors.len(), 1, "{client_protocol:?}: {body}");
+            assert!(skipped.is_empty(), "{client_protocol:?}: {body}");
         }
     }
 
@@ -870,11 +904,16 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let authored = entry(mw_core::types::ProviderFormat::Anthropic, Some(1_024));
-        let request = ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &authored);
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            std::slice::from_ref(&authored),
+        );
 
-        let skipped = context_skip(&authored, &request);
+        let (survivors, skipped) = apply_context_gate(vec![authored], &request);
 
-        assert!(skipped.is_none());
+        assert_eq!(survivors.len(), 1);
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -884,11 +923,16 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let authored = entry(mw_core::types::ProviderFormat::Anthropic, Some(4_095));
-        let request = ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &authored);
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            std::slice::from_ref(&authored),
+        );
 
-        let skipped = context_skip(&authored, &request);
+        let (survivors, skipped) = apply_context_gate(vec![authored], &request);
 
-        assert!(skipped.is_none());
+        assert_eq!(survivors.len(), 1);
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -899,11 +943,16 @@ mod tests {
         });
         let mut inferred = entry(mw_core::types::ProviderFormat::Anthropic, Some(1_024));
         inferred.transport_inferred = true;
-        let request = ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &inferred);
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            std::slice::from_ref(&inferred),
+        );
 
-        let skipped = context_skip(&inferred, &request);
+        let (survivors, skipped) = apply_context_gate(vec![inferred], &request);
 
-        assert!(skipped.is_none());
+        assert_eq!(survivors.len(), 1);
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -915,20 +964,22 @@ mod tests {
         });
         let mut inferred = entry(mw_core::types::ProviderFormat::Anthropic, Some(256));
         inferred.transport_inferred = true;
-        let request = ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &inferred);
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            std::slice::from_ref(&inferred),
+        );
         let expected_messages = request.messages.expect("messages accounting");
         let chat = request.chat.expect("chat accounting");
 
-        let skipped = context_skip(&inferred, &request);
+        let (survivors, skipped) = apply_context_gate(vec![inferred], &request);
 
-        assert!(skipped.is_some());
-        assert_eq!(skipped.unwrap().output_reserve, 500);
+        assert!(survivors.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1.output_reserve, 500);
+        assert_eq!(skipped[0].1.basis, ContextGateBasis::ExplicitOutputReserve);
         assert_eq!(
-            skipped.unwrap().basis,
-            ContextGateBasis::ExplicitOutputReserve
-        );
-        assert_eq!(
-            skipped.unwrap().input_estimate,
+            skipped[0].1.input_estimate,
             expected_messages.input_estimate
         );
         assert_ne!(chat.input_estimate, expected_messages.input_estimate);
@@ -947,12 +998,12 @@ mod tests {
             json!({"model": "route", "messages": [], "max_tokens": 9_007_199_254_740_992_u64}),
         ] {
             let request = ContextRequest::from_parsed(WireProtocol::ChatCompletions, &body);
-            let skipped = context_skip(
-                &entry(mw_core::types::ProviderFormat::OpenAI, Some(1)),
+            let (survivors, skipped) = apply_context_gate(
+                vec![entry(mw_core::types::ProviderFormat::OpenAI, Some(1))],
                 &request,
             );
-
-            assert!(skipped.is_none());
+            assert_eq!(survivors.len(), 1);
+            assert!(skipped.is_empty());
         }
     }
 
@@ -988,12 +1039,12 @@ mod tests {
             request.chat.expect("chat estimate").confidence,
             ContextEstimateConfidence::TokenizerAndMediaUncertain
         );
-        let skipped = context_skip(
-            &entry(mw_core::types::ProviderFormat::OpenAI, Some(64)),
+        let (survivors, skipped) = apply_context_gate(
+            vec![entry(mw_core::types::ProviderFormat::OpenAI, Some(64))],
             &request,
         );
-
-        assert!(skipped.is_none());
+        assert_eq!(survivors.len(), 1);
+        assert!(skipped.is_empty());
     }
 
     #[test]
@@ -1080,29 +1131,36 @@ mod tests {
 
     #[test]
     fn lazy_accounting_skips_non_gating_routes_and_expands_for_restored_protocols() {
-        let body = json!({"model":"route", "messages":[{"role":"user","content":"hello"}], "max_completion_tokens":257});
-        for provider in [
-            entry(mw_core::types::ProviderFormat::OpenAI, None),
-            entry(mw_core::types::ProviderFormat::Anthropic, Some(0)),
-        ] {
-            let request =
-                ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
-            assert_eq!(request.chat, None);
-            assert_eq!(request.responses, None);
-            assert_eq!(request.messages, None);
-            let restored = entry(mw_core::types::ProviderFormat::Anthropic, Some(256));
-            let expanded = request.for_stage_binding(
-                WireProtocol::ChatCompletions,
-                Some(&body),
-                Some(&body),
-                &restored,
-            );
-            assert!(expanded.chat.is_some());
-            assert_eq!(expanded.responses, None);
-            assert!(expanded.messages.is_some());
-            let skipped = context_skip(&restored, &expanded).expect("both families prove reserve");
-            assert_eq!(skipped.output_reserve, 257);
-        }
+        let body = json!({
+            "model": "route",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 257
+        });
+        let request = ContextRequest::for_providers(
+            WireProtocol::ChatCompletions,
+            &body,
+            &[
+                entry(mw_core::types::ProviderFormat::OpenAI, None),
+                entry(mw_core::types::ProviderFormat::Anthropic, Some(0)),
+            ],
+        );
+        assert_eq!(request.chat, None);
+        assert_eq!(request.responses, None);
+        assert_eq!(request.messages, None);
+
+        let restored = entry(mw_core::types::ProviderFormat::Anthropic, Some(256));
+        let expanded = request.for_stage_providers(
+            WireProtocol::ChatCompletions,
+            Some(&body),
+            Some(&body),
+            std::slice::from_ref(&restored),
+        );
+        assert!(expanded.chat.is_some());
+        assert_eq!(expanded.responses, None);
+        assert!(expanded.messages.is_some());
+        let (survivors, skipped) = apply_context_gate(vec![restored], &expanded);
+        assert!(survivors.is_empty());
+        assert_eq!(skipped[0].1.output_reserve, 257);
     }
 
     #[test]
@@ -1149,11 +1207,14 @@ mod tests {
         ] {
             let mut provider = entry(format, Some(256));
             provider.endpoint = endpoint.into();
-            let request =
-                ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
-            let skipped = context_skip(&provider, &request);
-
-            assert!(skipped.is_none());
+            let request = ContextRequest::for_providers(
+                WireProtocol::ChatCompletions,
+                &body,
+                std::slice::from_ref(&provider),
+            );
+            let (survivors, skipped) = apply_context_gate(vec![provider], &request);
+            assert_eq!(survivors.len(), 1);
+            assert!(skipped.is_empty());
         }
     }
 
@@ -1182,12 +1243,16 @@ mod tests {
             let mut provider = entry(format, Some(256));
             provider.endpoint = endpoint.into();
             provider.transparent_forward = true;
-            let request =
-                ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
+            let request = ContextRequest::for_providers(
+                WireProtocol::ChatCompletions,
+                &body,
+                std::slice::from_ref(&provider),
+            );
 
-            let skipped = context_skip(&provider, &request);
+            let (survivors, skipped) = apply_context_gate(vec![provider], &request);
 
-            assert!(skipped.is_none());
+            assert_eq!(survivors.len(), 1);
+            assert!(skipped.is_empty());
         }
     }
 
@@ -1218,12 +1283,16 @@ mod tests {
             let mut provider = entry(format, Some(256));
             provider.endpoint = endpoint.into();
             provider.transparent_forward = true;
-            let request =
-                ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
+            let request = ContextRequest::for_providers(
+                WireProtocol::ChatCompletions,
+                &body,
+                std::slice::from_ref(&provider),
+            );
 
-            let skipped = context_skip(&provider, &request);
+            let (survivors, skipped) = apply_context_gate(vec![provider], &request);
 
-            assert!(skipped.is_some());
+            assert!(survivors.is_empty());
+            assert_eq!(skipped.len(), 1);
         }
     }
 
@@ -1253,17 +1322,18 @@ mod tests {
         ] {
             let mut provider = entry(format, Some(256));
             provider.endpoint = endpoint.into();
-            let request =
-                ContextRequest::for_binding(WireProtocol::ChatCompletions, &body, &provider);
-
-            let skipped = context_skip(&provider, &request);
-
-            assert!(skipped.is_some());
-            assert_eq!(skipped.unwrap().output_reserve, 257);
-            assert_eq!(
-                skipped.unwrap().basis,
-                ContextGateBasis::ExplicitOutputReserve
+            let request = ContextRequest::for_providers(
+                WireProtocol::ChatCompletions,
+                &body,
+                std::slice::from_ref(&provider),
             );
+
+            let (survivors, skipped) = apply_context_gate(vec![provider], &request);
+
+            assert!(survivors.is_empty());
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(skipped[0].1.output_reserve, 257);
+            assert_eq!(skipped[0].1.basis, ContextGateBasis::ExplicitOutputReserve);
         }
     }
 
@@ -1339,7 +1409,11 @@ mod tests {
                 for mode in ["eager_all_targets", "resolved_single_target"] {
                     let measure = || match mode {
                         "eager_all_targets" => ContextRequest::from_parsed(protocol, &body),
-                        _ => ContextRequest::for_binding(protocol, &body, &provider),
+                        _ => ContextRequest::for_providers(
+                            protocol,
+                            &body,
+                            std::slice::from_ref(&provider),
+                        ),
                     };
                     std::hint::black_box(measure());
                     ALLOCATION_COUNT.set(0);

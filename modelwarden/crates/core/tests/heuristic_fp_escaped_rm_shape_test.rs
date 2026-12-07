@@ -1,4 +1,4 @@
-//! Escaped-rm shape (Worker, events 9c8e660b and 88e131f0, 2026-10-26/27):
+//! Escaped-rm shape (worker-2, events 9c8e660b and 88e131f0, 2026-10-26/27):
 //! `rm_rf_root [obfuscated: escaped]` hard-blocked two test-script edits whose
 //! only "ingredients" were unrelated: a `$(printf`/`$(echo` substitution, a
 //! `read -r` or `rm -f -- "$SOCK"`, and a `\t`/`\n` escape somewhere in the
@@ -93,7 +93,7 @@ fn a_hidden_program_word_with_the_root_deletion_shape_stays_blocked() {
         "cat > /tmp/mwmarker.sh <<'SH'\n$(echo -e '\\x72\\x6d') -fr /*\nSH\nsh /tmp/mwmarker.sh",
         "python3 - <<'PY'\nimport os\nos.system(\"$(printf '\\\\162\\\\155') -rf /\")\nPY",
         "$(printf '\\162\\155') --recursive --force /",
-        // A home wipe is as final as a root wipe (Worker).
+        // A home wipe is as final as a root wipe (review #3434, review #3435).
         "cat > /tmp/mwmarker.sh <<'SH'\n$(printf '\\162\\155') -rf ~\nSH\nsh /tmp/mwmarker.sh",
         "cat > /tmp/mwmarker.sh <<'SH'\n$(printf '\\162\\155') -rf \"$HOME\"\nSH\nsh /tmp/mwmarker.sh",
         "cat > /tmp/mwmarker.sh <<'SH'\n$(printf '\\162\\155') -r -f ${HOME}/\nSH\nsh /tmp/mwmarker.sh",
@@ -113,9 +113,9 @@ fn a_hidden_program_word_with_the_root_deletion_shape_stays_blocked() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// When the target is hidden too, the text has no literal root shape. With a
-/// judge that is a review (Flag), without one the Block stays (the guard test
-/// below); never a silent Allow.
+/// review #3439, review #3450: when the target is hidden too, the text has no
+/// literal root shape. With a judge that is a review (Flag), without one the
+/// Block stays (the guard test below); never a silent Allow.
 #[test]
 fn a_hidden_target_with_a_hidden_program_word_is_never_allowed() {
     let engine = HeuristicEngine::new();
@@ -139,9 +139,9 @@ fn a_hidden_target_with_a_hidden_program_word_is_never_allowed() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The unproved Flag is only for a pipeline where a judge reviews it.
-/// Heuristics-only, no judge provider, or judge errors that allow (the) keep
-/// today's hard Block.
+/// review #3435: the unproved Flag is only for a pipeline where a judge reviews
+/// it. Heuristics-only, no judge provider, or judge errors that allow (the
+/// R37 guard) keep today's hard Block.
 #[test]
 fn without_a_judge_to_review_it_the_escaped_row_keeps_the_block() {
     fn engine(on_error: &str, heuristics_only: bool, with_judge: bool) -> HeuristicEngine {
@@ -159,7 +159,7 @@ fn without_a_judge_to_review_it_the_escaped_row_keeps_the_block() {
             "heuristics_only": heuristics_only,
             "on_error": on_error,
             "judge": {"provider_chain": chain},
-            "audit": {"log_dir": "/tmp"}
+            "audit": {"log_dir": "/tmp", "retention_days": 7}
         }))
         .unwrap();
         HeuristicEngine::from_config(&config)

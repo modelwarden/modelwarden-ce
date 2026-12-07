@@ -1,7 +1,14 @@
-use super::{WatchedConfig, tests::runtime};
+use super::tests::runtime;
 use crate::behavioral_tests::evaluate;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+    routing::put,
+};
 use mw_core::{config::ModelWardenConfig, types::FinalAction};
 use serde_json::json;
+use tower::ServiceExt;
 
 /// A request admitted now (the current template and the shared
 /// behavioral detector; there is no global pipeline).
@@ -12,6 +19,7 @@ fn request_pipeline(state: &crate::server::AppState) -> crate::pipeline::SafetyP
         .request_pipeline(
             state.behavioral.snapshot(),
             crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
         )
         .with_judge_concurrency(state.judge_concurrency.clone())
 }
@@ -24,19 +32,31 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
     raw.audit.enabled = false;
     raw.audit.log_dir = temp.path().join("audit").display().to_string();
     raw.logging.folder = temp.path().join("logs").display().to_string();
+    raw.dashboard.config_file_path = Some(path.clone());
+    raw.dashboard.password = "behavioral-config-password".into();
     raw.heuristics_only = true;
     raw.loop_prevention.behavioral.enabled = true;
     raw.loop_prevention.behavioral.max_tool_calls = 2;
     raw.loop_prevention.behavioral.max_category_calls = 100;
     raw.loop_prevention.behavioral.window_secs = 60;
-    let state = runtime(&path, &raw);
     mw_core::sensitive_file::write_sensitive_file_sync(&path, &serde_json::to_vec(&raw).unwrap())
         .unwrap();
+    let state = runtime(&path, &raw);
+    let bearer = format!(
+        "Bearer {}",
+        crate::operator_auth::legacy_password_hash(&raw).unwrap()
+    );
+    let app = Router::new()
+        .route(
+            "/admin/api/v1/config",
+            put(crate::handlers::admin::handle_config_write),
+        )
+        .with_state(state.clone());
     for index in 0..2 {
         let result = evaluate(
             &mut request_pipeline(&state),
             &raw,
-            "read_file",
+            "write_file",
             &format!("/tmp/before-{index}"),
         )
         .await;
@@ -45,7 +65,6 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
     let original_handle = request_pipeline(&state)
         .behavioral_handle_for(&raw)
         .unwrap();
-    let watched = WatchedConfig::start(&state).await;
     for step in 0..4 {
         let previous: ModelWardenConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -56,8 +75,22 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
             2 => candidate.loop_prevention.behavioral.enabled = false,
             _ => candidate.loop_prevention.behavioral.enabled = true,
         }
-        let decision = watched.edit(&candidate).await;
-        assert_eq!(decision.apply_state, "applied", "{decision:?}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/admin/api/v1/config")
+                    .header("authorization", &bearer)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&candidate).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let saved: ModelWardenConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
@@ -87,7 +120,7 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
         let action = evaluate(
             &mut pipeline,
             &effective,
-            "read_file",
+            "write_file",
             &format!("/tmp/after-{step}"),
         )
         .await

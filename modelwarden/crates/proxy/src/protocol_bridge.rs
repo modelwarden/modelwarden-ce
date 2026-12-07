@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use axum::http::{HeaderMap, Method};
@@ -48,7 +49,7 @@ impl From<crate::forward::UpstreamFailure> for BridgeError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WireProtocol {
+pub enum WireProtocol {
     ChatCompletions,
     Responses,
     Messages,
@@ -112,6 +113,11 @@ pub(crate) struct PreparedRequest {
     pub(crate) path: &'static str,
     pub(crate) body: Value,
     pub(crate) bridged: bool,
+    /// Set when this request's output cap was lowered so the prompt estimate
+    /// plus the cap fits the binding's context window
+    /// ([`fit_output_to_context`]). Handlers copy it onto the request's trace;
+    /// the body is the only thing the upstream sees.
+    pub(crate) context_fit: Option<mw_core::observability::ContextFit>,
 }
 
 pub(crate) struct ForwardedProtocolResponse {
@@ -119,13 +125,16 @@ pub(crate) struct ForwardedProtocolResponse {
     pub(crate) request_body: Value,
     pub(crate) protocol: WireProtocol,
     pub(crate) bridged: bool,
+    /// The output-cap fit this attempt prepared, if any (see
+    /// [`PreparedRequest::context_fit`]).
+    pub(crate) context_fit: Option<mw_core::observability::ContextFit>,
     /// Set when an upstream 400 provably blamed a thinking field and the
     /// request was re-sent once without it. Handlers log this; no AppState
     /// is threaded into the bridge.
     pub(crate) thinking_strip_retry: Option<crate::thinking_profiles::StripRetryInfo>,
     /// Set when the error body proved the resolved wire family wrong and
-    /// the request was re-sent once with the flipped family. Handlers emit
-    /// the failover-log row (audit surface) and note
+    /// the request was re-sent once with the flipped family (megaplan
+    /// W6.1). Handlers emit the failover-log row (audit surface) and note
     /// NEW learned entries.
     pub(crate) transport_flip: Option<TransportFlipInfo>,
 }
@@ -138,7 +147,7 @@ pub(crate) struct TransportFlipInfo {
     /// Status of the ORIGINAL (wrong-family) response that triggered it.
     pub(crate) original_status: u16,
     /// `true` when the learn CHANGED the store (new model or conflicting
-    /// family replaced) — the audit-worthy case.
+    /// family replaced) — the audit-worthy case per megaplan W6.1.
     pub(crate) new_entry: bool,
 }
 
@@ -174,6 +183,12 @@ pub(crate) async fn forward_protocol_request(
 }
 
 /// Production entry point carrying this binding's explicit parameter support.
+///
+/// A bridged call answered with a 4xx leaves a privacy-safe request-shape line
+/// in diagnostics ([`record_request_shape`]): upstream error bodies are
+/// withheld, so the shape is what tells why a provider refused a request
+/// (reviewer's note 2026-11-29, the `mini` route's 189-byte 400).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(
     clippy::too_many_arguments,
     reason = "bridge inputs are per-request primitives threaded from the forwarding loops"
@@ -190,6 +205,132 @@ pub(crate) async fn forward_protocol_request_with_support(
     allow_transport_flip: bool,
     on_dispatch: &mut (dyn FnMut() + Send),
 ) -> Result<ForwardedProtocolResponse, BridgeError> {
+    forward_protocol_request_with_settings(
+        client,
+        error_store,
+        timeouts,
+        entry,
+        crate::forward::DispatchSettings {
+            support,
+            prompt_caching: None,
+            max_incomplete_event_bytes: None,
+        },
+        headers,
+        client_protocol,
+        body,
+        allow_transport_flip,
+        on_dispatch,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bridge inputs are per-request primitives threaded from the forwarding loops"
+)]
+pub(crate) async fn forward_protocol_request_with_settings(
+    client: &reqwest::Client,
+    error_store: &std::sync::Mutex<ErrorStore>,
+    timeouts: &UpstreamTimeoutConfig,
+    entry: &ProviderEntry,
+    settings: crate::forward::DispatchSettings<'_>,
+    headers: HeaderMap,
+    client_protocol: WireProtocol,
+    body: Value,
+    allow_transport_flip: bool,
+    on_dispatch: &mut (dyn FnMut() + Send),
+) -> Result<ForwardedProtocolResponse, BridgeError> {
+    let (result, refused) = crate::request_shape::watch_sends(forward_protocol_request_shaped(
+        client,
+        error_store,
+        timeouts,
+        entry,
+        settings,
+        headers,
+        client_protocol,
+        body,
+        allow_transport_flip,
+        on_dispatch,
+    ))
+    .await;
+    // The terminal status, when the call ends refused. A context overflow
+    // already has its own named report (I052): its shape would only be a
+    // second report for a cause already known.
+    let terminal = match &result {
+        Ok(forwarded)
+            if !matches!(&forwarded.response.body,
+                crate::forward::ForwardedBody::Bytes(body)
+                    if crate::forward::body_matches_context_overflow(body)) =>
+        {
+            Some(forwarded.response.status)
+        }
+        Err(BridgeError::Upstream(failure)) => Some(failure.status),
+        _ => None,
+    };
+    if let Some(refused) = refused
+        && terminal == Some(refused.status)
+    {
+        record_request_shape(error_store, entry, &refused);
+    }
+    result
+}
+
+/// Diagnostics line for a bridged call that ended refused: the shape
+/// ([`crate::request_shape::describe`]) of the exact bytes its refused send
+/// carried, taken at send time. Structure only, never content.
+fn record_request_shape(
+    error_store: &std::sync::Mutex<ErrorStore>,
+    entry: &ProviderEntry,
+    refused: &crate::request_shape::RefusedSend,
+) {
+    let crate::request_shape::RefusedSend {
+        status,
+        protocol,
+        shape,
+    } = refused;
+    let mut store = error_store.lock().unwrap_or_else(|e| e.into_inner());
+    crate::error_capture::push_with_request_stack(
+        &mut store,
+        mw_core::observability::error_monitoring::ErrorReport::new(
+            mw_core::observability::error_monitoring::ErrorCategory::UpstreamError,
+            mw_core::observability::error_monitoring::ErrorSeverity::Warning,
+            format!(
+                "Provider '{}': bridged request refused with HTTP {status}; request shape ({}): {shape}",
+                entry.name,
+                protocol.label()
+            ),
+            String::new(),
+        )
+        .with_fingerprint(format!(
+            "bridged_request_shape:{}:{status}",
+            entry.name
+        ))
+        .with_metadata(json!({
+            "classification": "bridged_request_shape",
+            "provider": entry.name,
+            "status": status,
+            "protocol": protocol.label(),
+        })),
+    );
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bridge inputs are per-request primitives threaded from the forwarding loops"
+)]
+async fn forward_protocol_request_shaped(
+    client: &reqwest::Client,
+    error_store: &std::sync::Mutex<ErrorStore>,
+    timeouts: &UpstreamTimeoutConfig,
+    entry: &ProviderEntry,
+    settings: crate::forward::DispatchSettings<'_>,
+    headers: HeaderMap,
+    client_protocol: WireProtocol,
+    body: Value,
+    allow_transport_flip: bool,
+    on_dispatch: &mut (dyn FnMut() + Send),
+) -> Result<ForwardedProtocolResponse, BridgeError> {
+    let support = settings.support;
     if crate::native_gemini::native_endpoint(entry) {
         return crate::native_gemini::forward(
             client,
@@ -226,20 +367,23 @@ pub(crate) async fn forward_protocol_request_with_support(
     let flip_eligible = transport_flip_allowed(allow_transport_flip, entry, client_protocol, &body);
     let original_body = flip_eligible.then(|| body.clone());
     let prepared = prepare_request(client_protocol, entry, body)?;
+    let prepared_entry = entry_for_wire_protocol(entry, prepared.protocol);
     let encoded = serde_json::to_vec(&prepared.body).map_err(|error| {
         BridgeError::Upstream(format!("failed to encode bridged provider request: {error}").into())
     })?;
-    // A 404 from a binding with its own model is a binding failure, except one
-    // whose body is in the OTHER wire family's format: that names the wrong
-    // transport, not a missing model, and goes to the flip below as before.
-    // Should the flip get no answer, the client gets this failure, as if no
-    // flip had been tried.
+    // The first send and a stripped retry go out on the prepared wire.
+    crate::request_shape::set_dispatch(prepared.bridged.then_some(prepared.protocol));
+    // A 404 from a binding with its own model is a binding failure (#4006),
+    // except one whose body is in the OTHER wire family's format: that names
+    // the wrong transport, not a missing model, and goes to the flip below as
+    // before. Should the flip get no answer, the client gets this failure, as
+    // if no flip had been tried (Worker review of the 404 failover).
     let mut first_missing: Option<crate::forward::UpstreamFailure> = None;
-    let response = match crate::forward::forward_response_with_timeouts_on_dispatch_with_support(
+    let response = match crate::forward::forward_response_with_timeouts_on_dispatch_with_settings(
         client,
         Some(error_store),
-        entry,
-        support,
+        &prepared_entry,
+        settings,
         &Method::POST,
         prepared.path,
         headers.clone(),
@@ -266,6 +410,8 @@ pub(crate) async fn forward_protocol_request_with_support(
                 headers: HeaderMap::new(),
                 body: crate::forward::ForwardedBody::Bytes(body),
                 prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
             }
         }
     };
@@ -303,7 +449,7 @@ pub(crate) async fn forward_protocol_request_with_support(
                 );
             }
             // A catalog mapping that shaped this rejected request is not used
-            // again until the next catalog import: one retry, no loop.
+            // again until the next catalog import (I042.4): one retry, no loop.
             if let Some(mapping) = entry
                 .thinking_profile
                 .as_ref()
@@ -329,11 +475,11 @@ pub(crate) async fn forward_protocol_request_with_support(
                 )
             })?;
             let retry_response =
-                crate::forward::forward_response_with_timeouts_on_dispatch_with_support(
+                crate::forward::forward_response_with_timeouts_on_dispatch_with_settings(
                     client,
                     Some(error_store),
-                    entry,
-                    support,
+                    &prepared_entry,
+                    settings,
                     &Method::POST,
                     prepared.path,
                     headers,
@@ -348,6 +494,7 @@ pub(crate) async fn forward_protocol_request_with_support(
                 request_body: stripped,
                 protocol: prepared.protocol,
                 bridged: prepared.bridged,
+                context_fit: prepared.context_fit,
                 thinking_strip_retry: Some(crate::thinking_profiles::StripRetryInfo {
                     provider_entry: entry.name.clone(),
                     model: entry.model.clone(),
@@ -359,7 +506,7 @@ pub(crate) async fn forward_protocol_request_with_support(
         }
     }
 
-    // Learned-transport flip: a 4xx error body in the
+    // Learned-transport flip (megaplan W6.1): a 4xx error body in the
     // OTHER wire family's format is authoritative evidence that the
     // resolved transport is wrong. Exactly two signatures — an
     // Anthropic-format body on a chat-family call, an OpenAI-format body
@@ -401,12 +548,22 @@ pub(crate) async fn forward_protocol_request_with_support(
             "upstream error body names the other wire family; retrying once with the flipped transport"
         );
         // A flip that cannot even be built is no answer: one started from a
-        // missing-model 404 ends as that failure, never as a conversion error.
-        let flipped = match convert_request(client_protocol, flipped_protocol, original_body) {
-            Ok(flipped) => flipped,
+        // missing-model 404 ends as that failure, never as a conversion error
+        // (review #5246). Run full preparation (`prepare_request_for_protocol`)
+        // with a wire-matched entry so output clamping, context fitting,
+        // thinking wire emission, DeepSeek reasoning remapping, auth headers,
+        // and format headers all match `flipped_protocol`.
+        let flipped_entry = entry_for_wire_protocol(entry, flipped_protocol);
+        let prepared_flip = match prepare_request_for_protocol(
+            client_protocol,
+            flipped_protocol,
+            &flipped_entry,
+            original_body,
+        ) {
+            Ok(prepared) => prepared,
             Err(error) => return Err(first_missing.map(BridgeError::from).unwrap_or(error)),
         };
-        let flipped_encoded = match serde_json::to_vec(&flipped) {
+        let flipped_encoded = match serde_json::to_vec(&prepared_flip.body) {
             Ok(encoded) => encoded,
             Err(error) => {
                 return Err(first_missing.map(BridgeError::from).unwrap_or_else(|| {
@@ -421,17 +578,22 @@ pub(crate) async fn forward_protocol_request_with_support(
             request_body: prepared.body,
             protocol: prepared.protocol,
             bridged: prepared.bridged,
+            context_fit: prepared.context_fit,
             thinking_strip_retry: None,
             transport_flip: None,
         };
+        // Should the flip be no answer, the original error stands, and so
+        // does its send's shape.
+        let original_refused = crate::request_shape::take_refused();
+        crate::request_shape::set_dispatch(prepared_flip.bridged.then_some(prepared_flip.protocol));
         let retry_response =
-            match crate::forward::forward_response_with_timeouts_on_dispatch_with_support(
+            match crate::forward::forward_response_with_timeouts_on_dispatch_with_settings(
                 client,
                 Some(error_store),
-                entry,
-                support,
+                &flipped_entry,
+                settings,
                 &Method::POST,
-                flipped_protocol.path(),
+                prepared_flip.path,
                 headers,
                 flipped_encoded,
                 timeouts,
@@ -453,6 +615,7 @@ pub(crate) async fn forward_protocol_request_with_support(
                         retry_status = failure.status,
                         "the flipped transport was refused; nothing learned, the original error stands"
                     );
+                    crate::request_shape::restore_refused(original_refused);
                     return match first_missing {
                         Some(failure) => Err(BridgeError::from(failure)),
                         None => Ok(original),
@@ -480,6 +643,7 @@ pub(crate) async fn forward_protocol_request_with_support(
                     retry_status = retry_response.status,
                     "the flipped transport was rejected too; nothing learned, the original error stands"
                 );
+                crate::request_shape::restore_refused(original_refused);
                 return match first_missing {
                     Some(failure) => Err(BridgeError::from(failure)),
                     None => Ok(original),
@@ -490,11 +654,10 @@ pub(crate) async fn forward_protocol_request_with_support(
             // act on it, and record the flip, but learn nothing.
             return Ok(ForwardedProtocolResponse {
                 response: retry_response,
-                request_body: flipped,
-                protocol: flipped_protocol,
-                bridged: flipped_protocol != client_protocol,
-                // The flipped body is converted from the client's original
-                // request, so it carries no fitted cap.
+                request_body: prepared_flip.body,
+                protocol: prepared_flip.protocol,
+                bridged: prepared_flip.bridged,
+                context_fit: prepared_flip.context_fit,
                 thinking_strip_retry: None,
                 transport_flip: Some(TransportFlipInfo {
                     flipped_to: flipped_transport,
@@ -503,15 +666,17 @@ pub(crate) async fn forward_protocol_request_with_support(
                 }),
             });
         }
-        let new_entry = crate::learned_transports::global_learned_transports()
-            .learn(&entry.model, flipped_transport);
+        let new_entry = crate::learned_transports::global_learned_transports().learn_for_endpoint(
+            &entry.endpoint,
+            &entry.model,
+            flipped_transport,
+        );
         return Ok(ForwardedProtocolResponse {
             response: retry_response,
-            request_body: flipped,
-            protocol: flipped_protocol,
-            bridged: flipped_protocol != client_protocol,
-            // The flipped body is converted from the client's original
-            // request, so it carries no fitted cap.
+            request_body: prepared_flip.body,
+            protocol: prepared_flip.protocol,
+            bridged: prepared_flip.bridged,
+            context_fit: prepared_flip.context_fit,
             thinking_strip_retry: None,
             transport_flip: Some(TransportFlipInfo {
                 flipped_to: flipped_transport,
@@ -523,7 +688,7 @@ pub(crate) async fn forward_protocol_request_with_support(
 
     // The 404 made for the flip above is synthetic (no headers): should a later
     // change let a request past the flip block with it, it is the binding
-    // failure it stands for, never an answer.
+    // failure it stands for, never an answer (review #5246).
     if let Some(synthetic_404) = first_missing {
         return Err(BridgeError::from(synthetic_404));
     }
@@ -533,9 +698,529 @@ pub(crate) async fn forward_protocol_request_with_support(
         request_body: prepared.body,
         protocol: prepared.protocol,
         bridged: prepared.bridged,
+        context_fit: prepared.context_fit,
         thinking_strip_retry: None,
         transport_flip: None,
     })
+}
+
+fn entry_for_wire_protocol<'a>(
+    entry: &'a ProviderEntry,
+    protocol: WireProtocol,
+) -> std::borrow::Cow<'a, ProviderEntry> {
+    let target_format = protocol.provider_format();
+    if entry.format == target_format {
+        std::borrow::Cow::Borrowed(entry)
+    } else {
+        let mut cloned = entry.clone();
+        cloned.format = target_format;
+        std::borrow::Cow::Owned(cloned)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ClientSuppliedParameters {
+    pub temperature: bool,
+    pub top_p: bool,
+    pub top_k: bool,
+    pub max_tokens: bool,
+    pub seed: bool,
+    pub presence_penalty: bool,
+    pub frequency_penalty: bool,
+    pub reasoning_effort: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeChatTarget {
+    Gemini,
+    Ollama,
+}
+
+pub(crate) fn snapshot_client_parameters(body: &Value) -> ClientSuppliedParameters {
+    let Some(object) = body.as_object() else {
+        return ClientSuppliedParameters::default();
+    };
+    let gen_cfg = object.get("generationConfig").and_then(Value::as_object);
+    let options = object.get("options").and_then(Value::as_object);
+    let present = |key: &str| object.get(key).is_some_and(|value| !value.is_null());
+    let has_effort = present("reasoning_effort")
+        || present("reasoningEffort")
+        || body
+            .pointer("/reasoning/effort")
+            .is_some_and(|value| !value.is_null())
+        || body
+            .pointer("/output_config/effort")
+            .is_some_and(|value| !value.is_null())
+        || present("thinking")
+        || present("think");
+    ClientSuppliedParameters {
+        temperature: present("temperature")
+            || gen_cfg.is_some_and(|g| g.get("temperature").is_some_and(|value| !value.is_null()))
+            || options.is_some_and(|o| o.get("temperature").is_some_and(|value| !value.is_null())),
+        top_p: present("top_p")
+            || gen_cfg.is_some_and(|g| g.get("topP").is_some_and(|value| !value.is_null()))
+            || options.is_some_and(|o| o.get("top_p").is_some_and(|value| !value.is_null())),
+        top_k: present("top_k")
+            || gen_cfg.is_some_and(|g| g.get("topK").is_some_and(|value| !value.is_null()))
+            || options.is_some_and(|o| o.get("top_k").is_some_and(|value| !value.is_null())),
+        max_tokens: present("max_tokens")
+            || present("max_completion_tokens")
+            || present("max_output_tokens")
+            || gen_cfg.is_some_and(|g| {
+                g.get("maxOutputTokens")
+                    .is_some_and(|value| !value.is_null())
+            })
+            || options.is_some_and(|o| o.get("num_predict").is_some_and(|value| !value.is_null())),
+        seed: present("seed")
+            || present("random_seed")
+            || gen_cfg.is_some_and(|g| g.get("seed").is_some_and(|value| !value.is_null()))
+            || options.is_some_and(|o| o.get("seed").is_some_and(|value| !value.is_null())),
+        presence_penalty: present("presence_penalty")
+            || gen_cfg.is_some_and(|g| {
+                g.get("presencePenalty")
+                    .is_some_and(|value| !value.is_null())
+            })
+            || options.is_some_and(|o| {
+                o.get("presence_penalty")
+                    .is_some_and(|value| !value.is_null())
+            }),
+        frequency_penalty: present("frequency_penalty")
+            || gen_cfg.is_some_and(|g| {
+                g.get("frequencyPenalty")
+                    .is_some_and(|value| !value.is_null())
+            })
+            || options.is_some_and(|o| {
+                o.get("frequency_penalty")
+                    .is_some_and(|value| !value.is_null())
+            }),
+        reasoning_effort: has_effort,
+    }
+}
+
+/// Apply `reasoning_effort` override directly on the pre-conversion request
+/// body for native Gemini so `thinking_wire::gemini_native_thinking` consumes
+/// the overridden level before reasoning controls are stripped.
+pub(crate) fn apply_pre_gemini_reasoning_override(
+    entry: &ProviderEntry,
+    client_supplied: ClientSuppliedParameters,
+    body: &mut Value,
+) {
+    if entry.transparent_forward {
+        return;
+    }
+    let Some(overrides) = entry.parameter_overrides.as_ref() else {
+        return;
+    };
+    let Some(effort) = overrides.parameters.reasoning_effort else {
+        return;
+    };
+    let force = overrides.mode == mw_core::config::ParameterOverrideMode::ForceOverride;
+    if !force && client_supplied.reasoning_effort {
+        return;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if force {
+        crate::thinking_profiles::strip_effort_fields(object);
+        object.remove("thinking");
+        if let Some(config) = object
+            .get_mut("output_config")
+            .and_then(Value::as_object_mut)
+        {
+            config.remove("effort");
+        }
+        if object
+            .get("output_config")
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            object.remove("output_config");
+        }
+    }
+    object.insert(
+        "reasoning_effort".to_string(),
+        Value::String(effort.as_str().to_string()),
+    );
+}
+
+/// Apply route parameter overrides to a canonical Chat request right before
+/// native Gemini or native Ollama codec translation.
+pub(crate) fn apply_native_chat_parameter_overrides(
+    chat: &mut Value,
+    entry: &ProviderEntry,
+    client_supplied: ClientSuppliedParameters,
+    target: NativeChatTarget,
+) {
+    if entry.transparent_forward {
+        return;
+    }
+    let Some(overrides) = entry.parameter_overrides.as_ref() else {
+        return;
+    };
+    if overrides.is_empty() {
+        return;
+    }
+    let Some(object) = chat.as_object_mut() else {
+        return;
+    };
+    let force = overrides.mode == mw_core::config::ParameterOverrideMode::ForceOverride;
+    let params = &overrides.parameters;
+
+    let clear_nested = |object: &mut serde_json::Map<String, Value>, container: &str, key: &str| {
+        if let Some(nested) = object.get_mut(container).and_then(Value::as_object_mut) {
+            nested.remove(key);
+        }
+    };
+
+    if let Some(temperature) = params.temperature
+        && (force || !client_supplied.temperature)
+    {
+        if force {
+            match target {
+                NativeChatTarget::Gemini => clear_nested(object, "generationConfig", "temperature"),
+                NativeChatTarget::Ollama => clear_nested(object, "options", "temperature"),
+            }
+        }
+        object.insert("temperature".to_string(), json!(temperature));
+    }
+    if let Some(top_p) = params.top_p
+        && (force || !client_supplied.top_p)
+    {
+        if force {
+            match target {
+                NativeChatTarget::Gemini => clear_nested(object, "generationConfig", "topP"),
+                NativeChatTarget::Ollama => clear_nested(object, "options", "top_p"),
+            }
+        }
+        object.insert("top_p".to_string(), json!(top_p));
+    }
+    if let Some(top_k) = params.top_k
+        && (force || !client_supplied.top_k)
+    {
+        if force {
+            match target {
+                NativeChatTarget::Gemini => clear_nested(object, "generationConfig", "topK"),
+                NativeChatTarget::Ollama => clear_nested(object, "options", "top_k"),
+            }
+        }
+        object.insert("top_k".to_string(), json!(top_k));
+    }
+    if let Some(max_tokens) = params.max_tokens
+        && (force || !client_supplied.max_tokens)
+    {
+        if force {
+            object.remove("max_completion_tokens");
+            match target {
+                NativeChatTarget::Gemini => {
+                    clear_nested(object, "generationConfig", "maxOutputTokens");
+                }
+                NativeChatTarget::Ollama => clear_nested(object, "options", "num_predict"),
+            }
+        }
+        object.insert("max_tokens".to_string(), json!(max_tokens));
+    }
+    if let Some(seed) = params.seed
+        && (force || !client_supplied.seed)
+    {
+        if force {
+            object.remove("random_seed");
+            match target {
+                NativeChatTarget::Gemini => clear_nested(object, "generationConfig", "seed"),
+                NativeChatTarget::Ollama => clear_nested(object, "options", "seed"),
+            }
+        }
+        object.insert("seed".to_string(), json!(seed));
+    }
+    if let Some(presence_penalty) = params.presence_penalty
+        && (force || !client_supplied.presence_penalty)
+    {
+        if force {
+            match target {
+                NativeChatTarget::Gemini => {
+                    clear_nested(object, "generationConfig", "presencePenalty");
+                }
+                NativeChatTarget::Ollama => clear_nested(object, "options", "presence_penalty"),
+            }
+        }
+        object.insert("presence_penalty".to_string(), json!(presence_penalty));
+    }
+    if let Some(frequency_penalty) = params.frequency_penalty
+        && (force || !client_supplied.frequency_penalty)
+    {
+        if force {
+            match target {
+                NativeChatTarget::Gemini => {
+                    clear_nested(object, "generationConfig", "frequencyPenalty");
+                }
+                NativeChatTarget::Ollama => clear_nested(object, "options", "frequency_penalty"),
+            }
+        }
+        object.insert("frequency_penalty".to_string(), json!(frequency_penalty));
+    }
+    if target == NativeChatTarget::Ollama
+        && let Some(effort) = params.reasoning_effort
+        && (force || !client_supplied.reasoning_effort)
+    {
+        if force {
+            object.remove("think");
+        }
+        let wire = match effort {
+            mw_core::thinking::ThinkingLevel::Off => "none",
+            mw_core::thinking::ThinkingLevel::Low => "low",
+            mw_core::thinking::ThinkingLevel::Medium => "medium",
+            mw_core::thinking::ThinkingLevel::High => "high",
+            mw_core::thinking::ThinkingLevel::XHigh | mw_core::thinking::ThinkingLevel::Max => {
+                "max"
+            }
+        };
+        object.insert("reasoning_effort".to_string(), Value::String(wire.into()));
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PreConversionOverrides {
+    staged_messages_effort: bool,
+    modified_max_tokens: bool,
+}
+
+/// Apply pre-conversion overrides (`max_tokens` and Messages-targeted
+/// `reasoning_effort`) before `clamp_output_tokens`, `native_thinking`, and
+/// `convert_request`. Tracks whether a temporary `reasoning_effort` key was
+/// staged onto a Messages-to-Messages request (and must be stripped before
+/// sending) and whether `max_tokens` was modified by parameter overrides so
+/// `fit_thinking_budget` always enforces Anthropic's `1024 <= budget_tokens < max_tokens`
+/// invariant.
+fn apply_pre_conversion_parameter_overrides(
+    client_protocol: WireProtocol,
+    target_protocol: WireProtocol,
+    entry: &ProviderEntry,
+    client_supplied: ClientSuppliedParameters,
+    body: &mut Value,
+) -> PreConversionOverrides {
+    let mut outcome = PreConversionOverrides::default();
+    if entry.transparent_forward {
+        return outcome;
+    }
+    let Some(overrides) = entry.parameter_overrides.as_ref() else {
+        return outcome;
+    };
+    if overrides.is_empty() {
+        return outcome;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return outcome;
+    };
+    let force = overrides.mode == mw_core::config::ParameterOverrideMode::ForceOverride;
+    let params = &overrides.parameters;
+
+    if let Some(max_tokens) = params.max_tokens
+        && (force || !client_supplied.max_tokens)
+    {
+        match client_protocol {
+            WireProtocol::Responses => {
+                if force {
+                    object.remove("max_tokens");
+                    object.remove("max_completion_tokens");
+                }
+                object.insert("max_output_tokens".to_string(), json!(max_tokens));
+            }
+            WireProtocol::ChatCompletions => {
+                if force {
+                    object.remove("max_completion_tokens");
+                }
+                object.insert("max_tokens".to_string(), json!(max_tokens));
+            }
+            WireProtocol::Messages => {
+                object.insert("max_tokens".to_string(), json!(max_tokens));
+            }
+        }
+        outcome.modified_max_tokens = true;
+    }
+
+    if target_protocol == WireProtocol::Messages
+        && entry.native_thinking_budgets
+        && let Some(effort) = params.reasoning_effort
+        && (force || !client_supplied.reasoning_effort)
+    {
+        if force {
+            crate::thinking_profiles::strip_effort_fields(object);
+            object.remove("thinking");
+            object.remove("output_config");
+        }
+        object.insert(
+            "reasoning_effort".to_string(),
+            Value::String(effort.as_str().to_string()),
+        );
+        outcome.staged_messages_effort = client_protocol == WireProtocol::Messages;
+    }
+    outcome
+}
+
+/// Apply route-level generation/sampling overrides to the converted outbound
+/// body, strictly honoring wire-format compatibility and security invariants
+/// (never touching `model`, `messages`, `input`, `tools`, `tool_choice`,
+/// `stream`, `response_format`, `system`, or `instructions`).
+fn apply_post_conversion_parameter_overrides(
+    target_protocol: WireProtocol,
+    entry: &ProviderEntry,
+    client_supplied: ClientSuppliedParameters,
+    converted: &mut Value,
+) {
+    if entry.transparent_forward {
+        return;
+    }
+    let Some(overrides) = entry.parameter_overrides.as_ref() else {
+        return;
+    };
+    if overrides.is_empty() {
+        return;
+    }
+    let Some(object) = converted.as_object_mut() else {
+        return;
+    };
+    let force = overrides.mode == mw_core::config::ParameterOverrideMode::ForceOverride;
+    let params = &overrides.parameters;
+
+    match target_protocol {
+        WireProtocol::ChatCompletions => {
+            if let Some(temperature) = params.temperature
+                && (force || !client_supplied.temperature)
+            {
+                object.insert("temperature".to_string(), json!(temperature));
+            }
+            if let Some(top_p) = params.top_p
+                && (force || !client_supplied.top_p)
+            {
+                object.insert("top_p".to_string(), json!(top_p));
+            }
+            if let Some(seed) = params.seed
+                && (force || !client_supplied.seed)
+            {
+                if force {
+                    object.remove("random_seed");
+                }
+                object.insert("seed".to_string(), json!(seed));
+            }
+            if let Some(presence_penalty) = params.presence_penalty
+                && (force || !client_supplied.presence_penalty)
+            {
+                object.insert("presence_penalty".to_string(), json!(presence_penalty));
+            }
+            if let Some(frequency_penalty) = params.frequency_penalty
+                && (force || !client_supplied.frequency_penalty)
+            {
+                object.insert("frequency_penalty".to_string(), json!(frequency_penalty));
+            }
+            if let Some(effort) = params.reasoning_effort
+                && (force || !client_supplied.reasoning_effort)
+            {
+                object.remove("reasoningEffort");
+                object.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(effort.as_str().to_string()),
+                );
+            }
+        }
+        WireProtocol::Responses => {
+            if let Some(temperature) = params.temperature
+                && (force || !client_supplied.temperature)
+            {
+                object.insert("temperature".to_string(), json!(temperature));
+            }
+            if let Some(top_p) = params.top_p
+                && (force || !client_supplied.top_p)
+            {
+                object.insert("top_p".to_string(), json!(top_p));
+            }
+            if let Some(effort) = params.reasoning_effort
+                && (force || !client_supplied.reasoning_effort)
+            {
+                let reasoning = object
+                    .entry("reasoning".to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(reasoning_map) = reasoning.as_object_mut() {
+                    reasoning_map.insert(
+                        "effort".to_string(),
+                        Value::String(effort.as_str().to_string()),
+                    );
+                }
+            }
+        }
+        WireProtocol::Messages => {
+            let extended_thinking = object
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                == Some("enabled");
+            if extended_thinking {
+                // Anthropic forbids non-1.0 temperature, `top_k`, and
+                // `top_p < 0.95` when extended thinking is enabled.
+                if object
+                    .get("temperature")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|temp| (temp - 1.0).abs() > f64::EPSILON)
+                {
+                    object.remove("temperature");
+                }
+                object.remove("top_k");
+                if object
+                    .get("top_p")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|top_p| top_p < 0.95)
+                {
+                    object.remove("top_p");
+                }
+            } else {
+                match (params.temperature, params.top_p) {
+                    (Some(temp), maybe_top_p) => {
+                        let clamped = temp.clamp(0.0, 1.0);
+                        if temp > 1.0 {
+                            tracing::warn!(
+                                provider = %entry.name,
+                                model = %entry.model,
+                                requested_temperature = temp,
+                                "Anthropic Messages temperature exceeds 1.0; clamping to 1.0"
+                            );
+                        }
+                        if maybe_top_p.is_some() {
+                            tracing::warn!(
+                                provider = %entry.name,
+                                model = %entry.model,
+                                "Anthropic Messages rejects sending both temperature and top_p; keeping temperature and omitting top_p"
+                            );
+                        }
+                        if force {
+                            object.insert("temperature".to_string(), json!(clamped));
+                            object.remove("top_p");
+                        } else if !client_supplied.temperature && !client_supplied.top_p {
+                            object.insert("temperature".to_string(), json!(clamped));
+                        }
+                    }
+                    (None, Some(top_p)) => {
+                        if force {
+                            object.insert("top_p".to_string(), json!(top_p));
+                            object.remove("temperature");
+                        } else if !client_supplied.top_p && !client_supplied.temperature {
+                            object.insert("top_p".to_string(), json!(top_p));
+                        }
+                    }
+                    (None, None) => {}
+                }
+                if let Some(top_k) = params.top_k
+                    && (force || !client_supplied.top_k)
+                {
+                    object.insert("top_k".to_string(), json!(top_k));
+                }
+            }
+            // Enforce Anthropic mutual exclusion when parameter overrides are
+            // active on this binding so `temperature` and `top_p` never
+            // coexist in a Claude 4+ Messages request.
+            if object.contains_key("temperature") && object.contains_key("top_p") {
+                object.remove("top_p");
+            }
+        }
+    }
 }
 
 pub(crate) fn prepare_request(
@@ -544,47 +1229,73 @@ pub(crate) fn prepare_request(
     body: Value,
 ) -> Result<PreparedRequest, BridgeError> {
     let protocol = effective_provider_protocol(entry);
+    let wire_entry = entry_for_wire_protocol(entry, protocol);
+    prepare_request_for_protocol(client_protocol, protocol, &wire_entry, body)
+}
+
+fn prepare_request_for_protocol(
+    client_protocol: WireProtocol,
+    protocol: WireProtocol,
+    entry: &ProviderEntry,
+    body: Value,
+) -> Result<PreparedRequest, BridgeError> {
     // Before anything sizes a thinking budget from it.
     let mut body = body;
+    let client_supplied = snapshot_client_parameters(&body);
+    let pre_overrides = apply_pre_conversion_parameter_overrides(
+        client_protocol,
+        protocol,
+        entry,
+        client_supplied,
+        &mut body,
+    );
     // The client's OWN cap, read before ModelWarden touches the body: a cap
     // ModelWarden defaults itself (the bridge default for an Anthropic
     // upstream) is not a stated cap and never triggers a fit.
     let stated_cap = stated_output_cap(&body);
     let clamped = clamp_output_tokens(&mut body, entry.output_limit);
+    let clamped_cap = stated_cap.and_then(|_| stated_output_cap(&body));
     // C7: the level must be read BEFORE the conversion, because the Messages
     // converter drops it. Only a canonical client level is consumed; an
     // explicit `thinking`/`output_config` written by a Messages client is left
     // exactly as the client sent it.
     let native = crate::thinking_wire::native_thinking(entry, protocol, &body);
+    if pre_overrides.staged_messages_effort
+        && let Some(object) = body.as_object_mut()
+    {
+        object.remove("reasoning_effort");
+    }
     let mut converted = convert_request(client_protocol, protocol, body)?;
     // Fit the forwarded cap to the binding's window over the body the upstream
     // will actually receive (bridged messages, system, tools and tool
     // schemas), before any thinking field is emitted, so a budget derived by
     // `emit_prepared` follows the new cap rather than the client's old one.
-    let fitted_cap = fit_output_to_context(
+    let context_fit = fit_output_to_context(
         &mut converted,
         OutputFitInputs {
             protocol,
             entry,
             stated_cap,
+            clamped_cap,
         },
     );
     if let Some(native) = native {
         // `native_thinking` is a read-only plan computed from the client wire;
         // only its reply allowance depends on the cap, so re-derive it when the
         // fit lowered that cap.
-        let native = match fitted_cap {
-            Some(cap) => native.with_allowance(crate::thinking_wire::reply_allowance(
-                Some(cap),
+        let native = match &context_fit {
+            Some(fit) => native.with_allowance(crate::thinking_wire::reply_allowance(
+                Some(fit.forwarded_cap),
                 entry.output_limit,
             )),
             None => native,
         };
         crate::thinking_wire::emit_prepared(&native, &mut converted);
     }
-    if clamped && protocol == WireProtocol::Messages {
+    if (clamped || pre_overrides.modified_max_tokens) && protocol == WireProtocol::Messages {
         fit_thinking_budget(&mut converted);
     }
+    apply_post_conversion_parameter_overrides(protocol, entry, client_supplied, &mut converted);
     if protocol == WireProtocol::ChatCompletions {
         // DeepSeek's thinking mode validates the history field by name. A
         // client that round-trips another provider's non-standard `reasoning`
@@ -607,15 +1318,16 @@ pub(crate) fn prepare_request(
         path: protocol.path(),
         body: converted,
         bridged: protocol != client_protocol,
+        context_fit,
     })
 }
 
 /// A client's output-token request above what this binding can return is
 /// lowered to the binding's known limit, so a route that fails over to a
-/// smaller model still answers instead of a 400 ("max_tokens: 384000 > 128000,
-/// which is the maximum allowed number of output tokens for claude-haiku-5-5",
-/// 2026-10-27). Without a known limit nothing changes. Returns whether a value
-/// was lowered.
+/// smaller model still answers instead of a 400 ("max_tokens: 384000 >
+/// 128000, which is the maximum allowed number of output tokens for
+/// claude-haiku-5-5", DS4 on route mini, 2026-10-27). Without a known limit
+/// nothing changes. Returns whether a value was lowered.
 fn clamp_output_tokens(body: &mut Value, output_limit: Option<u64>) -> bool {
     let (Some(limit), Some(object)) = (
         output_limit.filter(|limit| *limit > 0),
@@ -635,24 +1347,35 @@ fn clamp_output_tokens(body: &mut Value, output_limit: Option<u64>) -> bool {
     clamped
 }
 
-/// After a clamp, an explicit thinking budget must stay below the new
-/// `max_tokens`: Messages rejects `budget_tokens >= max_tokens`.
+/// After a clamp or parameter-override cap change, an explicit Messages
+/// thinking budget must satisfy Anthropic's
+/// `MIN_THINKING_BUDGET <= budget_tokens < max_tokens` invariant. When
+/// `max_tokens <= MIN_THINKING_BUDGET` (1024), no valid budget exists, so
+/// `thinking` is removed (matching [`mw_core::thinking::clamp_budget`]) instead
+/// of emitting an invalid budget that Anthropic rejects with HTTP 400.
 fn fit_thinking_budget(body: &mut Value) {
     let Some(max_tokens) = body.get("max_tokens").and_then(Value::as_u64) else {
         return;
     };
-    let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut) else {
+    let Some(budget) = body
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|thinking| thinking.get("budget_tokens"))
+        .and_then(Value::as_u64)
+    else {
         return;
     };
-    if thinking
-        .get("budget_tokens")
-        .and_then(Value::as_u64)
-        .is_some_and(|budget| budget >= max_tokens)
+    let ceiling = max_tokens.saturating_sub(1);
+    if ceiling < mw_core::thinking::MIN_THINKING_BUDGET {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("thinking");
+        }
+        return;
+    }
+    if budget >= max_tokens
+        && let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
     {
-        thinking.insert(
-            "budget_tokens".into(),
-            Value::from(max_tokens.saturating_sub(1)),
-        );
+        thinking.insert("budget_tokens".into(), Value::from(ceiling));
     }
 }
 
@@ -671,7 +1394,7 @@ const MIN_FIT_AVAILABLE: u64 = 1_024;
 /// The same floor when the forwarded body makes the binding reason: the hidden
 /// thinking is paid out of the one output cap, so a cap fitted to a sliver here
 /// answers 200 with empty content and `finish_reason: length` where the
-/// provider's own overflow 400 was the clean answer.
+/// provider's own overflow 400 was the clean answer (Worker/Routing #6510).
 const MIN_FIT_AVAILABLE_REASONING: u64 = 4_096;
 
 /// And with reasoning the room must also keep this fraction of the cap the
@@ -814,7 +1537,7 @@ fn body_carries_reasoning(body: &Value) -> bool {
 /// several Chat-compatible upstreams accept, which
 /// [`crate::thinking_wire::native_thinking`] leaves exactly as the client wrote
 /// it — or OpenRouter's `reasoning.max_tokens`. The larger wins when both are
-/// stated, because the cap must clear either of them.
+/// stated, because the cap must clear either of them (review #6678).
 ///
 /// Only an integer is a stated budget: `"24000"`, `-1` and `24000.0` are not,
 /// so they grant no extra room requirement (their presence still marks the body
@@ -834,10 +1557,12 @@ struct OutputFitInputs<'a> {
     entry: &'a ProviderEntry,
     /// The cap the client itself stated, before ModelWarden changed anything.
     stated_cap: Option<u64>,
+    /// The cap after the binding's output limit was applied.
+    clamped_cap: Option<u64>,
 }
 
 /// Lower the forwarded output cap so the prompt estimate plus the cap fits the
-/// binding's context window.
+/// binding's context window (Worker/Routing #6081, review #6064, review #6068).
 ///
 /// This is a heuristic safety net, not a fit guarantee. The estimate is the
 /// labelled `ascii/3 + non-ascii` count over the serialized body ModelWarden
@@ -871,20 +1596,25 @@ struct OutputFitInputs<'a> {
 /// `MIN_FIT_AVAILABLE` floor stands.
 ///
 /// A client that states its own numeric reasoning budget (Chat-compatible
-/// `thinking.budget_tokens`, OpenRouter's `reasoning.max_tokens`) is paid out
-/// of the same output cap, so the fit also needs more room than that budget;
-/// the budget itself is never rewritten.
+/// `thinking.budget_tokens`, OpenRouter's `reasoning.max_tokens`) is paid out of
+/// the same output cap, so the fit also needs more room than that budget; the
+/// budget itself is never rewritten (review #6678).
 ///
 /// The judge's calls do not come through here: they use
 /// `judge_subscription::prepare_request` (`judge_client.rs`), which stays the
 /// judge's own path.
-fn fit_output_to_context(converted: &mut Value, inputs: OutputFitInputs<'_>) -> Option<u64> {
+fn fit_output_to_context(
+    converted: &mut Value,
+    inputs: OutputFitInputs<'_>,
+) -> Option<mw_core::observability::ContextFit> {
+    use mw_core::observability::{CONTEXT_FIT_ESTIMATOR, CONTEXT_FIT_REASON, ContextFit};
     use mw_core::types::ContextWindowSource;
 
     let OutputFitInputs {
         protocol,
         entry,
         stated_cap,
+        clamped_cap,
     } = inputs;
     // 4. The generic wire path only.
     if protocol == WireProtocol::Messages || entry.transparent_forward {
@@ -907,10 +1637,10 @@ fn fit_output_to_context(converted: &mut Value, inputs: OutputFitInputs<'_>) -> 
     let available = window
         .checked_sub(estimate)
         .and_then(|remaining| remaining.checked_sub(margin))?;
-    // A stated budget is paid out of the same cap. A cap fitted to `available
-    // <= budget` leaves no room for the answer or breaks the upstream's own
-    // `budget_tokens < max_tokens` rule, so the fit declines and the body stays
-    // byte-identical rather than rewriting the client's budget.
+    // review #6678: a stated budget is paid out of the same cap. A cap fitted to
+    // `available <= budget` leaves no room for the answer or breaks the
+    // upstream's own `budget_tokens < max_tokens` rule, so the fit declines and
+    // the body stays byte-identical rather than rewriting the client's budget.
     if stated_reasoning_budget(converted).is_some_and(|budget| available <= budget) {
         return None;
     }
@@ -936,7 +1666,18 @@ fn fit_output_to_context(converted: &mut Value, inputs: OutputFitInputs<'_>) -> 
         forwarded_cap = forwarded,
         "lowered the output cap so the prompt estimate plus the cap fits the binding's window"
     );
-    Some(forwarded)
+    Some(ContextFit {
+        stated_cap,
+        clamped_cap: clamped_cap.unwrap_or(current),
+        forwarded_cap: forwarded,
+        estimate,
+        estimator: CONTEXT_FIT_ESTIMATOR.to_string(),
+        margin,
+        window,
+        window_source,
+        binding: entry.name.clone(),
+        reason: CONTEXT_FIT_REASON.to_string(),
+    })
 }
 
 /// DeepSeek's thinking mode requires every prior assistant turn's
@@ -1037,7 +1778,7 @@ fn transport_flip_allowed(
         )
 }
 
-/// Learned-transport precedence: explicit authored >
+/// Learned-transport precedence (megaplan W6.1): explicit authored >
 /// learned > inferred > hint. `entry.format` already IS the resolved
 /// explicit > inferred > hint chain from config resolution; the learned
 /// layer overrides it only for inference-derived (never authored)
@@ -1052,7 +1793,9 @@ pub(crate) fn effective_provider_protocol(entry: &ProviderEntry) -> WireProtocol
     if !learned_transport_can_override(entry) {
         return configured;
     }
-    match crate::learned_transports::global_learned_transports().lookup(&entry.model) {
+    match crate::learned_transports::global_learned_transports()
+        .lookup_for_endpoint(&entry.endpoint, &entry.model)
+    {
         Some(crate::learned_transports::LearnedTransport::Messages) => WireProtocol::Messages,
         Some(crate::learned_transports::LearnedTransport::ChatCompletions) => {
             WireProtocol::ChatCompletions
@@ -1371,9 +2114,9 @@ fn responses_request_to_chat(mut body: Value) -> Result<Value, BridgeError> {
     Ok(body)
 }
 
-/// Map a Responses `text` object onto the Chat Completions request:
-/// `text.format` becomes `response_format` and `text.verbosity` becomes the
-/// top-level `verbosity`. The caller has already removed `text`.
+/// Map a Responses `text` object onto the Chat Completions request: `text.format`
+/// becomes `response_format` and `text.verbosity` becomes the top-level
+/// `verbosity` (B1). The caller has already removed `text`.
 ///
 /// Anything this map cannot express exactly is refused with the client's own
 /// field path instead of being dropped or downgraded: a requested format must
@@ -1443,8 +2186,8 @@ fn responses_text_to_chat(
             Some(json!({"type": "json_object"}))
         }
         "json_schema" => {
-            // A schema-less json_schema is a request this map cannot honour, so
-            // it is refused by name.
+            // Coordinator #7095 / review #7121: a schema-less json_schema is a
+            // request this map cannot honour, so it is refused by name.
             if !format.get("schema").is_some_and(Value::is_object) {
                 return Err(BridgeError::InvalidRequest(
                     "text.format.schema is required as an object for a json_schema format"
@@ -1865,14 +2608,116 @@ fn messages_request_to_chat(mut body: Value) -> Result<Value, BridgeError> {
     }
     object.remove("metadata");
     object.remove("thinking");
+    // `output_config` has no Chat form. A requested `format` is refused by
+    // name, never silently dropped (decision 2(a), review #7121); `effort` is
+    // dropped as `thinking` is (C7 plans only a canonical client level).
+    if let Some(config) = object.remove("output_config")
+        && config.get("format").is_some_and(|format| !format.is_null())
+    {
+        return Err(BridgeError::UnsupportedParameter(
+            "output_config.format is not supported on the Chat Completions wire; \
+             route this request to a Messages binding"
+                .to_string(),
+        ));
+    }
     if let Some(tools) = object.get_mut("tools") {
         *tools = messages_tools_to_chat(std::mem::take(tools));
     }
     if let Some(choice) = object.get_mut("tool_choice") {
         *choice = messages_tool_choice_to_chat(std::mem::take(choice));
     }
+    // An allow-list, not a strip-list (review #24403 / Reviewer 453546aeb): a
+    // Messages-only key (today's `context_management` and `output_config`, or
+    // one a client adds tomorrow) must not reach a strict Chat or Responses
+    // upstream.
+    object.retain(|key, _| CHAT_FIELDS_FROM_MESSAGES.contains(&key.as_str()));
     Ok(body)
 }
+
+/// The Chat form a native codec (Gemini, Ollama) reads, from any client wire.
+/// As [`convert_request`] to Chat, except that a Messages client's native
+/// controls ([`NATIVE_CONTROL_FIELDS`]) stay, so the selected codec accepts or
+/// refuses each by name instead of losing it silently (Reviewer lm-g1, Reviewer
+/// #24765). Every other target, a fallback binding included, converts through
+/// [`convert_request`], where the Messages allow-list drops them.
+pub(crate) fn convert_request_for_native_codec(
+    source: WireProtocol,
+    body: Value,
+) -> Result<Value, BridgeError> {
+    let controls: Vec<(String, Value)> = match (source, body.as_object()) {
+        (WireProtocol::Messages, Some(object)) => NATIVE_CONTROL_FIELDS
+            .iter()
+            .filter_map(|key| Some(((*key).to_string(), object.get(*key)?.clone())))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut chat = convert_request(source, WireProtocol::ChatCompletions, body)?;
+    if let Some(object) = chat.as_object_mut() {
+        object.extend(controls);
+    }
+    Ok(chat)
+}
+
+/// Controls a client names only for a native target. The native Gemini and
+/// Ollama codecs check their own closed key sets (`native_gemini/request.rs`,
+/// `native_ollama.rs`) and accept or refuse each control by name. Only
+/// [`convert_request_for_native_codec`] carries them across the Messages
+/// bridge; a strict Chat or Responses binding never gets them from a Messages
+/// client. `top_k` is a Messages field too: both codecs read it as top-k
+/// sampling, so it rides the native path and stays off the strict wires
+/// (review #24768).
+const NATIVE_CONTROL_FIELDS: &[&str] = &[
+    "cachedContent",
+    "format",
+    "generationConfig",
+    "keep_alive",
+    "options",
+    "safetySettings",
+    "shift",
+    "think",
+    "top_k",
+    "truncate",
+];
+
+/// The Chat Completions request fields a bridged Messages request may carry:
+/// the ones this converter writes, and the Chat fields whose meaning is the
+/// same whoever sends them. `metadata` and `service_tier` exist on both wires
+/// with different shapes or values, so they are not here (as in
+/// [`chat_request_to_messages`]). The provider fields a thinking plan emits
+/// are added after conversion (`emit_prepared`), so they are not here either.
+const CHAT_FIELDS_FROM_MESSAGES: &[&str] = &[
+    "audio",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "messages",
+    "modalities",
+    "model",
+    "n",
+    "parallel_tool_calls",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_key",
+    "reasoning_effort",
+    "response_format",
+    "safety_identifier",
+    "seed",
+    "stop",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+];
 
 fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
     let role = message
@@ -1886,17 +2731,15 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
         return Ok(vec![json!({"role": role, "content": content})]);
     };
     let mut content_parts: Vec<Value> = Vec::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut thinking_blocks: Vec<Value> = Vec::new();
     let mut tool_calls = Vec::new();
     let mut tool_results = Vec::new();
     let mut has_media = false;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
-            Some("text" | "thinking") => {
-                if let Some(value) = block
-                    .get("text")
-                    .or_else(|| block.get("thinking"))
-                    .and_then(Value::as_str)
-                {
+            Some("text") => {
+                if let Some(value) = block.get("text").and_then(Value::as_str) {
                     if role == "assistant" {
                         content_parts.push(json!(value.to_string()));
                     } else {
@@ -1904,7 +2747,20 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
                     }
                 }
             }
-            Some("tool_use") => {
+            Some("thinking") => {
+                // Bug 13a: preserve Anthropic `thinking` + `signature` as typed fields
+                // rather than flattening hidden chain-of-thought into visible `content`.
+                if let Some(thinking) = block.get("thinking").and_then(Value::as_str)
+                    && !thinking.is_empty()
+                {
+                    reasoning_parts.push(thinking.to_string());
+                }
+                thinking_blocks.push(block.clone());
+            }
+            Some("redacted_thinking") => {
+                thinking_blocks.push(block.clone());
+            }
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
                 let mut tool_call = json!({
                     "id": block.get("id").cloned().unwrap_or_else(|| json!("call_modelwarden")),
                     "type": "function",
@@ -1978,12 +2834,23 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
         }
     };
     let mut chat = json!({"role": role, "content": chat_content});
-    if role == "assistant" && !tool_calls.is_empty() {
-        chat["tool_calls"] = Value::Array(tool_calls);
+    if role == "assistant" {
+        if !reasoning_parts.is_empty() {
+            chat["reasoning_content"] = json!(reasoning_parts.join("\n"));
+        }
+        if !thinking_blocks.is_empty() {
+            chat["thinking_blocks"] = Value::Array(thinking_blocks);
+        }
+        if !tool_calls.is_empty() {
+            chat["tool_calls"] = Value::Array(tool_calls);
+        }
     }
     if chat
         .get("content")
         .is_some_and(|content| !content.is_null())
+        || chat.get("tool_calls").is_some()
+        || chat.get("reasoning_content").is_some()
+        || chat.get("thinking_blocks").is_some()
         || result.is_empty()
     {
         result.push(chat);
@@ -2172,7 +3039,7 @@ fn chat_content_to_responses(content: &Value) -> Result<Value, BridgeError> {
 }
 
 /// Chat Completions request fields that no non-OpenAI dialect can express
-/// (Gemini defect-1 survey, row 1).
+/// (Gemini defect-1 survey, row 1; Worker/Gemini-Live, 2026-11-01).
 ///
 /// Two consumers iterate this list, so it cannot drift between them:
 /// `chat_request_to_messages` (Chat -> Anthropic Messages, which drops every
@@ -2218,8 +3085,8 @@ pub(crate) fn chat_field_is_inert(key: &str, value: &Value) -> bool {
         | "prediction" => true,
         // `service_tier` carries billing semantics (OpenAI's `flex` is cheaper
         // and slower, `priority` costlier), so on a dialect that bills at its
-        // own rate only the values that ask for nothing are inert (amendment
-        // 2).
+        // own rate only the values that ask for nothing are inert (review #6664,
+        // amendment 2).
         "service_tier" => value.is_null() || matches!(value.as_str(), Some("auto" | "default")),
         // `{}` and null bias nothing.
         "logit_bias" => value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty),
@@ -2252,7 +3119,7 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
         BridgeError::InvalidRequest("Chat Completions request missing messages".to_string())
     })?;
     let mut system = Vec::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
     if let Some(source) = source.as_array() {
         for message in source {
             let role = message
@@ -2266,28 +3133,50 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
                 continue;
             }
             if role == "tool" {
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": message.get("tool_call_id").cloned().unwrap_or_else(|| json!("")),
-                        "content": content_as_text(message.get("content").unwrap_or(&Value::Null)),
-                    }]
-                }));
+                // Coalesce consecutive Chat `role: "tool"` turns into a single
+                // Anthropic `role: "user"` message containing multiple
+                // `tool_result` blocks so Anthropic does not reject consecutive
+                // user turns with 400.
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.get("tool_call_id").cloned().unwrap_or_else(|| json!("")),
+                    "content": content_as_text(message.get("content").unwrap_or(&Value::Null)),
+                });
+                push_messages_turn(&mut messages, "user", vec![block]);
                 continue;
             }
-            let mut content = chat_content_to_messages(message.get("content"))?;
+            let content = chat_content_to_messages(message.get("content"))?;
+            let existing_blocks = match content {
+                Value::Array(arr) => arr,
+                Value::String(s) if !s.is_empty() => vec![json!({"type": "text", "text": s})],
+                Value::String(_) | Value::Null => Vec::new(),
+                other => vec![other],
+            };
+            let mut blocks = Vec::new();
+            if role == "assistant" {
+                if let Some(thinking_blocks) =
+                    message.get("thinking_blocks").and_then(Value::as_array)
+                {
+                    for block in thinking_blocks {
+                        if matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("thinking" | "redacted_thinking")
+                        ) {
+                            blocks.push(block.clone());
+                        }
+                    }
+                } else if let Some(reasoning) = message
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    blocks.push(json!({"type": "thinking", "thinking": reasoning}));
+                }
+            }
+            blocks.extend(existing_blocks);
             if role == "assistant"
                 && let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
             {
-                let blocks = match content.as_array_mut() {
-                    Some(arr) => arr,
-                    None => {
-                        let single = serde_json::to_value(&content).unwrap_or_else(|_| json!(""));
-                        content = Value::Array(vec![single]);
-                        content.as_array_mut().expect("just constructed as array")
-                    }
-                };
                 for tool_call in tool_calls {
                     let function = tool_call.get("function").unwrap_or(&Value::Null);
                     let mut block = json!({
@@ -2300,10 +3189,12 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
                     blocks.push(block);
                 }
             }
-            messages.push(json!({
-                "role": if role == "assistant" { "assistant" } else { "user" },
-                "content": content,
-            }));
+            let target_role = if role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            push_messages_turn(&mut messages, target_role, blocks);
         }
     }
     object.insert("messages".into(), Value::Array(messages));
@@ -2320,16 +3211,16 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
     }
     // `response_format` is Anthropic's `output_config.format` when it asks for
     // an expressible JSON schema, and a named refusal otherwise (decision
-    // 2(a),: never silently drop a requested format).
+    // 2(a), review #7121: never silently drop a requested format).
     if let Some(format) = object.remove("response_format") {
         chat_response_format_to_messages(object, format)?;
     }
     // Chat Completions fields Anthropic Messages has no use for. Messages
     // rejects any field it doesn't know ("store: Extra inputs are not
     // permitted"), so a route falling back to an Anthropic binding fails for
-    // every OpenAI SDK client that sends one. `metadata` and `service_tier`
-    // exist on both sides with different shapes or values, so the Chat ones are
-    // dropped too.
+    // every OpenAI SDK client that sends one (DS4 on route mini, 2026-10-27).
+    // `metadata` and `service_tier` exist on both sides with different
+    // shapes or values, so the Chat ones are dropped too.
     //
     // The dialect-neutral half is shared with the native Gemini drop
     // ([`NON_OPENAI_CHAT_FIELDS`]); Messages drops every one of them whatever
@@ -2339,7 +3230,7 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
     }
     // Messages' own extras: controls it genuinely cannot map, or whose Chat
     // value has no Messages form. `response_format` is NOT here: it becomes
-    // `output_config.format` below when that is exact.
+    // `output_config.format` below when that is exact (B2).
     for key in [
         "n",
         "reasoning_effort",
@@ -2395,7 +3286,7 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
 /// independent `effort`, so the mapping merges into whatever `output_config`
 /// the client already sent. `strict`, `name` and `description` are never sent:
 /// the Messages wire has no field for them, and sending `strict` there would
-/// claim a guarantee this task refuses.
+/// claim a guarantee this task refuses (B2).
 fn chat_response_format_to_messages(
     object: &mut serde_json::Map<String, Value>,
     format: Value,
@@ -2480,13 +3371,49 @@ fn chat_response_format_to_messages(
     }
 }
 
+fn push_messages_turn(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(existing) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        existing.extend(blocks);
+        return;
+    }
+    messages.push(json!({
+        "role": role,
+        "content": blocks,
+    }));
+}
+
+fn is_empty_text_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
+        && block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.trim().is_empty())
+}
+
 fn chat_content_to_messages(content: Option<&Value>) -> Result<Value, BridgeError> {
     match content {
-        Some(Value::String(text)) => Ok(json!([{"type": "text", "text": text}])),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                Ok(Value::Array(Vec::new()))
+            } else {
+                Ok(json!([{"type": "text", "text": text}]))
+            }
+        }
         Some(Value::Array(parts)) => {
             let mut result = Vec::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if !is_empty_text_block(part) {
+                            result.push(part.clone());
+                        }
+                    }
                     Some("image_url") => {
                         let url = part
                             .get("image_url")
@@ -2515,7 +3442,12 @@ fn chat_content_to_messages(content: Option<&Value>) -> Result<Value, BridgeErro
             Ok(Value::Array(result))
         }
         Some(value) if !value.is_null() => {
-            Ok(json!([{"type": "text", "text": content_as_text(value)}]))
+            let text = content_as_text(value);
+            if text.is_empty() {
+                Ok(Value::Array(Vec::new()))
+            } else {
+                Ok(json!([{"type": "text", "text": text}]))
+            }
         }
         _ => Ok(Value::Array(Vec::new())),
     }
@@ -2743,9 +3675,11 @@ fn responses_tools_to_chat(
                 "Responses function tool {name:?} has no Chat name mapping"
             ))
         })?;
+        let mut parameters = tool.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        normalize_bridged_tool_schema(&mut parameters);
         let mut function = json!({
             "name": chat_name,
-            "parameters": tool.get("parameters").cloned().unwrap_or_else(|| json!({})),
+            "parameters": parameters,
         });
         copy_optional_tool_fields(tool, &mut function);
         converted.push(json!({"type": "function", "function": function}));
@@ -2765,10 +3699,15 @@ fn chat_tools_to_responses(tools: Value) -> Value {
                     return tool.clone();
                 }
                 let function = tool.get("function").unwrap_or(tool);
+                let mut parameters = function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                normalize_bridged_tool_schema(&mut parameters);
                 let mut converted = json!({
                     "type": "function",
                     "name": function.get("name").cloned().unwrap_or_else(|| json!("")),
-                    "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({})),
+                    "parameters": parameters,
                 });
                 copy_optional_tool_fields(function, &mut converted);
                 // A Responses function tool without `strict` is strict, while a
@@ -2799,6 +3738,151 @@ fn copy_optional_tool_fields(source: &Value, target: &mut Value) {
     }
 }
 
+/// Maximum JSON Schema nesting depth walked by [`normalize_bridged_tool_schema`].
+const MAX_SCHEMA_NORMALIZE_DEPTH: usize = 64;
+
+/// Normalize ECMA-262 NUL regex escapes (`\0` not followed by an ASCII digit)
+/// inside JSON Schema `pattern` values (and `patternProperties` keys) to the
+/// portable hex escape `\x00`.
+///
+/// JavaScript / Zod tool schemas (for example Claude Code's `Artifact` tool
+/// `file_paths: .regex(/^[^\0]*$/)`) serialize `/\0/` via
+/// `RegExp.prototype.source` as `\0`. Strict cross-engine JSON Schema
+/// validators and OpenAI-compatible gateways reject `\0` inside a tool schema
+/// `pattern` as an invalid/octal escape (returning an opaque 400 `"The request
+/// was rejected."`), while `\x00` has identical ECMA-262 semantics both inside
+/// and outside character classes (`[^\x00]`, `a\x00b`) and is accepted by
+/// ECMA-262, RE2, Rust `regex`, Go, Python `re`, and PCRE.
+///
+/// Escaped backslashes (`\\0`) and legacy octal sequences (`\00`, `\01`) are
+/// left untouched so regex semantics never change.
+fn normalize_bridged_tool_schema(schema: &mut Value) {
+    normalize_schema_node(schema, 0);
+}
+
+fn normalize_schema_node(node: &mut Value, depth: usize) {
+    if depth >= MAX_SCHEMA_NORMALIZE_DEPTH {
+        return;
+    }
+    let Some(object) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(pattern)) = object.get_mut("pattern")
+        && let Cow::Owned(normalized) = normalize_regex_nul_escape(pattern)
+    {
+        *pattern = normalized;
+    }
+    for key in ["properties", "$defs", "definitions", "dependentSchemas"] {
+        if let Some(Value::Object(map)) = object.get_mut(key) {
+            for sub in map.values_mut() {
+                normalize_schema_node(sub, depth + 1);
+            }
+        }
+    }
+    if let Some(Value::Object(map)) = object.get_mut("patternProperties") {
+        let keys_need_fix = map
+            .keys()
+            .any(|key| matches!(normalize_regex_nul_escape(key), Cow::Owned(_)));
+        if keys_need_fix {
+            // A rewritten key that another key already spells (`^\0$` beside
+            // `^\x00$`) keeps its own spelling, so no sub-schema is dropped.
+            let originals: std::collections::HashSet<String> = map.keys().cloned().collect();
+            let old = std::mem::take(map);
+            for (key, mut sub) in old {
+                normalize_schema_node(&mut sub, depth + 1);
+                let rewritten = match normalize_regex_nul_escape(&key) {
+                    Cow::Owned(rewritten)
+                        if !originals.contains(&rewritten) && !map.contains_key(&rewritten) =>
+                    {
+                        Some(rewritten)
+                    }
+                    _ => None,
+                };
+                map.insert(rewritten.unwrap_or(key), sub);
+            }
+        } else {
+            for sub in map.values_mut() {
+                normalize_schema_node(sub, depth + 1);
+            }
+        }
+    }
+    for key in [
+        "items",
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+    ] {
+        if let Some(sub) = object.get_mut(key) {
+            match sub {
+                Value::Array(list) => {
+                    for item in list {
+                        normalize_schema_node(item, depth + 1);
+                    }
+                }
+                other => normalize_schema_node(other, depth + 1),
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(Value::Array(list)) = object.get_mut(key) {
+            for item in list {
+                normalize_schema_node(item, depth + 1);
+            }
+        }
+    }
+}
+
+/// Rewrite standalone unescaped `\0` (not followed by an ASCII decimal digit)
+/// in a regex string to `\x00`. Returns [`Cow::Borrowed`] with zero allocation
+/// when nothing changes.
+fn normalize_regex_nul_escape(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("\\0") {
+        return Cow::Borrowed(pattern);
+    }
+    let bytes = pattern.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'0' && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_digit()) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(pattern.len() + 8));
+                buf.push_str(&pattern[copied_until..i]);
+                buf.push_str("\\x00");
+                copied_until = i + 2;
+                i += 2;
+                continue;
+            }
+            // Advance past the full escaped character (`\\`, `\d`, `\é`, …) so
+            // `\\0` (escaped backslash + literal `0`) is never rewritten and
+            // `i` stays on a valid UTF-8 boundary.
+            let next_len = if bytes[i + 1].is_ascii() {
+                1
+            } else {
+                pattern[i + 1..].chars().next().map_or(1, char::len_utf8)
+            };
+            i += 1 + next_len;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&pattern[copied_until..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(pattern),
+    }
+}
+
 fn messages_tools_to_chat(tools: Value) -> Value {
     let Some(tools) = tools.as_array() else {
         return tools;
@@ -2807,9 +3891,14 @@ fn messages_tools_to_chat(tools: Value) -> Value {
         tools
             .iter()
             .map(|tool| {
+                let mut parameters = tool
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                normalize_bridged_tool_schema(&mut parameters);
                 let mut function = json!({
                     "name": tool.get("name").cloned().unwrap_or_else(|| json!("")),
-                    "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| json!({})),
+                    "parameters": parameters,
                 });
                 copy_optional_tool_fields(tool, &mut function);
                 json!({"type": "function", "function": function})
@@ -2830,9 +3919,14 @@ fn chat_tools_to_messages(tools: Value) -> Value {
                     return None;
                 }
                 let function = tool.get("function").unwrap_or(tool);
+                let mut input_schema = function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object"}));
+                normalize_bridged_tool_schema(&mut input_schema);
                 let mut converted = json!({
                     "name": function.get("name").cloned().unwrap_or_else(|| json!("")),
-                    "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                    "input_schema": input_schema,
                 });
                 if let (Some(description @ Value::String(_)), Some(object)) =
                     (function.get("description"), converted.as_object_mut())
@@ -2934,6 +4028,8 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         .cloned()
         .unwrap_or_default();
     let mut text = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut thinking_blocks = Vec::new();
     let mut tool_calls = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
@@ -2942,7 +4038,20 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
                     text.push(value.to_string());
                 }
             }
-            Some("tool_use") => {
+            Some("thinking") => {
+                if let Some(thinking) = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reasoning.push(thinking.to_string());
+                }
+                thinking_blocks.push(block);
+            }
+            Some("redacted_thinking") => {
+                thinking_blocks.push(block);
+            }
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
                 let mut tool_call = json!({
                     "id": block.get("id").cloned().unwrap_or_else(|| json!("call_modelwarden")),
                     "type": "function",
@@ -2967,6 +4076,12 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         "stop"
     };
     let mut message = json!({"role": "assistant", "content": text.join("")});
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning.join("\n"));
+    }
+    if !thinking_blocks.is_empty() {
+        message["thinking_blocks"] = Value::Array(thinking_blocks);
+    }
     if !tool_calls.is_empty() {
         message["content"] = if text.is_empty() {
             Value::Null
@@ -2986,9 +4101,9 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         // Anthropic's prompt count is split: `input_tokens` is only the part
         // that was neither read from nor written to the prompt cache. Chat's
         // `prompt_tokens` is the whole prompt, so the three add up and the
-        // cached part is reported beside it (defect 8). Every count here is
-        // upstream-controlled, so the sums saturate rather than overflow
-        // (review fix A).
+        // cached part is reported beside it (defect 8, Worker 2026-11-01).
+        // Every count here is upstream-controlled, so the sums saturate rather
+        // than overflow (review fix A, Worker r2).
         let input = usage
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -3014,7 +4129,7 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
             "total_tokens": prompt_tokens.saturating_add(output),
         });
         // Only an integer cached count is carried across; the raw value would
-        // hand a Chat client a shape it cannot read (review fix B).
+        // hand a Chat client a shape it cannot read (review fix B, Worker r2).
         if let Some(cached) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
             mapped["prompt_tokens_details"] = json!({"cached_tokens": cached});
         }
@@ -3029,7 +4144,20 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
         .ok_or_else(|| "Chat Completions response missing choices[0]".to_string())?;
     let message = choice.get("message").unwrap_or(&Value::Null);
     let mut content = Vec::new();
-    if let Some(thinking) = message
+    if let Some(thinking_blocks) = message
+        .get("thinking_blocks")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        for block in thinking_blocks {
+            if matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                content.push(block.clone());
+            }
+        }
+    } else if let Some(thinking) = message
         .get("reasoning_content")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -3063,10 +4191,10 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
     // `cachedContentTokenCount` normalized into that field) is a *part* of the
     // prompt; Messages reports it separately and counts only the rest in
     // `input_tokens`, so the client's input + cache_read + cache_creation sums
-    // back to `prompt_tokens` (defect 8). Clamp first: some upstreams report
-    // more cached tokens than prompt tokens. Without an integer prompt count
-    // the split cannot be done faithfully, so the usage stays exactly as it
-    // was.
+    // back to `prompt_tokens` (defect 8, Worker 2026-11-01). Clamp first: some
+    // upstreams report more cached tokens than prompt tokens. Without an
+    // integer prompt count the split cannot be done faithfully, so the usage
+    // stays exactly as it was.
     if let Some(cached) = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
@@ -3147,8 +4275,9 @@ fn chat_response_to_responses(
     }
     let usage = value.get("usage").unwrap_or(&Value::Null);
     // The streamed answer's mapping, so reasoning and cached tokens reach a
-    // non-streamed Responses client too (native Gemini's thinking count was
-    // dropped here). An incomplete usage keeps the per-field zero fallback.
+    // non-streamed Responses client too (Worker/Gemini-Live defect 7: native
+    // Gemini's thinking count was dropped here). An incomplete usage keeps the
+    // per-field zero fallback.
     let usage = crate::bridge_responses_encoder::responses_usage(usage).unwrap_or_else(|| {
         json!({
             "input_tokens": usage.get("prompt_tokens").cloned().unwrap_or_else(|| json!(0)),
@@ -3174,16 +4303,18 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut model = None;
     let mut created = None;
     let mut content = String::new();
+    let mut reasoning_content = String::new();
+    let mut thinking_blocks: Vec<Value> = Vec::new();
     let mut finish_reason = None;
     let mut usage = None;
     let mut tool_calls: BTreeMap<usize, Value> = BTreeMap::new();
     let mut saw_event = false;
 
-    for data in sse_data_values(body) {
+    for data in sse_data_values(body)? {
         if data == "[DONE]" {
             continue;
         }
-        let chunk: Value = serde_json::from_str(&data)
+        let chunk: Value = crate::providers::parse_json_value_checking_tool_dups(&data)
             .map_err(|error| format!("invalid Chat Completions SSE JSON: {error}"))?;
         saw_event = true;
         id = id.or_else(|| chunk.get("id").cloned());
@@ -3197,6 +4328,16 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
             finish_reason = Some(reason.clone());
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+        {
+            reasoning_content.push_str(reasoning);
+        }
+        if let Some(blocks) = delta.get("thinking_blocks").and_then(Value::as_array) {
+            thinking_blocks.extend(blocks.iter().cloned());
+        }
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             content.push_str(text);
         }
@@ -3231,6 +4372,12 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
         return Ok(body.to_vec());
     }
     let mut message = json!({"role": "assistant", "content": content});
+    if !reasoning_content.is_empty() {
+        message["reasoning_content"] = json!(reasoning_content);
+    }
+    if !thinking_blocks.is_empty() {
+        message["thinking_blocks"] = Value::Array(thinking_blocks);
+    }
     if !tool_calls.is_empty() {
         if content.is_empty() {
             message["content"] = Value::Null;
@@ -3268,11 +4415,11 @@ fn collapse_messages_sse(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut blocks: BTreeMap<usize, Value> = BTreeMap::new();
     let mut saw_event = false;
 
-    for data in sse_data_values(body) {
+    for data in sse_data_values(body)? {
         if data == "[DONE]" {
             continue;
         }
-        let event: Value = serde_json::from_str(&data)
+        let event: Value = crate::providers::parse_json_value_checking_tool_dups(&data)
             .map_err(|error| format!("invalid Messages SSE JSON: {error}"))?;
         saw_event = true;
         match event.get("type").and_then(Value::as_str) {
@@ -3316,6 +4463,26 @@ fn collapse_messages_sse(body: &[u8]) -> Result<Vec<u8>, String> {
                             append_json_string(block.get_mut("text"), text);
                         }
                     }
+                    Some("thinking_delta") => {
+                        let block = blocks
+                            .entry(index)
+                            .or_insert_with(|| json!({"type": "thinking", "thinking": ""}));
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                            append_json_string(block.get_mut("thinking"), thinking);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        let block = blocks
+                            .entry(index)
+                            .or_insert_with(|| json!({"type": "thinking", "thinking": ""}));
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                            if block.get("signature").is_none() {
+                                block["signature"] = json!(sig);
+                            } else {
+                                append_json_string(block.get_mut("signature"), sig);
+                            }
+                        }
+                    }
                     Some("input_json_delta") => {
                         let block = blocks.entry(index).or_insert_with(|| {
                             json!({"type": "tool_use", "id": "call_modelwarden", "name": "", "input": {}})
@@ -3324,6 +4491,18 @@ fn collapse_messages_sse(body: &[u8]) -> Result<Vec<u8>, String> {
                             .get("partial_json")
                             .and_then(Value::as_str)
                             .unwrap_or("");
+                        // Bug 4: fail closed if both non-empty start.input AND input_json_delta arrive.
+                        if !partial.trim().is_empty()
+                            && block
+                                .get("input")
+                                .and_then(Value::as_object)
+                                .is_some_and(|map| !map.is_empty())
+                        {
+                            return Err(
+                                "conflicting content_block_start input and input_json_delta"
+                                    .to_string(),
+                            );
+                        }
                         let existing = block
                             .get("_partial_json")
                             .and_then(Value::as_str)
@@ -3392,6 +4571,32 @@ fn encode_chat_sse(value: &Value) -> Result<Vec<u8>, String> {
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": Value::Null}],
         }),
     )?;
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        push_sse_data(
+            &mut events,
+            &json!({
+                "id": base["id"], "object": base["object"], "created": base["created"], "model": base["model"],
+                "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": Value::Null}],
+            }),
+        )?;
+    }
+    if let Some(thinking_blocks) = message
+        .get("thinking_blocks")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        push_sse_data(
+            &mut events,
+            &json!({
+                "id": base["id"], "object": base["object"], "created": base["created"], "model": base["model"],
+                "choices": [{"index": 0, "delta": {"thinking_blocks": thinking_blocks}, "finish_reason": Value::Null}],
+            }),
+        )?;
+    }
     let content = content_as_text(message.get("content").unwrap_or(&Value::Null));
     if !content.is_empty() {
         push_sse_data(
@@ -3555,7 +4760,13 @@ fn encode_messages_sse(value: &Value) -> Result<Vec<u8>, String> {
         let mut initial = block.clone();
         match block.get("type").and_then(Value::as_str) {
             Some("text") => initial["text"] = json!(""),
-            Some("tool_use") => initial["input"] = json!({}),
+            Some("thinking") => {
+                initial["thinking"] = json!("");
+                if let Some(obj) = initial.as_object_mut() {
+                    obj.remove("signature");
+                }
+            }
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => initial["input"] = json!({}),
             _ => {}
         }
         push_named_sse(
@@ -3572,7 +4783,31 @@ fn encode_messages_sse(value: &Value) -> Result<Vec<u8>, String> {
                     "delta": {"type": "text_delta", "text": block.get("text").cloned().unwrap_or_else(|| json!(""))},
                 }),
             )?,
-            Some("tool_use") => push_named_sse(
+            Some("thinking") => {
+                push_named_sse(
+                    &mut events,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta", "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": block.get("thinking").cloned().unwrap_or_else(|| json!(""))},
+                    }),
+                )?;
+                if let Some(sig) = block
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_named_sse(
+                        &mut events,
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta", "index": index,
+                            "delta": {"type": "signature_delta", "signature": sig},
+                        }),
+                    )?;
+                }
+            }
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => push_named_sse(
                 &mut events,
                 "content_block_delta",
                 &json!({
@@ -3608,19 +4843,25 @@ fn encode_messages_sse(value: &Value) -> Result<Vec<u8>, String> {
     Ok(events)
 }
 
-fn sse_data_values(body: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(body)
-        .replace("\r\n", "\n")
-        .split("\n\n")
-        .filter_map(|event| {
-            let data = event
-                .lines()
-                .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!data.is_empty()).then_some(data)
-        })
-        .collect()
+fn sse_data_values(body: &[u8]) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    let mut offset = 0;
+    while let Some((start, end)) = crate::stream_sse::next_closed_sse_event_bounds(body, offset) {
+        offset = end;
+        match crate::stream_sse::parse_sse_strict(&body[start..end]) {
+            Ok(Some(sse)) if !sse.data.is_empty() => values.push(sse.data),
+            Ok(_) => {}
+            Err(err) => return Err(format!("invalid UTF-8 in SSE event: {err}")),
+        }
+    }
+    if offset < body.len() {
+        match crate::stream_sse::parse_sse_strict(&body[offset..]) {
+            Ok(Some(sse)) if !sse.data.is_empty() => values.push(sse.data),
+            Ok(_) => {}
+            Err(err) => return Err(format!("invalid UTF-8 in trailing SSE bytes: {err}")),
+        }
+    }
+    Ok(values)
 }
 
 fn push_named_sse(buffer: &mut Vec<u8>, event: &str, value: &Value) -> Result<(), String> {
@@ -3692,11 +4933,10 @@ fn arguments_as_string(value: Option<&Value>) -> String {
 
 fn arguments_as_value(value: Option<&Value>) -> Value {
     match value {
-        // Invalid upstream arguments remain invalid and inspectable. Replacing
-        // them with {} invents a different tool call and loses review evidence.
-        Some(Value::String(value)) => {
-            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.clone()))
-        }
+        // Invalid or duplicate-key upstream arguments remain invalid and inspectable.
+        // Replacing them with {} invents a different tool call and loses review evidence.
+        Some(Value::String(value)) => crate::providers::parse_json_strict_value(value)
+            .unwrap_or_else(|_| Value::String(value.clone())),
         Some(value) => value.clone(),
         None => json!({}),
     }
@@ -3943,6 +5183,471 @@ mod tests {
         let blocks = messages["content"].as_array().expect("content blocks");
         assert_eq!(signature(&blocks[0]), Some(&json!("signature-a")));
         assert_eq!(signature(&blocks[1]), Some(&json!("signature-b")));
+    }
+
+    /// Route `mini` root cause (2026-11-29..12-01): JavaScript/Zod tool schemas
+    /// (e.g. Claude Code's `Artifact` `file_paths: .regex(/^[^\0]*$/)`) emit
+    /// `\0` inside JSON Schema `pattern`. Strict OpenAI-compatible gateways
+    /// reject `\0` in tool patterns with an opaque 400 (`The request was
+    /// rejected.`), while `\x00` has identical ECMA-262 semantics and is
+    /// accepted across regex engines.
+    #[test]
+    fn bridged_tool_schema_normalizes_ecma_nul_regex_escape_to_hex() {
+        let messages_body = json!({
+            "model": "mini",
+            "max_tokens": 32000,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "name": "Artifact",
+                "description": r"Keep literal \0 in prose descriptions.",
+                "input_schema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                        "file_paths": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "pattern": r"^[^\0]*$"
+                            }
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": r"Property literally named pattern with \0 prose."
+                        },
+                        "escaped_backslash": {
+                            "type": "string",
+                            "pattern": r"^\\0$"
+                        },
+                        "triple_backslash": {
+                            "type": "string",
+                            "pattern": r"^\\\0$"
+                        },
+                        "octal_preserved": {
+                            "type": "string",
+                            "pattern": r"^a\01b$"
+                        },
+                        "utf8_escape_safe": {
+                            "type": "string",
+                            "pattern": "^\\é[^\\0]+$"
+                        },
+                        "nested_anyof": {
+                            "anyOf": [
+                                {"type": "string", "pattern": r"^a\0b$"},
+                                {
+                                    "type": "object",
+                                    "propertyNames": {"type": "string", "pattern": r"^[^\0]+$"},
+                                    "additionalProperties": {"type": "string", "pattern": r"[\0-\x1f]"},
+                                    "patternProperties": {
+                                        r"^[^\0]+$": {"type": "string", "pattern": r"^\0$"}
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "$defs": {
+                        "non_nul": {
+                            "type": "string",
+                            "pattern": r"^[^\0]+$"
+                        }
+                    }
+                }
+            }]
+        });
+
+        let chat = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            messages_body.clone(),
+        )
+        .expect("Messages to Chat");
+        let tool = &chat["tools"][0]["function"];
+        assert_eq!(
+            tool["description"],
+            json!(r"Keep literal \0 in prose descriptions.")
+        );
+        let props = &tool["parameters"]["properties"];
+        assert_eq!(
+            props["file_paths"]["items"]["pattern"],
+            json!(r"^[^\x00]*$")
+        );
+        assert_eq!(
+            props["pattern"]["description"],
+            json!(r"Property literally named pattern with \0 prose.")
+        );
+        assert_eq!(props["escaped_backslash"]["pattern"], json!(r"^\\0$"));
+        assert_eq!(props["triple_backslash"]["pattern"], json!(r"^\\\x00$"));
+        assert_eq!(props["octal_preserved"]["pattern"], json!(r"^a\01b$"));
+        assert_eq!(
+            props["utf8_escape_safe"]["pattern"],
+            json!("^\\é[^\\x00]+$")
+        );
+        assert_eq!(
+            props["nested_anyof"]["anyOf"][0]["pattern"],
+            json!(r"^a\x00b$")
+        );
+        assert_eq!(
+            props["nested_anyof"]["anyOf"][1]["propertyNames"]["pattern"],
+            json!(r"^[^\x00]+$")
+        );
+        assert_eq!(
+            props["nested_anyof"]["anyOf"][1]["additionalProperties"]["pattern"],
+            json!(r"[\x00-\x1f]")
+        );
+        assert_eq!(
+            props["nested_anyof"]["anyOf"][1]["patternProperties"][r"^[^\x00]+$"]["pattern"],
+            json!(r"^\x00$")
+        );
+        assert_eq!(
+            tool["parameters"]["$defs"]["non_nul"]["pattern"],
+            json!(r"^[^\x00]+$")
+        );
+
+        // Messages -> Responses goes through the same normalization.
+        let responses = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::Responses,
+            messages_body.clone(),
+        )
+        .expect("Messages to Responses");
+        assert_eq!(
+            responses["tools"][0]["parameters"]["properties"]["file_paths"]["items"]["pattern"],
+            json!(r"^[^\x00]*$")
+        );
+
+        // Responses -> ChatCompletions also normalizes tool schemas.
+        let from_responses = convert_request(
+            WireProtocol::Responses,
+            WireProtocol::ChatCompletions,
+            json!({
+                "model": "mini",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [{
+                    "type": "function",
+                    "name": "Artifact",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "p": {"type": "string", "pattern": r"^[^\0]*$"}
+                        }
+                    }
+                }]
+            }),
+        )
+        .expect("Responses to Chat");
+        assert_eq!(
+            from_responses["tools"][0]["function"]["parameters"]["properties"]["p"]["pattern"],
+            json!(r"^[^\x00]*$")
+        );
+
+        // Same-protocol Messages -> Messages stays byte-identical.
+        let same_wire = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::Messages,
+            messages_body.clone(),
+        )
+        .expect("Messages to Messages");
+        assert_eq!(same_wire, messages_body);
+    }
+
+    /// review #24487: `convert_request` always passes through Chat, so a
+    /// Messages body is normalized before `chat_tools_to_responses` runs, and
+    /// nothing above reaches `chat_tools_to_messages`. These pins drive both
+    /// from a Chat body. A rewritten `patternProperties` key that collides
+    /// with one already spelled `\x00` keeps its own spelling, so both
+    /// sub-schemas survive.
+    #[test]
+    fn a_chat_tool_schema_is_normalized_toward_responses_and_messages() {
+        let chat_body = json!({
+            "model": "route",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Artifact",
+                    "description": "d",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "p": {"type": "string", "pattern": r"^[^\0]*$"}
+                        },
+                        "patternProperties": {
+                            r"^\0$": {"type": "string"},
+                            r"^\x00$": {"type": "integer"}
+                        }
+                    }
+                }
+            }]
+        });
+
+        let responses = convert_request(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Responses,
+            chat_body.clone(),
+        )
+        .expect("Chat to Responses");
+        let parameters = &responses["tools"][0]["parameters"];
+        assert_eq!(
+            parameters["properties"]["p"]["pattern"],
+            json!(r"^[^\x00]*$")
+        );
+
+        let messages = convert_request(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+            chat_body,
+        )
+        .expect("Chat to Messages");
+        let schema = &messages["tools"][0]["input_schema"];
+        assert_eq!(schema["properties"]["p"]["pattern"], json!(r"^[^\x00]*$"));
+
+        for converted in [parameters, schema] {
+            let keys = converted["patternProperties"]
+                .as_object()
+                .expect("patternProperties");
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            assert_eq!(keys[r"^\x00$"], json!({"type": "integer"}));
+            assert_eq!(keys[r"^\0$"], json!({"type": "string"}));
+        }
+    }
+
+    /// Hygiene (review #24403 / Reviewer 453546aeb): a Messages request bridged to a
+    /// Chat or Responses upstream carries only Chat fields; Messages-only keys
+    /// (`context_management`, `output_config`, `service_tier`, `top_k`, …) never
+    /// leak onto the Chat wire, while Messages-to-Messages stays byte-identical.
+    fn messages_request_with_messages_only_fields() -> Value {
+        json!({
+            "model": "route",
+            "max_tokens": 1024,
+            "stream": true,
+            "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop_sequences": ["END"],
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "tools": [{"name": "t", "description": "d", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "any"},
+            "metadata": {"user_id": "u"},
+            "thinking": {"type": "adaptive"},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+            "output_config": {"effort": "high"},
+            "top_k": 40,
+            "service_tier": "auto",
+            "container": "c",
+            "mcp_servers": [],
+            "future_anthropic_field": {"k": 1}
+        })
+    }
+
+    const MESSAGES_ONLY_FIELDS: &[&str] = &[
+        "container",
+        "context_management",
+        "future_anthropic_field",
+        "max_tokens",
+        "mcp_servers",
+        "metadata",
+        "output_config",
+        "service_tier",
+        "stop_sequences",
+        "system",
+        "thinking",
+        "top_k",
+    ];
+
+    #[test]
+    fn a_bridged_messages_request_carries_only_chat_fields() {
+        let chat = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            messages_request_with_messages_only_fields(),
+        )
+        .expect("bridged to Chat");
+        let mut keys: Vec<&str> = chat
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "max_completion_tokens",
+                "messages",
+                "model",
+                "stop",
+                "stream",
+                "temperature",
+                "tool_choice",
+                "tools",
+                "top_p"
+            ]
+        );
+        assert_eq!(chat["max_completion_tokens"], json!(1024));
+        assert_eq!(chat["stop"], json!(["END"]));
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(chat["tool_choice"], json!("required"));
+        assert_eq!(chat["tools"][0]["function"]["name"], json!("t"));
+
+        let responses = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::Responses,
+            messages_request_with_messages_only_fields(),
+        )
+        .expect("bridged to Responses");
+        for key in MESSAGES_ONLY_FIELDS {
+            assert!(responses.get(*key).is_none(), "{key} reached Responses");
+        }
+
+        let body = messages_request_with_messages_only_fields();
+        assert_eq!(
+            convert_request(WireProtocol::Messages, WireProtocol::Messages, body.clone())
+                .expect("same wire"),
+            body
+        );
+    }
+
+    #[test]
+    fn a_bridged_messages_request_keeps_its_chat_fields_on_the_wire() {
+        let chat = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            json!({
+                "model": "route",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "low",
+                "user": "u",
+                "seed": 7
+            }),
+        )
+        .expect("bridged");
+        assert_eq!(chat["reasoning_effort"], json!("low"));
+        assert_eq!(chat["user"], json!("u"));
+        assert_eq!(chat["seed"], json!(7));
+
+        let entry = ProviderEntry {
+            name: "chat".into(),
+            endpoint: "https://chat.example.test/v1".into(),
+            api_key: "key".into(),
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "deepseek-v4-flash".into(),
+            ..Default::default()
+        };
+        let prepared = prepare_request(
+            WireProtocol::Messages,
+            &entry,
+            messages_request_with_messages_only_fields(),
+        )
+        .expect("prepared");
+        assert_eq!(prepared.protocol, WireProtocol::ChatCompletions);
+        let encoded = serde_json::to_vec(&prepared.body).expect("encode");
+        let wire = crate::forward::provider_request_body_with_support(
+            &entry,
+            &crate::request_analysis::BindingParameterSupport::default(),
+            encoded,
+        );
+        let wire: Value = serde_json::from_slice(&wire).expect("decode the dispatched body");
+        for key in MESSAGES_ONLY_FIELDS {
+            assert!(wire.get(*key).is_none(), "{key} reached the Chat wire");
+        }
+    }
+
+    fn messages_request_with_native_controls() -> Value {
+        let mut request = json!({
+            "model": "route",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        for key in NATIVE_CONTROL_FIELDS {
+            request[*key] = json!({"control": *key});
+        }
+        request
+    }
+
+    /// Reviewer lm-g1, review #24765: a Messages client's native controls reach a
+    /// native codec unchanged, so the codec accepts or refuses each by name (a
+    /// Gemini `generationConfig.candidateCount` is refused, never silently
+    /// dropped); no strict Chat or Responses binding gets them.
+    #[test]
+    fn a_messages_requests_native_controls_reach_only_a_native_codec() {
+        for key in [
+            "generationConfig",
+            "safetySettings",
+            "options",
+            "keep_alive",
+            "top_k",
+        ] {
+            assert!(NATIVE_CONTROL_FIELDS.contains(&key), "{key}");
+        }
+        let native = convert_request_for_native_codec(
+            WireProtocol::Messages,
+            messages_request_with_native_controls(),
+        )
+        .expect("native Chat form");
+        let dropped: Vec<&str> = NATIVE_CONTROL_FIELDS
+            .iter()
+            .copied()
+            .filter(|key| native.get(*key) != Some(&json!({"control": *key})))
+            .collect();
+        assert_eq!(dropped, Vec::<&str>::new());
+
+        for format in [ProviderFormat::OpenAI, ProviderFormat::OpenAIResponses] {
+            let entry = ProviderEntry {
+                name: "strict".into(),
+                endpoint: "https://strict.example.test/v1".into(),
+                api_key: "key".into(),
+                format,
+                priority: 2,
+                model: "strict-model".into(),
+                ..Default::default()
+            };
+            let prepared = prepare_request(
+                WireProtocol::Messages,
+                &entry,
+                messages_request_with_native_controls(),
+            )
+            .expect("prepared");
+            assert_ne!(prepared.protocol, WireProtocol::Messages);
+            let encoded = serde_json::to_vec(&prepared.body).expect("encode");
+            let wire = crate::forward::provider_request_body_with_support(
+                &entry,
+                &crate::request_analysis::BindingParameterSupport::default(),
+                encoded,
+            );
+            let wire: Value = serde_json::from_slice(&wire).expect("decode the dispatched body");
+            for key in NATIVE_CONTROL_FIELDS {
+                assert!(
+                    wire.get(*key).is_none(),
+                    "{key} reached the {} wire",
+                    prepared.protocol.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_messages_output_format_is_refused_on_the_chat_wire() {
+        let refused = convert_request(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            json!({
+                "model": "route",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {"type": "object"}}}
+            }),
+        );
+        assert!(
+            matches!(&refused, Err(BridgeError::UnsupportedParameter(message)) if message.contains("output_config.format")),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -4303,8 +6008,8 @@ mod tests {
         );
     }
 
-    /// `text` is always removed; `text.verbosity` becomes the Chat top-level
-    /// `verbosity` and nothing else is mapped.
+    /// B1: `text` is always removed; `text.verbosity` becomes the Chat
+    /// top-level `verbosity` and nothing else is mapped.
     #[test]
     fn responses_text_verbosity_maps_to_the_chat_top_level() {
         let chat = convert_request(
@@ -4322,7 +6027,7 @@ mod tests {
         assert!(chat.get("text").is_none(), "text is always removed");
     }
 
-    /// The format half maps alone, and invents no `verbosity`.
+    /// B1: the format half maps alone, and invents no `verbosity`.
     #[test]
     fn responses_text_format_maps_to_response_format_only() {
         let chat = convert_request(
@@ -4355,7 +6060,7 @@ mod tests {
         assert_eq!(chat["messages"][0]["content"], "hi");
     }
 
-    /// With no `text`, the Chat body is byte-identical to today's.
+    /// B1: with no `text`, the Chat body is byte-identical to today's.
     #[test]
     fn responses_text_absent_leaves_the_chat_body_identical() {
         let body = json!({
@@ -4374,7 +6079,7 @@ mod tests {
         assert!(chat.get("text").is_none());
     }
 
-    /// A `json_schema` format copies only the keys it was given.
+    /// B1: a `json_schema` format copies only the keys it was given.
     #[test]
     fn responses_text_json_schema_copies_only_the_keys_it_has() {
         let full = convert_request(
@@ -4425,7 +6130,7 @@ mod tests {
         );
     }
 
-    /// Every shape the map cannot express exactly is refused, naming the
+    /// B1: every shape the map cannot express exactly is refused, naming the
     /// client's own field and never echoing the value.
     #[test]
     fn responses_text_refuses_what_it_cannot_map() {
@@ -4484,8 +6189,8 @@ mod tests {
         }
     }
 
-    /// An equal field on both sides is kept once; a different one is refused,
-    /// naming both fields.
+    /// B1: an equal field on both sides is kept once; a different one is
+    /// refused, naming both fields.
     #[test]
     fn responses_text_conflicts_are_refused_unless_equal() {
         let request = |text: Value, extra: Value| {
@@ -4532,8 +6237,9 @@ mod tests {
         }
     }
 
-    /// A Chat `json_schema` becomes Anthropic's `output_config.format`, merged
-    /// with the effort already there, and never sends strict/name/ description.
+    /// B2: a Chat `json_schema` becomes Anthropic's `output_config.format`,
+    /// merged with the effort already there, and never sends strict/name/
+    /// description.
     #[test]
     fn chat_json_schema_maps_to_anthropic_output_config_format() {
         let messages = convert_request(
@@ -4596,8 +6302,8 @@ mod tests {
         );
     }
 
-    /// Strict, json_object and an already-different `output_config.format` are
-    /// refused by name rather than dropped.
+    /// B2: strict, json_object and an already-different `output_config.format`
+    /// are refused by name rather than dropped.
     #[test]
     fn chat_structured_output_refusals_on_anthropic_name_the_parameter() {
         let refusal = |response_format: Value, output_config: Option<Value>| {
@@ -4662,9 +6368,9 @@ mod tests {
         assert!(plain.get("response_format").is_none());
     }
 
-    /// The captured Codex shape, best effort, on an Anthropic binding reaches
-    /// `output_config.format` with no `text`, no `verbosity` and no strictness
-    /// claim.
+    /// B2 end to end: the captured Codex shape, best effort, on an Anthropic
+    /// binding reaches `output_config.format` with no `text`, no `verbosity`
+    /// and no strictness claim.
     #[test]
     fn a_best_effort_codex_request_reaches_anthropic_as_output_config_format() {
         let messages = convert_request(
@@ -4755,13 +6461,12 @@ mod tests {
         assert_eq!(compare, body, "no other rewrite on this wire");
     }
 
-    /// C4: a strict request must still say `strict: true` on the bytes a
+    /// C4 (Reviewer): a strict request must still say `strict: true` on the bytes a
     /// dispatched `Enforced` binding receives — through the bridge and the
     /// per-binding parameter/dialect transforms, not just in the client body.
-    /// The one send-path transform this does not run,
-    /// `prompt_caching::apply_to_outgoing`, returns early unless the path ends
-    /// in `/messages` and only adds cache markers, so it cannot reach an OpenAI
-    /// Chat or Responses body.
+    /// The one send-path transform this does not run, `prompt_caching::apply_to_outgoing`,
+    /// returns early unless the path ends in `/messages` and only adds cache markers, so it
+    /// cannot reach an OpenAI Chat or Responses body (review #7638).
     #[test]
     fn an_enforced_binding_receives_strict_true_on_the_wire() {
         let entry = ProviderEntry {
@@ -5390,7 +7095,8 @@ mod tests {
 
     /// Anthropic Messages rejects any field it doesn't know ("store: Extra
     /// inputs are not permitted"), so a Chat request falling back to an
-    /// Anthropic binding keeps only what Messages takes.
+    /// Anthropic binding keeps only what Messages takes (DS4 on route mini,
+    /// 2026-10-27).
     #[test]
     fn chat_to_messages_drops_openai_only_fields() {
         let chat = json!({
@@ -5429,7 +7135,8 @@ mod tests {
 
     /// A client asking for more output than the binding can return is lowered
     /// to the binding's limit on every wire, so a failover to a smaller model
-    /// answers instead of a 400.
+    /// answers instead of a 400 (DS4 on route mini → claude-haiku-5-5,
+    /// 2026-10-27).
     #[test]
     fn output_tokens_above_the_binding_limit_are_lowered_to_it() {
         let haiku = |output_limit| ProviderEntry {
@@ -5498,6 +7205,92 @@ mod tests {
         .expect("prepared");
         assert_eq!(thinking.body["max_tokens"], json!(128_000));
         assert_eq!(thinking.body["thinking"]["budget_tokens"], json!(127_999));
+
+        // When output_limit itself clamps max_tokens <= 1024, thinking must be
+        // removed rather than emitting an illegal budget_tokens < 1024.
+        let tiny_limit = prepare_request(
+            WireProtocol::Messages,
+            &haiku(Some(1_024)),
+            json!({
+                "model": "mini",
+                "max_tokens": 8_192,
+                "thinking": {"type": "enabled", "budget_tokens": 4_096},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .expect("prepared");
+        assert_eq!(tiny_limit.body["max_tokens"], json!(1_024));
+        assert!(
+            tiny_limit.body.get("thinking").is_none(),
+            "max_tokens <= 1024 cannot carry Anthropic extended thinking: {}",
+            tiny_limit.body
+        );
+    }
+
+    #[test]
+    fn messages_route_max_tokens_override_fits_thinking_budget_and_drops_below_minimum() {
+        let make_entry = |max_tokens: u32, temperature: Option<f64>| ProviderEntry {
+            name: "anthropic-override".into(),
+            endpoint: "https://api.anthropic.com".into(),
+            api_key: "sk-ant-test".into(),
+            format: ProviderFormat::Anthropic,
+            priority: 1,
+            model: "claude-sonnet-4-5".into(),
+            output_limit: None,
+            parameter_overrides: Some(mw_core::config::RouteParameterOverrides {
+                parameters: mw_core::config::ModelParameters {
+                    max_tokens: Some(max_tokens),
+                    temperature,
+                    ..Default::default()
+                },
+                mode: mw_core::config::ParameterOverrideMode::ForceOverride,
+            }),
+            ..ProviderEntry::default()
+        };
+
+        let incoming = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 8_192,
+            "thinking": {"type": "enabled", "budget_tokens": 4_096},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        // Lowering max_tokens to 2048 via route override (with output_limit = None)
+        // must clamp budget_tokens to 2047 (>= MIN_THINKING_BUDGET and < max_tokens).
+        let fitted = prepare_request(
+            WireProtocol::Messages,
+            &make_entry(2_048, Some(0.3)),
+            incoming.clone(),
+        )
+        .expect("prepared");
+        assert_eq!(fitted.body["max_tokens"], json!(2_048));
+        assert_eq!(fitted.body["thinking"]["budget_tokens"], json!(2_047));
+        assert!(
+            fitted.body.get("temperature").is_none(),
+            "extended thinking remains active at 2048 so non-1.0 temperature stays omitted"
+        );
+
+        // Lowering max_tokens to 1024 or 512 leaves no valid budget >= 1024, so
+        // thinking must be dropped instead of sending budget_tokens <= 1023.
+        for cap in [1_024u32, 512u32] {
+            let dropped = prepare_request(
+                WireProtocol::Messages,
+                &make_entry(cap, Some(0.3)),
+                incoming.clone(),
+            )
+            .expect("prepared");
+            assert_eq!(dropped.body["max_tokens"], json!(cap));
+            assert!(
+                dropped.body.get("thinking").is_none(),
+                "cap={cap} must drop thinking instead of violating MIN_THINKING_BUDGET: {}",
+                dropped.body
+            );
+            assert_eq!(
+                dropped.body["temperature"],
+                json!(0.3),
+                "once thinking is dropped, temperature override applies cleanly"
+            );
+        }
     }
 
     #[test]
@@ -6514,7 +8307,8 @@ mod tests {
             vec!["/v1/chat/completions", "/v1/messages"]
         );
         assert_eq!(
-            crate::learned_transports::global_learned_transports().lookup(&entry.model),
+            crate::learned_transports::global_learned_transports()
+                .lookup_for_endpoint(&entry.endpoint, &entry.model),
             Some(crate::learned_transports::LearnedTransport::Messages),
             "a flip that worked is learned"
         );
@@ -6537,6 +8331,7 @@ mod tests {
     ) -> (
         usize,
         Result<ForwardedProtocolResponse, BridgeError>,
+        String,
         String,
     ) {
         use axum::response::IntoResponse;
@@ -6596,14 +8391,19 @@ mod tests {
             &mut || {},
         )
         .await;
-        (calls.load(Ordering::SeqCst), result, entry.model)
+        (
+            calls.load(Ordering::SeqCst),
+            result,
+            entry.endpoint,
+            entry.model,
+        )
     }
 
-    /// A first 404 whose body is in the other wire family's format names the
-    /// wrong transport, not a missing model, so it still flips and a flip that
-    /// works is learned. A flip with no answer is then the binding failure the
-    /// 404 is without one, and a 404 in the binding's own family fails the
-    /// binding at once, no flip.
+    /// Worker review of the 404 failover (#4006): a first 404 whose body is in
+    /// the other wire family's format names the wrong transport, not a missing
+    /// model, so it still flips and a flip that works is learned. A flip with
+    /// no answer is then the binding failure the 404 is without one, and a
+    /// 404 in the binding's own family fails the binding at once, no flip.
     #[tokio::test]
     async fn a_404_naming_the_other_family_still_flips_and_otherwise_fails_the_binding() {
         // (first 404 body, retry status, retry body, calls, served, learned)
@@ -6622,7 +8422,7 @@ mod tests {
             // A missing model in the binding's own family: no flip.
             (FLIP_OPENAI_NOT_FOUND, 200, FLIP_MESSAGE, 1, false, false),
         ] {
-            let (calls, result, model) =
+            let (calls, result, endpoint, model) =
                 first_404_case(first, retry_status, retry, json!("hello")).await;
             let row = format!("{first} then {retry_status}");
             assert_eq!(calls, expected_calls, "{row}");
@@ -6640,7 +8440,7 @@ mod tests {
             }
             assert_eq!(
                 crate::learned_transports::global_learned_transports()
-                    .lookup(&model)
+                    .lookup_for_endpoint(&endpoint, &model)
                     .is_some(),
                 learned,
                 "{row}"
@@ -6648,12 +8448,12 @@ mod tests {
         }
     }
 
-    /// A flip that cannot be built (the client's image is a data URL the
-    /// Messages converter refuses) after a first missing-model 404 is that
-    /// binding failure, not a conversion error; no second call is made.
+    /// review #5246: a flip that cannot be built (the client's image is a data
+    /// URL the Messages converter refuses) after a first missing-model 404 is
+    /// that binding failure, not a conversion error; no second call is made.
     #[tokio::test]
     async fn a_flip_that_cannot_be_built_after_a_404_is_the_binding_failure() {
-        let (calls, result, _) = first_404_case(
+        let (calls, result, _, _) = first_404_case(
             FLIP_ANTHROPIC_NOT_FOUND,
             200,
             FLIP_MESSAGE,
@@ -6671,15 +8471,15 @@ mod tests {
         }
     }
 
-    /// The synthetic 404 made for the flip never leaves as an answer. Whatever
-    /// the flip does, a first other-family 404 ends either in a real answer or
-    /// in the binding's 404 failure, never in `Ok(404)`. The gate also runs
-    /// this with the flip block switched off, where it must still hold (and
-    /// fail once the fall-through guard is removed as well).
+    /// review #5246: the synthetic 404 made for the flip never leaves as an
+    /// answer. Whatever the flip does, a first other-family 404 ends either in
+    /// a real answer or in the binding's 404 failure, never in `Ok(404)`. The
+    /// gate also runs this with the flip block switched off, where it must
+    /// still hold (and fail once the fall-through guard is removed as well).
     #[tokio::test]
     async fn a_synthetic_404_never_leaves_as_an_answer() {
         for (retry_status, retry) in [(200, FLIP_MESSAGE), (404, FLIP_ANTHROPIC_NOT_FOUND)] {
-            let (_, result, _) = first_404_case(
+            let (_, result, _, _) = first_404_case(
                 FLIP_ANTHROPIC_NOT_FOUND,
                 retry_status,
                 retry,
@@ -6699,10 +8499,10 @@ mod tests {
         }
     }
 
-    /// A Messages client of a Chat-family upstream is told the cached part of
-    /// its prompt separately. The clamp comes first, so a malformed upstream
-    /// can never make the client's input + cache_read + cache_creation exceed
-    /// `prompt_tokens`.
+    /// Worker defect 8 (review #5735, review #5633): a Messages client of a
+    /// Chat-family upstream is told the cached part of its prompt separately.
+    /// The clamp comes first, so a malformed upstream can never make the
+    /// client's input + cache_read + cache_creation exceed `prompt_tokens`.
     #[test]
     fn chat_to_messages_splits_cached_tokens_out_of_the_prompt() {
         let chat = |usage: Value| {
@@ -6782,9 +8582,9 @@ mod tests {
         );
     }
 
-    /// An Anthropic prompt count is split three ways, so a Chat or Responses
-    /// client must get the whole prompt in `prompt_tokens` with the cached part
-    /// named beside it.
+    /// Worker defect 8: an Anthropic prompt count is split three ways, so a
+    /// Chat or Responses client must get the whole prompt in `prompt_tokens`
+    /// with the cached part named beside it (review #5735).
     #[test]
     fn messages_to_chat_and_responses_count_the_whole_prompt() {
         let messages = json!({
@@ -6851,9 +8651,9 @@ mod tests {
         );
     }
 
-    /// The three-way prompt sum and the total are built from
-    /// upstream-controlled counts, so they saturate instead of overflowing — a
-    /// hostile or broken upstream must not panic a debug build.
+    /// Worker defect 8 review fix A (r2): the three-way prompt sum and the total
+    /// are built from upstream-controlled counts, so they saturate instead of
+    /// overflowing — a hostile or broken upstream must not panic a debug build.
     #[test]
     fn messages_to_chat_saturates_upstream_counts() {
         let messages = json!({
@@ -6876,9 +8676,9 @@ mod tests {
         );
     }
 
-    /// Only an integer `cache_read_input_tokens` becomes
-    /// `prompt_tokens_details.cached_tokens`; a string is not copied through,
-    /// and it counts as 0 in the prompt sum.
+    /// Worker defect 8 review fix B (r2): only an integer `cache_read_input_tokens`
+    /// becomes `prompt_tokens_details.cached_tokens`; a string is not copied
+    /// through, and it counts as 0 in the prompt sum.
     #[test]
     fn messages_to_chat_ignores_a_non_integer_cached_count() {
         let messages = json!({
@@ -6903,9 +8703,9 @@ mod tests {
         );
     }
 
-    /// A non-streamed Chat answer bridged to Responses carries the same usage
-    /// as the streamed one, reasoning and cached tokens included; an incomplete
-    /// usage keeps the zero fallback.
+    /// Worker/Gemini-Live defect 7: a non-streamed Chat answer bridged to
+    /// Responses carries the same usage as the streamed one, reasoning and
+    /// cached tokens included; an incomplete usage keeps the zero fallback.
     #[test]
     fn buffered_responses_usage_matches_the_streamed_mapping() {
         let usage = json!({
@@ -7059,7 +8859,8 @@ mod tests {
                 assert!(forwarded.transport_flip.is_none(), "{first}");
             }
             assert_eq!(
-                crate::learned_transports::global_learned_transports().lookup(&entry.model),
+                crate::learned_transports::global_learned_transports()
+                    .lookup_for_endpoint(&entry.endpoint, &entry.model),
                 None,
                 "{first}"
             );
@@ -7097,6 +8898,7 @@ mod tests {
                 priority: 1,
                 model: String::new(),
                 chatgpt_subscription,
+                claude_subscription_endpoint: false,
                 account_ref: None,
                 time_schedule: None,
                 thinking_profile: None,
@@ -7105,6 +8907,8 @@ mod tests {
                 output_limit: None,
                 native_thinking_budgets: false,
                 thinking_rounding: Default::default(),
+                post_quantum_key_exchange: None,
+                parameter_overrides: None,
             }
         }
 
@@ -7203,6 +9007,275 @@ mod tests {
             assert!(forwarded.thinking_strip_retry.is_some());
         }
 
+        /// reviewer's note 2026-11-29: a bridged 4xx leaves a request-shape
+        /// line in diagnostics (structure only), and an unbridged one does not.
+        #[tokio::test]
+        async fn a_bridged_4xx_leaves_a_content_free_shape_line() {
+            async fn handler() -> axum::response::Response {
+                use axum::response::IntoResponse;
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    r#"{"error":{"message":"The request was rejected"}}"#,
+                )
+                    .into_response()
+            }
+            let endpoint = spawn(
+                axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler)),
+            )
+            .await;
+            let entry = entry_with(endpoint, false);
+            let messages_body = json!({
+                "model": "m",
+                "max_tokens": 16,
+                "system": "CANARY_SYSTEM",
+                "messages": [{"role": "user", "content": "CANARY_TEXT"}],
+                "tools": [{
+                    "name": "CANARY_TOOL",
+                    "description": "CANARY_DESCRIPTION",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"CANARY_PROPERTY": {"type": "string", "pattern": "^x$"}}
+                    }
+                }]
+            });
+            for (protocol, body, bridged) in [
+                (WireProtocol::Messages, messages_body, true),
+                (
+                    WireProtocol::ChatCompletions,
+                    json!({"model": "m", "messages": [{"role": "user", "content": "CANARY_TEXT"}]}),
+                    false,
+                ),
+            ] {
+                let store = std::sync::Mutex::new(ErrorStore::default());
+                let mut on_dispatch = || {};
+                let forwarded = forward_protocol_request(
+                    &reqwest::Client::new(),
+                    &store,
+                    &UpstreamTimeoutConfig::default(),
+                    &entry,
+                    HeaderMap::new(),
+                    protocol,
+                    body,
+                    true,
+                    &mut on_dispatch,
+                )
+                .await
+                .expect("a 400 is an Ok passthrough");
+                assert_eq!(forwarded.response.status, 400);
+                assert_eq!(forwarded.bridged, bridged);
+                let store = store.lock().unwrap();
+                let shapes: Vec<_> = store
+                    .all(0, 100)
+                    .into_iter()
+                    .filter(|report| {
+                        report
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|m| m["classification"] == "bridged_request_shape")
+                    })
+                    .collect();
+                if !bridged {
+                    assert!(shapes.is_empty(), "{shapes:?}");
+                    continue;
+                }
+                assert_eq!(shapes.len(), 1, "{shapes:?}");
+                let line = &shapes[0].message;
+                assert!(line.contains("HTTP 400"), "{line}");
+                // The store redacts on push: the cap must survive it.
+                assert!(line.contains("_tokens(16)"), "{line}");
+                assert!(!line.contains("<redacted>"), "{line}");
+                assert!(line.contains("messages=2"), "system + user: {line}");
+                assert!(line.contains("tools=1"), "{line}");
+                assert!(
+                    line.contains("schema_keywords=[pattern,properties,type]"),
+                    "{line}"
+                );
+                for canary in [
+                    "CANARY_SYSTEM",
+                    "CANARY_TEXT",
+                    "CANARY_TOOL",
+                    "CANARY_DESCRIPTION",
+                    "CANARY_PROPERTY",
+                    "^x$",
+                ] {
+                    assert!(!line.contains(canary), "{canary} leaked: {line}");
+                }
+            }
+        }
+
+        /// review #22929: a call that ends in an Err gets the line too, with
+        /// the shape of the exact bytes its refused send carried. A bridged
+        /// first call answered 404 in the other family flips, the flip is
+        /// refused 404 as well, so the original 404 stands and so does the
+        /// shape of the original send.
+        #[tokio::test]
+        async fn a_reverted_flip_404_keeps_the_original_sends_shape() {
+            use axum::response::IntoResponse;
+            type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+            async fn handler(
+                axum::extract::State(sent): axum::extract::State<Sent>,
+                uri: axum::http::Uri,
+                body: axum::body::Bytes,
+            ) -> axum::response::Response {
+                sent.lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), body.to_vec()));
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    FLIP_ANTHROPIC_NOT_FOUND,
+                )
+                    .into_response()
+            }
+            let sent = Sent::default();
+            let endpoint = spawn(
+                axum::Router::new()
+                    .route("/{*path}", axum::routing::post(handler))
+                    .with_state(sent.clone()),
+            )
+            .await;
+            let entry = ProviderEntry {
+                name: "flip-shape".into(),
+                endpoint,
+                format: ProviderFormat::OpenAI,
+                transport_inferred: true,
+                model: format!("flip-shape-test-{}", uuid::Uuid::new_v4()),
+                ..Default::default()
+            };
+            let store = std::sync::Mutex::new(ErrorStore::default());
+            let result = forward_protocol_request(
+                &reqwest::Client::new(),
+                &store,
+                &UpstreamTimeoutConfig::default(),
+                &entry,
+                HeaderMap::new(),
+                WireProtocol::Messages,
+                json!({
+                    "model": "route",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "CANARY_TEXT"}]
+                }),
+                true,
+                &mut || {},
+            )
+            .await;
+            let failure = match result {
+                Err(BridgeError::Upstream(failure)) => failure,
+                Err(other) => panic!("the original 404 should stand: {other:?}"),
+                Ok(forwarded) => panic!("served {}", forwarded.response.status),
+            };
+            assert_eq!(failure.status, 404);
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "the original send, then the flip");
+            assert!(sent[0].0.ends_with("/chat/completions"), "{}", sent[0].0);
+            let store = store.lock().unwrap();
+            let shapes: Vec<String> = store
+                .all(0, 100)
+                .into_iter()
+                .filter(|report| {
+                    report
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m["classification"] == "bridged_request_shape")
+                })
+                .map(|report| report.message.clone())
+                .collect();
+            assert_eq!(shapes.len(), 1, "{shapes:?}");
+            let line = &shapes[0];
+            let expected = crate::request_shape::describe(&sent[0].1);
+            assert!(line.contains("HTTP 404"), "{line}");
+            assert!(
+                line.ends_with(&format!(": {expected}")),
+                "{line}\nexpected the shape of the bytes sent: {expected}"
+            );
+            assert!(!line.contains("CANARY_TEXT"), "{line}");
+        }
+
+        /// review #22962: a 4xx reached through a followed redirect answered
+        /// another request (a 303 makes the POST a body-less GET), so the line
+        /// says the shape is not provable instead of pairing the 4xx with the
+        /// bytes sent. Forwarding is unchanged: the client still gets the 4xx.
+        /// The direct 400 is the no-redirect control.
+        #[tokio::test]
+        async fn a_4xx_after_a_followed_redirect_has_no_shape() {
+            use axum::response::IntoResponse;
+            async fn see_other() -> axum::response::Response {
+                (
+                    axum::http::StatusCode::SEE_OTHER,
+                    [(axum::http::header::LOCATION, "/refused")],
+                )
+                    .into_response()
+            }
+            async fn refused() -> axum::response::Response {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    r#"{"error":{"message":"The request was rejected"}}"#,
+                )
+                    .into_response()
+            }
+            let redirecting = spawn(
+                axum::Router::new()
+                    .route("/v1/chat/completions", axum::routing::post(see_other))
+                    .route("/refused", axum::routing::get(refused)),
+            )
+            .await;
+            let direct = spawn(
+                axum::Router::new().route("/v1/chat/completions", axum::routing::post(refused)),
+            )
+            .await;
+            for (endpoint, redirected) in [(redirecting, true), (direct, false)] {
+                let store = std::sync::Mutex::new(ErrorStore::default());
+                let forwarded = forward_protocol_request(
+                    &reqwest::Client::new(),
+                    &store,
+                    &UpstreamTimeoutConfig::default(),
+                    &entry_with(endpoint, false),
+                    HeaderMap::new(),
+                    WireProtocol::Messages,
+                    json!({
+                        "model": "m",
+                        "max_tokens": 16,
+                        "messages": [{"role": "user", "content": "CANARY_TEXT"}]
+                    }),
+                    true,
+                    &mut || {},
+                )
+                .await
+                .expect("a 400 is an Ok passthrough");
+                assert_eq!(forwarded.response.status, 400, "redirected={redirected}");
+                assert!(forwarded.bridged);
+                let store = store.lock().unwrap();
+                let shapes: Vec<String> = store
+                    .all(0, 100)
+                    .into_iter()
+                    .filter(|report| {
+                        report
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|m| m["classification"] == "bridged_request_shape")
+                    })
+                    .map(|report| report.message.clone())
+                    .collect();
+                assert_eq!(shapes.len(), 1, "{shapes:?}");
+                let line = &shapes[0];
+                assert!(line.contains("HTTP 400"), "{line}");
+                if redirected {
+                    assert!(
+                        line.ends_with(&format!(": {}", crate::request_shape::AFTER_REDIRECT)),
+                        "{line}"
+                    );
+                    assert!(!line.contains("messages="), "{line}");
+                } else {
+                    assert!(line.contains("messages=1"), "{line}");
+                    assert!(
+                        !line.contains(crate::request_shape::AFTER_REDIRECT),
+                        "{line}"
+                    );
+                }
+                assert!(!line.contains("CANARY_TEXT"), "{line}");
+            }
+        }
+
         #[tokio::test]
         async fn generic_400_does_not_retry() {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -7275,9 +9348,9 @@ mod tests {
         }
     }
 
-    /// I042.4: an upstream 400 on an effort the catalog shaped gets one retry
-    /// without it, and the mapping is not used again until the next import, so
-    /// the next request sends the client's own value.
+    /// I042.4 (Reviewer condition f): an upstream 400 on an effort the catalog
+    /// shaped gets one retry without it, and the mapping is not used again
+    /// until the next import, so the next request sends the client's own value.
     #[tokio::test]
     async fn rejected_catalog_effort_retries_once_and_is_not_mapped_again() {
         use crate::thinking_profiles::tests::{TEST_CATALOG_IMPORT, catalog_with};
@@ -7400,11 +9473,12 @@ mod tests {
     }
 }
 
-/// `fit_output_to_context`: the output-cap fit to a binding's context window,
-/// pinned against the agreed formula.
+/// `fit_output_to_context` (Worker/Routing #6081): the output-cap fit to a
+/// binding's context window, pinned against the agreed formula.
 #[cfg(test)]
 mod context_fit_tests {
     use super::*;
+    use mw_core::observability::{CONTEXT_FIT_ESTIMATOR, CONTEXT_FIT_REASON, ContextFit};
     use mw_core::types::ContextWindowSource;
 
     /// The agreement's formula, written here independently of the
@@ -7431,6 +9505,7 @@ mod context_fit_tests {
             priority: 1,
             model: "fit-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -7443,6 +9518,8 @@ mod context_fit_tests {
             context_window: window,
             context_window_source: source,
             transport_inferred: false,
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -7457,16 +9534,18 @@ mod context_fit_tests {
         body
     }
 
-    fn fit(body: &mut Value, entry: &ProviderEntry, stated: Option<u64>) -> Option<u64> {
-        if stated.is_some() {
+    fn fit(body: &mut Value, entry: &ProviderEntry, stated: Option<u64>) -> Option<ContextFit> {
+        let clamped = stated.and_then(|_| {
             clamp_output_tokens(body, entry.output_limit);
-        }
+            stated_output_cap(body)
+        });
         fit_output_to_context(
             body,
             OutputFitInputs {
                 protocol: WireProtocol::ChatCompletions,
                 entry,
                 stated_cap: stated,
+                clamped_cap: clamped,
             },
         )
     }
@@ -7477,7 +9556,7 @@ mod context_fit_tests {
 
     /// A binding sized so the fit sees exactly `available` tokens of room left
     /// for `body`, then the fit itself.
-    fn fit_with_room(body: &mut Value, stated: u64, available: u64) -> Option<u64> {
+    fn fit_with_room(body: &mut Value, stated: u64, available: u64) -> Option<ContextFit> {
         let estimate = spec_estimate(body);
         let entry = binding(
             Some(estimate + spec_margin(estimate) + available),
@@ -7505,8 +9584,20 @@ mod context_fit_tests {
         let window = estimate + margin + 40_000;
         let entry = binding(Some(window), Some(ContextWindowSource::Configured));
         let record = fit(&mut over, &entry, Some(384_000)).expect("the cap is lowered");
-        assert_eq!(record, 40_000);
-        assert_eq!(record, 384_000.min(window - estimate - margin));
+        assert_eq!(record.forwarded_cap, 40_000);
+        assert_eq!(
+            record.forwarded_cap,
+            384_000.min(window - estimate - margin)
+        );
+        assert_eq!(record.estimate, estimate, "the estimate is the spec's");
+        assert_eq!(record.margin, margin);
+        assert_eq!(record.stated_cap, 384_000);
+        assert_eq!(record.clamped_cap, 384_000);
+        assert_eq!(record.window, window);
+        assert_eq!(record.window_source, ContextWindowSource::Configured);
+        assert_eq!(record.binding, "fit-binding");
+        assert_eq!(record.estimator, CONTEXT_FIT_ESTIMATOR);
+        assert_eq!(record.reason, CONTEXT_FIT_REASON);
         assert_eq!(cap_of(&over), Some(40_000), "exactly one cap field changed");
     }
 
@@ -7575,14 +9666,14 @@ mod context_fit_tests {
         let window = estimate + spec_margin(estimate) + 5_000;
         let entry = binding(Some(window), Some(ContextWindowSource::Configured));
         let record = fit(&mut huge, &entry, Some(u64::MAX)).expect("5,000 is the room");
-        assert_eq!(record, 5_000);
+        assert_eq!(record.forwarded_cap, 5_000);
         assert_eq!(cap_of(&huge), Some(5_000));
     }
 
-    /// When the forwarded body carries reasoning the room must reach
-    /// `max(4,096, stated / 4)` before the cap is fitted, because the hidden
-    /// thinking is paid out of the same cap; without reasoning the 1,024 floor
-    /// still decides.
+    /// reviewer's reasoning floor (Worker/Routing #6510): when the forwarded body
+    /// carries reasoning the room must reach `max(4,096, stated / 4)` before the
+    /// cap is fitted, because the hidden thinking is paid out of the same cap;
+    /// without reasoning the 1,024 floor still decides.
     #[test]
     fn a_reasoning_body_needs_more_room_before_its_cap_is_fitted() {
         // 1. Every spelling the forwarded body can carry counts as reasoning.
@@ -7609,7 +9700,7 @@ mod context_fit_tests {
             let mut plain = chat_body(3_000, Some(8_192));
             let record =
                 fit_with_room(&mut plain, 8_192, 2_048).expect("without reasoning 2,048 is enough");
-            assert_eq!(record, 2_048);
+            assert_eq!(record.forwarded_cap, 2_048);
             assert_eq!(cap_of(&plain), Some(2_048));
         }
 
@@ -7618,7 +9709,7 @@ mod context_fit_tests {
         body["reasoning_effort"] = json!("high");
         let record = fit_with_room(&mut body, 8_192, MIN_FIT_AVAILABLE_REASONING)
             .expect("4,096 is the reasoning floor");
-        assert_eq!(record, MIN_FIT_AVAILABLE_REASONING);
+        assert_eq!(record.forwarded_cap, MIN_FIT_AVAILABLE_REASONING);
         assert_eq!(cap_of(&body), Some(MIN_FIT_AVAILABLE_REASONING));
 
         // 4. One token less does not.
@@ -7642,7 +9733,7 @@ mod context_fit_tests {
         );
         assert_eq!(cap_of(&body), Some(200_000));
         let record = fit_with_room(&mut body, 200_000, 50_000).expect("stated / 4 is the floor");
-        assert_eq!(record, 50_000);
+        assert_eq!(record.forwarded_cap, 50_000);
         assert_eq!(cap_of(&body), Some(50_000));
 
         // 6. The constant still wins for a small cap: `8,000 / 4` is under
@@ -7651,7 +9742,7 @@ mod context_fit_tests {
         body["reasoning_effort"] = json!("high");
         assert_eq!(fit_with_room(&mut body, 8_000, 4_095), None);
         let record = fit_with_room(&mut body, 8_000, 4_096).expect("the constant floor");
-        assert_eq!(record, 4_096);
+        assert_eq!(record.forwarded_cap, 4_096);
     }
 
     /// Pin 4: no stated cap, an unknown window source, a media part and a
@@ -7777,7 +9868,9 @@ mod context_fit_tests {
             let mut converted = body.clone();
             let entry = binding(Some(window), Some(ContextWindowSource::Configured));
             let record = fit(&mut converted, &entry, Some(384_000)).expect("4,096 is the room");
-            assert_eq!(record, 4_096);
+            assert_eq!(record.estimate, expected);
+            assert_eq!(record.margin, margin);
+            assert_eq!(record.forwarded_cap, 4_096);
             assert_eq!(cap_of(&converted), Some(4_096));
         }
     }
@@ -7789,30 +9882,27 @@ mod context_fit_tests {
     fn the_generic_path_forwards_no_thinking_budget_from_a_messages_client() {
         let window = 1_048_576;
         let entry = binding(Some(window), Some(ContextWindowSource::Configured));
-        let request = json!({
-            "model": "fit-model",
-            "max_tokens": 384_000,
-            "thinking": {"type": "enabled", "budget_tokens": 380_000},
-            "messages": [{"role": "user", "content": "a".repeat(2_400_000)}]
-        });
-        let converted = convert_request(
+        let prepared = prepare_request(
             WireProtocol::Messages,
-            WireProtocol::ChatCompletions,
-            request.clone(),
+            &entry,
+            json!({
+                "model": "fit-model",
+                "max_tokens": 384_000,
+                "thinking": {"type": "enabled", "budget_tokens": 380_000},
+                "messages": [{"role": "user", "content": "a".repeat(2_400_000)}]
+            }),
         )
-        .expect("generic converter");
-        let estimate = spec_estimate(&converted);
-        let expected = 384_000u64.min(window - estimate - spec_margin(estimate));
-        let prepared = prepare_request(WireProtocol::Messages, &entry, request)
-            .expect("a Messages client bridges to the Chat family");
+        .expect("a Messages client bridges to the Chat family");
+        let record = prepared.context_fit.expect("the cap is fitted");
         assert_eq!(prepared.protocol, WireProtocol::ChatCompletions);
         assert!(
             prepared.body.get("thinking").is_none(),
             "the generic path carries no thinking budget: {}",
             prepared.body
         );
-        assert_eq!(cap_of(&prepared.body), Some(expected));
-        assert!(expected < 384_000);
+        assert_eq!(cap_of(&prepared.body), Some(record.forwarded_cap));
+        assert_eq!(record.stated_cap, 384_000);
+        assert!(record.forwarded_cap < 384_000);
     }
 
     /// Pin 6b: where a budget is emitted from the reply allowance, it is sized
@@ -7837,17 +9927,16 @@ mod context_fit_tests {
             }),
         )
         .expect("prepared");
-        let record = cap_of(&prepared.body).expect("a cap is forwarded");
-        assert!(record < 384_000);
+        let record = prepared.context_fit.expect("the cap is fitted");
         let budget = prepared
             .body
             .pointer("/thinking/budget_tokens")
             .and_then(Value::as_u64)
             .expect("a budget-ratio wire emits a budget");
         assert!(
-            budget < record,
+            budget < record.forwarded_cap,
             "budget {budget} must stay below the fitted cap {}",
-            record
+            record.forwarded_cap
         );
         assert!(
             budget < 384_000,
@@ -7874,15 +9963,17 @@ mod context_fit_tests {
         });
         let prepared = prepare_request(WireProtocol::Messages, &anthropic, request.clone())
             .expect("native Messages");
-        assert_eq!(prepared.protocol, WireProtocol::Messages);
-        assert_eq!(cap_of(&prepared.body), Some(384_000));
+        assert!(
+            prepared.context_fit.is_none(),
+            "a native binding is untouched"
+        );
         assert_eq!(prepared.body, request, "byte-identical to today's");
     }
 
-    /// A client's own numeric reasoning budget is paid out of the same output
-    /// cap, so the fit also needs more room than the budget. Room exactly at
-    /// the budget is not enough; one token more fits, and the budget itself is
-    /// never rewritten.
+    /// Round 5 / review #6678: a client's own numeric reasoning budget is paid out
+    /// of the same output cap, so the fit also needs more room than the budget.
+    /// Room exactly at the budget is not enough; one token more fits, and the
+    /// budget itself is never rewritten.
     #[test]
     fn a_stated_reasoning_budget_needs_more_room_than_itself() {
         let budget = 24_000;
@@ -7906,7 +9997,7 @@ mod context_fit_tests {
             let mut fitted = untouched.clone();
             let record = fit_with_room(&mut fitted, 32_000, budget + 1)
                 .unwrap_or_else(|| panic!("{field}: room above the budget is fitted"));
-            assert_eq!(record, budget + 1, "{field}");
+            assert_eq!(record.forwarded_cap, budget + 1, "{field}");
             assert_eq!(cap_of(&fitted), Some(budget + 1), "{field}");
             assert_eq!(
                 fitted[field], untouched[field],
@@ -7915,11 +10006,11 @@ mod context_fit_tests {
         }
     }
 
-    /// Stated cap 32,000, budget 24,000 and 10,000 of room — the round-4 floor
-    /// (8,000) would fit the cap to 10,000 below the budget, so the request
-    /// must be forwarded untouched.
+    /// reviewer's own example (Worker/context-fit r5): stated cap 32,000, budget
+    /// 24,000 and 10,000 of room — the round-4 floor (8,000) would fit the cap
+    /// to 10,000 below the budget, so the request must be forwarded untouched.
     #[test]
-    fn keels_example_is_untouched() {
+    fn literal_example_is_untouched() {
         let mut body = chat_body(300_000, Some(32_000));
         body["reasoning"] = json!({"max_tokens": 24_000});
         let untouched = body.clone();
@@ -7935,7 +10026,7 @@ mod context_fit_tests {
         at_floor["reasoning"] = json!({"effort": "high"});
         let record = fit_with_room(&mut at_floor, 32_000, 8_000)
             .expect("the round-4 floor still admits a fit");
-        assert_eq!(record, 8_000);
+        assert_eq!(record.forwarded_cap, 8_000);
 
         let mut below = chat_body(300_000, Some(32_000));
         below["reasoning"] = json!({"effort": "high"});
@@ -7944,8 +10035,9 @@ mod context_fit_tests {
         assert_eq!(below, untouched);
     }
 
-    /// A non-integer budget is not a budget: it adds no room requirement, and
-    /// the round-4 floor still applies because the marker is present.
+    /// A non-integer budget is not a budget (review #6678): it adds no room
+    /// requirement, and the round-4 floor still applies because the marker is
+    /// present.
     #[test]
     fn a_non_integer_reasoning_budget_is_ignored() {
         for marker in [json!("24000"), json!(-1), json!(24_000.5), Value::Null] {
@@ -7953,7 +10045,7 @@ mod context_fit_tests {
             body["thinking"] = json!({"type": "enabled", "budget_tokens": marker});
             let record = fit_with_room(&mut body, 32_000, 8_000)
                 .unwrap_or_else(|| panic!("{marker}: the round-4 floor still applies"));
-            assert_eq!(record, 8_000, "{marker}");
+            assert_eq!(record.forwarded_cap, 8_000, "{marker}");
             assert_eq!(
                 body["thinking"]["budget_tokens"], marker,
                 "{marker}: the client's value is left as it is"
@@ -8298,5 +10390,131 @@ mod responses_input_history_tests {
             json!({"input": "*** Begin Patch"})
         );
         assert_eq!(messages[4]["content"][0]["tool_use_id"], "call_ct");
+    }
+
+    #[test]
+    fn seeded_property_chat_to_messages_alternates_and_preserves_usage_details() {
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x018_0015_B91D);
+        let cases: usize = std::env::var("MW_SWEEP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(150);
+        let mut s = seed;
+        let mut next_u64 = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for case in 0..cases {
+            let msg_count = ((next_u64() % 8) + 1) as usize;
+            let mut chat_messages = Vec::new();
+            chat_messages.push(json!({"role": "system", "content": "be helpful"}));
+            for mi in 0..msg_count {
+                match next_u64() % 4 {
+                    0 => chat_messages.push(json!({
+                        "role": "user",
+                        "content": format!("u-{case}-{mi}")
+                    })),
+                    1 => chat_messages.push(json!({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": ""},
+                            {"type": "text", "text": format!("nonempty-{case}-{mi}")},
+                            {"type": "text", "text": "   "}
+                        ]
+                    })),
+                    2 => chat_messages.push(json!({
+                        "role": "assistant",
+                        "content": format!("a-{case}-{mi}")
+                    })),
+                    _ => chat_messages.push(json!({
+                        "role": "user",
+                        "content": ""
+                    })),
+                }
+            }
+            chat_messages.push(json!({"role": "user", "content": "final-user-turn"}));
+
+            let translated = convert_request(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Messages,
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "messages": chat_messages,
+                    "max_tokens": 128
+                }),
+            )
+            .expect("chat_to_messages conversion succeeds");
+
+            let msgs = translated["messages"]
+                .as_array()
+                .expect("Anthropic messages array");
+            assert!(
+                !msgs.is_empty(),
+                "seed={seed:#x} case={case}: messages must not be empty"
+            );
+            for window in msgs.windows(2) {
+                if window[0]["role"] == "user" && window[1]["role"] == "user" {
+                    panic!(
+                        "seed={seed:#x} case={case}: adjacent user messages violate Anthropic alternation: {msgs:?}"
+                    );
+                }
+            }
+            for msg in msgs {
+                if let Some(arr) = msg["content"].as_array() {
+                    assert!(
+                        !arr.is_empty(),
+                        "seed={seed:#x} case={case}: content array must not be empty: {msg:?}"
+                    );
+                    for blk in arr {
+                        if blk.get("type").and_then(Value::as_str) == Some("text") {
+                            assert!(
+                                !blk["text"].as_str().unwrap_or("").trim().is_empty(),
+                                "seed={seed:#x} case={case}: empty text block emitted: {blk:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let cached = (next_u64() % 500) + 1;
+            let reasoning = (next_u64() % 300) + 1;
+            let bridged = convert_response(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Responses,
+                json!({
+                    "id": "chatcmpl-usage",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "m",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": cached + 100,
+                        "completion_tokens": reasoning + 50,
+                        "total_tokens": cached + reasoning + 150,
+                        "prompt_tokens_details": {"cached_tokens": cached},
+                        "completion_tokens_details": {"reasoning_tokens": reasoning}
+                    }
+                }),
+                "m",
+            )
+            .expect("response conversion succeeds");
+            assert_eq!(
+                bridged["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
+                Some(cached),
+                "seed={seed:#x} case={case}: cached_tokens lost across bridge"
+            );
+            assert_eq!(
+                bridged["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64(),
+                Some(reasoning),
+                "seed={seed:#x} case={case}: reasoning_tokens lost across bridge"
+            );
+        }
     }
 }

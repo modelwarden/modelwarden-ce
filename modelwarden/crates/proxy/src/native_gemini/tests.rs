@@ -16,6 +16,7 @@ fn entry(endpoint: &str) -> ProviderEntry {
         priority: 1,
         model: "gemini-fixture".into(),
         chatgpt_subscription: false,
+        claude_subscription_endpoint: false,
         account_ref: None,
         time_schedule: None,
         thinking_profile: None,
@@ -24,6 +25,8 @@ fn entry(endpoint: &str) -> ProviderEntry {
         output_limit: None,
         native_thinking_budgets: false,
         thinking_rounding: Default::default(),
+        post_quantum_key_exchange: None,
+        parameter_overrides: None,
     }
 }
 
@@ -153,8 +156,8 @@ fn native_gemini_endpoint_selection_ignores_query_and_preserves_compatibility_ga
 #[test]
 fn native_gemini_model_ids_with_and_without_the_listing_prefix_build_one_url() {
     // Google's model list names models "models/gemini-…"; the dashboard now
-    // saves the bare id, while older entries keep the prefix. Both must reach
-    // the same resource, never models/models/.
+    // saves the bare id, while older entries keep the prefix (owner, Worker/
+    // Providers #3441). Both must reach the same resource, never models/models/.
     for endpoint in [
         "https://generativelanguage.googleapis.com/v1beta",
         "http://127.0.0.1:9/v1beta/models/old:generateContent",
@@ -219,9 +222,9 @@ fn native_gemini_rejects_ambiguous_or_incomplete_envelopes_and_retains_provider_
     assert!(output["choices"][0]["message"].get("tool_calls").is_none());
 }
 
-/// Thinking used the whole output budget, and Gemini answered an empty content
-/// object. That is a length finish, not an invalid response; the usage keeps
-/// the billed thinking.
+/// Worker/Gemini-Live #4105: thinking used the whole output budget, and Gemini
+/// answered an empty content object. That is a length finish, not an invalid
+/// response; the usage keeps the billed thinking.
 #[test]
 fn native_gemini_empty_terminal_content_is_a_length_finish_with_its_usage() {
     let frame = json!({"candidates":[{"content":{},"finishReason":"MAX_TOKENS","index":0}],"usageMetadata":{"promptTokenCount":140,"totalTokenCount":1121,"thoughtsTokenCount":981}});
@@ -253,9 +256,9 @@ fn native_gemini_empty_terminal_content_is_a_length_finish_with_its_usage() {
     }
 }
 
-/// The common live shape once the visible answer gets a few tokens. Text
-/// frames, then an empty terminal frame: the text already sent stays, and the
-/// stream ends with one length finish.
+/// review #4279 (1): the common live shape once the visible answer gets a few
+/// tokens. Text frames, then an empty terminal frame: the text already sent
+/// stays, and the stream ends with one length finish.
 #[test]
 fn native_gemini_text_then_empty_max_tokens_frame_keeps_the_text_and_ends_in_length() {
     let mut normalizer = normalizer::Normalizer::new("fixture");
@@ -286,8 +289,8 @@ fn native_gemini_text_then_empty_max_tokens_frame_keeps_the_text_and_ends_in_len
     assert!(normalizer.terminal);
 }
 
-/// An empty content object does not flatten every finish into length. A known
-/// safety reason keeps its own outcome.
+/// review #4279 (2): an empty content object does not flatten every finish into
+/// length. A known safety reason keeps its own outcome.
 #[test]
 fn native_gemini_empty_content_keeps_each_known_finish_reason() {
     for (reason, expected) in [
@@ -323,10 +326,9 @@ fn native_gemini_empty_content_without_a_known_finish_stays_invalid() {
         // No finish: an empty candidate in the middle of a stream is not an answer.
         (json!({"candidates":[{"content":{},"index":0}]}), true),
         (json!({"candidates":[{"content":{},"index":0}]}), false),
-        // An unknown finish reason, and the native reasons that must never read
-        // as a finished answer: a broken or unexpected tool call stays an error
-        // the client sees, never a silent empty `stop` a harness could take for
-        // "done".
+        // An unknown finish reason, and the native reasons that must never read as a
+        // finished answer (review #4173): a broken or unexpected tool call stays an error
+        // the client sees, never a silent empty `stop` a harness could take for "done".
         (
             json!({"candidates":[{"content":{},"finishReason":"SOMETHING_NEW"}]}),
             false,
@@ -417,8 +419,10 @@ fn refused(key: &str, value: Value) -> CodecError {
     native_from_chat(&body).unwrap_err()
 }
 
-/// Inert defaults only, but `store` alone used to be a 400 on a native Gemini
-/// binding.
+/// Gemini defect 1 (Worker/Gemini-Live, 2026-11-01). Shape of the captured
+/// OpenCode 1.19 Chat bodies (`.internal/evidence/**/*model-requests*.jsonl`):
+/// inert defaults only, but `store` alone used to be a 400 on a native
+/// Gemini binding.
 #[test]
 fn opencode_captured_chat_shape_converts_without_the_refused_defaults() {
     let body = json!({
@@ -453,13 +457,14 @@ fn opencode_captured_chat_shape_converts_without_the_refused_defaults() {
     assert_eq!(keys, ["contents", "generationConfig", "tools"], "{native}");
 }
 
-/// `strict: false` is the OpenAI default and is dropped; `strict: true` asks
-/// for schema enforcement Gemini cannot provide, so it stays refused.
+/// Defect 1 amendment 1 (Coordinator #6654, Ledger #6657): `strict: false` is
+/// the OpenAI default and is dropped; `strict: true` asks for schema
+/// enforcement Gemini cannot provide, so it stays refused.
 ///
-/// Amendment 4: the flag must be a real boolean. Absent, null and `false` are
-/// the no-op shapes and leave the declaration without a `strict` key; every
-/// other value (`true`, `"true"`, `1`, `{}`) is refused rather than silently
-/// dropped, because a malformed request may have meant strict.
+/// Amendment 4 (review #6837): the flag must be a real boolean. Absent, null and
+/// `false` are the no-op shapes and leave the declaration without a `strict`
+/// key; every other value (`true`, `"true"`, `1`, `{}`) is refused rather than
+/// silently dropped, because a malformed request may have meant strict.
 #[test]
 fn strict_false_null_and_absent_are_dropped_and_anything_else_is_refused() {
     let strict = |value: Value| {
@@ -500,8 +505,8 @@ fn strict_false_null_and_absent_are_dropped_and_anything_else_is_refused() {
     }
 }
 
-/// Both sides of every value-conditional entry. These are the no-op values, so
-/// the native body keeps none of them.
+/// Defect 1 amendment 1: both sides of every value-conditional entry. These are
+/// the no-op values, so the native body keeps none of them.
 #[test]
 fn every_noop_value_is_dropped_on_native_gemini() {
     for (key, value) in [
@@ -559,8 +564,8 @@ fn every_non_noop_value_stays_refused() {
     }
 }
 
-/// The two OpenAI spellings of the output cap are one control, so the smaller
-/// wins instead of refusing.
+/// Ledger's rule (Worker/Gemini-Live, 2026-11-01): the two OpenAI spellings of
+/// the output cap are one control, so the smaller wins instead of refusing.
 #[test]
 fn both_output_caps_keep_the_smaller_one() {
     for (max_tokens, max_completion_tokens, expected) in [
@@ -582,8 +587,9 @@ fn both_output_caps_keep_the_smaller_one() {
     assert_eq!(native_from_chat(&body), Err(CodecError::ConflictingControl));
 }
 
-/// The six mappings the adapter already had must be unchanged — `n: 1`, `seed`,
-/// `response_format`, `stream_options.include_usage` and the two penalties.
+/// Defect 1 amendment 1 (5): the six mappings the adapter already had must be
+/// unchanged — `n: 1`, `seed`, `response_format`,
+/// `stream_options.include_usage` and the two penalties.
 #[test]
 fn the_six_existing_gemini_mappings_are_unchanged() {
     let body = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
@@ -614,8 +620,8 @@ fn the_six_existing_gemini_mappings_are_unchanged() {
     assert_eq!(refused("n", json!(2)), CodecError::UnsupportedParameter);
 }
 
-/// Each asks for something Gemini cannot do, so dropping it would silently
-/// change the request (one test per field).
+/// Defect 1 keeps these refused: each asks for something Gemini cannot do, so
+/// dropping it would silently change the request (one test per field).
 #[test]
 fn web_search_options_stay_refused_for_any_value() {
     for value in [json!({}), json!({"search_context_size":"high"})] {
@@ -699,9 +705,9 @@ fn an_unsupported_response_format_stays_refused() {
     );
 }
 
-/// `json_schema` + `strict: true` is a contract Gemini's `responseJsonSchema`
-/// cannot keep, so it is refused; `strict: false` (and an absent flag) keeps
-/// today's mapping, and `name` is still dropped.
+/// B3: `json_schema` + `strict: true` is a contract Gemini's
+/// `responseJsonSchema` cannot keep, so it is refused; `strict: false` (and an
+/// absent flag) keeps today's mapping, and `name` is still dropped.
 #[test]
 fn response_format_strict_true_is_refused_and_false_maps_as_before() {
     assert_eq!(
@@ -735,8 +741,8 @@ fn response_format_strict_true_is_refused_and_false_maps_as_before() {
     }
 }
 
-/// A `text` block carrying `format` is a schema contract with no Gemini form,
-/// so it stays refused. Only the bare verbosity block is inert.
+/// Defect 1: a `text` block carrying `format` is a schema contract with no
+/// Gemini form, so it stays refused. Only the bare verbosity block is inert.
 #[test]
 fn text_keeps_its_format_refused_and_drops_the_verbosity_block() {
     assert_eq!(

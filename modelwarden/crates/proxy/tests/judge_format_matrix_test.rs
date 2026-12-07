@@ -253,7 +253,7 @@ async fn judge_format_matrix_baseline() {
         let (endpoint, seen) = spawn_upstream(upstream).await;
         let config = matrix_config(&format!("{endpoint}{suffix}"), slot_format);
         let mut pipeline =
-            SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+            SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
         let evaluation = pipeline
             .evaluate_with_context(
                 "00000000-0000-0000-0000-0000000matrix",
@@ -357,7 +357,7 @@ fn chain_config(slots: &[(&str, &str)]) -> ModelWardenConfig {
 
 async fn evaluate(config: &ModelWardenConfig, session: &str) -> mw_core::types::Evaluation {
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
     pipeline
         .evaluate_with_context(
             "00000000-0000-0000-0000-0000000matrix",

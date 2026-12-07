@@ -2,8 +2,8 @@
 //! came from. The identity is a display copy of what the client reported:
 //! `cwd`, `session_id` and the `client` label it always sent, plus the
 //! subagent and host fields when present. Malformed display-only fields drop
-//! only themselves. The identity never reaches the judge or leaks from one
-//! request pipeline to the next.
+//! only themselves, the identity never reaches the judge or the licence
+//! heartbeat, and it never leaks from one request pipeline to the next.
 //!
 //! Every fixture proposes harmless `echo` commands only; nothing is executed.
 
@@ -16,6 +16,7 @@ use axum::{
     http::{Request, header},
     routing::post,
 };
+use mw_core::approvals::{OperatorDecision, PendingApprovalView, PendingState};
 use mw_core::client_identity::{
     AdjustmentKind, ClientIdentity, CwdSource, IdentityField, IdentitySource, PATH_CAP_BYTES,
     TRUNCATION_MARKER, terminal_view,
@@ -73,6 +74,7 @@ async fn fixture(judged: bool, configure: impl FnOnce(&mut ModelWardenConfig)) -
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = true;
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
@@ -90,15 +92,7 @@ async fn fixture(judged: bool, configure: impl FnOnce(&mut ModelWardenConfig)) -
     let path = directory.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let state = crate::server::config_write_state(Arc::new(RwLock::new(config.clone())), path);
-    install_for_test(
-        &state,
-        &config,
-        TemplateParts {
-            judge_concurrency: Some(state.judge_concurrency.clone()),
-            ..TemplateParts::test_stores(&state)
-        },
-    )
-    .await;
+    install_for_test(&state, &config, TemplateParts::test_stores(&state)).await;
     let router = Router::new()
         .route(TOOL_CALL, post(handle_hook_tool_call))
         .route(TOOL_OUTCOME, post(handle_hook_tool_outcome))
@@ -110,6 +104,20 @@ async fn fixture(judged: bool, configure: impl FnOnce(&mut ModelWardenConfig)) -
         judge,
         _directory: directory,
     }
+}
+
+/// Asks are real asks (approval flow licensed, hold mode); Codex asks wait
+/// in the approvals registry.
+async fn hold_fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fx {
+    let fx = fixture(false, |config| {
+        configure(config);
+        // Holding needs approval admission (§10.7.1): an activated
+        // Professional licence with the approval flow.
+    })
+    .await;
+    fx.state.config.write().await.approvals.mode = ApprovalsMode::Hold;
+    *fx.state.approvals_entitled.write().await = true;
+    fx
 }
 
 /// A unique session id whose label ends in `suffix` (the last eight).
@@ -160,10 +168,7 @@ async fn send(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, crate::hook_gateway::test_body(&bytes))
 }
 
 fn spawn_post(fx: &Fx, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
@@ -229,6 +234,9 @@ fn identity_of(row: &AuditEvent) -> &ClientIdentity {
 fn expected(client: &str, cwd: &str) -> ClientIdentity {
     let mut identity = ClientIdentity::new(client, IdentitySource::Hook);
     identity.set_cwd(cwd, CwdSource::Reported);
+    // Every hook row names the client OS its lists were chosen for (owner
+    // #20126); these bodies send none, so it is the host's, by default.
+    identity.set_client_os(mw_core::config::ClientOsReport::host_default());
     identity
 }
 
@@ -239,6 +247,27 @@ fn view(row: &AuditEvent) -> mw_core::client_identity::TerminalView {
         &row.provider,
         &row.wire_format,
     )
+}
+
+async fn wait_for_pending(fx: &Fx, session: &str) -> PendingApprovalView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(view) = fx
+            .state
+            .approvals_runtime
+            .registry
+            .pending_list()
+            .into_iter()
+            .find(|view| view.session_id == session)
+        {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no pending approval appeared for {session}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]
@@ -284,8 +313,6 @@ async fn two_claude_code_sessions_get_distinct_terminal_identities() {
 #[tokio::test]
 async fn two_hook_requests_from_one_template_get_independent_identities() {
     let mut fx = fixture(true, |_| {}).await;
-    let slots = fx.state.judge_concurrency.max_permits().await;
-    assert_eq!(slots, 1, "this control requires the fixed Free Judge slot");
     let generation = fx.state.pipeline_templates.generation();
     let alpha = session("aaaaaaaa");
     let beta = session("bbbbbbbb");
@@ -294,24 +321,19 @@ async fn two_hook_requests_from_one_template_get_independent_identities() {
     with_fields["agent_type"] = json!("Explore");
     with_fields["host"] = json!("build-box-a");
     let a = spawn_post(&fx, with_fields);
-    // Alpha is actually inside the gated judge before Beta's independent
-    // hard-Deny pipeline starts; only the judged request needs a Free slot.
-    fx.judge.as_mut().unwrap().arrival().await;
     let b = spawn_post(
         &fx,
-        claude(&beta, "toolu_u04_tpl_b", &format!("echo {DENY} b"), BETA),
+        claude(&beta, "toolu_u04_tpl_b", &format!("echo {FLAG} b"), BETA),
     );
-    let beta_answer = finished(b).await;
-    assert_eq!(beta_answer["decision"], "deny", "{beta_answer}");
-    assert!(
-        !a.is_finished(),
-        "Alpha still overlaps Beta's completed pipeline"
-    );
+    // Both calls are inside their request pipelines at once, held by the
+    // judge, before either finishes.
     let judge = fx.judge.as_mut().unwrap();
-    assert_eq!(judge.in_flight(), slots);
-    assert_eq!(judge.high_water(), slots);
-    judge.release(usize::try_from(slots).unwrap());
+    judge.arrival().await;
+    judge.arrival().await;
+    assert_eq!(judge.in_flight(), 2);
+    judge.release(2);
     assert_eq!(finished(a).await, json!({"decision": "none"}));
+    assert_eq!(finished(b).await, json!({"decision": "none"}));
 
     let mut alpha_expected = expected("claude-code", ALPHA);
     alpha_expected.set_agent_id("agent-u04-a");
@@ -338,7 +360,6 @@ async fn two_hook_requests_from_one_template_get_independent_identities() {
     .await;
     assert_eq!(body, json!({"decision": "none"}));
     judge.arrival().await;
-    assert_eq!(judge.high_water(), slots);
     assert_eq!(
         identity_of(&hook_row(&fx.state, "toolu_u04_tpl_c")),
         &expected("claude-code", GAMMA)
@@ -472,31 +493,68 @@ async fn codex_row_carries_session_cwd() {
     }
 }
 
-/// A Free ask keeps its call identity when the stateless client outcome is
-/// ignored, whether audit storage kept the original row or not.
+/// A held Codex ask keeps the identity on the pending entry and on every
+/// lifecycle row (the evaluation, pending and decision rows).
+#[tokio::test]
+async fn codex_held_approval_rows_carry_identity() {
+    let fx = hold_fixture(|_| {}).await;
+    let gamma = session("cccccccc");
+    let mut body = codex(
+        &gamma,
+        "Bash",
+        json!({"command": format!("echo {FLAG}")}),
+        "call_u04_hold",
+    );
+    body["host"] = json!("laptop-b");
+    let hook = spawn_post(&fx, body);
+    let pending = wait_for_pending(&fx, &gamma).await;
+    assert_eq!(pending.state, PendingState::Held);
+    let mut gamma_expected = expected("codex", GAMMA);
+    gamma_expected.set_host("laptop-b");
+    assert_eq!(
+        pending.audit_context.client_identity.as_deref(),
+        Some(&gamma_expected)
+    );
+    fx.state
+        .approvals_runtime
+        .registry
+        .operator_decide(&pending.token, OperatorDecision::Approve);
+    assert_eq!(finished(hook).await["decision"], "none");
+
+    let session_rows: Vec<_> = fx
+        .state
+        .audit_store
+        .events()
+        .into_iter()
+        .filter(|row| row.session_id == gamma)
+        .collect();
+    for action in ["Ask", "approval_pending", "approval_approved"] {
+        let row = session_rows
+            .iter()
+            .find(|row| row.final_action == action)
+            .unwrap_or_else(|| panic!("no {action} row in {session_rows:?}"));
+        assert_eq!(identity_of(row), &gamma_expected, "{action}");
+    }
+}
+
+/// The client-reported outcome of an ask copies the ask's identity, whether
+/// audit storage kept the ask's row or the ledger's fallback base is used.
 #[tokio::test]
 async fn ask_outcome_row_inherits_identity() {
     for stored in [true, false] {
-        let fx = fixture(false, |config| config.audit.enabled = stored).await;
+        let fx = hold_fixture(|config| config.audit.enabled = stored).await;
         let alpha = session("aaaaaaaa");
         let mut body = claude(&alpha, "toolu_u04_ask", &format!("echo {FLAG}"), ALPHA);
         body["agent_type"] = json!("plugin:Explore");
         let (_, answer) = send(&fx.router, TOOL_CALL, body).await;
-        assert_eq!(answer["decision"], "deny", "{answer}");
-        assert_eq!(answer["reason"], ASK_FOLDED_REASON, "{answer}");
+        assert_eq!(answer["decision"], "ask", "{answer}");
         let mut alpha_expected = expected("claude-code", ALPHA);
         alpha_expected.set_agent_type("plugin:Explore");
         let ask_rows = rows(&fx.state, "toolu_u04_ask");
         assert_eq!(ask_rows.len(), usize::from(stored), "{ask_rows:?}");
         if stored {
             assert_eq!(identity_of(&ask_rows[0]), &alpha_expected);
-            assert_eq!(ask_rows[0].final_action, "Ask");
-            assert_eq!(
-                ask_rows[0].enforced_outcome,
-                Some(mw_core::types::EnforcedOutcome::BlockedApprovalsOff)
-            );
         }
-        let before = serde_json::to_value(&ask_rows).unwrap();
 
         let (status, recorded) = send(
             &fx.router,
@@ -507,13 +565,14 @@ async fn ask_outcome_row_inherits_identity() {
         .await;
         assert_eq!(
             (status, recorded),
-            (StatusCode::OK, json!({"recorded": false}))
+            (StatusCode::OK, json!({"recorded": true}))
         );
-        assert_eq!(
-            serde_json::to_value(rows(&fx.state, "toolu_u04_ask")).unwrap(),
-            before,
-            "a stateless outcome neither adds an audit row nor changes the call's identity; stored={stored}"
-        );
+        let outcome = rows(&fx.state, "toolu_u04_ask")
+            .into_iter()
+            .find(|row| row.final_action == "approval_approved")
+            .expect("the outcome row");
+        assert_eq!(outcome.decision_source, "client_prompt:claude-code");
+        assert_eq!(identity_of(&outcome), &alpha_expected, "stored={stored}");
     }
 }
 
@@ -666,15 +725,16 @@ async fn reported_host_is_kept_and_missing_host_stays_absent_even_over_loopback(
     with_host["host"] = json!("build-box-a");
     let without_host = claude(&beta, "toolu_u04_nohost", "echo mw-u04", BETA);
     for body in [with_host, without_host] {
-        let answer: Value = client
+        let answer = client
             .post(format!("http://{address}{TOOL_CALL}"))
             .json(&body)
             .send()
             .await
             .unwrap()
-            .json()
+            .bytes()
             .await
             .unwrap();
+        let answer = crate::hook_gateway::test_body(&answer);
         assert_eq!(answer, json!({"decision": "none"}));
     }
     server.abort();

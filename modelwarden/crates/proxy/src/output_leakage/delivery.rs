@@ -67,7 +67,7 @@ impl DeliveryJob {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .active_stage = DeliveryStage::Audit;
-            let _ = crate::audit_runtime::record_with_error_sink(
+            let _ = crate::audit_runtime::record_with_shared_error_sink(
                 &self.config,
                 &event,
                 Some(errors),

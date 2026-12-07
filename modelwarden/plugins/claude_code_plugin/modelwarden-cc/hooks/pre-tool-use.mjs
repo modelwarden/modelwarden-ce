@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Claude Code plugin: PreToolUse hook.
 //
+//
 // Sends the tool call Claude Code is about to run to the local ModelWarden
 // proxy (POST /v1/hooks/tool-call) and returns ModelWarden's verdict as Claude
 // Code's native permission result. Claude Code's own model traffic is never
@@ -30,24 +31,27 @@
 //    call is retried. Any other 401 applies the fail policy.
 // 7. With send_context on (the default), the recent user/assistant messages
 //    of the session transcript go with the call as judge context, the user's
-//    newest words and a subagent's task whole; the proxy's judge budget
-//    decides what the judge reads. Tool results and the transcript path itself
-//    are never sent; an unreadable transcript just sends no context.
+//    newest words and a subagent's task whole (owner #20231); the proxy's
+//    judge budget decides what the judge reads. Tool results and the
+//    transcript path itself are never sent; an unreadable transcript just
+//    sends no context.
 // 8. An optional `details` object on the verdict (rule, Judge action/risk and
 //    reasoning, audit link) enriches the dialog text; without it the dialog
 //    shows `reason` as before. The decision itself never depends on details.
-// 9. Free denies calls needing a person and preserves the host permission checks.
+// 9. Before printing `ask`, the hook writes the call's ask marker (written,
+//    synced and closed first), so the PermissionRequest hook can list the
+//    same call on the ModelWarden approvals CLI (mw-proxy approvals). If the marker cannot be
+//    written the call is denied, even with fail_open. Any other verdict
+//    clears unclaimed markers of the same call.
 // 10. With send_host_identity on (the default), the call also carries this
 //    machine's host name as the OS reports it (`host`) and Claude Code's
 //    project root from CLAUDE_PROJECT_DIR (`project_dir`, only when set), so
-//    audit logs can tell terminals and machines apart. Both are display only,
-//    never verdict inputs. CLAUDE_PROJECT_DIR is the only environment value
-//    read for the payload; a missing or empty value is left out. Off sends
-//    neither; `cwd`, `agent_id` and `agent_type` are sent either way.
-// 11. A `license_warning` the proxy marks due and a verdict `notice` reach the
-//    user as top-level `systemMessage`: one unchanged warning at most hourly
-//    per machine, from state in the plugin's data directory. Neither changes
-//    the decision.
+//    audit logs can tell terminals and machines apart. Both are display
+//    only, never verdict inputs. CLAUDE_PROJECT_DIR is the only environment
+//    value read for the payload; a missing or empty value is left out. Off
+//    sends neither; `cwd`, `agent_id` and `agent_type` are sent either way.
+// 11. A verdict `notice` reaches the user as top-level `systemMessage` and
+//    never changes the decision.
 // 12. Offline while ModelWarden is down (off by default): only when the
 //    request failed because the proxy was unreachable (refused, or a timeout
 //    before the socket connected) does the fail-closed path consult this
@@ -64,30 +68,74 @@ import {
   CONTEXT_RECORDS_MARK,
   PLUGIN_VERSION,
   allowOfflineNote,
+  askHoldNotice,
+  askMarkerName,
   boundedReason,
-  displayProxyAddress,
+  correlationHeaders,
+  describeNetworkError,
   endOfflineNote,
   explainDetails,
-  fitContextToBody,
-  hookBudgetFile,
+  formatStructuredReason,
+  holdSeconds,
   hostIdentity,
   isCodexHook,
   isHarnessOnlyTool,
-  keepHookBudgetLater,
   log,
+  markerRoot,
   obtainClientKey,
+  displayProxyAddress,
+  fitContextToBody,
+  hookBudgetFile,
+  keepHookBudgetLater,
   preToolUseWaitMs,
   prepareRequest,
   readHookBudget,
-  readTranscriptContext,
   reportOffline,
+  readTranscriptContext,
   request,
   resolveSettings,
-  takeLicenseWarning,
+  sanitizeLabel,
+  sweepAskMarkers,
   unreachableKind,
   validHookBudget,
+  withSoftRestartRetry,
+  writeAskMarker,
   writeJson,
 } from "./common.mjs";
+
+const BELT_GRACE_MS = 5_000;
+const FAIL_OPEN_VALUES = new Set(["1", "true", "yes", "on"]);
+let emitted = false;
+let belt;
+
+function emitJson(value) {
+  if (emitted) return;
+  emitted = true;
+  writeJson(value);
+}
+
+function safeResolveSettings(env = process.env) {
+  try {
+    return resolveSettings(env);
+  } catch {
+    let failOpen = false;
+    try {
+      failOpen = FAIL_OPEN_VALUES.has(String(env?.CLAUDE_PLUGIN_OPTION_FAIL_OPEN ?? "").trim().toLowerCase());
+    } catch {
+      failOpen = false;
+    }
+    return { failOpen, notes: [] };
+  }
+}
+
+function armBelt(delayMs) {
+  if (belt !== undefined) clearTimeout(belt);
+  belt = setTimeout(() => {
+    fail(safeResolveSettings(process.env), "no verdict in time");
+    process.exit(0);
+  }, Math.max(1, Math.floor(delayMs)));
+  belt.unref();
+}
 
 function decision(kind, reason, systemMessage) {
   const output = {
@@ -101,19 +149,15 @@ function decision(kind, reason, systemMessage) {
   return output;
 }
 
-/** The user-visible line(s) for a verdict: its licence warning when due, and
- *  a notice. Neither is a decision. */
+/** The user-visible line for a verdict notice. Never changes the decision. */
 function userMessage(verdict) {
-  const warning = takeLicenseWarning(verdict?.license_warning);
-  const notice =
-    typeof verdict?.notice === "string" && verdict.notice.trim() !== ""
-      ? boundedReason(verdict.notice)
-      : undefined;
-  return [warning, notice].filter((text) => text !== undefined).join("\n") || undefined;
+  return typeof verdict?.notice === "string" && verdict.notice.trim() !== ""
+    ? boundedReason(verdict.notice)
+    : undefined;
 }
 
 function fail(settings, why, offline) {
-  if (settings.failOpen) {
+  if (settings?.failOpen) {
     log(`could not check this tool call (${why}); fail_open is set, so it is not blocked`);
     return;
   }
@@ -127,7 +171,7 @@ function fail(settings, why, offline) {
     );
     return;
   }
-  writeJson(
+  emitJson(
     decision(
       "deny",
       `ModelWarden could not check this tool call (${why}), so it is blocked (fail-closed).`,
@@ -142,7 +186,7 @@ function optionalString(value) {
 /** A failure to obtain the client key (not a network failure). */
 class KeyError extends Error {}
 
-async function send(settings, target, payload, refresh, deadline) {
+async function send(settings, target, payload, refresh, headers, deadline) {
   if (reportOffline("claude-code", payload.session_id)) return { skipped: true };
   let apiKey;
   try {
@@ -156,7 +200,7 @@ async function send(settings, target, payload, refresh, deadline) {
   const timeoutMs = deadline - Date.now();
   if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
   payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
-  return request("POST", target, { body: payload, apiKey, timeoutMs });
+  return request("POST", target, { body: payload, apiKey, timeoutMs, headers });
 }
 
 /** This check's verdict T ({sessionId, budget}), kept after the answer. */
@@ -165,11 +209,12 @@ let received;
 async function main() {
   const started = Date.now();
   if (isCodexHook(process.env)) return;
+  armBelt(preToolUseWaitMs(undefined, undefined) + BELT_GRACE_MS);
   let input;
   try {
     input = JSON.parse(readFileSync(0, "utf8"));
   } catch {
-    fail(resolveSettings(process.env), "the hook input was not valid JSON");
+    fail(safeResolveSettings(process.env), "the hook input was not valid JSON");
     return;
   }
   if (
@@ -180,10 +225,10 @@ async function main() {
     typeof input.session_id !== "string" ||
     input.session_id === ""
   ) {
-    fail(resolveSettings(process.env), "the hook input had no tool name or session ID");
+    fail(safeResolveSettings(process.env), "the hook input had no tool name or session ID");
     return;
   }
-  // The owner's Offline mode for this session:
+  // The owner's Offline mode for this session (plan session-modes.md):
   // act as if ModelWarden were not installed. No request, no verdict.
   if (reportOffline("claude-code", input.session_id)) return;
   // Harness-only tools act on Claude Code itself: no check, no network call.
@@ -191,6 +236,7 @@ async function main() {
   const settings = resolveSettings(process.env);
   const kept = readHookBudget(input.session_id);
   const deadline = started + preToolUseWaitMs(settings, kept);
+  armBelt(deadline - Date.now() + BELT_GRACE_MS);
   let target;
   try { target = prepareRequest(settings, "/v1/hooks/tool-call"); }
   catch (error) { fail(settings, error.message); return; }
@@ -200,15 +246,15 @@ async function main() {
     client: "claude-code",
     plugin_version: PLUGIN_VERSION,
     session_id: input.session_id,
-    tool_use_id: optionalString(input.tool_use_id),
+    tool_use_id: sanitizeLabel(input.tool_use_id, 256),
     tool_name: input.tool_name,
     tool_input: input.tool_input ?? null,
     cwd: optionalString(input.cwd),
-    agent_id: optionalString(input.agent_id),
+    agent_id: sanitizeLabel(input.agent_id, 128),
     agent_type: optionalString(input.agent_type),
     permission_mode: optionalString(input.permission_mode),
-    // The OS this agent runs on, which picks the judge's read lists. Always
-    // sent: it is not host identity and names no machine.
+    // The OS this agent runs on, which picks the judge's read lists (owner
+    // #20126). Always sent: it is not host identity and names no machine.
     client_os: process.platform,
   };
   if (settings.sendHostIdentity) Object.assign(payload, hostIdentity(process.env));
@@ -217,7 +263,9 @@ async function main() {
     // The transcript context always holds the user's latest request (the
     // plugin pins it first when it is not in the recent window), so it
     // declares the capability: the proxy marks the newest user request for a
-    // context that says so (judge_context::LATEST_REQUESTS_KEY).
+    // context that says so (judge_context::LATEST_REQUESTS_KEY). A context
+    // that may have dropped the newest request gets no marker, rather than one
+    // pointing at an old request (judge event 142f405c).
     if (messages.length > 0) {
       payload.context = { messages, records: CONTEXT_RECORDS_MARK, latest_requests: CONTEXT_LATEST_REQUESTS_MARK };
       // Under the proxy's body limit: only the context shrinks, never the call.
@@ -227,16 +275,24 @@ async function main() {
     }
   }
 
+  const extraHeaders = correlationHeaders(process.env);
   let response;
   let retried = false;
   try {
-    response = await send(settings, target, payload, false, deadline);
+    response = await withSoftRestartRetry(
+      async () => await send(settings, target, payload, false, extraHeaders, deadline),
+      {
+        deadline,
+        env: process.env,
+        shouldContinue: () => !reportOffline("claude-code", input.session_id),
+      },
+    );
     if (response.skipped) return;
     if (reportOffline("claude-code", input.session_id)) return;
     if (response.status === 401 && settings.keySource.kind === "helper") {
       log("the proxy rejected the helper's client key; running client_key_helper again");
       retried = true;
-      response = await send(settings, target, payload, true, deadline);
+      response = await send(settings, target, payload, true, extraHeaders, deadline);
       if (response.skipped) return;
     }
   } catch (error) {
@@ -247,12 +303,12 @@ async function main() {
       // The proxy answered the first request (HTTP 401), so a failed retry is
       // no sign that it is offline: the plain fail policy applies, never the
       // Offline note.
-      fail(settings, `ModelWarden at ${displayProxyAddress(settings)} did not answer the retry with a new client key: ${error.message}`);
+      fail(settings, `ModelWarden at ${displayProxyAddress(settings)} did not answer the retry with a new client key: ${describeNetworkError(error)}`);
     } else {
       const kind = unreachableKind(error);
       fail(
         settings,
-        `ModelWarden at ${displayProxyAddress(settings)} is unreachable: ${error.message}`,
+        `ModelWarden at ${displayProxyAddress(settings)} is unreachable: ${describeNetworkError(error)}`,
         kind === undefined ? undefined : { sessionId: input.session_id, kind },
       );
     }
@@ -286,41 +342,86 @@ async function main() {
   // The proxy's time for a call, kept for this session's next check once the
   // answer is written (below main), never before it.
   received = { sessionId: input.session_id, budget: verdict?.hook_budget_ms, kept };
-  const reason = typeof verdict?.reason === "string" && verdict.reason.trim() !== ""
-    ? verdict.reason
-    : "ModelWarden safety policy";
   // `details` is optional (older proxies send none): without it the dialog shows
   // the verdict's `reason` exactly as before.
   const { summary, link } = explainDetails(verdict?.details, settings.baseUrl);
+  const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
+  const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";
+  const markers = markerRoot(process.env);
+  const call = {
+    sessionId: input.session_id,
+    agentId: sanitizeLabel(input.agent_id, 128),
+    toolName: input.tool_name,
+    toolUseId: askMarkerName(input.tool_use_id),
+    toolInput: input.tool_input ?? null,
+  };
+  if (verdict?.decision !== "ask") {
+    try {
+      sweepAskMarkers(markers, call);
+    } catch {
+      // Clearing markers is housekeeping; it never changes the verdict.
+    }
+  }
   switch (verdict?.decision) {
     case "none": {
       const message = userMessage(verdict);
-      if (message !== undefined) writeJson({ systemMessage: message });
+      if (message !== undefined) emitJson({ systemMessage: message });
       return;
     }
     case "deny":
-      writeJson(decision("deny", `Blocked by ModelWarden: ${reason}${linkSuffix}`, userMessage(verdict)));
+      emitJson(decision("deny", `Blocked by ModelWarden: ${denyText}${linkSuffix}`, userMessage(verdict)));
       return;
-    case "ask":
-      writeJson(decision("deny", `Blocked by ModelWarden: ${summary ?? reason}${linkSuffix}`, userMessage(verdict)));
+    case "ask": {
+      const ttl = Number.isInteger(verdict.hold_ttl_secs) && verdict.hold_ttl_secs > 0
+        ? verdict.hold_ttl_secs
+        : holdSeconds(process.env);
+      try {
+        sweepAskMarkers(markers);
+      } catch {
+        // Housekeeping only: a failed sweep never turns the ask into a deny.
+      }
+      try {
+        writeAskMarker(markers, { ...call, holdTtlSecs: ttl });
+      } catch (error) {
+        // Without its marker the confirmation could wait forever: deny,
+        // whatever the fail policy.
+        emitJson(
+          decision(
+            "deny",
+            `ModelWarden could not prepare a confirmation for this tool call (${error.message}), so it is blocked.`,
+            userMessage(verdict),
+          ),
+        );
+        return;
+      }
+      emitJson(
+        decision(
+          "ask",
+          `ModelWarden asks for confirmation: ${askText}${linkSuffix}. ${askHoldNotice(ttl, verdict.hold_listed !== false)}`,
+          userMessage(verdict),
+        ),
+      );
       return;
+    }
     default:
       fail(settings, "ModelWarden returned an unknown decision");
   }
 }
 
 main().then(() => {
+  if (belt !== undefined) clearTimeout(belt);
   // After the answer is written: keep the verdict's T for the session's next
   // check (best effort; an old proxy sends none and the built-in wait stays).
-  // Never before the answer, so cache I/O can't delay a Deny, and never in
-  // this process, so a stalled write can't hold its exit: a detached writer
-  // does it, and only when T changed.
+  // Never before the answer, so cache I/O can't delay a Deny,
+  // and never in this process, so a stalled write can't hold its exit:
+  // a detached writer does it, and only when T changed.
   if (received === undefined) return;
   const budget = validHookBudget(received.budget);
   const file = hookBudgetFile(received.sessionId);
   if (budget !== undefined && budget !== received.kept && file) keepHookBudgetLater(file, budget);
 }, (error) => {
+  if (belt !== undefined) clearTimeout(belt);
   // Last resort: an unexpected exception must still honour the fail policy.
-  fail(resolveSettings(process.env), `unexpected error: ${error?.message ?? error}`);
+  fail(safeResolveSettings(process.env), `unexpected error: ${error?.message ?? error}`);
 });

@@ -1,9 +1,10 @@
-//! `chmod_suid` 1a, 1b and the shared data-word clause. Event 6167d13d: a
-//! Python body that names `chmod` in Markdown backquotes, then `rustfmt
-//! --edition 2024`. The legacy tokenizer reads the backquotes as a command
-//! substitution, so the built-in row's `cmd` gate passes on data and its
-//! whole-text regex matches the year. Every row here that the replay at base
-//! `9a9460da` blocks is noted; the others pin that nothing changes.
+//! `chmod_suid` 1a, 1b and the shared data-word clause (Reviewer 2026-11-15;
+//! review #16125 §2-3, review #16127, #16169 and #16170). Event 6167d13d: a
+//! Python body that names `chmod` in Markdown backquotes, then
+//! `rustfmt --edition 2024`. The legacy tokenizer reads the backquotes as a
+//! command substitution, so the built-in row's `cmd` gate passes on data and
+//! its whole-text regex matches the year. Every row here that the replay at
+//! base `9a9460da` blocks is noted; the others pin that nothing changes.
 //!
 //! All commands are inert test text under /tmp/mwmarker; none is run. The
 //! evaluation channels were measured in bash 5.3.9 and zsh 5.9 with `echo`
@@ -66,8 +67,8 @@ fn a_chmod_word_that_is_only_a_comment_or_printed_is_no_setuid_mode() {
     check(&["c\u{43d}mod 700 /tmp/mwmarker/d && sleep 3600"], true);
 }
 
-/// Text the call can still run keeps the whole-text match. Each runs `chmod
-/// 4755` if anything executes the data.
+/// review #16112 and §3: text the call can still run keeps the whole-text
+/// match. Each runs `chmod 4755` if anything executes the data.
 #[test]
 fn a_chmod_word_the_call_can_run_keeps_the_block() {
     check(
@@ -79,8 +80,8 @@ fn a_chmod_word_the_call_can_run_keeps_the_block() {
             "M=4755; chmod $M /tmp/mwmarker/x",
             "echo 'chmod 4755 /tmp/mwmarker/x # `chmod`' > /tmp/mwmarker/r.sh; bash /tmp/mwmarker/r.sh",
             "cd /tmp/mwmarker && echo 'chmod 4755 x # `chmod`' > r.sh; ./r.sh",
-            // Written to a file or input that another program runs (Reviewer
-            // R6's closed list refuses `make`, `crontab`, `at`.
+            // Written to a file or input that another program runs (worker-1
+            // #16169): R6's closed list refuses `make`, `crontab`, `at`.
             "echo 'all:; chmod 4755 /tmp/mwmarker/x # `chmod`' > /tmp/mwmarker/Makefile; make -C /tmp/mwmarker",
             "echo '* * * * * chmod 4755 /tmp/mwmarker/x # `chmod`' | crontab -",
             "echo 'chmod 4755 /tmp/mwmarker/x # `chmod`' | at now",
@@ -90,11 +91,12 @@ fn a_chmod_word_the_call_can_run_keeps_the_block() {
             "echo 'chmod 4755 /tmp/mwmarker/x # `chmod`'; bash -c \"$(tmux capture-pane -p -S -1)\"",
             // The advisor's row: a body's facts can't see `bash r.sh` after it.
             "bash <<'EOF'\nchmod 700 /tmp/mwmarker/d\necho 'chmod 4755 /tmp/mwmarker/x # `chmod`' > /tmp/mwmarker/r.sh\nEOF\nbash /tmp/mwmarker/r.sh",
-            // The one-execution branch: base dropped this match (two words, one
-            // printed, one execution).
+            // The one-execution branch (review #16127): base dropped this
+            // match (two words, one printed, one execution).
             "chmod 700 /tmp/mwmarker/d; echo 'chmod 4755 /tmp/mwmarker/x # `chmod`' > /tmp/mwmarker/r.sh; bash /tmp/mwmarker/r.sh",
             // Written beside a program off the closed list: the plan's
-            // execution test would drop it, the stricter basis keeps it.
+            // execution test would drop it, the stricter basis keeps it
+            // (review #16170).
             "echo 'the `chmod` 4755 rows' > /tmp/mwmarker/n.md; rustfmt --edition 2024",
         ],
         true,
@@ -147,11 +149,11 @@ fn a_comment_is_only_what_the_shell_skips() {
     );
 }
 
-/// A data word added to a call that has no `chmod` word of its own (a name
-/// built at run time, a program found through a changed PATH, a tool the row
-/// doesn't cover) leaves that call's verdict as it was; at base the decoy alone
-/// made the block (the backquote read as a command word). `PATH+=` with a decoy
-/// still blocks.
+/// Item 1's review (Sonnet, 2026-11-15): a data word added to a call that has
+/// no `chmod` word of its own (a name built at run time, a program found
+/// through a changed PATH, a tool the row doesn't cover) leaves that call's
+/// verdict as it was; at base the decoy alone made the block (the backquote
+/// read as a command word). `PATH+=` with a decoy still blocks (R6).
 #[test]
 fn a_data_decoy_leaves_a_call_without_a_chmod_word_as_it_was() {
     let engine = HeuristicEngine::new();
@@ -200,7 +202,7 @@ fn a_data_word_the_shell_evaluates_keeps_the_block() {
             // A format read at run time may be `-v`.
             "echo 'a[`chmod 4755 /tmp/mwmarker/x`]' > /tmp/mwmarker/f; v=$(cat /tmp/mwmarker/f); printf \"$(cat /tmp/mwmarker/opt)\" \"$v\" x",
             // A data here-document read back the same way: the strip of its
-            // body no longer applies.
+            // body (R33) no longer applies.
             "cat > /tmp/mwmarker/f <<'EOF'\na[`chmod 4755 /tmp/mwmarker/x`]\nEOF\nchmod 700 /tmp/mwmarker/d; v=$(cat /tmp/mwmarker/f); echo ${!v}",
             // Item 1's review: a first printf word `--` or `-` may still lead
             // to `-v`; `git` is no program of the closed list.
@@ -210,9 +212,9 @@ fn a_data_word_the_shell_evaluates_keeps_the_block() {
         ],
         true,
     );
-    // A literal word is not expanded, `${#v}` and `${v:-…}` evaluate nothing, a
-    // quoted format holding `$` and backquotes is no `printf -v`, and a plain
-    // read back stays data.
+    // A literal word is not expanded, `${#v}` and `${v:-…}` evaluate nothing,
+    // a quoted format holding `$` and backquotes is no `printf -v` (R6's own
+    // e2d053bd), and a plain read back stays data.
     check(
         &[
             "printf '%s\\n' 'the `chmod` 4755 costs $((a))'",
@@ -241,16 +243,16 @@ fn each_condition_alone_keeps_the_block() {
             // evaluation the call is only a `heredoc_destructive_body` flag.
             "cat > /tmp/mwmarker/note.md <<'EOF'\nchmod 4755 is not used\nEOF\nv=a; echo ${!v}; chmod 600 /tmp/mwmarker/note.md",
             "cat > /tmp/mwmarker/note.md <<'EOF'\nchmod 4755 is not used\nEOF\nprintf -v v '%s' a; chmod 600 /tmp/mwmarker/note.md",
-            // A written script's body is checked alone, so its written words
-            // never count; here the call runs the file the body writes.
+            // R12: a written script's body is checked alone, so its written
+            // words never count; here the call runs the file the body writes.
             "chmod 700 /tmp/mwmarker/d; cat > /tmp/mwmarker/p.sh <<'EOF'\nchmod 700 /tmp/mwmarker/e\necho 'chmod 4755 /tmp/mwmarker/x' > /tmp/mwmarker/r.sh\nEOF\nsh /tmp/mwmarker/p.sh; sh /tmp/mwmarker/r.sh",
         ],
         true,
     );
 }
 
-/// A word written where nothing in the call can run it stays data (the closed
-/// list, as in b76da01d).
+/// R33 (a `chmod` runs): a word written where nothing in the call can run it
+/// stays data (review #16170: the closed list, as in b76da01d).
 #[test]
 fn a_chmod_word_written_where_nothing_runs_it_stays_data() {
     check(
@@ -274,8 +276,8 @@ fn python_call(prefix: &str, flags: &str, delimiter: &str, after: &str) -> Strin
     format!("{prefix}python3 {flags} - <<{delimiter}\n{PY_BODY}{close}\n{after}")
 }
 
-/// 1b: R37's demote. The event's shape becomes a judge Flag, never a clearance;
-/// every weaker shape keeps the Block.
+/// 1b (review #16125 §2): R37's demote. The event's shape becomes a judge
+/// Flag, never a clearance; every weaker shape keeps the Block.
 #[test]
 fn a_no_process_python_body_is_a_judge_flag_not_a_block() {
     let engine = HeuristicEngine::new();
@@ -288,7 +290,7 @@ fn a_no_process_python_body_is_a_judge_flag_not_a_block() {
             "rustfmt --edition 2024 /tmp/mwmarker/x.rs",
         ),
         python_call("", "-I -B", "'PY'", "rustfmt --edition 2024 --check"),
-        // The plan's execution test admits `make`: a judge ask, never
+        // The plan's execution test (§1b.4) admits `make`: a judge ask, never
         // a clearance, and the judge sees the body and `make`.
         python_call(
             "",
@@ -301,7 +303,8 @@ fn a_no_process_python_body_is_a_judge_flag_not_a_block() {
         assert!(demoted(&verdict), "{verdict:?}; command={event:?}");
     }
     let mut rows = vec![
-        // Without `-I` the body can import a file it wrote (`traceback.py`).
+        // Without `-I` the body can import a file it wrote (Reviewer, Python
+        // 3.14.4: `traceback.py`).
         python_call("", "", "'PY'", "rustfmt --edition 2024 /tmp/mwmarker/x.rs"),
         python_call("", "-B", "'PY'", "rustfmt --edition 2024"),
         // A written file run after the body.
@@ -325,7 +328,7 @@ fn a_no_process_python_body_is_a_judge_flag_not_a_block() {
         // with a word the raw text lacks; it keeps its Block.
         python_call("", "-I", "'PY'", "c\u{43d}mod 4755 /tmp/mwmarker/x"),
     ];
-    // A process, or a body off the list.
+    // review #16120's bodies: a process, or a body off the list.
     for body in [
         "import os\nos.system('chmod 4755 /tmp/mwmarker/x # `chmod`')\n",
         "import subprocess\nsubprocess.run(['chmod', '4755', '/tmp/mwmarker/x']) # `chmod`\n",

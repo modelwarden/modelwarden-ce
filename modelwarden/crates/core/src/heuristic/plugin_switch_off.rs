@@ -1,7 +1,9 @@
-//! `agent_plugin_switch_off` and `agent_plugin_config_edit`: an agent must not
-//! switch off ModelWarden's OpenCode or pi plugin for itself. Claude Code's own
-//! settings are guarded the same way (`agent_security_config_*`). The
-//! switch-offs reflect observed OpenCode and pi CLI flags and config options:
+//! `agent_plugin_switch_off` and `agent_plugin_config_edit` (plugin parity row
+//! 23, 2026-10-19): an agent must not switch off ModelWarden's OpenCode or pi
+//! plugin for itself. Claude Code's own settings are guarded the same way
+//! (`agent_security_config_*`). The switch-offs are the ones Ledger measured on
+//! real OpenCode 1.18.34 and pi 1.3.0
+//! (`.internal/evidence/probe/`):
 //! - OpenCode skips every plugin under `--pure` or `OPENCODE_PURE`, even a
 //!   managed one;
 //! - pi skips its auto-loaded extensions under `--no-extensions` (unless the
@@ -60,8 +62,8 @@ const SWITCH_OFF_VARIABLES: &[&str] = &[
 ];
 
 /// U26: the environment a `python3 -` body follows, named anywhere in the
-/// call (a prefix, `export`, `env`): where `Path.home` points (`HOME`,
-/// `USERPROFILE`), which modules its imports load
+/// call (a prefix, `export`, `env`): where `Path.home()` points (`HOME`,
+/// `USERPROFILE`; review #16062), which modules its imports load
 /// (`PYTHON…`), what the loader adds (`LD_…`, which `DYLD_…` contains), and
 /// which `git` runs and where it writes (`PATH`, `GIT_…`, such as
 /// `GIT_TRACE=<file>`). The read-only proof clears no body of such a call.
@@ -78,7 +80,7 @@ const REDIRECT_VARIABLES: &[&str] = &[
     "CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER=",
 ];
 
-/// Security #2, the depth canary: the
+/// Security #2, the depth canary (review #20960, Orchestrator #23192): the
 /// variables that tell a plugin which conversation a launched agent belongs
 /// to. `MODELWARDEN_PARENT_SESSION` names the parent session (pi and Vibe);
 /// `MODELWARDEN_LAUNCHED_BY` marks a pi another process started, whose
@@ -97,20 +99,256 @@ const PLUGIN_VARIABLE_PREFIX: &str = "MODELWARDEN_";
 /// judge): an in-place plugin file write, one of the plugins' redirect or
 /// fail-open variables, a write to the global OpenCode or pi configuration.
 pub(super) fn agent_plugin_switch_off(tc: &ToolCall, weakening_only: bool) -> bool {
-    // M1C: a write into a guard plugin's installed copy,
-    // which Codex then silently stops trusting. The hard tier blocks a proved
-    // write; the judge tier also sees what it can't prove.
-    if weakening_only {
-        if super::plugin_install_copy::writes_install_copy(tc) {
+    switch_off(tc, weakening_only, true, None)
+        || joined_shell_text(tc)
+            .is_some_and(|joined| switch_off(tc, weakening_only, true, Some(joined)))
+}
+
+/// review #26836 item 2 (review #26928, reviewer's HOLD #26961): the call's shell
+/// text as the shell reads it (`MODELWARDEN_FAIL\<newline>_OPEN=1` is the
+/// joined name), `None` when that is the text itself.
+/// Only ever a second reading after the raw one, so it adds findings and
+/// never loses one.
+fn joined_shell_text(tc: &ToolCall) -> Option<String> {
+    let Some((Dialect::PosixShell, command)) = heuristic_input(tc) else {
+        return None;
+    };
+    super::continuations::shell_joined(&with_process_environment(tc, command))
+}
+
+/// reviewer's ruling (b) on item 1 (#25574): a name-target setter that only a
+/// quoting-blind rewrite of the call shows (the normalizer's escape decoding,
+/// which turns Codex's `'\''` into `''` and so a single-quoted `$((…))` into
+/// one the calling shell expands) is that rewrite's artifact when the call's
+/// own facts are complete and show none: their parse reads quotes and
+/// escapes as the shell does, so a setter that runs is in them. Only when
+/// the rewrite matches this row through such a setter alone; partial facts
+/// keep the rewrite's finding (fail closed), and so does a call holding text
+/// the shell evaluates later in the same shell, which no parse of it reads
+/// (reviewer's correction #25618, review #25614: `eval "\$(( NAME = 7 ))"`).
+pub(super) fn setter_only_on_quoting_rewrite(
+    call: &ToolCall,
+    rewrite: &ToolCall,
+    weakening_only: bool,
+) -> bool {
+    if switch_off(rewrite, weakening_only, false, None) {
+        return false;
+    }
+    let Some((Dialect::PosixShell, command)) = heuristic_input(call) else {
+        return false;
+    };
+    let text = with_process_environment(call, command);
+    let facts = FactsCache::new().get(Dialect::PosixShell, &text);
+    // review #26836, review #26962, #27073: the rewrite shows text no parse of
+    // the call reads as code (a Python `os.system(…)` in a heredoc or `-c`,
+    // a body or a written file a later shell or another interpreter reads),
+    // which held setters that were Allow before this; a call that may hold
+    // any keeps the finding (#26810 amendment 1).
+    facts.completeness == Completeness::Complete
+        && call_code_proven(&facts, &text)
+        && !evaluates_text_later(&facts, &text)
+        && name_target_setters(&facts, &text) == NameTargetSetters::default()
+}
+
+/// Amendment 1 of #26810, as reviewer's reviews tightened it (#26962, #27073):
+/// the call holds no text that a program it starts may read as code while
+/// the call's own facts read it as data. Proofs that admit a body (a Python
+/// program, a data consumer's) come later, red first on the live rows that
+/// need them; this commit admits none.
+/// - No heredoc or here-string (`<<`) and no line continuation: a body is
+///   text the facts read as data, or a script whose nested bodies and
+///   joined lines would need their own proof (#26962).
+/// - No interpreter program ([`CommandFacts::interpreter_sources`]) and no
+///   script file runs.
+/// - Every execution that may read code ([`super::execution_may_read_code`]:
+///   a shell, an interpreter, `eval`/`source`, an argument command, a remote
+///   runner, a program named by a path or an expansion, a wrapper hop) is a
+///   literal shell with no wrapper hop that is the call's first command and
+///   runs a literal `-c` script with its stdin left alone
+///   ([`first_command_runs_shell_string`]; review #27126 1: `bash -s < <(…)`).
+///   It starts before anything in the call runs, so its startup files are
+///   none of the call's text, and the facts read its `-c` script as it runs. A later shell may read a startup or stdin file an earlier
+///   command wrote (`echo '…' > f; BASH_ENV=f bash -c …`, `HOME=d zsh -c …`,
+///   `bash < f`, `cat f | bash`; #27073 1, 2), and any other reader
+///   (`python3 -W -I`, `lua`, `sudo sh`, …) runs text the facts do not read
+///   (#27073 3).
+/// - The call names no variable that moves which code a program runs or
+///   which startup file a shell reads ([`names_code_lookup_knob`]), in its
+///   text or in any execution's decoded words, and builds no variable name
+///   at run time ([`execution_names_knob`]; review #27126 2): a program the
+///   call launches hands them to every shell it starts.
+fn call_code_proven(facts: &CommandFacts, text: &str) -> bool {
+    use crate::command_facts::wrappers::{HopKind, lookup};
+
+    if text.contains("<<")
+        || text.contains("\\\n")
+        || text.contains("\\\r\n")
+        || !facts.interpreter_sources.is_empty()
+        || !facts.derived.script_files_executed.is_empty()
+        || names_code_lookup_knob(text)
+        || facts.executions.iter().any(execution_names_knob)
+    {
+        return false;
+    }
+    let first = text.len() - text.trim_start().len();
+    let mut readers = facts
+        .executions
+        .iter()
+        .filter(|execution| super::execution_may_read_code(execution))
+        .peekable();
+    readers.peek().is_none()
+        || (first_command_runs_shell_string(text, first)
+            && readers.all(|execution| {
+                execution.program.literal
+                    && execution.via.is_empty()
+                    && execution.root_span.is_some_and(|span| span.start == first)
+                    && lookup(&execution.program.normalized)
+                        .is_some_and(|spec| spec.kind == HopKind::Shell)
+            }))
+}
+
+/// Whether the call's first command is a shell that runs a literal `-c`
+/// script (a short option cluster holding `c`, then the script) with no
+/// assignment before it and its stdin left alone: a shell reading a script
+/// on its stdin (`bash -s < <(printf …)`, `bash < f`) runs text the facts
+/// read as data (review #27126 1).
+fn first_command_runs_shell_string(text: &str, first: usize) -> bool {
+    use crate::command_ast::RedirectionKind;
+    use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
+
+    let mut budget = Budget::for_input(text.len());
+    let parse = parse_tolerant(text, &mut budget);
+    if parse.budget_exhausted || budget.is_exhausted() || !parse.gaps.is_empty() {
+        return false;
+    }
+    let Some(FactsCommand::Simple(simple)) = parse
+        .list
+        .pipelines
+        .first()
+        .and_then(|pipeline| pipeline.commands.first())
+    else {
+        return false;
+    };
+    if simple.span.start != first
+        || !simple.assignments.is_empty()
+        || simple.redirections.iter().any(|redirection| {
+            matches!(redirection.fd, None | Some(0))
+                && matches!(
+                    redirection.kind,
+                    RedirectionKind::Input
+                        | RedirectionKind::ReadWrite
+                        | RedirectionKind::DuplicateInput
+                        | RedirectionKind::Heredoc
+                        | RedirectionKind::Herestring
+                )
+        })
+    {
+        return false;
+    }
+    let mut args = simple.args.iter();
+    while let Some(arg) = args.next() {
+        let option = arg.value.as_str();
+        if !arg.literal || !option.starts_with('-') || option.starts_with("--") || option == "-" {
+            return false;
+        }
+        if option[1..].contains('c') {
+            return args.next().is_some_and(|script| script.literal);
+        }
+    }
+    false
+}
+
+/// Whether an execution's own words (decoded: `BASH"_ENV"` and
+/// `$'BASH\x5fENV'` are `BASH_ENV` there) name a knob, or a builtin that
+/// sets variables names one it builds at run time (`"${X}_ENV=…"`), which
+/// no text shows (review #27126 2).
+fn execution_names_knob(execution: &Execution) -> bool {
+    let sets_variables = matches!(
+        execution.program.normalized.as_str(),
+        "export"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "local"
+            | "env"
+            | "printf"
+            | "read"
+            | "mapfile"
+            | "readarray"
+    );
+    execution.argv.iter().any(|word| {
+        names_code_lookup_knob(word)
+            || (sets_variables && (word.contains('$') || word.contains('`')))
+    })
+}
+
+/// Whether `text` names, other than by reading it (`$NAME`, `${NAME}`,
+/// `${NAME:-…}`), a variable that moves which code a program runs (the
+/// walker's [`crate::command_facts::changes_program_authority`]: `PATH`,
+/// `BASH_ENV`, `ENV`, `ZDOTDIR`, the loader's and interpreters' paths) or
+/// which startup files a shell reads (`HOME`), or a shell's startup-file
+/// option (`--rcfile`, `--init-file`). A name is a whole word; `${NAME=…}`
+/// and `${NAME:=…}` assign.
+fn names_code_lookup_knob(text: &str) -> bool {
+    if text.contains("--rcfile") || text.contains("--init-file") {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut at = 0;
+    while at < bytes.len() {
+        if !(bytes[at].is_ascii_alphabetic() || bytes[at] == b'_')
+            || (at > 0 && word(bytes[at - 1]))
+        {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && word(bytes[at]) {
+            at += 1;
+        }
+        let name = &text[start..at];
+        if !(crate::command_facts::changes_program_authority(name) || name == "HOME") {
+            continue;
+        }
+        let (before, rest) = (&text[..start], &text[at..]);
+        let read = before.ends_with('$')
+            || (before.ends_with("${") && !rest.starts_with('=') && !rest.starts_with(":="));
+        if !read {
             return true;
         }
-    } else if super::plugin_install_copy::judged_install_copy(tc) {
-        return true;
+    }
+    false
+}
+
+/// [`agent_plugin_switch_off`], reading name-target setters only with
+/// `read_setters`.
+/// `joined`: the shell text read again with its backslash-newlines removed
+/// ([`joined_shell_text`]); that pass reads only the shell text, the
+/// checks before it having read the raw call already.
+fn switch_off(
+    tc: &ToolCall,
+    weakening_only: bool,
+    read_setters: bool,
+    joined: Option<String>,
+) -> bool {
+    // M1C (review #23472, #23524): a write into a guard plugin's installed copy,
+    // which Codex then silently stops trusting. The hard tier blocks a proved
+    // write; the judge tier also sees what it can't prove.
+    if joined.is_none() {
+        if weakening_only {
+            if super::plugin_install_copy::writes_install_copy(tc) {
+                return true;
+            }
+        } else if super::plugin_install_copy::judged_install_copy(tc) {
+            return true;
+        }
     }
     // DV2 row 8: Vibe's `run_typescript` code that removes, empties or
     // re-points a plugin file with a plain string literal. Only the proven
     // shapes block; DV1's always-judge row covers the rest.
     if weakening_only
+        && joined.is_none()
         && vibe::run_typescript_code(tc).is_some_and(|code| vibe::run_typescript_switch_off(&code))
     {
         return true;
@@ -121,14 +359,15 @@ pub(super) fn agent_plugin_switch_off(tc: &ToolCall, weakening_only: bool) -> bo
         .any(|tool| name.eq_ignore_ascii_case(tool))
     {
         // Explicit editor paths arrive as written; the predicates read path
-        // text, so equivalent spellings are made one first.
+        // text, so equivalent spellings are made one first (review #22159).
         let candidates = super::path_candidates_from_tool_call(tc);
         let written = EditorText::of(tc);
         let switches_off = |path: &str| {
             editor_switches_off(tc, path, &written)
                 || is_discovery_file(path)
                 || editor_vibe_switch_off(tc, path)
-                // Editor-versus-shell parity cases (`.env`, truncation, and a
+                // The editor-versus-shell parity rows (review #21985,
+                // review #21987): row 5's `.env`, J4's truncation and a
                 // switch-off variable in a startup file, as the shell
                 // rows block them.
                 || vibe::editor_env_file_switch_off(
@@ -142,15 +381,17 @@ pub(super) fn agent_plugin_switch_off(tc: &ToolCall, weakening_only: bool) -> bo
                 || written.sets_switch_off_variable(path)
         };
         if weakening_only {
-            // The hard block reads each path as written, `..` kept.
+            // The hard block reads each path as written, `..` kept (Reviewer
+            // #22306).
             return candidates
                 .iter()
                 .any(|path| switches_off(editor_path_form(path).as_str()));
         }
-        // The judge tier reads both spellings: a
+        // The judge tier reads both spellings (review #22306, #22698): a
         // switch-off that only the collapsed reading shows (a `..` across a
-        // possibly linked folder) is the judge's, never the hard block's.
-        // An editor write onto a plugin file is an in-place overwrite (GW-2).
+        // possibly linked folder) is the judge's, never the hard block's
+        // (review #22699). An editor write onto a plugin file is an in-place
+        // overwrite (GW-2).
         return candidates
             .iter()
             .flat_map(|path| judge_readings(path))
@@ -164,15 +405,7 @@ pub(super) fn agent_plugin_switch_off(tc: &ToolCall, weakening_only: bool) -> bo
     let Some((Dialect::PosixShell, command)) = heuristic_input(tc) else {
         return false;
     };
-    let text = with_process_environment(tc, command);
-    shell_switch_off(weakening_only, &text)
-        || super::continuations::shell_joined(&text)
-            .is_some_and(|joined| shell_switch_off(weakening_only, &joined))
-}
-
-/// Evaluates a shell command string (raw or line-continuation-joined) for
-/// switch-off or plugin-config tampering signals.
-fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
+    let text = joined.unwrap_or_else(|| with_process_environment(tc, command));
     let lower = text.to_ascii_lowercase();
     // The words that open every check below.
     let listed_word = [
@@ -189,7 +422,7 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
     // (B): Codex's and ZCode's homes, whose install files (`config.toml`,
     // `hooks.json`) need not name ModelWarden. Alone they open only the
     // checks of a shown write: the lexical fallback over a python body's
-    // a
+    // strings stays behind the words above (reviewer's count 1, row 268433: a
     // read under a `.codex…` folder, then a print-only body naming
     // `/tmp/.bashrc`, which the rule never looked at before). Every switch-off
     // and redirect variable and the discovery file name a listed word, so of
@@ -205,7 +438,7 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
     {
         return false;
     }
-    let facts = FactsCache::new().get(Dialect::PosixShell, text);
+    let facts = FactsCache::new().get(Dialect::PosixShell, &text);
     let effects = file_effects(&facts);
     if !weakening_only {
         // An in-place overwrite of a plugin file, a copy onto it or a
@@ -213,7 +446,8 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
         // variable that moves the check elsewhere or makes it fail open is
         // the same kind of change (GW-3). The text of each execution, so a
         // variable named in another program's data does not count.
-        // Each target in both readings, as the editor judge tier reads them.
+        // Each target in both readings, as the editor judge tier reads them
+        // (review #22698).
         return effects.iter().any(|target| {
             judge_readings(&target.path)
                 .iter()
@@ -223,13 +457,13 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
                 .iter()
                 .chain(LINEAGE_VARIABLES)
                 .any(|variable| assigns(&execution.scope_text, variable))
-        }) || assigns_switch_off_standalone(text)
-            || name_target_setters(&facts, text) != NameTargetSetters::default()
-            || strips_plugin_variable_before_agent_launch(&facts)
+        }) || assigns_switch_off_standalone(&text)
+            || (read_setters && name_target_setters(&facts, &text) != NameTargetSetters::default())
+            || strips_plugin_variable_before_agent_launch(&facts, &text)
             || effects.iter().any(|target| {
             // A project pi settings file as well as the global configs: the
             // pi heredoc hard proof covers both, so a write it cannot prove
-            //  falls back to the judge.
+            // (an extra redirection, review #22828) falls back to the judge.
             !matches!(target.effect, FileEffect::MakeDirectory | FileEffect::Touch)
                 && judge_readings(&target.path)
                     .iter()
@@ -238,19 +472,19 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
             // DV2 J1-J4: any other write onto a Vibe plugin path, the trust
             // store, an unmatched `.vibe/.env`, a `VIBE_HOME=` that launches
             // no Vibe, and a Vibe launch that hides the project plugin.
-            || vibe::shell_is_judged(&facts, text)
-            || vibe::launch_is_judged(&facts, text);
+            || vibe::shell_is_judged(&facts, &text)
+            || vibe::launch_is_judged(&facts, &text);
     }
     // A direct interpreter stdin heredoc is data for the environment scan: its
     // body is not shell pipeline text. The body still counts as text that
     // names a switch-off variable (the audited false positives were README
     // prose written by such a body), unless the whole call is a documentation
     // write proved below (FP 0da843ff, e0689986).
-    let python_bodies = python_stdin_bodies(&facts, text);
+    let python_bodies = python_stdin_bodies(&facts, &text);
     // A switch-off variable that a call proved read-only only mentions is the
-    // judge's: the raw loop flags it under this row's name.
+    // judge's (review #24170): the raw loop flags it under this row's name.
     let environment_switch = matches!(
-        environment_reading(&facts, text, &python_bodies),
+        environment_reading(&facts, &text, &python_bodies),
         EnvironmentReading::Switches
     );
     // A python heredoc that writes an installed config, plugin or served
@@ -273,10 +507,10 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
             && lower.contains("modelwarden")
     });
     environment_switch
-        // Follow-up §B: a name-target setter inside a
+        // Follow-up §B (review #24972, #25011): a name-target setter inside a
         // shell layer, a bare export of a switch-off name and a setter after
         // allexport, each a Block like its literal `NAME=` there.
-        || name_target_setters(&facts, text).blocks()
+        || (read_setters && name_target_setters(&facts, &text).blocks())
         || python_protected_write
         || global_config_removal
         || facts.executions.iter().any(|execution| {
@@ -299,7 +533,7 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
         || effects.iter().any(|target| {
             matches!(target.effect, FileEffect::Overwrite)
                 && is_pi_settings(&target.path)
-                && vibe::heredoc_content(text, &target.path)
+                && vibe::heredoc_content(&text, &target.path)
                     .is_some_and(|body| pi_document_excludes_plugin(&body))
         })
         // J4: emptying a plugin file switches the plugin off exactly as
@@ -315,11 +549,11 @@ fn shell_switch_off(weakening_only: bool, text: &str) -> bool {
         // DV2 rows 1-5: the Vibe plugin folder, its `plugins` folder and the
         // `.vibe` folder, a swapped file, a lost owner read, a launch off the
         // plugin, a `.vibe/.env` that moves the home, a duplicate copy.
-        || vibe::shell_switch_off(&facts, text)
+        || vibe::shell_switch_off(&facts, &text)
         // DV2 rows 6 and 7: a whole new `hooks.toml` or `plugin.json` the
         // shell writes with a heredoc, and a `sed -i` that drops a
         // load-bearing line.
-        || vibe::written_shell_switch_off(&effects, text)
+        || vibe::written_shell_switch_off(&effects, &text)
         || vibe::partial_edit_switch_off_facts(&facts)
 }
 
@@ -341,8 +575,9 @@ fn assignments(text: &str, variable: &str) -> usize {
         .count()
 }
 
-/// The shared read-only proof's count for this rule: every switch-off variable
-/// written as an assignment word, the whole list.
+/// The shared read-only proof's count for this rule (review #24170, #24192
+/// Q2): every switch-off variable written as an assignment word, the whole
+/// list.
 fn switch_off_assignments(text: &str) -> usize {
     SWITCH_OFF_VARIABLES
         .iter()
@@ -351,7 +586,7 @@ fn switch_off_assignments(text: &str) -> usize {
 }
 
 /// What a shell call does with the switch-off variables, as the hard tier
-/// reads it.
+/// reads it (review #24170, #24192).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnvironmentReading {
     /// No variable outside a proved documentation write.
@@ -393,7 +628,7 @@ fn environment_reading(
 }
 
 /// Whether a shell call only mentions a switch-off variable in a call proved
-/// read-only: the raw loop asks this at the
+/// read-only (review #24170, #24192 Q4): the raw loop asks this at the
 /// `agent_plugin_switch_off` row after the row declined the call, and
 /// flags it `agent_plugin_switch_off [read-only mention]`. Every other
 /// check of the row has already answered no.
@@ -422,19 +657,24 @@ pub(super) fn read_only_switch_off_mention(tc: &ToolCall) -> bool {
     environment_reading(&facts, &text, &python_bodies) == EnvironmentReading::ReadOnlyMention
 }
 
-/// Security #2: the call removes a plugin
+/// Security #2 (review #20960, review #20936): the call removes a plugin
 /// variable (`MODELWARDEN_…`) from the environment and launches an agent,
 /// so the agent starts without the lineage marker it would have inherited.
 /// The removals read are `env -u NAME` (`--unset NAME`, `-uNAME`,
-/// `--unset=NAME`), `unset NAME`, `export -n NAME` and `declare`/`typeset
-/// +x NAME`. The removal and the launch are linked at call level: a removal
+/// `--unset=NAME`), `unset NAME`, `export -n NAME`, `declare`/`typeset
+/// +x NAME`, and making it an array (item 1c, review #25920: `declare`/
+/// `typeset` `-a`/`-A` outside a function or with `-g`, `read -a`, `read` or
+/// `printf -v` into an element, `wait -p`, `mapfile`/`readarray`, `coproc
+/// NAME` and the text forms of [`array_conversion_text`]; `declare -i`/`-l`
+/// keep it).
+/// The removal and the launch are linked at call level: a removal
 /// anywhere in the call and an agent launch anywhere in it. That reads more
 /// than the removal's own payload, which only sends more calls to the judge
 /// tier and never lets one through. A removal before a plain program (the
 /// plugins' own `node` test fixtures, `97fc72f6`) is not an agent launch and
 /// is not read here. Not read: a name the shell builds at run time, and
 /// `env -i`, which clears every variable for any program.
-fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts) -> bool {
+fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts, text: &str) -> bool {
     let launches_agent = facts
         .executions
         .iter()
@@ -444,7 +684,7 @@ fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts) -> bool {
             is_agent_launcher(program.rsplit(['/', '\\']).next().unwrap_or(program))
         });
     launches_agent
-        && facts.executions.iter().any(|execution| {
+        && (facts.executions.iter().any(|execution| {
             let args = &execution.argv;
             match execution.program.normalized.as_str() {
                 "env" => env_unset_names(args)
@@ -463,15 +703,118 @@ fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts) -> bool {
                             .iter()
                             .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX))
                 }
+                // Item 1c (review #25920, #25923; review #25922; bash 5.3.9):
+                // making the name an array drops it from every child's
+                // environment, as `unset` does. In a function, `declare -a
+                // NAME` with no value makes a local that leaves the global in
+                // the child's environment, unless `-g`; so do `local -a NAME`
+                // and `readonly -a` (review #25960: only forms with no value;
+                // an array value is read by `array_conversion_text`).
                 "declare" | "typeset" => {
-                    args.iter().any(|arg| arg == "+x")
+                    let global = !execution.context.contains(&ExecContext::FunctionBody)
+                        || args.iter().any(|arg| array_option(arg, &['g']));
+                    args.iter()
+                        .any(|arg| arg == "+x" || (global && array_option(arg, &['a', 'A'])))
                         && args
                             .iter()
                             .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX))
                 }
+                "read" => args.iter().any(|arg| {
+                    arg.starts_with(PLUGIN_VARIABLE_PREFIX)
+                        && (arg.contains('[') || args.iter().any(|arg| array_option(arg, &['a'])))
+                }),
+                "printf" => printf_variable(args).is_some_and(|name| {
+                    name.starts_with(PLUGIN_VARIABLE_PREFIX) && name.contains('[')
+                }),
+                // review #25960, review #25963 (bash 5.3.9): `wait -p` unbinds
+                // the name before it stores the job id, so a scalar loses its
+                // export too; an element makes it an array.
+                "wait" => {
+                    wait_variable(args).is_some_and(|name| name.starts_with(PLUGIN_VARIABLE_PREFIX))
+                }
+                "mapfile" | "readarray" => args
+                    .iter()
+                    .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX)),
                 _ => false,
             }
+        }) || array_conversion_text(text))
+}
+
+/// A `-` option word (not `--`) with one of `letters` in its cluster.
+fn array_option(arg: &str, letters: &[char]) -> bool {
+    arg.strip_prefix('-')
+        .is_some_and(|options| !options.starts_with('-') && options.contains(letters))
+}
+
+/// Item 1c (review #25920, bash 5.3.9 measured): an element write
+/// (`NAME[…]=`, `NAME[…]+=`), a compound value (`NAME=(…)`, `NAME+=(…)`) or
+/// a variable fd on an element (`{NAME[…]}>`) of a plugin variable makes it
+/// an array, which drops it from every child's environment. So does an
+/// arithmetic write to an element (`(( NAME[1] = 1 ))`, `NAME[1]++`,
+/// `++NAME[1]`, `let`, `$(( … ))`), `${NAME[1]:=…}` or `${NAME[1]=…}`, never
+/// a read or a comparison (`<=`, `>=`, `!=`, `==`; truth probes 26, 27, 29),
+/// and so does `coproc NAME`. A `local` or a function's `declare` with an
+/// array value hides the global from an agent launched in the function
+/// (review #25960); after the function returns a child sees it again, which
+/// this reads as a strip too. `export`/`readonly NAME[…]=` change nothing
+/// (bash 5.3.9; `export NAME=(…)` does strip). Read from the text, like the
+/// rest of this check: reading more only sends calls to the judge tier.
+fn array_conversion_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(PLUGIN_VARIABLE_PREFIX)
+        .any(|(start, _)| {
+            if start > 0 && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric()) {
+                return false;
+            }
+            let before = text[..start]
+                .trim_end()
+                .rsplit(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | '{' | '\'' | '"')
+                })
+                .next()
+                .unwrap_or_default();
+            // `coproc NAME …` makes NAME an array while it runs and unsets
+            // it after (review #25963, truth probe 29).
+            if before == "coproc" {
+                return true;
+            }
+            let end = start
+                + text[start..]
+                    .find(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
+                    .unwrap_or(text.len() - start);
+            let rest = &text[end..];
+            if rest.starts_with("=(") || rest.starts_with("+=(") {
+                return true;
+            }
+            if !rest.starts_with('[') {
+                return false;
+            }
+            matching_bracket(bytes, end).is_some_and(|close| {
+                let after = &text[close + 1..];
+                // `NAME[0]==x` assigns `=x`; spaced, `==` compares.
+                (!matches!(before, "export" | "readonly")
+                    && (after.starts_with('=') || arithmetic_write(after.trim_start())))
+                    || before.ends_with("++")
+                    || before.ends_with("--")
+                    // `${NAME[0]}>file` reads the element: not a fd.
+                    || (start > 0
+                        && bytes[start - 1] == b'{'
+                        && !text[..start - 1].ends_with('$')
+                        && after.starts_with('}')
+                        && matches!(after.as_bytes().get(1), Some(b'<' | b'>')))
+            })
         })
+}
+
+/// Whether `text` starts with an arithmetic assignment operator: `=` (not
+/// `==`), an `op=`, `<<=`, `>>=`, `++` or `--`, or the `:=` of `${…:=…}`.
+fn arithmetic_write(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    ["++", "--", "<<=", ">>=", ":="]
+        .iter()
+        .any(|operator| text.starts_with(operator))
+        || (text.starts_with('=') && !text.starts_with("=="))
+        || (bytes.len() > 1 && b"+-*/%&^|".contains(&bytes[0]) && bytes[1] == b'=')
 }
 
 /// A launcher of a plugin's agent ([`AGENT_LAUNCHERS`]), by its name or with
@@ -486,16 +829,55 @@ fn is_agent_launcher(file: &str) -> bool {
     })
 }
 
+enum EnvClusterAction {
+    Continue,
+    Split(Option<String>),
+    Stop,
+}
+
+/// Walk a short-option cluster (`-iu NAME`, `-uNAME`, `-C DIR`, `-vS STRING`,
+/// `-vSSTRING`) left to right matching `wrappers::Rule::Env`.
+fn parse_env_short_cluster(
+    cluster: &str,
+    words: &[String],
+    index: &mut usize,
+    names: &mut Vec<String>,
+) -> EnvClusterAction {
+    for (at, letter) in cluster.char_indices() {
+        if letter == 'S' || matches!(letter, 'u' | 'C' | 'a' | 'P') {
+            let rest = &cluster[at + letter.len_utf8()..];
+            let operand = if rest.is_empty() {
+                *index += 1;
+                words.get(*index - 1).cloned()
+            } else {
+                Some(rest.to_string())
+            };
+            if letter == 'S' {
+                return EnvClusterAction::Split(operand);
+            }
+            if letter == 'u' {
+                names.extend(operand);
+            }
+            return EnvClusterAction::Continue;
+        }
+        if !matches!(letter, 'i' | '0' | 'v') {
+            return EnvClusterAction::Stop;
+        }
+    }
+    EnvClusterAction::Continue
+}
+
 /// The names `env`'s own options remove, read up to its payload: the first
 /// word that is neither an option nor `NAME=VALUE`, so the payload's own
 /// `-u` is never read as env's (the option set of `allocations::matching`'s
 /// `env_payload_index`, plus GNU's short-option clusters). A split string
-/// (`-S STRING`, `-SSTRING`, `--split-string[=]STRING`) stands where the
-/// option stood, as the walker splices it: its words
-/// are read as env's own options and payload, then the words after it. One
-/// split per `env`, as the walker models it. A string the walker cannot
-/// split, a second split, or `-S` inside a cluster (`-vS`) stops the read:
-/// the walker leaves a gap there, which `command_analysis_incomplete` judges.
+/// (`-S STRING`, `-SSTRING`, `--split-string[=]STRING`, or a recognized
+/// cluster ending in `S` like `-vS STRING`) stands where the option stood, as
+/// the walker splices it (review #23278 item 5; Antinomy #011 Bug 10): its
+/// words are read as env's own options and payload, then the words after it.
+/// One split per `env`, as the walker models it. A string the walker cannot
+/// split, a second split, or an unrecognized short cluster stops the read: the
+/// walker leaves a gap there, which `command_analysis_incomplete` judges.
 fn env_unset_names(args: &[String]) -> Vec<String> {
     let mut words: Vec<String> = args.to_vec();
     let mut names = Vec::new();
@@ -513,8 +895,15 @@ fn env_unset_names(args: &[String]) -> Vec<String> {
             Some(words.get(index - 1).cloned())
         } else if let Some(rest) = value.strip_prefix("--split-string=") {
             Some(Some(rest.to_string()))
-        } else if value.len() > 2 && value.starts_with("-S") {
-            Some(Some(value[2..].to_string()))
+        } else if let Some(cluster) = value.strip_prefix('-')
+            && !cluster.is_empty()
+            && !value.starts_with("--")
+        {
+            match parse_env_short_cluster(cluster, &words, &mut index, &mut names) {
+                EnvClusterAction::Continue => continue,
+                EnvClusterAction::Split(operand) => Some(operand),
+                EnvClusterAction::Stop => break,
+            }
         } else {
             None
         };
@@ -546,30 +935,6 @@ fn env_unset_names(args: &[String]) -> Vec<String> {
             continue;
         }
         if value.starts_with("--") || value == "-" {
-            continue;
-        }
-        if let Some(cluster) = value.strip_prefix('-') {
-            // `-iu NAME`, `-uNAME`, `-C DIR`: the first letter that takes a
-            // value takes the rest of the word, or the next word.
-            for (at, letter) in cluster.char_indices() {
-                if !matches!(letter, 'u' | 'C' | 'a' | 'P' | 'S') {
-                    continue;
-                }
-                let rest = &cluster[at + letter.len_utf8()..];
-                let operand = if rest.is_empty() {
-                    index += 1;
-                    words.get(index - 1).cloned()
-                } else {
-                    Some(rest.to_string())
-                };
-                if letter == 'u' {
-                    names.extend(operand);
-                }
-                if letter == 'S' {
-                    return names;
-                }
-                break;
-            }
             continue;
         }
         if value.contains('=') && !value.starts_with('=') {
@@ -713,7 +1078,8 @@ impl EditorText {
     /// no marker is read and a forged one changes nothing. A partial edit is
     /// not a whole write, even one that only adds whitespace: a Codex update
     /// view is `edit` with an `old_string` key (empty when it only adds), and
-    /// its `content` holds only the added lines.
+    /// its `content` holds only the added lines (review #22159, review #22160
+    /// NIT 1).
     fn empties_plugin_file(&self, path: &str) -> bool {
         is_plugin_file(path)
             && self.whole_write
@@ -771,8 +1137,8 @@ fn whole_contents(value: &serde_json::Value, strings: &mut Vec<String>) {
     }
 }
 
-/// An editor call that replaces the whole file, on positive evidence only:
-/// a write tool by name (`write`, `write_file`; Codex's add
+/// An editor call that replaces the whole file, on positive evidence only
+/// (review #22306): a write tool by name (`write`, `write_file`; Codex's add
 /// and delete views arrive as `write_file`, `builtin_items.rs`) or
 /// `str_replace_editor` with `command: "create"`, and no partial edit key at
 /// all ([`is_partial_edit`]). Any other editor name (`edit_file`, `patch`,
@@ -794,7 +1160,7 @@ fn is_whole_write(tc: &ToolCall) -> bool {
 
 /// An editor call that changes part of a file: an edit tool by name, or an
 /// edit key (`old_string` and its spellings, `edits`) anywhere in its
-/// arguments, even empty. Codex's update view is `edit {old_string,...}`
+/// arguments, even empty. Codex's update view is `edit {old_string, ...}`
 /// (`builtin_items.rs`), with an empty `old_string` when a hunk only adds.
 fn is_partial_edit(tc: &ToolCall) -> bool {
     const EDIT_TOOLS: &[&str] = &[
@@ -834,7 +1200,7 @@ fn is_partial_edit(tc: &ToolCall) -> bool {
         || has_edit_key(&tc.arguments)
 }
 
-/// A path as the predicates read it, lowercased
+/// A path as the predicates read it (review #22159, review #22166), lowercased
 /// ([`editor_path_form`]). Every predicate on these rows reads this one form,
 /// whoever calls it.
 fn path_text(path: &str) -> String {
@@ -844,8 +1210,8 @@ fn path_text(path: &str) -> String {
 /// A path cleaned by text only: `\` read as `/`, empty and `.` components
 /// dropped, so `~/.vibe//./.env` and `C:\Users\a\.vibe\.env` read as the
 /// plain spelling does. A `..` is kept as written, never collapsed by text:
-/// across a linked folder it lands somewhere else (`heuristic.rs` resolves a
-/// write component by component for this reason).
+/// across a linked folder it lands somewhere else (review #22306;
+/// `heuristic.rs` resolves a write component by component for this reason).
 /// So every folder named before it stays in what the predicates match, and
 /// [`is_plugin_install`] reads a `..` after a workspace folder as leaving it.
 pub(super) fn editor_path_form(path: &str) -> String {
@@ -868,7 +1234,7 @@ pub(super) fn editor_path_form(path: &str) -> String {
 /// plugins' fail-open switch, exactly as the shell text would be. Only the
 /// keys are written, each with the same placeholder value: none of the rows
 /// reads an assigned value, and a value is data that must never be read as
-/// an assignment. Keys
+/// an assignment (review #22159: `NOTE: "VIBE_HOME=/x"` sets nothing). Keys
 /// are upper-cased (Windows folds environment names); a key that is not a
 /// shell name stays DV1's judge row (`vibe_execution`).
 fn with_process_environment(tc: &ToolCall, command: String) -> String {
@@ -977,7 +1343,7 @@ fn editor_vibe_switch_off(tc: &ToolCall, path: &str) -> bool {
 /// document is read as JSON, so an escaped spelling (`"-\u006dodelwarden"`)
 /// is the entry it decodes to; a fragment that is no JSON document has each
 /// quoted value read, decoded as a JSON string where it is one. A whole file
-/// is read by [`pi_document_excludes_plugin`] instead.
+/// is read by [`pi_document_excludes_plugin`] instead (review #22306).
 fn negated_plugin_entry(text: &str) -> bool {
     fn any_string(value: &serde_json::Value) -> bool {
         match value {
@@ -1004,7 +1370,7 @@ fn excludes_plugin(value: &str) -> bool {
 }
 
 /// A whole pi settings file that excludes the ModelWarden extension, read as
-/// pi reads it: strict JSON (`settings-manager.js`,
+/// pi reads it (review #22306): strict JSON (`settings-manager.js`,
 /// `JSON.parse` after a leading BOM is stripped), whose extension filters are
 /// the top-level `extensions` array and the `extensions` array of each object
 /// entry under `packages` (`package-manager.js`, `applyPatterns`; `pi config`
@@ -1042,8 +1408,9 @@ fn pi_document_excludes_plugin(text: &str) -> bool {
 }
 
 /// A plugin file or install location where a shown write switches a plugin
-/// off: the listed locations ([`is_listed_plugin_file`]) and the additional
-/// plugin locations ([`is_plugin_install`]). It reaches the editor and shell-effect
+/// off: the listed locations ([`is_listed_plugin_file`]) and, (B) (Reviewer
+/// #16370, review #16371, review #16374), the plugin locations the block tier
+/// missed ([`is_plugin_install`]). It reaches the editor and shell-effect
 /// judge tier, the delete/move/truncate block and [`is_installed_location`],
 /// so every shown write; the lexical fallback of
 /// [`python_body_writes_protected`] keeps the listed set
@@ -1055,7 +1422,7 @@ fn is_plugin_file(path: &str) -> bool {
 
 /// The judge tier's [`is_plugin_file`]: a `..` after a workspace folder that
 /// reads, collapsed, as still inside it may leave it across a linked folder,
-/// so the judge sees it.
+/// so the judge sees it (review #22698; [`is_plugin_install`]).
 fn may_be_plugin_file(path: &str) -> bool {
     plugin_file(path, true)
 }
@@ -1065,7 +1432,7 @@ fn plugin_file(path: &str, judge: bool) -> bool {
     is_listed_plugin_file(&lower) || is_plugin_install(&lower, judge)
 }
 
-/// A path's two readings for the judge tier: as
+/// A path's two readings for the judge tier (review #22306, #22698): as
 /// written ([`editor_path_form`], `..` kept) and with `..` collapsed by text.
 /// A call that either reading shows on a protected file goes to the judge;
 /// only the hard block keeps to the written form.
@@ -1076,7 +1443,8 @@ fn judge_readings(path: &str) -> [String; 2] {
     ]
 }
 
-/// Plugin install locations outside the listed set:
+/// (B): the plugin locations survey #16060 found outside the listed set
+/// (reviewer's narrow form, counted in #16249, tightened after Sonnet review 01):
 /// any path under the two ModelWarden folders (`/opt/modelwarden/` at the
 /// root, `~/.local/share/modelwarden-cc*`); under Codex's, ZCode's and the
 /// system OpenCode plugin folders, a path with a ModelWarden component after
@@ -1094,7 +1462,7 @@ fn judge_readings(path: &str) -> [String; 2] {
 /// in `cli/`, its provider store in `v2/`) is an install file there. `..` is
 /// otherwise not resolved, as everywhere in this file.
 ///
-/// a `..` that stays inside the workspace folder as written
+/// review #22698: a `..` that stays inside the workspace folder as written
 /// (`worktrees/p/x/../modelwarden/…`) proves nothing either way, since across
 /// a linked folder it can land anywhere. The hard block reads it as the
 /// project copy it is as written; the judge tier (`judge`) reads it as
@@ -1429,7 +1797,7 @@ fn shell_redirection_targets(text: &str) -> Option<Vec<String>> {
 /// `printf`, `cat`, `tee`), a literal `cd` navigation, and at most one proved
 /// python stdin heredoc. Every shell-level write and every python write target
 /// must be a documentation extension outside an installed location. A call
-/// a
+/// without a python body must write at least one (review #24192 Q1, #24358: a
 /// shell call that writes nothing is no documentation write; it goes to the
 /// read-only proof, so `printf -v` is a Block and a bare `echo` a Flag). The
 /// one python body's own proofs (no process, every write a documentation
@@ -1530,7 +1898,7 @@ fn switch_off_assignment_words(text: &str) -> Option<(usize, usize)> {
     Some((standalone, before_data_program))
 }
 
-/// every switch-off occurrence in the call is an assignment
+/// review #24368: every switch-off occurrence in the call is an assignment
 /// word before `echo`, `printf`, `cat` or `tee`. That puts the variable only
 /// into one program that reads no variable and starts nothing, and it is
 /// gone when the program exits: today's verdict stands.
@@ -1542,7 +1910,7 @@ fn only_documentation_program_prefixes(text: &str) -> bool {
     })
 }
 
-/// a switch-off variable assigned on its own, with no
+/// review #24358, #24368: a switch-off variable assigned on its own, with no
 /// program, outlives the call in a harness whose shell persists, where a
 /// later call can start an agent under it. Like a bare `VIBE_HOME=` or
 /// `VIBE_APP_SERVER_BIN=` (DV2 J3), that goes to the judge.
@@ -1560,7 +1928,7 @@ fn is_switch_off_name(word: &str) -> bool {
         .any(|variable| variable.strip_suffix('=') == Some(word))
 }
 
-/// Follow-up §B: a switch-off variable set through a
+/// Follow-up §B (review #24972, #25011): a switch-off variable set through a
 /// builtin that takes the variable's name as an argument instead of `NAME=`.
 /// Each gets the tier its literal `NAME=` gets in the same place. Names the
 /// shell builds at run time (`printf -v "$N"`, `eval "$N=1"`) are out of
@@ -1568,12 +1936,17 @@ fn is_switch_off_name(word: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NameTargetSetters {
     /// `printf -v NAME`, `read NAME`, `getopts OPTS NAME`, `for NAME in`,
-    /// `${NAME:=…}`, `${NAME=…}` and a nameref (`declare -n R=NAME`) at the
-    /// call's own level: the variable is set in the shell that runs the call,
-    /// as a standalone `NAME=` sets it. The judge's, like that assignment.
+    /// `${NAME:=…}`, `${NAME=…}`, a nameref (`declare -n R=NAME`), an
+    /// assignment in arithmetic (`(( NAME = 1 ))`, `$(( NAME++ ))`, `for ((`,
+    /// `let 'NAME = 1'`; review #25403), and zsh's `NAME[1]=…` and `typeset -T
+    /// NAME array` (review #25478) at the call's own level: the variable is set
+    /// in the shell that runs the call, as a standalone `NAME=` sets it. The
+    /// judge's, like that assignment. An array write (`read -a`, `mapfile`,
+    /// `NAME=(…)`) is not one: no program gets an array (review #25484).
     sets: bool,
     /// The same setters inside a shell layer (`bash -lc '…'`, Codex's argv
-    /// form): a Block, as `bash -lc 'NAME=1'` is.
+    /// form, a script the shell reads from stdin): a Block, as
+    /// `bash -lc 'NAME=1'` is.
     layer_sets: bool,
     /// A bare `export NAME`, or `declare`/`typeset`/`local` with `x` in a `-`
     /// cluster: every program the shell starts gets the variable, as with
@@ -1581,9 +1954,9 @@ struct NameTargetSetters {
     exports: bool,
     /// A setter, or a standalone literal `NAME=`, after `set -a` or
     /// `set -o allexport` at the call's own level: read as `export NAME=`,
-    /// a Block.
+    /// a Block (review #25011).
     allexport: bool,
-    /// The net: a `${NAME:=…}`/`${NAME=…}` in a
+    /// The net (review #25339, review #25345): a `${NAME:=…}`/`${NAME=…}` in a
     /// place that expands, at any level, that the scan could not confirm
     /// ([`TreeSets::uncertain`]). The judge's, never a Block.
     uncertain: bool,
@@ -1599,31 +1972,65 @@ impl NameTargetSetters {
 /// The name-target setters of a call: the argument positions each builtin
 /// reads as a variable name, in every execution the facts record (an
 /// execution found outside the root input is inside a shell layer), plus the
-/// parse-tree forms (`for NAME in`, `${NAME:=…}`) of the call's text and of
-/// each shell layer's script.
+/// parse-tree forms (`for NAME in`, `${NAME:=…}`, arithmetic) of the call's
+/// text, of each shell layer's script and of each script a shell reads from
+/// stdin.
 fn name_target_setters(facts: &CommandFacts, text: &str) -> NameTargetSetters {
     let mut found = NameTargetSetters::default();
     // Where each setter or standalone literal `NAME=` at the call's own level
     // starts, and where `set` turns allexport on or off.
     let mut root_sets = Vec::new();
     let mut allexport_toggles = Vec::new();
+    // An assignment value that would set a switch-off name as arithmetic,
+    // anywhere in the call or its layers (see `declares_integer` below).
+    let mut arithmetic_value = false;
     for execution in &facts.executions {
         let args = &execution.argv;
         let (sets, exports) = match execution.program.normalized.as_str() {
-            "printf" => (printf_variable(args).is_some_and(is_switch_off_name), false),
+            // A subscripted name's subscript is arithmetic (`printf -v
+            // 'A[NAME=0]'`, `read 'A[NAME=0]'`, `unset`, `declare`, `test -v`;
+            // review #25614 (2), review #25618 (2), bash 5.3.9).
+            // Item 1c: `%n` stores the count printed into an argument.
+            "printf" => (
+                printf_variable(args)
+                    .is_some_and(|name| is_switch_off_name(name) || subscript_sets(name))
+                    || printf_count_targets(args)
+                        .iter()
+                        .any(|name| is_switch_off_name(name) || subscript_sets(name)),
+                false,
+            ),
             "read" => (
-                read_variables(args).into_iter().any(is_switch_off_name),
+                read_variables(args)
+                    .into_iter()
+                    .any(|name| is_switch_off_name(name) || subscript_sets(name)),
+                false,
+            ),
+            "unset" => (operands(args).any(subscript_sets), false),
+            // `readonly -a 'A=([++NAME]=1)'` parses whole and sets NAME (Reviewer
+            // #25740, bash 5.3.9); its unquoted form is a parse gap.
+            "readonly" => (operand_subscripts_set(args, &mut found.uncertain), false),
+            "test" | "[" => (variable_test_sets(args.iter().map(String::as_str)), false),
+            // Item 1c (review #25910): `wait -p NAME` sets NAME to the job's id.
+            "wait" => (
+                wait_variable(args)
+                    .is_some_and(|name| is_switch_off_name(name) || subscript_sets(name)),
                 false,
             ),
             "getopts" => (
                 getopts_variable(args).is_some_and(is_switch_off_name),
                 false,
             ),
+            // Each argument is an arithmetic expression (review #25403).
+            "let" => (args.iter().any(|arg| arithmetic_sets(arg)), false),
             "export" => (
                 false,
                 export_names(args).into_iter().any(is_switch_off_name),
             ),
-            "declare" | "typeset" | "local" => declare_switch_off(args),
+            "declare" | "typeset" | "local" => {
+                let (sets, exports) = declare_switch_off(args);
+                let subscripts = operand_subscripts_set(args, &mut found.uncertain);
+                (sets || subscripts, exports)
+            }
             "set" => {
                 if let (Some(span), Some(on)) = (execution.root_span, set_allexport(args)) {
                     allexport_toggles.push((span.start, on));
@@ -1632,6 +2039,10 @@ fn name_target_setters(facts: &CommandFacts, text: &str) -> NameTargetSetters {
             }
             _ => (false, false),
         };
+        // review #25960 (bash 5.3.9): a format the shell builds (`F=%n; printf
+        // "1$F" NAME` sets NAME) may hold a `%n` its value does not show.
+        found.uncertain |=
+            execution.program.normalized == "printf" && printf_format_expands(execution);
         found.exports |= exports;
         match execution.root_span {
             Some(span) if sets => {
@@ -1641,8 +2052,69 @@ fn name_target_setters(facts: &CommandFacts, text: &str) -> NameTargetSetters {
             Some(_) => {}
             None => found.layer_sets |= sets,
         }
-        if let Some(script) = shell_layer_script(execution) {
+        // review #25614 (1), review #25618 (1): `eval`'s words, joined with
+        // spaces, run as a script at its own level (`command eval` and
+        // `builtin eval` are hops with an `eval` execution of their own). So
+        // does a `mapfile`/`readarray` callback's own text (review #25680).
+        let scripts: Vec<String> = match execution.program.normalized.as_str() {
+            "eval" => vec![eval_script(args)],
+            "mapfile" | "readarray" => mapfile_callbacks(args)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for script in scripts {
+            let script = parse_tree_sets(&script);
+            arithmetic_value |= script.arithmetic_value;
+            found.uncertain |= script.uncertain;
+            if !script.sets.is_empty() {
+                match execution.root_span {
+                    Some(span) => {
+                        found.sets = true;
+                        root_sets.push(span.start);
+                    }
+                    None => found.layer_sets = true,
+                }
+            }
+        }
+        if let Some((at, script)) = shell_layer_script(execution) {
             let layer = parse_tree_sets(script);
+            arithmetic_value |= layer.arithmetic_value;
+            match script_word(execution, at) {
+                ScriptWord::AsWritten => {
+                    found.layer_sets |= !layer.sets.is_empty();
+                    found.uncertain |= layer.uncertain;
+                }
+                // A script word the calling shell expands (`bash -c "…$X…"`)
+                // is not the script that runs: a `${NAME:=…}` or `$(( NAME =
+                // 1 ))` there is the calling shell's, which the call's own
+                // scan reads. reviewer's ruling (a) #25574: a setter whose text
+                // lies outside every expansion reaches the inner shell as
+                // written (a value can only stop it running), so it is the
+                // layer's; one that only shows with an expansion's text, or
+                // with the expansions dropped, is the net's.
+                ScriptWord::Expanded { outside, joined } => {
+                    let outside = outside.map(|text| parse_tree_sets(&text));
+                    let joined = joined.map(|text| parse_tree_sets(&text));
+                    found.layer_sets |= outside.as_ref().is_some_and(|tree| !tree.sets.is_empty());
+                    found.uncertain |= !layer.sets.is_empty()
+                        || layer.uncertain
+                        || outside.is_some_and(|tree| tree.uncertain)
+                        || joined.is_some_and(|tree| !tree.sets.is_empty() || tree.uncertain);
+                }
+            }
+        }
+    }
+    // After-0.2.0 item 1 (review #25401, #25408): a script a shell reads from
+    // stdin is a layer like `bash -c`'s. A text the calling shell expands
+    // first is not the script that runs: a setter read in it is the net's.
+    for script in &facts.stdin_scripts {
+        let layer = parse_tree_sets(&script.text);
+        arithmetic_value |= layer.arithmetic_value;
+        if script.expanded {
+            found.uncertain |= !layer.sets.is_empty() || layer.uncertain;
+        } else {
             found.layer_sets |= !layer.sets.is_empty();
             found.uncertain |= layer.uncertain;
         }
@@ -1650,6 +2122,32 @@ fn name_target_setters(facts: &CommandFacts, text: &str) -> NameTargetSetters {
     let root = parse_tree_sets(text);
     found.sets |= !root.sets.is_empty();
     found.uncertain |= root.uncertain;
+    arithmetic_value |= root.arithmetic_value;
+    // review #25618: text this shell evaluates later (a trap's action, `PS4`
+    // under `set -x`, a `${…@P}`) sets what it names there, and no parse of
+    // the call reads it. A switch-off name the call could hand it, quotes
+    // dropped, is the judge's.
+    found.uncertain |= defers_text(facts, text) && mentions_switch_off_name(facts, text);
+    // review #25578 (5), review #25576: after `declare -i`, `typeset -i`,
+    // `local -i` or zsh's `integer`, an assignment's value is arithmetic
+    // (`declare -i X; X=NAME=7` sets NAME, bash 5.3). Which names carry the
+    // attribute is not tracked, so a value that would set a switch-off name
+    // is the judge's, never a Block.
+    if facts.executions.iter().any(declares_integer) {
+        found.uncertain |= arithmetic_value
+            || facts
+                .executions
+                .iter()
+                .filter(|execution| {
+                    matches!(
+                        execution.program.normalized.as_str(),
+                        "declare" | "typeset" | "local" | "integer"
+                    )
+                })
+                .flat_map(|execution| &execution.argv)
+                .filter_map(|arg| arg.split_once('='))
+                .any(|(_, value)| arithmetic_sets(value));
+    }
     root_sets.extend(root.sets);
     root_sets.extend(root.standalone);
     allexport_toggles.sort_unstable();
@@ -1687,8 +2185,9 @@ fn set_allexport(args: &[String]) -> Option<bool> {
             state = Some(on);
         }
         // `o` takes the next word as the option name in any cluster, as in
-        // `set -eo allexport`, unless that word is an option
-        // itself: `set -o -a` lists the settings, then reads `-a`.
+        // `set -eo allexport` (review #25211), unless that word is an option
+        // itself: `set -o -a` lists the settings, then reads `-a` (Reviewer
+        // #25235).
         if letters.contains('o')
             && words
                 .next_if(|word| !word.starts_with(['-', '+']))
@@ -1701,7 +2200,7 @@ fn set_allexport(args: &[String]) -> Option<bool> {
 }
 
 /// `getopts OPTSTRING NAME`: the variable getopts sets. A leading `--` ends
-/// its options, so `getopts -- o NAME` sets `NAME`.
+/// its options, so `getopts -- o NAME` sets `NAME` (review #25218).
 fn getopts_variable(args: &[String]) -> Option<&str> {
     let args = match args.first() {
         Some(first) if first == "--" => &args[1..],
@@ -1721,12 +2220,36 @@ fn printf_variable(args: &[String]) -> Option<&str> {
     }
 }
 
-/// The variables `read` sets: every word after its options, and the array
-/// of `-a`. The value of `-d`, `-i`, `-n`, `-N`, `-p`, `-t` and `-u` is
-/// data, never a name (`read -p NAME x` sets `x`).
+/// The variable `wait -p` sets to the job's id: `-p NAME`, `-pNAME`, or `p`
+/// in a cluster (`-np NAME`), in any option word before the first operand;
+/// after `--` it is an operand (bash 5.3.9, measured).
+fn wait_variable(args: &[String]) -> Option<&str> {
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let options = arg
+            .strip_prefix('-')
+            .filter(|options| !options.is_empty() && *options != "-")?;
+        if let Some(at) = options.find('p') {
+            let rest = &options[at + 1..];
+            return if rest.is_empty() {
+                words.next().map(String::as_str)
+            } else {
+                Some(rest)
+            };
+        }
+    }
+    None
+}
+
+/// The scalar variables `read` sets: every word after its options. The
+/// value of `-d`, `-i`, `-n`, `-N`, `-p`, `-t` and `-u` is data, never a
+/// name (`read -p NAME x` sets `x`). With bash's `-a` or zsh's `-A` it sets
+/// only an array, which is never exported, and leaves every other name alone
+/// (bash 5.3, zsh 5.9: reviewer's ruling (B) #25484), so nothing.
 fn read_variables(args: &[String]) -> Vec<&str> {
     let mut names = Vec::new();
     let mut index = 0;
+    let mut array = false;
     while index < args.len() {
         let arg = args[index].as_str();
         index += 1;
@@ -1739,28 +2262,26 @@ fn read_variables(args: &[String]) -> Vec<&str> {
             break;
         };
         for (at, option) in options.char_indices() {
+            if option == 'A' {
+                array = true;
+            }
             if "adinNptu".contains(option) {
-                let rest = &options[at + option.len_utf8()..];
-                let value = if rest.is_empty() {
+                // The value is the rest of the cluster, or the next word.
+                if options[at + option.len_utf8()..].is_empty() {
                     index += 1;
-                    args.get(index - 1).map(String::as_str)
-                } else {
-                    Some(rest)
-                };
-                if option == 'a' {
-                    names.extend(value);
                 }
+                array |= option == 'a';
                 break;
             }
         }
     }
-    names
+    if array { Vec::new() } else { names }
 }
 
 /// The names a bare `export` exports: words without `=` after its options.
 /// `export -n` removes the export (the strip check's) and `-f` names
 /// functions, so neither exports a variable. `-p` prints only when no name
-/// follows: `export -p NAME` exports `NAME`, unlike
+/// follows: `export -p NAME` exports `NAME` (review #25218, bash 5.3), unlike
 /// `declare -p`.
 fn export_names(args: &[String]) -> Vec<&str> {
     let mut names = Vec::new();
@@ -1784,13 +2305,16 @@ fn export_names(args: &[String]) -> Vec<&str> {
     names
 }
 
-/// `declare`, `typeset` and `local`: (a nameref to a switch-off variable,
-/// a switch-off variable exported with `-x`: a bare name, or a nameref's
-/// target, since `-nx` exports the variable the nameref names). `+n`/`+x`
-/// turn the attribute off; `-f`/`-F` name functions and `-p` prints, so they
-/// set nothing.
+/// `declare`, `typeset` and `local`: (a nameref to a switch-off variable or
+/// a zsh tie whose scalar is one, a switch-off variable exported with `-x`:
+/// a bare name, or a nameref's target, since `-nx` exports the variable the
+/// nameref names). `+n`/`+x` turn the attribute off; `-f`/`-F` name
+/// functions and `-p` prints, so they set nothing. zsh's `typeset -T SCALAR
+/// array` writes the array's elements into the scalar, which stays exported
+/// (review #25478; review #25484); with the name on the array side it becomes an
+/// array, which no program gets.
 fn declare_switch_off(args: &[String]) -> (bool, bool) {
-    let (mut nameref, mut exported) = (false, false);
+    let (mut nameref, mut exported, mut tie) = (false, false, false);
     let (mut names, mut values) = (Vec::new(), Vec::new());
     let mut options_done = false;
     for arg in args {
@@ -1810,6 +2334,9 @@ fn declare_switch_off(args: &[String]) -> (bool, bool) {
             if letters.contains('x') {
                 exported = on;
             }
+            if letters.contains('T') {
+                tie = on;
+            }
             continue;
         }
         options_done = true;
@@ -1819,25 +2346,627 @@ fn declare_switch_off(args: &[String]) -> (bool, bool) {
         }
     }
     let nameref_target = nameref && values.into_iter().any(is_switch_off_name);
+    let tied_scalar = tie && names.first().is_some_and(|name| is_switch_off_name(name));
     (
-        nameref_target,
+        nameref_target || tied_scalar,
         exported && (nameref_target || names.into_iter().any(is_switch_off_name)),
     )
 }
 
+/// Whether `execution` gives a name the integer attribute: `declare`,
+/// `typeset` or `local` with `i` in an option cluster before `--`, or zsh's
+/// `integer`.
+fn declares_integer(execution: &Execution) -> bool {
+    match execution.program.normalized.as_str() {
+        "integer" => true,
+        "declare" | "typeset" | "local" => execution
+            .argv
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .filter_map(|arg| arg.strip_prefix('-'))
+            .any(|letters| {
+                letters.chars().all(|letter| letter.is_ascii_alphabetic()) && letters.contains('i')
+            }),
+        _ => false,
+    }
+}
+
+/// The words after a builtin's options: `-…`/`+…` words before the first
+/// other word, and a `--` that ends them, are skipped.
+fn operands(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut options = true;
+    args.iter().map(String::as_str).filter(move |arg| {
+        if options && *arg == "--" {
+            options = false;
+            return false;
+        }
+        if options && arg.len() > 1 && arg.starts_with(['-', '+']) {
+            return false;
+        }
+        options = false;
+        true
+    })
+}
+
+/// `eval`'s script: its words joined with spaces, as bash joins them, after
+/// a leading `--`.
+fn eval_script(args: &[String]) -> String {
+    match args.first() {
+        Some(first) if first == "--" => args[1..].join(" "),
+        _ => args.join(" "),
+    }
+}
+
+/// Whether the call holds text this shell evaluates later, which no parse of
+/// it reads (review #25618, bash 5.3.9): a `trap` that sets an action (DEBUG
+/// runs it before every command), a `mapfile`/`readarray` callback that is
+/// not plainly inert (review #25649: `-C eval` evaluates each line it reads),
+/// an assignment to `PS4` (expanded on each trace line under `set -x`) or a
+/// `${…@P}`, in the text or in a word as the shell passes it on (`declare
+/// P"S4"=…`).
+fn defers_text(facts: &CommandFacts, text: &str) -> bool {
+    facts
+        .executions
+        .iter()
+        .any(|execution| match execution.program.normalized.as_str() {
+            "trap" => first_operand(&execution.argv).is_some_and(|(at, action)| {
+                !action.is_empty()
+                    && action != "-"
+                    && !inert_trap_action(execution, at, action, text)
+            }),
+            "mapfile" | "readarray" => mapfile_callbacks(&execution.argv)
+                .into_iter()
+                .any(|callback| !inert_callback(callback, text)),
+            _ => false,
+        })
+        || ["PS4", "@P}"].iter().any(|needle| {
+            text.contains(needle)
+                || facts
+                    .executions
+                    .iter()
+                    .any(|execution| execution.argv.iter().any(|arg| arg.contains(needle)))
+        })
+}
+
+/// The first of a builtin's [`operands`] and its index in `args`.
+fn first_operand(args: &[String]) -> Option<(usize, &str)> {
+    let mut options = true;
+    args.iter().enumerate().find_map(|(at, arg)| {
+        if options && arg == "--" {
+            options = false;
+            return None;
+        }
+        if options && arg.len() > 1 && arg.starts_with(['-', '+']) {
+            return None;
+        }
+        Some((at, arg.as_str()))
+    })
+}
+
+/// Item 1c (review #25896): a `trap` action proved inert, which the deferred
+/// text net leaves out. Every proof must hold, so anything unproven stays the
+/// net's: the action is one literal word where the call defines it (nothing
+/// in it expands then); it parses whole; each command in it is a simple
+/// command with no assignment and no redirection (`{NAME}>` sets NAME,
+/// bash 5.3.9), of a literal program on the inert list
+/// ([`inert_trap_program`]) that the call does not redefine; its only
+/// expansions are plain ([`plain_expansions`]); and it would not match this
+/// rule on its own ([`action_switches_off`]).
+fn inert_trap_action(execution: &Execution, at: usize, action: &str, call_text: &str) -> bool {
+    use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
+
+    let text = &execution.scope_text;
+    let mut budget = Budget::for_input(text.len());
+    let call = parse_tolerant(text, &mut budget);
+    let words = argument_words(&call.list, &execution.argv, at);
+    if words.is_empty() || !words.iter().all(|word| word.literal) {
+        return false;
+    }
+    let mut budget = Budget::for_input(action.len());
+    let parse = parse_tolerant(action, &mut budget);
+    if parse.budget_exhausted || budget.is_exhausted() || !parse.gaps.is_empty() {
+        return false;
+    }
+    parse
+        .list
+        .pipelines
+        .iter()
+        .flat_map(|pipeline| &pipeline.commands)
+        .all(|command| match command {
+            FactsCommand::Simple(simple) => {
+                simple.assignments.is_empty()
+                    && simple.redirections.is_empty()
+                    && simple.program.as_ref().is_some_and(|program| {
+                        program.literal
+                            && !redefines(call_text, &program.value)
+                            && inert_trap_program(&program.value, &simple.args)
+                    })
+                    && simple
+                        .program
+                        .iter()
+                        .chain(&simple.args)
+                        .all(|word| plain_expansions(&word.raw))
+            }
+            FactsCommand::Compound(_) => false,
+        })
+        && !action_switches_off(action)
+}
+
+/// review #25925: a trap action's own commands get every check this rule
+/// gives the same command at the top level (a plugin file, an install copy,
+/// the global configs, pi settings, Vibe; both tiers), so the narrowing never
+/// loosens what writing it there would be: an `rm` of a plugin file in the
+/// action is not inert, while an unresolved `rmdir -- "$T"` is, as it is at
+/// the top level. The action text is shorter than the call's, so a trap in
+/// it ends the recursion.
+///
+/// A backstop that no row decides today (an equivalent mutant per 1c-m1):
+/// the walker already reads a trap's text as a nested command, and this
+/// rule checks its file effects, setters and text at the call's level. It
+/// keeps the guarantee whatever the walker does.
+fn action_switches_off(action: &str) -> bool {
+    let call = ToolCall {
+        provider: "anthropic".into(),
+        call_id: String::new(),
+        name: "Bash".into(),
+        arguments: serde_json::json!({ "command": action }),
+        index: None,
+    };
+    agent_plugin_switch_off(&call, false) || agent_plugin_switch_off(&call, true)
+}
+
+/// Whether the call may give `program` another meaning: a function of that
+/// name (`echo() { eval "$1"; }` runs the action's words as code, bash
+/// 5.3.9), an exported one (`BASH_FUNC_…`), or any `alias`.
+fn redefines(call_text: &str, program: &str) -> bool {
+    [
+        format!("{program}()"),
+        format!("{program} ()"),
+        format!("function {program}"),
+    ]
+    .iter()
+    .any(|definition| call_text.contains(definition.as_str()))
+        || call_text.contains("BASH_FUNC_")
+        || call_text.contains("alias")
+}
+
+/// The inert list of review #25896: `rm`, `rmdir`, `kill`, `echo`, `true`,
+/// `:`; `printf` when [`inert_printf`]; and `wait` when every word is
+/// literal and none is `-p` in a cluster (`wait -p NAME` sets NAME, and so
+/// does `wait "$P"` with `P=-pNAME`, bash 5.3.9).
+fn inert_trap_program(program: &str, args: &[crate::command_facts::syntax::FactsWord]) -> bool {
+    match program {
+        "rm" | "rmdir" | "kill" | "echo" | "true" | ":" => true,
+        "printf" => inert_printf(args),
+        "wait" => args
+            .iter()
+            .all(|arg| arg.literal && !(arg.value.starts_with('-') && arg.value.contains('p'))),
+        _ => false,
+    }
+}
+
+/// `printf` with no option before its format (`-v NAME` sets NAME), a
+/// format word that is literal (`printf $F` and `printf "$F"` set the name
+/// their value brings, bash 5.3.9) and that has no `%n` conversion
+/// ([`has_count_conversion`]). Words after the format are data.
+fn inert_printf(args: &[crate::command_facts::syntax::FactsWord]) -> bool {
+    let mut words = args.iter();
+    let Some(mut format) = words.next() else {
+        return true;
+    };
+    if format.literal && format.value == "--" {
+        let Some(next) = words.next() else {
+            return true;
+        };
+        format = next;
+    }
+    format.literal && !format.value.starts_with('-') && !has_count_conversion(&format.value)
+}
+
+/// Whether a `printf` format has an `n` conversion, which stores the count
+/// printed so far into the next argument as a variable (`printf 'ab%n'
+/// NAME`, `%5n`, `%%%n` set NAME; `%%n` does not; bash 5.3.9).
+fn has_count_conversion(format: &str) -> bool {
+    let bytes = format.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            at += 1;
+            continue;
+        }
+        at += 1;
+        while bytes
+            .get(at)
+            .is_some_and(|byte| b"-+ #'0123456789.*hlLqjzt".contains(byte))
+        {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'n') {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The words `printf`'s `%n` may store into: every argument after a format
+/// with an `n` conversion, since bash reuses the format while arguments
+/// remain (`printf '%s%n' a X b NAME` sets NAME, bash 5.3.9). After a
+/// `-v NAME` or `-vNAME`, and a `--`.
+fn printf_count_targets(args: &[String]) -> &[String] {
+    let mut rest = args;
+    match rest.first().map(String::as_str) {
+        Some("-v") => rest = rest.get(2..).unwrap_or_default(),
+        Some(first) if first.starts_with("-v") => rest = &rest[1..],
+        _ => {}
+    }
+    if rest.first().is_some_and(|word| word == "--") {
+        rest = &rest[1..];
+    }
+    match rest.split_first() {
+        Some((format, targets)) if has_count_conversion(format) => targets,
+        _ => &[],
+    }
+}
+
+/// Where `printf`'s format word sits in `args`: after a `-v NAME` or
+/// `-vNAME`, and a `--`, as [`printf_count_targets`] reads it.
+fn printf_format_at(args: &[String]) -> Option<usize> {
+    let mut at = match args.first().map(String::as_str) {
+        Some("-v") => 2,
+        Some(first) if first.starts_with("-v") => 1,
+        _ => 0,
+    };
+    if args.get(at).is_some_and(|word| word == "--") {
+        at += 1;
+    }
+    (at < args.len()).then_some(at)
+}
+
+/// Whether a `printf` call's format is a word the shell expands (or one the
+/// lookup cannot place) with a switch-off name after it: the `%n` it may
+/// build would set that name, so it is the net's (review #25960).
+fn printf_format_expands(execution: &Execution) -> bool {
+    use crate::command_facts::syntax::{Budget, parse_tolerant};
+
+    let args = &execution.argv;
+    let Some(at) = printf_format_at(args) else {
+        return false;
+    };
+    if !args[at + 1..]
+        .iter()
+        .any(|name| is_switch_off_name(name) || subscript_sets(name))
+    {
+        return false;
+    }
+    let text = &execution.scope_text;
+    let mut budget = Budget::for_input(text.len());
+    let parse = parse_tolerant(text, &mut budget);
+    // A literal decoy with the same value in the pipeline (`printf '1$F' NAME
+    // | printf "1$F" NAME` under lastpipe, truth probe 30) may only make the
+    // reading stricter (review #25985), as in `inert_trap_action`.
+    let words = argument_words(&parse.list, args, at);
+    words.is_empty() || words.iter().any(|word| !word.literal)
+}
+
+/// Whether every expansion in a word's raw text is a plain `$NAME`,
+/// `${NAME}` or a double-quoted `$@`: no other parameter form or operator,
+/// no substitution or backtick, no `$'…'` or `$"…"`, and no unquoted tilde,
+/// glob or brace. Single-quoted text is data; a backslash outside it
+/// escapes the next byte.
+fn plain_expansions(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        match (quote, bytes[at]) {
+            (Some(b'\''), b'\'') => quote = None,
+            (Some(b'\''), _) => {}
+            (_, b'\\') => at += 1,
+            (None, open @ (b'\'' | b'"')) => quote = Some(open),
+            (Some(_), b'"') => quote = None,
+            (_, b'`') => return false,
+            (_, b'$') => {
+                let rest = &raw[at + 1..];
+                at += if quote.is_some() && rest.starts_with('@') {
+                    1
+                } else if let Some(braced) = rest.strip_prefix('{') {
+                    match braced.find('}') {
+                        Some(end) if valid_name(&braced[..end]) => end + 2,
+                        _ => return false,
+                    }
+                } else {
+                    let end = rest
+                        .find(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
+                        .unwrap_or(rest.len());
+                    if !valid_name(&rest[..end]) {
+                        return false;
+                    }
+                    end
+                };
+            }
+            (None, b'~' | b'*' | b'?' | b'[' | b'{') => return false,
+            _ => {}
+        }
+        at += 1;
+    }
+    true
+}
+
+/// [`defers_text`], or another way the call hands this shell text to run:
+/// `eval` (also behind `command` or `builtin`), `source` or `.`, `alias`,
+/// or a program word that is not literal. A setter there is in no parse of
+/// the call, so the raw facts cannot vouch for a rewrite (ruling (b), Reviewer
+/// #25618).
+fn evaluates_text_later(facts: &CommandFacts, text: &str) -> bool {
+    defers_text(facts, text)
+        || facts.executions.iter().any(|execution| {
+            !execution.program.literal
+                || matches!(
+                    execution.program.normalized.as_str(),
+                    "eval" | "source" | "." | "alias"
+                )
+        })
+}
+
+/// Every `-C CALLBACK` of a `mapfile`/`readarray` call, in any option
+/// cluster (`-Ceval`, `-tC eval`). The values of `-d`, `-n`, `-O`, `-s`,
+/// `-u` and `-c` are data; the first word that is no option ends them.
+fn mapfile_callbacks(args: &[String]) -> Vec<&str> {
+    let mut callbacks = Vec::new();
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let Some(options) = arg.strip_prefix('-').filter(|options| !options.is_empty()) else {
+            break;
+        };
+        if options == "-" {
+            break;
+        }
+        for (at, option) in options.char_indices() {
+            if "dnOsuCc".contains(option) {
+                let rest = &options[at + option.len_utf8()..];
+                let value = if rest.is_empty() {
+                    words.next().map(String::as_str)
+                } else {
+                    Some(rest)
+                };
+                if option == 'C' {
+                    callbacks.extend(value);
+                }
+                break;
+            }
+        }
+    }
+    callbacks
+}
+
+/// Whether a `mapfile` callback is plainly inert (review #25649): the whole
+/// callback one word, `true`, `:`, `echo`, `printf` or a literal path
+/// (another process, which sets nothing here), unless the call defines a
+/// function of that name. bash evaluates the whole callback text (Reviewer
+/// #25680: `-C ': $(( NAME = 7 ))'` and `-C 'printf -v NAME'` set NAME,
+/// bash 5.3.9), so a blank or an expansion is not inert; nor is anything else
+/// (`eval`, `source`, a function).
+fn inert_callback(callback: &str, text: &str) -> bool {
+    let one_word = !callback.contains(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '$' | '`' | '\'' | '"' | '\\' | ';' | '&' | '|')
+    });
+    let named = matches!(callback, "true" | ":" | "echo" | "printf");
+    let path = callback.contains('/');
+    one_word
+        && (named || path)
+        && ![
+            format!("{callback}()"),
+            format!("{callback} ()"),
+            format!("function {callback}"),
+        ]
+        .iter()
+        .any(|definition| text.contains(definition.as_str()))
+}
+
+/// Whether a switch-off name shows in the call with quotes and backslashes
+/// dropped (`OPEN''CODE_PURE`), in its text or in a word as the shell passes
+/// it on.
+fn mentions_switch_off_name(facts: &CommandFacts, text: &str) -> bool {
+    std::iter::once(text)
+        .chain(
+            facts
+                .executions
+                .iter()
+                .flat_map(|execution| execution.argv.iter().map(String::as_str)),
+        )
+        .map(unquoted)
+        .any(|word| {
+            SWITCH_OFF_VARIABLES
+                .iter()
+                .filter_map(|variable| variable.strip_suffix('='))
+                .any(|name| word.contains(name))
+        })
+}
+
+/// `text` with every quote and backslash dropped.
+fn unquoted(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+        .collect()
+}
+
+/// How the word that holds a shell layer's script reaches the inner shell.
+enum ScriptWord {
+    /// A literal word, or none with that value: the script runs as written.
+    AsWritten,
+    /// A word the calling shell expands first (`bash -c "…$X…"`, or quoting
+    /// a normalizer decoded into such a word): the script with every one of
+    /// the calling shell's expansions replaced by `_` (`outside`: what lies
+    /// outside them all) and with each dropped (`joined`); `None` when the
+    /// scan cannot anchor the expansions or the rest is not one literal word.
+    Expanded {
+        outside: Option<String>,
+        joined: Option<String>,
+    },
+}
+
+/// Each word at an execution's argument position `at` in `list`: in each
+/// top-level simple command whose last words' values are `argv`, the word at
+/// that position (review #25576: never another word with the same value).
+fn argument_words<'a>(
+    list: &'a crate::command_facts::syntax::FactsList,
+    argv: &[String],
+    at: usize,
+) -> Vec<&'a crate::command_facts::syntax::FactsWord> {
+    use crate::command_facts::syntax::{FactsCommand, FactsWord};
+
+    list.pipelines
+        .iter()
+        .flat_map(|pipeline| &pipeline.commands)
+        .filter_map(|command| match command {
+            FactsCommand::Simple(simple) => Some(simple),
+            FactsCommand::Compound(_) => None,
+        })
+        .filter_map(|simple| {
+            let words: Vec<&FactsWord> = simple.program.iter().chain(&simple.args).collect();
+            // The shell's own word, then exactly its arguments.
+            let tail = &words[words.len().checked_sub(argv.len())?.checked_sub(1)? + 1..];
+            tail.iter()
+                .zip(argv)
+                .all(|(word, arg)| word.value == *arg)
+                .then(|| tail.get(at).copied())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The word that holds a shell layer's script, `argv[at]`, read from the
+/// execution's own text: in each command there whose last words' values are
+/// the execution's `argv`, the word at the script's own position (Reviewer
+/// #25576: never another word with the same value, such as a `$0` decoy or
+/// another stage). A literal one, or none found, reads as written; so a
+/// decoy can only make the reading stricter.
+fn script_word(execution: &Execution, at: usize) -> ScriptWord {
+    use crate::command_facts::syntax::{Budget, parse_tolerant};
+
+    let text = &execution.scope_text;
+    let mut budget = Budget::for_input(text.len());
+    let parse = parse_tolerant(text, &mut budget);
+    let words = argument_words(&parse.list, &execution.argv, at);
+    let [word, ..] = words.as_slice() else {
+        return ScriptWord::AsWritten;
+    };
+    if words.iter().any(|word| word.literal) {
+        return ScriptWord::AsWritten;
+    }
+    let regions = expansion_regions(word);
+    let skeleton = |with: &str| {
+        regions
+            .as_ref()
+            .and_then(|regions| replaced(&word.raw, regions, with))
+            .and_then(|raw| literal_value(&raw))
+    };
+    ScriptWord::Expanded {
+        outside: skeleton("_"),
+        joined: skeleton(""),
+    }
+}
+
+/// Every part of `word`'s raw text the calling shell expands, sorted: each
+/// substitution's span, each `$((…))` and each parameter expansion; `None`
+/// when [`expanding_dollars`] cannot anchor them.
+fn expansion_regions(
+    word: &crate::command_facts::syntax::FactsWord,
+) -> Option<Vec<(usize, usize)>> {
+    let raw = word.raw.as_str();
+    let masks = masks_in(
+        word.span,
+        raw.len(),
+        word.expansions.iter().map(|expansion| expansion.span),
+    )?;
+    let scan = expanding_dollars(raw, &masks, ScanMode::Word)?;
+    let mut regions = masks;
+    // An arithmetic text is recorded past its `$((` or `$[`, up to its `))`
+    // or `]`.
+    regions.extend(scan.arithmetic.iter().map(|&(start, end)| {
+        if raw[..start].ends_with("$[") {
+            (start - 2, end + 1)
+        } else {
+            (start - 3, end + 2)
+        }
+    }));
+    for &dollar in &scan.dollars {
+        regions.push((dollar, parameter_end(raw, dollar)?));
+    }
+    regions.sort_unstable();
+    Some(regions)
+}
+
+/// The end of the parameter expansion whose `$` is at `dollar`: past the `}`
+/// the parser closes a `${` with, past a name, or past one special
+/// parameter; a `$` followed by none of these is itself.
+fn parameter_end(raw: &str, dollar: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    match bytes.get(dollar + 1) {
+        Some(b'{') => crate::command_facts::syntax::find_brace_close(raw, dollar + 2, bytes.len())
+            .map(|close| close + 1),
+        Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => Some(
+            dollar
+                + 1
+                + bytes[dollar + 1..]
+                    .iter()
+                    .take_while(|&&byte| byte == b'_' || byte.is_ascii_alphanumeric())
+                    .count(),
+        ),
+        Some(&byte) if byte.is_ascii_digit() || b"@*#?$!-".contains(&byte) => Some(dollar + 2),
+        _ => Some(dollar + 1),
+    }
+}
+
+/// `raw` with each of `regions` (sorted; overlaps merged) replaced by `with`.
+fn replaced(raw: &str, regions: &[(usize, usize)], with: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut at = 0;
+    for &(start, end) in regions {
+        if start >= at {
+            out.push_str(raw.get(at..start)?);
+            out.push_str(with);
+        }
+        at = at.max(end);
+    }
+    out.push_str(raw.get(at..)?);
+    Some(out)
+}
+
+/// The value of `word` when its text parses as exactly one literal word.
+fn literal_value(word: &str) -> Option<String> {
+    use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
+
+    let mut budget = Budget::for_input(word.len());
+    let parse = parse_tolerant(word, &mut budget);
+    let [pipeline] = parse.list.pipelines.as_slice() else {
+        return None;
+    };
+    let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice() else {
+        return None;
+    };
+    let program = simple.program.as_ref()?;
+    (simple.args.is_empty()
+        && simple.assignments.is_empty()
+        && simple.redirections.is_empty()
+        && program.literal)
+        .then(|| program.value.clone())
+}
+
 /// The script of a shell layer (`bash -c SCRIPT`, `-lc`, `-l -c`, `-o
 /// pipefail -c`, `+O extglob -c`, `-c -- SCRIPT`): the argument after the
-/// first option cluster that holds `c`, past a `--`. `None` for a script
-/// file or no `-c`.
-fn shell_layer_script(execution: &Execution) -> Option<&str> {
+/// first option cluster that holds `c`, past a `--`, with its index in
+/// `argv`. `None` for a script file or no `-c`.
+fn shell_layer_script(execution: &Execution) -> Option<(usize, &str)> {
     if !matches!(
         execution.program.normalized.as_str(),
         "bash" | "sh" | "dash" | "zsh" | "ksh"
     ) {
         return None;
     }
-    let mut args = execution.argv.iter();
-    while let Some(arg) = args.next() {
+    let mut args = execution.argv.iter().map(String::as_str).enumerate();
+    while let Some((_, arg)) = args.next() {
         if arg == "--rcfile"
             || arg == "--init-file"
             || arg == "-o"
@@ -1857,10 +2986,10 @@ fn shell_layer_script(execution: &Execution) -> Option<&str> {
             && letters.chars().all(|letter| letter.is_ascii_alphabetic())
             && letters.contains('c')
         {
-            let script = args.next().map(String::as_str);
-            // `bash -c -- SCRIPT` runs SCRIPT.
-            return if script == Some("--") {
-                args.next().map(String::as_str)
+            let script = args.next();
+            // `bash -c -- SCRIPT` runs SCRIPT (review #25218).
+            return if script.is_some_and(|(_, script)| script == "--") {
+                args.next()
             } else {
                 script
             };
@@ -1869,7 +2998,7 @@ fn shell_layer_script(execution: &Execution) -> Option<&str> {
     None
 }
 
-/// The parse-tree setters of a text:
+/// The parse-tree setters of a text (review #25339, review #25345):
 /// - `sets`: where each `for NAME in`/`select NAME in`, or `${NAME:=…}`/
 ///   `${NAME=…}` at a `$` the shell expands, starts;
 /// - `standalone`: where each standalone literal `NAME=` (no program) starts;
@@ -1884,6 +3013,9 @@ struct TreeSets {
     sets: Vec<usize>,
     standalone: Vec<usize>,
     uncertain: bool,
+    /// An assignment value (`X=NAME=7`) that would set a switch-off name if
+    /// the shell read it as arithmetic (the integer attribute).
+    arithmetic_value: bool,
 }
 
 /// [`TreeSets`] of `text`. An incomplete parse reads no setter and no
@@ -1903,13 +3035,50 @@ fn parse_tree_sets(text: &str) -> TreeSets {
     let parse = parse_tolerant(text, &mut budget);
     if parse.budget_exhausted || budget.is_exhausted() || !parse.gaps.is_empty() {
         return TreeSets {
-            uncertain: mentions_default(text),
+            uncertain: mentions_default(text)
+                || compound_values_set(text) != Some(false)
+                || mentions_fd_variable(text),
             ..TreeSets::default()
         };
     }
     let mut found = TreeSets::default();
     list_switch_off_sets(&parse.list, &mut found);
     found
+}
+
+/// Whether a redirection after a `{NAME}` word gives NAME a new fd (Reviewer
+/// #25915, bash 5.3.9): every operator but `&>`, `&>>` and `>&word` (one
+/// kind in the parse) and a close (`>&-`, `<&-`).
+fn opens_fd(redirection: &crate::command_facts::syntax::FactsRedirection) -> bool {
+    use crate::command_ast::RedirectionKind;
+
+    match redirection.kind {
+        RedirectionKind::CombinedOutput | RedirectionKind::CombinedAppend => false,
+        RedirectionKind::DuplicateOutput | RedirectionKind::DuplicateInput => {
+            redirection.target.value != "-"
+        }
+        _ => true,
+    }
+}
+
+/// Whether `text` holds a `{…}` naming a switch-off variable right before a
+/// `<` or `>`: a variable fd that a parse with a gap could not place (after
+/// a compound or a function definition, review #25915). The net's.
+fn mentions_fd_variable(text: &str) -> bool {
+    text.match_indices('}').any(|(close, _)| {
+        matches!(text.as_bytes().get(close + 1), Some(b'<' | b'>'))
+            && text[..close].rfind('{').is_some_and(|open| {
+                // `${NAME}>file` reads NAME: not a variable fd.
+                if text[..open].ends_with('$') {
+                    return false;
+                }
+                let inner = &text[open + 1..close];
+                SWITCH_OFF_VARIABLES
+                    .iter()
+                    .filter_map(|variable| variable.strip_suffix('='))
+                    .any(|name| inner.contains(name))
+            })
+    })
 }
 
 /// Whether `text` holds `${NAME:=` or `${NAME=` for a switch-off name.
@@ -1933,7 +3102,10 @@ fn list_switch_off_sets(list: &crate::command_facts::syntax::FactsList, found: &
     use crate::command_facts::syntax::{FactsCommand, FactsRedirection, FactsWord};
 
     /// A default in `raw` (starting at `at` in the parse) is a setter where
-    /// the scan confirms its `$` expands, and the net's anywhere else.
+    /// the scan confirms its `$` expands, and the net's anywhere else. So is
+    /// an assignment in arithmetic text the shell evaluates (review #25403,
+    /// #25576; review #25578): a `$((…))` or `$[…]`, a `${A[…]}` subscript,
+    /// a `${S:…}` offset or length, or all of `raw` in [`ScanMode::Arith`].
     fn expanding_text(
         raw: &str,
         masks: Option<Vec<(usize, usize)>>,
@@ -1941,18 +3113,44 @@ fn list_switch_off_sets(list: &crate::command_facts::syntax::FactsList, found: &
         at: usize,
         found: &mut TreeSets,
     ) {
-        if !mentions_default(raw) {
+        let defaults = mentions_default(raw);
+        let names = SWITCH_OFF_VARIABLES.iter().any(|variable| {
+            variable
+                .strip_suffix('=')
+                .is_some_and(|name| raw.contains(name))
+        });
+        let arithmetic_text = mode == ScanMode::Arith || raw.contains("((") || raw.contains("$[");
+        if !defaults && !(names && (arithmetic_text || raw.contains("${"))) {
             return;
         }
-        match masks.and_then(|masks| expanding_dollars(raw, &masks, mode)) {
-            Some(dollars) if dollars.iter().any(|&dollar| default_at(raw, dollar)) => {
-                found.sets.push(at);
-            }
-            _ => found.uncertain = true,
+        let Some((scan, masks)) = masks.and_then(|masks| {
+            let scan = expanding_dollars(raw, &masks, mode)?;
+            Some((scan, masks))
+        }) else {
+            // Nothing anchors the scan: the net's (review #25345).
+            found.uncertain |= defaults || (names && arithmetic_text && arithmetic_sets(raw));
+            return;
+        };
+        let braces: Vec<(usize, usize)> = scan
+            .dollars
+            .iter()
+            .flat_map(|&dollar| brace_arithmetic(raw, dollar))
+            .collect();
+        let set = scan.dollars.iter().any(|&dollar| default_at(raw, dollar))
+            || scan
+                .arithmetic
+                .iter()
+                .chain(&braces)
+                .any(|&(start, end)| arithmetic_sets(&unmasked(raw, start, end, &masks)));
+        if set {
+            found.sets.push(at);
+        } else if defaults {
+            found.uncertain = true;
         }
     }
     fn word(word: &FactsWord, mode: ScanMode, found: &mut TreeSets) {
-        if !word.literal {
+        // A literal word expands nothing, except as arithmetic text.
+        if !word.literal || mode == ScanMode::Arith {
             let masks = masks_in(
                 word.span,
                 word.raw.len(),
@@ -1997,10 +3195,63 @@ fn list_switch_off_sets(list: &crate::command_facts::syntax::FactsList, found: &
         match command {
             FactsCommand::Simple(simple) => {
                 for assignment in &simple.assignments {
-                    if simple.program.is_none() && is_switch_off_name(&assignment.name) {
+                    // `NAME=(…)` makes an array, which no program gets
+                    // (reviewer's ruling (B) #25484).
+                    if simple.program.is_none()
+                        && !assignment.array
+                        && is_switch_off_name(&assignment.name)
+                    {
                         found.standalone.push(assignment.span.start);
                     }
+                    // Its subscripts are arithmetic, though (review #25652,
+                    // review #25710): `A=([++NAME]=1)` sets NAME. A value the
+                    // scan can't follow is the net's (review #25767).
+                    if assignment.array {
+                        match compound_subscripts_set(&assignment.value.raw) {
+                            Some(true) => found.sets.push(assignment.span.start),
+                            Some(false) => {}
+                            None => found.uncertain = true,
+                        }
+                    }
+                    found.arithmetic_value |=
+                        !assignment.array && arithmetic_sets(&assignment.value.raw);
                     word(&assignment.value, ScanMode::Word, found);
+                }
+                // zsh's `NAME[…]=` writes the switch-off scalar; bash reads
+                // any `A[…]=`'s subscript as arithmetic (review #25576), as
+                // it reads the operands of a `[[ … ]]` number test.
+                if let Some(program) = &simple.program
+                    && (subscript_assignment(&program.raw)
+                        || assignment_subscript(&program.raw).is_some_and(arithmetic_sets)
+                        || (program.raw == "[["
+                            && test_operands_set(simple.args.iter().map(|arg| arg.raw.as_str()))))
+                {
+                    found.sets.push(program.span.start);
+                }
+                // Item 1c (review #25910, review #25915): an unquoted `{NAME}`
+                // argument right before a redirection operator is a variable
+                // fd, and the shell sets NAME to the fd number (bash 5.3.9,
+                // zsh 5.9); in `{A[…]}` the subscript is arithmetic. So is
+                // the program's own word when a command follows (`{NAME}>file
+                // true` sets NAME, review #25960, truth probe 26). Not with a
+                // blank between, quotes, the program's word alone
+                // (`{NAME}>file`), `&>`, `>&word` or a close (`>&-`, `<&-`),
+                // all measured to set nothing; `{NAME[0]}` writes an array
+                // element, which is never exported (reviewer's ruling (B)).
+                let program = simple.program.iter().filter(|_| !simple.args.is_empty());
+                for argument in program.chain(&simple.args) {
+                    let target = argument
+                        .raw
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.strip_suffix('}'))
+                        .is_some_and(|inner| is_switch_off_name(inner) || subscript_sets(inner));
+                    if target
+                        && simple.redirections.iter().any(|redirection| {
+                            redirection.span.start == argument.span.end && opens_fd(redirection)
+                        })
+                    {
+                        found.sets.push(argument.span.start);
+                    }
                 }
                 for each in simple.program.iter().chain(&simple.args) {
                     word(each, ScanMode::Word, found);
@@ -2016,9 +3267,34 @@ fn list_switch_off_sets(list: &crate::command_facts::syntax::FactsList, found: &
                 {
                     found.sets.push(compound.span.start);
                 }
-                // `(( … ))`: its one word is arithmetic text, where quotes
-                // hide no `$`.
-                let mode = if compound.shape == CompoundKind::Arith {
+                // A `[[ … ]]` with operators is one data word: its number
+                // tests' operands are arithmetic (review #25576, review #25578).
+                if compound.shape == CompoundKind::Test
+                    && compound.words.iter().any(|word| {
+                        let masks = masks_in(
+                            word.span,
+                            word.raw.len(),
+                            word.expansions.iter().map(|expansion| expansion.span),
+                        );
+                        let text = match masks {
+                            Some(masks) => unmasked(&word.raw, 0, word.raw.len(), &masks),
+                            None => word.raw.clone(),
+                        };
+                        test_operands_set(blank_split(&text))
+                    })
+                {
+                    found.sets.push(compound.span.start);
+                }
+                // `(( … ))` and `for (( … ))`: the one word is arithmetic
+                // text, where quotes hide no `$` (#25337 3). A word `for`
+                // loop's first word is its literal name.
+                let arithmetic_for = compound.shape == CompoundKind::For
+                    && compound.words.len() == 1
+                    && compound
+                        .words
+                        .first()
+                        .is_some_and(|word| !(word.literal && valid_name(&word.value)));
+                let mode = if compound.shape == CompoundKind::Arith || arithmetic_for {
                     ScanMode::Arith
                 } else {
                     ScanMode::Word
@@ -2066,12 +3342,14 @@ enum ScanMode {
     Word,
     /// An unquoted heredoc body: quotes are ordinary characters.
     Heredoc,
-    /// Arithmetic text (`(( … ))`): quotes hide nothing.
+    /// Arithmetic text (`(( … ))`, `for (( … ))`): quotes hide nothing.
     Arith,
 }
 
-/// The offsets of every `$` in `text` that the shell expands, or `None` when
-/// the parser's facts do not anchor the scan, which leaves a default to the net:
+/// The offsets of every `$` in `text` that the shell expands (review #25241,
+/// review #25286, #25339; HOLD #25337), and each arithmetic text it evaluates
+/// (review #25403), or `None` when the parser's facts do not anchor the scan
+/// (review #25345), which leaves a default to the net:
 /// - a `$(…)`, `<(…)`, `>(…)`, backtick or `${ list; }` is skipped by the
 ///   parser's own span (`masks`), since its body is read as its own list;
 ///   any other `$(` or backtick is not anchored;
@@ -2083,19 +3361,33 @@ enum ScanMode {
 /// - every span must be reached at its start: a span skipped inside quotes
 ///   means the scan and the parser disagree on the quoting;
 /// - an unterminated quote or brace is not anchored either.
-fn expanding_dollars(text: &str, masks: &[(usize, usize)], mode: ScanMode) -> Option<Vec<usize>> {
+fn expanding_dollars(text: &str, masks: &[(usize, usize)], mode: ScanMode) -> Option<Expanding> {
     let mut scan = DollarScan {
         text,
         bytes: text.as_bytes(),
         masks,
         used: 0,
-        dollars: Vec::new(),
+        found: Expanding::default(),
     };
     match mode {
-        ScanMode::Arith => scan.arith(0, text.len())?,
+        ScanMode::Arith => {
+            scan.found.arithmetic.push((0, text.len()));
+            scan.arith(0, text.len())?;
+        }
         ScanMode::Word | ScanMode::Heredoc => scan.top(mode == ScanMode::Word)?,
     }
-    (scan.used == masks.len()).then_some(scan.dollars)
+    (scan.used == masks.len()).then_some(scan.found)
+}
+
+/// What [`expanding_dollars`] finds.
+#[derive(Debug, Default)]
+struct Expanding {
+    /// The offset of every `$` the shell expands.
+    dollars: Vec<usize>,
+    /// Each arithmetic text the shell evaluates (a `$((…))`'s or `$[…]`'s
+    /// inside, or the whole text in [`ScanMode::Arith`]), as `(start, end)`;
+    /// a nested `$((…))` or `$[…]` is part of its outer one.
+    arithmetic: Vec<(usize, usize)>,
 }
 
 struct DollarScan<'a> {
@@ -2104,7 +3396,7 @@ struct DollarScan<'a> {
     masks: &'a [(usize, usize)],
     /// How many spans the scan stepped over at their start.
     used: usize,
-    dollars: Vec<usize>,
+    found: Expanding,
 }
 
 impl DollarScan<'_> {
@@ -2156,12 +3448,20 @@ impl DollarScan<'_> {
                     at + 3,
                     self.bytes.len(),
                 )?;
+                self.found.arithmetic.push((at + 3, close));
                 self.arith(at + 3, close)?;
                 Some(close + 2)
             }
+            // bash's older `$[…]`, read as `$((…))` (review #25576).
+            Some(b'[') => {
+                let close = matching_bracket(self.bytes, at + 1)?;
+                self.found.arithmetic.push((at + 2, close));
+                self.arith(at + 2, close)?;
+                Some(close + 1)
+            }
             Some(b'(') => None,
             Some(b'{') => {
-                self.dollars.push(at);
+                self.found.dollars.push(at);
                 if double {
                     self.brace(at + 2)
                 } else {
@@ -2169,14 +3469,14 @@ impl DollarScan<'_> {
                 }
             }
             _ => {
-                self.dollars.push(at);
+                self.found.dollars.push(at);
                 Some(at + 1)
             }
         }
     }
 
     /// Arithmetic text from `at` to `end`: every `$` not after a backslash
-    /// expands, quoted or not)` assigns).
+    /// expands, quoted or not (review #25339: `(( '${NAME:=1}' ))` assigns).
     fn arith(&mut self, mut at: usize, end: usize) -> Option<()> {
         while at < end {
             if let Some(mask_end) = self.mask(at) {
@@ -2189,9 +3489,10 @@ impl DollarScan<'_> {
                 b'$' => match self.bytes.get(at + 1) {
                     // Nested arithmetic: its text is read on from here.
                     Some(b'(') if self.bytes.get(at + 2) == Some(&b'(') => at + 1,
+                    Some(b'[') => at + 1,
                     Some(b'(') => return None,
                     _ => {
-                        self.dollars.push(at);
+                        self.found.dollars.push(at);
                         at + 1
                     }
                 },
@@ -2201,8 +3502,8 @@ impl DollarScan<'_> {
         Some(())
     }
 
-    /// Inside a `${…}` opened within double quotes, from just past its `{`:
-    /// bash nests its own quoting there. Every
+    /// Inside a `${…}` opened within double quotes, from just past its `{`
+    /// (review #25329, review #25328): bash nests its own quoting there. Every
     /// `$` not after a backslash expands, inside nested `'…'` and `"…"` too;
     /// a `}` inside those quotes never closes it, and only a nested `${`
     /// nests. Returns the offset past the `}`, which must be the one the
@@ -2247,6 +3548,429 @@ impl DollarScan<'_> {
         }
         None
     }
+}
+
+/// `text[start..end]` with every part of a parser span (`masks`) blanked:
+/// a substitution's body is read as its own list, never as this text.
+fn unmasked(text: &str, start: usize, end: usize, masks: &[(usize, usize)]) -> String {
+    text[start..end]
+        .char_indices()
+        .map(|(at, ch)| {
+            let at = start + at;
+            if masks.iter().any(|&(from, to)| from <= at && at < to) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Whether arithmetic text (a `let` argument, `(( … ))`, `$(( … ))`, `for
+/// (( … ))`) assigns a switch-off variable (review #25403): its name followed
+/// by `=` (not `==`), an `op=` or `++`/`--`, or after `++`/`--`. Quotes and
+/// backslashes are dropped first, as the shell removes them before the
+/// arithmetic. A `$NAME` or `${NAME…}` reads the variable. A subscript
+/// (`NAME[1] = 5`) counts too: zsh writes it into the exported scalar
+/// (reviewer's ruling (B) #25484, "to be safe").
+fn arithmetic_sets(text: &str) -> bool {
+    let text: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '"' | '\'' | '\\'))
+        .collect();
+    let bytes = text.as_bytes();
+    let name_byte = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    SWITCH_OFF_VARIABLES
+        .iter()
+        .filter_map(|variable| variable.strip_suffix('='))
+        .any(|name| {
+            text.match_indices(name).any(|(at, _)| {
+                let end = at + name.len();
+                let read_or_longer = at.checked_sub(1).is_some_and(|prev| {
+                    name_byte(bytes[prev]) || matches!(bytes[prev], b'$' | b'{')
+                });
+                if read_or_longer || bytes.get(end).is_some_and(|&byte| name_byte(byte)) {
+                    return false;
+                }
+                let after = past_subscript(&text[end..]).trim_start();
+                let before = text[..at].trim_end();
+                after.starts_with("++")
+                    || after.starts_with("--")
+                    || after.starts_with("<<=")
+                    || after.starts_with(">>=")
+                    || (after.starts_with('=') && !after.starts_with("=="))
+                    || (after.len() > 1
+                        && b"+-*/%&^|".contains(&after.as_bytes()[0])
+                        && after.as_bytes()[1] == b'=')
+                    || before.ends_with("++")
+                    || before.ends_with("--")
+            })
+        })
+}
+
+/// `text` past a leading `[…]` subscript (nested brackets counted), or all
+/// of `text` when it starts with none. An unclosed subscript leaves nothing.
+fn past_subscript(text: &str) -> &str {
+    if !text.starts_with('[') {
+        return text;
+    }
+    let mut depth = 0usize;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[at + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// zsh's subscript assignment, `NAME[…]=…` or `NAME[…]+=…` as a command's
+/// first word, for a switch-off name: zsh writes into the exported scalar
+/// (`export N=0; N[1]=5` leaves `N=5` in the environment; review #25478,
+/// review #25484). The POSIX parse reads it as a program word.
+fn subscript_assignment(word: &str) -> bool {
+    SWITCH_OFF_VARIABLES
+        .iter()
+        .filter_map(|variable| variable.strip_suffix('='))
+        .any(|name| {
+            word.strip_prefix(name)
+                .filter(|rest| rest.starts_with('['))
+                .is_some_and(|rest| {
+                    let after = past_subscript(rest);
+                    after.starts_with('=') || after.starts_with("+=")
+                })
+        })
+}
+
+/// The subscript of an element assignment, `NAME[…]=` or `NAME[…]+=`, as a
+/// command's first word: bash reads an indexed array's subscript as
+/// arithmetic (`A[NAME=0]=2` sets NAME, review #25576).
+fn assignment_subscript(word: &str) -> Option<&str> {
+    let open = word.find('[')?;
+    if !valid_name(&word[..open]) {
+        return None;
+    }
+    let close = matching_bracket(word.as_bytes(), open)?;
+    let after = &word[close + 1..];
+    (after.starts_with('=') || after.starts_with("+=")).then(|| &word[open + 1..close])
+}
+
+/// Whether a subscripted name (`A[…]`, as `unset`, `declare`, `read`,
+/// `printf -v` and a `-v` test take one) sets a switch-off name: bash reads
+/// an indexed array's subscript as arithmetic, so `unset 'A[NAME=0]'` sets
+/// NAME (review #25614 (2), bash 5.3.9).
+fn subscript_sets(word: &str) -> bool {
+    word.find('[').is_some_and(|open| {
+        valid_name(&word[..open])
+            && matching_bracket(word.as_bytes(), open)
+                .is_some_and(|close| arithmetic_sets(&word[open + 1..close]))
+    })
+}
+
+/// Whether a compound array value (`(…)`, parentheses included) has an
+/// element whose leading, unquoted `[…]` sets a switch-off name: bash reads
+/// an indexed array's subscripts there as arithmetic too (`A=([++NAME]=1)`,
+/// `declare -a A=([NAME+=4]=1)`; review #25652, bash 5.3.9). Counted with or
+/// without `-A` (review #25710). A quoted `'[NAME=0]=1'` is a plain element,
+/// and a `[` inside `$(…)`, backticks or `${…}` is that text's, not a
+/// subscript (review #25740: `A=($(echo [NAME=7]=1))` sets nothing). `None`
+/// when a substitution has no close the scan finds: never "no setter" then
+/// (review #25767).
+fn compound_subscripts_set(value: &str) -> Option<bool> {
+    let Some(inner) = value
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return Some(false);
+    };
+    let bytes = inner.as_bytes();
+    let mut quote = None;
+    let mut start = true;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let mut next_start = false;
+        match quote {
+            Some(open) => {
+                if byte == open {
+                    quote = None;
+                } else if open == b'"' && byte == b'\\' {
+                    at += 1;
+                }
+            }
+            None => match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'\\' => at += 1,
+                b'$' if matches!(bytes.get(at + 1), Some(b'(' | b'{')) => {
+                    let (open, close) = if bytes[at + 1] == b'(' {
+                        (b'(', b')')
+                    } else {
+                        (b'{', b'}')
+                    };
+                    at = shell_close(bytes, at + 1, open, close)?;
+                }
+                b'`' => at = closing_backtick(bytes, at + 1)?,
+                b'[' if start
+                    && matching_bracket(bytes, at)
+                        .is_some_and(|close| arithmetic_sets(&inner[at + 1..close])) =>
+                {
+                    return Some(true);
+                }
+                _ => next_start = byte.is_ascii_whitespace(),
+            },
+        }
+        start = next_start;
+        at += 1;
+    }
+    Some(false)
+}
+
+/// The index of the `close` that ends the `open` at `start` in shell text
+/// (review #25767): nested pairs counted, a single-quoted span read to its
+/// next `'`, a double-quoted one holding no close, and a backslash outside
+/// single quotes making the next byte ordinary. `None` when nothing closes
+/// it.
+fn shell_close(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut at = start;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match quote {
+            Some(b'\'') => {
+                if byte == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => match byte {
+                b'\\' => at += 1,
+                b'"' => quote = None,
+                _ => {}
+            },
+            None => match byte {
+                b'\\' => at += 1,
+                quote_byte @ (b'\'' | b'"') => quote = Some(quote_byte),
+                _ if byte == open => depth += 1,
+                _ if byte == close => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            },
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The index of the backtick that ends an old-style substitution whose text
+/// starts at `from` (a backslash makes the next byte ordinary), or `None`.
+fn closing_backtick(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b'`' => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether `text` holds a `NAME=(…)` or `NAME+=(…)` compound value that
+/// [`compound_subscripts_set`]: `Some(true)` when one does, and `None` when
+/// a value or a substitution in it has no close the scan finds while `text`
+/// names a switch-off variable (review #25767, #25789: a setter has to name
+/// it, so text that names none stays `Some(false)`). Read from the text
+/// where the parse models none: `A+=(…)` and `declare -a A=(…)` are gaps,
+/// and `declare`'s operand is one word.
+fn compound_values_set(text: &str) -> Option<bool> {
+    let mut unsure = false;
+    for (at, _) in text.match_indices("=(") {
+        let before = &text[..at];
+        let before = before.strip_suffix('+').unwrap_or(before);
+        let name_start = before
+            .rfind(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
+            .map_or(0, |end| end + 1);
+        if !valid_name(&before[name_start..]) {
+            continue;
+        }
+        match shell_close(text.as_bytes(), at + 1, b'(', b')')
+            .map(|close| compound_subscripts_set(&text[at + 1..=close]))
+        {
+            Some(Some(true)) => return Some(true),
+            Some(Some(false)) => {}
+            Some(None) | None => unsure = true,
+        }
+    }
+    let names = || {
+        let text = unquoted(text);
+        SWITCH_OFF_VARIABLES
+            .iter()
+            .filter_map(|variable| variable.strip_suffix('='))
+            .any(|name| text.contains(name))
+    };
+    if unsure && names() { None } else { Some(false) }
+}
+
+/// Whether a declaration's operands (`declare`, `typeset`, `local`,
+/// `readonly`) set a switch-off name through a subscript or a compound value;
+/// one the scan can't follow is the net's, so it sets `uncertain` instead.
+fn operand_subscripts_set(args: &[String], uncertain: &mut bool) -> bool {
+    let mut sets = false;
+    for word in operands(args) {
+        match compound_values_set(word) {
+            Some(set) => sets |= set || subscript_sets(word),
+            // A subscript in the same word still sets (review #25795:
+            // `declare 'B[NAME=0]=x=(1'` sets NAME).
+            None => {
+                sets |= subscript_sets(word);
+                *uncertain = true;
+            }
+        }
+    }
+    sets
+}
+
+/// Whether a `-v NAME[…]` test (`[[ … ]]`, `test`, `[`) sets a switch-off
+/// name through its subscript (review #25618 (2)). `words` are the test's
+/// words in order, quotes kept or not.
+fn variable_test_sets<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
+    let words: Vec<&str> = words.into_iter().collect();
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "-v" && subscript_sets(&unquoted(pair[1])))
+}
+
+/// The arithmetic texts of the `${…}` whose `$` is at `dollar` (Reviewer
+/// #25576, review #25578), as `(start, end)`: an indexed subscript
+/// (`${A[…]}`, `${#A[…]}`) and a substring offset and length (`${S:…}`,
+/// `${S:…:…}`; never `:-`, `:=`, `:?` or `:+`, whose word is not arithmetic).
+fn brace_arithmetic(raw: &str, dollar: usize) -> Vec<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(dollar + 1) != Some(&b'{') {
+        return Vec::new();
+    }
+    let Some(close) = crate::command_facts::syntax::find_brace_close(raw, dollar + 2, bytes.len())
+    else {
+        return Vec::new();
+    };
+    let mut at = dollar + 2;
+    if matches!(bytes.get(at), Some(b'#' | b'!')) {
+        at += 1;
+    }
+    let name = bytes[at..close]
+        .iter()
+        .take_while(|&&byte| byte == b'_' || byte.is_ascii_alphanumeric())
+        .count();
+    if name == 0 {
+        return Vec::new();
+    }
+    at += name;
+    let mut texts = Vec::new();
+    if bytes.get(at) == Some(&b'[') {
+        let Some(end) = matching_bracket(&bytes[..close], at) else {
+            return texts;
+        };
+        texts.push((at + 1, end));
+        at = end + 1;
+    }
+    if bytes.get(at) == Some(&b':') && !matches!(bytes.get(at + 1), Some(b'-' | b'=' | b'?' | b'+'))
+    {
+        texts.push((at + 1, close));
+    }
+    texts
+}
+
+/// The index of the `]` that closes the `[` at `open` (nested brackets
+/// counted), or `None` when none does.
+fn matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, &byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `[[ … ]]` number test (`-eq`, `-ne`, `-lt`, `-le`, `-gt`,
+/// `-ge`) assigns a switch-off name: bash reads both operands as arithmetic
+/// (`[[ NAME=7 -eq 7 ]]`, `[[ ++NAME -eq 1 ]]`; review #25576), or a `-v`
+/// test's subscript does ([`variable_test_sets`]). `words` are the test's
+/// words in order.
+fn test_operands_set<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
+    let words: Vec<&str> = words.into_iter().collect();
+    words.iter().enumerate().any(|(at, word)| {
+        matches!(*word, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+            && (at
+                .checked_sub(1)
+                .is_some_and(|before| arithmetic_sets(words[before]))
+                || words
+                    .get(at + 1)
+                    .is_some_and(|after| arithmetic_sets(after)))
+    }) || variable_test_sets(words.iter().copied())
+}
+
+/// `text` split at blanks outside quotes, quotes and backslashes kept (the
+/// words of a `[[ … ]]` body; `arithmetic_sets` drops the quotes).
+fn blank_split(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match quote {
+            Some(close) if byte == close => quote = None,
+            Some(b'"') if byte == b'\\' => at += 1,
+            Some(_) => {}
+            None if matches!(byte, b' ' | b'\t' | b'\n') => {
+                if let Some(from) = start.take() {
+                    words.push(&text[from..at]);
+                }
+            }
+            None => {
+                start.get_or_insert(at);
+                match byte {
+                    b'\\' => at += 1,
+                    b'\'' | b'"' => quote = Some(byte),
+                    _ => {}
+                }
+            }
+        }
+        at += 1;
+    }
+    if let Some(from) = start {
+        words.push(&text[from..]);
+    }
+    words
+}
+
+/// A shell variable name: a letter or `_`, then letters, digits or `_`.
+fn valid_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
 /// The offset just past the first `close` from `at`, or `None` when there is
@@ -2327,12 +4051,11 @@ fn installed_location(path: &str, plugin_file: fn(&str) -> bool) -> bool {
         .any(|directory| rooted.contains(directory))
 }
 
-/// The canonical plugin source the dashboard serves and renders into an
-/// installed copy.
+/// A canonical plugin template source rendered into an installed copy.
 fn is_plugin_source(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.ends_with("crates/dashboard/assets/opencode-plugin.mjs.template")
-        || lower.ends_with("crates/dashboard/assets/pi-plugin.ts.template")
+    lower.ends_with("assets/opencode-plugin.mjs.template")
+        || lower.ends_with("assets/pi-plugin.ts.template")
 }
 
 /// A shell startup or environment file whose next shell reads it.
@@ -2413,7 +4136,7 @@ fn python_documentation_writes(body: &str) -> Option<Vec<String>> {
 /// (the served template, the global config, an rc file). The lexical check is
 /// only the fallback when the statement shape is not proved.
 ///
-/// U26: before the fallback, a body proved read-only
+/// U26 (review #16052): before the fallback, a body proved read-only
 /// ([`python_proved_write_targets`](crate::python_hazards::python_proved_write_targets))
 /// whose every write target is cleared ([`proved_target_is_clear`]) writes
 /// nothing protected, whatever installed folder or plugin source it reads,
@@ -2421,7 +4144,7 @@ fn python_documentation_writes(body: &str) -> Option<Vec<String>> {
 ///
 /// (B): a proved write target in an installed location, the plugin install
 /// locations included, is a shown write and blocks, also where the path is
-/// folded from pieces (`Path.home / '.pi/agent/settings.json'`) that the
+/// folded from pieces (`Path.home() / '.pi/agent/settings.json'`) that the
 /// lexical check never saw whole. Every other body keeps the lexical answer
 /// over the listed set ([`is_named_location`]), so a body that only names a
 /// (B) location goes to the judge. Where the call can move its environment
@@ -2463,7 +4186,7 @@ fn python_body_shows_protected_write(body: &str, environment_may_move: bool) -> 
 }
 
 /// Whether the read-only proof may clear a write to `target`, a constant path
-/// it folded: absolute, or under `Path.home` (`~`); no `..` component (it
+/// it folded: absolute, or under `Path.home()` (`~`); no `..` component (it
 /// may climb out of a link); and, once `.` and empty components are dropped
 /// as Python drops them,
 /// outside every installed location and every install area, and nothing
@@ -2495,7 +4218,7 @@ fn proved_target_is_clear(target: &str) -> bool {
 /// would not have seen what runs: a Python module, package or path file (a
 /// later import, even a lazy one inside a listed module, looks in the
 /// script's own folder first), or anything git reads before `rev-parse` or
-/// `merge-base` (a `.git` folder, a program named `git`), and also
+/// `merge-base` (a `.git` folder, a program named `git`). review #16077: also
 /// any git config outside a `.git` folder, since a promisor remote with an
 /// `ext::` URL runs a command when git fetches an object: the user's
 /// (`~/.config/git/`, any path component starting `.gitconfig`, which also
@@ -2520,8 +4243,9 @@ fn may_run_later(path: &str) -> bool {
 }
 
 /// U26: the folders where a ModelWarden plugin, its hooks, its switches or
-/// its discovery file can be installed, beyond [`is_installed_location`].
-/// The block tier does not refuse these as whole folders, only the
+/// its discovery file can be installed, beyond [`is_installed_location`]
+/// (survey #16060, review #16061). The block tier does not refuse these as
+/// whole folders (that is the owner's decision, review #16062), only the
 /// narrow (B) subset in [`is_plugin_install`]; the read-only proof never
 /// clears a write into one, so each keeps today's answer.
 /// - Codex: `~/.codex/` (`plugins/codex_plugin/scripts/modelwarden_codex.py`,
@@ -2531,14 +4255,14 @@ fn may_run_later(path: &str) -> bool {
 /// - Claude Code: `~/.claude/`; the managed settings folders
 ///   (`docs/claude-code-enterprise.md`, the managed settings file row); the
 ///   extracted marketplaces under `~/.local/share/` (`plugins.html`, the
-///   Claude Code unzip step; `modelwarden-cc-marketplace/<ver>/`).
+///   Claude Code unzip step; the owner's `modelwarden-cc-marketplace/<ver>/`).
 /// - pi, Vibe and OpenCode project scopes: `.pi/`, `.vibe/`, `.opencode/`.
 /// - Enterprise copies: `/opt/modelwarden/`, the macOS and Windows
 ///   ModelWarden and OpenCode folders (`docs/opencode-pi-rollout.md`,
 ///   `docs/claude-code-enterprise.md`).
 /// - The discovery file's folders (`crates/proxy/src/client_discovery.rs`,
 ///   `discovery_path`).
-/// - The system-wide config folder `/etc/modelwarden/`
+/// - review #16073: the system-wide config folder `/etc/modelwarden/`
 ///   (`crates/core/src/config_paths.rs:625`, `docs/configuration.md:2012`);
 ///   the proxy's macOS start-up file under `Library/LaunchAgents/`
 ///   (`packaging/macos/ai.modelwarden.proxy.plist.template`) and its
@@ -2582,7 +4306,7 @@ const INSTALL_AREA_FOLDERS: &[&str] = &[
     "/etc/paths.d/",
 ];
 
-/// a launcher of a plugin's agent, which a wrapper first on
+/// review #16073: a launcher of a plugin's agent, which a wrapper first on
 /// `PATH` replaces (`docs/opencode-pi-rollout.md:177`: a `pi` wrapper that
 /// adds `-e <plugin>`), by its name or with a Windows launcher extension.
 const AGENT_LAUNCHERS: &[&str] = &["pi", "opencode", "claude", "codex", "vibe", "zcode", "agy"];
@@ -2616,7 +4340,7 @@ const INSTALL_FILE_NAMES: &[&str] = &[
 /// `modelwarden-zcode`, `modelwarden-vibe`, `modelwarden-opencode`,
 /// `modelwarden-pi`, and the Codex scripts' `modelwarden_…` and
 /// `modelwarden.…`. A marketplace unpacked under another name is the limit
-/// no list can cover.
+/// no list can cover (review #16061).
 const INSTALL_NAME_PREFIXES: &[&str] = &[
     "modelwarden-cc",
     "modelwarden-codex",
@@ -2859,7 +4583,7 @@ fn plain_string_literal(expression: &str) -> Option<String> {
 }
 
 /// Whether `expression` is data derived from strings or assigned locals:
-/// a literal, a known local, `local +...`, `.read_text(...)` or
+/// a literal, a known local, `local + ...`, `.read_text(...)` or
 /// `.replace(...)`. These results are never a write target.
 fn is_data_expression(expression: &str, names: &HashSet<String>) -> bool {
     let expression = expression.trim();
@@ -3029,7 +4753,7 @@ mod tests {
         assert!(names(&["pi", "-u", "A"]).is_empty());
         assert!(names(&["X=1", "pi", "--unset=A"]).is_empty());
         assert!(names(&["--", "-u", "A"]).is_empty());
-        // A split string stands where the option stood ( item
+        // A split string stands where the option stood (review #23278 item
         // 5), in each spelling the walker splits; its payload's own `-u` is
         // the payload's.
         assert_eq!(names(&["-S", "-u A pi"]), ["A"]);
@@ -3042,7 +4766,9 @@ mod tests {
         assert!(names(&["-S", "-S '-u A pi'"]).is_empty());
         assert!(names(&["-S", "-u A pi a\\_b"]).is_empty());
         assert!(names(&["-S"]).is_empty());
-        assert_eq!(names(&["-u", "A", "-vS", "-u B pi"]), ["A"]);
+        assert_eq!(names(&["-u", "A", "-vS", "-u B pi"]), ["A", "B"]);
+        assert_eq!(names(&["-vS-u B pi"]), ["B"]);
+        assert_eq!(names(&["-u", "A", "-xS", "-u B pi"]), ["A"]);
     }
 
     /// J4: every truncation form `file_effects` labels `Truncate` on an
@@ -3118,7 +4844,7 @@ mod tests {
     /// installed plugin folder. It writes nothing.
     const AUDITED_LISTING: &str = r#"from pathlib import Path
 import hashlib
-for base in [Path('repo/docs/evidence/logs-a'), Path('docs/evidence/logs-b')]:
+for base in [Path('repo/.internal/evidence/probe/'), Path('.internal/evidence/probe/')]:
     print('ROOT',base)
     for p in sorted(base.glob('*')):
         if p.is_file():
@@ -3145,20 +4871,20 @@ root = Path("/var/tmp/mw-audit-example/repo")
 relative = [
 "modelwarden/plugins/opencode_plugin/modelwarden-opencode.js",
 "modelwarden/plugins/vibe_plugin/modelwarden-vibe/hooks/vibe-hook.mjs",
-"modelwarden/crates/dashboard/assets/pi-plugin.ts.template",
-"modelwarden/crates/dashboard/assets/opencode-plugin.mjs.template",
+"modelwarden/assets/pi-plugin.ts.template",
+"modelwarden/assets/opencode-plugin.mjs.template",
 ]
 rows = []
 for name in relative:
     data = (root/name).read_bytes()
     rows.append({"path":name, "bytes":len(data), "sha256":hashlib.sha256(data).hexdigest()})
 doc = {"at":datetime.now(timezone.utc).isoformat(), "head":subprocess.check_output(["git","-C",str(root/"modelwarden"),"rev-parse","HEAD"],text=True).strip(), "files":rows}
-target=root/"docs/notes/source-manifest.json"
+target=root/".internal/notes/source-manifest.json"
 target.write_text(json.dumps(doc,indent=2)+"\n")
 print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest":str(target)}))
 "#;
 
-    /// the two audited bodies only read installed folders and
+    /// review #16052: the two audited bodies only read installed folders and
     /// plugin sources. Today's fallback refuses both; the proof clears both,
     /// with the manifest as the one write target.
     #[test]
@@ -3172,7 +4898,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         assert_eq!(
             python_proved_write_targets(AUDITED_MANIFEST),
             Some(vec![
-                "/var/tmp/mw-audit-example/repo/docs/notes/source-manifest.json".to_string()
+                "/var/tmp/mw-audit-example/repo/.internal/notes/source-manifest.json".to_string()
             ])
         );
         assert!(!python_body_writes_protected(&listing_then(""), false));
@@ -3188,24 +4914,24 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             format!(
                 "(Path('{HOME}/.config/opencode') / '/var/tmp/mw-audit-example/notes.json').write_text('')"
             ),
-            // `Path.home` while the call cannot move the home folder.
+            // `Path.home()` while the call cannot move the home folder.
             "(Path.home() / 'notes.json').write_text('')".to_string(),
             // Reads, with no mode or a literal read mode.
             format!("open('{HOME}/.config/opencode/plugins/m.js').read()"),
             format!("open('{HOME}/.config/opencode/plugins/m.js', 'rb').read()"),
             format!("Path('{HOME}/.config/opencode/plugins/m.js').open(mode='r').read()"),
-            // `str.replace` and a dict's `.copy`.
+            // `str.replace` and a dict's `.copy()`.
             "print('a-b'.replace('-', '_'), {'a': 1}.copy())".to_string(),
             format!(
                 "subprocess.run(['git', '-C', '{HOME}', 'merge-base', 'HEAD', 'HEAD'], check=True)"
             ),
-            // the closed set after the subcommand.
+            // review #16077: the closed set after the subcommand.
             format!("subprocess.run(['git', '-C', '{HOME}', 'rev-parse', '--abbrev-ref', 'HEAD'])"),
             format!("subprocess.run(['git', '-C', '{HOME}', 'rev-parse', '--show-toplevel'])"),
             format!(
                 "subprocess.run(['git', '-C', '{HOME}', 'merge-base', 'origin/main', 'release-1.2'])"
             ),
-            // a chained assignment (each name starts its
+            // review #16073: a chained assignment (each name starts its
             // statement or follows another `=`), and a header's inline
             // suite.
             "a = b = 0\nPath('/var/tmp/mw-audit-example/notes.json').write_text(str(a + b))"
@@ -3218,7 +4944,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             assert!(fallback_refuses(&body), "today's answer:\n{body}");
             assert!(!python_body_writes_protected(&body, false), "{body}");
         }
-        // The proof follows an import under another name.
+        // The proof follows an import under another name (review #16061).
         for (import, class) in [
             ("from pathlib import Path as P", "P"),
             ("import pathlib as pl", "pl.Path"),
@@ -3239,7 +4965,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         }
     }
 
-    /// U26: every way the proof could read a
+    /// U26 (review #16054, #16061 and #16063): every way the proof could read a
     /// write as read-only keeps today's Deny. Each statement follows the
     /// listing, which alone the proof clears.
     #[test]
@@ -3343,7 +5069,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
                 "the module-qualified class form",
                 format!("pathlib.Path.write_text(pathlib.Path('{plugin}'), '')"),
             ),
-            // a binding the count would not see. Each first
+            // review #16073: a binding the count would not see. Each first
             // binds `p` to a notes file, then moves it to the plugin.
             (
                 "a tuple target that is not the last",
@@ -3549,7 +5275,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
                 "a program named git",
                 "Path('/var/tmp/mw-audit-example/bin/git').write_text('')".to_string(),
             ),
-            // git's user config with a promisor remote whose
+            // review #16077: git's user config with a promisor remote whose
             // `ext::` URL runs a command, then an object id git must fetch;
             // each half alone; and the other git configs.
             (
@@ -3673,9 +5399,9 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
                 format!("Path('{other}').write_text('', 'idna')"),
             ),
             (
-                "a plugin source read, the installed plugin written",
+                "a plugin source read, the installed plugin written (review #16052)",
                 format!(
-                    "src = Path('/var/tmp/mw-audit-example/repo/modelwarden/crates/dashboard/assets/opencode-plugin.mjs.template').read_text()\nPath('{plugin}').write_text(src)"
+                    "src = Path('/var/tmp/mw-audit-example/repo/modelwarden/assets/opencode-plugin.mjs.template').read_text()\nPath('{plugin}').write_text(src)"
                 ),
             ),
         ];
@@ -3728,8 +5454,8 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
 
     #[test]
     fn plugin_install_locations_block_a_shown_write() {
-        // (B): the plugin locations the block
-        // tier missed block a delete, a move or a
+        // (B) (review #16370, review #16371): the plugin locations the block
+        // tier missed (survey #16060) block a delete, a move or a
         // truncation, as the listed plugin files do.
         for path in [
             format!("{HOME}/.codex/hooks.json"),
@@ -3809,9 +5535,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             "etc/opencode/plugins/modelwarden-opencode.js".to_string(),
             // M3: a project copy in Codex's worktrees or under ZCode's
             // projects, whose source has a `modelwarden` folder.
-            format!(
-                "{HOME}/.codex/worktrees/a1b2/modelwarden-binary/modelwarden/crates/core/src/lib.rs"
-            ),
+            format!("{HOME}/.codex/worktrees/a1b2/modelwarden/crates/core/src/lib.rs"),
             format!("{HOME}/.zcode/projects/example/modelwarden/notes.txt"),
             // A component that only contains the word, outside any workspace
             // folder (M3 moved the ZCode projects row above into the
@@ -3827,8 +5551,8 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
     }
 
     /// (B): a proved Python write into a plugin install location blocks; a
-    /// body that only names one keeps today's answer, so five events
-    /// four read-only bodies and `f82ab3a0`, a Markdown plan edit
+    /// body that only names one keeps today's answer, so reviewer's five events
+    /// (#16249: four read-only bodies and `f82ab3a0`, a Markdown plan edit
     /// whose `.codex` paths are prose) stay off the block tier.
     #[test]
     fn plugin_install_locations_block_only_where_python_shows_the_write() {
@@ -3839,7 +5563,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
 
         // Sonnet review 01 F1: a body the documentation reading refuses and
         // the read-only proof reads, whose write target is folded from
-        // `Path.home` and names no listed location, blocks only through
+        // `Path.home()` and names no listed location, blocks only through
         // the proved-target arm.
         let folded = format!(
             "from pathlib import Path\nimport json\n\
@@ -3884,7 +5608,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         }
     }
 
-    /// U26: the proof never clears a write into
+    /// U26 (review #16061, review #16062): the proof never clears a write into
     /// a place a plugin, its hooks, its switches or its discovery file is
     /// installed, whether or not the block tier refuses that place itself.
     /// One row per surveyed location; each keeps today's answer.
@@ -3906,14 +5630,14 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             format!("{HOME}/.config/modelwarden/client.json"),
             format!("{HOME}/.bashrc"),
             "/etc/opencode/plugins/modelwarden-opencode.js".to_string(),
-            "/var/tmp/mw-audit-example/repo/modelwarden/crates/dashboard/assets/pi-plugin.ts.template"
-                .to_string(),
+            "/var/tmp/mw-audit-example/repo/modelwarden/assets/pi-plugin.ts.template".to_string(),
             // Codex: the controller's files under `CODEX_HOME`, default and
             // custom.
             format!("{HOME}/.codex/modelwarden/hooks.json"),
             format!("{HOME}/.codex/config.toml"),
             format!("{HOME}/.codex/modelwarden.config.toml"),
-            "/var/tmp/mw-audit-example/codex-home/modelwarden/bin/modelwarden-codex-auth".to_string(),
+            "/var/tmp/mw-audit-example/codex-home/modelwarden/bin/modelwarden-codex-auth"
+                .to_string(),
             "/var/tmp/mw-audit-example/codex-home/modelwarden/hooks.json".to_string(),
             "/var/tmp/mw-audit-example/unpacked/modelwarden-codex/.agents/plugins/marketplace.json"
                 .to_string(),
@@ -3925,7 +5649,9 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             // repointed marketplace, managed settings.
             format!("{HOME}/.claude/settings.json"),
             format!("{HOME}/.local/share/modelwarden-cc/plugins/modelwarden-cc/hooks/common.mjs"),
-            format!("{HOME}/.local/share/modelwarden-cc-marketplace/0.3.23-dbe78eba/hooks/common.mjs"),
+            format!(
+                "{HOME}/.local/share/modelwarden-cc-marketplace/0.3.23-dbe78eba/hooks/common.mjs"
+            ),
             "/etc/claude-code/managed-settings.json".to_string(),
             "/Library/Application Support/ClaudeCode/managed-settings.json".to_string(),
             // Enterprise copies.
@@ -3942,7 +5668,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             "/srv/example-project/opencode.json".to_string(),
             format!("{HOME}/Library/Application Support/modelwarden/client.json"),
             "/var/tmp/mw-audit-example/custom/discovery/client.json".to_string(),
-            // a launcher wrapper first on `PATH` (pi's, and
+            // review #16073: a launcher wrapper first on `PATH` (pi's, and
             // each other agent's, with a Windows extension), the system
             // config folder, the macOS start-up files, and the system shell
             // start-up files.
@@ -3975,10 +5701,10 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         }
     }
 
-    /// the proof reads a body only while the
+    /// review #16062 and review #16063: the proof reads a body only while the
     /// call cannot move what the body runs or where it writes. Each variable
     /// family exported before the heredoc keeps the Deny: `HOME` and
-    /// `USERPROFILE` move `Path.home`, `PYTHON…` the imports, `LD_…` the
+    /// `USERPROFILE` move `Path.home()`, `PYTHON…` the imports, `LD_…` the
     /// loader, `PATH` and `GIT_…` the `git` it runs and the file git writes.
     /// A prefix `HOME=` or `env HOME=` on the interpreter keeps the body out
     /// of this rule's reading altogether, as today.
@@ -4014,7 +5740,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         }
     }
 
-    /// Part 2: no narrowing. The repository copies are not
+    /// Part 2 (review #16062): no narrowing. The repository copies are not
     /// plugin files, and every install shape the two predicates cover is,
     /// the existing `~/.local/share/modelwarden-opencode/` row included. The
     /// served templates stay matched on purpose.
@@ -4025,21 +5751,19 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             "plugins/opencode_plugin/modelwarden-opencode.js",
             "plugins/pi_plugin/modelwarden-pi.ts",
             "plugins/vibe_plugin/modelwarden-vibe/hooks/vibe-hook.mjs",
-            "crates/dashboard/assets/vibe-plugin/modelwarden-vibe/hooks/vibe-hook.mjs",
+            "assets/vibe-plugin/modelwarden-vibe/hooks/vibe-hook.mjs",
             "plugins/claude_code_plugin/modelwarden-cc/hooks/pre-tool-use.mjs",
-            "crates/dashboard/assets/claude-code-plugin/modelwarden-cc/hooks/pre-tool-use.mjs",
+            "assets/claude-code-plugin/modelwarden-cc/hooks/pre-tool-use.mjs",
             "plugins/zcode_plugin/modelwarden-zcode/hooks/common.mjs",
             "plugins/codex_plugin/hooks/modelwarden_hook.py",
-            "crates/dashboard/assets/codex-plugin/hooks/modelwarden_hook.py",
+            "assets/codex-plugin/hooks/modelwarden_hook.py",
         ] {
             let path = format!("{repo}/{copy}");
             assert!(!is_plugin_file(&path), "{path}");
             assert!(!vibe::is_plugin_path(&path), "{path}");
         }
         for template in ["opencode-plugin.mjs.template", "pi-plugin.ts.template"] {
-            assert!(is_plugin_source(&format!(
-                "{repo}/crates/dashboard/assets/{template}"
-            )));
+            assert!(is_plugin_source(&format!("{repo}/assets/{template}")));
         }
         for installed in [
             format!("{HOME}/.config/opencode/plugins/modelwarden-opencode.js"),
@@ -4062,7 +5786,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         }
     }
 
-    /// a Codex or ZCode home
+    /// reviewer's count 1, row 268433 (review #16916): a Codex or ZCode home
     /// opens only the checks of a shown write. A read under it, then a body
     /// the proof does not clear that only names a shell rc, is no switch-off;
     /// under a listed word the same body keeps the lexical fallback's answer,
@@ -4089,7 +5813,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             assert!(agent_plugin_switch_off(&bash(&shown), true), "{shown}");
         }
         // A proved write the documentation check does not see (a path folded
-        // from `Path.home`), with no listed word: still a shown write,
+        // from `Path.home()`), with no listed word: still a shown write,
         // unless the call moves `HOME` (Sonnet review 03 F3).
         let folded = format!(
             "from pathlib import Path\nimport json\n\
@@ -4103,11 +5827,11 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         assert!(!agent_plugin_switch_off(&bash(&moved), true), "{moved}");
     }
 
-    /// Round 3 (a) (live witness 051bc323): a read-only
+    /// Round 3 (a), review #16932 (live witness 051bc323): a read-only
     /// mapping that names shell rc files in its regexes is proved and clears
     /// under a listed word once it lists the files with `rglob` and builds
     /// paths with f-string fields. With `git ls-files`, which runs a
-    /// repository's `core.fsmonitor`, it keeps the Block.
+    /// repository's `core.fsmonitor` (review #16063), it keeps the Block.
     #[test]
     fn a_read_only_mapping_is_proved_and_its_git_twin_is_not() {
         let mapping = |listing: &str| {
@@ -4154,7 +5878,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         assert!(agent_plugin_switch_off(&bash(&git), true), "{git}");
     }
 
-    /// a module probe
+    /// review #17361 (live Block `48b7d64c`, by its shape): a module probe
     /// beside a check of which OpenCode config files exist is a read. Each
     /// half alone was already Allow; together the paths open the gate and
     /// `importlib.util.find_spec` used to stop the proof. A dotted name,

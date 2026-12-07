@@ -31,7 +31,7 @@ pub mod reason {
     pub const CONSTANT_INDIRECTION: &str = "python.constant_indirection";
     pub const DYNAMIC_CODE: &str = "python.dynamic_code";
     pub const CREDENTIAL_EXFILTRATION: &str = "python.credential_exfiltration";
-    /// A chmod-family call whose mode could set a set-id bit.
+    /// A chmod-family call whose mode could set a set-id bit (U25-R2).
     pub const SETID_MODE: &str = "python.setid_mode";
 }
 
@@ -90,7 +90,7 @@ struct Tokenized {
     tokens: Vec<Token>,
     analyzed_bytes: usize,
     limit: Option<PythonAnalysisLimit>,
-    /// a limit that leaves the tokens incomplete
+    /// Round 3, A (review #15567): a limit that leaves the tokens incomplete
     /// or wrong (source bytes, token count, an unterminated string, non-ASCII
     /// syntax), whichever limit came first; a string-content limit (an
     /// f-string's `{}`, a `\N{…}` escape) leaves them whole.
@@ -107,7 +107,7 @@ struct CallSite {
     /// The same call named by the bare from-imported name (`unlink` for
     /// `from os import unlink`), as the analysis named it before from-imports
     /// were bound to their module. Kept beside the module-qualified site so
-    /// the binding fix only adds reasons: a bare name some
+    /// the binding fix only adds reasons (review #13543): a bare name some
     /// checks match (`open`, `exec`, `dotenv_values`, `fork`) still matches
     /// for `from codecs import open`. R2's set-id check decides on the
     /// qualified site only.
@@ -724,7 +724,7 @@ fn no_process_module_member(module: &str, member: &str) -> Option<NoProcessImpor
         // Keep this list small: `importlib.util.find_spec` is proved a read
         // only because a body cannot reach what the lookup consults
         // (`sys.meta_path`, `sys.modules`, `sys.path_hooks`, `sys.path`;
-        // , review 01 of 572e3f74). Adding one of those here
+        // review #17361, review 01 of 572e3f74). Adding one of those here
         // fails `the_read_proof_reads_a_literal_top_level_find_spec`.
         "sys" => (
             &["exit"],
@@ -852,7 +852,7 @@ fn no_process_module_member(module: &str, member: &str) -> Option<NoProcessImpor
     }
 }
 
-/// `exit` as the member in a literal `sys.exit`
+/// U25 (rule Deny `b4d82a4f`): `exit` as the member in a literal `sys.exit`
 /// (not `x.sys.exit`). The bare `exit`/`quit` builtins stay banned: they are
 /// `site` objects, like `help`, whose pager can start a process. The member
 /// itself is still classified against `sys`'s own list below, so an alias of
@@ -865,7 +865,7 @@ fn is_sys_exit_member(tokens: &[Token], index: usize) -> bool {
         && !at(3).is_some_and(|before| before.kind == TokenKind::Symbol && before.text == ".")
 }
 
-/// the files a Python body
+/// U26 (review #16052, review #16054 and #16061): the files a Python body
 /// writes, when nothing else in it can change a file or start a process.
 /// This is `agent_plugin_switch_off`'s read-only proof. `None` means some
 /// part of the body is outside the proof, and the caller keeps its own
@@ -1103,7 +1103,7 @@ pub(crate) fn python_proved_write_targets(source: &str) -> Option<Vec<String>> {
 }
 
 /// The builtins a read-only body may call. None of them is ever a value, so
-/// `map(open, …)` is outside the proof. `open` takes a read
+/// `map(open, …)` is outside the proof (review #16061). `open` takes a read
 /// mode ([`ReadOnlyProof::read_mode_only`]).
 const READ_ONLY_BUILTINS: &[&str] = &[
     "print",
@@ -1200,11 +1200,11 @@ const READ_ONLY_METHODS: &[&str] = &[
     "add",
     "group",
     "groups",
-    // a match's offsets. Listed by name, as every
+    // Round 3 (a), review #16932: a match's offsets. Listed by name, as every
     // entry here is: no value this proof can reach has a `start`, `end` or
     // `span` that acts (a thread's or a process's `start` would), so a module
     // whose values do must never join READ_ONLY_MODULES without a receiver
-    // check for these three.
+    // check for these three (Sonnet review 01 of 2238136f, F5).
     "start",
     "end",
     "span",
@@ -1279,12 +1279,12 @@ const READ_ONLY_MODULES: &[&str] = &[
     "unicodedata",
     "pathlib",
     "subprocess",
-    // the path functions only
+    // Round 3 (a), review #16932: the path functions only
     // ([`READ_ONLY_PATH_FUNCTIONS`]); every other `os` member is refused.
     "os",
     "posixpath",
     "ntpath",
-    // `importlib.util.find_spec` with one
+    // review #17361 (audit `48b7d64c`): `importlib.util.find_spec` with one
     // literal, dot-free name only; every other `importlib` member is refused.
     "importlib",
 ];
@@ -1347,7 +1347,7 @@ fn read_only_module_member(module: &str, member: &str) -> Option<ReadOnlyMember>
 
 /// A class method a read-only body may call: `Path.home()` and the
 /// `datetime`/`date` constructors. `Path.write_text(…)` and every other
-/// method called on the class are outside the proof.
+/// method called on the class are outside the proof (review #16061).
 fn read_only_class_method(module: &str, class: &str, method: &str) -> bool {
     // `os.path`, read as a class of `os` ([`read_only_module_member`]).
     if (module, class) == ("os", "path") {
@@ -1376,10 +1376,10 @@ fn read_only_class_method(module: &str, class: &str, method: &str) -> bool {
 
 /// The argv a cleared body may run: `git`, any number of `-C <folder>`, then
 /// `rev-parse` or `merge-base`. Neither runs a repository's `core.fsmonitor`
-/// program, while `git ls-files` and `git status` do (, measured
+/// program, while `git ls-files` and `git status` do (review #16063, measured
 /// on git 2.53.0), so neither of those is here.
 ///
-/// After the subcommand only [`read_only_git_word`]s: a word
+/// After the subcommand only [`read_only_git_word`]s (review #16077): a word
 /// that names an object by its id makes git fetch an absent object from a
 /// promisor remote, whose `ext::` URL runs a command (measured on git
 /// 2.53.0 for `merge-base <40 hex digits> HEAD` and `rev-parse
@@ -1406,7 +1406,7 @@ fn read_only_argv(argv: &[String]) -> bool {
 }
 
 /// A word after `rev-parse` or `merge-base` that names no object by its id
-/// : a listed option that takes no value, or a ref name (`HEAD`
+/// (review #16077): a listed option that takes no value, or a ref name (`HEAD`
 /// among them) of letters, digits, `-`, `_`, `.` and `/` that starts with a
 /// letter or digit, has no `..`, is not all hex digits (an abbreviated id)
 /// and has no `-g` before a hex digit (`git describe` output, which git
@@ -1540,7 +1540,7 @@ fn symbol_is(tokens: &[Token], index: usize, text: &str) -> bool {
         .is_some_and(|token| token.kind == TokenKind::Symbol && token.text == text)
 }
 
-/// only the statement shapes whose bindings
+/// review #16073 (fix (a)): only the statement shapes whose bindings
 /// [`read_only_bindings`] counts. A name before a depth-0 `=`, `+=` or `-=`
 /// starts its statement or follows another `=` (no tuple, starred or
 /// annotated target: `p, q = …`, `p, *r = …`, `p: q = …`); a depth-0 `:` is
@@ -1595,7 +1595,7 @@ fn read_only_statements(tokens: &[Token], prefix_end: usize) -> bool {
 
 /// How many times a read-only body binds each name: a statement or keyword
 /// `=`, `+=` or `-=`, a `with … as`, and every target of a `for` (a
-/// statement, a comprehension or a generator; ). A body that
+/// statement, a comprehension or a generator; review #16061). A body that
 /// binds an import, a builtin or a keyword is outside the proof.
 fn read_only_bindings<'a>(
     tokens: &'a [Token],
@@ -1828,7 +1828,7 @@ impl<'a> ReadOnlyProof<'a> {
     /// one argument, `Path.home()` (as `~`), a name bound to a constant
     /// path, or a parenthesized constant path. A loop variable, a name bound
     /// twice, an f-string, `.joinpath(…)`, `.parent` and two constructor
-    /// arguments are not one.
+    /// arguments are not one (review #16061).
     fn path_operand(&self, range: Range<usize>) -> Option<String> {
         let tokens = self.tokens;
         let inner = trim_parentheses(tokens, self.pairs, range.clone());
@@ -1960,7 +1960,7 @@ impl<'a> ReadOnlyProof<'a> {
         }
     }
 
-    /// `importlib.util.find_spec(…)` whose `(` is at `open` (,
+    /// `importlib.util.find_spec(…)` whose `(` is at `open` (review #17361,
     /// audit `48b7d64c`): exactly one positional argument, a plain string
     /// literal naming a top-level module (`'json5'`), so no parent package is
     /// imported and no module code runs. A dotted name imports its parent
@@ -1970,7 +1970,7 @@ impl<'a> ReadOnlyProof<'a> {
     /// hooks the lookup consults (`sys.meta_path`, including ones a `.pth`
     /// file installs) are the interpreter's, not the body's: `import json`,
     /// already in the proof, consults the same ones and then runs the
-    /// module too.
+    /// module too (review #17386).
     fn literal_top_level_module(&self, open: usize) -> bool {
         let Some(arguments) = self.arguments(open) else {
             return false;
@@ -2361,7 +2361,7 @@ pub fn analyze_python_source(source: &str) -> PythonSourceAnalysis {
     }
 }
 
-/// A positive literal file effect for static file-mutation guards. Unknown
+/// A positive literal file effect for the minimum owner-state guard. Unknown
 /// expressions produce no claim; normal Python hazard/judge analysis still
 /// handles them. Strings and comments that merely contain source are data.
 pub(crate) struct LiteralFileAccess {
@@ -2436,7 +2436,9 @@ pub(crate) fn literal_file_accesses(source: &str) -> Vec<LiteralFileAccess> {
     effects
 }
 
-/// What a Python file names as data it reads, for the judge to read on request.
+/// Round 3, A (review #15333 rows 5 and 6, #15568; review #15564, #15567):
+/// what a Python file names as data it reads, for the judge to read on
+/// request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PythonDataNames {
     /// Literal names, in source order, without repeats: an absolute one as
@@ -2455,7 +2457,7 @@ pub enum PythonDataNames {
 /// The only names after `Path(…).` that read the file it names. Anything
 /// else writes, creates, removes or lists it (`open` takes a mode this test
 /// does not read), or names another file (`.with_suffix(…)`, `.with_name(…)`,
-/// `.parent`, `.joinpath(…)`; ).
+/// `.parent`, `.joinpath(…)`; review #15582).
 const PATH_READS: &[&str] = &["read_text", "read_bytes"];
 
 /// The data names of a Python source: the first argument of `open`,
@@ -2822,7 +2824,7 @@ fn contains_named_unicode_escape(content: &[u8]) -> bool {
     false
 }
 
-/// the replacement fields of an f-string the
+/// Round 3 (a), review #16932: the replacement fields of an f-string the
 /// read-only proof may read, as the tokens of a tuple `(field, …,)`. Each
 /// field is a name with `.attribute`s and no space, then an optional `!r`,
 /// `!s` or `!a` and a format spec with no nested field; `{{` and `}}` are
@@ -2969,7 +2971,7 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
     let mut constants = HashMap::new();
     let mut from_bare = HashMap::new();
     // The `import` keyword of a `from X import Y` statement: it is part of
-    // that statement, never a plain `import` of its own.
+    // that statement, never a plain `import` of its own (U25, review #13527).
     // Reading it again rebound `Y` to its bare name, so every name-matched
     // reason missed a from-imported call (`from os import unlink`).
     let mut from_import_keyword = None;
@@ -3590,7 +3592,7 @@ fn is_write_call(call: &CallSite, tokens: &[Token], constants: &HashMap<String, 
     )
 }
 
-/// a chmod-family call whose
+/// U25-R2 (review #13474/#13498, review #13491): a chmod-family call whose
 /// mode could set a set-id bit, so the call is reviewed. Without a judge in
 /// the loop a set-id mode set from Python was a heuristic Allow.
 ///
@@ -3598,7 +3600,7 @@ fn is_write_call(call: &CallSite, tokens: &[Token], constants: &HashMap<String, 
 ///   show: always. A from-import binds to `shutil.*`; the bare names cover
 ///   a name the analysis cannot bind (`from shutil import *`).
 /// - `chmod`/`lchmod`/`fchmod`, by each form's own binding (Coordinator
-///   the module functions (`os.*`, `posix.*`, `nt.*`, aliases
+///   #13495): the module functions (`os.*`, `posix.*`, `nt.*`, aliases
 ///   included) take one positional argument before the mode, the `Path`
 ///   methods none; `mode=` is the keyword. A call that does not bind exactly
 ///   that way (a `*`/`**` argument, a missing, duplicate or extra argument,
@@ -3676,7 +3678,7 @@ fn is_star_argument(tokens: &[Token], range: Range<usize>) -> bool {
 }
 
 /// The value of a mode built only from non-negative integer literals joined
-/// by `|`, each piece optionally parenthesised (: integer
+/// by `|`, each piece optionally parenthesised (Coordinator #13495: integer
 /// literals and literal bitwise OR only). None for anything else (a name, a
 /// call, arithmetic, `&`, `~`, a sign, a malformed or oversized literal),
 /// which the caller treats as possibly set-id.
@@ -4452,14 +4454,14 @@ fn assess_protected_subprocess_delete(
     tokens: &[Token],
     constants: &HashMap<String, String>,
 ) -> SubprocessAssessment {
-    // every process API the analysis can name
+    // U25-R5b (Reviewer F1, Reviewer H1): every process API the analysis can name
     // is read, not only `subprocess.*` and `os.system`. Before, a heredoc
     // `os.popen(x)`, `os.execv('/bin/sh', ['sh', '-c', x])` or
     // `asyncio.create_subprocess_shell(x)` was analysis Safe and an Allow.
     if let Some((words, unread)) = exec_family_words(call, tokens, constants) {
         return assess_command_words(&words, false, unread, 0);
     }
-    // Code run by file or module name: `runpy` runs code
+    // Code run by file or module name (review #13605 S2): `runpy` runs code
     // the analysis does not see; `importlib.import_module` with a name it
     // cannot read may import anything. A literal module name is an import.
     match call.name.as_str() {
@@ -4502,7 +4504,7 @@ fn assess_protected_subprocess_delete(
         // A string or a vector, run without a shell.
         return assess_subprocess_command(call, tokens, constants, first, false, None);
     }
-    // `executable=` replaces the program (with
+    // U25-R5 (Reviewer F2, Reviewer G2): `executable=` replaces the program (with
     // the shell on, the shell). A `shell=` or `executable=` value, a further
     // positional argument (Popen's third is `executable`) or a `*`/`**`
     // argument the analysis cannot read leaves what runs unknown.
@@ -4543,14 +4545,14 @@ fn assess_subprocess_command(
     shell_on: bool,
     program: Option<&str>,
 ) -> SubprocessAssessment {
-    // U25-R5:
+    // U25-R5 (review #13527/#13551, review #13535/#13548, Coordinator #13532):
     // a subprocess command written as a list or tuple is read element by
     // element. Collecting every string token of the argument let an unread
     // element vanish, so `['sh', '-c', open(f).read()]` read as a bare
     // `sh -c` and was Clear. An unread element now stands as
     // [`UNKNOWN_WORD`]: it decides when it is the program, or an operand of a
     // shell, an interpreter, a wrapper or a delete; an operand of an
-    // ordinary tool stays Clear.
+    // ordinary tool stays Clear (option injection there is residual R6).
     if !is_shell_string_api(&call.name)
         && let CommandVector::Words(words, unread) = command_vector(tokens, first.clone())
     {
@@ -4570,7 +4572,7 @@ fn assess_subprocess_command(
         resolved_constant = true;
     }
     if strings.is_empty() {
-        // the whole command unread (`subprocess.run(command)`): its
+        // U25-R5: the whole command unread (`subprocess.run(command)`): its
         // program is unknown, whether or not a shell runs it.
         return SubprocessAssessment::Incomplete;
     }
@@ -4580,7 +4582,7 @@ fn assess_subprocess_command(
             .chars()
             .any(|character| character.is_whitespace() || matches!(character, ';' | '|' | '&'));
     if let Some(program) = program {
-        // `executable=` runs this program, with the string as its
+        // U25-R5: `executable=` runs this program, with the string as its
         // name (no shell) or as the text of the shell it names.
         if vector_form {
             strings[0] = program.to_owned();
@@ -4606,7 +4608,7 @@ fn assess_subprocess_command(
             .iter()
             .any(|token| token.kind == TokenKind::Identifier && !is_string_prefix(&token.text));
     let assessment = assess_command_words(&words, !vector_form, unresolved_python_argument, 0);
-    // shell text with a subshell, a group or a process
+    // U25-R5 (Reviewer F3): shell text with a subshell, a group or a process
     // substitution is not read.
     if structured && assessment == SubprocessAssessment::Clear {
         return SubprocessAssessment::Incomplete;
@@ -4614,7 +4616,7 @@ fn assess_subprocess_command(
     if !unresolved_python_argument || assessment != SubprocessAssessment::Clear {
         return assessment;
     }
-    // part of the text is unread. Through a shell that part is
+    // U25-R5: part of the text is unread. Through a shell that part is
     // command text and may hold any command (`'ls ' + d` with `d = '; …'`);
     // without one, a string command is a single program path, so the unread
     // part is part of the program (`'python' + v`).
@@ -4622,7 +4624,7 @@ fn assess_subprocess_command(
 }
 
 /// A process API that runs its string through the shell, like `os.system`
-/// ; `posix` and `nt` are the modules `os` re-exports.
+/// (U25-R5b); `posix` and `nt` are the modules `os` re-exports.
 fn is_shell_string_api(name: &str) -> bool {
     match os_function(name) {
         Some(function) => matches!(function, "system" | "popen"),
@@ -4639,7 +4641,7 @@ fn os_function(name: &str) -> Option<&str> {
 }
 
 /// How a process API that takes the program apart from its arguments lays
-/// them out.
+/// them out (U25-R5b).
 enum ExecShape {
     /// `os.exec*v*`, `os.spawn*v*`, `os.posix_spawn*`: a vector whose first
     /// element is only the program's display name.
@@ -4749,7 +4751,7 @@ fn argument_word(
     literal_string_element(tokens, &indices).or_else(|| constant_string(tokens, range, constants))
 }
 
-/// Stands for an element or text part the analysis did not read.
+/// Stands for an element or text part the analysis did not read (U25-R5).
 /// It reads as a command substitution, so as a program, as shell text or as
 /// a wrapper's command it is unanalysed.
 const UNKNOWN_WORD: &str = "$(mw-unread)";
@@ -4768,7 +4770,7 @@ fn strip_args_keyword(tokens: &[Token], range: Range<usize>) -> Range<usize> {
 }
 
 /// The first argument of a `subprocess` call, read as an argument vector
-/// .
+/// (U25-R5).
 enum CommandVector {
     /// Not a list or tuple display, nor a literal split: the string path.
     NotAVector,
@@ -4885,7 +4887,7 @@ fn literal_string_element(tokens: &[Token], indices: &[usize]) -> Option<String>
 }
 
 /// `'git status'.split()` or `shlex.split('git log -1')`: a literal command
-/// split into words, read like a display of those words.
+/// split into words, read like a display of those words (U25-R5).
 fn literal_split(tokens: &[Token], range: Range<usize>) -> Option<Vec<String>> {
     let significant: Vec<&Token> = tokens[range]
         .iter()
@@ -4938,7 +4940,7 @@ fn assess_vector(
 }
 
 /// Literal shell text: its commands, and Incomplete for structure this
-/// analysis does not read.
+/// analysis does not read (U25-R5, Reviewer F3).
 fn assess_shell_text(text: &str, unread: bool, depth: usize) -> SubprocessAssessment {
     let (commands, heredoc) = shell_text_before_heredoc_body(text);
     let assessment = assess_command_words(&split_shell_words(commands), true, unread, depth);
@@ -4952,7 +4954,7 @@ fn assess_shell_text(text: &str, unread: bool, depth: usize) -> SubprocessAssess
 /// The shell text up to the end of the line that opens a heredoc (`<<`), and
 /// whether one opens. The body is data for its command, not commands, so it
 /// is not read: read line by line, an inert body could look like a delete
-/// and a delimiter trick could hide one. A `<<<` here-string is
+/// and a delimiter trick could hide one (review #13595). A `<<<` here-string is
 /// one word.
 fn shell_text_before_heredoc_body(text: &str) -> (&str, bool) {
     let mut quote = None;
@@ -5027,7 +5029,7 @@ fn is_shell_name(name: &str) -> bool {
 /// script file, `-c`/`-e` text, a module, stdin or an interactive session; a
 /// program that starts a shell on unread text (`su`, `sg`, `script`,
 /// `runuser`, `wsl`, Windows `cmd`); or a script run by its own name
-/// .
+/// (U25-R5, Reviewer F5, Reviewer G1/G3).
 fn is_code_interpreter(name: &str) -> bool {
     let name = name.strip_suffix(".exe").unwrap_or(name);
     ["python", "pypy", "perl", "php", "ruby", "lua"]
@@ -5095,7 +5097,7 @@ fn is_awk(name: &str) -> bool {
     )
 }
 
-/// A program that runs the command in its operands.
+/// A program that runs the command in its operands (U25-R5, Reviewer G3).
 fn is_command_wrapper(name: &str) -> bool {
     matches!(
         name.strip_suffix(".exe").unwrap_or(name),
@@ -5153,7 +5155,7 @@ fn is_sed(name: &str) -> bool {
 }
 
 /// An environment variable that makes programs load or run other code
-/// .
+/// (review #13605 M1).
 fn is_code_loading_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
@@ -5200,7 +5202,7 @@ fn is_code_loading_assignment(word: &str) -> bool {
         )
 }
 
-/// `find`. `-exec`/`-execdir`/`-ok`/`-okdir` run a command
+/// `find` (review #13605 M2). `-exec`/`-execdir`/`-ok`/`-okdir` run a command
 /// on each path found, read here with `{}` as each start path; `-delete`
 /// deletes under the start paths; an unread operand may be either.
 fn assess_find(
@@ -5237,7 +5239,7 @@ fn assess_find(
         end += 1;
     }
     if end - start > 8 {
-        // More start paths than are read one by one.
+        // More start paths than are read one by one (review #13615 R1).
         return SubprocessAssessment::Incomplete;
     }
     let roots: Vec<String> = if end == start {
@@ -5363,7 +5365,7 @@ fn is_plain_command_word(word: &str) -> bool {
             }))
 }
 
-/// Whether `shell=` starts a shell: a literal `True` or `1` does; a
+/// Whether `shell=` starts a shell (U25-R5): a literal `True` or `1` does; a
 /// literal `False`, `0` or `None`, or no keyword, does not; anything else is
 /// unknown.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5389,7 +5391,7 @@ fn shell_mode(call: &CallSite, tokens: &[Token]) -> ShellMode {
     mode
 }
 
-/// The `executable=` keyword of a process call.
+/// The `executable=` keyword of a process call (U25-R5).
 enum ExecutableKeyword {
     Absent,
     Literal(String),
@@ -5448,7 +5450,7 @@ fn split_shell_words(text: &str) -> Vec<String> {
         }
         if character == '\\' {
             if quote != Some('\'') && chars.next_if_eq(&'\n').is_some() {
-                // a line continuation joins the lines;
+                // U25-R5 (review #13595): a line continuation joins the lines;
                 // it does not end a command.
                 continue;
             }
@@ -5469,7 +5471,7 @@ fn split_shell_words(text: &str) -> Vec<String> {
             continue;
         }
         if character == '\n' {
-            // an unquoted newline ends a command, like `;`.
+            // U25-R5 (Reviewer F3): an unquoted newline ends a command, like `;`.
             push_nonempty_word(&mut words, &mut current);
             words.push(";".to_owned());
             continue;
@@ -5481,7 +5483,7 @@ fn split_shell_words(text: &str) -> Vec<String> {
         if character == '&'
             && (current.ends_with(['<', '>']) || (current.is_empty() && chars.peek() == Some(&'>')))
         {
-            // `2>&1`, `>&2`, `&>log` are redirections, not command
+            // U25-R5: `2>&1`, `>&2`, `&>log` are redirections, not command
             // separators.
             current.push(character);
             continue;
@@ -5573,10 +5575,10 @@ fn assess_one_command(
     }
     let raw = trim_command_punctuation(&words[0]);
     if is_shell_assignment(raw) {
-        // `NAME=value` before a command (in shell text, or after
+        // U25-R5: `NAME=value` before a command (in shell text, or after
         // `sudo`) sets its environment. A value that runs a command is
         // unread, and a name that makes programs load other code leaves the
-        // command unseen.
+        // command unseen (review #13605 M1).
         if words[0].contains("$(") || words[0].contains('`') {
             return SubprocessAssessment::Incomplete;
         }
@@ -5588,7 +5590,7 @@ fn assess_one_command(
         };
     }
     if shell_context {
-        // the command a shell runs follows any leading
+        // U25-R5 (Reviewer F3): the command a shell runs follows any leading
         // redirections and the words that open a compound command. A command
         // word that is not a plain name (a group, a glob, a quoted or
         // brace-built word), or a construct that runs further text (`eval`,
@@ -5623,7 +5625,7 @@ fn assess_one_command(
                 | "trap"
                 // Later commands run something else: an alias (dash expands
                 // them), a hashed path, a builtin loaded from a library
-                // .
+                // (review #13615 R2).
                 | "alias"
                 | "hash"
                 | "enable"
@@ -5631,7 +5633,7 @@ fn assess_one_command(
         {
             return SubprocessAssessment::Incomplete;
         }
-        // `export PATH=…` changes what later commands load.
+        // `export PATH=…` changes what later commands load (review #13605 M1).
         if matches!(
             executable.as_str(),
             "export" | "declare" | "typeset" | "readonly" | "local"
@@ -5722,18 +5724,18 @@ fn assess_one_command(
             .iter()
             .all(|word| !word.contains("$(") && !word.contains('`'))
     {
-        // `command -v x` looks a program up; it runs
+        // U25-R5 (review #13548): `command -v x` looks a program up; it runs
         // nothing, like `type x` and `which x`.
         return SubprocessAssessment::Clear;
     }
 
     if is_command_wrapper(&executable) {
-        // the wrapped program is the first operand that is neither an
+        // U25-R5: the wrapped program is the first operand that is neither an
         // option nor a number (`timeout 5`, `nice -n 5`, `taskset 0x3`).
         // Read from it when it runs code, deletes, wraps again or is unread
         // or a shell expansion. As option arity is not known, an unread
         // operand elsewhere may be the program behind an option value
-        // (`timeout -s KILL 5 x`), so it is Incomplete. Otherwise
+        // (`timeout -s KILL 5 x`), so it is Incomplete (Reviewer F4). Otherwise
         // read from any later literal operand that runs code (a lock file or
         // option value came first, as in `flock /var/lock/x python3 y.py`).
         let operands = &words[1..];
@@ -5752,8 +5754,8 @@ fn assess_one_command(
                 })
             })
         };
-        // Wrappers that hand their operands to a shell as text (testing G3,
-        // `parallel`, `flock -c`, and `watch` without `-x`.
+        // Wrappers that hand their operands to a shell as text (Reviewer G3,
+        // Reviewer F4): `parallel`, `flock -c`, and `watch` without `-x`.
         if executable == "parallel"
             || (executable == "flock" && has_option(&["-c", "--command"]))
             || (executable == "watch"
@@ -5798,9 +5800,9 @@ fn assess_one_command(
 
     if is_awk(&executable)
         && words[1..].iter().any(|word| {
-            // an awk program can call `system()`.
+            // U25-R5 (Reviewer G4, Reviewer F5): an awk program can call `system()`.
             // One read from a file or from an unread operand is not read; a
-            // literal inline program stays Clear.
+            // literal inline program stays Clear (residual R6b).
             let value = trim_command_punctuation(word);
             word.contains("$(")
                 || word.contains('`')
@@ -5815,7 +5817,7 @@ fn assess_one_command(
 
     if is_sed(&executable)
         && words[1..].iter().any(|word| {
-            // sed's `e` command and `s///e` flag run
+            // U25-R5 (review #13605 S1): sed's `e` command and `s///e` flag run
             // shell commands. A script read from a file or from an unread
             // operand is not read; a literal script stays Clear (residual
             // R6b).
@@ -5844,7 +5846,7 @@ fn assess_one_command(
     }
 
     if is_code_interpreter(&executable) {
-        // only a version or help query is proved not to run code.
+        // U25-R5: only a version or help query is proved not to run code.
         // Case matters: `python -V` is the version, `python -v` a verbose
         // interactive session.
         let query = words.len() > 1
@@ -6712,7 +6714,7 @@ mod tests {
         assert_eq!(raw.status, PythonAnalysisStatus::Safe);
     }
 
-    /// the read-only proof reads the path
+    /// Round 3 (a), review #16932: the read-only proof reads the path
     /// functions of `os.path`, `posixpath` and `ntpath`, a match's offsets,
     /// and f-strings whose fields are plain names or listed attributes.
     #[test]
@@ -6789,7 +6791,7 @@ mod tests {
         assert_eq!(analysis.status, PythonAnalysisStatus::Incomplete);
     }
 
-    /// `importlib.util.find_spec`
+    /// review #17361 (audit `48b7d64c`, review #17386): `importlib.util.find_spec`
     /// with one literal top-level name reads; nothing else of `importlib` does.
     #[test]
     fn the_read_proof_reads_a_literal_top_level_find_spec() {

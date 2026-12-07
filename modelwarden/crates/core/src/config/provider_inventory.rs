@@ -139,6 +139,8 @@ impl ModelWardenConfig {
                 result.api_key.clear();
                 result.api_keys.clear();
             }
+            result.resolved_parameters =
+                super::resolve_route_parameters(None, route_provider.parameter_overrides.as_ref());
             return Ok(result);
         };
         let model = self.provider_models.get(provider_ref).ok_or_else(|| {
@@ -175,6 +177,11 @@ impl ModelWardenConfig {
             (account.api_key.clone(), account.effective_api_keys())
         };
 
+        let resolved_parameters = super::resolve_route_parameters(
+            model.default_parameters.as_ref(),
+            route_provider.parameter_overrides.as_ref(),
+        );
+
         Ok(ProviderConfig {
             provider_ref: Some(provider_ref.to_string()),
             name: provider_ref.to_string(),
@@ -189,15 +196,23 @@ impl ModelWardenConfig {
             priority: route_provider.priority,
             model: model.model.clone(),
             auth_style: Some(transport.auth_style.clone()),
-            // The binding owns its schedule and thinking override;
-            // referenced definitions never carry either, so these clones
-            // cannot overwrite a definition-side value.
+            // The binding owns its schedule, thinking override, and parameter
+            // overrides; referenced definitions never carry them, so these
+            // clones cannot overwrite a definition-side value.
             time_schedule: route_provider.time_schedule.clone(),
             thinking: route_provider.thinking.clone(),
+            parameter_overrides: route_provider.parameter_overrides.clone(),
+            resolved_parameters,
             judge_reasoning_effort: None,
+            judge_parameters: None,
+            judge_custom_instructions: None,
+            judge_instruction_mode: super::JudgeInstructionMode::Append,
             // The binding's own models.dev provider (catalog levels, output
             // clamp, context fallback), as the Routing page reads it.
             models_dev_provider: route_provider.models_dev_provider.clone(),
+            post_quantum_key_exchange: transport
+                .post_quantum_key_exchange
+                .or(route_provider.post_quantum_key_exchange),
         })
     }
 
@@ -213,17 +228,40 @@ impl ModelWardenConfig {
             .collect()
     }
 
-    /// Resolve BYO judge slots from local inventory or admitted manual settings.
+    /// Resolved judge chain view (judge-chain v2 symlink plan): one result
+    /// per `judge.provider_chain` slot, aligned by index. Referenced entries
+    /// resolve through the provider catalog (endpoint/credential/auth/format
+    /// derived at read time — nothing snapshotted); manual entries resolve to
+    /// their own fields. A dangling ref is an `Err` at its own index —
+    /// callers skip the slot (error-level log, route.rs parity) and keep
+    /// judging with the rest. Lives in mw-core because the proxy also
+    /// consumes it (debug/replay judge path) and cannot depend on mw-proxy.
     pub fn resolve_judge_chain(&self) -> Vec<Result<ProviderConfig, String>> {
-        self.resolve_judge_chain_with_resolvers(|reference| {
+        self.resolve_judge_chain_with_license_resolver(|_| {
+            Err("Licensed judge provider unavailable: verified license policy required".into())
+        })
+    }
+
+    /// The caller supplies verified authority without coupling core to the
+    /// license or proxy crates. Results retain the original chain positions.
+    pub fn resolve_judge_chain_with_license_resolver(
+        &self,
+        resolve_license: impl FnMut(&super::JudgeLicenseProviderRef) -> Result<ProviderConfig, String>,
+    ) -> Vec<Result<ProviderConfig, String>> {
+        self.resolve_judge_chain_with_resolvers(resolve_license, |reference| {
             self.resolve_provider_config(&ProviderConfig::reference(reference, 0))
         })
     }
+
+    /// Resolve the original ordered slots using request-owned credential
+    /// authority. Core validates slot shape; callers supply admitted catalog
+    /// credentials and, when available, verified license credentials.
     pub fn resolve_judge_chain_with_resolvers(
         &self,
+        resolve_license: impl FnMut(&super::JudgeLicenseProviderRef) -> Result<ProviderConfig, String>,
         resolve_catalog: impl FnMut(&str) -> Result<ProviderConfig, String>,
     ) -> Vec<Result<ProviderConfig, String>> {
-        self.resolve_judge_chain_with_all_resolvers(resolve_catalog, |provider| {
+        self.resolve_judge_chain_with_all_resolvers(resolve_license, resolve_catalog, |provider| {
             let binding = provider.manual_provider().map_err(str::to_owned)?;
             if binding.api_key_ref.is_some() {
                 return Err("Manual Judge credentials require prepared runtime resolution".into());
@@ -231,8 +269,12 @@ impl ModelWardenConfig {
             Ok(binding)
         })
     }
+
     pub fn resolve_judge_chain_with_all_resolvers(
         &self,
+        mut resolve_license: impl FnMut(
+            &super::JudgeLicenseProviderRef,
+        ) -> Result<ProviderConfig, String>,
         mut resolve_catalog: impl FnMut(&str) -> Result<ProviderConfig, String>,
         mut resolve_manual: impl FnMut(&super::JudgeProvider) -> Result<ProviderConfig, String>,
     ) -> Vec<Result<ProviderConfig, String>> {
@@ -240,15 +282,54 @@ impl ModelWardenConfig {
             .provider_chain
             .iter()
             .map(|provider| {
+                let catalog_defaults = provider
+                    .provider_ref
+                    .as_deref()
+                    .and_then(|provider_ref| self.provider_models.get(provider_ref))
+                    .and_then(|model| model.default_parameters.as_ref());
+                let judge_parameters = provider.effective_parameters(catalog_defaults);
+                let reasoning_effort = judge_parameters
+                    .as_ref()
+                    .and_then(|params| params.reasoning_effort);
+                let judge_custom_instructions = provider
+                    .custom_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                let judge_instruction_mode = provider.instruction_mode;
                 provider
                     .validate_key_reference()
                     .map_err(|_| "Judge credential settings are invalid".to_owned())?;
-                let mut resolved = match provider.provider_ref.as_deref() {
-                    Some(reference) => resolve_catalog(reference),
-                    None => resolve_manual(provider),
+                let resolved = if let Some(reference) = &provider.license_provider {
+                    if provider.provider_ref.is_some()
+                        || !provider.model.is_empty()
+                        || !provider.endpoint.is_empty()
+                        || !provider.api_key.is_empty()
+                    {
+                        return Err(
+                            "Licensed judge provider cannot combine reference and inline fields"
+                                .into(),
+                        );
+                    }
+                    reference.validate().map_err(str::to_owned)?;
+                    resolve_license(reference)
+                } else {
+                    match provider.provider_ref.as_deref() {
+                        Some(provider_ref) => resolve_catalog(provider_ref),
+                        // Manual snapshot entry: carries its own credential — the
+                        // singular key doubles as the (single-element) effective pool.
+                        None => resolve_manual(provider),
+                    }
                 }?;
-                resolved.judge_reasoning_effort = provider.reasoning_effort;
-                Ok(resolved)
+                Ok({
+                    let mut resolved = resolved;
+                    resolved.judge_reasoning_effort = reasoning_effort;
+                    resolved.judge_parameters = judge_parameters;
+                    resolved.judge_custom_instructions = judge_custom_instructions;
+                    resolved.judge_instruction_mode = judge_instruction_mode;
+                    resolved
+                })
             })
             .collect()
     }
@@ -334,6 +415,7 @@ impl ModelWardenConfig {
                             transport_inferred: false,
                             capabilities: None,
                             context_window: None,
+                            default_parameters: None,
                             catalog_filled: false,
                         },
                     );
@@ -423,6 +505,7 @@ fn ensure_account_transport(
                 endpoint: base_endpoint,
                 format: effective_format,
                 auth_style: provider.auth_style.clone().unwrap_or_default(),
+                post_quantum_key_exchange: provider.post_quantum_key_exchange,
             },
         );
         report.transports_created += 1;
@@ -430,7 +513,7 @@ fn ensure_account_transport(
     (account_id, transport_id)
 }
 
-/// Generalized transport inference: endpoint-suffix rules
+/// Generalized transport inference (megaplan W1.2): endpoint-suffix rules
 /// apply to ANY endpoint; the OpenCode Go seed lists are DEMOTED to hints
 /// that only ever apply on OpenCode Go endpoints. `model_hint` is the
 /// binding's model id, consulted ONLY for the seed lookup. `None` = the
@@ -602,8 +685,38 @@ pub fn opencode_go_address(endpoint: &str) -> Option<OpenCodeGoAddress> {
     None
 }
 
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
 pub fn is_opencode_go_endpoint(endpoint: &str) -> bool {
     opencode_go_address(endpoint).is_some()
+}
+
+/// Deterministic `x-opencode-session` value for an OpenCode Go endpoint:
+/// a 16-byte SHA-256 hex digest of this installation's `machine_id` and
+/// `session_id` (same for one conversation/seed, distinct on every machine,
+/// never exposing the raw machine or session id). Returns `None` when
+/// `endpoint` is not OpenCode Go or `machine_id` is empty.
+pub fn opencode_session_header_value(
+    endpoint: &str,
+    machine_id: &str,
+    session_id: &str,
+) -> Option<String> {
+    use sha2::Digest as _;
+    let machine_id = machine_id.trim();
+    if machine_id.is_empty() || !is_opencode_go_endpoint(endpoint) {
+        return None;
+    }
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"modelwarden x-opencode-session v1\0");
+    digest.update(machine_id.as_bytes());
+    digest.update(b"\0");
+    digest.update(session_id.as_bytes());
+    Some(
+        digest.finalize()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 fn transport_id(format: &ProviderFormat) -> String {
@@ -941,7 +1054,7 @@ mod tests {
             config.provider_account_ref(&config.route["second"][0])
         );
     }
-    // === Generalized transport inference ===
+    // === Task 1.2 (provider-intelligence-megaplan): generalized inference ===
 
     #[test]
     fn infer_transport_suffix_rules_are_universal() {
@@ -993,8 +1106,8 @@ mod tests {
         );
     }
 
-    /// The same vectors drive the admin.js matcher test
-    /// (admin_js_defaults_test.rs).
+    /// Reviewer design condition (c): the same vectors drive the admin.js matcher
+    /// test (admin_js_defaults_test.rs).
     #[test]
     fn opencode_go_address_matches_only_the_exact_addresses() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -1203,9 +1316,90 @@ mod judge_chain_tests {
         assert!(local.auth.is_none());
     }
 
+    #[test]
+    fn resolve_judge_chain_preserves_per_slot_effort_across_provider_shapes() {
+        use crate::thinking::ThinkingLevel;
+
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "judge-chain-reasoning-effort-test",
+            "provider_accounts": {
+                "crof": {
+                    "display_name": "Crof",
+                    "api_key": "catalog-key",
+                    "transports": {
+                        "chat": {"endpoint": "https://crof.example/v1", "format": "openai"}
+                    }
+                }
+            },
+            "provider_models": {
+                "crof_glm": {
+                    "account_ref": "crof",
+                    "transport_ref": "chat",
+                    "model": "glm-5.2"
+                }
+            },
+            "judge": {
+                "provider_chain": [
+                    {"provider_ref": "crof_glm", "reasoning_effort": "high"},
+                    {"provider_ref": "crof_glm", "reasoning_effort": "xhigh"},
+                    {
+                        "model": "manual-judge",
+                        "endpoint": "https://manual.example/v1",
+                        "api_key": "manual-key",
+                        "reasoning_effort": "low"
+                    },
+                    {
+                        "license_provider": {
+                            "credential_ref": "licensed-judge",
+                            "model": "licensed-model",
+                            "format": "openai_responses",
+                            "auth_style": "bearer"
+                        },
+                        "reasoning_effort": "max"
+                    }
+                ]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-judge-chain-resolver", "retention_days": 7}
+        }))
+        .unwrap();
+
+        let resolved = config.resolve_judge_chain_with_license_resolver(|reference| {
+            Ok(ProviderConfig {
+                endpoint: "https://licensed.example/v1".into(),
+                model: reference.model.clone(),
+                format: reference.format.clone(),
+                ..ProviderConfig::default()
+            })
+        });
+
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(
+            resolved[0].as_ref().unwrap().judge_reasoning_effort,
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            resolved[1].as_ref().unwrap().judge_reasoning_effort,
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            resolved[2].as_ref().unwrap().judge_reasoning_effort,
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            resolved[3].as_ref().unwrap().judge_reasoning_effort,
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(resolved[0].as_ref().unwrap().model, "glm-5.2");
+        assert_eq!(resolved[2].as_ref().unwrap().model, "manual-judge");
+        assert_eq!(
+            resolved[3].as_ref().unwrap().format,
+            ProviderFormat::OpenAIResponses
+        );
+    }
+
     /// A route binding's `models_dev_provider` override survives resolution, so
     /// the catalog paths at request time use the provider the operator named
-    /// (3B lab); a binding without one keeps the endpoint map.
+    /// (3B lab, review #4921); a binding without one keeps the endpoint map.
     #[test]
     fn resolve_provider_config_keeps_the_bindings_models_dev_provider() {
         let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
@@ -1294,5 +1488,51 @@ mod judge_chain_tests {
         }))
         .unwrap();
         assert!(config.resolve_judge_chain().is_empty());
+    }
+
+    #[test]
+    fn opencode_session_header_value_hashes_machine_and_session_only_for_opencode_go() {
+        let a = opencode_session_header_value(
+            OPENCODE_GO_INFERENCE_OPENAI_BASE,
+            "machine-alpha",
+            "judge:deepseek-v4.1-flash",
+        )
+        .expect("OpenCode Go endpoint with machine id produces session header");
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert!(!a.contains("machine-alpha"));
+        assert!(!a.contains("deepseek"));
+        assert_eq!(
+            Some(a.clone()),
+            opencode_session_header_value(
+                OPENCODE_GO_INFERENCE_OPENAI_BASE,
+                "  machine-alpha  ",
+                "judge:deepseek-v4.1-flash",
+            )
+        );
+        assert_ne!(
+            Some(a.clone()),
+            opencode_session_header_value(
+                OPENCODE_GO_INFERENCE_OPENAI_BASE,
+                "machine-beta",
+                "judge:deepseek-v4.1-flash",
+            )
+        );
+        assert_ne!(
+            Some(a),
+            opencode_session_header_value(
+                OPENCODE_GO_INFERENCE_OPENAI_BASE,
+                "machine-alpha",
+                "judge:other-model",
+            )
+        );
+        assert!(
+            opencode_session_header_value(OPENCODE_GO_INFERENCE_OPENAI_BASE, "   ", "judge:m")
+                .is_none()
+        );
+        assert!(
+            opencode_session_header_value("https://api.openai.com/v1", "machine-alpha", "judge:m")
+                .is_none()
+        );
     }
 }

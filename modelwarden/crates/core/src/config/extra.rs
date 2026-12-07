@@ -1,6 +1,60 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use super::defaults::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogDrainKind {
+    File,
+    Http,
+    Syslog,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LogDrainConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    pub kind: LogDrainKind,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(
+        default,
+        serialize_with = "super::serialization::serialize_hashmap_sorted"
+    )]
+    pub headers: HashMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::log_drain_credentials::LogDrainCredentialReferences::is_empty"
+    )]
+    pub credential_refs: crate::log_drain_credentials::LogDrainCredentialReferences,
+    #[serde(default = "default_log_drain_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_log_drain_max_payload_bytes")]
+    pub max_payload_bytes: usize,
+    /// Send each audit row's `client_identity` (the terminal it came from:
+    /// working directory, project root, client, agent and host) to this drain. Off by
+    /// default, and omitted from saved config while off. Applies to audit
+    /// rows recorded after the change is saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_terminal_identity: bool,
+}
+
+impl std::fmt::Debug for LogDrainConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogDrainConfig")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("include_terminal_identity", &self.include_terminal_identity)
+            .field("destination_and_headers", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggingConfig {
@@ -15,6 +69,8 @@ pub struct LoggingConfig {
     pub level: String,
     #[serde(default = "default_retention")]
     pub retention_days: u32,
+    #[serde(default)]
+    pub drains: Vec<LogDrainConfig>,
 }
 
 impl Default for LoggingConfig {
@@ -24,8 +80,17 @@ impl Default for LoggingConfig {
             console_output: true,
             level: default_log_level(),
             retention_days: default_retention(),
+            drains: Vec::new(),
         }
     }
+}
+
+fn default_log_drain_timeout_ms() -> u64 {
+    2_000
+}
+
+fn default_log_drain_max_payload_bytes() -> usize {
+    262_144
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

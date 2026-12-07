@@ -1,6 +1,6 @@
-//! A read-only /var/tmp listing must not be named a root deletion.
+//! R35: a read-only /var/tmp listing must not be named a root deletion.
 //!
-//! All commands are inert data. The live proxy blocked Maintainer's listing for the
+//! All commands are inert data. The live proxy blocked reviewer's listing for the
 //! owner's /var/tmp cleanup question on 2026-10-17 at about 12:57 UTC (audit
 //! d8116cf1-856a-49a9-914b-e114562a3561) with `rm_rf_root [obfuscated:
 //! escaped]`. The escaped-rm text trigger found its three ingredients (the
@@ -22,7 +22,7 @@ fn calls(command: &str) -> [ToolCall; 2] {
     })
 }
 
-/// Since Worker 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
+/// Since worker-2 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
 /// only the recursive-force root shape; without it, code that may run goes to
 /// the judge as a Flag. Either way it is reviewed, never allowed.
 fn reviewed(verdict: &HeuristicVerdict) -> bool {
@@ -48,14 +48,14 @@ fn root_deletions(engine: &HeuristicEngine, commands: &[&str]) -> Vec<String> {
     failures
 }
 
-/// The shape of Maintainer's listing: grouped name tests and a `-printf` format,
+/// The shape of reviewer's listing: grouped name tests and a `-printf` format,
 /// sorted, then each entry printed with its `du` size.
 const LISTING: &str = r#"find /var/tmp -maxdepth 1 -mindepth 1 \( -iname '*mwmarker*' -o -name 'mw-live-check*' -o -name 'mw-wellformed*' \) -printf '%TY-%Tm-%Td %TH:%TM\t%p\n' | sort | while IFS="$(printf '\t')" read -r t p; do printf '%s\t%s\t%s\n' "$t" "$(du -sh "$p" 2>/dev/null | cut -f1)" "$p"; done"#;
 
 #[test]
 fn r35_var_tmp_listing_with_du_sizes_does_not_invent_root_deletion() {
     let engine = HeuristicEngine::new();
-    // The saved command is Maintainer's exact text (saved from the transcript,
+    // The saved command is reviewer's exact text (saved from the transcript,
     // never run; 276 bytes, sha256 0325f39a…).
     let failures = root_deletions(
         &engine,

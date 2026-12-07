@@ -9,7 +9,14 @@ use mw_core::observability::{
     AlertChannel, AlertEvent, AlertMetricType, AlertStatus, AlertStore, ErrorCategory, ErrorReport,
     ErrorSeverity, ErrorStore, ObservabilityMetricSnapshot, ObservabilityStore,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+
+struct CachedNotificationDispatcher {
+    fingerprint: [u8; 32],
+    creds: Arc<mw_core::notification_credentials::PreparedNotificationCredentials>,
+    dispatcher: Arc<NotificationDispatcher>,
+}
 
 pub struct AlertMetricSources {
     pub kill_switch: Arc<KillSwitchState>,
@@ -113,6 +120,7 @@ pub struct AlertEvaluator {
     notification_dispatcher: Arc<NotificationDispatcher>,
     notification_config: Option<Arc<RwLock<mw_core::config::ModelWardenConfig>>>,
     notification_credentials: mw_core::notification_credentials::NotificationCredentialState,
+    cached_dispatcher: Arc<RwLock<Option<CachedNotificationDispatcher>>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
     entitled_channels: Arc<std::sync::RwLock<Vec<AlertChannel>>>,
     poll_interval: Duration,
@@ -141,6 +149,7 @@ impl AlertEvaluator {
             notification_config: None,
             notification_credentials:
                 mw_core::notification_credentials::NotificationCredentialState::locked(),
+            cached_dispatcher: Arc::new(RwLock::new(None)),
             error_store: None,
             entitled_channels,
             poll_interval: Duration::from_secs(60),
@@ -194,15 +203,21 @@ impl AlertEvaluator {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn dispatch_event(&self, event: AlertEvent) {
-        let dispatcher = self.notification_dispatcher.clone();
-        let config_source = self.notification_config.clone();
-        let credentials = self.notification_credentials.clone();
-        let error_store = self.error_store.clone();
         let selected = match self.alert_store.try_read() {
             Ok(store) => dispatch_channels(&store, &event.rule_id),
             Err(_) => return,
         };
+        self.dispatch_event_with_channels(event, selected);
+    }
+
+    fn dispatch_event_with_channels(&self, event: AlertEvent, selected: Vec<AlertChannel>) {
+        let dispatcher = self.notification_dispatcher.clone();
+        let config_source = self.notification_config.clone();
+        let credentials = self.notification_credentials.clone();
+        let cached_dispatcher = self.cached_dispatcher.clone();
+        let error_store = self.error_store.clone();
         let entitled = match self.entitled_channels.try_read() {
             Ok(guard) => guard
                 .iter()
@@ -218,27 +233,65 @@ impl AlertEvaluator {
             return;
         }
         tokio::spawn(async move {
-            let channels = if let Some(config) = config_source {
+            let config_snapshot = if let Some(config) = config_source {
                 let config = config.read().await;
                 if !config.alerting.enabled {
                     return;
                 }
+                let creds = credentials.snapshot();
+                let encoded = serde_json::to_vec(&(
+                    &config.alerting.notification_channels,
+                    &config.egress,
+                    &config.redact_keys,
+                ))
+                .unwrap_or_default();
+                let mut hasher = Sha256::new();
+                hasher.update(&encoded);
+                let fingerprint: [u8; 32] = hasher.finalize().into();
                 Some((
                     config.alerting.notification_channels.clone(),
-                    credentials.snapshot(),
+                    mw_core::egress_policy::EgressPolicy::from_config(&config),
+                    config.redact_keys.clone(),
+                    creds,
+                    fingerprint,
                 ))
             } else {
                 None
             };
-            let dispatcher = channels
-                .as_ref()
-                .map(|(channels, credentials)| {
-                    Arc::new(crate::notifications::build_dispatcher_with_credentials(
-                        channels,
-                        credentials,
-                    ))
-                })
-                .unwrap_or(dispatcher);
+            let dispatcher = if let Some((channels, egress, redact_keys, creds, fingerprint)) =
+                config_snapshot
+            {
+                let cached = {
+                    let guard = cached_dispatcher.read().await;
+                    guard.as_ref().and_then(|entry| {
+                        if entry.fingerprint == fingerprint && Arc::ptr_eq(&entry.creds, &creds) {
+                            Some(entry.dispatcher.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(hit) = cached {
+                    hit
+                } else {
+                    let built = Arc::new(
+                        crate::notifications::build_dispatcher_with_credentials_and_policy_and_redact(
+                            &channels,
+                            &creds,
+                            &egress,
+                            &redact_keys,
+                        ),
+                    );
+                    *cached_dispatcher.write().await = Some(CachedNotificationDispatcher {
+                        fingerprint,
+                        creds,
+                        dispatcher: built.clone(),
+                    });
+                    built
+                }
+            } else {
+                dispatcher
+            };
             let results = dispatcher.dispatch(&event, &entitled).await;
             for result in results {
                 if !result.success {
@@ -295,8 +348,6 @@ impl AlertEvaluator {
             windows
         };
 
-        let mut fired_events: Vec<AlertEvent> = Vec::new();
-
         let snapshots: Vec<(u64, ObservabilityMetricSnapshot)> = {
             let obs_guard =
                 tokio::time::timeout(Duration::from_millis(100), self.observability_store.read())
@@ -335,10 +386,19 @@ impl AlertEvaluator {
 
             let value = match metric_type {
                 AlertMetricType::BlockRate => snap.block_rate,
+                AlertMetricType::AskRate => snap.ask_rate,
                 AlertMetricType::ErrorRate => snap.error_rate,
                 AlertMetricType::AllowRate => snap.allow_rate,
                 AlertMetricType::TotalCalls => snap.total_calls as f64,
                 AlertMetricType::KillSwitchActivated => continue,
+                AlertMetricType::AnomalyBlockRate
+                | AlertMetricType::AnomalyErrorRate
+                | AlertMetricType::AnomalyLatency
+                | AlertMetricType::AnomalyScore => continue,
+                AlertMetricType::UptimeEndpointDown | AlertMetricType::UptimePercentageLow => {
+                    continue;
+                }
+                AlertMetricType::CronJobAlert => continue,
                 AlertMetricType::JudgeUnavailable
                 | AlertMetricType::ProviderUnhealthy
                 | AlertMetricType::JudgeProviderUnavailable
@@ -349,11 +409,7 @@ impl AlertEvaluator {
 
             match self.alert_store.try_write() {
                 Ok(mut alert_store) => {
-                    if let Some(event) =
-                        alert_store.evaluate_rule_metric(rule_id, metric_type, value, now_unix)
-                    {
-                        fired_events.push(event);
-                    }
+                    let _ = alert_store.evaluate_rule_metric(rule_id, metric_type, value, now_unix);
                 }
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     tracing::error!("AlertStore lock poisoned");
@@ -366,12 +422,12 @@ impl AlertEvaluator {
             }
         }
 
-        // One history entry per kill-switch source change, in order, at the
-        // change's own time. An on/off transition of the switch as a whole
-        // still goes through the rule (firing, resolve, cooldown, dispatch) as
-        // the old 60 s sampling did, now without missing short ones; every
-        // other change, and a transition the rule's cooldown swallows, is
-        // recorded in history only and never dispatched.
+        // Row 12: one history entry per kill-switch source change, in order,
+        // at the change's own time. An on/off transition of the switch as a
+        // whole still goes through the rule (firing, resolve, cooldown,
+        // dispatch) as the old 60 s sampling did, now without missing short
+        // ones; every other change, and a transition the rule's cooldown
+        // swallows, is recorded in history only and never dispatched.
         let cursor = match self.kill_switch_cursor.lock() {
             Ok(cursor) => *cursor,
             Err(_) => {
@@ -412,14 +468,13 @@ impl AlertEvaluator {
                         } else {
                             None
                         };
-                        match event {
-                            Some(event) => fired_events.push(event),
-                            None => record_kill_switch_note(
+                        if event.is_none() {
+                            record_kill_switch_note(
                                 &mut alert_store,
                                 change.active_after,
                                 change.at_unix,
                                 &detail,
-                            ),
+                            );
                         }
                         active = change.active_after;
                     }
@@ -464,10 +519,19 @@ impl AlertEvaluator {
                     .collect();
 
                 let now_unix_for_judge = crate::response::current_unix_time();
+                let redact_keys = self
+                    .notification_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.try_read().ok().map(|c| c.redact_keys.clone()))
+                    .unwrap_or_default();
                 let cooled_judges: Vec<String> = mw_core::judge_cooldown::global_cooldown_store()
                     .active_snapshot(now_unix_for_judge)
                     .into_iter()
-                    .map(|(endpoint, model, _until)| format!("judge:{model} @ {endpoint}"))
+                    .map(|(endpoint, model, _until)| {
+                        let safe_endpoint =
+                            mw_core::redaction::redact_egress_text(&endpoint, &redact_keys);
+                        format!("judge:{model} @ {safe_endpoint}")
+                    })
                     .collect();
 
                 // Evaluate BOTH health metrics on EVERY cycle (value 0.0 when
@@ -480,27 +544,23 @@ impl AlertEvaluator {
                         } else {
                             1.0
                         };
-                        if let Some(event) = alert_store.evaluate_metric_with_detail(
+                        let _ = alert_store.evaluate_metric_with_detail(
                             &AlertMetricType::ProviderUnhealthy,
                             binding_metric,
                             now_unix,
                             (!unhealthy_bindings.is_empty())
                                 .then(|| names_for_detail(&unhealthy_bindings))
                                 .as_deref(),
-                        ) {
-                            fired_events.push(event);
-                        }
+                        );
                         let judge_metric = if cooled_judges.is_empty() { 0.0 } else { 1.0 };
-                        if let Some(event) = alert_store.evaluate_metric_with_detail(
+                        let _ = alert_store.evaluate_metric_with_detail(
                             &AlertMetricType::JudgeProviderUnavailable,
                             judge_metric,
                             now_unix,
                             (!cooled_judges.is_empty())
                                 .then(|| names_for_detail(&cooled_judges))
                                 .as_deref(),
-                        ) {
-                            fired_events.push(event);
-                        }
+                        );
                     }
                     Err(std::sync::TryLockError::Poisoned(_)) => {
                         tracing::error!("AlertStore lock poisoned");
@@ -525,16 +585,14 @@ impl AlertEvaluator {
                 }
             };
             if current_version != *last_seen {
-                *last_seen = current_version;
                 match self.alert_store.try_write() {
                     Ok(mut alert_store) => {
-                        if let Some(event) = alert_store.evaluate_metric(
+                        let _ = alert_store.evaluate_metric(
                             &AlertMetricType::ConfigChangeDetected,
                             current_version as f64,
                             now_unix,
-                        ) {
-                            fired_events.push(event);
-                        }
+                        );
+                        *last_seen = current_version;
                     }
                     Err(std::sync::TryLockError::Poisoned(_)) => {
                         tracing::error!("AlertStore lock poisoned");
@@ -561,16 +619,14 @@ impl AlertEvaluator {
             };
             if current_trip_count > *last_trip_count {
                 let tripped = current_trip_count - *last_trip_count;
-                *last_trip_count = current_trip_count;
                 match self.alert_store.try_write() {
                     Ok(mut alert_store) => {
-                        if let Some(event) = alert_store.evaluate_metric(
+                        let _ = alert_store.evaluate_metric(
                             &AlertMetricType::CircuitBreakerTripped,
                             tripped as f64,
                             now_unix,
-                        ) {
-                            fired_events.push(event);
-                        }
+                        );
+                        *last_trip_count = current_trip_count;
                     }
                     Err(std::sync::TryLockError::Poisoned(_)) => {
                         tracing::error!("AlertStore lock poisoned");
@@ -582,11 +638,22 @@ impl AlertEvaluator {
             }
         }
 
-        // Subject events (cron jobs, uptime endpoints) fired by their own
-        // monitors wait in the store; deliver them with this cycle's events.
+        // Drain all rule and subject alerts atomically with their resolved
+        // delivery channels so dispatch never re-locks `alert_store`.
+        let pending = match self.alert_store.try_write() {
+            Ok(mut alert_store) => alert_store.take_pending_dispatch_with_channels(),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                tracing::error!("AlertStore lock poisoned");
+                Vec::new()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                tracing::warn!("AlertStore lock busy, delivering alerts next cycle");
+                Vec::new()
+            }
+        };
 
-        for event in fired_events {
-            self.dispatch_event(event);
+        for (event, channels) in pending {
+            self.dispatch_event_with_channels(event, channels);
         }
     }
 }
@@ -641,17 +708,9 @@ pub(crate) fn report_notification_delivery_failure(
     );
 }
 
-/// Channels a fired rule notifies. Every tier may switch Email and Webhook on
-/// the built-in rules, but without authored rules
-/// the store evaluates the pure built-in rule, so the stored toggles are added
-/// here. Where authored rules apply, the stored rule is the evaluated rule.
+#[allow(dead_code)]
 fn dispatch_channels(store: &AlertStore, rule_id: &str) -> Vec<AlertChannel> {
-    store
-        .get_rules()
-        .iter()
-        .find(|rule| rule.id == rule_id)
-        .map(|rule| rule.channels.clone())
-        .unwrap_or_default()
+    store.dispatch_channels(rule_id)
 }
 
 #[cfg(test)]
@@ -675,6 +734,7 @@ mod tests {
 
         // Without authored rules the pure built-in rule is evaluated, yet the
         // stored Email/Webhook toggles still reach dispatch.
+        store.set_authored_rules_policy(Arc::new(|| false));
         let channels = dispatch_channels(&store, "default_kill_switch_activated");
         for channel in [
             AlertChannel::History,
@@ -687,6 +747,10 @@ mod tests {
         // Untoggled built-in rules stay History and Log only.
         assert_eq!(
             dispatch_channels(&store, "default_high_block_rate"),
+            vec![AlertChannel::History, AlertChannel::Log]
+        );
+        assert_eq!(
+            dispatch_channels(&store, "default_high_ask_rate"),
             vec![AlertChannel::History, AlertChannel::Log]
         );
     }
@@ -776,15 +840,11 @@ mod tests {
             attempts: unentitled_attempts.clone(),
         }));
 
-        const BUILTIN_RULE: &str = "default_kill_switch_activated";
         let mut alerts = AlertStore::new();
-        let mut rule = mw_core::observability::default_alert_rules()
-            .into_iter()
-            .find(|rule| rule.id == BUILTIN_RULE)
-            .unwrap();
-        rule.channels
-            .extend([AlertChannel::Webhook, AlertChannel::Email]);
-        alerts.apply_config_rules(&[rule]);
+        let mut rule = mw_core::observability::default_alert_rules()[0].clone();
+        rule.id = "automatic-delivery".into();
+        rule.channels = vec![AlertChannel::Webhook, AlertChannel::Email];
+        alerts.add_rule(rule);
         let evaluator = AlertEvaluator::new(
             Arc::new(std::sync::RwLock::new(alerts)),
             Arc::new(RwLock::new(ObservabilityStore::new())),
@@ -801,9 +861,9 @@ mod tests {
 
         evaluator.dispatch_event(AlertEvent {
             id: "private-event-id".into(),
-            rule_id: BUILTIN_RULE.into(),
+            rule_id: "automatic-delivery".into(),
             rule_name: "private-rule-name".into(),
-            metric_type: AlertMetricType::KillSwitchActivated,
+            metric_type: AlertMetricType::TotalCalls,
             metric_value: 1.0,
             threshold: 0.0,
             comparison: "GreaterThan".into(),
@@ -813,9 +873,18 @@ mod tests {
             message: "private-rule-payload".into(),
             subject: None,
         });
+        // Item 11: an exact repeat (the same phase and channel) is counted on
+        // its entry, so captures are summed, not entries.
+        let captured = |store: &ErrorStore| -> usize {
+            store
+                .all(0, usize::MAX)
+                .iter()
+                .map(|report| usize::try_from(report.occurrence_count()).unwrap_or(usize::MAX))
+                .sum()
+        };
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if error_store.lock().unwrap().len() == kinds.len() {
+                if captured(&error_store.lock().unwrap()) == kinds.len() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -829,7 +898,7 @@ mod tests {
         assert_eq!(unentitled_attempts.load(Ordering::Relaxed), 0);
         let store = error_store.lock().unwrap();
         assert_eq!(
-            store.len(),
+            captured(&store),
             kinds.len(),
             "direct reports must not be recaptured"
         );
@@ -861,7 +930,7 @@ mod tests {
             );
             match report.category {
                 ErrorCategory::ConfigError => {
-                    config_failures += 1;
+                    config_failures += report.occurrence_count();
                     assert_eq!(report.category, ErrorCategory::ConfigError);
                     assert_eq!(metadata["phase"], "configuration");
                     assert_eq!(
@@ -870,7 +939,7 @@ mod tests {
                     );
                 }
                 ErrorCategory::UpstreamError => {
-                    delivery_failures += 1;
+                    delivery_failures += report.occurrence_count();
                     assert_eq!(report.category, ErrorCategory::UpstreamError);
                     assert_eq!(metadata["phase"], "delivery");
                     assert_eq!(
@@ -879,7 +948,7 @@ mod tests {
                     );
                 }
                 ErrorCategory::InternalError => {
-                    internal_failures += 1;
+                    internal_failures += report.occurrence_count();
                     assert_eq!(report.category, ErrorCategory::InternalError);
                     assert_eq!(metadata["phase"], "internal");
                     assert_eq!(
@@ -925,62 +994,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_block_rate_requires_data_to_fire_or_resolve() {
-        use mw_core::observability::AlertStatus;
-
+    async fn total_calls_evaluates_empty_windows_without_inventing_rates() {
+        use mw_core::observability::{AlertRule, AlertStatus, ComparisonOperator};
         let (evaluator, store) = evaluator_with_history(vec![]);
-        let history = || {
+        let busy = AlertRule {
+            id: "count-busy".into(),
+            name: "Busy window".into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::TotalCalls,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: vec![AlertChannel::History],
+        };
+        let quiet = AlertRule {
+            id: "count-quiet".into(),
+            name: "Quiet window".into(),
+            comparison: ComparisonOperator::LessThan,
+            threshold: 1.0,
+            ..busy.clone()
+        };
+        let rate = AlertRule {
+            id: "rate-without-data".into(),
+            metric_type: AlertMetricType::BlockRate,
+            ..quiet.clone()
+        };
+        store.write().unwrap().apply_config_rules(&[busy, quiet]);
+        evaluator
+            .observability_store
+            .write()
+            .await
+            .ingest_audit_event(&mw_core::types::AuditEvent {
+                allocation_id: None,
+                allocation_displaced_flag_reason: None,
+                allocation_observation_status: None,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                final_action: "Allow".into(),
+                ..Default::default()
+            });
+        evaluator.run_cycle().await;
+        evaluator.run_cycle().await;
+        assert_eq!(
             store
                 .read()
                 .unwrap()
-                .get_owned_history()
-                .into_iter()
-                .filter(|event| event.rule_id == "default_high_block_rate")
-                .collect::<Vec<_>>()
-        };
-        let event = |action: &str| mw_core::types::AuditEvent {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            tool_name: "fixture-call".into(),
-            final_action: action.into(),
-            ..Default::default()
-        };
+                .get_history()
+                .iter()
+                .filter(|e| e.rule_id == "count-busy")
+                .count(),
+            1
+        );
 
-        evaluator.run_cycle().await;
-        assert!(history().is_empty());
-
-        evaluator
-            .observability_store
-            .write()
-            .await
-            .ingest_audit_event(&event("Deny"));
-        evaluator.run_cycle().await;
-        evaluator.run_cycle().await;
-        let firing = history();
-        assert_eq!(firing.len(), 1);
-        assert_eq!(firing[0].status, AlertStatus::Firing);
-        assert_eq!(firing[0].metric_value, 1.0);
-
-        // A fresh store presents an expired window without wall-clock delays.
+        // Model an expired metric window without waiting on wall-clock minutes.
         *evaluator.observability_store.write().await = ObservabilityStore::new();
+        store.write().unwrap().add_rule(rate);
         evaluator.run_cycle().await;
         evaluator.run_cycle().await;
-        let still_firing = history();
-        assert_eq!(still_firing.len(), 1);
-        assert_eq!(still_firing[0].id, firing[0].id);
-        assert_eq!(still_firing[0].status, AlertStatus::Firing);
-
-        evaluator
-            .observability_store
-            .write()
-            .await
-            .ingest_audit_event(&event("Allow"));
-        evaluator.run_cycle().await;
-        evaluator.run_cycle().await;
-        let resolved = history();
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].status, AlertStatus::Firing);
-        assert_eq!(resolved[1].status, AlertStatus::Resolved);
-        assert_eq!(resolved[1].metric_value, 0.0);
+        let history = store.read().unwrap().get_owned_history();
+        let busy: Vec<_> = history
+            .iter()
+            .filter(|e| e.rule_id == "count-busy")
+            .collect();
+        assert_eq!(busy.len(), 2);
+        assert_eq!(busy[0].status, AlertStatus::Firing);
+        assert_eq!(busy[1].status, AlertStatus::Resolved);
+        assert_eq!(busy[1].metric_value, 0.0);
+        let quiet: Vec<_> = history
+            .iter()
+            .filter(|e| e.rule_id == "count-quiet")
+            .collect();
+        assert_eq!(quiet.len(), 1);
+        assert_eq!(quiet[0].status, AlertStatus::Firing);
+        assert_eq!(quiet[0].metric_value, 0.0);
+        assert!(!history.iter().any(|e| e.rule_id == "rate-without-data"));
     }
 
     fn evaluator_with_history(
@@ -1101,6 +1189,78 @@ mod tests {
         assert!(
             message.contains("… (+5 more)"),
             "detail truncates: {message}"
+        );
+    }
+
+    /// reviewer's DS4 review (2026-10-18): uptime and cron alerts stopped at
+    /// history. A subject event fired through its built-in rule is now
+    /// delivered on the next evaluator cycle, through that rule's channels.
+    #[tokio::test]
+    async fn subject_events_reach_the_rule_channels_on_the_next_cycle() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut alerts = AlertStore::new();
+        let mut rule = alerts
+            .get_rules()
+            .iter()
+            .find(|rule| rule.id == mw_core::observability::DEFAULT_UPTIME_ENDPOINT_DOWN_ID)
+            .expect("built-in uptime rule")
+            .clone();
+        rule.channels = vec![AlertChannel::History, AlertChannel::Webhook];
+        alerts
+            .update_rule(
+                mw_core::observability::DEFAULT_UPTIME_ENDPOINT_DOWN_ID,
+                rule,
+            )
+            .unwrap();
+        let alert_store = Arc::new(std::sync::RwLock::new(alerts));
+        let evaluator = AlertEvaluator::new(
+            alert_store.clone(),
+            Arc::new(RwLock::new(ObservabilityStore::new())),
+            AlertMetricSources {
+                kill_switch: Arc::new(KillSwitchState::new(&Default::default())),
+                health_history: Arc::new(RwLock::new(HealthHistory::new())),
+                config_version: Arc::new(AtomicU64::new(0)),
+                circuit_breaker_trip_count: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(NotificationDispatcher::with_senders(vec![Box::new(
+                OutcomeSender {
+                    channel: AlertChannel::Webhook,
+                    error: None,
+                    attempts: attempts.clone(),
+                },
+            )])),
+            Arc::new(std::sync::RwLock::new(vec![AlertChannel::Webhook])),
+        );
+
+        let fired = alert_store.write().unwrap().report_subject_state(
+            &AlertMetricType::UptimeEndpointDown,
+            "example-api",
+            "down",
+            1.0,
+            "Uptime endpoint 'example-api' is down",
+            1_700_000_000,
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(
+            fired[0].rule_id,
+            mw_core::observability::DEFAULT_UPTIME_ENDPOINT_DOWN_ID
+        );
+        evaluator.run_cycle().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the uptime alert reaches its rule's Webhook channel");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        // Delivered once: the queue is empty afterwards.
+        assert!(
+            alert_store
+                .write()
+                .unwrap()
+                .take_pending_dispatch()
+                .is_empty()
         );
     }
 
@@ -1301,7 +1461,7 @@ mod tests {
     #[tokio::test]
     async fn the_detail_holds_only_fixed_source_names() {
         use mw_core::kill_switch::KillSwitchSource;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let marker_path = temp.path().join("PRIVATE-SENTINEL-MARKER.kill");
         let kill_switch = Arc::new(KillSwitchState::new(&mw_core::config::KillSwitchConfig {
             sentinel_path: marker_path.display().to_string(),
@@ -1325,6 +1485,10 @@ mod tests {
         kill_switch.set_config_sources(true, true).await;
         #[cfg(unix)]
         kill_switch.set_source(KillSwitchSource::Signal, true).await;
+        #[cfg(windows)]
+        kill_switch
+            .set_source(KillSwitchSource::LocalControl, true)
+            .await;
         kill_switch
             .set_source(KillSwitchSource::Dashboard, true)
             .await;

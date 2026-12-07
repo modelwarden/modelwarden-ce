@@ -15,9 +15,7 @@ const PACKAGE = process.env.MODELWARDEN_TEST_PACKAGE_ROOT
 const SECRET = "k72d-fixture-credential-never-print";
 const CALL_MARKER = "K72D_CONTROLLED_CALL_BODY";
 const VECTORS = JSON.parse(readFileSync(new URL("./fixtures/proxy-origin-vectors.json", import.meta.url), "utf8"));
-const test = (name, run) => nativeTest(name, {
-  skip: process.platform === "win32" ? "Windows K-72 activation is deferred" : false,
-}, run);
+const test = (name, run) => nativeTest(name, run);
 
 async function receiver(t, handler) {
   const counts = { connect: 0, request: 0, body: 0 };
@@ -576,4 +574,34 @@ try{await request('GET',target,{timeoutMs:40,lookup:()=>{lookups++}});process.ex
   });
   assert.deepEqual(JSON.parse(result.stdout), { lookups: 1, connected: false, connectTimeout: false, kind: null });
   assert.deepEqual(destination.counts, { connect: 0, request: 0, body: 0 });
+});
+
+test("K72D-permission-hold-address-refusal-keeps-native-denial-deadline", async (t) => {
+  const api = await commonModule();
+  const destination = await receiver(t, (_request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ answer: "deny", reason: "owned fixture denial" }));
+  });
+  const mark = (f) => {
+    const call = input(f, "PermissionRequest");
+    api.writeAskMarker(api.markerRoot(f.env), { sessionId: call.session_id, toolName: call.tool_name,
+      toolInput: call.tool_input, toolUseId: call.tool_use_id, holdTtlSecs: 10 });
+  };
+  const blocked = fixture(destination);
+  mark(blocked);
+  const started = Date.now();
+  const denied = await run(blocked, "permission-request.mjs", "PermissionRequest",
+    { MODELWARDEN_HOLD_SECS: "10" }, { tool_use_id: undefined }, 20000);
+  assert.ok(Date.now() - started >= 9000, "address refusal must not shorten the native denial deadline");
+  const decision = JSON.parse(denied.stdout).hookSpecificOutput.decision;
+  assert.equal(decision.behavior, "deny");
+  assertNoSend(blocked, destination, "permission hold");
+
+  const explicit = fixture(destination);
+  mark(explicit);
+  const result = await run(explicit, "permission-request.mjs", "PermissionRequest",
+    { MODELWARDEN_BASE_URL: destination.url, MODELWARDEN_HOLD_SECS: "10" }, { tool_use_id: undefined });
+  assert.equal(JSON.parse(result.stdout).hookSpecificOutput.decision.behavior, "deny");
+  assert.equal(destination.counts.request, 1, "a genuine marked explicit hold must reach its owned receiver");
+  assert.equal(destination.messages[0].path, "/v1/hooks/permission-hold");
 });

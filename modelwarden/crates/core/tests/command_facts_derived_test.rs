@@ -1,6 +1,6 @@
-//! Derived facts: scripts executed (cd-aware), files
-//! read, redirect targets and network programs. Harmless placeholder commands
-//! only.
+//! Derived facts (shared-command-parser T7.1): scripts executed (cd-aware),
+//! files read, redirect targets and network programs. Harmless placeholder
+//! commands only.
 
 use mw_core::command_ast::RedirectionKind;
 use mw_core::command_facts::analyze;
@@ -94,8 +94,8 @@ fn files_read_are_a_superset_of_the_legacy_judge_context_table() {
 
 #[test]
 fn files_read_are_only_the_files_a_program_reads() {
-    // Copiers read their sources, not their destination; `tee` writes its
-    // operands; `tr` and `read` take no file operands.
+    // Wave F (F2 M1): copiers read their sources, not their destination;
+    // `tee` writes its operands; `tr` and `read` take no file operands.
     assert_eq!(files("cp /tmp/mw-a /tmp/mw-b"), ["/tmp/mw-a"]);
     assert_eq!(
         files("mv /tmp/mw-a /tmp/mw-b /tmp/mw-dir"),
@@ -110,8 +110,8 @@ fn files_read_are_only_the_files_a_program_reads() {
     assert_eq!(files("echo mw | tee /tmp/mw-out"), Vec::<String>::new());
     assert_eq!(files("tr a-z A-Z"), Vec::<String>::new());
     assert_eq!(files("read mwvar"), Vec::<String>::new());
-    // Archivers may write an operand, so they are not readers. `openssl` reads
-    // `-in`/operand files (J3-5).
+    // Wave F (F2 re-check): archivers may write an operand, so they are not
+    // readers. `openssl` reads `-in`/operand files (J3-5).
     assert_eq!(
         files("tar -cf /tmp/mw-out.tar /tmp/mw-src"),
         Vec::<String>::new()
@@ -149,8 +149,9 @@ fn files_read_skip_patterns_dynamic_words_and_quoted_text() {
     );
 }
 
-/// A reader's `$NAME/…` operand reads the literal path a leading assignment
-/// gave it, chained assignments included, where this shell's variables apply.
+/// Round 2 (review #15034, R4r5 (a)): a reader's `$NAME/…` operand reads
+/// the literal path a leading assignment gave it, chained assignments
+/// included, where this shell's variables apply.
 #[test]
 fn a_reader_through_a_recorded_path_variable_reads_that_path() {
     assert_eq!(files("D=/tmp/mw-d; cat $D/a.txt"), ["/tmp/mw-d/a.txt"]);
@@ -175,7 +176,7 @@ fn a_reader_through_a_recorded_path_variable_reads_that_path() {
     );
 }
 
-/// Never a value the walker can't be sure of.
+/// Round 2: never a value the walker can't be sure of.
 #[test]
 fn a_reader_through_an_unsure_variable_reads_nothing() {
     for command in [
@@ -247,9 +248,9 @@ fn network_programs_come_from_local_executions() {
     assert!(derived("echo curl").network_programs.is_empty());
 }
 
-/// Unquoted zsh glob-qualifier code (`*(e:…:)`, `*(+fn)`, any separator) is not
-/// parsed into executions, so the facts mark it for the judge. Quoted text,
-/// arithmetic, substitutions and arrays are not it.
+/// review #15061: unquoted zsh glob-qualifier code (`*(e:…:)`, `*(+fn)`,
+/// any separator) is not parsed into executions, so the facts mark it for
+/// the judge. Quoted text, arithmetic, substitutions and arrays are not it.
 #[test]
 fn unquoted_zsh_glob_code_is_marked_unparsed() {
     for command in [
@@ -390,9 +391,9 @@ fn a_reader_through_a_variable_this_shell_may_change_reads_nothing() {
     );
 }
 
-/// Each executed file records how it runs. The interpreter word decides, not
-/// the name: `python3 x.sh` runs Python and `bash y.py` runs shell; the program
-/// word itself is run directly.
+/// Round 3, A (review #15333 row 12): each executed file records how it runs.
+/// The interpreter word decides, not the name: `python3 x.sh` runs Python
+/// and `bash y.py` runs shell; the program word itself is run directly.
 #[test]
 fn executed_files_record_how_they_run() {
     use mw_core::command_facts::ScriptRun;

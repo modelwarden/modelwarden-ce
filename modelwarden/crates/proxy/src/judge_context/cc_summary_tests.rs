@@ -1,4 +1,5 @@
-//! After Claude Code compacts a session it sends the summary as a `user`
+//! Ask `8efca5bf` (2026-11-09, reviewer's session; review #13278, Ledger #13279):
+//! after Claude Code compacts a session it sends the summary as a `user`
 //! message that starts with a fixed header, and the judge read that summary as
 //! "the user's latest message", taking its last "next step" as the whole scope
 //! of what the user allowed. The header is Claude Code's own text (client
@@ -122,9 +123,9 @@ fn the_users_own_words_after_the_summary_keep_the_marker() {
     );
 }
 
-/// The summary quotes the user's earlier words, an approval among them. Inside
-/// the one labelled turn it is the summary's text, never a separate user
-/// message and never the marked request.
+/// Ledger #13287: the summary quotes the user's earlier words, an approval
+/// among them. Inside the one labelled turn it is the summary's text, never a
+/// separate user message and never the marked request.
 #[test]
 fn an_approval_quoted_inside_the_summary_is_not_a_request() {
     let summary = format!(
@@ -150,10 +151,10 @@ fn an_approval_quoted_inside_the_summary_is_not_a_request() {
     );
 }
 
-/// Claude Code sends consecutive user turns as one message with several text
-/// blocks. The summary block alone is labelled; the user's own typed prompt
-/// after it, in the same message, is the newest request, with or without a
-/// reminder block in front of the summary.
+/// review #13304 (c): Claude Code sends consecutive user turns as one message
+/// with several text blocks. The summary block alone is labelled; the user's
+/// own typed prompt after it, in the same message, is the newest request, with
+/// or without a reminder block in front of the summary.
 #[test]
 fn only_the_summary_block_is_labelled_and_the_typed_prompt_keeps_the_marker() {
     let reminder =
@@ -252,11 +253,11 @@ fn prompt_in_window(body: &Value, window: u32) -> String {
     build_judge_prompt(&tool_call(), &HeuristicVerdict::Allow, &context, &config)
 }
 
-/// Claude Code's auto-compaction sends `[reminder…, summary(, continue)]` with
-/// no typed prompt after it. The reminder blocks split off the summary are
-/// harness text, never the user's words: inside the window or out of it, they
-/// take neither an earlier-request slot nor the marker, and they stay visible,
-/// inside the labelled summary.
+/// review #13349: Claude Code's auto-compaction sends `[reminder…, summary(,
+/// continue)]` with no typed prompt after it. The reminder blocks split off
+/// the summary are harness text, never the user's words: inside the window or
+/// out of it, they take neither an earlier-request slot nor the marker, and
+/// they stay visible, inside the labelled summary.
 #[test]
 fn the_reminders_before_a_summary_are_never_a_request() {
     let reminder =

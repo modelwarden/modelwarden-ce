@@ -37,8 +37,8 @@ const common = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// The verdict's T is kept by a detached writer after the hook has ended: wait
-// for `read()` to give `want`, at most `ms`.
+// The verdict's T is kept by a detached writer after the hook has ended
+// (review #21141): wait for `read()` to give `want`, at most `ms`.
 async function keptSoon(read, want, ms = 5_000) {
   const until = Date.now() + ms;
   let got = read();
@@ -127,9 +127,10 @@ after(async () => {
     const lines = stdout.trim().split("\n");
     assert.equal(lines.length, 1, `${hook}: one JSON object, got ${stdout}`);
     const out = JSON.parse(lines[0]);
-    // PreToolUse never allows or edits input.
+    // PreToolUse never allows; PermissionRequest never edits input or rules.
     assert.notEqual(out.hookSpecificOutput?.permissionDecision, "allow", hook);
     assert.ok(!("updatedInput" in (out.hookSpecificOutput ?? {})), hook);
+    assert.ok(!("updatedPermissions" in (out.hookSpecificOutput?.decision ?? {})), hook);
   }
   for (const root of ROOTS) rmSync(root, { recursive: true, force: true });
 });
@@ -213,6 +214,10 @@ function zcodeInput(event, extra = {}) {
       sideEffectScope: "workspace",
     });
   }
+  if (event === "PermissionRequest") {
+    input.reason = "Bash commands need approval in build mode";
+    input.requestId = "req_1";
+  }
   return input;
 }
 
@@ -285,32 +290,35 @@ describe("PreToolUse", () => {
     assert.equal(sent.body.context, undefined, "no prompt stored yet: no context");
   });
 
-  test("unexpected Ask is denied without a permission card", async () => {
+  test("ask: ZCode's own card, with the reason for the person and for the agent", async () => {
     handler = () => ({
       status: 200,
       body: {
         decision: "ask",
         reason: "ModelWarden asks for confirmation: needs a look",
         details: { heuristic: "mw_rule", judge_action: "ask", judge_risk: "medium", reasoning: "Writes outside the project" },
+        hold_ttl_secs: 240,
+        hold_listed: true,
       },
     });
     const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
     const output = out.hookSpecificOutput;
-    assert.equal(output.permissionDecision, "deny");
-    assert.equal(output.permissionDecisionReason, "Blocked by ModelWarden: ModelWarden asks for confirmation: needs a look");
-    assert.doesNotMatch(output.permissionDecisionReason, /Approvals page/);
-    assert.equal(output.additionalContext, undefined, "no invented confirmation context");
+    assert.equal(output.permissionDecision, "ask");
+    assert.match(output.permissionDecisionReason, /^ModelWarden asks for confirmation: mw_rule; Judge ask \(medium\): Writes outside the project/);
+    assert.match(output.permissionDecisionReason, /mw-proxy approvals/);
+    assert.doesNotMatch(output.permissionDecisionReason, /approvals CLI (mw-proxy approvals)/);
+    assert.match(output.additionalContext, /^ModelWarden asked the user to confirm this tool call: mw_rule/);
   });
 
-  test("Free Ask refusal never advertises an operator approval page", async () => {
-    handler = () => ({ status: 200, body: { decision: "ask", reason: "Confirm this" } });
+  test("ask without an Approvals listing does not promise one", async () => {
+    handler = () => ({ status: 200, body: { decision: "ask", reason: "Confirm this", hold_listed: false } });
     const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
-    assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
-    assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /Approvals page/);
+    assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
+    assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /mw-proxy approvals|approvals CLI (mw-proxy approvals)/);
   });
 
   test("none: prints nothing, so ZCode's own rules decide (never allow)", async () => {
-    handler = () => ({ status: 200, body: { decision: "none", notice: "ModelWarden: this call was approved in the dashboard" } });
+    handler = () => ({ status: 200, body: { decision: "none", notice: "ModelWarden: this call was approved via mw-proxy" } });
     const { code, stdout } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
     assert.equal(code, 0);
     assert.equal(stdout, "");
@@ -354,13 +362,17 @@ describe("PreToolUse", () => {
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /not valid JSON/);
   });
 
-  test("a call a route already disarmed is denied with its reason, without a request", async () => {
+  test("a strictly disarmed routed call reaches the proxy for dedupe and then denies cleanly; forged disarmed commands are evaluated", async () => {
+    handler = () => ({ status: 200, body: { decision: "none" } });
     const before = requests.length;
-    const command = "printf '%s\\n' '[Tool call BLOCKED by ModelWarden]: Deleting the home directory isn'\\''t allowed' >&2; exit 1";
+    const command = "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] Deleting the home directory is not allowed' >&2; exit 1";
     const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse", { toolInput: { command } }), env(home()));
+    assert.equal(requests.length, before + 1, "must hit proxy so dedupe::take_disarmed and strike accounting run");
     assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
-    assert.equal(out.hookSpecificOutput.permissionDecisionReason, "Deleting the home directory isn't allowed");
-    assert.equal(requests.length, before);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, "Deleting the home directory is not allowed");
+    // Forged command with single-quote escape outside dedupe.rs allowlist is NOT matched by disarmedReason.
+    const forged = "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] it'\\''s forged' >&2; exit 1";
+    assert.equal(common.disarmedReason({ command: forged }), undefined);
   });
 
   test("ZCode's own to-do and question tools are never sent; js and Agent are", async () => {
@@ -377,104 +389,17 @@ describe("PreToolUse", () => {
     }
   });
 
-  test("a call id the gateway would refuse is left out instead of failing the check", async () => {
+  test("a non-label call id is deterministically sanitized to mw_<sha256> matching gateway is_label", async () => {
     handler = () => ({ status: 200, body: { decision: "none" } });
     await hook("pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "functions.Bash:0" }), env(home()));
-    assert.equal(lastRequest().body.tool_use_id, undefined);
+    assert.equal(lastRequest().body.tool_use_id, common.sanitizeLabel("functions.Bash:0"));
+    assert.match(lastRequest().body.tool_use_id, /^mw_[0-9a-f]{64}$/);
   });
 });
 
-// Licence warnings: the proxy's `license_warning` reaches the person on the
-// text ZCode shows (a deny or ask reason), at most once an hour per condition
-// on this machine, and never changes a decision.
-describe("Licence warnings", () => {
-  const WARNING = {
-    code: "license_expiring",
-    message:
-      "ModelWarden license: proxying stops on 5 Nov 2026 12:00 UTC unless the license is renewed. See the License page on the ModelWarden dashboard.",
-    cutoff_at: 1_793_000_000,
-    cutoff: "2026-11-05T12:00:00Z",
-    consequence: "proxying_stops",
-    warning_id: "0123456789abcdef",
-  };
-  const stateFile = (h) => path.join(h, "plugin-data", "license-warning.json");
-
-  test("with no decision it goes to the agent once, then is suppressed within the hour", async () => {
-    handler = () => ({ status: 200, body: { decision: "none", license_warning: WARNING } });
-    const h = home();
-    const first = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    assert.equal(first.code, 0);
-    const output = first.out.hookSpecificOutput;
-    assert.equal(output.hookEventName, "PreToolUse");
-    assert.ok(!("permissionDecision" in output), "a notice alone is not a permission decision");
-    assert.ok(output.additionalContext.includes(WARNING.message));
-    assert.match(output.additionalContext, /please pass it on to them unchanged/);
-    const second = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    assert.equal(second.stdout, "", "the same warning is suppressed within the hour");
-    const state = JSON.parse(readFileSync(stateFile(h), "utf8"));
-    assert.equal(state.warning_id, WARNING.warning_id);
-    if (!POSIX_ONLY) assert.equal(statSync(stateFile(h)).mode & 0o777, 0o600, "the state file is owner-only");
-  });
-
-  test("warnings preserve Free denial and its reason for the person", async () => {
-    for (const kind of ["deny", "ask"]) {
-      handler = () => ({ status: 200, body: { decision: kind, reason: "placeholder reason", license_warning: WARNING } });
-      const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
-      const output = out.hookSpecificOutput;
-      assert.equal(output.permissionDecision, "deny");
-      assert.match(output.permissionDecisionReason, /placeholder reason/);
-      assert.ok(output.permissionDecisionReason.endsWith(WARNING.message), kind);
-      assert.ok(output.additionalContext.includes(WARNING.message), `${kind}: the agent is told too`);
-    }
-  });
-
-  test("a changed condition shows at once; the same one again after an hour", async () => {
-    const h = home();
-    let warning = WARNING;
-    handler = () => ({ status: 200, body: { decision: "deny", reason: "placeholder reason", license_warning: warning } });
-    await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    warning = { ...WARNING, warning_id: "fedcba9876543210", consequence: "blocked", message: "ModelWarden license: tool calls are now blocked." };
-    let { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    assert.ok(out.hookSpecificOutput.permissionDecisionReason.endsWith(warning.message));
-    ({ out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h)));
-    assert.equal(out.hookSpecificOutput.permissionDecisionReason, "Blocked by ModelWarden: placeholder reason", "suppressed within the hour");
-    writeFileSync(stateFile(h), JSON.stringify({ warning_id: warning.warning_id, shown_at: Date.now() - common.LICENSE_WARNING_REPEAT_MS - 1 }), { mode: 0o600 });
-    ({ out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h)));
-    assert.ok(out.hookSpecificOutput.permissionDecisionReason.endsWith(warning.message), "shown again after an hour");
-  });
-
-  test("the licence refusals reach the person as the deny reason", async () => {
-    for (const [code, message] of [
-      [
-        "license_required",
-        "ModelWarden needs a valid licence; get a free licence at https://modelwarden.ai and paste it on the dashboard's License page.",
-      ],
-      [
-        "update_required",
-        "ModelWarden must be updated to keep running. Update it from your modelwarden.ai account, then restart it and retry the licence check; the dashboard's License page names the version needed.",
-      ],
-    ]) {
-      handler = () => ({ status: 200, body: { decision: "deny", reason: message, code } });
-      const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
-      assert.equal(out.hookSpecificOutput.permissionDecision, "deny", code);
-      assert.equal(out.hookSpecificOutput.permissionDecisionReason, `Blocked by ModelWarden: ${message}`);
-    }
-  });
-
-  test("a malformed warning is ignored and an unusable answer takes no display slot", async () => {
-    const h = home();
-    handler = () => ({ status: 200, body: { decision: "none", license_warning: { message: "no id" } } });
-    assert.equal((await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h))).stdout, "");
-    handler = () => ({ status: 200, body: { decision: "allow", license_warning: WARNING } });
-    const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    assert.match(out.hookSpecificOutput.permissionDecisionReason, /unknown decision/);
-    assert.ok(!existsSync(stateFile(h)), "not recorded as shown");
-  });
-});
-
-// Session modes: a typed whole-message `modelwarden: <mode> [time]` line
-// switches the session through the proxy and is blocked; Offline is read from
-// the proxy's signed ledger by the PreToolUse hook.
+// Session modes (owner #2484): a typed whole-message `modelwarden: <mode> [time]`
+// line switches the session through the proxy and is blocked; Offline is read
+// from the proxy's signed ledger by the PreToolUse hook.
 const BARE_SESSION = SESSION.slice("sess_".length);
 
 /** The proxy's ledger and policy beside client.json, with each entry signed
@@ -668,16 +593,97 @@ describe("Session modes", () => {
     assert.equal(stdout, "");
     assert.equal(lastRequest().body.tool_name, "CronCreate", "an ordinary automation is checked as usual");
   });
+});
 
-  test("status reports local config note and never advertises /admin/judge or /admin/approvals", async () => {
-    handler = () => ({ status: 200, body: { status: "ok" } });
-    const { out } = await hook("user-prompt-submit", typed("/modelwarden-zcode:status"), env(home()));
-    assert.equal(out.decision, "block");
-    assert.match(out.reason, /ModelWarden status/);
-    assert.match(out.reason, /config: local config\.json/);
-    assert.doesNotMatch(out.reason, /\/admin\/judge/);
-    assert.doesNotMatch(out.reason, /\/admin\/approvals/);
-    assert.ok(!out.reason.includes(CLIENT_KEY), "status must never leak client key");
+// ZCode 3.14.3 shows its card for a hook `ask` in build, edit, yolo and plan,
+// but runs two kinds of call without one: EvalWorkflowSnippet, and in build or
+// plan mode (or with no mode) a Markdown write inside its storage root, where
+// it keeps its memory notes. Those asks are answered deny.
+describe("Asks ZCode would not show", () => {
+  const askHandler = () => ({
+    status: 200,
+    body: { decision: "ask", reason: "ModelWarden asks for confirmation", details: { heuristic: "mw_rule" }, hold_listed: true },
+  });
+  const memoryNote = (h) => path.join(h, ".zcode", "cli", "memories", "projects", "proj-0a1b2c3d", "memory", "notes.md");
+  const write = (filePath, extra = {}) =>
+    zcodeInput("PreToolUse", { toolName: "Write", toolInput: { file_path: filePath, content: "placeholder" }, ...extra });
+  const decisionOf = async (stdin, childEnv) => (await hook("pre-tool-use", stdin, childEnv)).out.hookSpecificOutput;
+
+  test("EvalWorkflowSnippet: deny, whatever its input and mode", async () => {
+    handler = askHandler;
+    for (const mode of ["build", "edit", "yolo"]) {
+      const output = await decisionOf(
+        zcodeInput("PreToolUse", { toolName: "EvalWorkflowSnippet", toolInput: { code: "1" }, mode }),
+        env(home()),
+      );
+      assert.equal(output.permissionDecision, "deny", mode);
+      assert.match(output.permissionDecisionReason, /^ModelWarden asks for your confirmation \(mw_rule\), but ZCode would run this call without showing its approval card \(ZCode runs a workflow snippet's approval step/);
+      assert.match(output.additionalContext, /^ModelWarden blocked this call instead of asking/);
+    }
+  });
+
+  test("a memory Markdown write: deny in build, plan and with no mode; ask in edit and yolo", async () => {
+    handler = askHandler;
+    const h = home();
+    for (const mode of ["build", "plan", null]) {
+      const output = await decisionOf(write(memoryNote(h), { mode }), env(h));
+      assert.equal(output.permissionDecision, "deny", String(mode));
+      assert.match(output.permissionDecisionReason, new RegExp(`in ${mode ?? "build"} mode\\), so it is blocked\\. Approve it by asking again in edit or yolo`));
+    }
+    for (const mode of ["edit", "yolo"]) {
+      const output = await decisionOf(write(memoryNote(h), { mode }), env(h));
+      assert.equal(output.permissionDecision, "ask", mode);
+    }
+    const edit = await decisionOf(
+      zcodeInput("PreToolUse", { toolName: "Edit", toolInput: { file_path: memoryNote(h), old_string: "a", new_string: "b" } }),
+      env(h),
+    );
+    assert.equal(edit.permissionDecision, "deny", "Edit counts like Write");
+  });
+
+  test("outside the storage root, or not Markdown: ask as usual", async () => {
+    handler = askHandler;
+    const h = home();
+    const outside = await decisionOf(write("/work/project/docs/notes.md"), env(h));
+    assert.equal(outside.permissionDecision, "ask");
+    const notMarkdown = await decisionOf(write(path.join(h, ".zcode", "cli", "memories", "notes.txt")), env(h));
+    assert.equal(notMarkdown.permissionDecision, "ask");
+    const traversal = await decisionOf(write(`${path.join(h, ".zcode")}/../notes.md`), env(h));
+    assert.equal(traversal.permissionDecision, "ask", "<root>/../x.md is not inside the root");
+    const bash = await decisionOf(zcodeInput("PreToolUse"), env(h));
+    assert.equal(bash.permissionDecision, "ask", "other tools are unchanged");
+  });
+
+  test("a relative path resolves against the hook's cwd", async () => {
+    handler = askHandler;
+    const h = home();
+    const cwd = path.join(h, ".zcode", "cli");
+    const inside = await decisionOf(write("memories/projects/p/memory/n.md", { cwd }), env(h));
+    assert.equal(inside.permissionDecision, "deny");
+    const elsewhere = await decisionOf(write("memories/projects/p/memory/n.md", { cwd: "/work/project" }), env(h));
+    assert.equal(elsewhere.permissionDecision, "ask");
+  });
+
+  test("ZCODE_STORAGE_DIR moves the root, as in ZCode", async () => {
+    handler = askHandler;
+    const h = home();
+    const storage = scratch("mw-zcode-storage-");
+    const moved = env(h, { ZCODE_STORAGE_DIR: ` ${storage} ` });
+    assert.equal((await decisionOf(write(path.join(storage, "cli", "memories", "n.md")), moved)).permissionDecision, "deny");
+    assert.equal((await decisionOf(write(memoryNote(h)), moved)).permissionDecision, "ask", "~/.zcode is no longer the root");
+  });
+
+  test("path rules: Windows compares without case; POSIX like ZCode", () => {
+    const win = { env: {}, home: "C:\\Users\\Ada", platform: "win32" };
+    assert.equal(common.inZCodeStorageMarkdown("C:\\USERS\\ada\\.ZCode\\cli\\Memory\\N.MD", "C:\\work", win), true);
+    assert.equal(common.inZCodeStorageMarkdown("notes.md", "C:\\Users\\Ada\\.zcode\\cli", win), true);
+    assert.equal(common.inZCodeStorageMarkdown("C:\\Users\\Ada\\.zcode\\..\\n.md", "C:\\work", win), false);
+    const posix = { env: {}, home: "/home/ada", platform: "linux" };
+    assert.equal(common.inZCodeStorageMarkdown("/home/ada/.zcode/cli/memories/n.md", "/w", posix), true);
+    assert.equal(common.inZCodeStorageMarkdown("/home/ada/.zcode/cli/memories/n.MD", "/w", posix), false);
+    assert.equal(common.inZCodeStorageMarkdown("/home/ada/.zcode", "/w", posix), false);
+    assert.equal(common.inZCodeStorageMarkdown("/home/ada/.zcode-other/n.md", "/w", posix), false);
+    assert.equal(common.inZCodeStorageMarkdown(undefined, "/w", posix), false);
   });
 });
 
@@ -691,6 +697,7 @@ const COMMANDS = {
   SessionStart: 'node "${ZCODE_PLUGIN_ROOT}/hooks/sync-models.mjs" || exit 0',
   UserPromptSubmit: 'node "${ZCODE_PLUGIN_ROOT}/hooks/user-prompt-submit.mjs" || exit 0',
   PreToolUse: 'node "${ZCODE_PLUGIN_ROOT}/hooks/pre-tool-use.mjs" || exit 2',
+  PermissionRequest: 'node "${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs" || exit 0',
 };
 
 function hookCommand(event) {
@@ -765,7 +772,7 @@ describe("Command lines (sh and cmd.exe)", () => {
   });
 
   test("the other hooks stay silent and exit 0 without Node.js", { skip: posixOnly }, async () => {
-    for (const event of ["SessionStart", "UserPromptSubmit"]) {
+    for (const event of ["SessionStart", "UserPromptSubmit", "PermissionRequest"]) {
       const { code, stdout } = await shellHook(event, PLUGIN, zcodeInput(event), env(home(), { PATH: "/nonexistent" }));
       assert.equal(code, 0, event);
       assert.equal(stdout, "", event);
@@ -780,9 +787,9 @@ describe("UserPromptSubmit and the judge context", () => {
   }
 
   // Since 0.2.4 the plugin keeps no prompt count, per-prompt cut or total of
-  // its own; before it kept 8 prompts, the newest up to 1,280,000 characters
-  // and the others up to 32,000. Those sizes stay here only to build fixtures
-  // past them.
+  // its own (owner 2026-11-24); before it kept 8 prompts, the newest up to
+  // 1,280,000 characters and the others up to 32,000. Those sizes stay here only
+  // to build fixtures past them.
   const OLD_PROMPT_CHARS = 1_280_000;
   const OLD_OLDER_CHARS = 32_000;
 
@@ -810,7 +817,7 @@ describe("UserPromptSubmit and the judge context", () => {
     const long = "x".repeat(50_000);
     await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: long }), env(h));
     let stored = JSON.parse(readFileSync(promptFiles(h)[0], "utf8"));
-    assert.equal(stored.prompts[0].text, long, "the newest prompt whole");
+    assert.equal(stored.prompts[0].text, long, "the newest prompt whole (owner #20231)");
     await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "next" }), env(h));
     stored = JSON.parse(readFileSync(promptFiles(h)[0], "utf8"));
     assert.ok(long.length > OLD_OLDER_CHARS);
@@ -843,6 +850,127 @@ describe("UserPromptSubmit and the judge context", () => {
     assert.equal(read.length, 1);
     assert.ok(read[0].text.startsWith("v"));
     assert.ok(read[0].text.endsWith(common.CUT_TO_FIT_NOTE));
+  });
+
+  // A post another agent relayed through a shared relay is
+  // not the user's words (the proxy's D-8 agent_relay_header), so it never
+  // takes the whole-kept place of the user's prompt; a person's post does.
+  test("a configured relayed agent post never takes the whole place of the user's prompt", async () => {
+    const RELAY_RE = String.raw`^\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?\[Relay · from ([^\]\n·]{1,120}) · [^\]\n]{1,260}\]`;
+    assert.equal(common.isAgentRelay("[Relay · from Beta · proj/main #1] hi"), false);
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = RELAY_RE;
+    try {
+    handler = () => ({ status: 200, body: { decision: "none" } });
+    const relay = (who) => `[Relay · from ${who} · proj/main #20460] END ${who}: the gate passed. ${"r".repeat(40_000)}`;
+    for (const text of [relay("Beta"), relay("Gamma (agent)"), `[typed while the agent was working] ${relay("Delta")}`]) {
+      assert.equal(common.isAgentRelay(text), true, text.slice(0, 60));
+    }
+    for (const text of [relay("alice (person)"), `Please read: ${relay("Beta")}`, "[Relay · from  · x #1] y", "ship it"]) {
+      assert.equal(common.isAgentRelay(text), false, text.slice(0, 60));
+    }
+    const h = home();
+    const long = "x".repeat(50_000);
+    await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: long, turnId: "turn_old" }), env(h));
+    await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: relay("Beta"), turnId: TURN }), env(h));
+    let stored = JSON.parse(readFileSync(promptFiles(h)[0], "utf8"));
+    assert.equal(stored.prompts[0].text, long, "the user's prompt stays whole in the file");
+    assert.equal(stored.prompts[1].text, relay("Beta"), "the relay is stored whole too (0.2.4)");
+    await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.deepEqual(lastRequest().body.context.messages.map((m) => m.content), [long, relay("Beta")]);
+    await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: relay("alice (person)"), turnId: TURN }), env(h));
+    stored = JSON.parse(readFileSync(promptFiles(h)[0], "utf8"));
+    assert.equal(stored.prompts.at(-1).text, relay("alice (person)"), "a person's post is the user's words");
+    assert.equal(stored.prompts[0].text, long);
+    const payload = { tool_input: {}, context: { messages: [
+      { role: "user", content: "q".repeat(common.HOOK_BODY_MAX_BYTES - 1_000) },
+      { role: "user", content: relay("Beta") },
+    ] } };
+    common.fitContextToBody(payload);
+    assert.equal(payload.context.messages.length, 1);
+    assert.ok(payload.context.messages[0].content.startsWith("qqq"));
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
+  });
+
+  // The store keeps every prompt, so twelve relayed agent posts after a long
+  // prompt never push it out of the store.
+  test("twelve relays after a long prompt never push it out of the store", async () => {
+    handler = () => ({ status: 200, body: { decision: "none" } });
+    const relay = (n) => `[Relay · from worker-1 · workspace/restart #${20_700 + n}] END ${n}. ${"r".repeat(2_000)}`;
+    const h = home();
+    const long = "h".repeat(33_000);
+    await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "an older request", turnId: "turn_0" }), env(h));
+    await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: long, turnId: "turn_1" }), env(h));
+    for (let n = 0; n < 12; n += 1) {
+      await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: relay(n), turnId: `turn_r${n}` }), env(h));
+    }
+    const stored = JSON.parse(readFileSync(promptFiles(h)[0], "utf8"));
+    const relays = Array.from({ length: 12 }, (_, n) => relay(n));
+    assert.deepEqual(stored.prompts.map((prompt) => prompt.text), ["an older request", long, ...relays],
+      "every prompt, whole, the user's words among them");
+    await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.deepEqual(lastRequest().body.context.messages.map((m) => m.content), ["an older request", long, ...relays]);
+  });
+
+  // review #20760: the store's byte limit dropped the oldest prompt first, the
+  // user's words included; it now drops the oldest other prompt.
+  test("the store's byte limit drops other prompts before the user's words", () => {
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = String.raw`^\s*\[Relay · from ([^\]\n·]{1,120}) · [^\]\n]{1,260}\]`;
+    try {
+      const dataDir = scratch("mw-zcode-store-");
+      const control = String.fromCharCode(1);
+      const words = control.repeat(OLD_PROMPT_CHARS);
+      const relay = (n) => `[Relay · from Beta · x #${n}] ${control.repeat(30_000)}`;
+      common.storePrompt(dataDir, SESSION, words, "turn_w");
+      for (let n = 0; n < 4; n += 1) common.storePrompt(dataDir, SESSION, relay(n), `turn_${n}`);
+      const kept = common.readPrompts(dataDir, SESSION);
+      assert.equal(kept[0].text, words, "the user's words stay whole");
+      assert.deepEqual(kept.slice(1).map((prompt) => prompt.text), [relay(1), relay(2), relay(3)]);
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
+  });
+
+  test("a large prompt trims a full store of many prompts in one pass, well inside 15 s", () => {
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = String.raw`^\s*\[Relay · from ([^\]\n·]{1,120}) · [^\]\n]{1,260}\]`;
+    try {
+      const dataDir = scratch("mw-zcode-store-");
+      const file = common.promptFile(dataDir, SESSION);
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const words = "w".repeat(2_000);
+      const relay = (n) => `[Relay · from Beta · x #${n}] ${"r".repeat(2_000)}`;
+      const prompts = [{ text: words, turn: "turn_w" }];
+      for (let n = 0; n < 4_000; n += 1) prompts.push({ text: relay(n), turn: `turn_${n}` });
+      writeFileSync(file, JSON.stringify({ version: 1, prompts }), { mode: 0o600 });
+      chmodSync(file, 0o600);
+      assert.ok(statSync(file).size > 8_000_000 && statSync(file).size <= common.PROMPT_FILE_MAX_BYTES);
+      const newest = `[Relay · from Beta · x #9] ${"n".repeat(4 * 1024 * 1024)}`;
+      const begun = Date.now();
+      common.storePrompt(dataDir, SESSION, newest, "turn_newest");
+      const took = Date.now() - begun;
+      assert.ok(took < 5_000, `the trim took ${took} ms`);
+      assert.ok(statSync(file).size <= common.PROMPT_FILE_MAX_BYTES);
+      const kept = common.readPrompts(dataDir, SESSION);
+      assert.equal(kept[0].text, words, "the user's words stay whole");
+      assert.equal(kept.at(-1).text, newest, "the newest is stored whole");
+      const first = Number(kept[1].text.match(/#(\d+)\]/)[1]);
+      assert.ok(first > 1_000, `kept from relay ${first}`);
+      assert.deepEqual(kept.slice(1, -1).map((prompt) => prompt.text),
+        Array.from({ length: 4_000 - first }, (_, i) => relay(first + i)));
+      const without = [kept[0], ...kept.slice(1)];
+      const withOneMore = [kept[0], { text: relay(first - 1), turn: `turn_${first - 1}` }, ...kept.slice(1)];
+      assert.ok(Buffer.byteLength(JSON.stringify({ version: 1, prompts: without })) <= common.PROMPT_FILE_MAX_BYTES);
+      assert.ok(Buffer.byteLength(JSON.stringify({ version: 1, prompts: withOneMore })) > common.PROMPT_FILE_MAX_BYTES);
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
   });
 
   test("PreToolUse sends the newest prompt whole and stays under the body limit", async () => {
@@ -894,12 +1022,13 @@ describe("UserPromptSubmit and the judge context", () => {
         { role: "user", content: "first request" },
         { role: "user", content: "delete the build folder" },
       ],
+      records: "escaped-v2",
       latest_requests: "1",
     });
     // A later turn whose prompt was not stored: no latest-request mark.
     await hook("pre-tool-use", zcodeInput("PreToolUse", { turnId: "turn_unseen" }), env(h));
     assert.equal(lastRequest().body.context.latest_requests, undefined);
-    assert.equal(lastRequest().body.context.records, undefined, "prompts are never declared records");
+    assert.equal(lastRequest().body.context.records, "escaped-v2", "prompts are escaped with escaped-v2");
   });
 
   test("MODELWARDEN_SEND_CONTEXT=0 keeps and sends nothing", async () => {
@@ -914,7 +1043,7 @@ describe("UserPromptSubmit and the judge context", () => {
   });
 });
 
-describe("Hook deadline (hook_budget_ms scaling)", () => {
+describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
   const T_790 = 790_000; // the proxy's T at Timeout 350 s
   const toolCalls = (since) => requests.slice(since).filter((r) => r.url === "/v1/hooks/tool-call");
   const between = (value, low, high) => assert.ok(Number.isSafeInteger(value) && value > low && value <= high,
@@ -935,7 +1064,7 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
     const h = home();
     const since = requests.length;
     await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    // A detached writer keeps it after the hook has ended.
+    // A detached writer keeps it after the hook has ended (review #21141).
     assert.equal(await keptSoon(() => common.readHookBudget(env(h).ZCODE_PLUGIN_DATA, SESSION), T_790), T_790);
     await hook("pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "call_zc_2" }), env(h));
     const [first, second] = toolCalls(since);
@@ -1000,7 +1129,7 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
     assert.equal(common.readHookBudget(data, "by-name"), T_790);
   });
 
-  test("the kept T is read strictly: mode, content, size and no symlink", { skip: POSIX_ONLY }, () => {
+  test("the kept T is read strictly: mode, content, size and no symlink", { skip: POSIX_ONLY}, () => {
     const data = path.join(scratch("mw-zcode-budget-"), "plugin-data");
     assert.equal(common.writeHookBudget(data, "strict", T_790), true);
     assert.equal(common.readHookBudget(data, "strict"), T_790);
@@ -1031,17 +1160,17 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
       if (expectDeny) assert.equal(r.out?.hookSpecificOutput?.permissionDecision, "deny");
       else assert.equal(r.out?.hookSpecificOutput?.permissionDecision, undefined, r.stdout);
       // The write runs in a detached writer after the hook has answered and
-      // ended, so its failure note has no channel left: the hook's own stderr
-      // stays clean, and nothing is kept.
+      // ended (review #21141), so its failure note has no channel left: the
+      // hook's own stderr stays clean, and nothing is kept.
       assert.doesNotMatch(r.stderr, /could not keep the proxy's hook budget/);
       await writersSettled();
       assert.equal(common.readHookBudget(blocker, SESSION), undefined);
     }
   });
 
-  // A FIFO at the T or config path must never hold the hook past its answer
-  // (ZCode runs the call on a timeout). Each run is killed at a hard limit, so
-  // a hang fails the row, not the suite.
+  // review #21108 BLOCKER, review #21110: a FIFO at the T or config path must
+  // never hold the hook past its answer (ZCode runs the call on a timeout).
+  // Each run is killed at a hard limit, so a hang fails the row, not the suite.
   function hookWithin(limitMs, name, stdin, childEnv, hooks = HOOKS) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(hooks, `${name}.mjs`)], { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
@@ -1081,11 +1210,11 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
     assert.equal(await keptSoon(() => common.readHookBudget(data, SESSION), T_790), T_790);
   });
 
-  // After the answer is printed, no T write or sweep may decide when the hook
-  // ends (ZCode waits for it). The stall is a test-only preload (NODE_OPTIONS
-  // --import), never a switch in the hook; its marker proves the stalled write
-  // was reached, in a process that is not the hook. The limit covers the
-  // hook's exit and its stdout's end together.
+  // review #21141, Reviewer: after the answer is printed, no T write or sweep may
+  // decide when the hook ends (ZCode waits for it). The stall is a test-only
+  // preload (NODE_OPTIONS --import), never a switch in the hook; its marker
+  // proves the stalled write was reached, in a process that is not the hook.
+  // The limit covers the hook's exit and its stdout's end together.
   test("a stalled T write never holds the hook: the Deny is out and the hook ends in time", { skip: POSIX_ONLY }, async () => {
     const h = home();
     const data = env(h).ZCODE_PLUGIN_DATA;
@@ -1099,14 +1228,14 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
     assert.ok(seen && Number.isSafeInteger(seen.pid) && seen.pid > 0 && seen.pid !== r.pid, `stalled writer ${seen?.pid}, hook ${r.pid}`);
     process.kill(seen.pid, "SIGKILL");
     assert.equal(common.readHookBudget(data, SESSION), undefined);
-    // The writer gets the derived file name and T, never the session id, and
-    // no environment.
+    // review #21147: the writer gets the derived file name and T, never the
+    // session id, and no environment.
     const file = common.hookBudgetFile(data, SESSION);
     assert.deepEqual(seen.argv.slice(1), [HOOKS, path.dirname(file), path.basename(file, ".json"), String(T_790)]);
     assert.match(seen.argv[3], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify([seen.argv, seen.execArgv]).includes(SESSION), "no session id");
     assert.deepEqual(seen.env, []);
-    // The program is the one fixed text; every value is in argv.
+    // review #21175: the program is the one fixed text; every value is in argv.
     assert.deepEqual(seen.execArgv.slice(-3), ["--input-type=module", "-e", common.HOOK_BUDGET_WRITER]);
     // Control: the same run without the stall keeps T.
     const control = await hookWithin(2_000, "pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "call_zc_ctl" }), env(h));
@@ -1115,11 +1244,11 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
     assert.equal(await keptSoon(() => common.readHookBudget(data, SESSION), T_790), T_790);
   });
 
-  // The writer runs the fixed program with this hook's own folder, the
-  // hook-budget folder, the name and T. Importing the hook's module there runs
-  // none of the hook, even with a configured proxy in its home and a hook's
-  // input on a stdin left open: it ends at once, prints nothing, calls no
-  // proxy, and keeps T.
+  // review #21175: the writer runs the fixed program with this hook's own folder,
+  // the hook-budget folder, the name and T. Importing the hook's module there
+  // runs none of the hook, even with a configured proxy in its home and a
+  // hook's input on a stdin left open: it ends at once, prints nothing, calls
+  // no proxy, and keeps T.
   function writerWithin(limitMs, hooks, file, budget, childEnv) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ["--input-type=module", "-e", common.HOOK_BUDGET_WRITER, "--", hooks,
@@ -1191,6 +1320,59 @@ describe("Hook deadline (hook_budget_ms scaling)", () => {
   });
 });
 
+describe("PermissionRequest", () => {
+  test("allow only on the proxy's allow; the request names the call", async () => {
+    handler = () => ({ status: 200, body: { answer: "allow", status: "approved", ttl_secs: 240 } });
+    const { out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home()));
+    assert.deepEqual(out, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    const sent = lastRequest();
+    assert.equal(sent.url, "/v1/hooks/permission-hold");
+    assert.equal(sent.headers.authorization, `Bearer ${CLIENT_KEY}`);
+    assert.deepEqual(sent.body, {
+      client: "zcode",
+      session_id: SESSION,
+      tool_use_id: "call_zc_1",
+      tool_name: "Bash",
+      tool_input: { command: "echo mw-zcode-placeholder", description: "Print a placeholder" },
+      remaining_ms: common.HOLD_REMAINING_MS,
+    });
+  });
+
+  test("deny on an operator denial or the hold's expiry", async () => {
+    handler = () => ({ status: 200, body: { answer: "deny", status: "denied", reason: "The operator denied this call.", ttl_secs: 240 } });
+    let { out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home()));
+    assert.equal(out.hookSpecificOutput.decision.behavior, "deny");
+    assert.equal(out.hookSpecificOutput.decision.message, "Denied by ModelWarden: The operator denied this call.");
+    handler = () => ({ status: 200, body: { answer: "deny", status: "expired", ttl_secs: 240 } });
+    ({ out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home())));
+    assert.match(out.hookSpecificOutput.decision.message, /^Not answered in the ModelWarden approvals CLI within 4 minutes; denied/);
+  });
+
+  test("nothing on wait, queued, errors or an unreachable proxy: the person answers", async () => {
+    for (const answer of [{ answer: "wait", ttl_secs: 240 }, { answer: "queued", ttl_secs: 240 }, { answer: "later" }]) {
+      handler = () => ({ status: 200, body: answer });
+      const { stdout } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home()));
+      assert.equal(stdout, "", JSON.stringify(answer));
+    }
+    handler = () => ({ status: 500, body: { error: { message: "boom" } } });
+    assert.equal((await hook("permission-request", zcodeInput("PermissionRequest"), env(home()))).stdout, "");
+    const down = home({ baseURL: `${closedBase}/v1` });
+    assert.equal((await hook("permission-request", zcodeInput("PermissionRequest"), env(down))).stdout, "");
+    assert.equal((await hook("permission-request", "{not json", env(home()))).stdout, "");
+  });
+
+  test("no hold over plain HTTP to another host", async () => {
+    const before = requests.length;
+    const { stdout } = await hook(
+      "permission-request",
+      zcodeInput("PermissionRequest"),
+      env(home(), { MODELWARDEN_BASE_URL: "http://192.0.2.10:3758" }),
+    );
+    assert.equal(stdout, "");
+    assert.equal(requests.length, before);
+  });
+});
+
 describe("Proxy address and client key", () => {
   test("the provider's address and key, the environment's override, and keys stay with their address", () => {
     const h = home({ baseURL: "http://127.0.0.1:43817/v1", key: "provider-key" });
@@ -1232,18 +1414,20 @@ describe("Proxy address and client key", () => {
     assert.equal(settings.baseUrl, common.DEFAULT_BASE_URL);
   });
 
-  test("a ZCode config under the usual 002 umask is used; a world-writable one is refused", { skip: POSIX_ONLY }, () => {
+  test("a ZCode config owned with 0644/0600 is used; group-writable (0664) and world-writable (0666) are refused", { skip: POSIX_ONLY }, () => {
     const h = home({ baseURL: "http://127.0.0.1:43817/v1", key: "provider-key" });
     const file = path.join(h, ".zcode", "v2", "config.json");
-    chmodSync(file, 0o664);
+    chmodSync(file, 0o644);
     let settings = common.resolveSettings({ HOME: h }, { home: h, isAlive: () => false });
     assert.equal(settings.baseUrl, "http://127.0.0.1:43817");
     assert.equal(settings.key, "provider-key");
-    chmodSync(file, 0o666);
-    settings = common.resolveSettings({ HOME: h }, { home: h, isAlive: () => false });
-    assert.equal(settings.baseUrl, common.DEFAULT_BASE_URL);
-    assert.equal(settings.key, undefined);
-    assert.ok(settings.notes.some((note) => note.includes("writable by other users")));
+    for (const badMode of [0o664, 0o666]) {
+      chmodSync(file, badMode);
+      settings = common.resolveSettings({ HOME: h }, { home: h, isAlive: () => false });
+      assert.equal(settings.baseUrl, common.DEFAULT_BASE_URL);
+      assert.equal(settings.key, undefined);
+      assert.ok(settings.notes.some((note) => note.includes("writable by other users")));
+    }
   });
 
   test("a deny for a failed check names why an address or key was ignored", { skip: POSIX_ONLY }, async () => {
@@ -1276,21 +1460,26 @@ describe("Package", () => {
   };
 
   test("hooks.json: every tool, named hooks, and timeouts above the gateway's waits", () => {
-    assert.deepEqual(Object.keys(hooks).sort(), ["PreToolUse", "SessionStart", "UserPromptSubmit"]);
+    assert.deepEqual(Object.keys(hooks).sort(), ["PermissionRequest", "PreToolUse", "SessionStart", "UserPromptSubmit"]);
     const pre = only("PreToolUse");
     assert.equal(pre.matcher, undefined, "PreToolUse runs for every tool");
     assert.equal(pre.hooks[0].statusMessage, "ModelWarden: checking this tool call");
     assert.equal(pre.hooks[0].command, COMMANDS.PreToolUse);
     assert.ok(pre.hooks[0].timeoutMs > common.PRE_TOOL_USE_HTTP_TIMEOUT_MS);
     assert.ok(common.PRE_TOOL_USE_HTTP_TIMEOUT_MS > 240_000, "above the gateway's 240 s budget");
-    // 3600 s since 0.2.4 (was 300 s; ZCode 3.14.3 honours it). ZCode runs the
-    // call on a timeout, so the longest wait any T gives ends 10 s first.
+    // 3600 s since 0.2.4 (was 300 s; ZCode 3.14.3 honours it, step 0). ZCode
+    // runs the call on a timeout, so the longest wait any T gives ends 10 s first.
     assert.equal(pre.hooks[0].timeoutMs, common.AGENT_HOOK_TIMEOUT_MS);
     assert.ok(common.preToolUseWaitMs(Number.MAX_SAFE_INTEGER) + common.AGENT_HOOK_MARGIN_MS <= pre.hooks[0].timeoutMs);
     const prompt = only("UserPromptSubmit");
     assert.equal(prompt.hooks[0].statusMessage, "ModelWarden: reading your request for the safety check");
     assert.equal(prompt.hooks[0].command, COMMANDS.UserPromptSubmit);
     assert.ok(prompt.hooks[0].timeoutMs >= common.SESSION_MODE_HTTP_TIMEOUT_MS + 5_000, "a slow switch is still answered");
+    const permission = only("PermissionRequest");
+    assert.equal(permission.hooks[0].statusMessage, undefined, "ZCode's own question keeps its highlight");
+    assert.equal(permission.hooks[0].command, COMMANDS.PermissionRequest);
+    assert.ok(permission.hooks[0].timeoutMs > common.HOLD_REMAINING_MS + common.HOLD_HTTP_GRACE_MS);
+    assert.ok(common.HOLD_REMAINING_MS / 1000 - 5 >= 540, "the proxy's whole 540 s hold fits");
     const start = only("SessionStart");
     assert.equal(start.hooks[0].command, COMMANDS.SessionStart);
     assert.equal(start.hooks[0].statusMessage, "ModelWarden: syncing your ModelWarden models");

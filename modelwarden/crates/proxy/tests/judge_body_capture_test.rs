@@ -108,7 +108,7 @@ async fn capture_golden_judge_bodies() {
     let (judge_url, requests) = spawn_capture_judge().await;
     let config = capture_config(&judge_url);
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
 
     // Public production entry point: internally derives the config wrapper and
     // sink collector exactly like live traffic (sinks disabled by default here).
@@ -224,7 +224,7 @@ async fn capture_golden_anthropic_judge_bodies() {
     .expect("anthropic capture config");
     config.version = "judge-body-capture-anthropic".into();
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
     let _ = pipeline
         .evaluate_with_context(
             "00000000-0000-0000-0000-0000000capa",
@@ -354,7 +354,7 @@ async fn capture_golden_gemini_judge_bodies() {
     }))
     .expect("gemini capture config");
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
     let _ = pipeline
         .evaluate_with_context(
             "00000000-0000-0000-0000-0000000capg",

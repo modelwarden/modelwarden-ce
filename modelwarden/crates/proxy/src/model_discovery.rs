@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use mw_core::config::{
     ModelLimitConfig, ModelWardenConfig, ProviderConfig, ProviderSecurityConfig,
@@ -12,382 +12,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-// Sealed selected-binding foundation. These records never deserialize authority
-// or expose unfiltered metadata. Runtime consumers are migrated in the next layer.
-#[derive(Clone)]
-enum BindingAdmission {
-    Prepared(Arc<PreparedProviderCredentials>),
-    MetadataOnly,
-}
-#[derive(Clone)]
-struct BindingDeclaration {
-    capabilities: Option<Value>,
-    context_window: Option<u64>,
-    from_catalog: bool,
-    thinking: Option<mw_core::thinking::ThinkingProfile>,
-}
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone)]
-enum SelectedMetadata {
-    Invalid,
-    Valid {
-        source_key: Option<DiscoverySourceKey>,
-        provider: ProviderConfig,
-        configured_model: Option<String>,
-        declaration: BindingDeclaration,
-        fact_identity: Option<mw_core::model_facts::BindingIdentity>,
-        subscription_owner: Option<crate::dashboard_catalog::SubscriptionOwnerIdentity>,
-    },
-}
-#[derive(Clone)]
-struct SelectedDiscoveryBinding {
-    route_key: String,
-    provider_ref: String,
-    priority: u32,
-    metadata: SelectedMetadata,
-    admission: BindingAdmission,
-    fingerprint: String,
-}
-#[derive(Clone)]
-struct SelectedDiscoverySources {
-    fingerprint: String,
-    admission: BindingAdmission,
-    bindings: BTreeMap<String, SelectedDiscoveryBinding>,
-    sources: HashMap<DiscoverySourceKey, ProviderConfig>,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceObservationOrigin {
-    CurrentProbe,
-    BackoffReuse,
-    RetainedRejection,
-}
-#[cfg(test)]
-mod provenance_negative_tests {
-    include!("model_discovery_provenance_negative_tests.rs");
-}
-
-#[derive(Clone)]
-struct SourceProbeObservation {
-    observation: ProviderObservation,
-    producer_origin: SourceProducerOrigin,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceProducerOrigin {
-    NonFact,
-    OrdinaryProviderReport,
-    PrivateSubscriptionPicker,
-}
-impl SourceProbeObservation {
-    fn non_fact(observation: ProviderObservation) -> Self {
-        Self {
-            observation,
-            producer_origin: SourceProducerOrigin::NonFact,
-        }
-    }
-}
-#[derive(Clone)]
-struct SourceObservationRecord {
-    observation: ProviderObservation,
-    origin: SourceObservationOrigin,
-    producer_origin: SourceProducerOrigin,
-    owner_evidence: Arc<std::sync::OnceLock<crate::dashboard_catalog::OwnerEvidenceStamp>>,
-}
-#[derive(Clone)]
-struct GenerationBoundObservations {
-    fingerprint: String,
-    generation: Arc<PreparedProviderCredentials>,
-    by_source: HashMap<DiscoverySourceKey, SourceObservationRecord>,
-    oauth_generations: HashMap<DiscoverySourceKey, crate::provider_auth::OAuthCredentialGeneration>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProjectionIdentityError {
-    PreparedGenerationMismatch,
-    FingerprintMismatch,
-    InvalidMetadata,
-    PersistedIdentityMismatch,
-    PersistedModelMismatch,
-    PersistedFactIneligible,
-    PersistedSubscriptionOwner,
-    UnknownSource,
-    #[cfg(test)]
-    FixtureRouteMismatch,
-    #[cfg(test)]
-    FixtureSourceConflict,
-    #[cfg(test)]
-    FixtureOAuthAuthority,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProjectionBasis {
-    CurrentProbe,
-    BackoffProbe,
-    DeclarationSeed,
-    PersistedFact,
-}
-struct BindingCatalogProjection<'a> {
-    binding: &'a SelectedDiscoveryBinding,
-    observation: Option<&'a SourceObservationRecord>,
-    selected_models: Vec<ModelLimitConfig>,
-    basis: ProjectionBasis,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindingComponentKind {
-    DeclarationOnly,
-    ProbeWithDeclaration,
-    PersistedWithDeclaration,
-    SyntheticWithDeclaration,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrivateContextOrigin {
-    Declaration,
-    LiveProbe,
-    PersistedFact,
-    SyntheticSubscription,
-}
-#[derive(Clone)]
-struct ComponentOutputs {
-    user_advertisement: Option<ModelLimitConfig>,
-    intersection_advertisement: Option<ModelLimitConfig>,
-    snapshot: RouteProviderDiscoverySnapshot,
-    context_origin: Option<PrivateContextOrigin>,
-}
-
-impl ComponentOutputs {
-    fn advertisement(&self, vocabulary: ThinkingVocabulary) -> Option<ModelLimitConfig> {
-        match vocabulary {
-            ThinkingVocabulary::UserVocabulary => self.user_advertisement.clone(),
-            ThinkingVocabulary::Intersection => self.intersection_advertisement.clone(),
-        }
-    }
-
-    fn has_advertisement(&self) -> bool {
-        self.user_advertisement.is_some() || self.intersection_advertisement.is_some()
-    }
-}
-#[derive(Clone)]
-struct BindingProjectionComponents {
-    // Retain the actual independent declaration, not just a flattened result:
-    // an owner catalog upgrade/denial must preserve field-level precedence.
-    binding: SelectedDiscoveryBinding,
-    declaration: Option<ComponentOutputs>,
-    probe: Option<ComponentOutputs>,
-    producer_origin: SourceProducerOrigin,
-    persisted: Option<ComponentOutputs>,
-    synthetic: Option<ComponentOutputs>,
-    owner_evidence: Option<crate::dashboard_catalog::OwnerEvidenceStamp>,
-    empty_snapshot: RouteProviderDiscoverySnapshot,
-}
-#[derive(Clone)]
-pub struct RouteDiscoveryLimit {
-    components: Arc<BindingProjectionComponents>,
-}
-#[derive(Clone)]
-pub struct SelectedBindingSnapshot {
-    components: Arc<BindingProjectionComponents>,
-}
-pub(crate) struct AuthorizedBindingSnapshot {
-    row: RouteProviderDiscoverySnapshot,
-    context: Option<(u64, PrivateContextOrigin)>,
-    output: Option<u64>,
-}
-impl AuthorizedBindingSnapshot {
-    pub(crate) fn row(&self) -> &RouteProviderDiscoverySnapshot {
-        &self.row
-    }
-    pub(crate) fn context(&self) -> Option<(u64, PrivateContextOrigin)> {
-        self.context
-    }
-    pub(crate) fn output(&self) -> Option<u64> {
-        self.output
-    }
-    /// One-way terminal data projection after all typed context/output decisions.
-    pub(crate) fn into_row(self) -> RouteProviderDiscoverySnapshot {
-        self.row
-    }
-}
-impl std::fmt::Debug for RouteDiscoveryLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RouteDiscoveryLimit(..)")
-    }
-}
-impl std::fmt::Debug for SelectedBindingSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SelectedBindingSnapshot(..)")
-    }
-}
-struct SelectedRouteComputation {
-    limits: HashMap<String, RouteDiscoveryLimit>,
-    snapshots: HashMap<String, SelectedBindingSnapshot>,
-    refreshed_routes: HashSet<String>,
-    failed_declarations: HashSet<String>,
-}
-
-fn selected_source_observation<'a>(
-    binding: &'a SelectedDiscoveryBinding,
-    observations: &'a GenerationBoundObservations,
-) -> Result<Option<&'a SourceObservationRecord>, ProjectionIdentityError> {
-    let BindingAdmission::Prepared(generation) = &binding.admission else {
-        return Err(ProjectionIdentityError::PreparedGenerationMismatch);
-    };
-    if !Arc::ptr_eq(generation, &observations.generation) {
-        return Err(ProjectionIdentityError::PreparedGenerationMismatch);
-    }
-    if binding.fingerprint != observations.fingerprint {
-        return Err(ProjectionIdentityError::FingerprintMismatch);
-    }
-    let SelectedMetadata::Valid { source_key, .. } = &binding.metadata else {
-        return Err(ProjectionIdentityError::InvalidMetadata);
-    };
-    Ok(source_key
-        .as_ref()
-        .and_then(|key| observations.by_source.get(key)))
-}
-
-fn bind_selected_observations(
-    selected: &SelectedDiscoverySources,
-    by_source: HashMap<DiscoverySourceKey, SourceObservationRecord>,
-    oauth_generations: HashMap<DiscoverySourceKey, crate::provider_auth::OAuthCredentialGeneration>,
-) -> Result<GenerationBoundObservations, ProjectionIdentityError> {
-    let BindingAdmission::Prepared(generation) = &selected.admission else {
-        return Err(ProjectionIdentityError::PreparedGenerationMismatch);
-    };
-    if by_source
-        .keys()
-        .chain(oauth_generations.keys())
-        .any(|key| !selected.sources.contains_key(key))
-    {
-        return Err(ProjectionIdentityError::UnknownSource);
-    }
-    Ok(GenerationBoundObservations {
-        fingerprint: selected.fingerprint.clone(),
-        generation: generation.clone(),
-        by_source,
-        oauth_generations,
-    })
-}
-
-/// Resolve only this route's actual raw first binding. This metadata path
-/// performs no credential-source lookup and returns no credential bytes/paths.
-pub(crate) fn first_generation_metadata(
-    config: &ModelWardenConfig,
-    route_key: &str,
-) -> Option<ProviderConfig> {
-    let first = config.route.get(route_key)?.first()?;
-    let mut metadata = config.resolve_provider_metadata(first).ok()?;
-    metadata.api_key.clear();
-    metadata.api_keys.clear();
-    metadata.api_key_ref = None;
-    Some(metadata)
-}
-
-fn build_selected_source_registry(
-    config: &ModelWardenConfig,
-    credentials: Arc<PreparedProviderCredentials>,
-) -> SelectedDiscoverySources {
-    build_selected_registry(config, BindingAdmission::Prepared(credentials))
-}
-fn build_selected_seed_registry(config: &ModelWardenConfig) -> SelectedDiscoverySources {
-    build_selected_registry(config, BindingAdmission::MetadataOnly)
-}
-fn build_selected_registry(
-    config: &ModelWardenConfig,
-    admission: BindingAdmission,
-) -> SelectedDiscoverySources {
-    let fingerprint = discovery_identity_fingerprint(config);
-    let mut selected = SelectedDiscoverySources {
-        fingerprint: fingerprint.clone(),
-        admission: admission.clone(),
-        bindings: BTreeMap::new(),
-        sources: HashMap::new(),
-    };
-    let mut route_keys = config.route.keys().collect::<Vec<_>>();
-    route_keys.sort();
-    for route_key in route_keys {
-        let Some(provider) = config.route[route_key].first() else {
-            continue;
-        };
-        let provider_ref = provider
-            .provider_ref
-            .clone()
-            .unwrap_or_else(|| provider.name.clone());
-        // Metadata validation is independent from a temporarily unavailable secret.
-        let metadata = match first_generation_metadata(config, route_key) {
-            None => SelectedMetadata::Invalid,
-            Some(metadata) => {
-                let source_key = match &admission {
-                    BindingAdmission::Prepared(credentials) => {
-                        crate::route::resolve_provider_config_with_credentials(
-                            config,
-                            credentials,
-                            provider,
-                        )
-                        .ok()
-                        .map(|resolved| {
-                            let key = discovery_source_key(config, &resolved);
-                            selected.sources.entry(key.clone()).or_insert(resolved);
-                            key
-                        })
-                    }
-                    BindingAdmission::MetadataOnly => None,
-                };
-                let declared = provider
-                    .provider_ref
-                    .as_deref()
-                    .and_then(|reference| config.provider_models.get(reference));
-                let models_dev_provider = provider
-                    .models_dev_provider
-                    .as_deref()
-                    .or(metadata.models_dev_provider.as_deref());
-                let fact_identity = mw_core::model_facts::BindingIdentity::for_endpoint(
-                    &provider_ref,
-                    &metadata.endpoint,
-                    models_dev_provider,
-                );
-                let subscription_owner =
-                    crate::dashboard_catalog::CatalogStore::subscription_owner_identity(
-                        &config.provider_security,
-                        &metadata,
-                    );
-                SelectedMetadata::Valid {
-                    source_key,
-                    provider: {
-                        let mut safe = metadata.clone();
-                        safe.api_key.clear();
-                        safe.api_keys.clear();
-                        safe.api_key_ref = None;
-                        safe
-                    },
-                    configured_model: (!metadata.model.is_empty()).then(|| metadata.model.clone()),
-                    declaration: BindingDeclaration {
-                        capabilities: declared
-                            .and_then(|model| model.capabilities.as_ref())
-                            .and_then(|caps| serde_json::to_value(caps).ok()),
-                        context_window: declared.and_then(|model| model.context_window),
-                        from_catalog: declared.is_some_and(|model| model.catalog_filled),
-                        thinking: provider
-                            .thinking
-                            .as_ref()
-                            .and_then(|thinking| thinking.to_profile().ok()),
-                    },
-                    fact_identity,
-                    subscription_owner,
-                }
-            }
-        };
-        selected.bindings.insert(
-            route_key.clone(),
-            SelectedDiscoveryBinding {
-                route_key: route_key.clone(),
-                provider_ref,
-                priority: provider.priority,
-                metadata,
-                admission: admission.clone(),
-                fingerprint: fingerprint.clone(),
-            },
-        );
-    }
-    selected
-}
-
 /// Conservative admission/compaction window used only while an authenticated
 /// ChatGPT catalog has not supplied a positive context window yet. Every
 /// current Codex subscription model is larger than this floor; choosing the
@@ -396,25 +20,24 @@ fn build_selected_registry(
 /// catalog value always replaces it.
 pub(crate) const CHATGPT_UNDISCOVERED_CONTEXT_WINDOW: u64 = 128_000;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscoveryRun {
-    pub limits: HashMap<String, RouteDiscoveryLimit>,
+    pub limits: HashMap<String, ModelLimitConfig>,
     pub refreshed_routes: HashSet<String>,
-    pub snapshots: HashMap<String, SelectedBindingSnapshot>,
+    pub snapshots: HashMap<String, Vec<RouteProviderDiscoverySnapshot>>,
     pub fingerprint: String,
 }
 
 /// Internal discovery result paired with the exact immutable credential
 /// generation used by every source probe in this pass. The public
-/// [`DiscoveryRun`] keeps authority opaque until a paired current view is supplied.
+/// [`DiscoveryRun`] remains credential-agnostic and byte-compatible.
 #[derive(Clone)]
 pub(crate) struct CredentialedDiscoveryRun {
     pub(crate) run: DiscoveryRun,
     pub(crate) generation: Arc<PreparedProviderCredentials>,
-    selected: SelectedDiscoverySources,
-    observations: GenerationBoundObservations,
-    pending_owner_probes:
-        HashMap<DiscoverySourceKey, (crate::dashboard_catalog::OwnerProbeLease, Option<i64>)>,
+    oauth_generations: HashMap<DiscoverySourceKey, crate::provider_auth::OAuthCredentialGeneration>,
+    bindings: Vec<RouteBinding>,
+    observations: HashMap<DiscoverySourceKey, ((), ProviderObservation)>,
 }
 
 impl std::fmt::Debug for CredentialedDiscoveryRun {
@@ -423,112 +46,17 @@ impl std::fmt::Debug for CredentialedDiscoveryRun {
             .debug_struct("CredentialedDiscoveryRun")
             .field("run", &self.run)
             .field("generation", &self.generation)
-            .field("oauth_sources", &self.observations.oauth_generations.len())
+            .field("oauth_sources", &self.oauth_generations.len())
             .finish_non_exhaustive()
     }
 }
 
 impl CredentialedDiscoveryRun {
-    #[cfg(test)]
-    pub(crate) fn evidence_state_for_test(&self, route: &str) -> Option<(bool, bool)> {
-        let binding = self.selected.bindings.get(route)?;
-        let record = selected_source_observation(binding, &self.observations).ok()??;
-        Some((
-            record.origin == SourceObservationOrigin::CurrentProbe,
-            record.owner_evidence.get().is_some(),
-        ))
-    }
-    #[cfg(test)]
-    pub(crate) fn shares_evidence_cell_for_test(&self, other: &Self, route: &str) -> bool {
-        let records = (|| {
-            let left =
-                selected_source_observation(self.selected.bindings.get(route)?, &self.observations)
-                    .ok()??;
-            let right = selected_source_observation(
-                other.selected.bindings.get(route)?,
-                &other.observations,
-            )
-            .ok()??;
-            Some((left, right))
-        })();
-        records
-            .is_some_and(|(left, right)| Arc::ptr_eq(&left.owner_evidence, &right.owner_evidence))
-    }
-    #[cfg(test)]
-    pub(crate) fn provenance_for_test(&self, route: &str) -> Option<(&'static str, &'static str)> {
-        let binding = self.selected.bindings.get(route)?;
-        let record = selected_source_observation(binding, &self.observations).ok()??;
-        let lifecycle = match record.origin {
-            SourceObservationOrigin::CurrentProbe => "current_probe",
-            SourceObservationOrigin::BackoffReuse => "backoff_reuse",
-            SourceObservationOrigin::RetainedRejection => "retained_rejection",
-        };
-        let producer = match record.producer_origin {
-            SourceProducerOrigin::NonFact => "non_fact",
-            SourceProducerOrigin::OrdinaryProviderReport => "ordinary_provider_report",
-            SourceProducerOrigin::PrivateSubscriptionPicker => "private_subscription_picker",
-        };
-        Some((lifecycle, producer))
-    }
-
-    pub(crate) fn finalize_owner_evidence(
-        &mut self,
-        config: &ModelWardenConfig,
-        catalogs: &crate::dashboard_catalog::CatalogStore,
-        authority: &crate::provider_auth::OAuthPublicationGuard,
-    ) -> Result<(), ProjectionIdentityError> {
-        if self.run.fingerprint != discovery_identity_fingerprint(config) {
-            return Err(ProjectionIdentityError::FingerprintMismatch);
-        }
-        for (key, (lease, expiry)) in &self.pending_owner_probes {
-            let (Some(record), Some(generation)) = (
-                self.observations.by_source.get(key),
-                self.observations.oauth_generations.get(key),
-            ) else {
-                continue;
-            };
-            if record.origin != SourceObservationOrigin::CurrentProbe {
-                continue;
-            }
-            let outcome = match record.observation {
-                ProviderObservation::Known(_) => crate::dashboard_catalog::OwnerProbeOutcome::Known,
-                ProviderObservation::Unknown => {
-                    crate::dashboard_catalog::OwnerProbeOutcome::Unknown
-                }
-                ProviderObservation::Failed => {
-                    crate::dashboard_catalog::OwnerProbeOutcome::OrdinaryFailure
-                }
-                ProviderObservation::AccessDenied => {
-                    crate::dashboard_catalog::OwnerProbeOutcome::Authentication
-                }
-                ProviderObservation::Blocked => {
-                    crate::dashboard_catalog::OwnerProbeOutcome::Blocked
-                }
-            };
-            if let Some(stamp) =
-                catalogs.commit_current_probe(lease, generation, authority, *expiry, outcome)
-            {
-                let _ = record.owner_evidence.set(stamp);
-            }
-        }
-        let computed =
-            compute_selected_route_limits(config, &self.selected, &self.observations, false)?;
-        self.run.limits = computed.limits;
-        self.run.snapshots = computed.snapshots;
-        self.run.refreshed_routes = computed.refreshed_routes;
-        Ok(())
-    }
-
     pub(crate) fn lock_oauth_generations(
         &self,
     ) -> Option<crate::provider_auth::OAuthPublicationGuard> {
         crate::provider_auth::lock_oauth_generations(
-            &self
-                .observations
-                .oauth_generations
-                .values()
-                .cloned()
-                .collect::<Vec<_>>(),
+            &self.oauth_generations.values().cloned().collect::<Vec<_>>(),
         )
     }
 
@@ -540,54 +68,32 @@ impl CredentialedDiscoveryRun {
     /// are re-applied when the facts are read, so a later operator change wins.
     pub(crate) fn known_model_facts(
         &self,
-        _config: &ModelWardenConfig,
+        config: &ModelWardenConfig,
     ) -> Vec<mw_core::model_facts::LoadedFact> {
         let mut source_models: HashMap<&DiscoverySourceKey, &str> = HashMap::new();
-        for binding in self.selected.bindings.values() {
-            if let SelectedMetadata::Valid {
-                source_key: Some(key),
-                configured_model: Some(model),
-                ..
-            } = &binding.metadata
-            {
+        for binding in &self.bindings {
+            if let (Some(key), Some(model)) = (
+                binding.source_key.as_ref(),
+                binding.configured_model.as_deref(),
+            ) {
                 source_models.entry(key).or_insert(model);
             }
         }
         let mut out = Vec::new();
-        for binding in self.selected.bindings.values() {
-            let SelectedMetadata::Valid {
-                source_key: Some(key),
-                configured_model: Some(model),
-                fact_identity: Some(identity),
-                ..
-            } = &binding.metadata
+        for binding in &self.bindings {
+            let Some(key) = binding.source_key.as_ref() else {
+                continue;
+            };
+            let Some((_, ProviderObservation::Known(raw))) = self.observations.get(key) else {
+                continue;
+            };
+            let Some(model) = binding
+                .configured_model
+                .as_deref()
+                .filter(|model| !model.is_empty())
             else {
                 continue;
             };
-            let Some(record) = self.observations.by_source.get(key) else {
-                continue;
-            };
-            if record.origin != SourceObservationOrigin::CurrentProbe
-                || record.producer_origin != SourceProducerOrigin::OrdinaryProviderReport
-            {
-                continue;
-            }
-            if matches!(
-                &binding.metadata,
-                SelectedMetadata::Valid {
-                    subscription_owner: Some(_),
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let ProviderObservation::Known(raw) = &record.observation else {
-                continue;
-            };
-            let model = model.as_str();
-            if model.is_empty() {
-                continue;
-            }
             if binding.route_key.contains('*') || source_models.get(key).copied() != Some(model) {
                 continue;
             }
@@ -623,7 +129,9 @@ impl CredentialedDiscoveryRun {
             if context == 0 && output == 0 {
                 continue;
             }
-
+            let Some(identity) = binding_identity(config, binding) else {
+                continue;
+            };
             let levels = entry_variants
                 .as_ref()
                 .and_then(Value::as_object)
@@ -651,11 +159,11 @@ impl CredentialedDiscoveryRun {
                 })
                 .unwrap_or_default();
             out.push(mw_core::model_facts::LoadedFact {
-                identity: identity.clone(),
+                identity,
                 model: model.to_string(),
                 fact: mw_core::model_facts::ModelFact {
                     observed_at: mw_core::model_facts::observed_at_now(),
-                    source: mw_core::model_facts::ORDINARY_PROVIDER_API_SOURCE.into(),
+                    source: "provider_api".into(),
                     levels,
                     context: (context > 0).then_some(context),
                     output: (output > 0).then_some(output),
@@ -668,8 +176,10 @@ impl CredentialedDiscoveryRun {
 }
 
 impl CredentialedDiscoveryRun {
-    /// Busy/superseded generations change only the temporary read projection.
-    /// Stored evidence survives contention and may recover on a later read.
+    /// Recompute only routes that contain an invalid/busy OAuth source. The
+    /// rest retain the existing projection, including transient last-good
+    /// fallback. Shared owners are admitted once, and all guards survive
+    /// until DiscoveryState has copied the final limits and snapshots.
     pub(crate) fn current_projection(
         &self,
         config: &ModelWardenConfig,
@@ -680,10 +190,10 @@ impl CredentialedDiscoveryRun {
         let mut guards = Vec::new();
         let mut admitted: Vec<&crate::provider_auth::OAuthCredentialGeneration> = Vec::new();
         let mut rejected = HashSet::new();
-        for (key, generation) in &self.observations.oauth_generations {
+        for (key, generation) in &self.oauth_generations {
             if admitted
                 .iter()
-                .any(|previous| previous.same_generation(generation))
+                .any(|existing| existing.same_generation(generation))
             {
                 continue;
             }
@@ -700,67 +210,41 @@ impl CredentialedDiscoveryRun {
         if rejected.is_empty() {
             return (None, guards);
         }
-        // Every source using the same rejected generation must be filtered,
-        // including a second selected route whose owner was deduplicated above.
-        let rejected_generations = rejected
-            .iter()
-            .map(|key| self.observations.oauth_generations[key].clone())
-            .collect::<Vec<_>>();
-        for (key, generation) in &self.observations.oauth_generations {
-            if rejected_generations
-                .iter()
-                .any(|denied| denied.same_generation(generation))
-            {
-                rejected.insert(key.clone());
-            }
-        }
-        let affected = self
-            .selected
+        let affected: HashSet<String> = self
             .bindings
             .iter()
-            .filter_map(|(route, binding)| match &binding.metadata {
-                SelectedMetadata::Valid {
-                    source_key: Some(key),
-                    ..
-                } if rejected.contains(key) => Some(route.clone()),
-                _ => None,
+            .filter(|binding| {
+                binding
+                    .source_key
+                    .as_ref()
+                    .is_some_and(|key| rejected.contains(key))
             })
-            .collect::<HashSet<_>>();
+            .map(|binding| binding.route_key.clone())
+            .collect();
         let mut observations = self.observations.clone();
         for key in rejected {
-            let producer_origin = observations
-                .by_source
-                .get(&key)
-                .map(|record| record.producer_origin)
-                .unwrap_or(SourceProducerOrigin::NonFact);
-            let observation = if observations.oauth_generations[&key].is_superseded() {
+            let observation = if self.oauth_generations[&key].is_superseded() {
                 ProviderObservation::AccessDenied
             } else {
+                // Contention alone is not evidence that credentials failed.
                 ProviderObservation::Failed
             };
-            observations.by_source.insert(
-                key,
-                SourceObservationRecord {
-                    observation,
-                    origin: SourceObservationOrigin::RetainedRejection,
-                    producer_origin,
-                    owner_evidence: Arc::new(std::sync::OnceLock::new()),
-                },
-            );
+            observations.insert(key, ((), observation));
         }
-        let Ok(mut selected) =
-            compute_selected_route_limits(config, &self.selected, &observations, false)
-        else {
-            return (None, guards);
-        };
-        selected.limits.retain(|route, _| affected.contains(route));
-        selected
-            .snapshots
-            .retain(|route, _| affected.contains(route));
+        let (mut limits, _, _) =
+            compute_route_limits_with_diagnostics(config, &self.bindings, &observations, false);
+        limits.retain(|route, _| affected.contains(route));
+        let mut snapshots = build_discovery_snapshots_with_diagnostics(
+            config,
+            &self.bindings,
+            &observations,
+            false,
+        );
+        snapshots.retain(|route, _| affected.contains(route));
         (
             Some(DiscoveryRun {
-                limits: selected.limits,
-                snapshots: selected.snapshots,
+                limits,
+                snapshots,
                 refreshed_routes: affected,
                 fingerprint: self.run.fingerprint.clone(),
             }),
@@ -811,13 +295,14 @@ pub struct BackoffEntry {
 /// changes (config identity moved — cached observations are stale).
 pub struct DiscoveryScheduler {
     backoff: HashMap<DiscoverySourceKey, BackoffEntry>,
-    last_good: HashMap<DiscoverySourceKey, SourceObservationRecord>,
+    last_good: HashMap<DiscoverySourceKey, ProviderObservation>,
     // An access rejection invalidates cached metadata until a successful
     // probe. Retain it through backoff so publication also removes old limits.
-    access_denied: HashMap<DiscoverySourceKey, SourceProbeObservation>,
+    access_denied: HashMap<DiscoverySourceKey, ProviderObservation>,
     oauth_generations: HashMap<DiscoverySourceKey, crate::provider_auth::OAuthCredentialGeneration>,
     last_fingerprint: Option<String>,
     last_generation: Option<Arc<PreparedProviderCredentials>>,
+    legacy_generation: Arc<PreparedProviderCredentials>,
     now_fn: std::sync::Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
 }
 
@@ -826,8 +311,8 @@ impl std::fmt::Debug for DiscoveryScheduler {
         formatter
             .debug_struct("DiscoveryScheduler")
             .field("backoff", &self.backoff)
-            .field("last_good_sources", &self.last_good.len())
-            .field("access_denied", &self.access_denied.len())
+            .field("last_good", &self.last_good)
+            .field("access_denied", &self.access_denied)
             .field("last_fingerprint", &self.last_fingerprint)
             .field("has_credential_generation", &self.last_generation.is_some())
             .finish_non_exhaustive()
@@ -835,16 +320,6 @@ impl std::fmt::Debug for DiscoveryScheduler {
 }
 
 impl DiscoveryScheduler {
-    #[cfg(test)]
-    fn test_generation(&self, config: &ModelWardenConfig) -> Arc<PreparedProviderCredentials> {
-        if self.last_fingerprint.as_deref() == Some(discovery_identity_fingerprint(config).as_str())
-            && let Some(generation) = &self.last_generation
-        {
-            return generation.clone();
-        }
-        Arc::new(PreparedProviderCredentials::prepare_sync(config).expect("fixture credentials"))
-    }
-
     pub fn new() -> Self {
         Self {
             backoff: HashMap::new(),
@@ -853,6 +328,7 @@ impl DiscoveryScheduler {
             oauth_generations: HashMap::new(),
             last_fingerprint: None,
             last_generation: None,
+            legacy_generation: Arc::new(PreparedProviderCredentials::locked()),
             now_fn: std::sync::Arc::new(std::time::Instant::now),
         }
     }
@@ -870,6 +346,7 @@ impl DiscoveryScheduler {
             oauth_generations: HashMap::new(),
             last_fingerprint: None,
             last_generation: None,
+            legacy_generation: Arc::new(PreparedProviderCredentials::locked()),
             now_fn,
         }
     }
@@ -1152,15 +629,33 @@ impl ReasoningLevel {
     }
 }
 
-/// Creates a dedicated HTTP client for model discovery, free from the shared
-/// client's tight connect/read timeouts. A 10s request-level timeout is applied
-/// per-request via DISCOVERY_TIMEOUT.
+/// Creates a dedicated HTTP client for model discovery via the shared egress
+/// factory (`OperatorEndpoint`, `.no_proxy()`, `Policy::none()`, mandatory
+/// `connect_timeout`, post-DNS IP pinning, live PQC + OS native roots).
+/// A 10s request-level timeout is applied per-request via DISCOVERY_TIMEOUT.
 pub fn discovery_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(1)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+        .with_connect_timeout(DISCOVERY_TIMEOUT)
+        .with_pool_max_idle_per_host(1);
+    mw_core::egress::global_client_factory()
+        .client(spec)
         .expect("discovery HTTP client should build")
+}
+
+/// Live per-URL model-discovery client honoring the provider's optional
+/// `post_quantum_key_exchange` override and `self_listener` (`block_loopback`
+/// + LAN `blocked_ip`) protection on every discovery probe.
+pub(crate) fn discovery_http_client_for_url(
+    url: &str,
+    post_quantum_override: Option<bool>,
+) -> Result<reqwest::Client, mw_core::egress::EgressError> {
+    let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+        .with_connect_timeout(DISCOVERY_TIMEOUT)
+        .with_pool_max_idle_per_host(1)
+        .with_post_quantum_override(post_quantum_override);
+    mw_core::egress::global_client_factory()
+        .client_for_url(url, spec)
+        .map(|(_, client)| client)
 }
 
 pub fn is_chatgpt_subscription_endpoint(
@@ -1187,40 +682,45 @@ pub async fn fetch_chatgpt_catalog(
     provider_security: &ProviderSecurityConfig,
 ) -> Result<ChatGptCatalog, ChatGptCatalogError> {
     fetch_chatgpt_catalog_observed(
-        client,
+        Some(client),
         endpoint,
         credential_ref,
         provider_security,
+        None,
         &mut None,
     )
     .await
 }
 
 pub(crate) async fn fetch_chatgpt_catalog_observed(
-    client: &reqwest::Client,
+    client: Option<&reqwest::Client>,
     endpoint: &str,
     credential_ref: &str,
     provider_security: &ProviderSecurityConfig,
+    post_quantum_override: Option<bool>,
     oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
 ) -> Result<ChatGptCatalog, ChatGptCatalogError> {
-    fetch_chatgpt_catalog_with_authority(
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
+    fetch_chatgpt_catalog_observed_with_oauth_client(
         client,
+        &oauth_client,
         endpoint,
         credential_ref,
         provider_security,
+        post_quantum_override,
         oauth_generation,
-        &mut None,
     )
     .await
 }
 
-async fn fetch_chatgpt_catalog_with_authority(
-    client: &reqwest::Client,
+pub(crate) async fn fetch_chatgpt_catalog_observed_with_oauth_client(
+    client: Option<&reqwest::Client>,
+    oauth_client: &crate::provider_auth::OAuthTokenClient,
     endpoint: &str,
     credential_ref: &str,
     provider_security: &ProviderSecurityConfig,
+    post_quantum_override: Option<bool>,
     oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
-    credential_expires_at: &mut Option<i64>,
 ) -> Result<ChatGptCatalog, ChatGptCatalogError> {
     if !is_chatgpt_subscription_endpoint(endpoint, provider_security) {
         return Err(ChatGptCatalogError::blocked(
@@ -1228,19 +728,56 @@ async fn fetch_chatgpt_catalog_with_authority(
             None,
         ));
     }
-    let credential =
-        chatgpt_catalog_credential(client, credential_ref, false, 300, oauth_generation).await?;
+    let credential = chatgpt_catalog_credential_with_oauth_client(
+        oauth_client,
+        credential_ref,
+        false,
+        300,
+        oauth_generation,
+    )
+    .await?;
 
-    *credential_expires_at = credential.expires_at;
     let url = chatgpt_catalog_url(endpoint);
-    let response = send_chatgpt_catalog_request(client, &url, &credential).await?;
+    let owned_effective_client;
+    let effective_client = match client {
+        Some(custom) => {
+            mw_core::egress::validate_http_url(
+                &url,
+                mw_core::egress::TrustZone::OperatorEndpoint,
+                mw_core::egress::self_listener(),
+            )
+            .map_err(|error| {
+                ChatGptCatalogError::blocked(
+                    format!("ChatGPT model catalog endpoint is disallowed: {error}"),
+                    None,
+                )
+            })?;
+            custom
+        }
+        None => {
+            owned_effective_client = discovery_http_client_for_url(&url, post_quantum_override)
+                .map_err(|error| {
+                    ChatGptCatalogError::blocked(
+                        format!("ChatGPT model catalog endpoint is disallowed: {error}"),
+                        None,
+                    )
+                })?;
+            &owned_effective_client
+        }
+    };
+    let response = send_chatgpt_catalog_request(effective_client, &url, &credential).await?;
     let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED
         && !catalog_is_challenged(&response)
     {
-        let credential =
-            chatgpt_catalog_credential(client, credential_ref, true, 0, oauth_generation).await?;
-        *credential_expires_at = credential.expires_at;
-        send_chatgpt_catalog_request(client, &url, &credential).await?
+        let credential = chatgpt_catalog_credential_with_oauth_client(
+            oauth_client,
+            credential_ref,
+            true,
+            0,
+            oauth_generation,
+        )
+        .await?;
+        send_chatgpt_catalog_request(effective_client, &url, &credential).await?
     } else {
         response
     };
@@ -1272,7 +809,10 @@ async fn fetch_chatgpt_catalog_with_authority(
         .await
         .map_err(|error| {
             ChatGptCatalogError::transient(
-                format!("Failed to parse ChatGPT model catalog: {error}"),
+                format!(
+                    "Failed to parse ChatGPT model catalog: {}",
+                    mw_core::egress::format_reqwest_error(error)
+                ),
                 Some(status.as_u16()),
             )
         })?;
@@ -1287,14 +827,32 @@ async fn fetch_chatgpt_catalog_with_authority(
 }
 
 pub(crate) async fn chatgpt_catalog_credential(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     credential_ref: &str,
     force: bool,
     skew_secs: i64,
     oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
 ) -> Result<crate::provider_auth::OpenAiOAuthCredential, ChatGptCatalogError> {
-    let observed = crate::provider_auth::observe_openai_oauth_credential(
-        client,
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
+    chatgpt_catalog_credential_with_oauth_client(
+        &oauth_client,
+        credential_ref,
+        force,
+        skew_secs,
+        oauth_generation,
+    )
+    .await
+}
+
+pub(crate) async fn chatgpt_catalog_credential_with_oauth_client(
+    oauth_client: &crate::provider_auth::OAuthTokenClient,
+    credential_ref: &str,
+    force: bool,
+    skew_secs: i64,
+    oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
+) -> Result<crate::provider_auth::OpenAiOAuthCredential, ChatGptCatalogError> {
+    let observed = crate::provider_auth::observe_openai_oauth_credential_with_oauth_client(
+        oauth_client,
         credential_ref,
         force,
         skew_secs,
@@ -1345,7 +903,10 @@ async fn send_chatgpt_catalog_request(
     }
     request.send().await.map_err(|error| {
         ChatGptCatalogError::transient(
-            format!("ChatGPT model catalog request failed: {error}"),
+            format!(
+                "ChatGPT model catalog request failed: {}",
+                mw_core::egress::format_reqwest_error(error)
+            ),
             None,
         )
     })
@@ -1601,6 +1162,24 @@ pub(crate) fn chatgpt_subscription_fallback_limit() -> ModelLimitConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RouteBinding {
+    route_key: String,
+    source_key: Option<DiscoverySourceKey>,
+    binding_index: usize,
+    provider_ref: String,
+    priority: u32,
+    configured_model: Option<String>,
+    declared_capabilities: Option<Value>,
+    declared_context_window: Option<u64>,
+    /// `true` = the declared capabilities and context window were FILLED
+    /// FROM the models.dev catalog when the model was added (C8), not
+    /// authored by the operator. A provider report that arrives later
+    /// replaces them; an operator's own value always wins.
+    declared_from_catalog: bool,
+    thinking_profile: Option<mw_core::thinking::ThinkingProfile>,
+}
+
 #[cfg(test)]
 pub(crate) async fn discover_model_limits(
     config: &ModelWardenConfig,
@@ -1609,7 +1188,7 @@ pub(crate) async fn discover_model_limits(
     // Unscheduled entry point: a fresh scheduler per run (every source is
     // probed, exactly like the pre-scheduling behavior). Retained so the
     // ~40 direct test callers and single-pass call sites keep compiling;
-    // the production poll loop uses `discover_model_limits_admitted`.
+    // the production poll loop uses `discover_model_limits_scheduled`.
     let mut scheduler = DiscoveryScheduler::new();
     discover_model_limits_scheduled(config, client, &mut scheduler).await
 }
@@ -1623,22 +1202,17 @@ pub(crate) async fn discover_model_limits(
 /// Fingerprint-driven reset: when `discovery_identity_fingerprint(config)`
 /// differs from the previous pass's, the scheduler is wiped first — per-source
 /// backoff/cache state is only meaningful for the config identity that
-/// produced it (per-pass fingerprint, not one-time startup).
+/// produced it (MOMUS m3: per-pass fingerprint, not one-time startup).
 #[cfg(test)]
 pub(crate) async fn discover_model_limits_scheduled(
     config: &ModelWardenConfig,
     client: &reqwest::Client,
     scheduler: &mut DiscoveryScheduler,
 ) -> DiscoveryRun {
-    discover_model_limits_scheduled_inner(
-        config,
-        scheduler.test_generation(config),
-        client,
-        scheduler,
-        &crate::dashboard_catalog::CatalogStore::default(),
-    )
-    .await
-    .run
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
+    discover_model_limits_scheduled_inner(config, None, Some(client), &oauth_client, scheduler)
+        .await
+        .run
 }
 
 /// Single-pass credential-aware discovery retained for focused tests and
@@ -1654,7 +1228,6 @@ pub(crate) async fn discover_model_limits_with_credentials(
         .await
 }
 
-/// Scheduled credential-aware discovery with a fresh catalog store for tests.
 #[cfg(test)]
 pub(crate) async fn discover_model_limits_scheduled_with_credentials(
     config: &ModelWardenConfig,
@@ -1662,48 +1235,73 @@ pub(crate) async fn discover_model_limits_scheduled_with_credentials(
     client: &reqwest::Client,
     scheduler: &mut DiscoveryScheduler,
 ) -> CredentialedDiscoveryRun {
-    discover_model_limits_admitted(
+    discover_model_limits_admitted(config, credentials, client, scheduler).await
+}
+
+/// Test-only helper for fixtures injecting custom TLS/DNS resolution into a
+/// redirect-disabled [`OAuthTokenClient`].
+#[cfg(test)]
+pub(crate) async fn discover_model_limits_scheduled_with_oauth_client(
+    config: &ModelWardenConfig,
+    credentials: Arc<PreparedProviderCredentials>,
+    client: &reqwest::Client,
+    oauth_client: &crate::provider_auth::OAuthTokenClient,
+    scheduler: &mut DiscoveryScheduler,
+) -> CredentialedDiscoveryRun {
+    discover_model_limits_scheduled_inner(
         config,
-        credentials,
-        client,
+        Some(credentials),
+        Some(client),
+        oauth_client,
         scheduler,
-        &crate::dashboard_catalog::CatalogStore::default(),
     )
     .await
 }
 
-/// Production discovery entry point. The caller captures `credentials` with
-/// the matching config snapshot; scheduler caches are invalidated by Arc
-/// generation identity even when the JSON fingerprint is unchanged.
-/// The pass owns its probe tasks and cancels pending work when dropped.
+#[cfg(test)]
 pub(crate) async fn discover_model_limits_admitted(
     config: &ModelWardenConfig,
     credentials: Arc<PreparedProviderCredentials>,
     client: &reqwest::Client,
     scheduler: &mut DiscoveryScheduler,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
 ) -> CredentialedDiscoveryRun {
-    discover_model_limits_scheduled_inner(config, credentials, client, scheduler, catalogs).await
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
+    discover_model_limits_scheduled_inner(
+        config,
+        Some(credentials),
+        Some(client),
+        &oauth_client,
+        scheduler,
+    )
+    .await
 }
 
-/// Dropping a discovery pass cancels its pending probe workers.
-struct DiscoveryProbeTask<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for DiscoveryProbeTask<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+/// Production discovery entry point: resolves a live egress client per
+/// provider/URL via `global_client_factory().client_for_url(...)` so live
+/// `reconfigure_global` (`proxy.egress_proxy`, global PQC, `self_listener`)
+/// and per-provider `post_quantum_key_exchange` overrides apply on every pass.
+pub(crate) async fn discover_model_limits_admitted_live(
+    config: &ModelWardenConfig,
+    credentials: Arc<PreparedProviderCredentials>,
+    scheduler: &mut DiscoveryScheduler,
+) -> CredentialedDiscoveryRun {
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
+    discover_model_limits_scheduled_inner(config, Some(credentials), None, &oauth_client, scheduler)
+        .await
 }
 
 async fn discover_model_limits_scheduled_inner(
     config: &ModelWardenConfig,
-    generation: Arc<PreparedProviderCredentials>,
-    client: &reqwest::Client,
+    credentials: Option<Arc<PreparedProviderCredentials>>,
+    client: Option<&reqwest::Client>,
+    oauth_client: &crate::provider_auth::OAuthTokenClient,
     scheduler: &mut DiscoveryScheduler,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
 ) -> CredentialedDiscoveryRun {
-    let selected = build_selected_source_registry(config, generation.clone());
-    let fingerprint = selected.fingerprint.clone();
+    let generation = credentials
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| scheduler.legacy_generation.clone());
+    let fingerprint = discovery_identity_fingerprint(config);
     let generation_changed = scheduler
         .last_generation
         .as_ref()
@@ -1713,89 +1311,87 @@ async fn discover_model_limits_scheduled_inner(
         scheduler.last_fingerprint = Some(fingerprint.clone());
         scheduler.last_generation = Some(generation.clone());
     }
+
+    let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+    let mut route_bindings: Vec<RouteBinding> = Vec::new();
+    build_source_registry_with_credentials(
+        config,
+        credentials.as_deref(),
+        &mut source_registry,
+        &mut route_bindings,
+    );
+
+    // Partition sources into DUE (probe) vs SKIPPED (in backoff). A source
+    // with no backoff entry has never failed — its first-ever poll is always
+    // due immediately and is never skipped. Skipped sources contribute their
+    // cached last-good Known if present. Access rejection is retained instead
+    // of cached metadata; other sources with no cache contribute nothing.
     let now = (scheduler.now_fn)();
-    let mut due_sources = Vec::new();
-    let mut by_source = HashMap::new();
-    for (source_key, provider) in &selected.sources {
+    let mut due_sources: Vec<(DiscoverySourceKey, ProviderConfig)> = Vec::new();
+    let mut observations: HashMap<DiscoverySourceKey, (ProviderConfig, ProviderObservation)> =
+        HashMap::new();
+    for (source_key, provider) in source_registry {
         if scheduler
             .oauth_generations
-            .get(source_key)
+            .get(&source_key)
             .is_some_and(|admitted| admitted.is_superseded())
         {
-            scheduler.last_good.remove(source_key);
-            scheduler.backoff.remove(source_key);
-            scheduler.oauth_generations.remove(source_key);
-            scheduler.access_denied.insert(
-                source_key.clone(),
-                SourceProbeObservation::non_fact(ProviderObservation::AccessDenied),
-            );
+            scheduler.last_good.remove(&source_key);
+            scheduler.backoff.remove(&source_key);
+            scheduler.oauth_generations.remove(&source_key);
+            // If the new owner cannot be probed yet, old advertised metadata
+            // must still be removed rather than retained as an outage fallback.
+            scheduler
+                .access_denied
+                .insert(source_key.clone(), ProviderObservation::AccessDenied);
         }
         let due = scheduler
             .backoff
-            .get(source_key)
+            .get(&source_key)
             .is_none_or(|entry| entry.next_due.is_none_or(|due| due <= now));
         if due {
-            due_sources.push((
-                source_key.clone(),
-                provider.clone(),
-                catalogs.begin_owner_probe(&config.provider_security, provider),
-            ));
-        } else if let Some(rejection) = scheduler.access_denied.get(source_key) {
-            by_source.insert(
-                source_key.clone(),
-                SourceObservationRecord {
-                    observation: rejection.observation.clone(),
-                    origin: SourceObservationOrigin::RetainedRejection,
-                    producer_origin: rejection.producer_origin,
-                    owner_evidence: Arc::new(std::sync::OnceLock::new()),
-                },
-            );
-        } else if let Some(cached) = scheduler.last_good.get(source_key) {
-            let mut reused = cached.clone();
-            reused.origin = SourceObservationOrigin::BackoffReuse;
-            by_source.insert(source_key.clone(), reused);
+            due_sources.push((source_key, provider));
+        } else if let Some(rejection) = scheduler.access_denied.get(&source_key) {
+            observations.insert(source_key, (provider, rejection.clone()));
+        } else if let Some(cached) = scheduler.last_good.get(&source_key) {
+            observations.insert(source_key, (provider, cached.clone()));
         }
     }
+
     let provider_security = config.provider_security.clone();
     let infer_efforts = config.proxy.infer_legacy_reasoning_efforts;
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(DISCOVERY_CONCURRENCY));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(DISCOVERY_CONCURRENCY));
     let mut handles = Vec::new();
-    for (source_key, provider, owner_lease) in due_sources {
-        let client = client.clone();
+    for (source_key, provider) in due_sources {
+        let client = client.cloned();
+        let oauth_client = oauth_client.clone();
         let semaphore = semaphore.clone();
         let provider_security = provider_security.clone();
-        let handle = tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             let mut oauth_generation = None;
-            let mut credential_expires_at = None;
-            let observation = probe_source_with_authority(
-                &semaphore,
-                &client,
-                &provider,
-                &provider_security,
-                infer_efforts,
-                &mut oauth_generation,
-                &mut credential_expires_at,
-            )
-            .await;
-            (
-                source_key,
-                observation,
-                oauth_generation,
-                owner_lease,
-                credential_expires_at,
-            )
-        });
-        handles.push(DiscoveryProbeTask(handle));
+            let observation = Some(
+                probe_source_observed(
+                    &semaphore,
+                    client.as_ref(),
+                    &oauth_client,
+                    &provider,
+                    &provider_security,
+                    infer_efforts,
+                    &mut oauth_generation,
+                )
+                .await,
+            );
+            (source_key, provider, observation, oauth_generation)
+        }));
     }
-    let mut pending_owner_probes = HashMap::new();
-    for mut handle in handles {
-        if let Ok((source_key, observation, oauth_generation, owner_lease, credential_expires_at)) =
-            (&mut handle.0).await
-        {
-            let SourceProbeObservation {
-                mut observation,
-                mut producer_origin,
-            } = observation;
+
+    for handle in handles {
+        if let Ok((source_key, provider, observation, oauth_generation)) = handle.await {
+            // A probe ended by a restriction observed nothing: no backoff,
+            // cache or OAuth bookkeeping changes for it.
+            let Some(mut observation) = observation else {
+                continue;
+            };
             if let Some(admitted) = oauth_generation {
                 if scheduler
                     .oauth_generations
@@ -1804,22 +1400,18 @@ async fn discover_model_limits_scheduled_inner(
                 {
                     scheduler.last_good.remove(&source_key);
                     scheduler.backoff.remove(&source_key);
-                    scheduler.access_denied.insert(
-                        source_key.clone(),
-                        SourceProbeObservation::non_fact(ProviderObservation::AccessDenied),
-                    );
+                    scheduler
+                        .access_denied
+                        .insert(source_key.clone(), ProviderObservation::AccessDenied);
                 }
                 scheduler
                     .oauth_generations
                     .insert(source_key.clone(), admitted);
             }
-            let mut origin = SourceObservationOrigin::CurrentProbe;
             if matches!(observation, ProviderObservation::Failed)
                 && let Some(rejection) = scheduler.access_denied.get(&source_key)
             {
-                observation = rejection.observation.clone();
-                producer_origin = rejection.producer_origin;
-                origin = SourceObservationOrigin::RetainedRejection;
+                observation = rejection.clone();
             }
             match &observation {
                 // Known: refresh the last-good cache (the aggregate that
@@ -1827,7 +1419,9 @@ async fn discover_model_limits_scheduled_inner(
                 // is in backoff) and clear the backoff entry.
                 ProviderObservation::Known(_) => {
                     scheduler.access_denied.remove(&source_key);
-
+                    scheduler
+                        .last_good
+                        .insert(source_key.clone(), observation.clone());
                     scheduler.backoff.remove(&source_key);
                 }
                 // Unknown is a valid response (catalog reachable, empty):
@@ -1850,13 +1444,9 @@ async fn discover_model_limits_scheduled_inner(
                         ProviderObservation::AccessDenied | ProviderObservation::Blocked
                     ) {
                         scheduler.last_good.remove(&source_key);
-                        scheduler.access_denied.insert(
-                            source_key.clone(),
-                            SourceProbeObservation {
-                                observation: observation.clone(),
-                                producer_origin,
-                            },
-                        );
+                        scheduler
+                            .access_denied
+                            .insert(source_key.clone(), observation.clone());
                     }
                     let entry =
                         scheduler
@@ -1870,27 +1460,17 @@ async fn discover_model_limits_scheduled_inner(
                     entry.next_due = Some(now + backoff_delay(entry.failures));
                 }
             }
-
-            let record = SourceObservationRecord {
-                observation,
-                origin,
-                producer_origin,
-                owner_evidence: Arc::new(std::sync::OnceLock::new()),
-            };
-            if matches!(record.observation, ProviderObservation::Known(_)) {
-                scheduler
-                    .last_good
-                    .insert(source_key.clone(), record.clone());
-            }
-            if record.origin == SourceObservationOrigin::CurrentProbe
-                && let Some(lease) = owner_lease
-            {
-                pending_owner_probes.insert(source_key.clone(), (lease, credential_expires_at));
-            }
-            by_source.insert(source_key, record);
+            observations.insert(source_key, (provider, observation));
         }
     }
-    let oauth_generations = by_source
+
+    // Note: config-declared capabilities are NOT applied here (at probe time).
+    // They are applied per-binding via `apply_binding_declared_capabilities`
+    // after selecting the configured model from the shared catalog, so the
+    // declaration follows the provider-model binding rather than the deduped
+    // source. See `RouteBinding::declared_capabilities`.
+    let source_ref = observations;
+    let oauth_generations = source_ref
         .keys()
         .filter_map(|key| {
             scheduler
@@ -1900,833 +1480,620 @@ async fn discover_model_limits_scheduled_inner(
                 .map(|generation| (key.clone(), generation))
         })
         .collect();
-    let observations = bind_selected_observations(&selected, by_source, oauth_generations)
-        .expect("selected scheduler sources are bound to their captured generation");
-    let computed = compute_selected_route_limits(config, &selected, &observations, true)
-        .expect("selected projection uses its own generation and fingerprint");
-    if !computed.failed_declarations.is_empty() {
-        tracing::info!(routes = ?computed.failed_declarations, "discovery cycle: some routes advertise operator declarations because probes failed");
+    let (limits, refreshed_routes, failed_synthesized_bindings) =
+        compute_route_limits(config, &route_bindings, &source_ref);
+
+    // Advertisement provenance: one summary line per cycle distinguishing
+    // probe-sourced advertisement from declaration-sourced (Failed-synth)
+    // advertisement. The dashboard's Failed snapshot statuses are the alert
+    // surface; this line is the correlation breadcrumb.
+    if !failed_synthesized_bindings.is_empty() {
+        let synthesized_routes: std::collections::BTreeSet<&String> = failed_synthesized_bindings
+            .iter()
+            .map(|(route, _)| route)
+            .collect();
+        tracing::info!(
+            routes = ?synthesized_routes,
+            synthesized_bindings = failed_synthesized_bindings.len(),
+            "discovery cycle: some routes advertise operator declarations because probes failed"
+        );
     }
+
+    let snapshots = build_discovery_snapshots(config, &route_bindings, &source_ref);
+
     CredentialedDiscoveryRun {
         run: DiscoveryRun {
-            limits: computed.limits,
-            snapshots: computed.snapshots,
-            refreshed_routes: computed.refreshed_routes,
+            limits,
+            refreshed_routes,
+            snapshots,
             fingerprint,
         },
         generation,
-        selected,
-        observations,
-        pending_owner_probes,
+        oauth_generations,
+        bindings: route_bindings,
+        observations: source_ref
+            .into_iter()
+            .map(|(key, (_, observation))| (key, ((), observation)))
+            .collect(),
     }
 }
 
-fn declaration_for(binding: &SelectedDiscoveryBinding) -> Option<&BindingDeclaration> {
-    match &binding.metadata {
-        SelectedMetadata::Valid { declaration, .. } => Some(declaration),
-        _ => None,
-    }
-}
-fn declaration_models(binding: &SelectedDiscoveryBinding) -> Vec<ModelLimitConfig> {
-    let Some(declaration) = declaration_for(binding) else {
-        return Vec::new();
-    };
-    if declaration.capabilities.is_none()
-        && declaration.context_window.is_none()
-        && declaration.thinking.is_none()
-    {
-        return Vec::new();
-    }
-    vec![apply_selected_declaration(
-        declaration,
-        ModelLimitConfig {
-            context: declaration.context_window.unwrap_or(0),
-            ..Default::default()
-        },
-    )]
-}
-fn select_reported_models(
-    binding: &SelectedDiscoveryBinding,
-    raw: &ModelLimitConfig,
-) -> Vec<ModelLimitConfig> {
-    let SelectedMetadata::Valid {
-        configured_model,
-        declaration,
-        ..
-    } = &binding.metadata
-    else {
-        return Vec::new();
-    };
-    if raw.context > 0 || raw.output > 0 {
-        return vec![apply_selected_declaration(declaration, raw.clone())];
-    }
-    let Some(catalog) = raw.variants.as_ref().and_then(Value::as_object) else {
-        if is_informative(raw) {
-            return vec![apply_selected_declaration(declaration, raw.clone())];
-        }
-        return Vec::new();
-    };
-    if let Some(model) = configured_model
-        .as_deref()
-        .filter(|_| !binding.route_key.contains('*'))
-    {
-        return catalog_entry_for_model(catalog, model)
-            .map(|limit| apply_selected_declaration(declaration, limit))
-            .into_iter()
-            .collect();
-    }
-    catalog
-        .iter()
-        .filter(|(model, _)| {
-            crate::route::glob_match(&binding.route_key, model)
-                || (!binding.route_key.contains('*') && !model.is_empty())
-        })
-        .filter_map(|(_, value)| serde_json::from_value(value.clone()).ok())
-        .map(|limit| apply_selected_declaration(declaration, limit))
-        .collect()
-}
-fn project_binding_catalog<'a>(
-    binding: &'a SelectedDiscoveryBinding,
-    observations: &'a GenerationBoundObservations,
-) -> Result<BindingCatalogProjection<'a>, ProjectionIdentityError> {
-    let observation = selected_source_observation(binding, observations)?;
-    let selected_models = match observation.map(|record| &record.observation) {
-        Some(ProviderObservation::Known(raw)) => select_reported_models(binding, raw),
-        _ => Vec::new(),
-    };
-    let basis = if observation
-        .is_some_and(|record| record.origin == SourceObservationOrigin::CurrentProbe)
-    {
-        ProjectionBasis::CurrentProbe
-    } else {
-        ProjectionBasis::BackoffProbe
-    };
-    Ok(BindingCatalogProjection {
-        binding,
-        observation,
-        selected_models,
-        basis,
-    })
-}
-fn project_declaration_seed(binding: &SelectedDiscoveryBinding) -> BindingCatalogProjection<'_> {
-    BindingCatalogProjection {
-        binding,
-        observation: None,
-        selected_models: declaration_models(binding),
-        basis: ProjectionBasis::DeclarationSeed,
-    }
-}
-fn project_persisted_fact<'a>(
-    binding: &'a SelectedDiscoveryBinding,
-    fact: &mw_core::model_facts::LoadedFact,
-) -> Result<BindingCatalogProjection<'a>, ProjectionIdentityError> {
-    let SelectedMetadata::Valid {
-        configured_model,
-        fact_identity,
-        subscription_owner,
-        ..
-    } = &binding.metadata
-    else {
-        return Err(ProjectionIdentityError::InvalidMetadata);
-    };
-    if subscription_owner.is_some() {
-        return Err(ProjectionIdentityError::PersistedSubscriptionOwner);
-    }
-    if fact_identity
-        .as_ref()
-        .is_none_or(|identity| identity.fingerprint() != fact.identity.fingerprint())
-    {
-        return Err(ProjectionIdentityError::PersistedIdentityMismatch);
-    }
-    if binding.route_key.contains('*')
-        || configured_model.as_deref().map(str::trim) != Some(fact.model.trim())
-        || fact.model.trim().is_empty()
-    {
-        return Err(ProjectionIdentityError::PersistedModelMismatch);
-    }
-    let limit = fact
-        .fact
-        .limit()
-        .ok_or(ProjectionIdentityError::PersistedFactIneligible)?;
-    Ok(BindingCatalogProjection {
-        binding,
-        observation: None,
-        selected_models: select_reported_models(binding, &limit),
-        basis: ProjectionBasis::PersistedFact,
-    })
-}
-fn binding_route_advertisement(
-    projection: &BindingCatalogProjection<'_>,
-    _component: BindingComponentKind,
-    vocabulary: ThinkingVocabulary,
-    emit_diagnostics: bool,
-) -> Option<ModelLimitConfig> {
-    let result = match projection.selected_models.as_slice() {
-        [] => None,
-        [limit] => Some(normalize_single_advertisement(limit, vocabulary)),
-        _ => reduce_selected_catalog_models(projection, vocabulary, emit_diagnostics),
-    };
-    result.filter(is_informative)
-}
-fn snapshot_status(projection: &BindingCatalogProjection<'_>) -> DiscoveryObservationStatus {
-    if projection.basis == ProjectionBasis::PersistedFact {
-        return DiscoveryObservationStatus::Known;
-    }
-    if projection.basis == ProjectionBasis::DeclarationSeed {
-        return if projection.selected_models.is_empty() {
-            DiscoveryObservationStatus::Unknown
-        } else {
-            DiscoveryObservationStatus::Known
-        };
-    }
-    match projection.observation.map(|record| &record.observation) {
-        Some(ProviderObservation::Known(_) | ProviderObservation::Unknown) => {
-            if projection.selected_models.is_empty() {
-                DiscoveryObservationStatus::Unknown
-            } else {
-                DiscoveryObservationStatus::Known
-            }
-        }
-        Some(ProviderObservation::AccessDenied) => DiscoveryObservationStatus::AuthFailed,
-        Some(ProviderObservation::Blocked) => DiscoveryObservationStatus::Blocked,
-        _ => DiscoveryObservationStatus::Failed,
-    }
-}
-fn binding_snapshot(
-    projection: &BindingCatalogProjection<'_>,
-    _component: BindingComponentKind,
-    emit_diagnostics: bool,
-) -> RouteProviderDiscoverySnapshot {
-    let limit = match projection.selected_models.as_slice() {
-        [] => None,
-        [limit] => Some(limit.clone()),
-        _ => reduce_selected_catalog_models(
-            projection,
-            ThinkingVocabulary::Intersection,
-            emit_diagnostics,
-        ),
-    };
-    let mut numeric_limits = HashMap::new();
-    if let Some(limit) = &limit {
-        if limit.context > 0 {
-            numeric_limits.insert("context".into(), limit.context);
-        }
-        if limit.output > 0 {
-            numeric_limits.insert("output".into(), limit.output);
-        }
-        if let Some(input) = limit.input.filter(|input| *input > 0) {
-            numeric_limits.insert("input".into(), input);
-        }
-    }
-    RouteProviderDiscoverySnapshot {
-        route_key: projection.binding.route_key.clone(),
-        binding_index: 0,
-        provider_ref: projection.binding.provider_ref.clone(),
-        priority: projection.binding.priority,
-        observation_status: snapshot_status(projection),
-        numeric_limits,
-        capabilities: limit
-            .as_ref()
-            .and_then(|limit| limit.capabilities.as_ref())
-            .map(sanitize_capabilities),
-    }
-}
-fn component_outputs(
-    projection: &BindingCatalogProjection<'_>,
-    kind: BindingComponentKind,
-    vocabulary: ThinkingVocabulary,
-    diagnostics: bool,
-) -> ComponentOutputs {
-    let declaration_context = declaration_for(projection.binding).is_some_and(|declaration| {
-        !declaration.from_catalog && declaration.context_window.is_some()
-    });
-    let context_origin = Some(
-        if declaration_context || kind == BindingComponentKind::DeclarationOnly {
-            PrivateContextOrigin::Declaration
-        } else {
-            match kind {
-                BindingComponentKind::ProbeWithDeclaration => PrivateContextOrigin::LiveProbe,
-                BindingComponentKind::PersistedWithDeclaration => {
-                    PrivateContextOrigin::PersistedFact
-                }
-                BindingComponentKind::SyntheticWithDeclaration => {
-                    PrivateContextOrigin::SyntheticSubscription
-                }
-                BindingComponentKind::DeclarationOnly => PrivateContextOrigin::Declaration,
-            }
-        },
-    );
-    ComponentOutputs {
-        user_advertisement: binding_route_advertisement(
-            projection,
-            kind,
-            ThinkingVocabulary::UserVocabulary,
-            diagnostics && vocabulary == ThinkingVocabulary::UserVocabulary,
-        ),
-        intersection_advertisement: binding_route_advertisement(
-            projection,
-            kind,
-            ThinkingVocabulary::Intersection,
-            diagnostics && vocabulary == ThinkingVocabulary::Intersection,
-        ),
-        snapshot: binding_snapshot(projection, kind, diagnostics),
-        context_origin,
-    }
-}
-fn components_for_projection(
-    projection: &BindingCatalogProjection<'_>,
-    vocabulary: ThinkingVocabulary,
-    diagnostics: bool,
-) -> BindingProjectionComponents {
-    let binding = projection.binding;
-    let mut declaration_projection = project_declaration_seed(binding);
-    // The independent fallback retains the actual probe disposition.
-    declaration_projection.observation = projection.observation;
-    declaration_projection.basis = projection.basis;
-    let declaration = (!declaration_projection.selected_models.is_empty()).then(|| {
-        component_outputs(
-            &declaration_projection,
-            BindingComponentKind::DeclarationOnly,
-            vocabulary,
-            diagnostics,
-        )
-    });
-    let probe = (!projection.selected_models.is_empty()
-        && matches!(
-            projection.basis,
-            ProjectionBasis::CurrentProbe | ProjectionBasis::BackoffProbe
-        ))
-    .then(|| {
-        component_outputs(
-            projection,
-            BindingComponentKind::ProbeWithDeclaration,
-            vocabulary,
-            diagnostics,
-        )
-    });
-    let persisted = (!projection.selected_models.is_empty()
-        && projection.basis == ProjectionBasis::PersistedFact)
-        .then(|| {
-            component_outputs(
-                projection,
-                BindingComponentKind::PersistedWithDeclaration,
-                vocabulary,
-                diagnostics,
-            )
-        });
-    let rejected = projection.observation.is_some_and(|record| {
-        matches!(
-            record.observation,
-            ProviderObservation::AccessDenied | ProviderObservation::Blocked
-        )
-    });
-    let known_miss = projection
-        .observation
-        .is_some_and(|record| matches!(record.observation, ProviderObservation::Known(_)));
-    let synthetic = if probe.is_none()
-        && persisted.is_none()
-        && !rejected
-        && !known_miss
-        && matches!(
-            &binding.metadata,
-            SelectedMetadata::Valid {
-                subscription_owner: Some(_),
-                ..
-            }
-        ) {
-        let mut synthetic_projection = project_declaration_seed(binding);
-        synthetic_projection.observation = projection.observation;
-        synthetic_projection.basis = projection.basis;
-        synthetic_projection.selected_models = vec![apply_selected_declaration(
-            declaration_for(binding).expect("valid metadata"),
-            chatgpt_subscription_fallback_limit(),
-        )];
-        Some(component_outputs(
-            &synthetic_projection,
-            BindingComponentKind::SyntheticWithDeclaration,
-            vocabulary,
-            diagnostics,
-        ))
-    } else {
-        None
-    };
-    let mut empty_snapshot = binding_snapshot(
-        projection,
-        BindingComponentKind::DeclarationOnly,
-        diagnostics,
-    );
-    empty_snapshot.numeric_limits.clear();
-    empty_snapshot.capabilities = None;
-    BindingProjectionComponents {
-        binding: binding.clone(),
-        declaration,
-        probe,
-        producer_origin: projection
-            .observation
-            .map(|record| record.producer_origin)
-            .unwrap_or(SourceProducerOrigin::NonFact),
-        persisted,
-        synthetic,
-        owner_evidence: projection
-            .observation
-            .and_then(|record| record.owner_evidence.get().cloned()),
-        empty_snapshot,
-    }
-}
-fn compute_selected_route_limits(
+/// Aggregated route limits keyed by route, the routes whose probes produced a
+/// Known/Unknown observation, and the (route, binding_index) pairs whose
+/// limits came from a synthetic Failed-with-declaration projection.
+type RouteLimitComputation = (
+    HashMap<String, ModelLimitConfig>,
+    HashSet<String>,
+    HashSet<(String, usize)>,
+);
+
+/// The persisted-fact identity for one resolved route binding. The endpoint
+/// host comes from the metadata projection (no credentials are read).
+fn binding_identity(
     config: &ModelWardenConfig,
-    sources: &SelectedDiscoverySources,
-    observations: &GenerationBoundObservations,
-    diagnostics: bool,
-) -> Result<SelectedRouteComputation, ProjectionIdentityError> {
-    let mut result = SelectedRouteComputation {
-        limits: HashMap::new(),
-        snapshots: HashMap::new(),
-        refreshed_routes: HashSet::new(),
-        failed_declarations: HashSet::new(),
-    };
-    for (route, binding) in &sources.bindings {
-        let projection = match project_binding_catalog(binding, observations) {
-            Ok(projection) => projection,
-            Err(ProjectionIdentityError::InvalidMetadata) => BindingCatalogProjection {
-                binding,
-                observation: None,
-                selected_models: Vec::new(),
-                basis: ProjectionBasis::BackoffProbe,
-            },
-            Err(error) => return Err(error),
-        };
-        if projection.observation.is_some_and(|record| {
-            matches!(
-                record.observation,
-                ProviderObservation::Known(_)
-                    | ProviderObservation::Unknown
-                    | ProviderObservation::AccessDenied
-                    | ProviderObservation::Blocked
-            )
-        }) {
-            result.refreshed_routes.insert(route.clone());
-        }
-        let components = Arc::new(components_for_projection(
-            &projection,
-            config.proxy.thinking_vocabulary,
-            diagnostics,
-        ));
-        if projection
-            .observation
-            .is_some_and(|record| matches!(record.observation, ProviderObservation::Failed))
-            && components.declaration.is_some()
-        {
-            result.failed_declarations.insert(route.clone());
-        }
-        if components
-            .probe
-            .as_ref()
-            .or(components.persisted.as_ref())
-            .or(components.synthetic.as_ref())
-            .or(components.declaration.as_ref())
-            .is_some_and(ComponentOutputs::has_advertisement)
-        {
-            result.limits.insert(
-                route.clone(),
-                RouteDiscoveryLimit {
-                    components: components.clone(),
-                },
-            );
-        }
-        result
-            .snapshots
-            .insert(route.clone(), SelectedBindingSnapshot { components });
-    }
-    Ok(result)
+    binding: &RouteBinding,
+) -> Option<mw_core::model_facts::BindingIdentity> {
+    let provider = config
+        .route
+        .get(&binding.route_key)?
+        .get(binding.binding_index)?;
+    let resolved = config.resolve_provider_metadata(provider).ok()?;
+    mw_core::model_facts::BindingIdentity::for_endpoint(
+        &binding.provider_ref,
+        &resolved.endpoint,
+        provider
+            .models_dev_provider
+            .clone()
+            .or(resolved.models_dev_provider)
+            .as_deref(),
+    )
 }
-fn selected_seed(
-    config: &ModelWardenConfig,
-    facts: &[mw_core::model_facts::LoadedFact],
-    diagnostics: bool,
-) -> SelectedRouteComputation {
-    let selected = build_selected_seed_registry(config);
-    let mut result = SelectedRouteComputation {
-        limits: HashMap::new(),
-        snapshots: HashMap::new(),
-        refreshed_routes: HashSet::new(),
-        failed_declarations: HashSet::new(),
-    };
-    for (route, binding) in &selected.bindings {
-        let persisted = facts
-            .iter()
-            .find_map(|fact| project_persisted_fact(binding, fact).ok());
-        let is_fact = persisted.is_some();
-        let projection = persisted.unwrap_or_else(|| project_declaration_seed(binding));
-        let components = Arc::new(components_for_projection(
-            &projection,
-            config.proxy.thinking_vocabulary,
-            diagnostics,
-        ));
-        if components
-            .persisted
-            .as_ref()
-            .or(components.synthetic.as_ref())
-            .or(components.declaration.as_ref())
-            .is_some_and(ComponentOutputs::has_advertisement)
-        {
-            result.limits.insert(
-                route.clone(),
-                RouteDiscoveryLimit {
-                    components: components.clone(),
-                },
-            );
-            if is_fact {
-                result
-                    .snapshots
-                    .insert(route.clone(), SelectedBindingSnapshot { components });
-            }
-        }
-    }
-    result
-}
+
+/// Discovery-store seed built from persisted provider facts (C5). Persisted
+/// limits pass through `binding_limits_from_observation`, so an operator
+/// declaration still wins; bindings without a fact keep the declared
+/// projection exactly as the cold-start seed does. Snapshots are emitted only
+/// for bindings with a fact (probe truth, not a fabricated Known state).
 pub(crate) struct PersistedDiscoverySeed {
-    pub limits: HashMap<String, RouteDiscoveryLimit>,
-    pub snapshots: HashMap<String, SelectedBindingSnapshot>,
+    pub limits: HashMap<String, ModelLimitConfig>,
+    pub snapshots: HashMap<String, Vec<RouteProviderDiscoverySnapshot>>,
 }
+
 pub(crate) fn persisted_discovery_seed(
     config: &ModelWardenConfig,
     facts: &[mw_core::model_facts::LoadedFact],
 ) -> PersistedDiscoverySeed {
-    let result = selected_seed(config, facts, false);
-    PersistedDiscoverySeed {
-        limits: result.limits,
-        snapshots: result.snapshots,
+    let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+    let mut bindings: Vec<RouteBinding> = Vec::new();
+    build_source_registry(config, &mut source_registry, &mut bindings);
+    let by_identity: HashMap<(String, String), &mw_core::model_facts::ModelFact> = facts
+        .iter()
+        .map(|loaded| {
+            (
+                (
+                    loaded.identity.fingerprint(),
+                    loaded.model.trim().to_string(),
+                ),
+                &loaded.fact,
+            )
+        })
+        .collect();
+
+    let mut per_route: HashMap<String, Vec<(u32, ModelLimitConfig)>> = HashMap::new();
+    let mut snapshots: HashMap<String, Vec<RouteProviderDiscoverySnapshot>> = HashMap::new();
+    for binding in &bindings {
+        if binding.source_key.is_none() {
+            continue;
+        }
+        let Some(identity) = binding_identity(config, binding) else {
+            continue;
+        };
+        let model = binding.configured_model.as_deref().unwrap_or("").trim();
+        let fact = (!model.is_empty())
+            .then(|| by_identity.get(&(identity.fingerprint(), model.to_string())))
+            .flatten();
+        let observation = match fact {
+            Some(fact) => ProviderObservation::Known(Box::new(fact.limit())),
+            None => ProviderObservation::Unknown,
+        };
+        let limits = binding_limits_from_observation(binding, Some(&observation));
+        if limits.is_empty() {
+            continue;
+        }
+        for limit in &limits {
+            per_route
+                .entry(binding.route_key.clone())
+                .or_default()
+                .push((binding.priority, limit.clone()));
+        }
+        if let (Some(_), [limit]) = (fact, limits.as_slice()) {
+            let mut numeric_limits = HashMap::new();
+            if limit.context > 0 {
+                numeric_limits.insert("context".into(), limit.context);
+            }
+            if limit.output > 0 {
+                numeric_limits.insert("output".into(), limit.output);
+            }
+            if let Some(input) = limit.input.filter(|input| *input > 0) {
+                numeric_limits.insert("input".into(), input);
+            }
+            snapshots
+                .entry(binding.route_key.clone())
+                .or_default()
+                .push(RouteProviderDiscoverySnapshot {
+                    route_key: binding.route_key.clone(),
+                    binding_index: binding.binding_index,
+                    provider_ref: binding.provider_ref.clone(),
+                    priority: binding.priority,
+                    observation_status: DiscoveryObservationStatus::Known,
+                    numeric_limits,
+                    capabilities: limit.capabilities.as_ref().map(sanitize_capabilities),
+                });
+        }
     }
+
+    let mut limits = HashMap::new();
+    for (route, entries) in per_route {
+        let observations: Vec<(u32, ProviderObservation)> = entries
+            .into_iter()
+            .map(|(priority, limit)| (priority, ProviderObservation::Known(Box::new(limit))))
+            .collect();
+        if let Some(limit) = aggregate_route_limits_with_diagnostics(
+            &route,
+            &observations,
+            config.proxy.thinking_vocabulary,
+            false,
+        ) {
+            limits.insert(route, limit);
+        }
+    }
+    snapshots.retain(|route, rows| {
+        rows.sort_by_key(|row| (row.priority, row.binding_index));
+        limits.contains_key(route)
+    });
+    PersistedDiscoverySeed { limits, snapshots }
 }
+
+/// Declaration-seed projection for `reset_discovery_stores`: compute the
+/// route limits that a discovery run over an all-`Unknown` upstream world
+/// would produce. Pure config derivation — no network I/O, no probe state.
+/// Bindings whose provider config fails to resolve (`source_key: None`) are
+/// skipped, matching the discovery loop's iteration so the seed cannot
+/// advertise anything a real all-Unknown run would not.
 pub(crate) fn seed_limits_from_declarations(
     config: &ModelWardenConfig,
-) -> HashMap<String, RouteDiscoveryLimit> {
+) -> HashMap<String, ModelLimitConfig> {
     seed_limits_from_declarations_with_diagnostics(config, true)
 }
+
 pub(crate) fn seed_limits_from_declarations_with_diagnostics(
     config: &ModelWardenConfig,
-    diagnostics: bool,
-) -> HashMap<String, RouteDiscoveryLimit> {
-    selected_seed(config, &[], diagnostics).limits
+    emit_diagnostics: bool,
+) -> HashMap<String, ModelLimitConfig> {
+    let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+    let mut route_bindings: Vec<RouteBinding> = Vec::new();
+    build_source_registry(config, &mut source_registry, &mut route_bindings);
+    // One synthetic Unknown observation per registered source: every binding
+    // with a resolvable source sees Unknown, the synthesis arm in
+    // `binding_limits_from_observation` produces the declared projection, and
+    // `compute_route_limits` applies the same aggregation/`is_informative`
+    // gates as a real run.
+    let observations: HashMap<DiscoverySourceKey, (ProviderConfig, ProviderObservation)> =
+        source_registry
+            .into_iter()
+            .map(|(key, provider)| (key, (provider, ProviderObservation::Unknown)))
+            .collect();
+    let (limits, _, _) = compute_route_limits_with_diagnostics(
+        config,
+        &route_bindings,
+        &observations,
+        emit_diagnostics,
+    );
+    limits
 }
 
-impl BindingProjectionComponents {
-    fn authorized_output(
-        &self,
-        metadata: &crate::dashboard_catalog::BindingCatalogMetadata<'_>,
-        vocabulary: ThinkingVocabulary,
-    ) -> Option<ComponentOutputs> {
-        let SelectedMetadata::Valid {
-            provider,
-            subscription_owner,
-            declaration,
-            ..
-        } = &self.binding.metadata
-        else {
-            return None;
-        };
-        if let Some(probe) = &self.probe
-            && ((subscription_owner.is_none()
-                && self.producer_origin == SourceProducerOrigin::OrdinaryProviderReport)
-                || self
-                    .owner_evidence
-                    .as_ref()
-                    .is_some_and(|stamp| metadata.authorizes_live_probe(stamp)))
-        {
-            return Some(probe.clone());
+/// Post-probe route-limit computation shared by the discovery loop and the
+/// declaration-seeding path (`reset_discovery_stores`): feeding real probe
+/// observations produces discovery truth; feeding an all-`Unknown` observation
+/// map produces the declared-projection seed. One code path so the two cannot
+/// drift.
+///
+/// Returns the aggregated per-route limits, the routes whose probes produced
+/// at least one Known/Unknown observation (drives `apply_discovery_run`
+/// removal), and the indices of bindings whose limits came from a synthetic
+/// Failed-with-declaration projection (populated by the discovery loop). These
+/// bindings remain in the failover-safe capability intersection while this set
+/// records their degraded provenance for diagnostics.
+fn compute_route_limits<T>(
+    config: &ModelWardenConfig,
+    route_bindings: &[RouteBinding],
+    source_ref: &HashMap<DiscoverySourceKey, (T, ProviderObservation)>,
+) -> RouteLimitComputation {
+    compute_route_limits_with_diagnostics(config, route_bindings, source_ref, true)
+}
+
+fn compute_route_limits_with_diagnostics<T>(
+    config: &ModelWardenConfig,
+    route_bindings: &[RouteBinding],
+    source_ref: &HashMap<DiscoverySourceKey, (T, ProviderObservation)>,
+    emit_diagnostics: bool,
+) -> RouteLimitComputation {
+    let mut limits: HashMap<String, ModelLimitConfig> = HashMap::new();
+    let mut refreshed_routes: HashSet<String> = HashSet::new();
+    let mut failed_synthesized_bindings: HashSet<(String, usize)> = HashSet::new();
+    let mut route_keys: Vec<&String> = config.route.keys().collect();
+    route_keys.sort();
+
+    for route_key in route_keys {
+        let bindings_for_route: Vec<&RouteBinding> = route_bindings
+            .iter()
+            .filter(|binding| binding.route_key == *route_key)
+            .collect();
+        if bindings_for_route.is_empty() {
+            continue;
         }
-        if subscription_owner.is_none()
-            && let Some(persisted) = &self.persisted
-        {
-            return Some(persisted.clone());
-        }
-        if let Some(synthetic) = &self.synthetic
-            && subscription_owner
+        // A rejected source is also a definitive refresh: remove its old
+        // dynamic advertisement instead of preserving it as for an outage.
+        let has_current_observation = bindings_for_route.iter().any(|binding| {
+            binding
+                .source_key
                 .as_ref()
-                .is_some_and(|owner| metadata.allows_synthetic_for(owner))
-        {
-            if let Some(current) = metadata.owner_limit_for(provider) {
-                let projection = BindingCatalogProjection {
-                    binding: &self.binding,
-                    observation: None,
-                    selected_models: vec![apply_selected_declaration(declaration, current.clone())],
-                    basis: ProjectionBasis::DeclarationSeed,
-                };
-                return Some(component_outputs(
-                    &projection,
-                    BindingComponentKind::SyntheticWithDeclaration,
-                    vocabulary,
-                    false,
-                ));
-            }
-            return Some(synthetic.clone());
+                .and_then(|key| source_ref.get(key))
+                .is_some_and(|(_, observation)| !matches!(observation, ProviderObservation::Failed))
+        });
+        if has_current_observation {
+            refreshed_routes.insert(route_key.clone());
         }
-        self.declaration.clone()
-    }
-}
-impl RouteDiscoveryLimit {
-    pub(crate) fn advertisement(
-        &self,
-        metadata: &crate::dashboard_catalog::BindingCatalogMetadata<'_>,
-        vocabulary: ThinkingVocabulary,
-    ) -> Option<ModelLimitConfig> {
-        self.components
-            .authorized_output(metadata, vocabulary)
-            .and_then(|output| output.advertisement(vocabulary))
-    }
-}
-impl SelectedBindingSnapshot {
-    pub(crate) fn authorized(
-        &self,
-        metadata: &crate::dashboard_catalog::BindingCatalogMetadata<'_>,
-    ) -> AuthorizedBindingSnapshot {
-        let output = self
-            .components
-            .authorized_output(metadata, ThinkingVocabulary::Intersection);
-        let row = output
-            .as_ref()
-            .map(|output| output.snapshot.clone())
-            .unwrap_or_else(|| self.components.empty_snapshot.clone());
-        let known = row.observation_status == DiscoveryObservationStatus::Known;
-        let context = known
-            .then(|| {
-                output
-                    .as_ref()
-                    .and_then(|output| output.context_origin)
-                    .and_then(|origin| {
-                        row.numeric_limits
-                            .get("context")
-                            .copied()
-                            .map(|value| (value, origin))
-                    })
-            })
-            .flatten();
-        let output = known
-            .then(|| row.numeric_limits.get("output").copied())
-            .flatten();
-        AuthorizedBindingSnapshot {
-            row,
-            context,
-            output,
-        }
-    }
-}
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn diagnostic_snapshot_rows(
-    config: &ModelWardenConfig,
-    selected: &HashMap<String, SelectedBindingSnapshot>,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-) -> Vec<RouteProviderDiscoverySnapshot> {
-    let empty = HashMap::new();
-    let mut rows = Vec::new();
-    for (route, snapshot) in selected {
-        let Some(raw) = config
-            .route
-            .get(route)
-            .and_then(|bindings| bindings.first())
-        else {
-            continue;
-        };
-        let Ok(provider) = config.resolve_provider_metadata(raw) else {
-            rows.push(snapshot.components.empty_snapshot.clone());
-            continue;
-        };
-        let metadata = catalogs.binding_metadata(&config.provider_security, &provider, &empty);
-        rows.push(snapshot.authorized(&metadata).row);
-    }
-    rows.sort_by(|left, right| left.route_key.cmp(&right.route_key));
-    rows
-}
-
-#[cfg(test)]
-pub(crate) fn selected_fixture_pass(
-    config: &ModelWardenConfig,
-    credentials: Arc<PreparedProviderCredentials>,
-    by_selected_route: HashMap<String, ProviderObservation>,
-) -> Result<CredentialedDiscoveryRun, ProjectionIdentityError> {
-    let selected = build_selected_source_registry(config, credentials);
-    let mut by_source: HashMap<DiscoverySourceKey, SourceObservationRecord> = HashMap::new();
-    for (route, observation) in by_selected_route {
-        let binding = selected
-            .bindings
-            .get(&route)
-            .ok_or(ProjectionIdentityError::FixtureRouteMismatch)?;
-        let SelectedMetadata::Valid {
-            source_key: Some(key),
-            provider,
-            subscription_owner,
-            ..
-        } = &binding.metadata
-        else {
-            return Err(ProjectionIdentityError::InvalidMetadata);
-        };
-        if subscription_owner.is_some() || provider.auth.is_some() {
-            return Err(ProjectionIdentityError::FixtureOAuthAuthority);
-        }
-        if by_source
-            .get(key)
-            .is_some_and(|existing| existing.observation != observation)
-        {
-            return Err(ProjectionIdentityError::FixtureSourceConflict);
-        }
-        by_source.insert(
-            key.clone(),
-            SourceObservationRecord {
+        let mut known_bindings: Vec<(&RouteBinding, ModelLimitConfig)> = Vec::new();
+        let mut wildcard_entries: Vec<(u32, ModelLimitConfig)> = Vec::new();
+        // Failed-with-declaration projections remain separately tracked for
+        // diagnostics, but their operator contract participates in the
+        // failover-safe intersection. A route must never promise a capability
+        // that a declared fallback explicitly lacks.
+        let mut failed_synth_bindings: Vec<(&RouteBinding, ModelLimitConfig)> = Vec::new();
+        let mut failed_synth_wildcard: Vec<(u32, ModelLimitConfig)> = Vec::new();
+        // Authentication-rejected or policy-blocked bindings are ineligible
+        // while another binding can serve the route, so their declarations do
+        // not participate in the normal intersection. Keep an explicit
+        // declaration only as a last-resort catalog seed when the route has no
+        // eligible informative binding; this preserves configured catalog
+        // shape without retaining stale discovered capabilities.
+        let mut rejected_synth_bindings: Vec<(&RouteBinding, ModelLimitConfig)> = Vec::new();
+        let mut rejected_synth_wildcard: Vec<(u32, ModelLimitConfig)> = Vec::new();
+        // A resolvable binding with neither discovery nor a declaration still
+        // participates as an unknown capability/reasoning veto. The empty
+        // limit carries no positive numeric claim.
+        let mut unreported_bindings: Vec<(u32, ModelLimitConfig)> = Vec::new();
+        for binding in &bindings_for_route {
+            let Some(key) = &binding.source_key else {
+                // A binding that cannot resolve to a discovery source is not
+                // an eligible participant for a positive declaration.
+                unreported_bindings.push((binding.priority, ModelLimitConfig::default()));
+                continue;
+            };
+            let Some((_, observation)) = source_ref.get(key) else {
+                // No usable discovery observation is still a participant. An
+                // explicit per-binding contract can speak for it; otherwise
+                // its empty projection remains an unknown veto.
+                let unknown = ProviderObservation::Unknown;
+                let projected = binding_limits_from_observation(binding, Some(&unknown));
+                if projected.is_empty() {
+                    unreported_bindings.push((binding.priority, ModelLimitConfig::default()));
+                } else {
+                    for limit in projected {
+                        if route_key.contains('*') {
+                            wildcard_entries.push((binding.priority, limit));
+                        } else {
+                            known_bindings.push((binding, limit));
+                        }
+                    }
+                }
+                continue;
+            };
+            let rejected = matches!(
                 observation,
-                origin: SourceObservationOrigin::CurrentProbe,
-                producer_origin: SourceProducerOrigin::OrdinaryProviderReport,
-                owner_evidence: Arc::new(std::sync::OnceLock::new()),
-            },
-        );
-    }
-    let observations = bind_selected_observations(&selected, by_source, HashMap::new())?;
-    let computed = compute_selected_route_limits(config, &selected, &observations, false)?;
-    let generation = observations.generation.clone();
-    let run = DiscoveryRun {
-        limits: computed.limits,
-        snapshots: computed.snapshots,
-        refreshed_routes: computed.refreshed_routes,
-        fingerprint: selected.fingerprint.clone(),
-    };
-    Ok(CredentialedDiscoveryRun {
-        run,
-        generation,
-        selected,
-        observations,
-        pending_owner_probes: HashMap::new(),
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn selected_fixture_run(
-    config: &ModelWardenConfig,
-    credentials: Arc<PreparedProviderCredentials>,
-    by_selected_route: HashMap<String, ProviderObservation>,
-) -> Result<DiscoveryRun, ProjectionIdentityError> {
-    selected_fixture_pass(config, credentials, by_selected_route).map(|pass| pass.run)
-}
-
-fn normalize_single_advertisement(
-    limit: &ModelLimitConfig,
-    vocabulary: ThinkingVocabulary,
-) -> ModelLimitConfig {
-    let context = limit.context;
-    let mut normalized = ModelLimitConfig {
-        context,
-        output: if context > 0 { limit.output } else { 0 },
-        input: limit.input,
-        reasoning: limit.reasoning,
-        options: None,
-        variants: None,
-        name: limit.name.clone(),
-        description: limit.description.clone(),
-        capabilities: None,
-    };
-    if limit.reasoning == Some(true) {
-        let mut levels = model_reasoning_levels(limit).unwrap_or_default();
-        if vocabulary.presents_user_vocabulary() && !levels.is_empty() {
-            levels = ThinkingLevel::ALL.into_iter().collect();
+                ProviderObservation::AccessDenied | ProviderObservation::Blocked
+            );
+            if rejected {
+                for limit in binding_limits_from_observation(binding, Some(observation)) {
+                    if route_key.contains('*') {
+                        rejected_synth_wildcard.push((binding.priority, limit));
+                    } else {
+                        rejected_synth_bindings.push((binding, limit));
+                    }
+                }
+                continue;
+            }
+            let failed_synth = matches!(observation, ProviderObservation::Failed)
+                && (binding.declared_capabilities.is_some()
+                    || binding.declared_context_window.is_some()
+                    || binding.thinking_profile.is_some());
+            // Single pass (blind-review M-2): one helper invocation per
+            // binding, dispatched to the collector the route shape needs.
+            let projected = binding_limits_from_observation(binding, Some(observation));
+            if projected.is_empty() {
+                unreported_bindings.push((binding.priority, ModelLimitConfig::default()));
+            }
+            for limit in projected {
+                if failed_synth {
+                    if route_key.contains('*') {
+                        failed_synth_wildcard.push((binding.priority, limit));
+                    } else {
+                        failed_synth_bindings.push((binding, limit));
+                    }
+                    failed_synthesized_bindings.insert((route_key.clone(), binding.binding_index));
+                } else if route_key.contains('*') {
+                    wildcard_entries.push((binding.priority, limit));
+                } else {
+                    known_bindings.push((binding, limit));
+                }
+            }
         }
-        set_normalized_efforts(&mut normalized, &[limit], &levels);
+        if route_key.contains('*') {
+            let mut observations_for_route: Vec<(u32, ProviderObservation)> = wildcard_entries
+                .into_iter()
+                .chain(failed_synth_wildcard.iter().cloned())
+                .chain(unreported_bindings.iter().cloned())
+                .map(|(prio, limit)| (prio, ProviderObservation::Known(Box::new(limit))))
+                .collect();
+            if let Some(aggregated) = aggregate_route_limits_with_diagnostics(
+                route_key,
+                &observations_for_route,
+                config.proxy.thinking_vocabulary,
+                emit_diagnostics,
+            ) && is_informative(&aggregated)
+            {
+                limits.insert(route_key.to_string(), aggregated);
+            } else {
+                // Nothing probe-informative: explicit declarations from
+                // failed or rejected bindings fill the void without joining
+                // a healthy binding's capability intersection.
+                observations_for_route = failed_synth_wildcard
+                    .iter()
+                    .cloned()
+                    .chain(rejected_synth_wildcard.iter().cloned())
+                    .chain(unreported_bindings.iter().cloned())
+                    .map(|(prio, limit)| (prio, ProviderObservation::Known(Box::new(limit))))
+                    .collect();
+                if let Some(aggregated) = aggregate_route_limits_with_diagnostics(
+                    route_key,
+                    &observations_for_route,
+                    config.proxy.thinking_vocabulary,
+                    emit_diagnostics,
+                ) && is_informative(&aggregated)
+                {
+                    if emit_diagnostics {
+                        tracing::warn!(
+                            route = %route_key,
+                            "advertisement synthesized from unavailable discovery probes with operator declarations"
+                        );
+                    }
+                    limits.insert(route_key.to_string(), aggregated);
+                }
+            }
+        } else {
+            let mut observations_for_route: Vec<(u32, ProviderObservation)> =
+                known_bindings
+                    .iter()
+                    .map(|(b, l)| (b.priority, ProviderObservation::Known(Box::new(l.clone()))))
+                    .chain(failed_synth_bindings.iter().map(|(b, l)| {
+                        (b.priority, ProviderObservation::Known(Box::new(l.clone())))
+                    }))
+                    .chain(unreported_bindings.iter().map(|(priority, limit)| {
+                        (
+                            *priority,
+                            ProviderObservation::Known(Box::new(limit.clone())),
+                        )
+                    }))
+                    .collect();
+            if let Some(aggregated) = aggregate_route_limits_with_diagnostics(
+                route_key,
+                &observations_for_route,
+                config.proxy.thinking_vocabulary,
+                emit_diagnostics,
+            ) && is_informative(&aggregated)
+            {
+                limits.insert(route_key.clone(), aggregated);
+            } else {
+                observations_for_route = failed_synth_bindings
+                    .iter()
+                    .map(|(b, l)| (b.priority, ProviderObservation::Known(Box::new(l.clone()))))
+                    .chain(rejected_synth_bindings.iter().map(|(b, l)| {
+                        (b.priority, ProviderObservation::Known(Box::new(l.clone())))
+                    }))
+                    .chain(unreported_bindings.iter().map(|(priority, limit)| {
+                        (
+                            *priority,
+                            ProviderObservation::Known(Box::new(limit.clone())),
+                        )
+                    }))
+                    .collect();
+                if let Some(aggregated) = aggregate_route_limits_with_diagnostics(
+                    route_key,
+                    &observations_for_route,
+                    config.proxy.thinking_vocabulary,
+                    emit_diagnostics,
+                ) && is_informative(&aggregated)
+                {
+                    if emit_diagnostics {
+                        tracing::warn!(
+                            route = %route_key,
+                            "advertisement synthesized from unavailable discovery probes with operator declarations"
+                        );
+                    }
+                    limits.insert(route_key.clone(), aggregated);
+                }
+            }
+        }
     }
-    normalize_model_capabilities("", &[limit], &mut normalized, false);
-    normalized
+
+    (limits, refreshed_routes, failed_synthesized_bindings)
 }
 
-fn set_normalized_efforts(
-    limit: &mut ModelLimitConfig,
-    models: &[&ModelLimitConfig],
-    levels: &std::collections::BTreeSet<ThinkingLevel>,
-) {
-    if levels.is_empty() {
-        return;
-    }
-    let default = models
-        .iter()
-        .filter_map(|model| {
-            model
-                .options
-                .as_ref()
-                .and_then(|options| {
-                    options
-                        .get("reasoningEffort")
-                        .or_else(|| options.get("reasoning_effort"))
-                })
-                .and_then(Value::as_str)
-                .and_then(ThinkingLevel::parse)
-                .filter(|level| levels.contains(level))
-        })
-        .next()
-        .or_else(|| {
-            levels
-                .contains(&ThinkingLevel::Medium)
-                .then_some(ThinkingLevel::Medium)
-        })
-        .or_else(|| levels.iter().next().copied());
-    limit.variants = Some(canonical_reasoning_variants_for(levels));
-    limit.options = default
-        .map(|level| json!({"reasoningEffort":level.as_str(),"reasoning_effort":level.as_str()}));
+pub(crate) fn aggregate_route_limits(
+    route_key: &str,
+    observations: &[(u32, ProviderObservation)],
+) -> Option<ModelLimitConfig> {
+    aggregate_route_limits_with_vocabulary(route_key, observations, ThinkingVocabulary::default())
 }
 
-/// This vector contains selected models from exactly ONE sealed binding.
-/// The signature accepts no provider list, priorities or unkeyed observations.
-fn reduce_selected_catalog_models(
-    projection: &BindingCatalogProjection<'_>,
+pub(crate) fn aggregate_route_limits_with_vocabulary(
+    route_key: &str,
+    observations: &[(u32, ProviderObservation)],
+    vocabulary: ThinkingVocabulary,
+) -> Option<ModelLimitConfig> {
+    aggregate_route_limits_with_diagnostics(route_key, observations, vocabulary, true)
+}
+
+pub(crate) fn aggregate_route_limits_with_diagnostics(
+    route_key: &str,
+    observations: &[(u32, ProviderObservation)],
     vocabulary: ThinkingVocabulary,
     emit_diagnostics: bool,
 ) -> Option<ModelLimitConfig> {
-    let models = projection.selected_models.iter().collect::<Vec<_>>();
-    if models.is_empty() {
+    // Filter to Known observations only
+    let known: Vec<(u32, &ModelLimitConfig)> = observations
+        .iter()
+        .filter_map(|(prio, obs)| match obs {
+            ProviderObservation::Known(limit) => Some((*prio, limit.as_ref())),
+            _ => None,
+        })
+        .collect();
+
+    if known.is_empty() {
         return None;
     }
-    let context = models
+
+    // context = minimum positive known context (regardless of priority)
+    let context = known
         .iter()
-        .map(|model| model.context)
-        .filter(|value| *value > 0)
+        .map(|(_, limit)| limit.context)
+        .filter(|&c| c > 0)
         .min()
         .unwrap_or(0);
-    let positive = models
+
+    // output = minimum positive output ONLY if every Known with positive context
+    // also has positive output; otherwise zero
+    let known_with_positive_context: Vec<&ModelLimitConfig> = known
         .iter()
-        .copied()
-        .filter(|model| model.context > 0)
-        .collect::<Vec<_>>();
-    let output = if !positive.is_empty() && positive.iter().all(|model| model.output > 0) {
-        positive.iter().map(|model| model.output).min().unwrap_or(0)
+        .filter(|(_, limit)| limit.context > 0)
+        .map(|(_, limit)| *limit)
+        .collect();
+
+    let output = if known_with_positive_context.is_empty() {
+        0
+    } else if known_with_positive_context.iter().all(|l| l.output > 0) {
+        known_with_positive_context
+            .iter()
+            .map(|l| l.output)
+            .min()
+            .unwrap_or(0)
     } else {
         0
     };
-    let all_thinking = models.iter().all(|model| model.reasoning == Some(true));
+
+    // metadata from lowest-priority-number Known that supplies each field
+    let mut sorted_by_priority = known.clone();
+    sorted_by_priority.sort_by_key(|(prio, _)| *prio);
+
     let mut merged = ModelLimitConfig {
         context,
         output,
-        input: models.iter().find_map(|model| model.input),
-        reasoning: if all_thinking {
-            Some(true)
-        } else if models.iter().any(|model| model.reasoning == Some(false)) {
-            Some(false)
-        } else {
-            None
-        },
+        input: None,
+        reasoning: None,
         options: None,
         variants: None,
-        name: models.iter().find_map(|model| model.name.clone()),
-        description: models.iter().find_map(|model| model.description.clone()),
+        name: None,
+        description: None,
         capabilities: None,
     };
-    if all_thinking {
-        let levels = selected_model_reasoning_levels(&models, vocabulary);
-        set_normalized_efforts(&mut merged, &models, &levels);
+
+    // Exception to the capability union: a route-level picker promise must
+    // survive failover for reasoning, which belongs to the thinking contract.
+    // Advertise it only when every known binding supports it. Which levels are
+    // offered depends on `proxy.thinking_vocabulary`: the user vocabulary (the
+    // six canonical levels, S8) or only the levels every binding supports.
+    // Per-binding profiles map each selected level to that provider's exact
+    // wire vocabulary at forward time either way.
+    let all_thinking = known.iter().all(|(_, limit)| limit.reasoning == Some(true));
+    let all_explicitly_false = known
+        .iter()
+        .all(|(_, limit)| limit.reasoning == Some(false));
+    let any_explicitly_false = known
+        .iter()
+        .any(|(_, limit)| limit.reasoning == Some(false));
+
+    for (_, limit) in &sorted_by_priority {
+        if limit.name.is_some() && merged.name.is_none() {
+            merged.name = limit.name.clone();
+        }
+        if limit.description.is_some() && merged.description.is_none() {
+            merged.description = limit.description.clone();
+        }
+        if limit.capabilities.is_some() && merged.capabilities.is_none() {
+            merged.capabilities = limit.capabilities.clone();
+        }
+        if limit.input.is_some() && merged.input.is_none() {
+            merged.input = limit.input;
+        }
     }
-    normalize_model_capabilities(
-        &projection.binding.route_key,
-        &models,
-        &mut merged,
-        emit_diagnostics,
-    );
+
+    if all_thinking {
+        merged.reasoning = Some(true);
+        let common = route_reasoning_levels(&known, vocabulary);
+        if !common.is_empty() {
+            let default = sorted_by_priority
+                .iter()
+                .filter_map(|(_, limit)| {
+                    limit
+                        .options
+                        .as_ref()
+                        .and_then(|options| {
+                            options
+                                .get("reasoningEffort")
+                                .or_else(|| options.get("reasoning_effort"))
+                        })
+                        .and_then(Value::as_str)
+                        .and_then(ThinkingLevel::parse)
+                        .filter(|level| common.contains(level))
+                })
+                .next()
+                .or_else(|| {
+                    common
+                        .contains(&ThinkingLevel::Medium)
+                        .then_some(ThinkingLevel::Medium)
+                })
+                .or_else(|| common.iter().next().copied());
+            merged.variants = Some(canonical_reasoning_variants_for(&common));
+            if let Some(default) = default {
+                merged.options = Some(serde_json::json!({
+                    "reasoningEffort": default.as_str(),
+                    "reasoning_effort": default.as_str()
+                }));
+            }
+        }
+    } else if all_explicitly_false {
+        merged.reasoning = Some(false);
+    } else if any_explicitly_false {
+        // At least one eligible failover binding explicitly cannot honor a
+        // reasoning request. `false` is the safe composite advertisement.
+        merged.reasoning = Some(false);
+    }
+
+    // Capabilities aggregate across every Known participant. A capability
+    // any binding supports is advertised, because request-time routing sends
+    // the request only to bindings that did not explicitly report it absent
+    // (see `request_analysis::filter_bindings_for_request`). Reasoning is the
+    // exception: it keeps its every-binding contract in
+    // route-level reasoning block above and in the boolean loop below.
+    union_capabilities(route_key, &known, &mut merged, emit_diagnostics);
+
     Some(merged)
 }
 
+/// Canonical uniform reasoning variant advertisement: exactly the six
+/// canonical API levels with canonical wire names. Per-model wire mapping happens
+/// at request time via thinking profiles.
 pub(crate) fn canonical_reasoning_variants() -> serde_json::Value {
     canonical_reasoning_variants_for(&mw_core::thinking::ThinkingLevel::ALL.into_iter().collect())
 }
@@ -2748,24 +2115,31 @@ fn canonical_reasoning_variants_for(
     serde_json::Value::Object(variants)
 }
 
-fn model_reasoning_levels(
+/// The levels one binding's own contract reports, as a route participant sees
+/// it. `None` = the binding supports reasoning but names no levels (C3: it then
+/// offers only `default` on its own).
+fn binding_reasoning_levels(
     limit: &ModelLimitConfig,
 ) -> Option<std::collections::BTreeSet<ThinkingLevel>> {
     let variants = limit.variants.as_ref().and_then(Value::as_object)?;
     let levels = variants
         .keys()
+        // `ultra` is catalog-only orchestration metadata and must never
+        // become a provider/API reasoning level.
         .filter(|name| !name.eq_ignore_ascii_case("ultra"))
         .filter_map(|name| ThinkingLevel::parse(name))
         .collect::<std::collections::BTreeSet<_>>();
     (!levels.is_empty()).then_some(levels)
 }
 
-fn common_model_reasoning_levels(
-    models: &[&ModelLimitConfig],
+/// Levels every participant supports (the pre-2026-10-20 route contract): a
+/// single binding that names no levels leaves nothing in common.
+fn common_reasoning_levels(
+    known: &[(u32, &ModelLimitConfig)],
 ) -> std::collections::BTreeSet<ThinkingLevel> {
     let mut common: Option<std::collections::BTreeSet<ThinkingLevel>> = None;
-    for limit in models {
-        let Some(levels) = model_reasoning_levels(limit) else {
+    for (_, limit) in known {
+        let Some(levels) = binding_reasoning_levels(limit) else {
             return std::collections::BTreeSet::new();
         };
         common = Some(match common {
@@ -2776,16 +2150,23 @@ fn common_model_reasoning_levels(
     common.unwrap_or_default()
 }
 
-fn selected_model_reasoning_levels(
-    models: &[&ModelLimitConfig],
+/// The levels a route advertises from its participants' contracts.
+///
+/// `user_vocabulary` (owner decision 2026-10-20, S8): the six canonical levels,
+/// because each binding rounds the chosen level to its own at forward time —
+/// unless no participant names a level, in which case there is nothing to
+/// present and the route offers the single `default` choice (C3).
+/// `intersection`: only the levels every participant supports.
+fn route_reasoning_levels(
+    known: &[(u32, &ModelLimitConfig)],
     vocabulary: ThinkingVocabulary,
 ) -> std::collections::BTreeSet<ThinkingLevel> {
     if !vocabulary.presents_user_vocabulary() {
-        return common_model_reasoning_levels(models);
+        return common_reasoning_levels(known);
     }
-    if models
+    if known
         .iter()
-        .any(|limit| model_reasoning_levels(limit).is_some())
+        .any(|(_, limit)| binding_reasoning_levels(limit).is_some())
     {
         ThinkingLevel::ALL.into_iter().collect()
     } else {
@@ -2793,7 +2174,12 @@ fn selected_model_reasoning_levels(
     }
 }
 
+/// Modality boolean fields that participate in the union.
 const MODALITY_FIELDS: &[&str] = &["text", "audio", "image", "video", "pdf"];
+/// Boolean features a composite route advertises when ANY participating
+/// binding supports them. Request-time routing skips bindings that explicitly
+/// report a needed capability absent, so a later failover binding cannot be
+/// sent a request it cannot serve. `reasoning` is the exception below.
 const CAPABILITY_BOOLEAN_FIELDS: &[&str] = &[
     "temperature",
     "reasoning",
@@ -2804,6 +2190,11 @@ const CAPABILITY_BOOLEAN_FIELDS: &[&str] = &[
     "web_search",
     "search",
 ];
+/// Booleans a route advertises when any binding supports them. Request time
+/// either skips bindings that explicitly lack the capability (tools,
+/// attachments) or drops the parameter for that binding (temperature,
+/// parallel_tool_calls, verbosity), so a route may promise it when one
+/// binding can take it.
 const UNION_BOOLEAN_FIELDS: &[&str] = &[
     "toolcall",
     "attachment",
@@ -2821,21 +2212,37 @@ const CODEX_BOOLEAN_FIELDS: &[&str] = &[
 ];
 const CODEX_STRING_FIELDS: &[&str] = &["web_search_tool_type"];
 
-fn normalize_model_capabilities(
+/// Aggregate `input`/`output` modality fields and capability booleans with
+/// three-valued union across every Known provider. Any explicit true
+/// advertises true; explicit false on every reporting participant advertises
+/// false; missing/non-boolean values stay unknown and are omitted.
+///
+/// Reasoning is deliberately NOT unioned: the thinking contract belongs to one
+/// model picker, and a non-reasoning failover binding vetoes the route (see
+/// route-level reasoning block above and the `reasoning` arm below).
+fn union_capabilities(
     route_key: &str,
-    models: &[&ModelLimitConfig],
+    known: &[(u32, &ModelLimitConfig)],
     merged: &mut ModelLimitConfig,
     emit_diagnostics: bool,
 ) {
-    if !models.iter().any(|limit| limit.capabilities.is_some()) {
+    if !known.iter().any(|(_, limit)| limit.capabilities.is_some()) {
+        // No provider reported capabilities: leave merged.capabilities as
+        // None so downstream uses its conservative defaults.
         return;
     }
     let empty_capabilities = serde_json::Value::Object(serde_json::Map::new());
-    let participants: Vec<&serde_json::Value> = models
+    let participants: Vec<(u32, &serde_json::Value)> = known
         .iter()
-        .map(|limit| limit.capabilities.as_ref().unwrap_or(&empty_capabilities))
+        .map(|(prio, limit)| {
+            (
+                *prio,
+                limit.capabilities.as_ref().unwrap_or(&empty_capabilities),
+            )
+        })
         .collect();
 
+    // Build the union result for `input` and `output` modality sets.
     let mut input_obj = serde_json::Map::new();
     let mut output_obj = serde_json::Map::new();
 
@@ -2843,8 +2250,8 @@ fn normalize_model_capabilities(
         let input_result = union_modality_field(&participants, "input", field);
         let output_result = union_modality_field(&participants, "output", field);
         if emit_diagnostics {
-            log_unknown_model_support(route_key, "input", field, input_result);
-            log_unknown_model_support(route_key, "output", field, output_result);
+            log_unknown_union(route_key, "input", field, input_result);
+            log_unknown_union(route_key, "output", field, output_result);
         }
         if let Some(supported) = input_result {
             input_obj.insert(field.to_string(), serde_json::json!(supported));
@@ -2863,15 +2270,21 @@ fn normalize_model_capabilities(
     }
 
     for field in CAPABILITY_BOOLEAN_FIELDS {
+        // Union where request time handles a binding that lacks the
+        // capability: tools and attachments skip the binding; temperature,
+        // parallel_tool_calls and verbosity drop that parameter for the
+        // binding. Reasoning is reviewer's thinking contract (every binding must
+        // reason or the route must not promise it), and web search has no
+        // single request parameter to drop, so both stay AND.
         let supported = if !UNION_BOOLEAN_FIELDS.contains(field) {
             if participants
                 .iter()
-                .any(|caps| caps.get(*field).is_some_and(Value::is_boolean))
+                .any(|(_, caps)| caps.get(*field).is_some_and(Value::is_boolean))
             {
                 Some(
                     participants
                         .iter()
-                        .all(|caps| caps.get(*field).and_then(Value::as_bool) == Some(true)),
+                        .all(|(_, caps)| caps.get(*field).and_then(Value::as_bool) == Some(true)),
                 )
             } else {
                 None
@@ -2880,24 +2293,28 @@ fn normalize_model_capabilities(
             union_boolean_field(&participants, field)
         };
         if emit_diagnostics {
-            log_unknown_model_support(route_key, "capability", field, supported);
+            log_unknown_union(route_key, "capability", field, supported);
         }
         if let Some(supported) = supported {
             merged_caps.insert((*field).to_string(), Value::Bool(supported));
         }
     }
 
+    // Codex booleans stay AND: these client-level features have no
+    // request-time capability skip, so a route must not promise one that a
+    // failover binding rejects. (Tools/documents are covered by step 2;
+    // image routing has its own capable-tier partition.)
     if participants
         .iter()
-        .any(|caps| caps.get("codex").is_some_and(Value::is_object))
+        .any(|(_, caps)| caps.get("codex").is_some_and(Value::is_object))
     {
         let mut codex = serde_json::Map::new();
         for field in CODEX_BOOLEAN_FIELDS {
-            if participants.iter().any(|caps| {
+            if participants.iter().any(|(_, caps)| {
                 caps.pointer(&format!("/codex/{field}"))
                     .is_some_and(Value::is_boolean)
             }) {
-                let supported = participants.iter().all(|caps| {
+                let supported = participants.iter().all(|(_, caps)| {
                     caps.pointer(&format!("/codex/{field}"))
                         .and_then(Value::as_bool)
                         == Some(true)
@@ -2905,9 +2322,12 @@ fn normalize_model_capabilities(
                 codex.insert((*field).to_string(), Value::Bool(supported));
             }
         }
+        // The extended client window is the route-wide safe promise: only a
+        // window every participant reports can be honored after failover, and
+        // the smallest such window is the one that never exceeds a binding.
         let max_windows = participants
             .iter()
-            .map(|caps| {
+            .map(|(_, caps)| {
                 caps.pointer("/codex/max_context_window")
                     .and_then(Value::as_u64)
                     .filter(|window| *window > 0)
@@ -2919,7 +2339,7 @@ fn normalize_model_capabilities(
         for field in CODEX_STRING_FIELDS {
             let values = participants
                 .iter()
-                .map(|caps| {
+                .map(|(_, caps)| {
                     caps.pointer(&format!("/codex/{field}"))
                         .and_then(Value::as_str)
                         .filter(|value| !value.trim().is_empty())
@@ -2935,7 +2355,12 @@ fn normalize_model_capabilities(
         merged_caps.insert("codex".into(), Value::Object(codex));
     }
 
-    for caps in &participants {
+    // Preserve sanitized extension keys that are not capability booleans and
+    // not part of the Codex subobject. Known boolean promises above never use
+    // first-wins semantics.
+    let mut sorted_participants = participants.iter().collect::<Vec<_>>();
+    sorted_participants.sort_by_key(|(prio, _)| *prio);
+    for (_, caps) in &sorted_participants {
         if let Some(obj) = caps.as_object() {
             for (key, value) in obj {
                 if key == "input"
@@ -2955,34 +2380,40 @@ fn normalize_model_capabilities(
     merged.capabilities = Some(serde_json::Value::Object(merged_caps));
 }
 
-fn log_unknown_model_support(route: &str, direction: &str, field: &str, result: Option<bool>) {
+/// Report an omitted route capability when its absence is ambiguous evidence
+/// (no support reported, but not every binding said false either).
+fn log_unknown_union(route: &str, direction: &str, field: &str, result: Option<bool>) {
     if result.is_none() {
         tracing::debug!(
             route = %route,
             direction = %direction,
             capability = %field,
-            "capability support is unknown across the selected catalog models; omitted from the advertisement"
+            "capability support is unknown across the route's bindings; omitted from the advertisement"
         );
     }
 }
 
+/// The three-valued union of one modality field across every Known binding:
+/// any true advertises true; all reporting false advertises false; an unknown
+/// participant without any true keeps the route's support unknown (omitted).
 fn union_modality_field(
-    participants: &[&serde_json::Value],
+    participants: &[(u32, &serde_json::Value)],
     direction: &str,
     field: &str,
 ) -> Option<bool> {
-    union_values(participants.iter().map(|caps| {
+    union_values(participants.iter().map(|(_, caps)| {
         caps.get(direction)
             .and_then(|values| values.get(field))
             .and_then(Value::as_bool)
     }))
 }
 
-fn union_boolean_field(participants: &[&serde_json::Value], field: &str) -> Option<bool> {
+/// The three-valued union of one top-level capability boolean.
+fn union_boolean_field(participants: &[(u32, &serde_json::Value)], field: &str) -> Option<bool> {
     union_values(
         participants
             .iter()
-            .map(|caps| caps.get(field).and_then(Value::as_bool)),
+            .map(|(_, caps)| caps.get(field).and_then(Value::as_bool)),
     )
 }
 
@@ -3006,15 +2437,15 @@ fn union_values(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     }
 }
 
-fn apply_selected_declaration(
-    declaration: &BindingDeclaration,
+fn apply_binding_declared_capabilities(
+    binding: &RouteBinding,
     mut limit: ModelLimitConfig,
 ) -> ModelLimitConfig {
     // A catalog-filled declaration is a PLACEHOLDER, not an operator
     // declaration (C8): a provider report that arrived later replaces it.
     // An operator's own value always wins, and the marker is cleared the
     // moment the operator authors the field.
-    if declaration.from_catalog {
+    if binding.declared_from_catalog {
         return limit;
     }
     // Advertisement-fidelity merge semantics:
@@ -3029,13 +2460,13 @@ fn apply_selected_declaration(
     //   when absent. An explicit discovered/declared `attachment: false`
     //   always wins over absence (operator authority); never fabricated
     //   false from nothing.
-    let declared_image = declaration
-        .capabilities
+    let declared_image = binding
+        .declared_capabilities
         .as_ref()
         .and_then(|declared| declared.pointer("/input/image"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if let Some(declared) = declaration.capabilities.clone() {
+    if let Some(declared) = binding.declared_capabilities.clone() {
         match limit.capabilities.take() {
             Some(Value::Object(mut existing)) => {
                 if let Some(declared_obj) = declared.as_object() {
@@ -3069,10 +2500,10 @@ fn apply_selected_declaration(
             }
         }
     }
-    if let Some(context_window) = declaration.context_window {
+    if let Some(context_window) = binding.declared_context_window {
         limit.context = context_window;
     }
-    apply_selected_thinking(declaration, &mut limit);
+    apply_binding_thinking_profile(binding, &mut limit);
     limit
 }
 
@@ -3080,9 +2511,9 @@ fn apply_selected_declaration(
 /// is scoped to this route binding, so it can replace stale reasoning metadata
 /// without treating a shared model slug or learned cross-provider profile as
 /// evidence.
-fn apply_selected_thinking(declaration: &BindingDeclaration, limit: &mut ModelLimitConfig) {
-    let declared_reasoning = declaration
-        .capabilities
+fn apply_binding_thinking_profile(binding: &RouteBinding, limit: &mut ModelLimitConfig) {
+    let declared_reasoning = binding
+        .declared_capabilities
         .as_ref()
         .and_then(|capabilities| capabilities.get("reasoning"))
         .and_then(Value::as_bool);
@@ -3095,7 +2526,7 @@ fn apply_selected_thinking(declaration: &BindingDeclaration, limit: &mut ModelLi
         return;
     }
 
-    let Some(profile) = &declaration.thinking else {
+    let Some(profile) = &binding.thinking_profile else {
         if declared_reasoning == Some(true) {
             // The boolean declaration establishes reasoning capability, but
             // supplies no exact effort set. Do not retain potentially stale
@@ -3159,7 +2590,159 @@ fn catalog_entry_for_model(
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-// Empty metadata must not shadow a later independent catalog fallback.
+/// Loop-canonical selection + Unknown/Failed-arm synthesis (advertisement
+/// fidelity): single source of truth shared by `discover_model_limits`
+/// (both insert arms) and `snapshot_for_binding` so dashboard truth cannot
+/// drift from `/v1/models` truth.
+///
+/// Selection (P1): numeric Known → raw applied; variants → exact lookup for
+/// non-wildcard+configured_model, glob-match-all for wildcard routes
+/// (configured_model ignored — pre-existing carve-out), match-all for
+/// non-wildcard without configured_model.
+///
+/// Synthesis: a missing, `Unknown`, or `Failed` observation with a declared contract
+/// (capabilities, context window, or a binding-scoped thinking profile)
+/// produce the declared projection —
+/// the operator declaration is authoritative whenever the binding's own
+/// selection comes up empty, whether the upstream catalog was silent
+/// (`Unknown`), spoke without the configured model (name miss), or could
+/// not be asked at all (`Failed`: unreachable or malformed response). The
+/// declaration describes the model, not the probe; a probe
+/// outage must not blank the advertisement for the client session's whole
+/// lifetime (decision record 2026-08-30, supersedes the earlier M-1
+/// "Failed contributes nothing" rule for declared bindings).
+/// Undeclared bindings with nothing usable contribute an empty contract, which
+/// vetoes positive capability and reasoning promises while making no numeric
+/// context claim.
+///
+/// The caller distinguishes Failed-synthesized limits via
+/// `compute_route_limits`' provenance set. Their declared contracts still
+/// participate in the failover-safe intersection because they remain eligible
+/// route bindings during a transient probe failure.
+fn binding_limits_from_observation(
+    binding: &RouteBinding,
+    observation: Option<&ProviderObservation>,
+) -> Vec<ModelLimitConfig> {
+    let has_declaration = binding.declared_capabilities.is_some()
+        || binding.declared_context_window.is_some()
+        || binding.thinking_profile.is_some();
+
+    // Rejected or policy-blocked bindings are not eligible failovers. Return
+    // only their explicit operator declaration so the caller can retain it as
+    // a last-resort catalog seed without letting it constrain a healthy
+    // sibling. Never retain a rejected binding's discovered capabilities.
+    if matches!(
+        observation,
+        Some(ProviderObservation::AccessDenied | ProviderObservation::Blocked)
+    ) {
+        return has_declaration
+            .then(|| {
+                apply_binding_declared_capabilities(
+                    binding,
+                    ModelLimitConfig {
+                        context: binding.declared_context_window.unwrap_or(0),
+                        ..Default::default()
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+    }
+
+    let Some(ProviderObservation::Known(limit)) = observation else {
+        // A source key is created as ChatGpt only after format, OAuth auth, and
+        // endpoint trust checks. Preserve a conservative context/reasoning
+        // contract during a catalog outage so Codex compacts before the
+        // provider's hard limit and the proxy can preflight the same window.
+        if matches!(
+            binding.source_key.as_ref(),
+            Some(DiscoverySourceKey::ChatGpt { .. })
+        ) {
+            return vec![apply_binding_declared_capabilities(
+                binding,
+                chatgpt_subscription_fallback_limit(),
+            )];
+        }
+        // Unknown or Failed: the catalog cannot speak for this binding.
+        // Declared contract → advertise the projection; otherwise nothing.
+        if matches!(
+            observation,
+            Some(ProviderObservation::Unknown) | Some(ProviderObservation::Failed)
+        ) && has_declaration
+        {
+            return vec![apply_binding_declared_capabilities(
+                binding,
+                ModelLimitConfig {
+                    context: binding.declared_context_window.unwrap_or(0),
+                    ..Default::default()
+                },
+            )];
+        }
+        return Vec::new();
+    };
+    if limit.context > 0 || limit.output > 0 {
+        return vec![apply_binding_declared_capabilities(
+            binding,
+            (**limit).clone(),
+        )];
+    }
+    // Missing variants == empty selection: still eligible for declared
+    // synthesis (uniform treatment with `variants: {}`).
+    let empty_variants = serde_json::Map::new();
+    let variants = limit
+        .variants
+        .as_ref()
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_variants);
+    let selected: Vec<ModelLimitConfig> = if let Some(model) = &binding.configured_model
+        && !binding.route_key.contains('*')
+    {
+        // Non-wildcard + configured model: exact variant lookup (P1).
+        catalog_entry_for_model(variants, model)
+            .map(|limit| apply_binding_declared_capabilities(binding, limit))
+            .into_iter()
+            .collect()
+    } else if binding.route_key.contains('*') {
+        // Wildcard routes: glob-match all variants; configured_model is
+        // deliberately ignored (pre-existing carve-out, P1).
+        variants
+            .iter()
+            .filter(|(model, _)| crate::route::glob_match(&binding.route_key, model))
+            .filter_map(|(_, value)| serde_json::from_value(value.clone()).ok())
+            .map(|limit| apply_binding_declared_capabilities(binding, limit))
+            .collect()
+    } else {
+        // Non-wildcard without configured model: match-all (loop rule;
+        // snapshot previously glob-only — deliberate divergence-resolution).
+        variants
+            .iter()
+            .filter(|(model, _)| {
+                crate::route::glob_match(&binding.route_key, model)
+                    || (!binding.route_key.contains('*') && !model.is_empty())
+            })
+            .filter_map(|(_, value)| serde_json::from_value(value.clone()).ok())
+            .map(|limit| apply_binding_declared_capabilities(binding, limit))
+            .collect()
+    };
+    if !selected.is_empty() || !has_declaration {
+        return selected;
+    }
+    // Selection miss (e.g. exact-lookup name miss against a Known catalog)
+    // with a declared contract → advertise the declared projection (I-1).
+    vec![apply_binding_declared_capabilities(
+        binding,
+        ModelLimitConfig {
+            context: binding.declared_context_window.unwrap_or(0),
+            ..Default::default()
+        },
+    )]
+}
+
+/// P2: an aggregate is only published when it carries at least one piece of
+/// information. Prevents zero-info aggregates (all-zero context/output, no
+/// caps/reasoning/variants/identity) from being inserted into
+/// `route_discovered_limits`, where they would shadow the
+/// `model_discovered` fallback in `resolve_model_limit`.
 fn is_informative(limit: &ModelLimitConfig) -> bool {
     limit.context > 0
         || limit.output > 0
@@ -3219,66 +2802,146 @@ fn sanitize_capabilities(value: &Value) -> Value {
     Value::Object(sanitized)
 }
 
-// Only credential bytes already literal in this raw first binding's JSON
-// contribute here. This mirrors the original primary-slot contract without
-// invoking any credential resolver or reading an external reference. An
-// ordered pool never invents a primary; PreparedArc guards it independently.
-fn literal_credential_for_fingerprint<'a>(
-    config: &'a ModelWardenConfig,
-    first: &'a ProviderConfig,
-    metadata: Option<&ProviderConfig>,
-) -> &'a str {
-    if metadata.is_none() {
-        return &first.api_key;
-    }
-    let Some(reference) = first.provider_ref.as_deref() else {
-        return if first.api_key_ref.is_some()
-            && first.auth_style != Some(mw_core::config::ProviderAuthStyle::None)
+#[cfg(test)]
+fn snapshot_for_binding(
+    binding: &RouteBinding,
+    observation: Option<&ProviderObservation>,
+) -> RouteProviderDiscoverySnapshot {
+    snapshot_for_binding_with_diagnostics(binding, observation, true)
+}
+
+fn snapshot_for_binding_with_diagnostics(
+    binding: &RouteBinding,
+    observation: Option<&ProviderObservation>,
+    emit_diagnostics: bool,
+) -> RouteProviderDiscoverySnapshot {
+    // Shared helper (P1/P3 + Unknown synthesis): single source of truth
+    // with the discovery loop. Post-rules: 0 limits → None/skip, exactly 1
+    // → raw applied (sparse caps preserved), many → aggregate.
+    let mut limits = binding_limits_from_observation(binding, observation);
+    let known_limit = match limits.len() {
+        0 => None,
+        1 => Some(limits.pop().expect("len == 1")),
+        _ => {
+            let observations = limits
+                .iter()
+                .map(|limit| {
+                    (
+                        binding.priority,
+                        ProviderObservation::Known(Box::new(limit.clone())),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // One binding's own limits: this describes that binding, so it
+            // keeps the strict intersection of what the binding reported. The
+            // route-level vocabulary (`proxy.thinking_vocabulary`) is applied
+            // only when a route's participants are combined.
+            aggregate_route_limits_with_diagnostics(
+                &binding.route_key,
+                &observations,
+                ThinkingVocabulary::Intersection,
+                emit_diagnostics,
+            )
+        }
+    };
+    let observation_status = match (observation, known_limit.as_ref()) {
+        // NEW (advertisement fidelity): Unknown + declared projection
+        // surfaces as Known — the operator declaration is the truth being
+        // advertised.
+        (Some(ProviderObservation::Unknown), Some(_)) => DiscoveryObservationStatus::Known,
+        // Legacy semantics preserved: a Known observation that yielded
+        // nothing usable (exact-lookup miss) still reports Unknown.
+        (Some(ProviderObservation::Known(_)), Some(_)) => DiscoveryObservationStatus::Known,
+        (Some(ProviderObservation::Known(_)), None)
+        | (Some(ProviderObservation::Unknown), None) => DiscoveryObservationStatus::Unknown,
+        // Keep probe disposition independent of declared fallback values.
+        (Some(ProviderObservation::AccessDenied), _) => DiscoveryObservationStatus::AuthFailed,
+        (Some(ProviderObservation::Blocked), _) => DiscoveryObservationStatus::Blocked,
+        _ => DiscoveryObservationStatus::Failed,
+    };
+    let mut numeric_limits = HashMap::new();
+    if let Some(limit) = known_limit.as_ref() {
+        if limit.context > 0 {
+            numeric_limits.insert("context".to_string(), limit.context);
+        }
+        if limit.output > 0 {
+            numeric_limits.insert("output".to_string(), limit.output);
+        }
+        if let Some(input) = limit.input
+            && input > 0
         {
-            ""
-        } else {
-            &first.api_key
-        };
-    };
-    let Some(model) = config.provider_models.get(reference) else {
-        return &first.api_key;
-    };
-    let Some(account) = config.provider_accounts.get(&model.account_ref) else {
-        return &first.api_key;
-    };
-    let Some(transport) = account.transports.get(&model.transport_ref) else {
-        return &first.api_key;
-    };
-    if account.uses_secret_references()
-        || transport.auth_style == mw_core::config::ProviderAuthStyle::None
-    {
-        ""
-    } else {
-        &account.api_key
+            numeric_limits.insert("input".to_string(), input);
+        }
     }
+    let capabilities = known_limit
+        .as_ref()
+        .and_then(|limit| limit.capabilities.as_ref())
+        .map(sanitize_capabilities);
+    RouteProviderDiscoverySnapshot {
+        route_key: binding.route_key.clone(),
+        binding_index: binding.binding_index,
+        provider_ref: binding.provider_ref.clone(),
+        priority: binding.priority,
+        observation_status,
+        numeric_limits,
+        capabilities,
+    }
+}
+
+fn build_discovery_snapshots<T>(
+    config: &ModelWardenConfig,
+    bindings: &[RouteBinding],
+    observations: &HashMap<DiscoverySourceKey, (T, ProviderObservation)>,
+) -> HashMap<String, Vec<RouteProviderDiscoverySnapshot>> {
+    build_discovery_snapshots_with_diagnostics(config, bindings, observations, true)
+}
+
+fn build_discovery_snapshots_with_diagnostics<T>(
+    config: &ModelWardenConfig,
+    bindings: &[RouteBinding],
+    observations: &HashMap<DiscoverySourceKey, (T, ProviderObservation)>,
+    emit_diagnostics: bool,
+) -> HashMap<String, Vec<RouteProviderDiscoverySnapshot>> {
+    let mut snapshots = HashMap::new();
+    for route_key in config.route.keys() {
+        let mut rows = bindings
+            .iter()
+            .filter(|binding| binding.route_key == *route_key)
+            .map(|binding| {
+                let observation = binding
+                    .source_key
+                    .as_ref()
+                    .and_then(|key| observations.get(key))
+                    .map(|(_, observation)| observation);
+                snapshot_for_binding_with_diagnostics(binding, observation, emit_diagnostics)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.binding_index);
+        snapshots.insert(route_key.clone(), rows);
+    }
+    snapshots
 }
 
 pub fn discovery_identity_fingerprint(config: &ModelWardenConfig) -> String {
     use sha2::{Digest, Sha256};
-    let mut rows = Vec::new();
-    let mut route_keys = config.route.keys().collect::<Vec<_>>();
-    route_keys.sort();
-    for route_key in route_keys {
-        let Some(provider) = config.route[route_key].first() else {
-            rows.push(format!("{route_key}\0empty"));
-            continue;
-        };
-        // Pure metadata projection: never resolve a file/env source while hashing.
-        let metadata = config.resolve_provider_metadata(provider).ok();
-        let reference = provider.provider_ref.as_deref().unwrap_or(&provider.name);
-        let resolved = metadata.as_ref().unwrap_or(provider);
+
+    let mut rows = config
+        .route
+        .iter()
+        .flat_map(|(route_key, providers)| {
+            providers.iter().enumerate().map(move |(binding_index, provider)| {
+        // Reference-backed credentials deliberately cannot use the literal
+        // resolver. Their endpoint/format/auth metadata still participates in
+        // config identity; recovered bytes and source coordinates never do.
+        let resolved = config.resolve_provider_config(provider)
+            .or_else(|_| config.resolve_provider_metadata(provider)).ok();
+        let provider_ref = provider.provider_ref.as_deref().unwrap_or(&provider.name);
+        let resolved_or_configured = resolved.as_ref().unwrap_or(provider);
         let credential = format!(
             "{:x}",
-            Sha256::digest(
-                literal_credential_for_fingerprint(config, provider, metadata.as_ref()).as_bytes()
-            )
+            Sha256::digest(resolved_or_configured.api_key.as_bytes())
         );
-        let auth_ref = resolved
+        let auth_ref = resolved_or_configured
             .auth
             .as_ref()
             .map(ProviderAuthConfig::credential_ref)
@@ -3289,25 +2952,113 @@ pub fn discovery_identity_fingerprint(config: &ModelWardenConfig) -> String {
             .and_then(|reference| config.provider_models.get(reference))
             .and_then(|model| serde_json::to_string(model).ok())
             .unwrap_or_default();
+        let auth_style = resolved_or_configured
+            .auth_style
+            .as_ref()
+            .map(|style| format!("{style:?}"))
+            .unwrap_or_default();
         let thinking = provider
             .thinking
             .as_ref()
-            .and_then(|profile| serde_json::to_string(profile).ok())
+            .and_then(|override_| serde_json::to_string(override_).ok())
             .unwrap_or_default();
-        rows.push(format!("{route_key}\0first\0{reference}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{:?}\0{}\0{credential}\0{auth_ref}\0{declaration}\0{thinking}\0{}",
-            provider.priority,provider.name,provider.model,provider.format.as_wire_format(),resolved.model,resolved.endpoint,resolved.format.as_wire_format(),resolved.auth_style,
-            config.provider_security.chatgpt_trusted_proxy_origins.join(","),if metadata.is_some(){"valid"}else{"invalid"}));
+        format!(
+            "{route_key}\0{binding_index}\0{provider_ref}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{credential}\0{auth_ref}\0{}\0{declaration}\0{thinking}",
+            provider.priority,
+            provider.name,
+            provider.model,
+            provider.format.as_wire_format(),
+            resolved_or_configured.model,
+            resolved_or_configured.endpoint,
+            resolved_or_configured.format.as_wire_format(),
+            auth_style,
+            config.provider_security.chatgpt_trusted_proxy_origins.join(","),
+        )
+            })
+        })
+        .collect::<Vec<_>>();
+    // Only the non-default mode contributes, so the fingerprint of every
+    // default configuration is unchanged. Toggling it invalidates scheduler
+    // caches and rejects stale in-flight runs, which carry the old effort
+    // shape. Since 2026-10-20 the inferred guess is opt-in, so the non-default
+    // mode is `true`.
+    if config.proxy.infer_legacy_reasoning_efforts {
+        rows.push("\0infer_legacy_reasoning_efforts=true".to_string());
     }
-    rows.push(format!(
-        "\0thinking_vocabulary={:?}",
-        config.proxy.thinking_vocabulary
-    ));
-    rows.push(format!(
-        "\0infer_legacy_reasoning_efforts={}",
-        config.proxy.infer_legacy_reasoning_efforts
-    ));
     rows.sort();
     format!("{:x}", Sha256::digest(rows.join("\n").as_bytes()))
+}
+
+fn build_source_registry(
+    config: &ModelWardenConfig,
+    source_registry: &mut HashMap<DiscoverySourceKey, ProviderConfig>,
+    route_bindings: &mut Vec<RouteBinding>,
+) {
+    build_source_registry_with_credentials(config, None, source_registry, route_bindings);
+}
+
+fn build_source_registry_with_credentials(
+    config: &ModelWardenConfig,
+    credentials: Option<&PreparedProviderCredentials>,
+    source_registry: &mut HashMap<DiscoverySourceKey, ProviderConfig>,
+    route_bindings: &mut Vec<RouteBinding>,
+) {
+    let mut route_keys: Vec<&String> = config.route.keys().collect();
+    route_keys.sort();
+    for route_key in route_keys {
+        for (binding_index, provider) in config.route[route_key].iter().enumerate() {
+            let provider_ref = provider
+                .provider_ref
+                .clone()
+                .unwrap_or_else(|| provider.name.clone());
+            let resolved = credentials
+                .map_or_else(
+                    || config.resolve_provider_config(provider),
+                    |credentials| {
+                        crate::route::resolve_provider_config_with_credentials(
+                            config,
+                            credentials,
+                            provider,
+                        )
+                    },
+                )
+                .ok();
+            let source_key = resolved.as_ref().map(|p| discovery_source_key(config, p));
+            if let (Some(key), Some(resolved)) = (&source_key, &resolved) {
+                source_registry
+                    .entry(key.clone())
+                    .or_insert_with(|| resolved.clone());
+            }
+            let provider_model = provider
+                .provider_ref
+                .as_deref()
+                .and_then(|reference| config.provider_models.get(reference));
+            let declared_capabilities = provider_model
+                .and_then(|model| model.capabilities.as_ref())
+                .and_then(|capabilities| serde_json::to_value(capabilities).ok());
+            let thinking_profile = provider
+                .thinking
+                .as_ref()
+                .and_then(|thinking| thinking.to_profile().ok());
+            let configured_model = resolved
+                .as_ref()
+                .map(|provider| provider.model.clone())
+                .filter(|model| !model.is_empty())
+                .or_else(|| (!provider.model.is_empty()).then(|| provider.model.clone()));
+            route_bindings.push(RouteBinding {
+                route_key: route_key.clone(),
+                source_key,
+                binding_index,
+                provider_ref,
+                priority: provider.priority,
+                configured_model,
+                declared_capabilities,
+                declared_context_window: provider_model.and_then(|model| model.context_window),
+                declared_from_catalog: provider_model.is_some_and(|model| model.catalog_filled),
+                thinking_profile,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3317,9 +3068,11 @@ async fn probe_source(
     provider: &ProviderConfig,
     provider_security: &ProviderSecurityConfig,
 ) -> ProviderObservation {
+    let oauth_client = crate::provider_auth::OAuthTokenClient::default_no_redirect();
     probe_source_observed(
         semaphore,
-        client,
+        Some(client),
+        &oauth_client,
         provider,
         provider_security,
         true,
@@ -3328,37 +3081,15 @@ async fn probe_source(
     .await
 }
 
-#[cfg(test)]
 async fn probe_source_observed(
     semaphore: &tokio::sync::Semaphore,
-    client: &reqwest::Client,
+    client: Option<&reqwest::Client>,
+    oauth_client: &crate::provider_auth::OAuthTokenClient,
     provider: &ProviderConfig,
     provider_security: &ProviderSecurityConfig,
     infer_efforts: bool,
     oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
 ) -> ProviderObservation {
-    probe_source_with_authority(
-        semaphore,
-        client,
-        provider,
-        provider_security,
-        infer_efforts,
-        oauth_generation,
-        &mut None,
-    )
-    .await
-    .observation
-}
-
-async fn probe_source_with_authority(
-    semaphore: &tokio::sync::Semaphore,
-    client: &reqwest::Client,
-    provider: &ProviderConfig,
-    provider_security: &ProviderSecurityConfig,
-    infer_efforts: bool,
-    oauth_generation: &mut Option<crate::provider_auth::OAuthCredentialGeneration>,
-    credential_expires_at: &mut Option<i64>,
-) -> SourceProbeObservation {
     let _permit = semaphore
         .acquire()
         .await
@@ -3369,18 +3100,28 @@ async fn probe_source_with_authority(
             discovery_auth_style_for_provider(provider),
             DiscoveryAuthStyle::None
         ) && matches!(&provider.auth, Some(ProviderAuthConfig::OpenAiOAuth { .. }));
-    // Claude.ai subscription OAuth never leaves the proxy: an OAuth account on
-    // Anthropic format, or an `sk-ant-oat`/`sk-ant-ort` token in any format,
-    // gets no request at all (the Judge's own rule). Checked before every
-    // branch, the Ollama metadata one included.
+    // A client-login binding has no credential outside a client request, so
+    // discovery sends nothing for it (design note §5). `Unknown`, never
+    // `Blocked`: a blocked binding is treated as rejected and stops being an
+    // eligible failover, while this one routes normally; unknown limits are
+    // never gated.
+    if provider.auth_style == Some(mw_core::config::ProviderAuthStyle::ClaudeClientLogin) {
+        return ProviderObservation::Unknown;
+    }
+    // The Judge's own credential rule, checked before every branch (the
+    // Ollama metadata one included): an OAuth account on Anthropic format gets
+    // no request, and a Claude.ai key goes only to a trusted Anthropic origin
+    // on Anthropic format (as a Bearer, `apply_discovery_auth`); every other
+    // Claude.ai combination gets no request at all.
     if mw_core::judge_core::judge_credential_refusal(
         &provider.format,
         oauth_configured,
         discovery_api_key(provider),
+        provider_security.is_trusted_anthropic_endpoint(&provider.endpoint),
     )
     .is_some()
     {
-        return SourceProbeObservation::non_fact(ProviderObservation::Blocked);
+        return ProviderObservation::Blocked;
     }
 
     let oauth = if !matches!(
@@ -3395,12 +3136,12 @@ async fn probe_source_with_authority(
             provider.format,
             ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
         ) {
-            return SourceProbeObservation::non_fact(ProviderObservation::Failed);
+            return ProviderObservation::Failed;
         }
         let credential = match tokio::time::timeout(
             DISCOVERY_TIMEOUT,
-            crate::provider_auth::observe_openai_oauth_credential(
-                client,
+            crate::provider_auth::observe_openai_oauth_credential_with_oauth_client(
+                oauth_client,
                 credential_ref,
                 false,
                 300,
@@ -3416,24 +3157,23 @@ async fn probe_source_with_authority(
                         if error.kind
                             != crate::provider_auth::OpenAiOAuthRefreshErrorKind::Transient =>
                     {
-                        return SourceProbeObservation::non_fact(ProviderObservation::AccessDenied);
+                        return ProviderObservation::AccessDenied;
                     }
-                    Err(_) => return SourceProbeObservation::non_fact(ProviderObservation::Failed),
+                    Err(_) => return ProviderObservation::Failed,
                 }
             }
             Ok(Err(error))
                 if error.kind != crate::provider_auth::OpenAiOAuthRefreshErrorKind::Transient =>
             {
-                return SourceProbeObservation::non_fact(ProviderObservation::AccessDenied);
+                return ProviderObservation::AccessDenied;
             }
-            _ => return SourceProbeObservation::non_fact(ProviderObservation::Failed),
+            _ => return ProviderObservation::Failed,
         };
         let trusted_subscription_endpoint =
             is_chatgpt_subscription_endpoint(&provider.endpoint, provider_security);
         if credential.is_chatgpt_subscription() != trusted_subscription_endpoint {
-            return SourceProbeObservation::non_fact(ProviderObservation::Blocked);
+            return ProviderObservation::Blocked;
         }
-        *credential_expires_at = credential.expires_at;
         Some((credential_ref, credential))
     } else {
         None
@@ -3442,154 +3182,18 @@ async fn probe_source_with_authority(
     if let Some((credential_ref, credential)) = &oauth
         && credential.is_chatgpt_subscription()
     {
-        // Private picker use is Responses-only, like forwarding and owner identity.
-        if provider.format != ProviderFormat::OpenAIResponses {
-            return SourceProbeObservation {
-                observation: ProviderObservation::Blocked,
-                producer_origin: SourceProducerOrigin::PrivateSubscriptionPicker,
-            };
-        }
-        let catalog = fetch_chatgpt_catalog_with_authority(
+        let catalog = fetch_chatgpt_catalog_observed_with_oauth_client(
             client,
+            oauth_client,
             &provider.endpoint,
             credential_ref,
             provider_security,
+            provider.post_quantum_key_exchange,
             oauth_generation,
-            credential_expires_at,
         )
         .await;
-        SourceProbeObservation {
-            observation: match catalog {
-                Ok(catalog) => ProviderObservation::Known(Box::new(ModelLimitConfig {
-                    context: 0,
-                    input: None,
-                    output: 0,
-                    reasoning: None,
-                    options: None,
-                    variants: Some(
-                        catalog
-                            .metadata
-                            .into_iter()
-                            .map(|(k, v)| (k, serde_json::to_value(v).unwrap_or_default()))
-                            .collect(),
-                    ),
-                    name: None,
-                    description: None,
-                    capabilities: None,
-                })),
-                Err(error) if error.kind == ChatGptCatalogErrorKind::Authentication => {
-                    ProviderObservation::AccessDenied
-                }
-                Err(error) if error.kind == ChatGptCatalogErrorKind::Blocked => {
-                    ProviderObservation::Blocked
-                }
-                Err(_) => ProviderObservation::Failed,
-            },
-            producer_origin: SourceProducerOrigin::PrivateSubscriptionPicker,
-        }
-    } else if is_ollama_metadata_provider(&provider.endpoint, &provider.format) {
-        let observation = async {
-            let result = fetch_ollama_model_limit_with_oauth(
-                client,
-                provider,
-                oauth.as_ref().map(|(_, credential)| credential),
-                infer_efforts,
-            )
-            .await;
-            if let ProviderObservation::Known(limit) = &result {
-                let mut limit = (**limit).clone();
-                let model = provider.model.clone();
-                limit.variants = Some(
-                    serde_json::json!({ model: serde_json::to_value(&limit).unwrap_or_default() }),
-                );
-                return ProviderObservation::Known(Box::new(limit));
-            }
-            result
-        }
-        .await;
-        SourceProbeObservation {
-            observation,
-            producer_origin: SourceProducerOrigin::OrdinaryProviderReport,
-        }
-    } else {
-        let observation = async {
-            let models_url = match models_url_for_format(&provider.endpoint, &provider.format) {
-                Some(url) => url,
-                None => return ProviderObservation::Failed,
-            };
-            let mut req = client.get(&models_url).timeout(DISCOVERY_TIMEOUT);
-            req = match &oauth {
-                Some((_, credential)) => req.bearer_auth(&credential.access_token),
-                None => apply_discovery_auth(req, provider),
-            };
-            // Anthropic answers every request without `anthropic-version` with a
-            // 400, so the list failed and the model showed no limits.
-            req = crate::forward::apply_format_headers(req, &provider.format);
-            let request = match req.build() {
-                Ok(request) => request,
-                Err(_) => return ProviderObservation::Failed,
-            };
-            let negotiate = oauth.is_none()
-                && matches!(
-                    provider.auth_style,
-                    None | Some(mw_core::config::ProviderAuthStyle::FormatDefault)
-                );
-            let response = match mw_core::catalog_http::get_catalog(
-                client,
-                &models_url,
-                request.headers().clone(),
-                negotiate,
-                DISCOVERY_TIMEOUT,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(_) => return ProviderObservation::Failed,
-            };
-            if let Some(failure) = catalog_http_failure(&response) {
-                return failure;
-            }
-            let body: Value = match response.json().await {
-                Ok(b) => b,
-                Err(_) => return ProviderObservation::Failed,
-            };
-            let entries = parse_model_entries(&body);
-            let mut catalog: HashMap<String, ModelLimitConfig> = HashMap::new();
-            let gemini = provider.format == ProviderFormat::Gemini;
-            for entry in entries {
-                // Google names its models `models/{id}` and has no `id` field.
-                let entry_id = entry
-                    .get("id")
-                    .or_else(|| gemini.then(|| entry.get("name")).flatten())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if entry_id.is_empty() {
-                    continue;
-                }
-                if gemini {
-                    // A binding may name the model with or without Google's
-                    // prefix (the native transport accepts both), so both select it.
-                    if let Some(limit) = gemini_model_limit(entry) {
-                        if let Some(bare) = entry_id.strip_prefix("models/") {
-                            catalog.entry(bare.to_string()).or_insert(limit.clone());
-                        }
-                        catalog.entry(entry_id.to_string()).or_insert(limit);
-                    }
-                    continue;
-                }
-                let anthropic = (provider.format == ProviderFormat::Anthropic)
-                    .then(|| anthropic_model_limit(entry))
-                    .flatten();
-                if let Some(limit) =
-                    anthropic.or_else(|| extract_limit_with_policy(entry, infer_efforts))
-                {
-                    catalog.entry(entry_id.to_string()).or_insert(limit);
-                }
-            }
-            if catalog.is_empty() {
-                return ProviderObservation::Unknown;
-            }
-            ProviderObservation::Known(Box::new(ModelLimitConfig {
+        match catalog {
+            Ok(catalog) => ProviderObservation::Known(Box::new(ModelLimitConfig {
                 context: 0,
                 input: None,
                 output: 0,
@@ -3597,6 +3201,7 @@ async fn probe_source_with_authority(
                 options: None,
                 variants: Some(
                     catalog
+                        .metadata
                         .into_iter()
                         .map(|(k, v)| (k, serde_json::to_value(v).unwrap_or_default()))
                         .collect(),
@@ -3604,13 +3209,160 @@ async fn probe_source_with_authority(
                 name: None,
                 description: None,
                 capabilities: None,
-            }))
+            })),
+            Err(error) if error.kind == ChatGptCatalogErrorKind::Authentication => {
+                ProviderObservation::AccessDenied
+            }
+            Err(error) if error.kind == ChatGptCatalogErrorKind::Blocked => {
+                ProviderObservation::Blocked
+            }
+            Err(_) => ProviderObservation::Failed,
         }
+    } else if is_ollama_metadata_provider(&provider.endpoint, &provider.format) {
+        let result = fetch_ollama_model_limit_with_oauth(
+            client,
+            provider,
+            oauth.as_ref().map(|(_, credential)| credential),
+            infer_efforts,
+        )
         .await;
-        SourceProbeObservation {
-            observation,
-            producer_origin: SourceProducerOrigin::OrdinaryProviderReport,
+        if let ProviderObservation::Known(limit) = &result {
+            let mut limit = (**limit).clone();
+            let model = provider.model.clone();
+            limit.variants = Some(
+                serde_json::json!({ model: serde_json::to_value(&limit).unwrap_or_default() }),
+            );
+            return ProviderObservation::Known(Box::new(limit));
         }
+        result
+    } else {
+        let models_url = match models_url_for_format(&provider.endpoint, &provider.format) {
+            Some(url) => url,
+            None => return ProviderObservation::Failed,
+        };
+        let owned_effective_client;
+        let effective_client = match client {
+            Some(custom) => {
+                if mw_core::egress::validate_http_url(
+                    &models_url,
+                    mw_core::egress::TrustZone::OperatorEndpoint,
+                    mw_core::egress::self_listener(),
+                )
+                .is_err()
+                {
+                    return ProviderObservation::Failed;
+                }
+                custom
+            }
+            None => {
+                let Ok(live) =
+                    discovery_http_client_for_url(&models_url, provider.post_quantum_key_exchange)
+                else {
+                    return ProviderObservation::Failed;
+                };
+                owned_effective_client = live;
+                &owned_effective_client
+            }
+        };
+        let mut req = effective_client.get(&models_url).timeout(DISCOVERY_TIMEOUT);
+        req = match &oauth {
+            Some((_, credential)) => req.bearer_auth(&credential.access_token),
+            None => apply_discovery_auth(req, provider),
+        };
+        // Anthropic answers every request without `anthropic-version` with a
+        // 400, so the list failed and the model showed no limits.
+        req = crate::forward::apply_format_headers(req, &provider.format);
+        let request = match req.build() {
+            Ok(request) => request,
+            Err(_) => return ProviderObservation::Failed,
+        };
+        // Fail closed: a Claude.ai credential leaves only as a Bearer to the
+        // trusted Anthropic origin (`claude_subscription::backstop`). The
+        // catalog fetch below never moves a header that already sits in
+        // `Authorization` (its Bearer negotiation needs it absent).
+        let anthropic_url = provider.format == ProviderFormat::Anthropic
+            && provider_security.is_trusted_anthropic_endpoint(&provider.endpoint)
+            && reqwest::Url::parse(provider.endpoint.trim())
+                .is_ok_and(|endpoint| endpoint.origin() == request.url().origin());
+        if mw_core::claude_subscription::backstop_request(anthropic_url, &request).is_err() {
+            return ProviderObservation::Blocked;
+        }
+        let negotiate = oauth.is_none()
+            && matches!(
+                provider.auth_style,
+                None | Some(mw_core::config::ProviderAuthStyle::FormatDefault)
+            );
+        let response = match mw_core::catalog_http::get_catalog(
+            effective_client,
+            &models_url,
+            request.headers().clone(),
+            negotiate,
+            DISCOVERY_TIMEOUT,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => return ProviderObservation::Failed,
+        };
+        if let Some(failure) = catalog_http_failure(&response) {
+            return failure;
+        }
+        let body: Value = match response.json().await {
+            Ok(b) => b,
+            Err(_) => return ProviderObservation::Failed,
+        };
+        let entries = parse_model_entries(&body);
+        let mut catalog: HashMap<String, ModelLimitConfig> = HashMap::new();
+        let gemini = provider.format == ProviderFormat::Gemini;
+        for entry in entries {
+            // Google names its models `models/{id}` and has no `id` field.
+            let entry_id = entry
+                .get("id")
+                .or_else(|| gemini.then(|| entry.get("name")).flatten())
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if entry_id.is_empty() {
+                continue;
+            }
+            if gemini {
+                // A binding may name the model with or without Google's
+                // prefix (the native transport accepts both), so both select it.
+                if let Some(limit) = gemini_model_limit(entry) {
+                    if let Some(bare) = entry_id.strip_prefix("models/") {
+                        catalog.entry(bare.to_string()).or_insert(limit.clone());
+                    }
+                    catalog.entry(entry_id.to_string()).or_insert(limit);
+                }
+                continue;
+            }
+            let anthropic = (provider.format == ProviderFormat::Anthropic)
+                .then(|| anthropic_model_limit(entry))
+                .flatten();
+            if let Some(limit) =
+                anthropic.or_else(|| extract_limit_with_policy(entry, infer_efforts))
+            {
+                catalog.entry(entry_id.to_string()).or_insert(limit);
+            }
+        }
+        if catalog.is_empty() {
+            return ProviderObservation::Unknown;
+        }
+        ProviderObservation::Known(Box::new(ModelLimitConfig {
+            context: 0,
+            input: None,
+            output: 0,
+            reasoning: None,
+            options: None,
+            variants: Some(
+                catalog
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::to_value(v).unwrap_or_default()))
+                    .collect(),
+            ),
+            name: None,
+            description: None,
+            capabilities: None,
+        }))
     }
 }
 
@@ -3819,11 +3571,41 @@ fn apply_discovery_auth(
 ) -> reqwest::RequestBuilder {
     let style = discovery_auth_style_for_provider(provider);
     let api_key = discovery_api_key(provider);
+    if let Some(kind) = mw_core::claude_subscription::classify(api_key) {
+        // Reached only after `probe_source_observed`'s trust check: an access
+        // token on an Anthropic binding at a trusted Anthropic origin, sent as
+        // a Bearer whatever the style says. Anything else sends nothing (and
+        // the backstop on the built request refuses it again).
+        if kind != mw_core::claude_subscription::ClaudeCredential::Access
+            || provider.format != ProviderFormat::Anthropic
+            || matches!(style, DiscoveryAuthStyle::None)
+        {
+            return request;
+        }
+        return match reqwest::header::HeaderValue::from_str(
+            &mw_core::claude_subscription::bearer_value(api_key),
+        ) {
+            Ok(mut value) => {
+                value.set_sensitive(true);
+                request
+                    .header(reqwest::header::AUTHORIZATION, value)
+                    .header("anthropic-beta", mw_core::claude_subscription::OAUTH_BETA)
+            }
+            Err(_) => request,
+        };
+    }
     match style {
         DiscoveryAuthStyle::None => request,
         DiscoveryAuthStyle::XApiKey => {
             if !api_key.is_empty() {
                 request.header("x-api-key", api_key)
+            } else {
+                request
+            }
+        }
+        DiscoveryAuthStyle::ApiKey => {
+            if !api_key.is_empty() {
+                request.header("api-key", api_key)
             } else {
                 request
             }
@@ -3857,6 +3639,8 @@ fn discovery_api_key(provider: &ProviderConfig) -> &str {
 enum DiscoveryAuthStyle {
     Bearer,
     XApiKey,
+    /// Azure OpenAI API-key header (`api-key`).
+    ApiKey,
     /// Google's API-key header (`x-goog-api-key`), the native Gemini default.
     GoogApiKey,
     None,
@@ -3867,6 +3651,7 @@ impl DiscoveryAuthStyle {
         match self {
             Self::Bearer => "bearer",
             Self::XApiKey => "x_api_key",
+            Self::ApiKey => "api_key",
             Self::GoogApiKey => "x_goog_api_key",
             Self::None => "none",
         }
@@ -3876,8 +3661,11 @@ impl DiscoveryAuthStyle {
 fn discovery_auth_style_for_provider(provider: &ProviderConfig) -> DiscoveryAuthStyle {
     let explicit = provider.auth_style.clone().unwrap_or_default();
     match explicit {
-        mw_core::config::ProviderAuthStyle::None => DiscoveryAuthStyle::None,
+        // No credential outside a client request (design note §5).
+        mw_core::config::ProviderAuthStyle::None
+        | mw_core::config::ProviderAuthStyle::ClaudeClientLogin => DiscoveryAuthStyle::None,
         mw_core::config::ProviderAuthStyle::XApiKey => DiscoveryAuthStyle::XApiKey,
+        mw_core::config::ProviderAuthStyle::ApiKey => DiscoveryAuthStyle::ApiKey,
         mw_core::config::ProviderAuthStyle::Bearer => DiscoveryAuthStyle::Bearer,
         mw_core::config::ProviderAuthStyle::FormatDefault => match provider.format {
             ProviderFormat::Anthropic => DiscoveryAuthStyle::XApiKey,
@@ -4403,11 +4191,11 @@ async fn fetch_ollama_model_limit(
     client: &reqwest::Client,
     provider: &ProviderConfig,
 ) -> ProviderObservation {
-    fetch_ollama_model_limit_with_oauth(client, provider, None, true).await
+    fetch_ollama_model_limit_with_oauth(Some(client), provider, None, true).await
 }
 
 async fn fetch_ollama_model_limit_with_oauth(
-    client: &reqwest::Client,
+    client: Option<&reqwest::Client>,
     provider: &ProviderConfig,
     oauth: Option<&crate::provider_auth::OpenAiOAuthCredential>,
     infer_efforts: bool,
@@ -4418,7 +4206,30 @@ async fn fetch_ollama_model_limit_with_oauth(
     if !is_ollama_metadata_provider(&provider.endpoint, &provider.format) {
         return ProviderObservation::Failed;
     }
-    let mut req = client
+    let owned_effective_client;
+    let effective_client = match client {
+        Some(custom) => {
+            if mw_core::egress::validate_http_url(
+                &url,
+                mw_core::egress::TrustZone::OperatorEndpoint,
+                mw_core::egress::self_listener(),
+            )
+            .is_err()
+            {
+                return ProviderObservation::Failed;
+            }
+            custom
+        }
+        None => {
+            let Ok(live) = discovery_http_client_for_url(&url, provider.post_quantum_key_exchange)
+            else {
+                return ProviderObservation::Failed;
+            };
+            owned_effective_client = live;
+            &owned_effective_client
+        }
+    };
+    let mut req = effective_client
         .post(&url)
         .timeout(DISCOVERY_TIMEOUT)
         .json(&serde_json::json!({"model": provider.model.as_str()}));
@@ -4448,180 +4259,6 @@ mod tests {
     use super::*;
     use mw_core::thinking::WireLevel;
     use serde_json::json;
-
-    // Terminal test reader: these flat values are never inserted into runtime
-    // stores and cannot carry authority. Every value passes through the same
-    // current paired-view projection that product readers use.
-    #[derive(Debug, PartialEq)]
-    struct TestProjection {
-        limits: HashMap<String, ModelLimitConfig>,
-        snapshots: HashMap<String, Vec<RouteProviderDiscoverySnapshot>>,
-        refreshed_routes: HashSet<String>,
-        fingerprint: String,
-    }
-
-    fn declaration_for_test(
-        capabilities: Option<Value>,
-        context_window: Option<u64>,
-    ) -> BindingDeclaration {
-        BindingDeclaration {
-            capabilities,
-            context_window,
-            from_catalog: false,
-            thinking: None,
-        }
-    }
-    fn catalog_declaration_for_test(
-        capabilities: Option<Value>,
-        context_window: Option<u64>,
-    ) -> BindingDeclaration {
-        BindingDeclaration {
-            from_catalog: true,
-            ..declaration_for_test(capabilities, context_window)
-        }
-    }
-    fn backoff_record(
-        observation: ProviderObservation,
-        producer_origin: SourceProducerOrigin,
-    ) -> SourceObservationRecord {
-        SourceObservationRecord {
-            observation,
-            origin: SourceObservationOrigin::BackoffReuse,
-            producer_origin,
-            owner_evidence: Arc::new(std::sync::OnceLock::new()),
-        }
-    }
-
-    fn normalize_catalog_for_test(
-        models: &[ModelLimitConfig],
-        vocabulary: ThinkingVocabulary,
-    ) -> Option<ModelLimitConfig> {
-        let mut config = ModelWardenConfig::default_valid();
-        config.route = HashMap::from([(
-            "*".into(),
-            vec![ProviderConfig {
-                name: "catalog-fixture".into(),
-                model: String::new(),
-                endpoint: "https://catalog-math.example.test/v1".into(),
-                api_key: "fixture-key".into(),
-                format: ProviderFormat::OpenAI,
-                ..Default::default()
-            }],
-        )]);
-        config.proxy.thinking_vocabulary = vocabulary;
-        let variants = models
-            .iter()
-            .enumerate()
-            .map(|(index, model)| {
-                (
-                    format!("model-{index:04}"),
-                    serde_json::to_value(model).unwrap(),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>();
-        let observation = ProviderObservation::Known(Box::new(ModelLimitConfig {
-            variants: Some(Value::Object(variants)),
-            ..Default::default()
-        }));
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let run = selected_fixture_run(
-            &config,
-            credentials,
-            HashMap::from([("*".into(), observation)]),
-        )
-        .unwrap();
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        let public = HashMap::new();
-        let metadata =
-            catalogs.binding_metadata(&config.provider_security, &config.route["*"][0], &public);
-        run.limits.get("*")?.advertisement(&metadata, vocabulary)
-    }
-
-    fn declaration_config_for_test(
-        route: &str,
-        model: &str,
-        capabilities: Option<Value>,
-        context: Option<u64>,
-    ) -> ModelWardenConfig {
-        let mut config = ModelWardenConfig::default_valid();
-        config.provider_accounts.insert("declaration-account".into(), serde_json::from_value(json!({"api_key":"fixture-key","transports":{"chat":{"endpoint":"https://declarations.example.test/v1","format":"openai"}}})).unwrap());
-        config.provider_models.insert("declared-model".into(), serde_json::from_value(json!({"account_ref":"declaration-account","transport_ref":"chat","model":model,"capabilities":capabilities,"context_window":context})).unwrap());
-        config.route = HashMap::from([(
-            route.into(),
-            vec![ProviderConfig::reference("declared-model", 1)],
-        )]);
-        config
-    }
-    fn observed_case_for_test(
-        config: &ModelWardenConfig,
-        observation: ProviderObservation,
-    ) -> TestProjection {
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(config).unwrap());
-        let route = config
-            .route
-            .keys()
-            .next()
-            .expect("one selected fixture route")
-            .clone();
-        let run = selected_fixture_run(config, credentials, HashMap::from([(route, observation)]))
-            .unwrap();
-        test_projection(config, &run)
-    }
-
-    fn inline_first_routes_for_test(
-        config: &ModelWardenConfig,
-    ) -> HashMap<String, Vec<ProviderConfig>> {
-        config
-            .route
-            .iter()
-            .filter_map(|(route, bindings)| {
-                let mut provider = config.resolve_provider_metadata(bindings.first()?).ok()?;
-                provider.provider_ref = None;
-                Some((route.clone(), vec![provider]))
-            })
-            .collect()
-    }
-    fn test_projection(config: &ModelWardenConfig, run: &DiscoveryRun) -> TestProjection {
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        let public = HashMap::new();
-        let limits = run
-            .limits
-            .iter()
-            .filter_map(|(route, limit)| {
-                let raw = config.route.get(route)?.first()?;
-                let provider = config.resolve_provider_metadata(raw).ok()?;
-                let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-                limit
-                    .advertisement(&view, config.proxy.thinking_vocabulary)
-                    .map(|limit| (route.clone(), limit))
-            })
-            .collect();
-        let snapshots = diagnostic_snapshot_rows(config, &run.snapshots, &catalogs)
-            .into_iter()
-            .map(|row| (row.route_key.clone(), vec![row]))
-            .collect();
-        TestProjection {
-            limits,
-            snapshots,
-            refreshed_routes: run.refreshed_routes.clone(),
-            fingerprint: run.fingerprint.clone(),
-        }
-    }
-    async fn discover_for_test(
-        config: &ModelWardenConfig,
-        client: &reqwest::Client,
-    ) -> TestProjection {
-        let run = super::discover_model_limits(config, client).await;
-        test_projection(config, &run)
-    }
-    async fn scheduled_for_test(
-        config: &ModelWardenConfig,
-        client: &reqwest::Client,
-        scheduler: &mut DiscoveryScheduler,
-    ) -> TestProjection {
-        let run = super::discover_model_limits_scheduled(config, client, scheduler).await;
-        test_projection(config, &run)
-    }
 
     #[test]
     fn models_url_for_format_strips_chat_completions_suffix() {
@@ -5488,7 +5125,7 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
 
         let metadata = limits.get("glm").expect("route glm should be discovered");
         assert_eq!(metadata.context, 1_000_000);
@@ -5522,7 +5159,7 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
         assert!(
             !limits.contains_key("glm"),
             "invalid provider_ref should not produce a discovered entry"
@@ -5585,7 +5222,7 @@ mod tests {
                 "claude": [{
                     "name": "anthropic",
                     "endpoint": endpoint,
-                    "api_key": "sk-ant-api03-test",
+                    "api_key": concat!("sk", "-ant-api03-test"),
                     "format": "anthropic",
                     "priority": 1
                 }]
@@ -5598,13 +5235,13 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
 
         assert_eq!(limits["claude"].context, 200000);
         assert_eq!(limits["claude"].output, 8192);
         let x_api_key = captured.x_api_key.lock().unwrap().clone();
         let authorization = captured.authorization.lock().unwrap().clone();
-        assert_eq!(x_api_key.as_deref(), Some("sk-ant-api03-test"));
+        assert_eq!(x_api_key.as_deref(), Some(concat!("sk", "-ant-api03-test")));
         assert!(authorization.is_none());
     }
 
@@ -5727,7 +5364,7 @@ mod tests {
                 auth_style,
                 "test-key-anthropic-shape",
             );
-            let limits = discover_for_test(&config, &discovery_http_client())
+            let limits = discover_model_limits(&config, &discovery_http_client())
                 .await
                 .limits;
             assert_eq!(
@@ -5758,8 +5395,8 @@ mod tests {
         }
     }
 
-    /// A native Gemini binding's list is `{version}/models` beside its generate
-    /// URL, at page size 1000.
+    /// Gemini defect 3 (Worker/Gemini-Live): a native Gemini binding's list is
+    /// `{version}/models` beside its generate URL, at page size 1000.
     #[test]
     fn models_url_for_format_lists_native_gemini_models_beside_the_generate_url() {
         for endpoint in [
@@ -5852,7 +5489,7 @@ mod tests {
                 "test-key-gemini-native",
             );
             config.route.get_mut("mini").unwrap()[0].model = model.to_string();
-            let limits = discover_for_test(&config, &discovery_http_client())
+            let limits = discover_model_limits(&config, &discovery_http_client())
                 .await
                 .limits;
             assert_eq!(
@@ -5876,10 +5513,10 @@ mod tests {
         }
     }
 
-    /// Discovery never follows a redirect, so a list endpoint that answers
-    /// `302` to another host cannot pull the binding's key there (reqwest drops
-    /// `authorization` on a cross-host redirect, but not a custom header such
-    /// as Google's `x-goog-api-key`). Pins the client's
+    /// review #5084: discovery never follows a redirect, so a list endpoint
+    /// that answers `302` to another host cannot pull the binding's key there
+    /// (reqwest drops `authorization` on a cross-host redirect, but not a
+    /// custom header such as Google's `x-goog-api-key`). Pins the client's
     /// `redirect(Policy::none())` against a later client swap.
     #[tokio::test]
     async fn native_gemini_discovery_follows_no_redirect_to_another_host() {
@@ -5939,7 +5576,7 @@ mod tests {
             None,
             "test-key-gemini-redirect",
         );
-        let limits = discover_for_test(&config, &discovery_http_client())
+        let limits = discover_model_limits(&config, &discovery_http_client())
             .await
             .limits;
 
@@ -5973,7 +5610,7 @@ mod tests {
             None,
             "test-key-openai-shape",
         );
-        let limits = discover_for_test(&config, &discovery_http_client())
+        let limits = discover_model_limits(&config, &discovery_http_client())
             .await
             .limits;
         assert_eq!(versions_sent_with(&seen, "test-key-openai-shape"), [None]);
@@ -5993,9 +5630,9 @@ mod tests {
     #[tokio::test]
     async fn claude_subscription_tokens_never_reach_any_models_list() {
         for (format, key) in [
-            ("anthropic", "sk-ant-oat01-example"),
-            ("anthropic", "sk-ant-ort01-example"),
-            ("openai", "sk-ant-oat01-example"),
+            ("anthropic", concat!("sk", "-ant-oat01-example")),
+            ("anthropic", concat!("sk", "-ant-ort01-example")),
+            ("openai", concat!("sk", "-ant-oat01-example")),
         ] {
             let (endpoint, seen) = fake_anthropic_models_upstream(
                 anthropic_models_entry("example-model-1", true, true),
@@ -6004,7 +5641,7 @@ mod tests {
             .await;
             let config =
                 single_binding_config(&format!("oauth-{format}"), &endpoint, format, None, key);
-            let limits = discover_for_test(&config, &discovery_http_client())
+            let limits = discover_model_limits(&config, &discovery_http_client())
                 .await
                 .limits;
             assert!(
@@ -6016,8 +5653,70 @@ mod tests {
         }
     }
 
-    /// The refusal sits before every branch, so an Ollama metadata provider
-    /// with a Claude.ai token sends no request on any path.
+    /// Owner decision 2026-11-22 (flipped from never): a Claude.ai access
+    /// token on an Anthropic binding at a trusted Anthropic origin (here a
+    /// listed loopback mirror) reaches the models list, as a Bearer with the
+    /// OAuth beta and never as `x-api-key`. A refresh token, another format
+    /// and a client-login binding still send nothing (review #20124 A1: a
+    /// non-listed origin is refused, pinned by the test above).
+    #[tokio::test]
+    async fn claude_access_token_reaches_a_trusted_anthropic_list_as_a_bearer() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        type Captured = Arc<std::sync::Mutex<Vec<HeaderMap>>>;
+        let captured: Captured = Arc::default();
+        let sink = captured.clone();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push(headers);
+                    Json(json!({"data": [anthropic_models_entry("example-model-1", true, true)]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = format!("http://{addr}");
+        const CANARY: &str = concat!("sk-a", "nt-oat01-discovery-canary");
+        for (format, key, style, reaches) in [
+            ("anthropic", CANARY, None, true),
+            ("anthropic", CANARY, Some("x_api_key"), true),
+            (
+                "anthropic",
+                concat!("sk-a", "nt-ort01-discovery-canary"),
+                None,
+                false,
+            ),
+            ("openai", CANARY, None, false),
+            ("anthropic", "", Some("claude_client_login"), false),
+        ] {
+            captured.lock().unwrap().clear();
+            let mut config =
+                single_binding_config(&format!("sub-{format}"), &endpoint, format, style, key);
+            config.provider_security.claude_trusted_proxy_origins = vec![endpoint.clone()];
+            let _ = discover_model_limits(&config, &discovery_http_client()).await;
+            let seen = captured.lock().unwrap().clone();
+            if !reaches {
+                assert!(seen.is_empty(), "{format} {style:?}: {seen:?}");
+                continue;
+            }
+            assert!(!seen.is_empty(), "{format} {style:?}: no request");
+            for headers in &seen {
+                assert_eq!(headers["authorization"], format!("Bearer {CANARY}"));
+                assert!(headers.get("x-api-key").is_none());
+                assert_eq!(
+                    headers["anthropic-beta"],
+                    mw_core::claude_subscription::OAUTH_BETA
+                );
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+            }
+        }
+    }
+
+    /// review #3865: the refusal sits before every branch, so an Ollama
+    /// metadata provider with a Claude.ai token sends no request on any path.
     #[tokio::test]
     async fn claude_subscription_tokens_never_reach_ollama_metadata() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6039,9 +5738,12 @@ mod tests {
             &endpoint,
             &ProviderFormat::Ollama
         ));
-        for key in ["sk-ant-oat01-example", "sk-ant-ort01-example"] {
+        for key in [
+            concat!("sk", "-ant-oat01-example"),
+            concat!("sk", "-ant-ort01-example"),
+        ] {
             let config = single_binding_config("ollama-oauth", &endpoint, "ollama", None, key);
-            let limits = discover_for_test(&config, &discovery_http_client())
+            let limits = discover_model_limits(&config, &discovery_http_client())
                 .await
                 .limits;
             assert!(!limits.contains_key("mini"), "{key}: {limits:?}");
@@ -6154,7 +5856,7 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
 
         assert_eq!(limits["open"].context, 128000);
         assert_eq!(limits["open"].output, 4096);
@@ -6261,7 +5963,7 @@ mod tests {
                 && credential_hash == crate::auth::sha256_hex(b"")
         ));
 
-        let limits = discover_for_test(&config, &discovery_http_client())
+        let limits = discover_model_limits(&config, &discovery_http_client())
             .await
             .limits;
 
@@ -6335,7 +6037,7 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
 
         assert_eq!(limits["openai"].context, 128000);
         assert_eq!(limits["openai"].output, 16384);
@@ -6631,7 +6333,7 @@ mod tests {
         assert_eq!(off.variants, None);
     }
 
-    /// The shipped default no longer guesses
+    /// Owner decision 2026-10-20 (S7): the shipped default no longer guesses
     /// levels for an Ollama "thinking" model that names none, so such a model
     /// advertises reasoning support with the single `default` choice (the
     /// advertisement side is pinned in `handlers::admin` tests).
@@ -6870,7 +6572,7 @@ mod tests {
         .expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let limits = discover_for_test(&config, &client).await.limits;
+        let limits = discover_model_limits(&config, &client).await.limits;
 
         let metadata = limits.get("glm").expect("route glm should be discovered");
         assert_eq!(metadata.context, 524_288);
@@ -6936,7 +6638,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert_eq!(result.limits.len(), 2);
         assert!(result.limits.contains_key("route-a"));
@@ -6982,36 +6684,15 @@ mod tests {
 
         let seeds = seed_limits_from_declarations(&config);
 
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let selected = build_selected_source_registry(&config, credentials.clone());
-        let by_route = selected
-            .bindings
-            .iter()
-            .filter(|(_, binding)| {
-                matches!(
-                    &binding.metadata,
-                    SelectedMetadata::Valid {
-                        source_key: Some(_),
-                        ..
-                    }
-                )
-            })
-            .map(|(route, _)| (route.clone(), ProviderObservation::Unknown))
+        let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut route_bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(&config, &mut source_registry, &mut route_bindings);
+        let observations: HashMap<_, (_, ProviderObservation)> = source_registry
+            .into_iter()
+            .map(|(key, provider)| (key, (provider, ProviderObservation::Unknown)))
             .collect();
-        let pass = selected_fixture_pass(&config, credentials, by_route).unwrap();
-        let computed =
-            compute_selected_route_limits(&config, &pass.selected, &pass.observations, false)
-                .unwrap();
-        let limits = test_projection(&config, &pass.run).limits;
-        let synthesized_bindings = computed.failed_declarations;
-        let seeds = test_projection(
-            &config,
-            &DiscoveryRun {
-                limits: seeds,
-                ..Default::default()
-            },
-        )
-        .limits;
+        let (limits, _, synthesized_bindings) =
+            compute_route_limits(&config, &route_bindings, &observations);
 
         assert_eq!(seeds, limits, "seed must be the all-Unknown projection");
         assert!(synthesized_bindings.is_empty());
@@ -7025,11 +6706,12 @@ mod tests {
     }
 
     #[test]
-    fn selected_computation_matches_real_discovery_on_shared_corpus() {
-        // Corpus drift guard covers exact/wildcard routes, invalid metadata
-        // and failed sources. Reprojecting the actual owned selected pass must
-        // retain both terminal outputs and refreshed/degraded provenance.
-        // A separate real pass checks deterministic public output. Also asserts
+    fn compute_route_limits_matches_discover_model_limits_on_shared_corpus() {
+        // Pure-move drift guard: for a corpus covering wildcard routes,
+        // non-wildcard routes, source_key:None bindings, Failed-only sources,
+        // and mixed Known+Failed routes, feeding compute_route_limits the
+        // same observation map discover_model_limits assembled must produce
+        // byte-identical limits and refreshed_routes. Also asserts
         // determinism across two full discovery runs.
         let corpus: ModelWardenConfig = serde_json::from_value(json!({
             "version": "compute-limits-corpus",
@@ -7082,33 +6764,36 @@ mod tests {
         let client = rt.block_on(async { discovery_http_client() });
 
         // Failed-probe source: bind to a closed port (connection refused).
-        // Reuse the exact captured selected observation store; no bare
-        // observation map or provider-participant reconstruction is accepted.
-        let pass_a = rt.block_on(discovered_run(&corpus));
-        let run_a = test_projection(&corpus, &pass_a.run);
+        // To assemble the exact observation map a run produced, run the full
+        // discovery twice and replay its observations into compute_route_limits.
+        let run_a = rt.block_on(discover_model_limits(&corpus, &client));
 
         // Rebuild the registry + observations the way the loop does (no
         // probes — replay run_a's snapshotted observations is not possible
-        // from outside; reproject the actual owned selected pass with the same
+        // from outside, so re-derive via build_source_registry + the same
         // probe calls is the in-process equivalent).
-        let computed =
-            compute_selected_route_limits(&corpus, &pass_a.selected, &pass_a.observations, false)
-                .unwrap();
-        let refreshed_routes = computed.refreshed_routes;
-        let synthesized_bindings = computed.failed_declarations;
-        let limits = test_projection(
-            &corpus,
-            &DiscoveryRun {
-                limits: computed.limits,
-                snapshots: computed.snapshots,
-                ..Default::default()
-            },
-        )
-        .limits;
+        let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut route_bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(&corpus, &mut source_registry, &mut route_bindings);
+        let observations: HashMap<DiscoverySourceKey, (ProviderConfig, ProviderObservation)> = rt
+            .block_on(async {
+                let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let mut map = HashMap::new();
+                for (source_key, provider) in source_registry {
+                    let observation =
+                        probe_source(&semaphore, &client, &provider, &corpus.provider_security)
+                            .await;
+                    map.insert(source_key, (provider, observation));
+                }
+                map
+            });
+
+        let (limits, refreshed_routes, synthesized_bindings) =
+            compute_route_limits(&corpus, &route_bindings, &observations);
 
         assert_eq!(
             limits, run_a.limits,
-            "selected computation must match the discovery loop byte-for-byte"
+            "compute_route_limits output must match the discovery loop byte-for-byte"
         );
         assert_eq!(
             refreshed_routes, run_a.refreshed_routes,
@@ -7118,7 +6803,10 @@ mod tests {
         // its Failed probe synthesizes a declared projection. The provenance
         // set is keyed exactly by that binding while the projection remains
         // part of the failover-safe intersection.
-        let synthesized_routes: Vec<&String> = synthesized_bindings.iter().collect();
+        let synthesized_routes: Vec<&String> = synthesized_bindings
+            .iter()
+            .map(|(route, _)| route)
+            .collect();
         assert!(
             synthesized_routes
                 .iter()
@@ -7128,7 +6816,7 @@ mod tests {
         );
 
         // Determinism: a second full run produces the same limits shape.
-        let run_b = rt.block_on(discover_for_test(&corpus, &client));
+        let run_b = rt.block_on(discover_model_limits(&corpus, &client));
         let a_keys: std::collections::BTreeSet<_> = run_a.limits.keys().collect();
         let b_keys: std::collections::BTreeSet<_> = run_b.limits.keys().collect();
         assert_eq!(a_keys, b_keys, "discovery must be deterministic on routes");
@@ -7206,7 +6894,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         let advertised = result
             .limits
@@ -7226,7 +6914,7 @@ mod tests {
 
         // Handler-layer resolve order: the synthesized entry must survive
         // resolve_model_limit end-to-end.
-        let route_map = inline_first_routes_for_test(&config);
+        let route_map = config.route.clone();
         let resolved = crate::handlers::admin::resolve_model_limit(
             "mini",
             &config.model_limits,
@@ -7276,7 +6964,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
         assert!(
             !result.limits.contains_key("mini"),
             "P2: zero-info aggregates must not be advertised (parity with :2936)"
@@ -7285,27 +6973,42 @@ mod tests {
 
     #[test]
     fn snapshot_and_limits_maps_agree_on_unknown_declared_wildcard() {
-        let config = declaration_config_for_test(
-            "gpt-*",
-            "gpt-a",
-            Some(json!({"input":{"text":true,"image":true},"output":{"text":true}})),
-            Some(1_000_000),
-        );
-        let projection = observed_case_for_test(&config, ProviderObservation::Unknown);
-        assert_eq!(projection.limits.len(), 1);
+        // Dual-map parity (P1/P3): wildcard route + Unknown + declared caps.
+        let binding = RouteBinding {
+            route_key: "gpt-*".into(),
+            source_key: Some(DiscoverySourceKey::Inventory {
+                account_ref: "acct".into(),
+                transport_ref: "chat".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "wildcard".into(),
+            priority: 1,
+            configured_model: Some("gpt-a".into()),
+            declared_capabilities: Some(serde_json::json!({
+                "input": {"text": true, "image": true},
+                "output": {"text": true}
+            })),
+            declared_context_window: Some(1_000_000),
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let observation = ProviderObservation::Unknown;
+
+        // Limits-map shape (loop/wildcard arm): raw synthesized entry.
+        let limits = binding_limits_from_observation(&binding, Some(&observation));
+        assert_eq!(limits.len(), 1);
         assert_eq!(
-            projection.limits["gpt-*"].capabilities.as_ref().unwrap()["input"]["image"],
+            limits[0].capabilities.as_ref().unwrap()["input"]["image"],
             json!(true)
         );
-        let snapshot = &projection.snapshots["gpt-*"][0];
+
+        // Snapshot shape: single → raw (NOT aggregate-of-1), status Known.
+        let snapshot = snapshot_for_binding(&binding, Some(&observation));
         assert_eq!(
             snapshot.observation_status,
             DiscoveryObservationStatus::Known
         );
-        let caps = snapshot
-            .capabilities
-            .as_ref()
-            .expect("snapshot capabilities");
+        let caps = snapshot.capabilities.expect("snapshot capabilities");
         assert_eq!(caps["input"]["image"], json!(true));
         assert_eq!(caps["attachment"], json!(true));
     }
@@ -7380,19 +7083,16 @@ mod tests {
         }))
         .unwrap();
 
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let pass = selected_fixture_pass(
-            &config,
-            credentials,
-            HashMap::from([("mini".into(), ProviderObservation::Failed)]),
-        )
-        .unwrap();
-        let computed =
-            compute_selected_route_limits(&config, &pass.selected, &pass.observations, false)
-                .unwrap();
-        let limits = test_projection(&config, &pass.run).limits;
-        let refreshed_routes = pass.run.refreshed_routes;
-        let synthesized_bindings = computed.failed_declarations;
+        let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut route_bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(&config, &mut source_registry, &mut route_bindings);
+        let observations: HashMap<_, (_, ProviderObservation)> = source_registry
+            .into_iter()
+            .map(|(key, provider)| (key, (provider, ProviderObservation::Failed)))
+            .collect();
+
+        let (limits, refreshed_routes, synthesized_bindings) =
+            compute_route_limits(&config, &route_bindings, &observations);
 
         let advertised = limits
             .get("mini")
@@ -7412,16 +7112,17 @@ mod tests {
             "the synthesized binding has degraded provenance"
         );
         assert_eq!(
-            synthesized_bindings.iter().next().unwrap().as_str(),
+            synthesized_bindings.iter().next().unwrap().0,
             "mini",
             "provenance keyed by route"
         );
     }
 
     #[test]
-    fn nonprimary_failed_declaration_does_not_join_selected_metadata() {
-        // A nonprimary declaration cannot shape the selected first binding,
-        // register another source, or manufacture degraded provenance.
+    fn failed_declared_binding_joins_known_sibling_modalities() {
+        // A failed probe does not erase the operator's model declaration.
+        // The text-only fallback remains eligible for failover, so its
+        // image:false declaration must veto the Known sibling's image:true.
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "failed-synth-veto",
             "api_key": "",
@@ -7452,44 +7153,44 @@ mod tests {
         }))
         .unwrap();
 
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let pass = selected_fixture_pass(
-            &config,
-            credentials,
-            HashMap::from([(
-                "mixed".into(),
-                ProviderObservation::Known(Box::new(ModelLimitConfig {
-                    context: 100_000,
-                    output: 4096,
-                    capabilities: Some(
-                        json!({"input":{"text":true,"image":true},"output":{"text":true}}),
-                    ),
-                    ..Default::default()
-                })),
-            )]),
-        )
-        .unwrap();
-        assert_eq!(pass.selected.sources.len(), 1);
-        assert!(
-            pass.selected
-                .sources
-                .values()
-                .all(|provider| provider.endpoint.contains("live.test"))
-        );
-        let computed =
-            compute_selected_route_limits(&config, &pass.selected, &pass.observations, false)
-                .unwrap();
-        let limits = test_projection(&config, &pass.run).limits;
-        let advertised = limits
-            .get("mixed")
-            .expect("selected first route advertised");
+        let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut route_bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(&config, &mut source_registry, &mut route_bindings);
+        let observations: HashMap<_, (_, ProviderObservation)> = source_registry
+            .into_iter()
+            .map(|(key, provider)| {
+                // vision-model probes Known with image:true; text-only's
+                // upstream is unreachable (Failed).
+                let observation = if provider.endpoint.contains("live.test") {
+                    ProviderObservation::Known(Box::new(ModelLimitConfig {
+                        context: 100_000,
+                        output: 4_096,
+                        capabilities: Some(serde_json::json!({
+                            "input": {"text": true, "image": true},
+                            "output": {"text": true}
+                        })),
+                        ..Default::default()
+                    }))
+                } else {
+                    ProviderObservation::Failed
+                };
+                (key, (provider, observation))
+            })
+            .collect();
+
+        let (limits, _, synthesized_bindings) =
+            compute_route_limits(&config, &route_bindings, &observations);
+
+        let advertised = limits.get("mixed").expect("mixed route advertised");
         assert_eq!(
             advertised.capabilities.as_ref().unwrap()["input"]["image"],
-            json!(true)
+            json!(true),
+            "the union keeps the Known sibling's image support; image routing skips the declared false binding"
         );
-        assert!(
-            computed.failed_declarations.is_empty(),
-            "ignored nonprimary declarations never enter provenance"
+        assert_eq!(
+            synthesized_bindings.len(),
+            1,
+            "only the Failed+declared binding"
         );
     }
 
@@ -7513,35 +7214,68 @@ mod tests {
         }))
         .unwrap();
 
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let pass = selected_fixture_pass(
-            &config,
-            credentials,
-            HashMap::from([("bare".into(), ProviderObservation::Failed)]),
-        )
-        .unwrap();
-        let computed =
-            compute_selected_route_limits(&config, &pass.selected, &pass.observations, false)
-                .unwrap();
-        let limits = test_projection(&config, &pass.run).limits;
-        let synthesized_bindings = computed.failed_declarations;
+        let mut source_registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut route_bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(&config, &mut source_registry, &mut route_bindings);
+        let observations: HashMap<_, (_, ProviderObservation)> = source_registry
+            .into_iter()
+            .map(|(key, provider)| (key, (provider, ProviderObservation::Failed)))
+            .collect();
 
+        let (limits, _, synthesized_bindings) =
+            compute_route_limits(&config, &route_bindings, &observations);
         assert!(!limits.contains_key("bare"));
         assert!(synthesized_bindings.is_empty());
     }
 
     #[test]
     fn failed_with_declaration_snapshot_reports_failed_with_populated_projection() {
-        let config =
-            declaration_config_for_test("m", "m", Some(declared_caps_json(true)), Some(500_000));
-        let projection = observed_case_for_test(&config, ProviderObservation::Failed);
-        let snapshot = &projection.snapshots["m"][0];
+        // Dashboard truth: the snapshot status stays Failed (real outage)
+        // even though the advertised projection is populated.
+        let binding = binding_with_declared(Some(declared_caps_json(true)), Some(500_000));
+        let observation = ProviderObservation::Failed;
+        let snapshot = snapshot_for_binding(&binding, Some(&observation));
         assert_eq!(
             snapshot.observation_status,
             DiscoveryObservationStatus::Failed,
             "snapshot must report the real probe outcome, not the synthesized advertisement"
         );
         assert_eq!(snapshot.numeric_limits.get("context"), Some(&500_000));
+    }
+
+    #[test]
+    fn synthesized_declared_participant_joins_union_against_contradicting_sibling() {
+        // Guard: synthesis feeds INTO aggregate_route_limits unchanged. A
+        // synthesized (Unknown+declared) participant joins the union with a
+        // Known participant that reported image=false; the declaration keeps
+        // the route's image promise and image routing skips the false binding.
+        let synthesized = apply_binding_declared_capabilities(
+            &binding_with_declared(Some(declared_caps_json(true)), None),
+            ModelLimitConfig::default(),
+        );
+        let known_contradicting = ModelLimitConfig {
+            context: 100_000,
+            output: 4_096,
+            capabilities: Some(serde_json::json!({
+                "input": {"text": true, "image": false},
+                "output": {"text": true}
+            })),
+            ..Default::default()
+        };
+        let observations = vec![
+            (1u32, ProviderObservation::Known(Box::new(synthesized))),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(known_contradicting)),
+            ),
+        ];
+        let aggregated =
+            aggregate_route_limits("union-guard-route", &observations).expect("aggregated");
+        assert_eq!(
+            aggregated.capabilities.as_ref().unwrap()["input"]["image"],
+            json!(true),
+            "the synthesized declaration's true wins the union; request-time image routing skips the explicit false"
+        );
     }
 
     #[tokio::test]
@@ -7588,7 +7322,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
         let advertised = result
             .limits
             .get("mini")
@@ -7648,7 +7382,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
         let advertised = result.limits.get("mini").expect("advertised");
         assert_eq!(advertised.context, 1_000_000, "context advertised");
         assert!(advertised.capabilities.is_some(), "caps advertised");
@@ -7701,7 +7435,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
         let advertised = result
             .limits
             .get("mini")
@@ -7758,7 +7492,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
         let advertised = result.limits.get("mini").expect("advertised");
         assert_eq!(
             advertised.capabilities.as_ref().unwrap()["input"]["image"],
@@ -7768,29 +7502,30 @@ mod tests {
 
     #[test]
     fn missing_variants_and_empty_variants_treated_uniformly_with_declaration() {
-        let config = declaration_config_for_test(
-            "m",
-            "m",
-            Some(json!({"input":{"text":true,"image":true},"output":{"text":true}})),
-            None,
-        );
+        // Blind M-NEW: variants None vs {} must be uniform when a declared
+        // contract exists (both synthesize).
+        let observation_none = ProviderObservation::Known(Box::new(ModelLimitConfig {
+            ..Default::default()
+        }));
+        let observation_empty = ProviderObservation::Known(Box::new(ModelLimitConfig {
+            variants: Some(json!({})),
+            ..Default::default()
+        }));
         for (label, observation) in [
-            (
-                "variants-missing",
-                ProviderObservation::Known(Box::default()),
-            ),
-            (
-                "variants-empty",
-                ProviderObservation::Known(Box::new(ModelLimitConfig {
-                    variants: Some(json!({})),
-                    ..Default::default()
-                })),
-            ),
+            ("variants-missing", &observation_none),
+            ("variants-empty", &observation_empty),
         ] {
-            let projection = observed_case_for_test(&config, observation);
-            assert_eq!(projection.limits.len(), 1, "{label}: synthesized");
+            let binding = binding_with_declared(
+                Some(serde_json::json!({
+                    "input": {"text": true, "image": true},
+                    "output": {"text": true}
+                })),
+                None,
+            );
+            let limits = binding_limits_from_observation(&binding, Some(observation));
+            assert_eq!(limits.len(), 1, "{label}: synthesized");
             assert_eq!(
-                projection.limits["m"].capabilities.as_ref().unwrap()["input"]["image"],
+                limits[0].capabilities.as_ref().unwrap()["input"]["image"],
                 json!(true),
                 "{label}"
             );
@@ -7801,12 +7536,12 @@ mod tests {
     fn non_object_discovered_with_object_declaration_replaces() {
         // Blind I-NEW #4 regression: non-object discovered caps + proper
         // object declaration WITHOUT image → declaration replaces.
-        let binding = declaration_for_test(Some(declared_caps_json(false)), None);
+        let binding = binding_with_declared(Some(declared_caps_json(false)), None);
         let discovered = ModelLimitConfig {
             capabilities: Some(json!("garbage")),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         let caps = merged
             .capabilities
             .expect("declared object replaces garbage");
@@ -7863,7 +7598,7 @@ mod tests {
         .unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         let advertised = result
             .limits
@@ -7874,7 +7609,7 @@ mod tests {
         assert_eq!(caps["attachment"], json!(true));
         assert_eq!(advertised.context, 1_000_000);
 
-        let route_map = inline_first_routes_for_test(&config);
+        let route_map = config.route.clone();
         let resolved = crate::handlers::admin::resolve_model_limit(
             "mini",
             &config.model_limits,
@@ -7888,27 +7623,43 @@ mod tests {
 
     #[test]
     fn wildcard_glob_miss_with_declaration_synthesizes() {
-        let config = declaration_config_for_test(
-            "gpt-*",
-            "gpt-a",
-            Some(json!({"input":{"text":true,"image":true},"output":{"text":true}})),
-            Some(1_000_000),
-        );
+        // Wildcard route whose glob matches NOTHING in a Known catalog, with
+        // a declared contract → synthesized projection (I-1 unification).
+        let binding = RouteBinding {
+            route_key: "gpt-*".into(),
+            source_key: Some(DiscoverySourceKey::Inventory {
+                account_ref: "acct".into(),
+                transport_ref: "chat".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "wildcard".into(),
+            priority: 1,
+            configured_model: Some("gpt-a".into()),
+            declared_capabilities: Some(serde_json::json!({
+                "input": {"text": true, "image": true},
+                "output": {"text": true}
+            })),
+            declared_context_window: Some(1_000_000),
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        // Known catalog whose variants match the gpt-* glob NOWHERE.
         let observation = ProviderObservation::Known(Box::new(ModelLimitConfig {
-            variants: Some(json!({"claude-sonnet-4":{"context":200000,"output":8192}})),
+            variants: Some(serde_json::json!({
+                "claude-sonnet-4": {"context": 200000, "output": 8192}
+            })),
             ..Default::default()
         }));
-        let projection = observed_case_for_test(&config, observation);
+
+        let limits = binding_limits_from_observation(&binding, Some(&observation));
+        assert_eq!(limits.len(), 1, "name-miss + declared → synthesized");
         assert_eq!(
-            projection.limits.len(),
-            1,
-            "name-miss + declared yields a synthesized contract"
-        );
-        assert_eq!(
-            projection.limits["gpt-*"].capabilities.as_ref().unwrap()["input"]["image"],
+            limits[0].capabilities.as_ref().unwrap()["input"]["image"],
             json!(true)
         );
-        let snapshot = &projection.snapshots["gpt-*"][0];
+
+        // Snapshot parity: status Known, caps projected.
+        let snapshot = snapshot_for_binding(&binding, Some(&observation));
         assert_eq!(
             snapshot.observation_status,
             DiscoveryObservationStatus::Known
@@ -7920,19 +7671,19 @@ mod tests {
     fn non_object_declared_capabilities_ignored_consistently() {
         // M-1 symmetry: a malformed (non-object) declaration is ignored in
         // BOTH discovered-shapes — discovered caps survive untouched.
-        let binding = declaration_for_test(Some(json!("garbage")), None);
+        let binding = binding_with_declared(Some(json!("garbage")), None);
         let discovered = ModelLimitConfig {
             capabilities: Some(serde_json::json!({"toolcall": true})),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&binding, discovered.clone());
+        let merged = apply_binding_declared_capabilities(&binding, discovered.clone());
         assert_eq!(merged.capabilities, discovered.capabilities);
 
         // Non-object discovered + non-object declared → stays None rather
         // than publishing garbage.
-        let binding2 = declaration_for_test(Some(json!("garbage")), None);
+        let binding2 = binding_with_declared(Some(json!("garbage")), None);
         let discovered2 = ModelLimitConfig::default();
-        let merged2 = apply_selected_declaration(&binding2, discovered2);
+        let merged2 = apply_binding_declared_capabilities(&binding2, discovered2);
         assert!(merged2.capabilities.is_none());
     }
 
@@ -7977,7 +7728,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         // Wildcard aggregates all matching entries into ONE route-key
         assert!(result.limits.contains_key("gpt-*"));
@@ -8032,7 +7783,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert!(result.limits.contains_key("my-gpt"));
         assert_eq!(result.limits["my-gpt"].context, 128000);
@@ -8061,7 +7812,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert!(!result.refreshed_routes.contains("fail-route"));
     }
@@ -8101,7 +7852,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert!(result.refreshed_routes.contains("ok-route"));
     }
@@ -8145,7 +7896,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert_eq!(result.limits["m1"].context, 200000);
         assert_eq!(result.limits["m1"].output, 8192);
@@ -8187,7 +7938,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert_eq!(result.limits["m1"].context, 200000);
         assert_eq!(result.limits["m1"].output, 0);
@@ -8231,14 +7982,14 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         assert_eq!(result.limits["m1"].context, 200000);
         assert_eq!(result.limits["m1"].output, 16384);
     }
 
     #[tokio::test]
-    async fn discovery_uses_configured_first_even_when_successor_has_lower_priority() {
+    async fn discovery_run_metadata_from_lowest_priority() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8259,25 +8010,9 @@ mod tests {
             )
         }
 
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_probe = first_calls.clone();
-        let successor_probe = successor_calls.clone();
         let app = Router::new()
-            .route(
-                "/high/v1/models",
-                get(move || {
-                    first_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_high()
-                }),
-            )
-            .route(
-                "/low/v1/models",
-                get(move || {
-                    successor_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_low()
-                }),
-            );
+            .route("/high/v1/models", get(models_handler_high))
+            .route("/low/v1/models", get(models_handler_low));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -8310,14 +8045,11 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
-        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            successor_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a healthy configured successor is never probed"
-        );
-        assert_eq!(result.limits["m1"].context, 200000);
+        let result = discover_model_limits(&config, &client).await;
+
+        // context = min(200000, 100000) = 100000 (minimum positive regardless priority)
+        assert_eq!(result.limits["m1"].context, 100000);
+        // output = min(8192, 16384) = 8192 (min positive when all have positive output)
         assert_eq!(result.limits["m1"].output, 8192);
     }
 
@@ -8352,7 +8084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn known_first_discovery_ignores_unknown_successor() {
+    async fn discovery_run_known_plus_unknown() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8368,17 +8100,9 @@ mod tests {
             (StatusCode::OK, Json(json!({"data": [{"id": "m1"}]})))
         }
 
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = successor_calls.clone();
         let app = Router::new()
             .route("/known/v1/models", get(models_handler_known))
-            .route(
-                "/unknown/v1/models",
-                get(move || {
-                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_unknown()
-                }),
-            );
+            .route("/unknown/v1/models", get(models_handler_unknown));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -8397,17 +8121,16 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
-        assert_eq!(successor_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // The selected first source owns these numbers.
+        // Known context survives; Unknown does not lower it
         assert_eq!(result.limits["m1"].context, 500000);
         assert_eq!(result.limits["m1"].output, 8192);
         assert!(result.refreshed_routes.contains("m1"));
     }
 
     #[tokio::test]
-    async fn known_first_discovery_ignores_unavailable_successor() {
+    async fn discovery_run_known_plus_failed() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8440,17 +8163,16 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
-        // The selected first source owns these numbers; the unavailable
-        // configured successor is never an alternative source.
+        // Known provider supplies context/output; Failed provider does not lower them
         assert_eq!(result.limits["m1"].context, 100000);
         assert_eq!(result.limits["m1"].output, 8192);
         assert!(result.refreshed_routes.contains("m1"));
     }
 
     #[tokio::test]
-    async fn unknown_first_refreshes_without_adopting_a_successor() {
+    async fn discovery_run_unknown_plus_unknown() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8458,32 +8180,7 @@ mod tests {
             (StatusCode::OK, Json(json!({"data": [{"id": "m1"}]})))
         }
 
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_observed = first_calls.clone();
-        let successor_observed = successor_calls.clone();
-        let app = Router::new().route(
-            "/v1/models",
-            get(move |headers: axum::http::HeaderMap| {
-                let first = first_observed.clone();
-                let successor = successor_observed.clone();
-                async move {
-                    match headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                    {
-                        Some("Bearer k1") => {
-                            first.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Some("Bearer k2") => {
-                            successor.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        _ => panic!("unexpected fixture authorization"),
-                    }
-                    models_handler().await
-                }
-            }),
-        );
+        let app = Router::new().route("/v1/models", get(models_handler));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -8503,17 +8200,15 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
-        // The selected Unknown refreshes without a numeric limit or successor probe.
+        // Both Unknown: route refreshed but no numeric limit inserted
         assert!(result.refreshed_routes.contains("m1"));
         assert!(!result.limits.contains_key("m1"));
-        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(successor_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn unknown_first_discovery_does_not_adopt_known_successor() {
+    async fn discovery_run_priority1_unknown_priority2_known_metadata() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8529,25 +8224,9 @@ mod tests {
             )
         }
 
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_probe = first_calls.clone();
-        let successor_probe = successor_calls.clone();
         let app = Router::new()
-            .route(
-                "/u/v1/models",
-                get(move || {
-                    first_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_unknown()
-                }),
-            )
-            .route(
-                "/k/v1/models",
-                get(move || {
-                    successor_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_known()
-                }),
-            );
+            .route("/u/v1/models", get(models_handler_unknown))
+            .route("/k/v1/models", get(models_handler_known));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -8566,24 +8245,15 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
-        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            successor_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a healthy configured successor is never probed"
-        );
-        assert!(!result.limits.contains_key("m1"));
-        assert_eq!(result.snapshots["m1"].len(), 1);
-        assert_eq!(
-            result.snapshots["m1"][0].observation_status,
-            DiscoveryObservationStatus::Unknown
-        );
-        assert!(result.snapshots["m1"][0].numeric_limits.is_empty());
+        let result = discover_model_limits(&config, &client).await;
+
+        // Context and output come from priority 2 (Known); Unknown supplies nothing
+        assert_eq!(result.limits["m1"].context, 200000);
+        assert_eq!(result.limits["m1"].output, 8192);
     }
 
     #[tokio::test]
-    async fn configured_first_window_is_not_reduced_by_successor() {
+    async fn discovery_run_context_min_reversed_priority() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -8604,25 +8274,9 @@ mod tests {
             )
         }
 
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_probe = first_calls.clone();
-        let successor_probe = successor_calls.clone();
         let app = Router::new()
-            .route(
-                "/hi/v1/models",
-                get(move || {
-                    first_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_high_ctx()
-                }),
-            )
-            .route(
-                "/lo/v1/models",
-                get(move || {
-                    successor_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_low_ctx()
-                }),
-            );
+            .route("/hi/v1/models", get(models_handler_high_ctx))
+            .route("/lo/v1/models", get(models_handler_low_ctx));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -8641,100 +8295,12 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
-        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            successor_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a healthy configured successor is never probed"
-        );
-        assert_eq!(result.limits["m1"].context, 1000000);
-        assert_eq!(result.limits["m1"].output, 16384);
-    }
+        let result = discover_model_limits(&config, &client).await;
 
-    #[tokio::test]
-    async fn dropping_discovery_pass_closes_all_in_flight_probe_connections() {
-        use std::time::Duration;
-        use tokio::{
-            io::AsyncReadExt,
-            net::{TcpListener, TcpStream},
-        };
-
-        async fn receive_probe(listener: &TcpListener) -> TcpStream {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let mut received = 0;
-            while !request[..received]
-                .windows(4)
-                .any(|part| part == b"\r\n\r\n")
-            {
-                let count = socket.read(&mut request[received..]).await.unwrap();
-                assert_ne!(count, 0, "expected a complete discovery request");
-                received += count;
-            }
-            assert!(request[..received].starts_with(b"GET /v1/models HTTP/1.1\r\n"));
-            socket
-        }
-
-        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = ModelWardenConfig::default_valid();
-        config.route.clear();
-        for (route, listener) in [("first", &first), ("second", &second)] {
-            let addr = listener.local_addr().unwrap();
-            config.route.insert(
-                route.to_owned(),
-                vec![ProviderConfig {
-                    name: route.to_owned(),
-                    endpoint: format!("http://{addr}/v1"),
-                    api_key: "fixture-key".into(),
-                    format: ProviderFormat::OpenAI,
-                    priority: 1,
-                    model: "fixture-model".into(),
-                    ..Default::default()
-                }],
-            );
-        }
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let mut scheduler = DiscoveryScheduler::new();
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        let mut pass = Box::pin(discover_model_limits_admitted(
-            &config,
-            credentials,
-            &client,
-            &mut scheduler,
-            &catalogs,
-        ));
-        let received = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(receive_probe(&first), receive_probe(&second))
-        });
-        let (mut first_probe, mut second_probe) = tokio::select! {
-            biased;
-            _ = &mut pass => panic!("discovery pass returned before either reply"),
-            sockets = received => sockets.expect("both discovery probes must send a request"),
-        };
-
-        // Both peers are holding their replies. The request timeout is ten
-        // seconds, so it cannot account for EOF within these two bounds.
-        drop(pass);
-        let mut first_byte = [0; 1];
-        let mut second_byte = [0; 1];
-        let (first_read, second_read) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(
-                first_probe.read(&mut first_byte),
-                second_probe.read(&mut second_byte),
-            )
-        })
-        .await
-        .expect("dropping the discovery pass must close both probe connections");
-        assert_eq!(first_read.unwrap(), 0);
-        assert_eq!(second_read.unwrap(), 0);
+        // context = min(1_000_000, 524_288) = 524_288 regardless of priority
+        assert_eq!(result.limits["m1"].context, 524_288);
+        // output = min(16384, 8192) = 8192
+        assert_eq!(result.limits["m1"].output, 8192);
     }
 
     #[tokio::test]
@@ -8793,7 +8359,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         // All 9 routes discovered
         assert_eq!(result.limits.len(), 9);
@@ -8861,7 +8427,7 @@ mod tests {
         })).expect("test config should deserialize");
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         // Exactly one generic catalog request for the shared account+transport
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
@@ -8873,7 +8439,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn independent_ollama_and_crof_routes_keep_their_own_limits() {
+    async fn discovery_run_ollama_crof_same_route_min_context_output_zero() {
         use axum::{
             Json, Router,
             extract::State,
@@ -8918,21 +8484,22 @@ mod tests {
             "version": "ollama-crof-test",
             "api_key": "",
             "route": {
-                "glm-ollama": [{"name": "ollama", "endpoint": endpoint.clone(), "api_key": "k1", "format": "ollama", "priority": 1, "model": "glm-5.2"}],
-                "glm-crof": [{"name": "crof", "endpoint": endpoint, "api_key": "k2", "format": "openai", "priority": 2, "model": "glm-5.2"}]
+                "glm": [
+                    {"name": "ollama", "endpoint": endpoint.clone(), "api_key": "k1", "format": "ollama", "priority": 1, "model": "glm-5.2"},
+                    {"name": "crof", "endpoint": endpoint, "api_key": "k2", "format": "openai", "priority": 2, "model": "glm-5.2"}
+                ]
             },
             "judge": {"provider_chain": [{"model": "j", "endpoint": "http://127.0.0.1:1", "api_key": ""}]},
             "audit": {"log_dir": "/tmp/mw-dr-ollama-crof", "retention_days": 1}
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
-        assert_eq!(result.limits["glm-ollama"].context, 524_288);
-        assert_eq!(result.limits["glm-ollama"].output, 0);
-        assert_eq!(result.limits["glm-crof"].context, 1_000_000);
-        assert_eq!(result.limits["glm-crof"].output, 131_072);
-        assert_eq!(show_count.load(Ordering::SeqCst), 1);
+        // Ollama context=524288, Crof context=1000000 → min=524288
+        assert_eq!(result.limits["glm"].context, 524_288);
+        // Ollama output=0, Crof output=131072 → one has zero output → aggregate output=0
+        assert_eq!(result.limits["glm"].output, 0);
     }
 
     #[tokio::test]
@@ -8970,7 +8537,7 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         // ONE aggregate under the route key
         assert!(result.limits.contains_key("claude-*"));
@@ -8988,6 +8555,7 @@ mod tests {
     fn custom_trusted_chatgpt_proxy_origin_accepted() {
         let security = ProviderSecurityConfig {
             chatgpt_trusted_proxy_origins: vec!["https://my-corporate-proxy.example.com".into()],
+            ..Default::default()
         };
         assert!(is_chatgpt_subscription_endpoint(
             "https://my-corporate-proxy.example.com/backend-api",
@@ -9029,6 +8597,7 @@ mod tests {
         let endpoint = format!("http://{addr}/backend-api");
         let security = ProviderSecurityConfig {
             chatgpt_trusted_proxy_origins: vec![format!("http://{addr}")],
+            ..Default::default()
         };
         assert!(is_chatgpt_subscription_endpoint(&endpoint, &security));
 
@@ -9082,42 +8651,53 @@ mod tests {
     }
 
     #[test]
-    fn intersection_both_models_support_image_keeps_image() {
-        let models = vec![
-            cap_limit(
-                100_000,
-                8_192,
-                Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+    fn intersection_both_providers_support_image_keeps_image() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    100_000,
+                    8_192,
+                    Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+                ))),
             ),
-            cap_limit(
-                200_000,
-                4_096,
-                Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    200_000,
+                    4_096,
+                    Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+                ))),
             ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("route-both-true", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         assert_eq!(result["input"]["image"], true);
         assert_eq!(result["input"]["text"], true);
     }
 
     #[test]
-    fn union_one_false_model_does_not_hide_image() {
-        let models = vec![
-            cap_limit(
-                100_000,
-                8_192,
-                Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+    fn union_one_false_binding_does_not_hide_image() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    100_000,
+                    8_192,
+                    Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+                ))),
             ),
-            cap_limit(
-                200_000,
-                4_096,
-                Some(caps(&[("text", true), ("image", false)], &[("text", true)])),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    200_000,
+                    4_096,
+                    Some(caps(&[("text", true), ("image", false)], &[("text", true)])),
+                ))),
             ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated = aggregate_route_limits("route-union", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         // Union: image supported by priority-1 despite priority-2's false.
         assert_eq!(result["input"]["image"], true);
@@ -9126,31 +8706,42 @@ mod tests {
 
     #[test]
     fn intersection_all_none_capabilities_keeps_none() {
-        let models = vec![
-            cap_limit(100_000, 8_192, None),
-            cap_limit(200_000, 4_096, None),
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(cap_limit(100_000, 8_192, None))),
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(cap_limit(200_000, 4_096, None))),
+            ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated = aggregate_route_limits("route-none", &observations).expect("aggregated");
         // No participant reported capabilities.
         assert!(aggregated.capabilities.is_none());
     }
 
     #[test]
-    fn union_unknown_model_capabilities_keep_positive_promises() {
+    fn union_unknown_provider_capabilities_keep_positive_promises() {
         // Provider A reports text/image support; Provider B has no capability
         // object. Unknown stays capable at request time and does not veto a
         // positive promise from a sibling.
-        let models = vec![
-            cap_limit(
-                100_000,
-                8_192,
-                Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    100_000,
+                    8_192,
+                    Some(caps(&[("text", true), ("image", true)], &[("text", true)])),
+                ))),
             ),
-            cap_limit(200_000, 4_096, None),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(cap_limit(200_000, 4_096, None))),
+            ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("route-none-excluded", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         assert_eq!(result["input"]["text"], true);
         assert_eq!(result["input"]["image"], true);
@@ -9160,14 +8751,17 @@ mod tests {
 
     #[test]
     fn intersection_reasoning_only_capabilities_leave_modalities_unknown() {
-        let models = vec![cap_limit(
-            100_000,
-            4_096,
-            Some(serde_json::json!({"reasoning": true})),
+        let observations = vec![(
+            1u32,
+            ProviderObservation::Known(Box::new(cap_limit(
+                100_000,
+                4_096,
+                Some(serde_json::json!({"reasoning": true})),
+            ))),
         )];
 
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("reasoning-only", &observations).expect("aggregated");
         let capabilities = aggregated
             .capabilities
             .expect("reasoning declaration retained");
@@ -9178,17 +8772,20 @@ mod tests {
 
     #[test]
     fn intersection_preserves_explicit_all_false_modality_directions() {
-        let models = vec![cap_limit(
-            100_000,
-            4_096,
-            Some(serde_json::json!({
-                "input": {"text": false, "audio": false, "image": false, "video": false, "pdf": false},
-                "output": {"text": false, "audio": false, "image": false, "video": false, "pdf": false}
-            })),
+        let observations = vec![(
+            1u32,
+            ProviderObservation::Known(Box::new(cap_limit(
+                100_000,
+                4_096,
+                Some(serde_json::json!({
+                    "input": {"text": false, "audio": false, "image": false, "video": false, "pdf": false},
+                    "output": {"text": false, "audio": false, "image": false, "video": false, "pdf": false}
+                })),
+            ))),
         )];
 
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("all-modalities-false", &observations).expect("aggregated");
         let capabilities = aggregated
             .capabilities
             .expect("explicit false declarations retained");
@@ -9204,23 +8801,23 @@ mod tests {
         let explicit_false = serde_json::json!({"input": {"image": false}});
         let unknown = serde_json::json!({"reasoning": true});
 
-        let mixed = vec![&supported, &explicit_false];
+        let mixed = vec![(1, &supported), (2, &explicit_false)];
         assert_eq!(union_modality_field(&mixed, "input", "image"), Some(true));
 
-        let true_and_unknown = vec![&supported, &unknown];
+        let true_and_unknown = vec![(1, &supported), (2, &unknown)];
         assert_eq!(
             union_modality_field(&true_and_unknown, "input", "image"),
             Some(true)
         );
 
-        let false_and_unknown = vec![&explicit_false, &unknown];
+        let false_and_unknown = vec![(1, &explicit_false), (2, &unknown)];
         assert_eq!(
             union_modality_field(&false_and_unknown, "input", "image"),
             None,
-            "one unknown model means the route cannot safely promise false"
+            "one unknown binding means the route cannot safely promise false"
         );
 
-        let all_false = vec![&explicit_false, &explicit_false];
+        let all_false = vec![(1, &explicit_false), (2, &explicit_false)];
         assert_eq!(
             union_modality_field(&all_false, "input", "image"),
             Some(false)
@@ -9228,83 +8825,95 @@ mod tests {
     }
 
     #[test]
-    fn union_boolean_is_false_only_when_every_model_reports_false() {
+    fn union_boolean_is_false_only_when_every_binding_reports_false() {
         let explicit_false = serde_json::json!({"toolcall": false});
         let supported = serde_json::json!({"toolcall": true});
         let unknown = serde_json::json!({"reasoning": true});
 
-        let all_false = vec![&explicit_false, &explicit_false];
+        let all_false = vec![(1, &explicit_false), (2, &explicit_false)];
         assert_eq!(union_boolean_field(&all_false, "toolcall"), Some(false));
 
-        let one_true = vec![&supported, &explicit_false];
+        let one_true = vec![(1, &supported), (2, &explicit_false)];
         assert_eq!(union_boolean_field(&one_true, "toolcall"), Some(true));
 
-        let false_and_unknown = vec![&explicit_false, &unknown];
+        let false_and_unknown = vec![(1, &explicit_false), (2, &unknown)];
         assert_eq!(
             union_boolean_field(&false_and_unknown, "toolcall"),
             None,
-            "an unknown model keeps the route's boolean promise unknown"
+            "an unknown binding keeps the route's boolean promise unknown"
         );
 
-        let all_unknown = vec![&unknown, &unknown];
+        let all_unknown = vec![(1, &unknown), (2, &unknown)];
         assert_eq!(union_boolean_field(&all_unknown, "toolcall"), None);
     }
 
     #[test]
     fn union_output_direction_follows_any_supported_binding() {
-        let models = vec![
-            cap_limit(
-                100_000,
-                8_192,
-                Some(caps(&[("text", true)], &[("text", true), ("image", true)])),
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    100_000,
+                    8_192,
+                    Some(caps(&[("text", true)], &[("text", true), ("image", true)])),
+                ))),
             ),
-            cap_limit(
-                200_000,
-                4_096,
-                Some(caps(&[("text", true)], &[("text", true), ("image", false)])),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    200_000,
+                    4_096,
+                    Some(caps(&[("text", true)], &[("text", true), ("image", false)])),
+                ))),
             ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("route-output-union", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         assert_eq!(result["output"]["image"], true);
     }
 
     #[test]
-    fn union_uses_any_model_for_non_modality_booleans() {
-        let models = vec![
-            ModelLimitConfig {
-                context: 100_000,
-                output: 8_192,
-                capabilities: Some(serde_json::json!({
-                    "toolcall": true,
-                    "temperature": true,
-                    "parallel_tool_calls": true,
-                    "input": {"text": true, "image": true},
-                    "output": {"text": true}
+    fn union_uses_any_binding_for_non_modality_booleans() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(ModelLimitConfig {
+                    context: 100_000,
+                    output: 8_192,
+                    capabilities: Some(serde_json::json!({
+                        "toolcall": true,
+                        "temperature": true,
+                        "parallel_tool_calls": true,
+                        "input": {"text": true, "image": true},
+                        "output": {"text": true}
+                    })),
+                    ..Default::default()
                 })),
-                ..Default::default()
-            },
-            ModelLimitConfig {
-                context: 200_000,
-                output: 4_096,
-                capabilities: Some(serde_json::json!({
-                    "toolcall": true,
-                    "temperature": false,
-                    "verbosity": false,
-                    "input": {"text": true, "image": false},
-                    "output": {"text": true}
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(ModelLimitConfig {
+                    context: 200_000,
+                    output: 4_096,
+                    capabilities: Some(serde_json::json!({
+                        "toolcall": true,
+                        "temperature": false,
+                        "verbosity": false,
+                        "input": {"text": true, "image": false},
+                        "output": {"text": true}
+                    })),
+                    ..Default::default()
                 })),
-                ..Default::default()
-            },
+            ),
         ];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated =
+            aggregate_route_limits("route-non-modality", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         // Request time now handles these three: tools and attachments skip
-        // the model; temperature, parallel_tool_calls and verbosity drop
-        // the parameter for that model. Each is advertised when any
-        // model supports it.
+        // the binding; temperature, parallel_tool_calls and verbosity drop
+        // the parameter for that binding. Each is advertised when any
+        // binding supports it.
         assert_eq!(result["toolcall"], true);
         assert_eq!(result["temperature"], true);
         assert_eq!(result["parallel_tool_calls"], true);
@@ -9317,40 +8926,45 @@ mod tests {
 
     #[test]
     fn intersection_keeps_only_common_codex_features_and_smallest_max_window() {
-        let models = vec![
-            cap_limit(
-                220_000,
-                0,
-                Some(serde_json::json!({
-                    "input": {"text": true, "image": true},
-                    "output": {"text": true},
-                    "codex": {
-                        "max_context_window": 800_000,
-                        "ultra": true,
-                        "fast": true,
-                        "multi_agent_v2": true,
-                        "image_detail_original": true
-                    }
-                })),
+        let observations = vec![
+            (
+                1,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    220_000,
+                    0,
+                    Some(serde_json::json!({
+                        "input": {"text": true, "image": true},
+                        "output": {"text": true},
+                        "codex": {
+                            "max_context_window": 800_000,
+                            "ultra": true,
+                            "fast": true,
+                            "multi_agent_v2": true,
+                            "image_detail_original": true
+                        }
+                    })),
+                ))),
             ),
-            cap_limit(
-                272_000,
-                0,
-                Some(serde_json::json!({
-                    "input": {"text": true, "image": true},
-                    "output": {"text": true},
-                    "codex": {
-                        "max_context_window": 700_000,
-                        "ultra": true,
-                        "fast": false,
-                        "multi_agent_v2": true,
-                        "image_detail_original": true
-                    }
-                })),
+            (
+                2,
+                ProviderObservation::Known(Box::new(cap_limit(
+                    272_000,
+                    0,
+                    Some(serde_json::json!({
+                        "input": {"text": true, "image": true},
+                        "output": {"text": true},
+                        "codex": {
+                            "max_context_window": 700_000,
+                            "ultra": true,
+                            "fast": false,
+                            "multi_agent_v2": true,
+                            "image_detail_original": true
+                        }
+                    })),
+                ))),
             ),
         ];
-        let merged =
-            normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary).unwrap();
+        let merged = aggregate_route_limits("chatgpt-composite", &observations).unwrap();
         let codex = &merged.capabilities.unwrap()["codex"];
         assert_eq!(codex["max_context_window"], 700_000);
         assert_eq!(codex["ultra"], true);
@@ -9359,22 +8973,28 @@ mod tests {
     }
 
     #[test]
-    fn selected_model_catalog_empty_has_no_advertisement() {
-        assert!(normalize_catalog_for_test(&[], ThinkingVocabulary::Intersection).is_none());
+    fn intersection_empty_known_returns_none() {
+        let observations: Vec<(u32, ProviderObservation)> = vec![
+            (1u32, ProviderObservation::Unknown),
+            (2u32, ProviderObservation::Failed),
+        ];
+        assert!(aggregate_route_limits("route-empty", &observations).is_none());
     }
 
     #[test]
     fn intersection_single_participant_passes_through_its_modalities() {
-        let models = vec![cap_limit(
-            100_000,
-            8_192,
-            Some(caps(
-                &[("text", true), ("image", true), ("video", true)],
-                &[("text", true)],
-            )),
+        let observations = vec![(
+            1u32,
+            ProviderObservation::Known(Box::new(cap_limit(
+                100_000,
+                8_192,
+                Some(caps(
+                    &[("text", true), ("image", true), ("video", true)],
+                    &[("text", true)],
+                )),
+            ))),
         )];
-        let aggregated = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let aggregated = aggregate_route_limits("route-single", &observations).expect("aggregated");
         let result = aggregated.capabilities.expect("capabilities present");
         assert_eq!(result["input"]["image"], true);
         assert_eq!(result["input"]["video"], true);
@@ -9385,7 +9005,7 @@ mod tests {
     /// something. A binding that reports no levels has no profile at all, so
     /// its value passes through and the strip-retry protects the request.
     #[test]
-    fn every_offered_level_resolves_on_each_supported_profile() {
+    fn every_offered_level_resolves_on_every_binding() {
         use mw_core::thinking::{
             RoundingPolicy, ThinkingLevel, ThinkingProfile, WireLevel, resolve_with,
         };
@@ -9444,22 +9064,29 @@ mod tests {
     }
 
     #[test]
-    fn selected_model_catalog_requires_reasoning_support_from_every_model() {
-        let models = vec![
-            make_config(100_000, 8_192, Some(false)),
-            make_config(200_000, 4_096, Some(true)),
-            make_config(300_000, 2_048, Some(true)),
+    fn route_aggregation_requires_reasoning_support_from_every_binding() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(make_config(100_000, 8_192, Some(false)))),
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(make_config(200_000, 4_096, Some(true)))),
+            ),
+            (
+                3u32,
+                ProviderObservation::Known(Box::new(make_config(300_000, 2_048, Some(true)))),
+            ),
         ];
-        let merged = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let merged = aggregate_route_limits("route-union", &observations).expect("aggregated");
         assert_eq!(merged.reasoning, Some(false));
         assert!(merged.variants.is_none());
         assert!(merged.options.is_none());
 
         // Reverse order: same safe composite outcome.
-        let reversed: Vec<ModelLimitConfig> = models.into_iter().rev().collect();
-        let merged = normalize_catalog_for_test(&reversed, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let reversed: Vec<(u32, ProviderObservation)> = observations.into_iter().rev().collect();
+        let merged = aggregate_route_limits("route-union-rev", &reversed).expect("aggregated");
         assert_eq!(merged.reasoning, Some(false));
     }
 
@@ -9468,7 +9095,7 @@ mod tests {
     /// binding rounds the choice to its own at forward time. `intersection`
     /// keeps the older shared subset.
     #[test]
-    fn selected_model_catalog_offers_the_user_vocabulary() {
+    fn failover_route_offers_the_user_vocabulary() {
         let mut first = make_config(100_000, 8_192, Some(true));
         first.variants = Some(serde_json::json!({
             "low": {"reasoning_effort": "low"},
@@ -9485,9 +9112,11 @@ mod tests {
             "high": {"reasoning_effort": "high"},
             "max": {"reasoning_effort": "max"}
         }));
-        let models = vec![first, second];
-        let merged = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let observations = vec![
+            (1, ProviderObservation::Known(Box::new(first))),
+            (2, ProviderObservation::Known(Box::new(second))),
+        ];
+        let merged = aggregate_route_limits("route-common", &observations).expect("aggregated");
         let variants = merged.variants.expect("route variants");
         assert_eq!(
             variants
@@ -9502,15 +9131,19 @@ mod tests {
         );
         assert_eq!(variants["xhigh"]["reasoning_effort"], "xhigh");
         assert!(variants.get("ultra").is_none());
-        // The default effort stays a level every model can send.
+        // The default effort stays a level every binding can send.
         assert_eq!(
             merged.options.as_ref().unwrap()["reasoning_effort"],
             "medium"
         );
 
         // The opt-in keeps the shared subset.
-        let intersected = normalize_catalog_for_test(&models, ThinkingVocabulary::Intersection)
-            .expect("aggregated");
+        let intersected = aggregate_route_limits_with_vocabulary(
+            "route-common",
+            &observations,
+            ThinkingVocabulary::Intersection,
+        )
+        .expect("aggregated");
         let variants = intersected.variants.expect("common variants");
         assert_eq!(
             variants
@@ -9529,24 +9162,32 @@ mod tests {
     /// nothing to present, so the route offers only `default`, under either
     /// vocabulary.
     #[test]
-    fn selected_model_catalog_without_reported_levels_offers_only_default() {
+    fn failover_route_without_reported_levels_offers_only_default() {
         for vocabulary in [
             ThinkingVocabulary::UserVocabulary,
             ThinkingVocabulary::Intersection,
         ] {
-            let models = vec![
-                ModelLimitConfig {
-                    context: 100_000,
-                    reasoning: Some(true),
-                    ..Default::default()
-                },
-                ModelLimitConfig {
-                    context: 200_000,
-                    reasoning: Some(true),
-                    ..Default::default()
-                },
+            let observations = vec![
+                (
+                    1u32,
+                    ProviderObservation::Known(Box::new(ModelLimitConfig {
+                        context: 100_000,
+                        reasoning: Some(true),
+                        ..Default::default()
+                    })),
+                ),
+                (
+                    2u32,
+                    ProviderObservation::Known(Box::new(ModelLimitConfig {
+                        context: 200_000,
+                        reasoning: Some(true),
+                        ..Default::default()
+                    })),
+                ),
             ];
-            let merged = normalize_catalog_for_test(&models, vocabulary).expect("aggregated");
+            let merged =
+                aggregate_route_limits_with_vocabulary("no-levels", &observations, vocabulary)
+                    .expect("aggregated");
             assert_eq!(merged.reasoning, Some(true));
             assert!(
                 merged.variants.is_none(),
@@ -9557,32 +9198,43 @@ mod tests {
     }
 
     #[test]
-    fn selected_model_catalog_all_false_reports_false() {
-        let models = vec![
-            make_config(100_000, 8_192, Some(false)),
-            make_config(200_000, 4_096, Some(false)),
+    fn route_aggregation_all_false_reports_false() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(make_config(100_000, 8_192, Some(false)))),
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(make_config(200_000, 4_096, Some(false)))),
+            ),
         ];
-        let merged = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let merged = aggregate_route_limits("route-all-false", &observations).expect("aggregated");
         assert_eq!(merged.reasoning, Some(false));
         assert!(merged.variants.is_none());
         assert!(merged.options.is_none());
     }
 
     #[test]
-    fn selected_model_catalog_false_plus_unreported_reports_false() {
-        let models = vec![
-            make_config(100_000, 8_192, Some(false)),
-            make_config(200_000, 4_096, None),
+    fn route_aggregation_false_plus_unreported_reports_false() {
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(make_config(100_000, 8_192, Some(false)))),
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(make_config(200_000, 4_096, None))),
+            ),
         ];
-        let merged = normalize_catalog_for_test(&models, ThinkingVocabulary::UserVocabulary)
-            .expect("aggregated");
+        let merged =
+            aggregate_route_limits("route-mixed-unknown", &observations).expect("aggregated");
         assert_eq!(merged.reasoning, Some(false));
         assert!(merged.variants.is_none());
     }
 
     #[tokio::test]
-    async fn config_declared_first_capabilities_survive_ignored_successor() {
+    async fn config_declared_capabilities_on_non_primary_join_the_union() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -9603,31 +9255,16 @@ mod tests {
             )
         }
 
-        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let successor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_probe = first_calls.clone();
-        let successor_probe = successor_calls.clone();
         let app = Router::new()
-            .route(
-                "/low/v1/models",
-                get(move || {
-                    first_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_low()
-                }),
-            )
-            .route(
-                "/high/v1/models",
-                get(move || {
-                    successor_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    models_handler_high()
-                }),
-            );
+            .route("/low/v1/models", get(models_handler_low))
+            .route("/high/v1/models", get(models_handler_high));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        // Only the raw first model's declaration and observation participate.
-        // The configured successor cannot contribute a source or metadata.
+        // Priority 1 (primary) declares capabilities with image=true + video=true
+        // via provider_models config. Priority 2 has no config-declared caps and
+        // discovery has no modality claims, so those route fields stay unknown.
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "config-declared-non-primary",
             "api_key": "",
@@ -9668,17 +9305,16 @@ mod tests {
         })).unwrap();
 
         let client = discovery_http_client();
-        let result = discover_for_test(&config, &client).await;
+        let result = discover_model_limits(&config, &client).await;
 
         let metadata = result.limits.get("m1").expect("route m1 discovered");
         let caps = metadata
             .capabilities
             .as_ref()
             .expect("capabilities should be present from config-declared primary");
-        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(successor_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(metadata.context, 200_000);
-        assert_eq!(metadata.output, 8192);
+        // The secondary did not report capabilities, but the primary's
+        // declaration is enough for the union: request-time routing keeps an
+        // unknown binding usable and an explicit false would be skipped.
         assert_eq!(caps["input"]["text"], true);
         assert_eq!(caps["input"]["image"], true);
         assert_eq!(caps["input"]["video"], true);
@@ -9698,15 +9334,7 @@ mod tests {
             }))
         }
 
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = calls.clone();
-        let app = Router::new().route(
-            "/v1/models",
-            get(move || {
-                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                models_handler()
-            }),
-        );
+        let app = Router::new().route("/v1/models", get(models_handler));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -9714,8 +9342,10 @@ mod tests {
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "shared-source-capabilities",
             "route": {
-                "decoy-route": [{"provider_ref": "decoy_ref", "priority": 1}],
-                "kimi-route": [{"provider_ref": "kimi_ref", "priority": 2}]
+                "kimi-route": [
+                    {"provider_ref": "decoy_ref", "priority": 1},
+                    {"provider_ref": "kimi_ref", "priority": 2}
+                ]
             },
             "provider_accounts": {
                 "shared": {
@@ -9750,139 +9380,230 @@ mod tests {
         }))
         .unwrap();
 
-        let result = discover_for_test(&config, &discovery_http_client()).await;
+        let result = discover_model_limits(&config, &discovery_http_client()).await;
         let capabilities = result.limits["kimi-route"]
             .capabilities
             .as_ref()
             .expect("Kimi declaration must survive shared-source discovery");
 
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "independent routes deduplicate their real source"
-        );
-        assert!(
-            result.limits["decoy-route"].capabilities.is_none(),
-            "the other model cannot borrow this declaration"
-        );
-        assert_eq!(result.limits["decoy-route"].context, 200_000);
-        assert_eq!(result.limits["kimi-route"].context, 262_144);
+        // The sibling binding on the shared source has no capability
+        // declaration. Its support is unknown, which request-time routing
+        // treats as usable; the declared binding's support is advertised.
         assert_eq!(capabilities["input"]["image"], true);
         assert_eq!(capabilities["input"]["video"], true);
     }
 
+    #[tokio::test]
+    async fn config_declared_on_one_provider_and_discovered_false_on_other_is_unioned() {
+        // Verify that a config-declared capability on one provider plus a
+        // discovery-reported false on another provider still advertises the
+        // declaration: the union keeps it, and an image request skips the
+        // explicitly incapable binding at request time.
+        use mw_core::config::{CapabilityDeclaration, ModalitySet};
+
+        // Provider A: config-declared image=true, video=true
+        let declared = CapabilityDeclaration {
+            input: Some(ModalitySet {
+                text: true,
+                image: true,
+                video: true,
+                audio: false,
+                pdf: false,
+            }),
+            output: Some(ModalitySet {
+                text: true,
+                image: false,
+                video: false,
+                audio: false,
+                pdf: false,
+            }),
+            reasoning: None,
+            toolcall: None,
+
+            ..Default::default()
+        };
+        let overlay_caps = serde_json::to_value(&declared).unwrap_or_default();
+
+        // Provider B: discovery-reported image=false
+        let discovery_caps = serde_json::json!({
+            "input": {"text": true, "image": false, "video": false},
+            "output": {"text": true}
+        });
+
+        let observations = vec![
+            (
+                1u32,
+                ProviderObservation::Known(Box::new(ModelLimitConfig {
+                    context: 100_000,
+                    output: 4_096,
+                    capabilities: Some(overlay_caps),
+                    ..Default::default()
+                })),
+            ),
+            (
+                2u32,
+                ProviderObservation::Known(Box::new(ModelLimitConfig {
+                    context: 200_000,
+                    output: 8_192,
+                    capabilities: Some(discovery_caps),
+                    ..Default::default()
+                })),
+            ),
+        ];
+
+        let aggregated =
+            aggregate_route_limits("route-cfg-plus-discovery", &observations).expect("aggregated");
+        let result = aggregated.capabilities.expect("capabilities present");
+        // image/video: declared true wins the union over discovered false.
+        assert_eq!(result["input"]["image"], true);
+        assert_eq!(result["input"]["video"], true);
+    }
+
     #[test]
-    fn operator_profiles_override_stale_reports_on_independent_selected_routes() {
-        let first:ProviderConfig=serde_json::from_value(json!({"name":"first","endpoint":"https://first.example.test/v1","model":"shared-model","priority":1,"thinking":{"medium":"normal","high":"strong","max":"maximal"}})).unwrap();
-        let second:ProviderConfig=serde_json::from_value(json!({"name":"second","endpoint":"https://second.example.test/v1","model":"shared-model","priority":2,"thinking":{"medium":"medium-high","high":"high","max":"very-high"}})).unwrap();
+    fn binding_thinking_profiles_override_stale_discovery_and_intersect_canonical_levels() {
+        let first: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "first",
+            "endpoint": "https://first.example/v1",
+            "model": "shared-model",
+            "priority": 1,
+            "thinking": {
+                "medium": "normal",
+                "high": "strong",
+                "max": "maximal"
+            }
+        }))
+        .unwrap();
+        let second: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "second",
+            "endpoint": "https://second.example/v1",
+            "model": "shared-model",
+            "priority": 2,
+            "thinking": {
+                "medium": "medium-high",
+                "high": "high",
+                "max": "very-high"
+            }
+        }))
+        .unwrap();
         assert!(first.thinking.as_ref().is_some_and(|thinking| {
             thinking.levels.get("medium").map(String::as_str) == Some("normal")
         }));
         assert!(second.thinking.as_ref().is_some_and(|thinking| {
             thinking.levels.get("medium").map(String::as_str) == Some("medium-high")
         }));
+
         let mut config = ModelWardenConfig::default_valid();
-        config.route = HashMap::from([
-            ("ordinary-route".into(), vec![first]),
-            ("second-route".into(), vec![second]),
-        ]);
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let selected = build_selected_source_registry(&config, credentials.clone());
-        assert_eq!(selected.bindings.len(), 2);
-        assert_eq!(selected.sources.len(), 2);
-        for (route, wire) in [
-            ("ordinary-route", "normal"),
-            ("second-route", "medium-high"),
-        ] {
-            assert_eq!(
-                declaration_for(&selected.bindings[route])
-                    .unwrap()
-                    .thinking
-                    .as_ref()
-                    .and_then(|profile| profile.supported.get(&ThinkingLevel::Medium)),
-                Some(&WireLevel::Str(wire.into()))
-            );
-        }
+        config
+            .route
+            .insert("ordinary-route".into(), vec![first, second]);
+        let mut sources = HashMap::new();
+        let mut bindings = Vec::new();
+        build_source_registry(&config, &mut sources, &mut bindings);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(
+            bindings[0]
+                .thinking_profile
+                .as_ref()
+                .and_then(|profile| profile.supported.get(&ThinkingLevel::Medium)),
+            Some(&mw_core::thinking::WireLevel::Str("normal".into()))
+        );
+        assert_eq!(
+            bindings[1]
+                .thinking_profile
+                .as_ref()
+                .and_then(|profile| profile.supported.get(&ThinkingLevel::Medium)),
+            Some(&mw_core::thinking::WireLevel::Str("medium-high".into()))
+        );
+
         let stale = ProviderObservation::Known(Box::new(ModelLimitConfig {
             context: 128_000,
-            output: 4096,
+            output: 4_096,
             reasoning: Some(false),
-            variants: Some(json!({"off":{},"low":{},"medium":{},"high":{},"xhigh":{},"max":{}})),
-            capabilities: Some(json!({"reasoning":false,"toolcall":true})),
+            variants: Some(serde_json::json!({
+                "off": {}, "low": {}, "medium": {}, "high": {}, "xhigh": {}, "max": {}
+            })),
+            capabilities: Some(serde_json::json!({
+                "reasoning": false,
+                "toolcall": true
+            })),
             ..Default::default()
         }));
-        let pass = selected_fixture_pass(
-            &config,
-            credentials.clone(),
-            HashMap::from([
-                ("ordinary-route".into(), stale.clone()),
-                ("second-route".into(), ProviderObservation::Unknown),
-            ]),
-        )
-        .unwrap();
-        let presented = test_projection(&config, &pass.run);
-        for route in ["ordinary-route", "second-route"] {
-            let limit = &presented.limits[route];
-            assert_eq!(limit.reasoning, Some(true));
-            let variants = limit.variants.as_ref().expect("own route variants");
-            let offered = variants
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(
-                offered,
-                ["high", "low", "max", "medium", "off", "xhigh"]
-                    .into_iter()
-                    .collect()
-            );
-            assert_eq!(variants["medium"]["reasoning_effort"], "medium");
-        }
+        let first_limit = binding_limits_from_observation(&bindings[0], Some(&stale))
+            .pop()
+            .expect("stale observation still produces a binding limit");
+        let unknown = ProviderObservation::Unknown;
+        let second_limit = binding_limits_from_observation(&bindings[1], Some(&unknown))
+            .pop()
+            .expect("explicit profile synthesizes an unknown binding");
+        assert_eq!(first_limit.reasoning, Some(true));
         assert_eq!(
-            presented.limits["ordinary-route"]
-                .capabilities
-                .as_ref()
-                .unwrap()["reasoning"],
+            first_limit.capabilities.as_ref().unwrap()["reasoning"],
             true
         );
-        assert_eq!(
-            presented.limits["ordinary-route"]
-                .capabilities
-                .as_ref()
-                .unwrap()["toolcall"],
-            true
-        );
-        assert!(
-            presented.limits["second-route"]
-                .capabilities
-                .as_ref()
-                .unwrap()
-                .get("toolcall")
-                .is_none(),
-            "another selected route cannot lend its capability"
-        );
-        config.proxy.thinking_vocabulary = ThinkingVocabulary::Intersection;
-        let pass = selected_fixture_pass(
-            &config,
-            credentials,
-            HashMap::from([
-                ("ordinary-route".into(), stale),
-                ("second-route".into(), ProviderObservation::Unknown),
-            ]),
+        assert_eq!(first_limit.capabilities.as_ref().unwrap()["toolcall"], true);
+        assert_eq!(second_limit.reasoning, Some(true));
+
+        let aggregate = aggregate_route_limits(
+            "ordinary-route",
+            &[
+                (1, ProviderObservation::Known(Box::new(first_limit))),
+                (2, ProviderObservation::Known(Box::new(second_limit))),
+            ],
         )
-        .unwrap();
-        let presented = test_projection(&config, &pass.run);
-        for route in ["ordinary-route", "second-route"] {
-            let variants = presented.limits[route].variants.as_ref().unwrap();
-            let common = variants
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(common, ["high", "max", "medium"].into_iter().collect());
-        }
+        .expect("both binding contracts aggregate");
+        // S8: the two operator maps prove reasoning; the route presents the
+        // user's six levels and each binding rounds the chosen one.
+        let variants = aggregate.variants.expect("route variants");
+        let advertised = variants
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            advertised,
+            ["high", "low", "max", "medium", "off", "xhigh"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(variants["medium"]["reasoning_effort"], "medium");
+        // The opt-in still intersects the two maps.
+        let intersected = aggregate_route_limits_with_vocabulary(
+            "ordinary-route",
+            &[
+                (
+                    1,
+                    ProviderObservation::Known(Box::new(
+                        binding_limits_from_observation(&bindings[0], Some(&stale))
+                            .pop()
+                            .expect("first binding limit"),
+                    )),
+                ),
+                (
+                    2,
+                    ProviderObservation::Known(Box::new(
+                        binding_limits_from_observation(&bindings[1], Some(&unknown))
+                            .pop()
+                            .expect("second binding limit"),
+                    )),
+                ),
+            ],
+            ThinkingVocabulary::Intersection,
+        )
+        .expect("both binding contracts aggregate");
+        let variants = intersected.variants.expect("common canonical levels");
+        let common = variants
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(common, ["high", "max", "medium"].into_iter().collect());
+        assert_eq!(
+            aggregate.capabilities.as_ref().unwrap()["toolcall"],
+            true,
+            "the second binding's omitted toolcall contract is unknown and does not veto the first binding's true"
+        );
     }
 
     #[test]
@@ -9904,9 +9625,12 @@ mod tests {
             })),
             ..Default::default()
         };
-        let false_aggregate = normalize_catalog_for_test(
-            &[positive.clone(), explicit_false],
-            ThinkingVocabulary::UserVocabulary,
+        let false_aggregate = aggregate_route_limits(
+            "false-veto",
+            &[
+                (1, ProviderObservation::Known(Box::new(positive.clone()))),
+                (2, ProviderObservation::Known(Box::new(explicit_false))),
+            ],
         )
         .expect("known false participant aggregates");
         assert_eq!(false_aggregate.reasoning, Some(false));
@@ -9914,19 +9638,22 @@ mod tests {
         assert_eq!(
             false_aggregate.capabilities.as_ref().unwrap()["toolcall"],
             true,
-            "toolcall is unioned: one supporting model is enough"
+            "toolcall is unioned: one supporting binding is enough"
         );
 
-        let unknown_aggregate = normalize_catalog_for_test(
+        let unknown_aggregate = aggregate_route_limits(
+            "unknown-veto",
             &[
-                positive,
-                ModelLimitConfig {
-                    context: 64_000,
-                    output: 2_048,
-                    ..Default::default()
-                },
+                (1, ProviderObservation::Known(Box::new(positive))),
+                (
+                    2,
+                    ProviderObservation::Known(Box::new(ModelLimitConfig {
+                        context: 64_000,
+                        output: 2_048,
+                        ..Default::default()
+                    })),
+                ),
             ],
-            ThinkingVocabulary::UserVocabulary,
         )
         .expect("unknown participant still aggregates numeric limits");
         assert_eq!(unknown_aggregate.reasoning, None);
@@ -9934,46 +9661,53 @@ mod tests {
         assert_eq!(
             unknown_aggregate.capabilities.as_ref().unwrap()["toolcall"],
             true,
-            "unknown tool support is capable and does not veto the first model's true"
+            "unknown tool support is capable and does not veto the first binding's true"
         );
     }
 
     #[test]
     fn provider_model_reasoning_and_toolcall_declarations_survive_unknown_discovery() {
-        let mut config = declaration_config_for_test(
-            "ordinary-route",
-            "upstream-model",
-            Some(json!({"reasoning":false,"toolcall":false})),
-            None,
+        use mw_core::config::{CapabilityDeclaration, ProviderModelConfig};
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.route.insert(
+            "ordinary-route".into(),
+            vec![ProviderConfig::reference("provider-model", 1)],
         );
-        let projection = observed_case_for_test(&config, ProviderObservation::Unknown);
-        assert_eq!(projection.limits.len(), 1);
-        let limit = &projection.limits["ordinary-route"];
-        assert_eq!(limit.reasoning, Some(false));
-        assert!(limit.variants.is_none());
-        let capabilities = limit.capabilities.as_ref().expect("declared contract");
+        config.provider_models.insert(
+            "provider-model".into(),
+            ProviderModelConfig {
+                account_ref: "missing-account".into(),
+                transport_ref: "missing-transport".into(),
+                model: "upstream-model".into(),
+                capabilities: Some(CapabilityDeclaration {
+                    reasoning: Some(false),
+                    toolcall: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        let mut sources = HashMap::new();
+        let mut bindings = Vec::new();
+        build_source_registry(&config, &mut sources, &mut bindings);
+        assert_eq!(bindings.len(), 1);
+        let limits =
+            binding_limits_from_observation(&bindings[0], Some(&ProviderObservation::Unknown));
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].reasoning, Some(false));
+        assert!(limits[0].variants.is_none());
+        let capabilities = limits[0].capabilities.as_ref().expect("declared contract");
         assert_eq!(capabilities["reasoning"], false);
         assert_eq!(capabilities["toolcall"], false);
         assert!(capabilities.get("input").is_none());
         assert!(capabilities.get("output").is_none());
-        // A broken metadata reference differs from an unavailable credential:
-        // an invalid first binding cannot lend its declarations to discovery.
-        config.provider_accounts.clear();
-        assert!(selected_seed(&config, &[], false).limits.is_empty());
-        let selected = build_selected_source_registry(
-            &config,
-            Arc::new(PreparedProviderCredentials::locked()),
-        );
-        assert!(selected.sources.is_empty());
-        assert!(matches!(
-            selected.bindings["ordinary-route"].metadata,
-            SelectedMetadata::Invalid
-        ));
     }
 
     #[test]
     fn reasoning_only_binding_declaration_preserves_discovered_image_support() {
-        let binding = declaration_for_test(Some(serde_json::json!({"reasoning": true})), None);
+        let binding = binding_with_declared(Some(serde_json::json!({"reasoning": true})), None);
         let discovered = ProviderObservation::Known(Box::new(ModelLimitConfig {
             context: 128_000,
             output: 4_096,
@@ -9985,10 +9719,9 @@ mod tests {
             ..Default::default()
         }));
 
-        let ProviderObservation::Known(discovered) = discovered else {
-            unreachable!()
-        };
-        let limit = apply_selected_declaration(&binding, *discovered);
+        let limit = binding_limits_from_observation(&binding, Some(&discovered))
+            .pop()
+            .expect("known discovery yields a binding limit");
         let capabilities = limit
             .capabilities
             .expect("discovered capabilities retained");
@@ -10000,7 +9733,7 @@ mod tests {
 
     #[test]
     fn declared_reasoning_true_without_levels_does_not_reuse_stale_variants() {
-        let binding = declaration_for_test(
+        let binding = binding_with_declared(
             Some(serde_json::json!({"reasoning": true, "toolcall": true})),
             None,
         );
@@ -10017,10 +9750,9 @@ mod tests {
             ..Default::default()
         }));
 
-        let ProviderObservation::Known(stale) = stale else {
-            unreachable!()
-        };
-        let limit = apply_selected_declaration(&binding, *stale);
+        let limit = binding_limits_from_observation(&binding, Some(&stale))
+            .pop()
+            .expect("numeric discovery produces a binding limit");
         assert_eq!(limit.reasoning, Some(true));
         assert!(limit.variants.is_none());
         assert!(limit.options.is_none());
@@ -10031,39 +9763,97 @@ mod tests {
 
     #[test]
     fn apply_binding_declared_context_window_overrides_discovered_context() {
-        let binding = declaration_for_test(None, Some(1_000_000));
+        let binding = RouteBinding {
+            route_key: "m".into(),
+            source_key: Some(DiscoverySourceKey::Inventory {
+                account_ref: "acct".into(),
+                transport_ref: "chat".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "p".into(),
+            priority: 1,
+            configured_model: Some("m".into()),
+            declared_capabilities: None,
+            declared_context_window: Some(1_000_000),
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
         let discovered = ModelLimitConfig {
             context: 262_144,
             output: 8_192,
             ..Default::default()
         };
-        let overlaid = apply_selected_declaration(&binding, discovered);
+        let overlaid = apply_binding_declared_capabilities(&binding, discovered);
         assert_eq!(overlaid.context, 1_000_000);
         assert_eq!(overlaid.output, 8_192);
     }
 
     #[test]
     fn apply_binding_without_declared_context_window_keeps_discovered_context() {
-        let binding = declaration_for_test(None, None);
+        let binding = RouteBinding {
+            route_key: "m".into(),
+            source_key: Some(DiscoverySourceKey::Inventory {
+                account_ref: "acct".into(),
+                transport_ref: "chat".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "p".into(),
+            priority: 1,
+            configured_model: Some("m".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
         let discovered = ModelLimitConfig {
             context: 262_144,
             output: 8_192,
             ..Default::default()
         };
-        let overlaid = apply_selected_declaration(&binding, discovered);
+        let overlaid = apply_binding_declared_capabilities(&binding, discovered);
         assert_eq!(overlaid.context, 262_144);
     }
 
     // ----- Advertisement fidelity: key-wise merge + upgrade-only attachment -----
 
-    /// A catalog-filled value is a placeholder: a provider
+    fn binding_with_declared(declared: Option<Value>, context_window: Option<u64>) -> RouteBinding {
+        RouteBinding {
+            route_key: "m".into(),
+            source_key: Some(DiscoverySourceKey::Inventory {
+                account_ref: "acct".into(),
+                transport_ref: "chat".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "p".into(),
+            priority: 1,
+            configured_model: Some("m".into()),
+            declared_capabilities: declared,
+            declared_context_window: context_window,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        }
+    }
+
+    /// The same binding, but its capabilities and context came from the
+    /// models.dev catalog when the model was added (C8 pre-fill).
+    fn binding_with_catalog_prefill(
+        declared: Option<Value>,
+        context_window: Option<u64>,
+    ) -> RouteBinding {
+        RouteBinding {
+            declared_from_catalog: true,
+            ..binding_with_declared(declared, context_window)
+        }
+    }
+
+    /// C8 (point 5): a catalog-filled value is a PLACEHOLDER. A provider
     /// report that arrives later replaces it, while an operator's own value
     /// always wins.
     #[test]
     fn a_provider_report_replaces_catalog_values() {
         // A catalog pre-fill (from `put_model`) declares toolcall:true and an
         // image input.
-        let catalog_filled = catalog_declaration_for_test(
+        let catalog_filled = binding_with_catalog_prefill(
             Some(serde_json::json!({
                 "input": {"text": true, "image": true, "video": false},
                 "toolcall": true
@@ -10079,7 +9869,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&catalog_filled, discovered.clone());
+        let merged = apply_binding_declared_capabilities(&catalog_filled, discovered.clone());
         assert_eq!(
             merged.context, 131_072,
             "the provider's context report replaces the catalog's"
@@ -10098,8 +9888,8 @@ mod tests {
 
         // An operator's own value still wins over a provider report.
         let authored =
-            declaration_for_test(Some(serde_json::json!({"toolcall": true})), Some(4096));
-        let merged = apply_selected_declaration(&authored, discovered);
+            binding_with_declared(Some(serde_json::json!({"toolcall": true})), Some(4096));
+        let merged = apply_binding_declared_capabilities(&authored, discovered);
         let caps = merged.capabilities.expect("capabilities");
         assert_eq!(
             caps["toolcall"],
@@ -10113,67 +9903,59 @@ mod tests {
     }
 
     #[test]
-    fn trusted_subscription_seed_requires_current_scoped_cold_authority() {
-        let mut config = ModelWardenConfig::default_valid();
-        config.route=serde_json::from_value(json!({"deep":[{"name":"chatgpt-sol","endpoint":"https://chatgpt.com/backend-api/codex","format":"openai_responses","model":"gpt-5.6-sol","auth":{"type":"openai_oauth","credential_ref":"chatgpt-main"}}]})).unwrap();
-        let seeds = seed_limits_from_declarations(&config);
-        let record = seeds.get("deep").expect("metadata-only conservative seed");
-        let provider = config
-            .resolve_provider_metadata(&config.route["deep"][0])
-            .unwrap();
-        let public = HashMap::new();
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        {
-            let metadata = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-            let fallback = record
-                .advertisement(&metadata, config.proxy.thinking_vocabulary)
-                .unwrap();
+    fn trusted_chatgpt_catalog_failure_keeps_conservative_codex_contract() {
+        let binding = RouteBinding {
+            route_key: "deep".into(),
+            source_key: Some(DiscoverySourceKey::ChatGpt {
+                endpoint: "https://chatgpt.com/backend-api/codex".into(),
+                credential_ref: "chatgpt-main".into(),
+            }),
+            binding_index: 0,
+            provider_ref: "chatgpt-sol".into(),
+            priority: 1,
+            configured_model: Some("gpt-5.6-sol".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+
+        for observation in [ProviderObservation::Unknown, ProviderObservation::Failed] {
+            let limits = binding_limits_from_observation(&binding, Some(&observation));
+            assert_eq!(limits.len(), 1);
+            let fallback = &limits[0];
             assert_eq!(fallback.context, CHATGPT_UNDISCOVERED_CONTEXT_WINDOW);
             assert_eq!(fallback.reasoning, Some(true));
-            let caps = fallback.capabilities.as_ref().unwrap();
             assert_eq!(
-                caps["codex"]["max_context_window"],
+                fallback.capabilities.as_ref().unwrap()["codex"]["max_context_window"],
                 CHATGPT_UNDISCOVERED_CONTEXT_WINDOW
             );
-            assert_eq!(caps["codex"]["ultra"], false);
-            assert_eq!(caps["codex"]["fast"], false);
-            assert_eq!(caps["codex"]["discovery_fallback"], true);
+            assert_eq!(
+                fallback.capabilities.as_ref().unwrap()["codex"]["ultra"],
+                false
+            );
+            assert_eq!(
+                fallback.capabilities.as_ref().unwrap()["codex"]["fast"],
+                false
+            );
+            assert_eq!(
+                fallback.capabilities.as_ref().unwrap()["codex"]["discovery_fallback"],
+                true
+            );
             let variants = fallback.variants.as_ref().unwrap();
             assert_eq!(variants["xhigh"]["reasoning_effort"], "xhigh");
             assert_eq!(variants["max"]["reasoning_effort"], "max");
             assert!(variants.get("ultra").is_none());
         }
-        let mut other = provider.clone();
-        other.auth = Some(ProviderAuthConfig::OpenAiOAuth {
-            credential_ref: "other-owner".into(),
-        });
-        assert!(
-            record
-                .advertisement(
-                    &catalogs.binding_metadata(&config.provider_security, &other, &public),
-                    config.proxy.thinking_vocabulary
-                )
-                .is_none(),
-            "another cold owner cannot lend its permission"
-        );
-        assert!(
-            record
-                .advertisement(
-                    &crate::dashboard_catalog::BindingCatalogMetadata::public_only(&public),
-                    config.proxy.thinking_vocabulary
-                )
-                .is_none()
-        );
-        catalogs.remove_credential("chatgpt-main");
-        assert!(
-            record
-                .advertisement(
-                    &catalogs.binding_metadata(&config.provider_security, &provider, &public),
-                    config.proxy.thinking_vocabulary
-                )
-                .is_none(),
-            "explicit owner loss suppresses synthetic seed"
-        );
+        for observation in [
+            ProviderObservation::AccessDenied,
+            ProviderObservation::Blocked,
+        ] {
+            assert!(
+                binding_limits_from_observation(&binding, Some(&observation)).is_empty(),
+                "rejected bindings must not retain fallback metadata: {observation:?}"
+            );
+        }
     }
 
     fn declared_caps_json(image: bool) -> Value {
@@ -10185,7 +9967,7 @@ mod tests {
 
     #[test]
     fn apply_binding_merges_discovered_non_modality_keys_and_replaces_modalities() {
-        let binding = declaration_for_test(Some(declared_caps_json(true)), None);
+        let binding = binding_with_declared(Some(declared_caps_json(true)), None);
         let discovered = ModelLimitConfig {
             capabilities: Some(serde_json::json!({
                 "temperature": true,
@@ -10198,7 +9980,7 @@ mod tests {
             ..Default::default()
         };
 
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         let caps = merged.capabilities.expect("capabilities present");
 
         // Non-modality top-level keys: discovered-first (declaration wins on
@@ -10218,7 +10000,7 @@ mod tests {
 
     #[test]
     fn apply_binding_declared_image_true_upgrades_discovered_attachment_false() {
-        let binding = declaration_for_test(Some(declared_caps_json(true)), None);
+        let binding = binding_with_declared(Some(declared_caps_json(true)), None);
         let discovered = ModelLimitConfig {
             capabilities: Some(serde_json::json!({
                 "attachment": false,
@@ -10227,7 +10009,7 @@ mod tests {
             ..Default::default()
         };
 
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         let caps = merged.capabilities.expect("capabilities present");
         assert_eq!(
             caps["attachment"],
@@ -10241,12 +10023,12 @@ mod tests {
     fn apply_binding_declared_image_false_never_fabricates_or_downgrades_attachment() {
         // Discovered attachment:true + declared image:false → stays true
         // (no downgrade).
-        let binding = declaration_for_test(Some(declared_caps_json(false)), None);
+        let binding = binding_with_declared(Some(declared_caps_json(false)), None);
         let discovered = ModelLimitConfig {
             capabilities: Some(serde_json::json!({"attachment": true})),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         assert_eq!(
             merged.capabilities.as_ref().unwrap()["attachment"],
             json!(true)
@@ -10254,12 +10036,12 @@ mod tests {
 
         // Discovered WITHOUT attachment + declared image:false → no key is
         // fabricated (absent renders as unknown, not a bogus false).
-        let binding_no_att = declaration_for_test(Some(declared_caps_json(false)), None);
+        let binding_no_att = binding_with_declared(Some(declared_caps_json(false)), None);
         let discovered_no_att = ModelLimitConfig {
             capabilities: Some(serde_json::json!({"toolcall": true})),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&binding_no_att, discovered_no_att);
+        let merged = apply_binding_declared_capabilities(&binding_no_att, discovered_no_att);
         assert!(
             merged
                 .capabilities
@@ -10274,14 +10056,14 @@ mod tests {
 
     #[test]
     fn apply_binding_declared_replaces_non_object_discovered_capabilities() {
-        let binding = declaration_for_test(Some(declared_caps_json(true)), Some(1_000));
+        let binding = binding_with_declared(Some(declared_caps_json(true)), Some(1_000));
         let discovered = ModelLimitConfig {
             capabilities: Some(json!("weird")),
             context: 5,
             ..Default::default()
         };
 
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         let caps = merged.capabilities.expect("capabilities present");
         assert_eq!(caps["input"]["image"], json!(true));
         // Upgrade-only attachment applies to the wholesale-replaced object too.
@@ -10291,13 +10073,13 @@ mod tests {
 
     #[test]
     fn apply_binding_context_only_declaration_overrides_context_without_touching_caps() {
-        let binding = declaration_for_test(None, Some(777));
+        let binding = binding_with_declared(None, Some(777));
         let discovered = ModelLimitConfig {
             context: 8_192,
             capabilities: Some(serde_json::json!({"toolcall": true})),
             ..Default::default()
         };
-        let merged = apply_selected_declaration(&binding, discovered);
+        let merged = apply_binding_declared_capabilities(&binding, discovered);
         assert_eq!(merged.context, 777);
         assert_eq!(
             merged.capabilities.as_ref().unwrap()["toolcall"],
@@ -10308,55 +10090,91 @@ mod tests {
 
     #[test]
     fn snapshot_projection_handles_missing_catalog_wildcards_and_unresolved_bindings() {
-        let provider = |name: &str, model: &str| ProviderConfig {
-            name: name.into(),
-            model: model.into(),
-            endpoint: "https://provider.example.test/v1".into(),
-            api_key: "fixture-key".into(),
-            format: ProviderFormat::OpenAI,
-            priority: 1,
-            ..Default::default()
+        let source = DiscoverySourceKey::Legacy {
+            bearer_negotiation: false,
+            endpoint: "https://provider.example".into(),
+            format: "openai".into(),
+            auth_style: "bearer".into(),
+            credential_hash: "digest".into(),
         };
-        let mut config = ModelWardenConfig::default_valid();
-        config.route = HashMap::from([
-            ("route".into(), vec![provider("missing", "absent")]),
-            ("gpt-*".into(), vec![provider("wildcard", "gpt-a")]),
-            (
-                "shared-route".into(),
-                vec![
-                    provider("shared-a", "gpt-a"),
-                    provider("ignored-shared-b", "gpt-b"),
-                ],
-            ),
-            (
-                "unresolved".into(),
-                vec![ProviderConfig::reference("dangling", 3)],
-            ),
-            ("empty".into(), Vec::new()),
-        ]);
         let catalog = ProviderObservation::Known(Box::new(ModelLimitConfig {
-            variants: Some(
-                json!({"gpt-a":{"context":128000,"output":8192},"gpt-b":{"context":64000,"output":4096}}),
-            ),
+            variants: Some(serde_json::json!({
+                "gpt-a": {"context": 128000, "output": 8192},
+                "gpt-b": {"context": 64000, "output": 4096}
+            })),
             ..Default::default()
         }));
-        let credentials = Arc::new(PreparedProviderCredentials::prepare_sync(&config).unwrap());
-        let pass = selected_fixture_pass(
+        let missing = RouteBinding {
+            route_key: "route".into(),
+            source_key: Some(source.clone()),
+            binding_index: 0,
+            provider_ref: "missing".into(),
+            priority: 1,
+            configured_model: Some("absent".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let wildcard = RouteBinding {
+            route_key: "gpt-*".into(),
+            source_key: Some(source.clone()),
+            binding_index: 1,
+            provider_ref: "wildcard".into(),
+            priority: 2,
+            configured_model: Some("gpt-a".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let shared = RouteBinding {
+            route_key: "shared-route".into(),
+            source_key: Some(source.clone()),
+            binding_index: 0,
+            provider_ref: "shared-a".into(),
+            priority: 1,
+            configured_model: Some("gpt-a".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let shared_duplicate = RouteBinding {
+            route_key: "shared-route".into(),
+            source_key: Some(source.clone()),
+            binding_index: 1,
+            provider_ref: "shared-b".into(),
+            priority: 1,
+            configured_model: Some("gpt-b".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let unresolved = RouteBinding {
+            route_key: "route".into(),
+            source_key: None,
+            binding_index: 2,
+            provider_ref: "dangling".into(),
+            priority: 3,
+            configured_model: None,
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let mut observations = HashMap::new();
+        observations.insert(source, (ProviderConfig::default(), catalog));
+        let mut config = ModelWardenConfig::default_valid();
+        config.route.insert("route".into(), Vec::new());
+        config.route.insert("gpt-*".into(), Vec::new());
+        config.route.insert("shared-route".into(), Vec::new());
+        let snapshots = build_discovery_snapshots(
             &config,
-            credentials,
-            HashMap::from([
-                ("route".into(), catalog.clone()),
-                ("gpt-*".into(), catalog.clone()),
-                ("shared-route".into(), catalog),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(
-            pass.selected.sources.len(),
-            1,
-            "real same-source catalog dedup survives independent route selection"
+            &[missing, wildcard, shared, shared_duplicate, unresolved],
+            &observations,
         );
-        let snapshots = test_projection(&config, &pass.run).snapshots;
         let missing = &snapshots["route"][0];
         assert_eq!(
             missing.observation_status,
@@ -10370,19 +10188,18 @@ mod tests {
         );
         assert_eq!(wildcard.numeric_limits["context"], 64000);
         assert_eq!(wildcard.numeric_limits["output"], 4096);
-        let shared = &snapshots["shared-route"];
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].binding_index, 0);
-        assert_eq!(shared[0].provider_ref, "shared-a");
-        assert_eq!(shared[0].numeric_limits["context"], 128000);
-        let dangling = &snapshots["unresolved"][0];
+        let shared_rows = &snapshots["shared-route"];
+        assert_eq!(shared_rows.len(), 2);
+        assert_eq!(shared_rows[0].binding_index, 0);
+        assert_eq!(shared_rows[0].numeric_limits["context"], 128000);
+        assert_eq!(shared_rows[1].binding_index, 1);
+        assert_eq!(shared_rows[1].numeric_limits["context"], 64000);
+        let dangling = &snapshots["route"][1];
         assert_eq!(
             dangling.observation_status,
             DiscoveryObservationStatus::Failed
         );
         assert!(dangling.numeric_limits.is_empty());
-        assert!(!snapshots.contains_key("empty"));
-        assert!(snapshots.values().all(|rows| rows.len() == 1));
     }
 
     #[test]
@@ -10423,6 +10240,13 @@ mod tests {
         let expected = discovery_identity_fingerprint(&base);
         let mutations: Vec<ConfigMutation> = vec![
             Box::new(|config| config.route.get_mut("route").unwrap()[0].priority = 2),
+            Box::new(|config| {
+                config
+                    .route
+                    .get_mut("route")
+                    .unwrap()
+                    .push(ProviderConfig::reference("model", 1))
+            }),
             Box::new(|config| {
                 let providers = config.route.get_mut("route").unwrap();
                 providers.push(ProviderConfig {
@@ -10526,29 +10350,6 @@ mod tests {
             mutate(&mut changed);
             assert_ne!(expected, discovery_identity_fingerprint(&changed));
         }
-        let mut ignored = base.clone();
-        ignored
-            .route
-            .get_mut("route")
-            .unwrap()
-            .push(ProviderConfig {
-                name: "ignored-second".into(),
-                endpoint: "https://ignored.example.test/v1".into(),
-                api_key: "IGNORED_LITERAL_ONE".into(),
-                model: "ignored-model".into(),
-                ..Default::default()
-            });
-        assert_eq!(
-            expected,
-            discovery_identity_fingerprint(&ignored),
-            "appending a nonfirst binding is not selected identity"
-        );
-        ignored.route.get_mut("route").unwrap()[1].api_key = "IGNORED_LITERAL_TWO".into();
-        assert_eq!(
-            expected,
-            discovery_identity_fingerprint(&ignored),
-            "a second key is outside the selected fingerprint"
-        );
         assert_eq!(expected.len(), 64);
         assert!(!expected.contains("raw-api-key"));
         assert!(!expected.contains("credential-a"));
@@ -10641,16 +10442,26 @@ mod tests {
 
     #[test]
     fn extracted_zero_input_limit_does_not_create_snapshot_numeric_entry() {
-        let config = declaration_config_for_test("route", "model", None, None);
-        let projection = observed_case_for_test(
-            &config,
-            ProviderObservation::Known(Box::new(ModelLimitConfig {
+        let binding = RouteBinding {
+            route_key: "route".into(),
+            source_key: None,
+            binding_index: 0,
+            provider_ref: "provider".into(),
+            priority: 1,
+            configured_model: Some("model".into()),
+            declared_capabilities: None,
+            declared_context_window: None,
+            thinking_profile: None,
+            declared_from_catalog: false,
+        };
+        let snapshot = snapshot_for_binding(
+            &binding,
+            Some(&ProviderObservation::Known(Box::new(ModelLimitConfig {
                 context: 128_000,
                 input: Some(0),
                 ..Default::default()
-            })),
+            }))),
         );
-        let snapshot = &projection.snapshots["route"][0];
         assert!(!snapshot.numeric_limits.contains_key("input"));
     }
 
@@ -10682,7 +10493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_snapshots_are_scalar_per_route_and_sanitize_capabilities() {
+    async fn discovery_snapshots_preserve_binding_index_and_sanitize_capabilities() {
         use axum::{Json, Router, response::IntoResponse, routing::get};
         use serde_json::json;
 
@@ -10701,20 +10512,19 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "snapshots",
-            "route": {
-                "route": [{"name": "same", "endpoint": format!("http://{addr}"), "api_key": "secret-a", "format": "openai", "priority": 1, "model": "m1"}],
-                "other-route": [{"name": "same", "endpoint": format!("http://{addr}"), "api_key": "secret-b", "format": "openai", "priority": 1, "model": "m1"}]
-            },
+            "route": {"route": [
+                {"name": "same", "endpoint": format!("http://{addr}"), "api_key": "secret-a", "format": "openai", "priority": 1, "model": "m1"},
+                {"name": "same", "endpoint": format!("http://{addr}"), "api_key": "secret-b", "format": "openai", "priority": 1, "model": "m1"}
+            ]},
             "judge": {"provider_chain": [{"model": "j", "endpoint": "http://127.0.0.1:1", "api_key": ""}]},
             "audit": {"log_dir": "/tmp/mw-snapshot-test", "retention_days": 1}
         })).unwrap();
 
-        let run = discover_for_test(&config, &discovery_http_client()).await;
+        let run = discover_model_limits(&config, &discovery_http_client()).await;
         let rows = &run.snapshots["route"];
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].binding_index, 0);
-        assert_eq!(run.snapshots["other-route"].len(), 1);
-        assert_eq!(run.snapshots["other-route"][0].binding_index, 0);
+        assert_eq!(rows[1].binding_index, 1);
         assert_eq!(rows[0].provider_ref, "same");
         assert_eq!(
             rows[0].observation_status,
@@ -10729,10 +10539,6 @@ mod tests {
                 .get("api-key")
                 .is_none()
         );
-        let visible = serde_json::to_string(&run.snapshots).unwrap();
-        for secret in ["secret-a", "secret-b", "api-key"] {
-            assert!(!visible.contains(secret));
-        }
     }
 
     #[tokio::test]
@@ -10783,12 +10589,12 @@ mod tests {
         }))
         .unwrap();
 
-        let result = discover_for_test(&config, &discovery_http_client()).await;
+        let result = discover_model_limits(&config, &discovery_http_client()).await;
         let limit = result.limits.get("m1").expect("route m1 discovered");
         assert_eq!(limit.context, 1_000_000);
     }
 
-    // ── per-source backoff + cached last-good injection ──
+    // ── Wave 4: per-source backoff + cached last-good injection ──
 
     type TestClock = std::sync::Arc<std::sync::Mutex<std::time::Instant>>;
 
@@ -10810,22 +10616,16 @@ mod tests {
     }
 
     fn source_key_for_route(config: &ModelWardenConfig, route_key: &str) -> DiscoverySourceKey {
-        let selected = build_selected_source_registry(
-            config,
-            Arc::new(PreparedProviderCredentials::prepare_sync(config).unwrap()),
-        );
-        let binding = selected
-            .bindings
-            .get(route_key)
-            .expect("route has a raw first binding");
-        let SelectedMetadata::Valid {
-            source_key: Some(key),
-            ..
-        } = &binding.metadata
-        else {
-            panic!("selected fixture source resolves")
-        };
-        key.clone()
+        let mut registry: HashMap<DiscoverySourceKey, ProviderConfig> = HashMap::new();
+        let mut bindings: Vec<RouteBinding> = Vec::new();
+        build_source_registry(config, &mut registry, &mut bindings);
+        bindings
+            .iter()
+            .find(|binding| binding.route_key == route_key)
+            .expect("route binding exists")
+            .source_key
+            .clone()
+            .expect("route source resolves")
     }
 
     #[test]
@@ -10875,7 +10675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipped_source_pass_keeps_selected_advertisement_identical() {
+    async fn skipped_source_pass_keeps_route_aggregate_identical() {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
         use serde_json::json;
         use std::sync::Arc;
@@ -10955,7 +10755,7 @@ mod tests {
         let client = discovery_http_client();
 
         // Pass 1: both sources probe Known.
-        let run_a = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_a = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert_eq!(only_hits.load(Ordering::SeqCst), 1);
         assert_eq!(sib_hits.load(Ordering::SeqCst), 1);
         let only_aggregate = run_a
@@ -10978,7 +10778,7 @@ mod tests {
         // Pass 2: "only" is skipped (cached Known injected, no probe); the
         // sibling probes.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(10);
-        let run_b = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_b = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert_eq!(
             only_hits.load(Ordering::SeqCst),
             1,
@@ -10988,7 +10788,7 @@ mod tests {
         assert_eq!(
             run_b.limits.get("only"),
             Some(&only_aggregate),
-            "skipped-source pass must leave the selected advertisement byte-identical"
+            "skipped-source pass must leave the route aggregate byte-identical to the previous pass"
         );
     }
 
@@ -11048,7 +10848,7 @@ mod tests {
         let client = discovery_http_client();
 
         // Pass 1: probe fails → backoff entry with exponential delay.
-        let run_1 = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_1 = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert!(run_1.limits.is_empty(), "failed probe advertises nothing");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let key = source_key_for_route(&config, "r");
@@ -11062,7 +10862,7 @@ mod tests {
 
         // Pass 2 (10s later, before next_due): skipped, no cache, no probe.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(10);
-        let run_2 = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_2 = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert!(run_2.limits.is_empty());
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -11073,7 +10873,7 @@ mod tests {
         // Pass 3 (25s later, past next_due): probes again, succeeds, clears
         // the backoff entry.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(25);
-        let run_3 = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_3 = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert_eq!(run_3.limits["r"].context, 128_000);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(scheduler.backoff.is_empty(), "success clears backoff");
@@ -11084,7 +10884,7 @@ mod tests {
 
         // Pass 4: no backoff entry → due immediately → probes again.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(30);
-        let run_4 = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_4 = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert_eq!(run_4.limits["r"].context, 128_000);
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -11158,7 +10958,7 @@ mod tests {
         let client = discovery_http_client();
 
         // Pass 1 (base config): fails → backoff populated, next_due = base+20s.
-        let run_1 = scheduled_for_test(&base_config, &client, &mut scheduler).await;
+        let run_1 = discover_model_limits_scheduled(&base_config, &client, &mut scheduler).await;
         assert!(run_1.limits.is_empty());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let key = source_key_for_route(&base_config, "r");
@@ -11168,7 +10968,7 @@ mod tests {
         // fingerprint reset must clear the backoff so the source probes now
         // instead of being skipped.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(10);
-        let run_2 = scheduled_for_test(&changed, &client, &mut scheduler).await;
+        let run_2 = discover_model_limits_scheduled(&changed, &client, &mut scheduler).await;
         assert!(run_2.limits.is_empty());
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -11248,7 +11048,7 @@ mod tests {
         let client = discovery_http_client();
 
         // Pass 1: Known → the old config's observation is cached.
-        let run_1 = scheduled_for_test(&base_config, &client, &mut scheduler).await;
+        let run_1 = discover_model_limits_scheduled(&base_config, &client, &mut scheduler).await;
         assert_eq!(run_1.limits["r"].context, 100_000);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let key = source_key_for_route(&base_config, "r");
@@ -11257,7 +11057,7 @@ mod tests {
         // Pass 2 (changed config): fingerprint reset wipes the cache; the
         // probe fails, so nothing is cached under the new identity.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(10);
-        let run_2 = scheduled_for_test(&changed, &client, &mut scheduler).await;
+        let run_2 = discover_model_limits_scheduled(&changed, &client, &mut scheduler).await;
         assert!(run_2.limits.is_empty());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(scheduler.last_good.is_empty(), "stale cache cleared");
@@ -11265,7 +11065,7 @@ mod tests {
         // Pass 3 (before the new backoff's next_due): skipped with NO cache —
         // the old config's observation must not be injected into the route.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(20);
-        let run_3 = scheduled_for_test(&changed, &client, &mut scheduler).await;
+        let run_3 = discover_model_limits_scheduled(&changed, &client, &mut scheduler).await;
         assert!(
             run_3.limits.is_empty(),
             "no cached injection from the old config identity"
@@ -11333,7 +11133,7 @@ mod tests {
         let client = discovery_http_client();
 
         // Pass 1: Known → route advertised and marked refreshed.
-        let run_a = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_a = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         let known = run_a.limits["r"].clone();
         assert!(run_a.refreshed_routes.contains("r"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -11343,7 +11143,7 @@ mod tests {
         // `apply_discovery_run`: remove refreshed, extend limits) keeps the
         // last Known aggregate — no advertisement regression.
         *clock.lock().unwrap() = base + std::time::Duration::from_secs(10);
-        let run_b = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run_b = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert!(run_b.limits.is_empty(), "failed pass publishes nothing");
         assert!(
             run_b.refreshed_routes.is_empty(),
@@ -11364,11 +11164,7 @@ mod tests {
 
         // The last-good cache survives the failure for future skipped passes.
         let key = source_key_for_route(&config, "r");
-        match scheduler
-            .last_good
-            .get(&key)
-            .map(|record| &record.observation)
-        {
+        match scheduler.last_good.get(&key) {
             Some(ProviderObservation::Known(limit)) => {
                 assert_eq!(
                     limit.variants.as_ref().unwrap()["m"]["context"],
@@ -11419,24 +11215,21 @@ mod tests {
         let key = source_key_for_route(&config, "r");
         scheduler.last_good.insert(
             key.clone(),
-            backoff_record(
-                ProviderObservation::Known(Box::new(ModelLimitConfig {
-                    context: 100_000,
-                    input: None,
-                    output: 4096,
-                    reasoning: Some(true),
-                    options: None,
-                    variants: Some(json!({ "m": { "context": 100_000 } })),
-                    name: None,
-                    description: None,
-                    capabilities: None,
-                })),
-                SourceProducerOrigin::OrdinaryProviderReport,
-            ),
+            ProviderObservation::Known(Box::new(ModelLimitConfig {
+                context: 100_000,
+                input: None,
+                output: 4096,
+                reasoning: Some(true),
+                options: None,
+                variants: Some(json!({ "m": { "context": 100_000 } })),
+                name: None,
+                description: None,
+                capabilities: None,
+            })),
         );
 
         let client = discovery_http_client();
-        let run = scheduled_for_test(&config, &client, &mut scheduler).await;
+        let run = discover_model_limits_scheduled(&config, &client, &mut scheduler).await;
         assert!(
             run.limits.is_empty(),
             "Unknown publishes no limits (no stale re-injection)"
@@ -11452,7 +11245,7 @@ mod tests {
         let _ = clock;
     }
 
-    // === catalog change-gate fingerprints (plan W1b) ===
+    // === catalog change-gate fingerprints (plan W1b / R1 drift guard) ===
 
     #[test]
     fn catalog_fingerprint_live_is_exactly_kind_and_model_count() {
@@ -11591,8 +11384,15 @@ mod tests {
             assert_ne!(discovery_identity_fingerprint(&changed), fingerprint);
         }
 
-        let selected = build_selected_source_registry(&config, Arc::new(prepared));
-        let provider = selected.sources.values().next().expect("prepared source");
+        let mut registry = HashMap::new();
+        let mut bindings = Vec::new();
+        build_source_registry_with_credentials(
+            &config,
+            Some(&prepared),
+            &mut registry,
+            &mut bindings,
+        );
+        let provider = registry.values().next().expect("prepared source");
         assert_eq!(provider.api_key, "discovery-primary");
         assert_eq!(
             provider.api_keys,
@@ -11653,16 +11453,18 @@ mod tests {
             Vec::new(),
         );
         let prepared = PreparedProviderCredentials::prepare_sync(&config).unwrap();
-        let selected = build_selected_source_registry(&config, Arc::new(prepared));
-        assert!(selected.sources.is_empty());
-        assert_eq!(selected.bindings.len(), 1);
-        assert!(matches!(
-            selected.bindings.values().next().unwrap().metadata,
-            SelectedMetadata::Valid {
-                source_key: None,
-                ..
-            }
-        ));
+        let mut registry = HashMap::new();
+        let mut bindings = Vec::new();
+        build_source_registry_with_credentials(
+            &config,
+            Some(&prepared),
+            &mut registry,
+            &mut bindings,
+        );
+
+        assert!(registry.is_empty());
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].source_key.is_none());
     }
 
     #[tokio::test]
@@ -11691,13 +11493,10 @@ mod tests {
         );
         scheduler.last_good.insert(
             stale_key,
-            backoff_record(
-                ProviderObservation::Known(Box::new(ModelLimitConfig {
-                    context: 8_192,
-                    ..Default::default()
-                })),
-                SourceProducerOrigin::NonFact,
-            ),
+            ProviderObservation::Known(Box::new(ModelLimitConfig {
+                context: 8_192,
+                ..Default::default()
+            })),
         );
 
         let result = discover_model_limits_scheduled_with_credentials(
@@ -11790,7 +11589,7 @@ mod tests {
             fact.fact.levels.is_empty(),
             "the catalog's variants are a model catalog, never thinking levels"
         );
-        assert_eq!(fact.fact.source, "ordinary_provider_api_v1");
+        assert_eq!(fact.fact.source, "provider_api");
     }
 
     /// The C5 gate lives in `discovery_state::record_live_facts`, the caller of
@@ -11828,46 +11627,11 @@ mod tests {
         mut run: CredentialedDiscoveryRun,
         observation: ProviderObservation,
     ) -> CredentialedDiscoveryRun {
-        let binding = run
-            .selected
-            .bindings
-            .values()
-            .next()
-            .expect("haiku binding exists");
-        let SelectedMetadata::Valid {
-            source_key: Some(key),
-            provider,
-            subscription_owner,
-            ..
-        } = &binding.metadata
-        else {
-            panic!("haiku source resolves")
-        };
-        assert!(
-            provider.auth.is_none() && subscription_owner.is_none(),
-            "fact shape fixture never grants OAuth authority"
-        );
-        let producer_origin = run
-            .observations
-            .by_source
-            .get(key)
-            .expect("the actual ordinary source was observed")
-            .producer_origin;
-        assert!(matches!(
-            producer_origin,
-            SourceProducerOrigin::OrdinaryProviderReport
-        ));
-        // Replace the whole controlled record and its empty evidence cell;
-        // never attach a different payload to an already-published stamp.
-        run.observations.by_source.insert(
-            key.clone(),
-            SourceObservationRecord {
-                observation,
-                origin: SourceObservationOrigin::CurrentProbe,
-                producer_origin,
-                owner_evidence: Arc::new(std::sync::OnceLock::new()),
-            },
-        );
+        let key = run.bindings[0]
+            .source_key
+            .clone()
+            .expect("the haiku binding has a source");
+        run.observations.insert(key, ((), observation));
         run
     }
 
@@ -11968,539 +11732,27 @@ mod tests {
             .collect();
         assert_eq!(levels, vec!["high"], "the sibling's low never leaks in");
     }
-}
-
-#[cfg(test)]
-mod selected_binding_tests {
-    use super::*;
-    use crate::dashboard_catalog::CatalogStore;
-
-    fn provider(model: &str) -> ProviderConfig {
-        ProviderConfig {
-            name: "selected".into(),
-            endpoint: "https://selected.example.test/v1".into(),
-            api_key: "fixture-key".into(),
-            model: model.into(),
-            priority: 7,
-            format: ProviderFormat::OpenAI,
-            ..Default::default()
-        }
-    }
-    fn config(route: &str) -> ModelWardenConfig {
-        let mut config = ModelWardenConfig::default_valid();
-        config.route = HashMap::from([(route.into(), vec![provider("m-a")])]);
-        config
-    }
-    fn credentials(config: &ModelWardenConfig) -> Arc<PreparedProviderCredentials> {
-        Arc::new(PreparedProviderCredentials::prepare_sync(config).expect("public fixture sources"))
-    }
-    fn pass(
-        config: &ModelWardenConfig,
-        observation: ProviderObservation,
-    ) -> CredentialedDiscoveryRun {
-        let route = config.route.keys().next().unwrap().clone();
-        selected_fixture_pass(
-            config,
-            credentials(config),
-            HashMap::from([(route, observation)]),
-        )
-        .unwrap()
-    }
-    fn reported(context: u64, output: u64) -> ProviderObservation {
-        ProviderObservation::Known(Box::new(ModelLimitConfig {
-            context,
-            output,
-            ..Default::default()
-        }))
-    }
 
     #[test]
-    fn invalid_raw_first_never_registers_or_hashes_a_healthy_successor() {
-        let mut config = config("route");
-        config.route.get_mut("route").unwrap().insert(
-            0,
-            ProviderConfig {
-                provider_ref: Some("missing-first".into()),
-                priority: 900,
-                ..Default::default()
-            },
-        );
-        // Shared Free credential preparation is outside this factory proof;
-        // the selected factory receives an already-prepared immutable snapshot.
-        let first = build_selected_source_registry(&config, credentials(&config));
-        assert!(first.sources.is_empty());
-        assert!(matches!(
-            first.bindings["route"].metadata,
-            SelectedMetadata::Invalid
-        ));
-        let fingerprint = discovery_identity_fingerprint(&config);
-        config.route.get_mut("route").unwrap()[1].endpoint =
-            "https://ignored.example.test/no-source".into();
-        config.route.get_mut("route").unwrap()[1].api_key = "never-read-successor".into();
-        assert_eq!(fingerprint, discovery_identity_fingerprint(&config));
-        let seeded = selected_seed(&config, &[], false);
-        assert!(seeded.limits.is_empty());
-        assert!(seeded.snapshots.is_empty());
-    }
-
-    #[test]
-    fn projection_requires_its_own_prepared_generation_and_fingerprint() {
-        let config = config("route");
-        let pass = pass(&config, reported(8192, 512));
-        let binding = &pass.selected.bindings["route"];
-        assert!(project_binding_catalog(binding, &pass.observations).is_ok());
-        let mut foreign = pass.observations.clone();
-        foreign.generation = credentials(&config);
-        assert!(matches!(
-            project_binding_catalog(binding, &foreign),
-            Err(ProjectionIdentityError::PreparedGenerationMismatch)
-        ));
-        foreign.generation = pass.generation.clone();
-        foreign.fingerprint.push_str("different-document");
-        assert!(matches!(
-            project_binding_catalog(binding, &foreign),
-            Err(ProjectionIdentityError::FingerprintMismatch)
-        ));
-    }
-
-    #[test]
-    fn fixture_lookup_refuses_foreign_routes_oauth_and_conflicting_shared_sources() {
-        let mut config = config("one");
-        assert!(matches!(
-            selected_fixture_run(
-                &config,
-                credentials(&config),
-                HashMap::from([("absent".into(), reported(8, 2))])
-            ),
-            Err(ProjectionIdentityError::FixtureRouteMismatch)
-        ));
-        config.route.insert("two".into(), vec![provider("m-b")]);
-        assert!(matches!(
-            selected_fixture_run(
-                &config,
-                credentials(&config),
-                HashMap::from([
-                    ("one".into(), reported(8, 2)),
-                    ("two".into(), reported(16, 4))
-                ])
-            ),
-            Err(ProjectionIdentityError::FixtureSourceConflict)
-        ));
-        config.route.get_mut("one").unwrap()[0].auth = Some(ProviderAuthConfig::OpenAiOAuth {
-            credential_ref: "fixture-owner".into(),
-        });
-        assert!(matches!(
-            selected_fixture_run(
-                &config,
-                credentials(&config),
-                HashMap::from([("one".into(), ProviderObservation::Unknown)])
-            ),
-            Err(ProjectionIdentityError::FixtureOAuthAuthority)
-        ));
-    }
-
-    #[test]
-    fn a_foreign_real_source_key_cannot_enter_the_selected_observation_store() {
-        let config = config("route");
-        let selected = build_selected_source_registry(&config, credentials(&config));
-        let mut other = config.clone();
-        other.route.get_mut("route").unwrap()[0].endpoint = "https://other.example.test/v1".into();
-        let foreign = pass(&other, reported(65536, 4096));
-        assert!(matches!(
-            bind_selected_observations(&selected, foreign.observations.by_source, HashMap::new()),
-            Err(ProjectionIdentityError::UnknownSource)
-        ));
-    }
-
-    #[test]
-    fn declaration_seed_has_no_live_sources_or_prepared_authority() {
-        let config = config("route");
-        let seed = build_selected_seed_registry(&config);
-        assert!(matches!(seed.admission, BindingAdmission::MetadataOnly));
-        assert!(seed.sources.is_empty());
-        assert!(
-            seed.bindings
-                .values()
-                .all(|binding| matches!(binding.admission, BindingAdmission::MetadataOnly))
-        );
-        assert!(selected_seed(&config, &[], false).snapshots.is_empty());
-    }
-
-    #[test]
-    fn singleton_advertisement_keeps_raw_snapshot_output_and_normalizes_picker_fields() {
-        let config = config("route");
-        let raw = ModelLimitConfig {
-            context: 0,
-            output: 4096,
-            input: Some(0),
-            reasoning: Some(true),
-            variants: Some(json!({"low": {"reasoningEffort":"wire-low"}, "max": {}, "ultra": {}})),
-            options: Some(json!({"reasoning_effort":"max", "unrelated":"discard"})),
-            capabilities: Some(
-                json!({"input":{"text":false},"codex":{"fast":true,"max_context_window":0,"web_search_tool_type":"  raw-tool  "},"extension":{"keep":true}}),
-            ),
-            ..Default::default()
-        };
-        let pass = pass(&config, ProviderObservation::Known(Box::new(raw.clone())));
-        let public = HashMap::new();
-        let catalogs = CatalogStore::default();
-        let metadata = catalogs.binding_metadata(
-            &config.provider_security,
-            &config.route["route"][0],
-            &public,
-        );
-        let advertisement = pass.run.limits["route"]
-            .advertisement(&metadata, ThinkingVocabulary::Intersection)
-            .unwrap();
-        assert_eq!(advertisement.context, 0);
-        assert_eq!(advertisement.output, 0);
-        assert_eq!(advertisement.input, Some(0));
-        assert_eq!(
-            advertisement
-                .variants
-                .as_ref()
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            ["low", "max"]
-        );
-        assert_eq!(
-            advertisement.options,
-            Some(json!({"reasoningEffort":"max","reasoning_effort":"max"}))
-        );
-        assert_eq!(
-            advertisement.capabilities.as_ref().unwrap()["extension"],
-            json!({"keep":true})
-        );
-        assert_eq!(
-            advertisement.capabilities.as_ref().unwrap()["codex"]["web_search_tool_type"],
-            "  raw-tool  "
-        );
-        let snapshot = pass.run.snapshots["route"].authorized(&metadata);
-        assert_eq!(snapshot.output(), Some(4096));
-        assert!(!snapshot.row().numeric_limits.contains_key("input"));
-        assert!(
-            snapshot
-                .row()
-                .capabilities
-                .as_ref()
-                .unwrap()
-                .get("extension")
-                .is_none()
-        );
-        assert_eq!(
-            normalize_single_advertisement(
-                &ModelLimitConfig {
-                    capabilities: Some(json!("malformed")),
-                    ..Default::default()
-                },
-                ThinkingVocabulary::Intersection
-            )
-            .capabilities,
-            Some(json!({}))
-        );
-        assert_eq!(
-            normalize_single_advertisement(
-                &ModelLimitConfig::default(),
-                ThinkingVocabulary::Intersection
-            )
-            .capabilities,
-            None
-        );
-    }
-
-    #[test]
-    fn wildcard_math_reduces_models_of_the_selected_source_only() {
-        let mut config = config("m-*");
-        // A lower-priority successor must not contribute a model or numeric veto.
-        config.route.get_mut("m-*").unwrap().push(ProviderConfig {
-            endpoint: "https://ignored.example.test/v1".into(),
-            priority: 0,
-            ..provider("m-b")
-        });
-        let raw = ModelLimitConfig {
-            variants: Some(json!({
-                "m-a":{"context":32000,"output":8000,"input":0,"reasoning":true,"variants":{"low":{},"high":{}},"capabilities":{"input":{"image":true},"toolcall":false,"reasoning":true}},
-                "m-b":{"context":64000,"output":0,"reasoning":true,"variants":{"high":{},"max":{}},"capabilities":{"input":{"image":false},"toolcall":true,"reasoning":true}},
-                "outside":{"context":1,"output":1,"reasoning":false}
-            })),
-            ..Default::default()
-        };
-        let pass = pass(&config, ProviderObservation::Known(Box::new(raw)));
-        assert_eq!(pass.selected.sources.len(), 1);
-        let catalogs = CatalogStore::default();
-        let public = HashMap::new();
-        let view =
-            catalogs.binding_metadata(&config.provider_security, &config.route["m-*"][0], &public);
-        let limit = pass.run.limits["m-*"]
-            .advertisement(&view, ThinkingVocabulary::Intersection)
-            .unwrap();
-        assert_eq!(limit.context, 32000);
-        assert_eq!(limit.output, 0);
-        assert_eq!(limit.input, Some(0));
-        assert_eq!(limit.reasoning, Some(true));
-        assert_eq!(
-            limit.variants.unwrap(),
-            json!({"high":{"reasoningEffort":"high","reasoning_effort":"high"}})
-        );
-        assert_eq!(
-            limit.capabilities.unwrap(),
-            json!({"input":{"image":true},"toolcall":true,"reasoning":true})
-        );
-    }
-
-    #[test]
-    fn persisted_fact_is_identity_checked_and_never_labeled_live_probe() {
-        let config = config("route");
-        let selected = build_selected_seed_registry(&config);
-        let binding = &selected.bindings["route"];
-        let SelectedMetadata::Valid {
-            fact_identity: Some(identity),
-            ..
-        } = &binding.metadata
-        else {
-            panic!("fixture identity")
-        };
-        let fact = mw_core::model_facts::LoadedFact {
-            identity: identity.clone(),
-            model: "m-a".into(),
-            fact: mw_core::model_facts::ModelFact {
-                observed_at: mw_core::model_facts::observed_at_now(),
-                source: mw_core::model_facts::ORDINARY_PROVIDER_API_SOURCE.into(),
-                levels: Vec::new(),
-                context: Some(16000),
-                output: Some(2000),
-                capabilities: None,
-            },
-        };
-        let seeded = selected_seed(&config, std::slice::from_ref(&fact), false);
-        let public = HashMap::new();
-        let catalogs = CatalogStore::default();
-        let view = catalogs.binding_metadata(
-            &config.provider_security,
-            &config.route["route"][0],
-            &public,
-        );
-        assert_eq!(
-            seeded.snapshots["route"].authorized(&view).context(),
-            Some((16000, PrivateContextOrigin::PersistedFact))
-        );
-        let mut wrong = fact.clone();
-        wrong.model = "other".into();
-        assert!(matches!(
-            project_persisted_fact(binding, &wrong),
-            Err(ProjectionIdentityError::PersistedModelMismatch)
-        ));
-        wrong = fact.clone();
-        wrong.identity = mw_core::model_facts::BindingIdentity::for_endpoint(
-            "other",
-            "https://other.example.test/v1",
-            None,
-        )
-        .unwrap();
-        assert!(matches!(
-            project_persisted_fact(binding, &wrong),
-            Err(ProjectionIdentityError::PersistedIdentityMismatch)
-        ));
-    }
-
-    #[test]
-    fn backoff_reuse_cannot_create_fact_timestamps_or_fill_unpublished_evidence() {
-        let config = config("route");
-        let pass = pass(&config, reported(32000, 4000));
-        assert_eq!(pass.known_model_facts(&config).len(), 1);
-        let mut reused = pass.clone();
-        for record in reused.observations.by_source.values_mut() {
-            record.origin = SourceObservationOrigin::BackoffReuse;
-            assert!(record.owner_evidence.get().is_none());
-        }
-        assert!(reused.known_model_facts(&config).is_empty());
-        let original = pass.observations.by_source.values().next().unwrap();
-        let cached = reused.observations.by_source.values().next().unwrap();
-        assert!(Arc::ptr_eq(
-            &original.owner_evidence,
-            &cached.owner_evidence
-        ));
-        assert!(cached.owner_evidence.get().is_none());
-        let debug = format!(
-            "{:?} {:?}",
-            pass.run.limits["route"], pass.run.snapshots["route"]
-        );
-        for private in ["fixture-key", "selected.example.test", "m-a", "32000"] {
-            assert!(!debug.contains(private));
-        }
-    }
-
-    #[test]
-    fn first_metadata_never_rescues_invalid_or_empty_raw_first() {
-        let mut config = config("route");
-        config
-            .route
-            .get_mut("route")
-            .unwrap()
-            .insert(0, ProviderConfig::reference("missing-first", 999));
-        assert!(first_generation_metadata(&config, "route").is_none());
-        let seed = build_selected_seed_registry(&config);
-        assert!(matches!(
-            seed.bindings["route"].metadata,
-            SelectedMetadata::Invalid
-        ));
-        assert!(seed.sources.is_empty());
-        config.route.insert("route".into(), Vec::new());
-        assert!(first_generation_metadata(&config, "route").is_none());
-        assert!(
-            !build_selected_seed_registry(&config)
-                .bindings
-                .contains_key("route")
-        );
-        assert!(first_generation_metadata(&config, "absent-route").is_none());
-    }
-
-    #[test]
-    fn first_metadata_survives_unavailable_secret_and_scrubs_private_sources() {
-        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-        let source = directory.path().join("UNREAD_METADATA_SOURCE_CANARY");
-        let mut config = config("route");
-        config.route.get_mut("route").unwrap()[0] = serde_json::from_value(json!({
-            "name":"first","endpoint":"https://metadata.example.test/v1","model":"metadata-model",
-            "api_key_ref":{"kind":"file","path":source}
-        }))
-        .unwrap();
-        // The source intentionally does not exist. Metadata remains usable,
-        // while this function has no prepared/runtime secret resolver at all.
-        let metadata = first_generation_metadata(&config, "route").unwrap();
-        assert_eq!(metadata.name, "first");
-        assert_eq!(metadata.model, "metadata-model");
-        assert_eq!(metadata.endpoint, "https://metadata.example.test/v1");
-        assert!(metadata.api_key.is_empty());
-        assert!(metadata.api_keys.is_empty());
-        assert!(metadata.api_key_ref.is_none());
-        assert!(!format!("{metadata:?}").contains("UNREAD_METADATA_SOURCE_CANARY"));
-        let seed = build_selected_seed_registry(&config);
-        let SelectedMetadata::Valid { provider, .. } = &seed.bindings["route"].metadata else {
-            panic!("same metadata-only semantics")
-        };
-        assert_eq!(
-            serde_json::to_value(provider).unwrap(),
-            serde_json::to_value(&metadata).unwrap()
-        );
-        let first = &mut config.route.get_mut("route").unwrap()[0];
-        first.api_key_ref = None;
-        first.api_key = "LITERAL_METADATA_SECRET_CANARY".into();
-        first.api_keys = vec!["POOL_METADATA_SECRET_CANARY".into()];
-        let metadata = first_generation_metadata(&config, "route").unwrap();
-        assert!(metadata.api_key.is_empty());
-        assert!(metadata.api_keys.is_empty());
-        let visible = format!("{metadata:?}");
-        for private in [
-            "LITERAL_METADATA_SECRET_CANARY",
-            "POOL_METADATA_SECRET_CANARY",
-            "UNREAD_METADATA_SOURCE_CANARY",
+    fn discovery_http_client_for_url_enforces_egress_policy_and_pqc_override() {
+        for bad in [
+            "https://169.254.169.254/v1/models",
+            "https://168.63.129.16/v1/models",
+            "https://[64:ff9b:1::168.63.129.16]/v1/models",
+            "https://[2002:a83f:8110::]/v1/models",
+            "https://metadata.google.internal./v1/models",
+            "http://0.0.0.0:11434/api/show",
         ] {
-            assert!(!visible.contains(private));
+            assert!(
+                discovery_http_client_for_url(bad, Some(false)).is_err(),
+                "discovery_http_client_for_url must reject {bad}"
+            );
         }
-    }
-
-    #[test]
-    fn selected_inline_and_account_literal_primaries_change_fingerprint() {
-        let mut inline = config("route");
-        let before = discovery_identity_fingerprint(&inline);
         assert!(
-            inline
-                .resolve_provider_metadata(&inline.route["route"][0])
-                .unwrap()
-                .api_key
-                .is_empty()
+            discovery_http_client_for_url("https://api.openai.com/v1/models", Some(false)).is_ok()
         );
-        inline.route.get_mut("route").unwrap()[0].api_key = "INLINE_ROTATED_CANARY".into();
-        let after = discovery_identity_fingerprint(&inline);
-        assert_ne!(before, after);
-        assert_eq!(after.len(), 64);
-        assert!(!after.contains("INLINE_ROTATED_CANARY"));
-        let mut account = ModelWardenConfig::default_valid();
-        account.provider_accounts.insert("account".into(),serde_json::from_value(json!({"api_key":"ACCOUNT_PRIMARY_ONE","transports":{"chat":{"endpoint":"https://literal.example.test/v1","format":"openai","auth_style":"bearer"}}})).unwrap());
-        account.provider_models.insert(
-            "model".into(),
-            serde_json::from_value(
-                json!({"account_ref":"account","transport_ref":"chat","model":"m"}),
-            )
-            .unwrap(),
-        );
-        account.route =
-            HashMap::from([("route".into(), vec![ProviderConfig::reference("model", 1)])]);
-        let before = discovery_identity_fingerprint(&account);
         assert!(
-            account
-                .resolve_provider_metadata(&account.route["route"][0])
-                .unwrap()
-                .api_key
-                .is_empty()
-        );
-        account
-            .provider_accounts
-            .get_mut("account")
-            .unwrap()
-            .api_key = "ACCOUNT_PRIMARY_TWO".into();
-        let after = discovery_identity_fingerprint(&account);
-        assert_ne!(before, after);
-        assert_eq!(after.len(), 64);
-        assert!(!after.contains("ACCOUNT_PRIMARY_TWO"));
-    }
-
-    #[test]
-    fn literal_fingerprint_does_not_resolve_references_or_promote_pool_keys() {
-        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-        let mut config = ModelWardenConfig::default_valid();
-        config.provider_accounts.insert("account".into(),serde_json::from_value(json!({"api_keys":["POOL_ONLY_CANARY"],"transports":{"chat":{"endpoint":"https://literal.example.test/v1","format":"openai","auth_style":"bearer"}}})).unwrap());
-        config.provider_models.insert(
-            "model".into(),
-            serde_json::from_value(
-                json!({"account_ref":"account","transport_ref":"chat","model":"m"}),
-            )
-            .unwrap(),
-        );
-        config.route =
-            HashMap::from([("route".into(), vec![ProviderConfig::reference("model", 1)])]);
-        let first = &config.route["route"][0];
-        let metadata = config.resolve_provider_metadata(first).unwrap();
-        assert_eq!(
-            literal_credential_for_fingerprint(&config, first, Some(&metadata)),
-            ""
-        );
-        let primary = config.provider_accounts.get_mut("account").unwrap();
-        primary.api_keys.clear();
-        primary.api_key_ref = Some(mw_core::credentials::SecretReference::Environment {
-            name: "MISSING_FP_SOURCE_NEVER_RESOLVED".into(),
-        });
-        let before = discovery_identity_fingerprint(&config);
-        let first = &config.route["route"][0];
-        let metadata = config.resolve_provider_metadata(first).unwrap();
-        assert_eq!(
-            literal_credential_for_fingerprint(&config, first, Some(&metadata)),
-            ""
-        );
-        let primary = config.provider_accounts.get_mut("account").unwrap();
-        primary.api_key_ref = Some(mw_core::credentials::SecretReference::File {
-            path: directory.path().join("UNOPENED_FP_REFERENCE_CANARY"),
-        });
-        assert_eq!(
-            before,
-            discovery_identity_fingerprint(&config),
-            "reference coordinates/recovered values were never literal primary identity"
-        );
-        let primary = config.provider_accounts.get_mut("account").unwrap();
-        primary.api_key_ref = None;
-        primary.api_key = "IGNORED_NO_AUTH_PRIMARY".into();
-        primary.transports.get_mut("chat").unwrap().auth_style =
-            mw_core::config::ProviderAuthStyle::None;
-        let first = &config.route["route"][0];
-        let metadata = config.resolve_provider_metadata(first).unwrap();
-        assert_eq!(
-            literal_credential_for_fingerprint(&config, first, Some(&metadata)),
-            ""
+            discovery_http_client_for_url("https://api.openai.com/v1/models", Some(true)).is_ok()
         );
     }
 }

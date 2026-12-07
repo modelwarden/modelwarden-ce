@@ -1,30 +1,35 @@
-//! Same-binding retry scheduling for `try_chat_binding`,
-//! `try_messages_binding` and `try_responses_binding`.
+//! Proxy-internal retry ("ride-through") driver shared by the three
+//! forwarding handlers (`try_chat_providers` / `try_messages_providers` /
+//! `try_responses_providers`).
 //!
-//! The handler captures the original request start before preprocessing and
-//! owns one mutable controller with at most one recorded failure state. A
-//! retryable binding failure schedules that same binding at `eligible_at`,
-//! subject to the request deadline, pass budget and useful-wait floor.
-//! Key-shaped failures may rotate local sibling keys inside the current pass;
-//! they do not create a binding failure state while a live sibling remains.
-//!
-//! Deterministic 401/402/403 failures, quota 429 without a short honored wait, and an
-//! honored raw Retry-After longer than the remaining request budget mark the
-//! binding dead for this request. Otherwise it becomes due at the attempt
-//! time plus the maximum of jittered exponential backoff and the jittered
-//! honored Retry-After. No recorded schedulable failure means EarlyAbort.
-//! Later-pass budget checks preserve the initial pass and in-flight key/send
-//! boundaries; the controller neither selects nor iterates other providers.
+//! Design contract (`.internal/plans/proxy-internal-retry-failover.md` §4.3):
+//! pass 1 preserves today's response behavior byte-for-byte; when every
+//! provider fails with a retryable upstream error and budget remains, the
+//! driver sleeps until the earliest survivor's `eligible_at` and re-runs the
+//! list. Deadness (never re-probed within this request): deterministic
+//! 401/402/403, quota-classified 429 without a short honored `Retry-After`,
+//! and ANY failure whose RAW upstream `Retry-After` exceeds the remaining
+//! request budget (the raw rule is header-derived, so it too requires
+//! `honor_upstream_retry_after`). Survivors become due at `attempt_time +
+//! max(jittered exponential backoff, ±10%-jittered honored Retry-After)`;
+//! quota-classified 429s without ANY honored header are dead (long-header
+//! quota dies via the raw rule instead). The controller is shared across image-plan stages via
+//! `Arc<std::sync::Mutex<..>>` so the deadline is genuinely per request; the
+//! lock is never held across `.await` (all methods are short sync ops).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mw_core::config::{ModelWardenConfig, UpstreamRetryConfig};
+use mw_core::types::ProviderEntry;
 
-use crate::failover_log::{DeferredSkip, FollowedBy, RequestDeadCause, SkipReason};
+use crate::failover_log::{
+    DeferredSkip, ExcludedBindings, FollowedBy, RequestDeadCause, SkipReason,
+};
 use crate::forward::UpstreamFailure;
 
-/// Escalation window for the two-strike header-less quota rule: a
+/// Escalation window for the two-strike header-less quota rule (§4.4): a
 /// second header-less quota strike for the same provider within this window
 /// escalates the cross-request cooldown to the quota cap.
 pub(crate) const QUOTA_STRIKE_WINDOW: Duration = Duration::from_secs(300);
@@ -127,96 +132,152 @@ pub(crate) enum PassDecision {
     Continue(Duration),
     /// Budget or pass budget consumed: fall through to the terminal path.
     Exhausted,
-    /// The binding has no recorded schedulable failure before the deadline
-    /// end minus the floor: terminate without sleeping first.
+    /// No live survivor is schedulable before the deadline end minus the
+    /// floor: abort to the terminal path NOW (never sleep-then-abort).
     EarlyAbort,
 }
 
-use crate::route::BindingDiagnostic;
-
-/// One request's retry state, bound once to a diagnostic identity.
+/// Per-request retry bookkeeping: the deadness/due ledger plus the pass
+/// counter and request start instant. The counter is shared across
+/// image-plan stages by design (the budget is per request), so a
+/// HistoricalFallback stage inherits the passes its predecessor consumed —
+/// an exhausted budget degrades later stages to single-attempt.
 #[derive(Debug)]
 pub(crate) struct RetryController {
     started: Instant,
     pass: u32,
-    binding: BindingDiagnostic,
-    state: Option<SurvivorState>,
+    ledger: HashMap<(String, Option<String>), SurvivorState>,
     deferred_skips: Vec<DeferredSkip>,
     terminal_disposition: Option<FollowedBy>,
 }
+
+impl Default for RetryController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RetryController {
-    pub(crate) fn new_at(started: Instant, binding: BindingDiagnostic) -> Self {
+    pub fn new() -> Self {
         Self {
-            started,
+            started: Instant::now(),
             pass: 1,
-            binding,
-            state: None,
+            ledger: HashMap::new(),
             deferred_skips: Vec::new(),
             terminal_disposition: None,
         }
     }
-    pub(crate) fn pass(&self) -> u32 {
+
+    pub fn pass(&self) -> u32 {
         self.pass
     }
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn started(&self) -> Instant {
-        self.started
-    }
-    pub(crate) fn elapsed(&self) -> Duration {
+
+    pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
+
+    /// Request start instant — test-visible anchor for synthetic timing.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn is_dead(&self) -> bool {
-        self.state.is_some_and(|state| state.dead)
+    pub fn started(&self) -> Instant {
+        self.started
     }
-    pub(crate) fn is_due(&self, now: Instant) -> bool {
-        self.state.is_none_or(|state| now >= state.eligible_at)
+
+    pub fn is_dead(&self, name: &str, account_ref: Option<&str>) -> bool {
+        self.ledger
+            .get(&(name.to_string(), account_ref.map(str::to_string)))
+            .is_some_and(|state| state.dead)
     }
-    pub(crate) fn observe_dead_skip(&mut self) -> bool {
-        let Some(state) = self.state else {
+
+    pub fn is_due(&self, name: &str, account_ref: Option<&str>, now: Instant) -> bool {
+        self.ledger
+            .get(&(name.to_string(), account_ref.map(str::to_string)))
+            .is_none_or(|state| now >= state.eligible_at)
+    }
+
+    /// Keep the first actual later-pass deadness decision per binding/account
+    /// across image stages and retry passes. A later success drops these.
+    pub fn observe_dead_skip(&mut self, entry: &ProviderEntry) -> bool {
+        let Some(state) = self
+            .ledger
+            .get(&(entry.name.clone(), entry.account_ref.clone()))
+        else {
             return false;
         };
         if !state.dead {
             return false;
         }
         if let Some(reason) = state.dead_reason {
-            self.defer_skip(reason, self.pass);
+            self.defer_skip(entry, reason, self.pass);
         }
         true
     }
-    pub(crate) fn defer_skip(&mut self, reason: SkipReason, pass: u32) {
-        if self.deferred_skips.iter().any(|skip| {
-            skip.reason == reason
-                || matches!(
-                    (&skip.reason, &reason),
-                    (
-                        SkipReason::ContextTooSmall { .. },
-                        SkipReason::ContextTooSmall { .. }
-                    )
-                )
+
+    fn defer_skip(&mut self, entry: &ProviderEntry, reason: SkipReason, pass: u32) {
+        if !self.deferred_skips.iter().any(|skip| {
+            skip.binding_name == entry.name
+                && skip.account_ref == entry.account_ref
+                && skip.binding_priority == entry.priority
+                && skip.binding_model == entry.model
+                && (skip.reason == reason
+                    || matches!(
+                        (&skip.reason, &reason),
+                        (
+                            SkipReason::ContextTooSmall { .. },
+                            SkipReason::ContextTooSmall { .. }
+                        )
+                    ))
         }) {
-            return;
+            self.deferred_skips.push(DeferredSkip {
+                binding_name: entry.name.clone(),
+                binding_priority: entry.priority,
+                binding_model: entry.model.clone(),
+                account_ref: entry.account_ref.clone(),
+                reason,
+                pass,
+            });
         }
-        self.deferred_skips.push(DeferredSkip {
-            binding_name: self.binding.name.clone(),
-            binding_priority: self.binding.priority,
-            binding_model: self.binding.model.clone(),
-            account_ref: self.binding.account_ref.clone(),
-            reason,
-            pass,
-        });
     }
-    pub(crate) fn note_terminal_attempt(&mut self, followed_by: FollowedBy) {
+
+    /// Preserve route exclusions with the pass in which each skip decision was
+    /// made, while delaying writes until the request finally fails.
+    pub fn defer_resolution_skips(&mut self, excluded: &ExcludedBindings, pass: u32) {
+        for entry in &excluded.time_window {
+            self.defer_skip(entry, SkipReason::TimeWindow, pass);
+        }
+        for (entry, reason) in excluded
+            .cooldown
+            .iter()
+            .chain(&excluded.context)
+            .chain(&excluded.capability)
+        {
+            self.defer_skip(entry, *reason, pass);
+        }
+    }
+
+    pub fn defer_context_skips(&mut self, context: &[(ProviderEntry, SkipReason)], pass: u32) {
+        for (entry, reason) in context {
+            self.defer_skip(entry, *reason, pass);
+        }
+    }
+
+    /// Called only after a real failed attempt has written its failover row.
+    pub fn note_terminal_attempt(&mut self, followed_by: FollowedBy) {
         self.terminal_disposition = Some(followed_by);
     }
-    pub(crate) fn note_terminal_disposition_if_absent(&mut self, followed_by: FollowedBy) {
+
+    /// Supply a zero-attempt terminal disposition without overwriting a real
+    /// upstream attempt recorded by an earlier image-routing stage. A later
+    /// real attempt may still replace this provisional disposition.
+    pub fn note_terminal_disposition_if_absent(&mut self, followed_by: FollowedBy) {
         self.terminal_disposition.get_or_insert(followed_by);
     }
-    pub(crate) fn take_terminal_skips(&mut self) -> Option<(Vec<DeferredSkip>, FollowedBy)> {
+
+    pub fn take_terminal_skips(&mut self) -> Option<(Vec<DeferredSkip>, FollowedBy)> {
         self.terminal_disposition
-            .map(|value| (std::mem::take(&mut self.deferred_skips), value))
+            .map(|followed_by| (std::mem::take(&mut self.deferred_skips), followed_by))
     }
-    pub(crate) fn take_context_skips_for_invalid_request(
+
+    pub fn take_context_skips_for_invalid_request(
         &mut self,
     ) -> Option<(Vec<DeferredSkip>, FollowedBy)> {
         let followed_by = self.terminal_disposition.unwrap_or(FollowedBy::NoAttempt);
@@ -227,15 +288,17 @@ impl RetryController {
         (!context.is_empty()).then_some((context, followed_by))
     }
 
-    /// Record one upstream failure. Deadness: 401/402/403
+    /// Record one upstream failure. Deadness (§4.3): 401/402/403
     /// deterministic; quota-classified 429 without a short honored wait;
     /// ANY status whose RAW `Retry-After` exceeds the remaining budget
     /// (pure `Duration` compare — hostile headers can never overflow
-    /// `Instant + Duration`). A retryable binding becomes due at
+    /// `Instant + Duration`). Survivors become due at
     /// `attempt_time + max(exponential, honored)`.
-    pub(crate) fn record_failure(
+    pub fn record_failure(
         &mut self,
         policy: &RetryPolicy,
+        name: &str,
+        account_ref: Option<&str>,
         failure: &UpstreamFailure,
         now: Instant,
         jitter_factor: f64,
@@ -244,14 +307,14 @@ impl RetryController {
             .deadline
             .saturating_sub(now.saturating_duration_since(self.started));
         // Raw-header deadness is header-derived information: gated on
-        // `honor_retry_after` (explicit header distrust: with
+        // `honor_retry_after` (plan §4.1 explicit-distrust semantics — with
         // honoring off, the header is never consumed anywhere and a
         // large-header 429 is re-probed with exponential backoff only).
         let raw_dead = policy.honor_retry_after
             && failure
                 .retry_after_secs
                 .is_some_and(|secs| Duration::from_secs(secs) > remaining);
-        let deterministic = failure.status == 401 || failure.status == 402 || failure.status == 403;
+        let deterministic = matches!(failure.status, 401..=403) || failure.non_retryable;
         let quota_dead =
             failure.quota_exhausted && policy.honored(failure.retry_after_secs).is_none();
         let dead = deterministic || quota_dead || raw_dead;
@@ -274,11 +337,14 @@ impl RetryController {
             })
             .unwrap_or(Duration::ZERO);
         let eligible_at = now + exponential.max(honored);
-        let state = self.state.get_or_insert(SurvivorState {
-            dead: false,
-            dead_reason: None,
-            eligible_at: now,
-        });
+        let state = self
+            .ledger
+            .entry((name.to_string(), account_ref.map(str::to_string)))
+            .or_insert(SurvivorState {
+                dead: false,
+                dead_reason: None,
+                eligible_at: now,
+            });
         state.dead = dead;
         state.dead_reason = dead.then_some(SkipReason::RequestDead {
             status: failure.status,
@@ -292,41 +358,121 @@ impl RetryController {
         });
         state.eligible_at = eligible_at;
     }
+
+    /// Mark a binding dead for THIS request only (megaplan W5.2 reactive
+    /// 400 floor): a context-overflow 400 is a property of the request
+    /// size, not binding health, so the cross-request cooldown store is
+    /// deliberately never consulted. The ledger lives on the per-request
+    /// controller, so the mark dies with the request.
+    pub fn mark_dead_for_request(&mut self, name: &str, account_ref: Option<&str>, now: Instant) {
+        let state = self
+            .ledger
+            .entry((name.to_string(), account_ref.map(str::to_string)))
+            .or_insert(SurvivorState {
+                dead: false,
+                dead_reason: None,
+                eligible_at: now,
+            });
+        state.dead = true;
+        state.dead_reason = Some(SkipReason::RequestDead {
+            status: 400,
+            cause: RequestDeadCause::ContextOverflow,
+        });
+        state.eligible_at = now;
+    }
+
+    /// Align an active (non-dead) binding's `eligible_at` with an external
+    /// cooldown (such as when all keys in a pool are cooling in `KeyCooldownStore`)
+    /// so `inter_pass_decision` sleeps accurately instead of spinning at `Duration::ZERO`.
+    pub fn defer_until(&mut self, name: &str, account_ref: Option<&str>, until: Instant) {
+        let state = self
+            .ledger
+            .entry((name.to_string(), account_ref.map(str::to_string)))
+            .or_insert(SurvivorState {
+                dead: false,
+                dead_reason: None,
+                eligible_at: until,
+            });
+        if !state.dead && until > state.eligible_at {
+            state.eligible_at = until;
+        }
+    }
+
+    /// Mark a binding dead for THIS request after a 429 on the client's own
+    /// Claude.ai login (U7). That is the account's usage limit: sending the
+    /// same request to the same login on a later pass only adds load to an
+    /// account that is already limited, and keeps the client from its own
+    /// answer. Other bindings still fail over; nothing is cooled for other
+    /// clients (`client_login_failure_is_per_client`).
+    pub fn mark_account_rate_limited(
+        &mut self,
+        name: &str,
+        account_ref: Option<&str>,
+        now: Instant,
+    ) {
+        let state = self
+            .ledger
+            .entry((name.to_string(), account_ref.map(str::to_string)))
+            .or_insert(SurvivorState {
+                dead: false,
+                dead_reason: None,
+                eligible_at: now,
+            });
+        state.dead = true;
+        state.dead_reason = Some(SkipReason::RequestDead {
+            status: 429,
+            cause: RequestDeadCause::AccountRateLimited,
+        });
+        state.eligible_at = now;
+    }
+
     /// Decide what happens after a completed pass.
-    pub(crate) fn inter_pass_decision(&self, policy: &RetryPolicy, now: Instant) -> PassDecision {
+    pub fn inter_pass_decision(
+        &self,
+        policy: &RetryPolicy,
+        providers: &[ProviderEntry],
+        now: Instant,
+    ) -> PassDecision {
         if !policy.enabled || self.pass >= policy.max_passes {
             return PassDecision::Exhausted;
         }
         if now.saturating_duration_since(self.started) >= policy.deadline {
             return PassDecision::Exhausted;
         }
-        let Some(eligible_at) = self
-            .state
-            .filter(|state| !state.dead)
-            .map(|state| state.eligible_at)
-        else {
+        let earliest_live = providers
+            .iter()
+            .filter_map(|entry| {
+                self.ledger
+                    .get(&(entry.name.clone(), entry.account_ref.clone()))
+                    .filter(|state| !state.dead)
+                    .map(|state| state.eligible_at)
+            })
+            .min();
+        let Some(earliest_live) = earliest_live else {
+            // No live survivors: every candidate is dead for this request.
             return PassDecision::EarlyAbort;
         };
-        // Abort before sleeping when this binding's eligible time reaches the
+        // Abort-before-sleep: when the earliest schedulable moment reaches the
         // deadline end minus the floor, waiting is pure latency — terminate now.
         let floor = Duration::from_secs(2);
         let Some(latest_useful) = (self.started + policy.deadline).checked_sub(floor) else {
             return PassDecision::Exhausted;
         };
-        if eligible_at >= latest_useful {
+        if earliest_live >= latest_useful {
             return PassDecision::EarlyAbort;
         }
-        let wait = eligible_at
+        let wait = earliest_live
             .saturating_duration_since(now)
             .min(latest_useful.saturating_duration_since(now));
         PassDecision::Continue(wait)
     }
-    pub(crate) fn advance_pass(&mut self) {
+
+    pub fn advance_pass(&mut self) {
         self.pass += 1;
     }
 }
 
-/// Terminal `Retry-After` for the exhausted-request envelope:
+/// Terminal `Retry-After` for the all-providers-failed envelope:
 /// `max(cooldown, min(raw_upstream_retry_after, cap))`, still clamped ≥1
 /// downstream. With `honor_upstream_retry_after: false` the upstream term is
 /// omitted entirely (explicit-distrust switch).
@@ -344,7 +490,7 @@ pub(crate) fn terminal_retry_after_secs(
     }
 }
 
-/// Cross-request quota-cooldown TTL decision: when honoring is
+/// Cross-request quota-cooldown TTL decision (§4.4): when honoring is
 /// enabled and the upstream sent a header, the header is authoritative —
 /// `min(raw, quota_cooldown_cap_secs)` immediately (600 s for a 3600 s
 /// header). `None` ⇒ the caller falls to the two-strike strike path
@@ -359,63 +505,10 @@ pub(crate) fn authoritative_quota_ttl_secs(
         None
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn controller_for(name: &str, account: Option<&str>) -> RetryController {
-        RetryController::new_at(
-            Instant::now(),
-            BindingDiagnostic {
-                name: name.into(),
-                priority: 1,
-                model: "model".into(),
-                account_ref: account.map(str::to_owned),
-            },
-        )
-    }
-    fn test_controller() -> RetryController {
-        controller_for("p", None)
-    }
-    fn context_reason() -> SkipReason {
-        SkipReason::ContextTooSmall {
-            limit: 256,
-            limit_source: Default::default(),
-            estimated: 128,
-            output_reserve: 300,
-            method: crate::context_gate::ContextEstimateMethod::ParsedCompactJsonBytesDiv4,
-            confidence: crate::context_gate::ContextEstimateConfidence::TokenizerUncertain,
-            basis: crate::context_gate::ContextGateBasis::ExplicitOutputReserve,
-            effective_transport: crate::context_gate::ContextTransport::Unknown,
-        }
-    }
-    #[test]
-    fn no_recorded_failure_cannot_schedule_another_pass() {
-        let controller = controller_for("all-keys-already-cooling", None);
-        assert!(controller.is_due(controller.started()));
-        assert!(!controller.is_dead());
-        assert_eq!(
-            controller.inter_pass_decision(&policy(), controller.started()),
-            PassDecision::EarlyAbort
-        );
-        assert_eq!(controller.pass(), 1);
-    }
-    #[test]
-    fn supplied_start_is_not_reset_when_binding_becomes_known() {
-        let earlier = Instant::now() - Duration::from_secs(10);
-        let controller = RetryController::new_at(
-            earlier,
-            BindingDiagnostic {
-                name: "p".into(),
-                priority: 7,
-                model: "m".into(),
-                account_ref: None,
-            },
-        );
-        assert_eq!(controller.started(), earlier);
-        assert_eq!(controller.pass(), 1);
-        assert!(controller.elapsed() >= Duration::from_secs(10));
-    }
 
     fn policy() -> RetryPolicy {
         RetryPolicy {
@@ -435,9 +528,11 @@ mod tests {
             message: format!("upstream returned {status}: test"),
             retry_after_secs: retry_after,
             quota_exhausted: quota,
+            non_retryable: false,
             status,
             upstream_body: None,
             upstream_format: None,
+            upstream_headers: None,
             html_body: false,
         }
     }
@@ -456,42 +551,73 @@ mod tests {
                 RequestDeadCause::RetryAfterBeyondBudget,
             ),
         ] {
-            let mut controller = controller_for("dead-binding", Some("account-a"));
+            let mut controller = RetryController::new();
+            let mut entry = entry_template();
+            entry.name = "dead-binding".into();
+            entry.account_ref = Some("account-a".into());
             let now = controller.started();
-            controller.record_failure(&policy(), &failure(status, retry_after, quota), now, 0.0);
-            controller.advance_pass();
-            assert!(controller.observe_dead_skip());
-            let mut other = controller_for("dead-binding", Some("account-b"));
-            assert!(
-                !other.observe_dead_skip(),
-                "another controller/account has no failure"
+            controller.record_failure(
+                &policy(),
+                &entry.name,
+                entry.account_ref.as_deref(),
+                &failure(status, retry_after, quota),
+                now,
+                0.0,
             );
-            assert!(controller.take_terminal_skips().is_none());
             controller.advance_pass();
-            assert!(controller.observe_dead_skip());
+            assert!(controller.observe_dead_skip(&entry));
+            let mut sibling = entry.clone();
+            sibling.account_ref = Some("account-b".into());
+            assert!(
+                !controller.observe_dead_skip(&sibling),
+                "deadness is account scoped"
+            );
+            assert!(
+                controller.take_terminal_skips().is_none(),
+                "no record without an actual terminal attempt"
+            );
+            controller.advance_pass();
+            assert!(controller.observe_dead_skip(&entry));
             controller.note_terminal_attempt(FollowedBy::Exhausted);
             let (skips, disposition) = controller.take_terminal_skips().unwrap();
-            assert_eq!(skips.len(), 1);
-            assert_eq!(skips[0].pass, 2);
-            assert_eq!(skips[0].binding_name, "dead-binding");
-            assert_eq!(skips[0].account_ref.as_deref(), Some("account-a"));
+            assert_eq!(
+                skips.len(),
+                1,
+                "later passes must not duplicate a dead binding"
+            );
+            assert_eq!(skips[0].pass, 2, "retain the first actual skip pass");
             assert_eq!(skips[0].reason, SkipReason::RequestDead { status, cause });
             assert_eq!(disposition, FollowedBy::Exhausted);
-            assert!(controller.take_terminal_skips().unwrap().0.is_empty());
+            assert!(
+                controller.take_terminal_skips().unwrap().0.is_empty(),
+                "emission consumes deferred records"
+            );
         }
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
+        let mut entry = entry_template();
+        entry.name = "waiting-binding".into();
         let now = controller.started();
-        controller.record_failure(&policy(), &failure(429, Some(10), false), now, 0.0);
+        controller.record_failure(
+            &policy(),
+            &entry.name,
+            None,
+            &failure(429, Some(10), false),
+            now,
+            0.0,
+        );
         controller.advance_pass();
-        assert!(!controller.is_due(now));
-        assert!(!controller.observe_dead_skip());
+        assert!(!controller.is_due(&entry.name, None, now));
+        assert!(
+            !controller.observe_dead_skip(&entry),
+            "a live waiting provider is not dead"
+        );
         controller.note_terminal_attempt(FollowedBy::Exhausted);
         assert!(controller.take_terminal_skips().unwrap().0.is_empty());
     }
 
     #[test]
     fn provisional_no_attempt_never_overwrites_a_real_terminal_attempt() {
-        let mut provisional = test_controller();
+        let mut provisional = RetryController::new();
         provisional.note_terminal_disposition_if_absent(FollowedBy::NoAttempt);
         provisional.note_terminal_disposition_if_absent(FollowedBy::Retried);
         assert_eq!(
@@ -499,7 +625,7 @@ mod tests {
             FollowedBy::NoAttempt
         );
 
-        let mut attempted = test_controller();
+        let mut attempted = RetryController::new();
         attempted.note_terminal_disposition_if_absent(FollowedBy::NoAttempt);
         attempted.note_terminal_attempt(FollowedBy::Exhausted);
         assert_eq!(
@@ -510,10 +636,30 @@ mod tests {
 
     #[test]
     fn deferred_preflight_context_skip_retains_decision_pass() {
-        let mut controller = controller_for("preflight-small", None);
-        controller.defer_skip(context_reason(), 1);
+        let mut controller = RetryController::new();
+        let mut entry = entry_template();
+        entry.name = "preflight-small".into();
+        let excluded = ExcludedBindings {
+            context: vec![(
+                entry,
+                SkipReason::ContextTooSmall {
+                    limit: 256,
+                    limit_source: Default::default(),
+                    estimated: 128,
+                    output_reserve: 300,
+                    method: crate::context_gate::ContextEstimateMethod::ParsedCompactJsonBytesDiv4,
+                    confidence: crate::context_gate::ContextEstimateConfidence::TokenizerUncertain,
+                    basis: crate::context_gate::ContextGateBasis::ExplicitOutputReserve,
+                    effective_transport: crate::context_gate::ContextTransport::Unknown,
+                },
+            )],
+            ..Default::default()
+        };
+
+        controller.defer_resolution_skips(&excluded, 1);
         controller.advance_pass();
         controller.note_terminal_attempt(FollowedBy::Exhausted);
+
         let (skips, disposition) = controller.take_terminal_skips().unwrap();
         assert_eq!(disposition, FollowedBy::Exhausted);
         assert_eq!(skips.len(), 1);
@@ -522,11 +668,35 @@ mod tests {
 
     #[test]
     fn invalid_request_drains_only_context_skips_and_preserves_real_disposition() {
-        let mut controller = test_controller();
-        controller.defer_skip(SkipReason::TimeWindow, 1);
-        controller.defer_skip(context_reason(), 1);
+        let mut controller = RetryController::new();
+        let mut context_entry = entry_template();
+        context_entry.name = "context".into();
+        let mut scheduled_entry = entry_template();
+        scheduled_entry.name = "scheduled".into();
+        let excluded = ExcludedBindings {
+            time_window: vec![scheduled_entry],
+            context: vec![(
+                context_entry,
+                SkipReason::ContextTooSmall {
+                    limit: 256,
+                    limit_source: Default::default(),
+                    estimated: 128,
+                    output_reserve: 300,
+                    method: crate::context_gate::ContextEstimateMethod::ParsedCompactJsonBytesDiv4,
+                    confidence: crate::context_gate::ContextEstimateConfidence::TokenizerUncertain,
+                    basis: crate::context_gate::ContextGateBasis::ExplicitOutputReserve,
+                    effective_transport: crate::context_gate::ContextTransport::Unknown,
+                },
+            )],
+            ..Default::default()
+        };
+        controller.defer_resolution_skips(&excluded, 1);
         controller.note_terminal_attempt(FollowedBy::Exhausted);
-        let (skips, disposition) = controller.take_context_skips_for_invalid_request().unwrap();
+
+        let (skips, disposition) = controller
+            .take_context_skips_for_invalid_request()
+            .expect("context skip should be drained");
+
         assert_eq!(disposition, FollowedBy::Exhausted);
         assert_eq!(skips.len(), 1);
         assert!(matches!(
@@ -540,53 +710,73 @@ mod tests {
 
     #[test]
     fn context_skip_dedup_keeps_first_binding_decision() {
-        let mut controller = controller_for("same-binding", None);
-        let first = context_reason();
-        controller.defer_skip(first, 1);
-        controller.advance_pass();
-        let later = match first {
-            SkipReason::ContextTooSmall {
-                limit,
-                limit_source,
-                output_reserve,
-                method,
-                basis,
-                effective_transport,
-                ..
-            } => SkipReason::ContextTooSmall {
-                limit,
-                limit_source,
-                estimated: 96,
-                output_reserve,
-                method,
-                confidence:
-                    crate::context_gate::ContextEstimateConfidence::TokenizerAndMediaUncertain,
-                basis,
-                effective_transport,
-            },
-            _ => unreachable!(),
+        let mut controller = RetryController::new();
+        let mut entry = entry_template();
+        entry.name = "same-binding".into();
+        let first_reason = SkipReason::ContextTooSmall {
+            limit: 256,
+            limit_source: Default::default(),
+            estimated: 128,
+            output_reserve: 300,
+            method: crate::context_gate::ContextEstimateMethod::ParsedCompactJsonBytesDiv4,
+            confidence: crate::context_gate::ContextEstimateConfidence::TokenizerUncertain,
+            basis: crate::context_gate::ContextGateBasis::ExplicitOutputReserve,
+            effective_transport: crate::context_gate::ContextTransport::Unknown,
         };
-        controller.defer_skip(later, 2);
+        controller.defer_context_skips(&[(entry.clone(), first_reason)], 1);
+        controller.advance_pass();
+        controller.defer_context_skips(
+            &[(
+                entry,
+                SkipReason::ContextTooSmall {
+                    limit: 256,
+                    limit_source: Default::default(),
+                    estimated: 96,
+                    output_reserve: 300,
+                    method: crate::context_gate::ContextEstimateMethod::ParsedCompactJsonBytesDiv4,
+                    confidence:
+                        crate::context_gate::ContextEstimateConfidence::TokenizerAndMediaUncertain,
+                    basis: crate::context_gate::ContextGateBasis::ExplicitOutputReserve,
+                    effective_transport: crate::context_gate::ContextTransport::Unknown,
+                },
+            )],
+            2,
+        );
         controller.note_terminal_attempt(FollowedBy::Exhausted);
+
         let (skips, _) = controller.take_terminal_skips().unwrap();
         assert_eq!(skips.len(), 1);
         assert_eq!(skips[0].pass, 1);
-        assert_eq!(skips[0].reason, first);
+        assert_eq!(skips[0].reason, first_reason);
     }
 
     #[test]
-    fn request_deadness_is_scoped_to_single_controller() {
-        let mut first = controller_for("binding", Some("acct"));
-        let second = controller_for("binding", Some("acct"));
-        assert!(!first.is_dead());
-        let now = first.started();
-        first.record_failure(&policy(), &failure(403, None, false), now, 0.0);
-        assert!(first.is_dead());
-        assert!(!second.is_dead());
-        assert_eq!(
-            first.inter_pass_decision(&policy(), now),
-            PassDecision::EarlyAbort
+    fn mark_dead_for_request_is_scoped_to_this_controller() {
+        let now = Instant::now();
+        let mut controller = RetryController::new();
+        assert!(!controller.is_dead("binding", None));
+        controller.mark_dead_for_request("binding", Some("acct"), now);
+        assert!(controller.is_dead("binding", Some("acct")));
+        assert!(!controller.is_dead("binding", None), "account-scoped key");
+        assert!(!controller.is_dead("other", Some("acct")));
+        // A fresh controller (the next request) is unaffected — the mark
+        // dies with the request that made it.
+        assert!(!RetryController::new().is_dead("binding", Some("acct")));
+        // The mark survives an interleaved record_failure of a survivable
+        // class for a DIFFERENT binding only; for the same binding, dead
+        // stays dead (record_failure of a non-dead class resets dead — the
+        // floor never co-occurs with a later record_failure for the same
+        // binding because the 400 advances past it immediately).
+        controller.record_failure(
+            &policy(),
+            "sibling",
+            None,
+            &failure(500, None, false),
+            now,
+            0.0,
         );
+        assert!(controller.is_dead("binding", Some("acct")));
+        assert!(!controller.is_dead("sibling", None));
     }
 
     #[test]
@@ -644,87 +834,133 @@ mod tests {
 
     #[test]
     fn deterministic_auth_statuses_are_dead() {
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
         for status in [401u16, 402, 403] {
-            controller.record_failure(&policy(), &failure(status, None, false), now, 0.0);
-            assert!(controller.is_dead(), "{status} must be dead");
+            controller.record_failure(
+                &policy(),
+                "p",
+                None,
+                &failure(status, None, false),
+                now,
+                0.0,
+            );
+            assert!(controller.is_dead("p", None), "{status} must be dead");
         }
     }
 
     #[test]
     fn quota_without_header_is_dead_and_quota_with_fitting_header_is_not() {
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
-        controller.record_failure(&policy(), &failure(429, None, true), now, 0.0);
-        assert!(controller.is_dead(), "header-less quota must be dead");
-
-        let mut controller = test_controller();
-        controller.record_failure(&policy(), &failure(429, Some(2), true), now, 0.0);
+        controller.record_failure(&policy(), "p", None, &failure(429, None, true), now, 0.0);
         assert!(
-            !controller.is_dead(),
+            controller.is_dead("p", None),
+            "header-less quota must be dead"
+        );
+
+        let mut controller = RetryController::new();
+        controller.record_failure(&policy(), "p", None, &failure(429, Some(2), true), now, 0.0);
+        assert!(
+            !controller.is_dead("p", None),
             "quota with a short honored Retry-After earns an in-request wait"
         );
     }
 
     #[test]
     fn raw_retry_after_exceeding_budget_is_dead_for_any_status() {
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
         // Plain 429 (no quota phrases) with a huge header: dead via the raw rule.
-        controller.record_failure(&policy(), &failure(429, Some(3600), false), now, 0.0);
-        assert!(controller.is_dead());
+        controller.record_failure(
+            &policy(),
+            "p",
+            None,
+            &failure(429, Some(3600), false),
+            now,
+            0.0,
+        );
+        assert!(controller.is_dead("p", None));
         // Same for a 503.
-        let mut controller = test_controller();
-        controller.record_failure(&policy(), &failure(503, Some(3600), false), now, 0.0);
-        assert!(controller.is_dead());
+        let mut controller = RetryController::new();
+        controller.record_failure(
+            &policy(),
+            "p",
+            None,
+            &failure(503, Some(3600), false),
+            now,
+            0.0,
+        );
+        assert!(controller.is_dead("p", None));
     }
 
     #[test]
     fn transient_failures_and_short_retries_are_never_dead() {
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
-        controller.record_failure(&policy(), &failure(500, None, false), now, 0.0);
-        controller.record_failure(&policy(), &failure(429, Some(2), false), now, 0.0);
+        controller.record_failure(&policy(), "p", None, &failure(500, None, false), now, 0.0);
+        controller.record_failure(
+            &policy(),
+            "p",
+            None,
+            &failure(429, Some(2), false),
+            now,
+            0.0,
+        );
         // Transport-style mechanical failures (status 0, From<String> default).
-        controller.record_failure(&policy(), &failure(0, None, false), now, 0.0);
-        assert!(!controller.is_dead());
+        controller.record_failure(&policy(), "p", None, &failure(0, None, false), now, 0.0);
+        assert!(!controller.is_dead("p", None));
     }
 
     #[test]
     fn disabled_honoring_never_consumes_the_header() {
         let mut policy_ = policy();
         policy_.honor_retry_after = false;
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
         // Header-bearing quota behaves like header-less under honor=false.
-        controller.record_failure(&policy_, &failure(429, Some(2), true), now, 0.0);
-        assert!(controller.is_dead());
+        controller.record_failure(&policy_, "p", None, &failure(429, Some(2), true), now, 0.0);
+        assert!(controller.is_dead("p", None));
         // With honoring off the header is never consumed anywhere: a
         // large-header 429 is NOT dead — it is re-probed with exponential
-        // backoff only.
-        let mut controller = test_controller();
-        controller.record_failure(&policy_, &failure(429, Some(3600), false), now, 0.0);
-        assert!(!controller.is_dead());
-        let mut controller = test_controller();
-        controller.record_failure(&policy_, &failure(429, Some(30), false), now, 0.0);
-        assert!(!controller.is_dead());
+        // backoff only (plan §4.1 explicit-distrust semantics).
+        let mut controller = RetryController::new();
+        controller.record_failure(
+            &policy_,
+            "p",
+            None,
+            &failure(429, Some(3600), false),
+            now,
+            0.0,
+        );
+        assert!(!controller.is_dead("p", None));
+        let mut controller = RetryController::new();
+        controller.record_failure(
+            &policy_,
+            "p",
+            None,
+            &failure(429, Some(30), false),
+            now,
+            0.0,
+        );
+        assert!(!controller.is_dead("p", None));
     }
 
     #[test]
-    fn independent_account_controllers_keep_distinct_diagnostics() {
-        let mut first = controller_for("p", Some("a"));
-        let mut second = controller_for("p", Some("b"));
-        let now = first.started();
-        first.record_failure(&policy(), &failure(403, None, false), now, 0.0);
-        assert!(first.is_dead());
-        assert!(!second.is_dead());
-        first.advance_pass();
-        assert!(first.observe_dead_skip());
-        first.note_terminal_attempt(FollowedBy::Exhausted);
-        let (skips, _) = first.take_terminal_skips().unwrap();
-        assert_eq!(skips[0].account_ref.as_deref(), Some("a"));
-        assert!(!second.observe_dead_skip());
+    fn account_ref_keys_are_distinct() {
+        let mut controller = RetryController::new();
+        let now = Instant::now();
+        controller.record_failure(
+            &policy(),
+            "p",
+            Some("a"),
+            &failure(429, None, true),
+            now,
+            0.0,
+        );
+        assert!(controller.is_dead("p", Some("a")));
+        assert!(!controller.is_dead("p", Some("b")));
+        assert!(!controller.is_dead("p", None));
     }
 
     // ── pass decisions ──
@@ -732,12 +968,16 @@ mod tests {
     #[test]
     fn early_abort_when_every_survivor_is_dead() {
         let policy_ = policy();
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
-        controller.record_failure(&policy(), &failure(429, None, true), now, 0.0);
-
+        controller.record_failure(&policy(), "p", None, &failure(429, None, true), now, 0.0);
+        let providers = [ProviderEntry {
+            name: "p".into(),
+            account_ref: None,
+            ..entry_template()
+        }];
         assert_eq!(
-            controller.inter_pass_decision(&policy_, now),
+            controller.inter_pass_decision(&policy_, &providers, now),
             PassDecision::EarlyAbort
         );
     }
@@ -746,14 +986,25 @@ mod tests {
     fn abort_before_sleep_when_earliest_eligible_reaches_deadline_end() {
         let mut policy_ = policy();
         policy_.deadline = Duration::from_secs(10);
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let started = controller.started();
         // Failure at start with honored wait of 9s: deadline end − floor(2s)
         // = started+8s < started+9s ⇒ abort now instead of sleeping.
-        controller.record_failure(&policy_, &failure(429, Some(9), false), started, 0.0);
-
+        controller.record_failure(
+            &policy_,
+            "p",
+            None,
+            &failure(429, Some(9), false),
+            started,
+            0.0,
+        );
+        let providers = [ProviderEntry {
+            name: "p".into(),
+            account_ref: None,
+            ..entry_template()
+        }];
         assert_eq!(
-            controller.inter_pass_decision(&policy_, started),
+            controller.inter_pass_decision(&policy_, &providers, started),
             PassDecision::EarlyAbort
         );
     }
@@ -762,45 +1013,86 @@ mod tests {
     fn exhausted_when_passes_or_deadline_run_out() {
         let mut policy_ = policy();
         policy_.max_passes = 2;
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
         controller.advance_pass();
         controller.advance_pass();
         assert_eq!(controller.pass(), 3);
-
+        let providers = [ProviderEntry {
+            name: "p".into(),
+            account_ref: None,
+            ..entry_template()
+        }];
         assert_eq!(
-            controller.inter_pass_decision(&policy_, now),
+            controller.inter_pass_decision(&policy_, &providers, now),
             PassDecision::Exhausted
         );
         // Deadline consumed.
         let mut policy_ = policy();
         policy_.deadline = Duration::from_secs(1);
-        let mut controller = test_controller();
-        controller.started = Instant::now() - Duration::from_secs(2);
+        let controller = RetryController::new();
+        std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(
-            controller.inter_pass_decision(&policy_, Instant::now()),
+            controller.inter_pass_decision(&policy_, &providers, Instant::now()),
             PassDecision::Exhausted
         );
         // Kill switch disabled.
         let mut policy_ = policy();
         policy_.enabled = false;
-        let controller = test_controller();
+        let controller = RetryController::new();
         assert_eq!(
-            controller.inter_pass_decision(&policy_, Instant::now()),
+            controller.inter_pass_decision(&policy_, &providers, Instant::now()),
             PassDecision::Exhausted
         );
     }
 
     #[test]
-    fn continue_sleeps_to_binding_eligibility_clamped_to_floor_margin() {
-        let mut controller = test_controller();
+    fn continue_sleeps_to_earliest_survivor_clamped_to_floor_margin() {
+        let policy_ = policy();
+        let mut controller = RetryController::new();
         let started = controller.started();
-        controller.record_failure(&policy(), &failure(429, Some(1), false), started, 0.0);
-        assert_eq!(
-            controller.inter_pass_decision(&policy(), started),
-            PassDecision::Continue(Duration::from_secs(1))
+        // Two survivors: p1 due in 1s, p2 in 5s ⇒ wait ≈ 1s (earliest).
+        controller.record_failure(
+            &policy(),
+            "p1",
+            None,
+            &failure(429, Some(1), false),
+            started,
+            0.0,
         );
-        assert!(controller.is_due(started + Duration::from_secs(1)));
+        controller.record_failure(
+            &policy(),
+            "p2",
+            None,
+            &failure(429, Some(5), false),
+            started,
+            0.0,
+        );
+        let providers = [
+            ProviderEntry {
+                name: "p1".into(),
+                account_ref: None,
+                ..entry_template()
+            },
+            ProviderEntry {
+                name: "p2".into(),
+                account_ref: None,
+                ..entry_template()
+            },
+        ];
+        match controller.inter_pass_decision(&policy_, &providers, started) {
+            PassDecision::Continue(wait) => {
+                assert!(
+                    wait <= Duration::from_secs(1),
+                    "earliest survivor wins: {wait:?}"
+                );
+                assert!(
+                    wait >= Duration::from_millis(500),
+                    "honored ≥ exp(500ms): {wait:?}"
+                );
+            }
+            other => panic!("expected Continue, got {other:?}"),
+        }
     }
 
     // ── terminal Retry-After ──
@@ -826,13 +1118,35 @@ mod tests {
 
     #[test]
     fn honored_waits_carry_10_percent_jitter() {
-        let mut controller = test_controller();
+        let mut controller = RetryController::new();
         let now = Instant::now();
-        controller.record_failure(&policy(), &failure(429, Some(2), false), now, 0.2);
-        let high = controller.state.as_ref().unwrap().eligible_at;
-        let mut controller = test_controller();
-        controller.record_failure(&policy(), &failure(429, Some(2), false), now, -0.2);
-        let low = controller.state.as_ref().unwrap().eligible_at;
+        controller.record_failure(
+            &policy(),
+            "p",
+            None,
+            &failure(429, Some(2), false),
+            now,
+            0.2,
+        );
+        let high = controller
+            .ledger
+            .get(&("p".to_string(), None))
+            .unwrap()
+            .eligible_at;
+        let mut controller = RetryController::new();
+        controller.record_failure(
+            &policy(),
+            "p",
+            None,
+            &failure(429, Some(2), false),
+            now,
+            -0.2,
+        );
+        let low = controller
+            .ledger
+            .get(&("p".to_string(), None))
+            .unwrap()
+            .eligible_at;
         assert_eq!(high - now, Duration::from_millis(2200), "2s honored +10%");
         assert_eq!(low - now, Duration::from_millis(1800), "2s honored -10%");
     }
@@ -862,9 +1176,16 @@ mod tests {
         assert!(eligible - now <= Duration::from_secs(u32::MAX as u64));
         // And a record_failure + pass decision on the clamped policy must not
         // panic for any status/header combination.
-        let mut controller = test_controller();
-        controller.record_failure(&policy_, &failure(429, Some(u64::MAX), true), now, 0.2);
-        let _ = controller.inter_pass_decision(&policy_, Instant::now());
+        let mut controller = RetryController::new();
+        controller.record_failure(
+            &policy_,
+            "p",
+            None,
+            &failure(429, Some(u64::MAX), true),
+            now,
+            0.2,
+        );
+        let _ = controller.inter_pass_decision(&policy_, &[entry_template()], Instant::now());
     }
 
     #[test]
@@ -889,5 +1210,69 @@ mod tests {
             45,
             "honor=false omits the upstream term"
         );
+    }
+
+    #[test]
+    fn permanent_refusals_and_deferred_pool_cooldowns_eliminate_zero_spin_and_retry_waste() {
+        let now = Instant::now();
+        let mut controller = RetryController::new();
+        let non_retryable = UpstreamFailure {
+            non_retryable: true,
+            ..failure(0, None, false)
+        };
+        let mut oauth_entry = entry_template();
+        oauth_entry.name = "oauth-refused".into();
+        controller.record_failure(&policy(), "oauth-refused", None, &non_retryable, now, 0.0);
+        assert!(
+            controller.is_dead("oauth-refused", None),
+            "permanent local OAuth/auth refusal (status: 0, non_retryable: true) must mark binding dead in pass 1"
+        );
+        assert_eq!(
+            controller.inter_pass_decision(&policy(), &[oauth_entry], now),
+            PassDecision::EarlyAbort,
+            "dead binding must abort immediately rather than burning retry passes"
+        );
+
+        let mut pool_ctrl = RetryController::new();
+        let mut entry = entry_template();
+        entry.name = "pool-binding".into();
+        let expiry = now + Duration::from_millis(80);
+        pool_ctrl.defer_until("pool-binding", None, expiry);
+        match pool_ctrl.inter_pass_decision(&policy(), &[entry], now) {
+            PassDecision::Continue(wait) => assert!(
+                wait > Duration::ZERO,
+                "deferred all-keys-cooling pool must yield positive sleep duration, never 0ms spin: {wait:?}"
+            ),
+            other => panic!("expected Continue(wait > 0), got {other:?}"),
+        }
+    }
+
+    fn entry_template() -> ProviderEntry {
+        ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: String::new(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            auth: None,
+            format: mw_core::types::ProviderFormat::OpenAI,
+            priority: 1,
+            model: String::new(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        }
     }
 }

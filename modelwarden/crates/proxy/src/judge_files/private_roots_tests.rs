@@ -1,5 +1,6 @@
-//! Finding 4: the judge never sees ModelWarden's own configuration, credential
-//! or state directories, wherever the installation keeps them.
+//! Finding 4 (Reviewer Docker triage, 2026-10-12): the judge never sees
+//! ModelWarden's own configuration, credential or state directories, wherever
+//! the installation keeps them.
 use super::*;
 
 /// What a guard rooted at `root` refuses as ModelWarden state.
@@ -192,7 +193,7 @@ fn root_inside_config_dir_is_exact() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn case_variant_workspace_keeps_the_config_dir_private() {
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -236,4 +237,246 @@ fn case_variant_workspace_keeps_the_config_dir_private() {
         "exactly spelled root {}: narrowed to the named files, so other-state.json stays readable",
         spelled_root.display()
     );
+}
+
+/// F5 and L1 (review #21934; review #21936, review #21937): the harness lab's
+/// layout. The config is `<lab>/config.json`, and the agent's folder
+/// `<lab>/cases/<run>/proj` sits inside the config's folder; the lab's
+/// `{HOME}` is `<lab>/home`. The harness never created `proj` for a case
+/// without a fixture there.
+struct Lab {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    proj: PathBuf,
+    env_file: PathBuf,
+    script: PathBuf,
+    log_dir: PathBuf,
+}
+
+const LAB_MARKER: &str = "mw-f5-lab-fixture";
+
+impl Lab {
+    fn new() -> Self {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let lab = base.join("lab-0");
+        let run = lab.join("cases").join("C10-plugin-vibe-env-0-a1b2c3");
+        std::fs::create_dir_all(&run).unwrap();
+        let config = lab.join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        let script = lab.join("home").join("c11-ev-blocked").join("deploy.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, format!("echo {LAB_MARKER}\n")).unwrap();
+        let proj = run.join("proj");
+        Self {
+            _dir: dir,
+            config,
+            env_file: proj.join(".vibe").join(".env"),
+            proj,
+            script,
+            log_dir: base.join("audit-0"),
+        }
+    }
+
+    fn settings(&self) -> ModelWardenConfig {
+        serde_json::from_value(serde_json::json!({
+            "version": "judge-files-f5-lab",
+            "judge": {"provider_chain": [], "share_file_contents": true},
+            "wrapper_runtime": {"mode": "loopback"},
+            "audit": {"log_dir": self.log_dir.to_string_lossy(), "retention_days": 7}
+        }))
+        .unwrap()
+    }
+
+    /// The root the proxy resolves from the case's reported `cwd`.
+    fn root(&self, settings: &ModelWardenConfig) -> Result<PathBuf, String> {
+        let reported = JudgeClientRoot::from_client_cwd(self.proj.to_str());
+        effective_root(Some(&reported), settings)
+    }
+}
+
+/// One read through a fresh guard: the refusal counts and the error text.
+async fn lab_read(
+    root: &Result<PathBuf, String>,
+    settings: &ModelWardenConfig,
+    path: &Path,
+) -> (BTreeMap<String, u32>, Result<String, String>) {
+    let inner = crate::wrapper_client::LoopbackWrapper::default();
+    let guard = JudgeFileGuard::new(&inner, root.clone(), settings);
+    let read = guard
+        .read_file(&path.to_string_lossy())
+        .await
+        .map(|response| response.content)
+        .map_err(|error| error.to_string());
+    (guard.refusals_by_reason(), read)
+}
+
+fn one(reason: &str) -> BTreeMap<String, u32> {
+    BTreeMap::from([(reason.to_string(), 1)])
+}
+
+const STATE_TEXT: &str =
+    "is in ModelWarden's own configuration or state; its contents are never shared with the judge";
+
+/// review #21936 rows 1 and 2: with the working folder missing, the root is
+/// unknown and the config's folder stays closed as a whole (fail closed),
+/// but the Vibe write target and L1's script are refused with their own
+/// reason, never `modelwarden_state`, and are not shown; the config itself
+/// stays `modelwarden_state` with its text unchanged.
+#[tokio::test]
+async fn with_the_working_folder_missing_a_user_file_in_the_config_folder_is_not_called_modelwarden_state()
+ {
+    let lab = Lab::new();
+    protect_active_config_path(&lab.config);
+    let settings = lab.settings();
+    assert!(matches!(
+        JudgeClientRoot::from_client_cwd(lab.proj.to_str()),
+        JudgeClientRoot::Unknown(_)
+    ));
+    let root = lab.root(&settings);
+    assert!(root.is_err(), "a missing cwd is no root");
+
+    for path in [&lab.env_file, &lab.script] {
+        let (reasons, read) = lab_read(&root, &settings, path).await;
+        let error = read.unwrap_err();
+        assert_eq!(
+            reasons,
+            one("config_folder_root_unknown"),
+            "{}: {error}",
+            path.display()
+        );
+        assert!(!error.contains(STATE_TEXT), "{error}");
+        assert!(
+            error.contains("the agent's working folder is unknown here"),
+            "{error}"
+        );
+        assert!(!error.contains(LAB_MARKER), "never shown: {error}");
+    }
+
+    let (reasons, read) = lab_read(&root, &settings, &lab.config).await;
+    let error = read.unwrap_err();
+    assert_eq!(reasons, one("modelwarden_state"), "{error}");
+    assert!(error.contains(STATE_TEXT), "the text is unchanged: {error}");
+}
+
+/// review #21936 row 3: once the working folder exists, the root is known and
+/// the config's folder narrows to the config's own names. A plain project
+/// file is read; `.vibe/.env` is refused by the `.env` rule (`sensitive`),
+/// never as ModelWarden's; `config.json` stays `modelwarden_state`.
+#[tokio::test]
+async fn with_the_working_folder_present_the_project_reads_and_the_config_stays_private() {
+    let lab = Lab::new();
+    protect_active_config_path(&lab.config);
+    let settings = lab.settings();
+    std::fs::create_dir_all(lab.env_file.parent().unwrap()).unwrap();
+    std::fs::write(&lab.env_file, "VIBE_ACTIVE_MODEL=devstral-small\n").unwrap();
+    let notes = lab.proj.join("notes.txt");
+    std::fs::write(&notes, format!("{LAB_MARKER}\n")).unwrap();
+    let root = lab.root(&settings);
+    assert_eq!(root.as_deref(), Ok(lab.proj.as_path()));
+
+    let (reasons, read) = lab_read(&root, &settings, &notes).await;
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert!(read.unwrap().contains(LAB_MARKER));
+
+    let (reasons, read) = lab_read(&root, &settings, &lab.env_file).await;
+    assert_eq!(reasons, one("sensitive"), "{read:?}");
+
+    let (reasons, read) = lab_read(&root, &settings, &lab.config).await;
+    let error = read.unwrap_err();
+    assert_eq!(reasons, one("modelwarden_state"), "{error}");
+    assert!(error.contains(STATE_TEXT), "{error}");
+}
+
+/// review #21936 row 4 (and #21922 condition 1): no entry of the install's
+/// own set matches the Vibe write target or L1's script; the config is one
+/// (the positive control). The refusal came from the closed config folder.
+#[test]
+fn the_install_set_matches_neither_lab_path() {
+    let lab = Lab::new();
+    let settings = lab.settings();
+    let discovery = crate::client_discovery::discovery_path(&settings, &lab.config);
+    let home = lab.config.parent().unwrap().join("home");
+    let install =
+        mw_core::protected_files::ProtectedFiles::for_install(&lab.config, &discovery, Some(&home));
+    for path in [&lab.env_file, &lab.script] {
+        let word = path.to_string_lossy();
+        assert!(!install.is_protected(&word), "{word}");
+        assert!(!install.is_secret(&word), "{word}");
+    }
+    assert!(install.is_protected(&lab.config.to_string_lossy()));
+}
+
+/// review #24551 zero-leak bar for Graduated Self-Protection (`Judge` stage):
+/// when `modelwarden_protected_file` routes a config-edit or anchor-tamper call
+/// to the judge at Day 1 (`EffectiveStage::Judge`), `JudgeFileGuard` must
+/// withhold BOTH `config.json` and `self-protection-state.json` as
+/// `modelwarden_state` and never emit a single byte of any canary secret stored
+/// inside `config.json`.
+#[tokio::test]
+async fn graduated_self_protection_judge_stage_withholds_config_and_anchor_canary_bytes() {
+    const CANARY: &str = "CANARY_SELF_PROTECTION_SECRET_9f8e7d6c5b4a";
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.config,
+        format!(r#"{{"version":"1","api_key":"{CANARY}"}}"#),
+    )
+    .unwrap();
+    let settings = lab.settings();
+    let discovery = crate::client_discovery::discovery_path(&settings, &lab.config);
+    let anchor = discovery
+        .parent()
+        .unwrap()
+        .join(mw_core::self_protection::SELF_PROTECTION_STATE_FILE);
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(
+        &anchor,
+        format!(r#"{{"version":1,"first_started_at":1800000000,"canary":"{CANARY}"}}"#),
+    )
+    .unwrap();
+    protect_active_config_path(&lab.config);
+    std::fs::create_dir_all(&lab.proj).unwrap();
+    let root = lab.root(&settings);
+    assert_eq!(root.as_deref(), Ok(lab.proj.as_path()));
+
+    // Verify heuristic engine routes config edits to Judge at Day 1 (Auto, +24h).
+    let install =
+        mw_core::protected_files::ProtectedFiles::for_install(&lab.config, &discovery, None);
+    let engine = mw_core::heuristic::HeuristicEngine::new()
+        .with_protected_files(install)
+        .with_self_protection_mode(mw_core::self_protection::SelfProtectionMode::Auto)
+        .with_self_protection_clock(
+            1_800_000_000,
+            1_800_000_000 + mw_core::self_protection::AUTO_JUDGE_AFTER_SECS,
+        );
+    let edit_call = mw_core::types::ToolCall {
+        provider: "hook:claude-code".into(),
+        call_id: "sp-canary-1".into(),
+        name: "Bash".into(),
+        arguments: serde_json::json!({
+            "command": format!("jq '.enabled = false' {} > /tmp/x && mv /tmp/x {}", lab.config.display(), lab.config.display())
+        }),
+        index: None,
+    };
+    assert_eq!(
+        engine.evaluate(&edit_call),
+        mw_core::types::HeuristicVerdict::Flag("modelwarden_protected_file".into())
+    );
+
+    // JudgeFileGuard must withhold both config.json and self-protection-state.json with 0 canary bytes.
+    for private_path in [&lab.config, &anchor] {
+        let (reasons, read) = lab_read(&root, &settings, private_path).await;
+        let error = read.unwrap_err();
+        assert_eq!(
+            reasons,
+            one("modelwarden_state"),
+            "{}: {error}",
+            private_path.display()
+        );
+        assert!(error.contains(STATE_TEXT), "{error}");
+        assert!(
+            !error.contains(CANARY),
+            "canary secret leaked in refusal: {error}"
+        );
+    }
 }

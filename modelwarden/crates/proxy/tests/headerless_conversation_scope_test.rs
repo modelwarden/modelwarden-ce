@@ -654,11 +654,22 @@ async fn oversized_calls_keep_their_place_and_shell_calls_fail_closed() {
         "{}",
         event.final_action
     );
+    // Under fail-closed inspection bounds, any oversized call (`write` over
+    // PART_CAP as well as `bash`) marks the uninspected call `Uninspected`
+    // and fails closed when paired with network download / shell execution.
     let event = send_calls(&proxy, &[write_tool_call("w", 200 * 1024)], PY_RUN).await;
-    assert!(!chain_denied(&event), "Write over the cap: {event:?}");
+    assert!(chain_denied(&event), "Write over the cap: {event:?}");
+    let write_reason = event
+        .chain_result
+        .as_deref()
+        .expect("oversized write records uninspected chain reason");
+    assert!(
+        write_reason.contains("beyond ModelWarden's inspection limits"),
+        "{write_reason}"
+    );
     let mut calls = vec![bash_call("download", DOWNLOAD)];
     for index in 0..4 {
-        calls.push(write_tool_call(&format!("w{index}"), 200 * 1024));
+        calls.push(write_tool_call(&format!("w{index}"), 40 * 1024));
     }
     let event = send_calls(&proxy, &calls, RUN).await;
     assert!(!chain_denied(&event), "past the tolerance: {event:?}");

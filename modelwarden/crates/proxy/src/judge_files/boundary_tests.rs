@@ -141,6 +141,7 @@ fn a_relative_blank_or_missing_project_folder_is_ignored() {
     }
 }
 
+#[cfg(unix)] // `std::os::unix::fs::symlink`
 #[test]
 fn a_symlinked_project_folder_uses_its_canonical_target() {
     let tree = Tree::new();
@@ -150,6 +151,7 @@ fn a_symlinked_project_folder_uses_its_canonical_target() {
     assert_eq!(root.boundary(), Some(tree.proj.as_path()));
 }
 
+#[cfg(unix)] // `std::os::unix::fs::symlink`
 #[test]
 fn a_symlink_to_another_folder_is_not_a_boundary() {
     let tree = Tree::new();

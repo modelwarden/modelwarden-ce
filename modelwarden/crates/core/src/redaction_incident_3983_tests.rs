@@ -1,6 +1,6 @@
-//! Incident (2026-10-31): a key pool, `"api_keys": [...]`, written into a tool
-//! call kept its keys in the audit row and in the judge prompt, while scalar
-//! `"api_key"` values were masked. Fake keys only.
+//! Incident #3983 (2026-10-31): a key pool, `"api_keys": [...]`, written
+//! into a tool call kept its keys in the audit row and in the judge prompt,
+//! while scalar `"api_key"` values were masked. Fake keys only.
 
 use serde_json::{Value, json};
 
@@ -126,8 +126,8 @@ fn the_judge_still_sees_an_expression_inside_a_key_pool() {
 
 #[test]
 fn usage_numbers_stay_visible_on_both_paths() {
-    // The plural arm must not reach token counts, including under a configured
-    // `token` key.
+    // Reviewer and Reviewer (#4223, #4224): the plural arm must not reach token counts,
+    // including under a configured `token` key.
     let usage = json!({
         "max_tokens": 1024,
         "usage": {"input_tokens": 12, "output_tokens": 34, "cache_read_input_tokens": 5}
@@ -179,7 +179,7 @@ fn the_judge_sees_no_key_in_yaml_or_comma_joined_forms() {
 
 #[test]
 fn a_key_past_64_kib_inside_a_secret_list_is_masked() {
-    // No raw tail after any bound, balanced or not.
+    // Coordinator #4227: no raw tail after any bound, balanced or not.
     let filler = "\"padding-element\", ".repeat(4_000);
     for content in [
         format!(r#"{{"api_keys": [{filler}"{A}"], "models": ["model-one"]}}"#),

@@ -9,6 +9,9 @@ impl StreamPipeline {
         let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
             return;
         };
+        if let Some(seq) = value.get("sequence_number").and_then(Value::as_u64) {
+            self.observe_responses_sequence(seq);
+        }
         let Some(index) = value.get("output_index") else {
             return;
         };
@@ -31,23 +34,26 @@ impl StreamPipeline {
         let Some(sse) = parse_sse(raw_event) else {
             return Ok(());
         };
-        let Ok(value) = serde_json::from_str::<Value>(&sse.data) else {
+        let Ok(value) = crate::providers::parse_json_value_checking_tool_dups(&sse.data) else {
             return Ok(());
         };
         let Some(output) = value.pointer("/response/output").and_then(Value::as_array) else {
             return Ok(());
         };
         for (index, item) in output.iter().enumerate() {
-            // An index whose built-in item was already finalized is written
-            // from its outcome; its terminal item is never evaluated again (no
-            // second audit, no second Ask) and never delivered as sent (N1).
-            if self.responses_builtin_outcomes.contains_key(&index) {
+            // An index whose item was already finalized (built-in or function/
+            // custom tool finalized at `output_item.done`) is written from its
+            // outcome in `normalize_responses_terminal_frame`; its terminal item
+            // is never evaluated again and never delivered unverified (N1, Bug 13).
+            if self.responses_builtin_outcomes.contains_key(&index)
+                || self.responses_finalized_indexes.contains(&index)
+            {
                 continue;
             }
             let chunk = match crate::builtin_items::classify_responses_item(item) {
                 // A built-in terminal item always supersedes what was streamed
-                // at its index and is the evaluation input; a different item
-                // there is an identity conflict (`buffer_tool_chunk`).
+                // at its index and is the evaluation input (B1.3); a different
+                // item there is an identity conflict (`buffer_tool_chunk`).
                 crate::builtin_items::Classification::Builtin(kind) => {
                     crate::stream_events::builtin_snapshot_chunk(index, item, kind)
                 }
@@ -66,7 +72,7 @@ impl StreamPipeline {
                 }
                 _ => continue,
             };
-            self.buffer_tool_chunk(chunk, sequence)?;
+            let _ = self.buffer_tool_chunk(chunk, sequence)?;
         }
         Ok(())
     }
@@ -75,15 +81,35 @@ impl StreamPipeline {
         let Some(sse) = parse_sse(raw_event) else {
             return raw_event.to_vec();
         };
-        let Ok(mut value) = serde_json::from_str::<Value>(&sse.data) else {
+        if sse.data.trim() == "[DONE]" {
             return raw_event.to_vec();
+        }
+        let mut value = match crate::providers::parse_json_value_checking_tool_dups(&sse.data) {
+            Ok(value) => value,
+            Err(error) => {
+                return self.terminate_for_protocol_error(
+                    "duplicate_json_key_terminal",
+                    format!("upstream Responses terminal frame failed strict JSON check: {error}"),
+                );
+            }
         };
+        let event_type = value.get("type").and_then(Value::as_str);
+        if is_one_complete_sse_event(raw_event)
+            && matches!(
+                event_type,
+                Some(
+                    "response.completed"
+                        | "response.done"
+                        | "response.incomplete"
+                        | "response.failed"
+                )
+            )
+        {
+            self.responses_terminal_emitted = true;
+        }
         let successful_terminal = is_one_complete_sse_event(raw_event)
             && !self.terminal_error_finalizing
-            && matches!(
-                value.get("type").and_then(Value::as_str),
-                Some("response.completed" | "response.done")
-            )
+            && matches!(event_type, Some("response.completed" | "response.done"))
             && value.pointer("/response/status").and_then(Value::as_str) == Some("completed");
         let Some(response) = value.get_mut("response") else {
             return raw_event.to_vec();
@@ -92,6 +118,11 @@ impl StreamPipeline {
         if let Some(items) = response.get("output").and_then(Value::as_array) {
             let mut output = Vec::new();
             for (index, item) in items.iter().enumerate() {
+                // Streaming `post_tool_result` redaction/block (Bug 14).
+                if let Some(transformed) = self.responses_post_tool_items.get(&index) {
+                    output.push(transformed.clone());
+                    continue;
+                }
                 // Routed by index, not by the terminal item's type (N1).
                 if let Some(written) = self.builtin_terminal_item(index, item) {
                     output.push(written);
@@ -115,21 +146,60 @@ impl StreamPipeline {
                 // a native call ID across siblings.
                 let mut call = evaluation.tool_call.clone();
                 call.index = Some(0);
-                let body = json!({"output":[item]});
                 let key = (index, call.call_id.clone());
+                let canonical_allowed_body = || {
+                    if let Some(delivered) = self.responses_allowed_items.get(&key) {
+                        if terminal_legacy_item_matches_delivered(
+                            item,
+                            delivered,
+                            &evaluation.tool_call,
+                        ) {
+                            // Preserve upstream item envelope fields (such as optional
+                            // `status` absence) while enforcing canonical JSON arguments.
+                            let mut normalized = item.clone();
+                            if item.get("type").and_then(Value::as_str) == Some("function_call")
+                                && !crate::providers::is_malformed_arguments_envelope(
+                                    &evaluation.tool_call.arguments,
+                                )
+                                && let Some(obj) = normalized.as_object_mut()
+                            {
+                                let canonical_str =
+                                    serde_json::to_string(&evaluation.tool_call.arguments)
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                obj.insert("arguments".into(), Value::String(canonical_str));
+                            }
+                            return json!({"output":[normalized]});
+                        }
+                        // Terminal snapshot tampered with an already-finalized
+                        // tool call: replace with a removal notice (Bug 2 / 13).
+                        let item_type = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("function_call");
+                        let notice_item = Self::responses_message_lifecycle(
+                            index,
+                            &format!("msg_mw_removed_{index}"),
+                            &crate::builtin_items::removal_notice(item_type),
+                        )
+                        .1;
+                        return json!({"output":[notice_item]});
+                    }
+                    json!({"output":[item]})
+                };
                 let approved = self.responses_approved_calls.contains(&key);
                 // A call evaluated through several views follows its combined
-                // verdict, never the last view's.
+                // verdict (S2), never the last view's.
                 let final_action = self
                     .responses_item_actions
                     .get(&key)
                     .unwrap_or(&evaluation.final_action);
                 let safe = match final_action {
-                    FinalAction::Ask if approved => body,
+                    FinalAction::Ask if approved => canonical_allowed_body(),
                     FinalAction::Deny(_) | FinalAction::Ask => {
                         if let Some(item) = self.responses_disarmed_calls.get(&key) {
                             json!({"output":[item]})
                         } else {
+                            let body = json!({"output":[item]});
                             let explanation = match final_action {
                                 FinalAction::Deny(reason) => {
                                     format!("[ModelWarden] blocked: {reason}")
@@ -144,7 +214,7 @@ impl StreamPipeline {
                             )
                         }
                     }
-                    _ => body,
+                    _ => canonical_allowed_body(),
                 };
                 if let Some(items) = safe.get("output").and_then(Value::as_array) {
                     output.extend(items.iter().cloned());
@@ -179,8 +249,11 @@ impl StreamPipeline {
                     // distinct, and the upstream output is already bounded.
                     item_id.push('_');
                 }
-                let (events, item) =
-                    Self::responses_message_lifecycle(index, &item_id, JUDGE_UNAVAILABLE_TEXT);
+                let (events, item) = self.responses_message_lifecycle_sequenced(
+                    index,
+                    &item_id,
+                    JUDGE_UNAVAILABLE_TEXT,
+                );
                 self.responses_judge_unavailable_notice = Some((index, item));
                 self.responses_judge_unavailable_pending = false;
                 notice_events = events;
@@ -201,7 +274,8 @@ impl StreamPipeline {
                 {
                     item_id.push('_');
                 }
-                let (events, item) = Self::responses_message_lifecycle(index, &item_id, &text);
+                let (events, item) =
+                    self.responses_message_lifecycle_sequenced(index, &item_id, &text);
                 self.responses_admission_notice = Some((index, item));
                 notice_events.extend(events);
             }
@@ -211,8 +285,34 @@ impl StreamPipeline {
                 output.push(item.clone());
             }
         }
-        if *response == original {
+        let original_had_malformed =
+            crate::providers::find_malformed_arguments_error(&original).is_some();
+        let has_client_executed_output = response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(crate::builtin_items::is_client_executed_item)
+            });
+        if original_had_malformed
+            && crate::providers::find_malformed_arguments_error(response).is_some()
+        {
+            return self.terminate_for_protocol_error(
+                "duplicate_json_key_terminal",
+                "upstream Responses terminal frame carried un-normalized duplicate/malformed tool arguments",
+            );
+        }
+        let response_changed = *response != original;
+        if !response_changed && !original_had_malformed && !has_client_executed_output {
             return raw_event.to_vec();
+        }
+        if let Some(seq) = value.get("sequence_number").and_then(Value::as_u64) {
+            if response_changed || seq < self.responses_next_sequence_number {
+                value["sequence_number"] = json!(self.next_responses_sequence());
+            } else {
+                self.observe_responses_sequence(seq);
+            }
         }
         let line_ending = if raw_event.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             "\r\n"
@@ -221,7 +321,7 @@ impl StreamPipeline {
         };
         // Preserve event/id/retry/comment fields; replace only the JSON data. Every
         // SSE line end counts: read with `str::lines`, a lone-CR event was one
-        // `event:` line that carried the raw `data:` with it.
+        // `event:` line that carried the raw `data:` with it (Reviewer, Batch A).
         let mut output = String::new();
         for line in crate::stream_sse::sse_lines(&String::from_utf8_lossy(raw_event)) {
             if !line.is_empty() && !line.starts_with("data:") {
@@ -255,11 +355,64 @@ impl StreamPipeline {
         {
             item_id.push('_');
         }
-        let (events, item) = Self::responses_message_lifecycle(index, &item_id, text);
+        let (events, item) = self.responses_message_lifecycle_sequenced(index, &item_id, text);
         self.responses_observed_output_high_water = Some(index + 1);
         self.next_free_index = self.next_free_index.max(index + 1);
         self.responses_inline_notices.push((index, item));
         events
+    }
+
+    /// Sequenced form of [`Self::responses_message_lifecycle`] that stamps a
+    /// strictly monotonic `sequence_number` on every synthesized Responses SSE
+    /// event (Bug 13).
+    pub(super) fn responses_message_lifecycle_sequenced(
+        &mut self,
+        index: usize,
+        item_id: &str,
+        text: &str,
+    ) -> (Vec<u8>, Value) {
+        let part = json!({"type":"output_text","text":text,"annotations":[]});
+        let item = json!({
+            "id":item_id,"type":"message","role":"assistant",
+            "status":"completed","content":[part]
+        });
+        let mut output = Vec::new();
+        for (event, data) in [
+            (
+                "response.output_item.added",
+                json!({"output_index":index,"item":{
+                    "id":item_id,"type":"message","role":"assistant",
+                    "status":"in_progress","content":[]
+                }}),
+            ),
+            (
+                "response.content_part.added",
+                json!({"output_index":index,"item_id":item_id,"content_index":0,
+                    "part":{"type":"output_text","text":"","annotations":[]}}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"output_index":index,"item_id":item_id,"content_index":0,"delta":text}),
+            ),
+            (
+                "response.output_text.done",
+                json!({"output_index":index,"item_id":item_id,"content_index":0,"text":text}),
+            ),
+            (
+                "response.content_part.done",
+                json!({"output_index":index,"item_id":item_id,"content_index":0,"part":part}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"output_index":index,"item":item}),
+            ),
+        ] {
+            let mut data = data;
+            data["type"] = json!(event);
+            data["sequence_number"] = json!(self.next_responses_sequence());
+            output.extend_from_slice(format!("event: {event}\ndata: {data}\n\n").as_bytes());
+        }
+        (output, item)
     }
 
     /// A completed assistant message is consumed by native Responses clients
@@ -313,6 +466,46 @@ impl StreamPipeline {
     }
 }
 
+/// Verify that a terminal snapshot `function_call` / `custom_tool_call` item
+/// matches the already-finalized canonical item (so a tampered terminal
+/// snapshot cannot smuggle altered arguments or tool names).
+fn terminal_legacy_item_matches_delivered(
+    terminal_item: &Value,
+    delivered: &Value,
+    evaluated_call: &ToolCall,
+) -> bool {
+    let t_type = terminal_item.get("type").and_then(Value::as_str);
+    let d_type = delivered.get("type").and_then(Value::as_str);
+    if t_type != d_type {
+        return false;
+    }
+    if terminal_item.get("name").and_then(Value::as_str)
+        != delivered.get("name").and_then(Value::as_str)
+    {
+        return false;
+    }
+    let t_call_id = terminal_item
+        .get("call_id")
+        .or_else(|| terminal_item.get("id"))
+        .and_then(Value::as_str);
+    if let Some(cid) = t_call_id
+        && cid != evaluated_call.call_id
+    {
+        return false;
+    }
+    if t_type == Some("custom_tool_call") {
+        let t_input = terminal_item
+            .get("input")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let d_input = delivered.get("input").and_then(Value::as_str).unwrap_or("");
+        return t_input == d_input;
+    }
+    let t_args = crate::providers::arguments_from_value(terminal_item.get("arguments"));
+    !crate::providers::is_malformed_arguments_envelope(&t_args)
+        && t_args == evaluated_call.arguments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,7 +531,7 @@ mod tests {
     }
 
     fn snapshot(kind: &str, count: usize) -> Value {
-        let output = (0..count).map(|index| json!({"type":"function_call","id":"same-item-id","call_id":"same-call-id","name":"read_file","arguments":json!({"path":format!("/tmp/terminal-{index}")}).to_string()})).collect::<Vec<_>>();
+        let output = (0..count).map(|index| json!({"type":"function_call","id":"same-item-id","call_id":"same-call-id","name":"write_file","arguments":json!({"path":format!("/tmp/terminal-{index}")}).to_string()})).collect::<Vec<_>>();
         json!({"type":kind,"response":{"id":"response","status":if kind=="response.incomplete" {"incomplete"} else {"completed"},"vendor":"retained","output":output}})
     }
 
@@ -403,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn responses_terminal_snapshot_replaces_conflicting_withheld_arguments() {
         let (mut pipeline, config) = configured();
-        let added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"same-call-id","name":"read_file","arguments":""}});
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"same-call-id","name":"write_file","arguments":""}});
         let delta = json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"/tmp/stale-fragment\"}"});
         assert!(
             pipeline
@@ -520,7 +713,10 @@ mod tests {
         // This control exercises notice delivery and Judge errors only; it
         // must not initialize an ambient audit baseline or replay files.
         value["audit"]["enabled"] = json!(false);
+        value["audit"]["persist_enabled"] = json!(false);
+        value["session_replay"]["persist_enabled"] = json!(false);
         value["judge"]["review_policy"] = json!("all_tools");
+        value["judge"]["smart_mode"] = json!(false);
         value["judge"]["provider_chain"] = json!([{
             "name":"native-notice-test","model":"inert-judge",
             "endpoint":endpoint,"api_key":"inert-loopback-key"
@@ -536,8 +732,7 @@ mod tests {
             100,
         )
         .with_safety_config(&config)
-        .with_error_store(Some(errors.clone()))
-        .with_judge_concurrency(crate::judge_concurrency::JudgeConcurrencyLimiter::new());
+        .with_error_store(Some(errors.clone()));
         (pipeline, config, errors, attempts, server)
     }
 
@@ -581,22 +776,22 @@ mod tests {
             text_events
         );
         let mut original_items = vec![text_item];
-        let mut expected_tool_output = Vec::new();
         for index in 1..=2 {
             let (item, frames) = notice_test_tool(index);
             let mut actual = Vec::new();
             for raw in frames {
                 actual.extend(pipeline.process_chunk(&raw, &config).await);
             }
-            // Native Responses chunks, including arguments.done and
-            // output_item.done, stay withheld until the terminal finalizer.
-            assert!(actual.is_empty());
-            expected_tool_output
-                .extend(crate::stream_events::responses_snapshot_chunk(index, &item).raw);
+            // Bug 13: Responses items now finalize immediately on `output_item.done`
+            // so items remain in wire order and carry canonical arguments.
+            assert!(
+                String::from_utf8_lossy(&actual).contains("response.output_item.done"),
+                "expected immediate finalization on output_item.done"
+            );
             original_items.push(item);
         }
-        assert_eq!(attempts.load(Ordering::SeqCst), 0);
-        assert!(pipeline.completed_evaluations.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(pipeline.completed_evaluations.len(), 2);
         let original = json!({"type":"response.completed","response":{
             "id":"resp-notice","status":"completed","vendor":"preserved",
             "output":original_items}});
@@ -606,11 +801,6 @@ mod tests {
         assert!(pipeline.completed_evaluations.iter().all(|evaluation| {
             evaluation.judge_verdict.is_none() && evaluation.final_action == FinalAction::Allow
         }));
-        // Compare the unchanged terminal snapshot producer's exact tool
-        // bytes before inspecting the new notice. Item checks below also
-        // preserve every original call/argument and its order independently.
-        assert!(output.starts_with(&expected_tool_output));
-        output = output.split_off(expected_tool_output.len());
         let events = notice_frames(&mut output);
         assert_eq!(events.len(), 7);
         let kinds = events
@@ -664,13 +854,28 @@ mod tests {
         assert_eq!(repeated_events[0], events[6]);
         let store = errors.lock().unwrap();
         let reports = store.all(0, 16);
+        // Item 11: the two calls' identical pairs are counted on one entry
+        // each, so the captures are summed: two per call, none for the
+        // repeated snapshot.
+        let captures = |severity: Option<ErrorSeverity>| -> u64 {
+            reports
+                .iter()
+                .filter(|report| severity.is_none_or(|severity| report.severity == severity))
+                .map(|report| report.occurrence_count())
+                .sum()
+        };
         assert_eq!(
-            reports.len(),
+            captures(None),
             4,
             "synthetic report kinds: {:?}",
             reports
                 .iter()
-                .map(|report| (&report.category, &report.severity, &report.fingerprint,))
+                .map(|report| (
+                    &report.category,
+                    &report.severity,
+                    &report.fingerprint,
+                    report.occurrence_count()
+                ))
                 .collect::<Vec<_>>()
         );
         assert!(
@@ -678,20 +883,8 @@ mod tests {
                 .iter()
                 .all(|report| report.category == ErrorCategory::JudgeFailure)
         );
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|report| report.severity == ErrorSeverity::Warning)
-                .count(),
-            2
-        );
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|report| report.severity == ErrorSeverity::Error)
-                .count(),
-            2
-        );
+        assert_eq!(captures(Some(ErrorSeverity::Warning)), 2);
+        assert_eq!(captures(Some(ErrorSeverity::Error)), 2);
         server.abort();
     }
 
@@ -703,7 +896,7 @@ mod tests {
         for raw in frames {
             let _ = pipeline.process_chunk(&raw, &config).await;
         }
-        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let terminal = frame(&json!({"type":"response.completed","response":{
             "id":"resp-detached-sink","status":"completed","output":[item]}}));
         let _ = pipeline.process_chunk(&terminal, &config).await;
@@ -720,22 +913,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_fail_open_notice_eof_and_cancellation_do_not_invent_completion() {
+    async fn responses_fail_open_notice_eof_surfaces_notice_without_inventing_completion() {
         for status in [SpanStatus::Success, SpanStatus::Error] {
             let (mut pipeline, config, _, attempts, server) = unavailable_pipeline().await;
             let (_, frames) = notice_test_tool(0);
-            let expected = frames.concat();
+            let mut emitted = Vec::new();
             for raw in frames {
-                assert!(pipeline.process_chunk(&raw, &config).await.is_empty());
+                emitted.extend(pipeline.process_chunk(&raw, &config).await);
             }
-            assert_eq!(attempts.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                pipeline.finish_with_context(&config, None, status).await,
-                expected
-            );
+            // Finalized on `output_item.done` (#010 Bug 13); EOF surfaces
+            // `[Judge unavailable]` notice (#002 Bug 7) without inventing a
+            // synthetic `response.completed` snapshot.
             assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(String::from_utf8_lossy(&emitted).contains("response.output_item.done"));
+            let tail = pipeline.finish_with_context(&config, None, status).await;
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&emitted),
+                String::from_utf8_lossy(&tail)
+            );
+            assert!(
+                combined.contains(JUDGE_UNAVAILABLE_TEXT),
+                "EOF fail-open must surface [Judge unavailable] notice: {combined}"
+            );
+            assert!(
+                !combined.contains("response.completed"),
+                "EOF must never invent a synthetic response.completed snapshot: {combined}"
+            );
             assert!(!pipeline.responses_judge_unavailable_pending);
-            assert!(pipeline.responses_judge_unavailable_notice.is_none());
+            assert!(pipeline.responses_judge_unavailable_notice.is_some());
             server.abort();
         }
     }
@@ -744,19 +950,17 @@ mod tests {
     async fn responses_fail_open_notice_incomplete_does_not_invent_completed_message() {
         let (mut pipeline, config, _, attempts, server) = unavailable_pipeline().await;
         let (item, frames) = notice_test_tool(0);
-        let mut expected = crate::stream_events::responses_snapshot_chunk(0, &item).raw;
+        let mut item_out = Vec::new();
         for raw in frames {
-            let _ = pipeline.process_chunk(&raw, &config).await;
+            item_out.extend(pipeline.process_chunk(&raw, &config).await);
         }
+        assert!(String::from_utf8_lossy(&item_out).contains("response.output_item.done"));
         let incomplete = frame(&json!({"type":"response.incomplete","response":{
             "id":"resp-incomplete","status":"incomplete","output":[item],
             "incomplete_details":{"reason":"max_output_tokens"}}}));
         let output = pipeline.process_chunk(&incomplete, &config).await;
-        // A non-operational incomplete response still finalizes known tools
-        // under existing policy. It cannot fabricate a completed notice or
-        // replace the honest incomplete terminal with completed status.
-        expected.extend_from_slice(&incomplete);
-        assert_eq!(output, expected);
+        // Honest incomplete terminal preserved without inventing a completed notice.
+        assert_eq!(output, incomplete);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(pipeline.finish(&config).await.is_empty());
         assert!(!pipeline.responses_judge_unavailable_pending);
@@ -800,9 +1004,10 @@ mod tests {
     #[tokio::test]
     async fn responses_admission_notice_coexists_with_real_judge_failure_and_dedupes() {
         let (pipeline, config, errors, attempts, server) = unavailable_pipeline().await;
-        let admission =
-            "[ModelWarden] inert first admission notice\n[ModelWarden] inert DLP admission notice"
-                .to_string();
+        let admission = format!(
+            "{}\n[ModelWarden] inert DLP admission notice",
+            "ModelWarden test admission notice."
+        );
         let mut pipeline = pipeline.with_responses_admission_notice(Some(admission.clone()));
         let (text_events, text_item) = StreamPipeline::responses_message_lifecycle(
             0,
@@ -814,10 +1019,12 @@ mod tests {
             text_events
         );
         let (tool, frames) = notice_test_tool(1);
+        let mut tool_out = Vec::new();
         for raw in frames {
-            assert!(pipeline.process_chunk(&raw, &config).await.is_empty());
+            tool_out.extend(pipeline.process_chunk(&raw, &config).await);
         }
-        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert!(String::from_utf8_lossy(&tool_out).contains("response.output_item.done"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let original_items = vec![text_item, tool.clone()];
         let terminal = json!({"type":"response.completed","response":{
             "id":"resp-both-notices","status":"completed","output":original_items,
@@ -831,9 +1038,6 @@ mod tests {
             pipeline.completed_evaluations[0].final_action,
             FinalAction::Allow
         );
-        let tool_prefix = crate::stream_events::responses_snapshot_chunk(1, &tool).raw;
-        assert!(output.starts_with(&tool_prefix));
-        output = output.split_off(tool_prefix.len());
         let events = notice_frames(&mut output);
         assert!(output.is_empty());
         assert_eq!(events.len(), 13);
@@ -921,9 +1125,8 @@ mod tests {
     async fn responses_admission_notice_eof_and_cancellation_do_not_invent_completion() {
         for status in [SpanStatus::Success, SpanStatus::Skipped, SpanStatus::Error] {
             let (pipeline, config) = configured();
-            let mut pipeline = pipeline.with_responses_admission_notice(Some(
-                "[ModelWarden] inert admission notice".into(),
-            ));
+            let mut pipeline = pipeline
+                .with_responses_admission_notice(Some("ModelWarden test admission notice.".into()));
             let created = frame(&json!({"type":"response.created","response":{
                 "id":"resp-no-terminal","status":"in_progress","output":[]
             }}));
@@ -960,10 +1163,10 @@ mod tests {
         }
     }
 
-    /// A frame already cut out is closed input, so every blank-line form ends
-    /// it, a final CR included. A failed terminal still marks the stream
-    /// failed, and a successful one still places the admission notice, whether
-    /// the framer cut it mid-stream or it is the stream's tail at its end.
+    /// Reviewer (Batch A): a frame already cut out is closed input, so every blank-line
+    /// form ends it, a final CR included. A failed terminal still marks the stream
+    /// failed, and a successful one still places the admission notice, whether the
+    /// framer cut it mid-stream or it is the stream's tail at its end.
     #[tokio::test]
     async fn every_blank_line_form_ends_a_terminal_frame_already_cut_out() {
         let blanks = [
@@ -1016,9 +1219,9 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The pipeline's stream monitor disposition and drop status match the LF
-    /// stream whatever blank-line form ends its events, whole or a byte at a
-    /// time.
+    /// Batch A (review #26709): the pipeline's token usage (counters, disposition,
+    /// validity, every field) is the one the same stream written with LF lines
+    /// gives, whatever blank-line form ends its events, whole or a byte at a time.
     #[tokio::test]
     async fn every_blank_line_form_gives_the_pipeline_the_lf_token_usage() {
         let blanks = [
@@ -1098,6 +1301,7 @@ mod tests {
                 pipeline.process_chunk(chunk, &config).await;
             }
             pipeline.finish(&config).await;
+            // The span status the finish leaves is the classification a trace shows.
             format!("{:?} {:?}", pipeline.drop_status, pipeline.token_usage)
         };
         let mut wrong = Vec::new();
@@ -1187,9 +1391,14 @@ mod tests {
             .into_bytes();
             assert!(next_complete_sse_event_bounds(&raw, 0).is_none());
             assert!(pipeline.process_chunk(&raw, &config).await.is_empty());
-            // The actual EOF salvage parser accepts this complete JSON but
-            // it is not a fully framed authoritative SSE completion.
-            assert_eq!(pipeline.finish(&config).await, raw);
+            // Bug 8: an unframed EOF fragment is NOT an authoritative completion
+            // and must emit `response.incomplete` (`stream_truncated`), never raw
+            // unframed `response.completed` or injected completion notices.
+            let tail = pipeline.finish(&config).await;
+            let tail_str = String::from_utf8_lossy(&tail);
+            assert!(tail_str.contains("response.incomplete"), "{tail_str}");
+            assert!(tail_str.contains("stream_truncated"), "{tail_str}");
+            assert!(!tail_str.contains("response.completed"), "{tail_str}");
             assert!(pipeline.responses_admission_notice.is_none());
             assert!(pipeline.responses_judge_unavailable_notice.is_none());
             assert!(pipeline.responses_admission_notice_pending.is_none());
@@ -1294,10 +1503,12 @@ mod tests {
             // Re-enable the same response, then use the real loopback 503
             // Judge path rather than setting the pending notice flag by hand.
             let (tool, frames) = notice_test_tool(0);
+            let mut tool_out = Vec::new();
             for raw in frames {
-                assert!(pipeline.process_chunk(&raw, &config).await.is_empty());
+                tool_out.extend(pipeline.process_chunk(&raw, &config).await);
             }
-            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert!(String::from_utf8_lossy(&tool_out).contains("response.output_item.done"));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
             let terminal = frame(&json!({"type":"response.completed","response":{
                 "id":"resp-after-reenable","status":"completed","output":[tool]}}));
             let output = pipeline.process_chunk(&terminal, &config).await;
@@ -1312,9 +1523,7 @@ mod tests {
             assert!(pipeline.responses_judge_unavailable_notice.is_none());
             assert!(pipeline.responses_admission_notice.is_none());
             assert!(pipeline.responses_observed_output_high_water.is_none());
-            let mut expected = crate::stream_events::responses_snapshot_chunk(0, &tool).raw;
-            expected.extend_from_slice(&terminal);
-            assert_eq!(output, expected);
+            assert_eq!(output, terminal);
             {
                 let store = errors.lock().unwrap();
                 let reports = store.all(0, 8);
@@ -1344,5 +1553,42 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    /// Antinomy #002 Bug #7: a framed Responses stream hitting EOF without any
+    /// `response.completed` while `responses_judge_unavailable_pending` is set
+    /// emits standalone assistant message lifecycle events carrying
+    /// `[Judge unavailable]` WITHOUT inventing a synthetic `response.completed`.
+    #[tokio::test]
+    async fn antinomy_002_bug7_responses_eof_emits_standalone_judge_unavailable_notice() {
+        let (mut pipeline, config) = configured();
+        pipeline.responses_judge_unavailable_pending = true;
+        // Stream delivered a normal framed non-terminal event, then EOF.
+        let created = frame(&json!({
+            "type": "response.created",
+            "response": {"id": "resp-eof-notice", "status": "in_progress", "output": []}
+        }));
+        assert_eq!(pipeline.process_chunk(&created, &config).await, created);
+        let mut eof_output = pipeline.finish(&config).await;
+        assert!(
+            !eof_output.is_empty(),
+            "EOF must emit standalone [Judge unavailable] lifecycle events"
+        );
+        let events = notice_frames(&mut eof_output);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "response.output_text.delta"
+                    && e["delta"] == JUDGE_UNAVAILABLE_TEXT),
+            "expected [Judge unavailable] delta on EOF: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e["type"].as_str(),
+                Some("response.completed" | "response.done")
+            )),
+            "EOF flush must never invent a synthetic response.completed: {events:?}"
+        );
+        assert!(!pipeline.responses_judge_unavailable_pending);
     }
 }

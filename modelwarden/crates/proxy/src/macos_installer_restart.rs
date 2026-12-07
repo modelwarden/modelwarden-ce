@@ -23,6 +23,7 @@ mod native;
 pub use native::{ProcessIdentity, process_identity};
 pub const PACKAGE_EXE: &str = "/usr/local/libexec/modelwarden/mw-proxy";
 const OUTGOING: &str = "/usr/local/share/modelwarden/outgoing-executable.json";
+const PRIVATE_OUTGOING_FILE: &str = "outgoing-executable.json";
 const STOP_TIMEOUT: Duration = Duration::from_secs(45);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
@@ -33,7 +34,7 @@ pub enum Action {
     Worker,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Outgoing {
     device: u64,
@@ -272,6 +273,7 @@ pub async fn run(action: Action) -> io::Result<()> {
     let log = open_log(&home)?;
     match action {
         Action::Commit => {
+            snapshot_outgoing_for_worker(&home);
             let environment = worker_environment(std::env::vars_os());
             native::spawn(
                 Path::new(PACKAGE_EXE),
@@ -340,6 +342,36 @@ fn read_outgoing_at(path: &Path) -> io::Result<Outgoing> {
     }
     let receipt: Outgoing = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("invalid outgoing identity"))?;
+    if receipt.inode == 0 {
+        return Err(io::Error::other("missing outgoing inode"));
+    }
+    Ok(receipt)
+}
+
+fn snapshot_outgoing_for_worker(home: &Path) {
+    let Ok(receipt) = read_outgoing_at(Path::new(OUTGOING)) else {
+        return;
+    };
+    let transactions = home
+        .join("Library/Application Support/modelwarden")
+        .join("InstallerTransactions");
+    if sensitive_file::create_private_directory_tree(&transactions).is_err() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(&receipt) {
+        let _ = sensitive_file::write_protected_file_sync(
+            &transactions.join(PRIVATE_OUTGOING_FILE),
+            &bytes,
+        );
+    }
+}
+
+fn read_private_outgoing_snapshot(transactions: &Path) -> io::Result<Outgoing> {
+    let path = transactions.join(PRIVATE_OUTGOING_FILE);
+    let snapshot = sensitive_file::read_sensitive_file_snapshot_sync(&path, 1024)?;
+    let _ = sensitive_file::remove_protected_file_if_identity(&path, &snapshot.identity);
+    let receipt: Outgoing = serde_json::from_slice(&snapshot.bytes)
+        .map_err(|_| io::Error::other("invalid private outgoing identity snapshot"))?;
     if receipt.inode == 0 {
         return Err(io::Error::other("missing outgoing inode"));
     }
@@ -444,7 +476,7 @@ trait Backend {
     fn live(&self, pid: u32, outgoing: Outgoing) -> io::Result<Option<ProcessIdentity>>;
     async fn stop(&self, pid: u32, expected: ProcessIdentity) -> io::Result<bool>;
     fn start(&self, m: &InstanceManifest) -> io::Result<u32>;
-    async fn healthy(&self, pid: u32, addr: SocketAddr) -> io::Result<bool>;
+    async fn healthy(&self, pid: u32, addr: SocketAddr, m: &InstanceManifest) -> io::Result<bool>;
 }
 struct Native {
     log: File,
@@ -512,32 +544,37 @@ impl Backend for Native {
         }
     }
     fn start(&self, m: &InstanceManifest) -> io::Result<u32> {
+        let home_fallback = user_home().ok().map(|path| path.into_os_string());
+        let env = explicit_environment(
+            m,
+            Some(
+                self.tmpdir
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("OS TMPDIR baseline unavailable"))?,
+            ),
+            |name| {
+                std::env::var_os(name).or_else(|| match name {
+                    "HOME" => home_fallback.clone(),
+                    "PATH" => Some(OsString::from(
+                        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    )),
+                    _ => None,
+                })
+            },
+        );
         native::spawn(
             Path::new(PACKAGE_EXE),
             &typed_arguments(m),
             Path::new(&m.working_directory),
-            &explicit_environment(
-                m,
-                Some(
-                    self.tmpdir
-                        .as_deref()
-                        .ok_or_else(|| io::Error::other("OS TMPDIR baseline unavailable"))?,
-                ),
-                |name| std::env::var_os(name),
-            ),
+            &env,
             &self.log,
         )
     }
-    async fn healthy(&self, pid: u32, addr: SocketAddr) -> io::Result<bool> {
+    async fn healthy(&self, pid: u32, addr: SocketAddr, m: &InstanceManifest) -> io::Result<bool> {
         let incoming = std::fs::metadata(PACKAGE_EXE)?;
         let expected = native::process_identity_for_vnode(pid, incoming.dev(), incoming.ino())?
             .ok_or_else(|| io::Error::other("spawned process exited"))?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .map_err(io::Error::other)?;
+        let (client, urls) = crate::instance_manifest::build_health_probe_plan(addr, m)?;
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         loop {
             if native::process_identity_for_vnode(pid, expected.device, expected.inode)?
@@ -549,14 +586,14 @@ impl Backend for Native {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            for scheme in ["http", "https"] {
+            for url in &urls {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Ok(false);
                 }
                 if let Ok(Ok(response)) = tokio::time::timeout(
                     remaining.min(Duration::from_secs(2)),
-                    client.get(format!("{scheme}://{addr}/health")).send(),
+                    client.get(url).send(),
                 )
                 .await
                     && response.status().is_success()
@@ -632,8 +669,8 @@ async fn handle(
         }
     }
     if m.launch_mode == LaunchMode::BackgroundRun {
-        // may already have published the incoming executable inode. This branch
-        // never signals or spawns a background instance.
+        // Phase 1 may already have published the incoming executable inode.
+        // This branch never signals or spawns a background instance.
         result.set(
             "background_skipped",
             "background_skipped",
@@ -736,6 +773,25 @@ async fn handle(
             return (result, false);
         }
     };
+    if !m.restart_blockers.is_empty() {
+        use crate::instance_manifest::RestartBlocker;
+        let code = if m.restart_blockers.contains(&RestartBlocker::Tui) {
+            "blocker_tui"
+        } else if m.restart_blockers.contains(&RestartBlocker::Init) {
+            "blocker_init"
+        } else {
+            "blocker_env_dependent"
+        };
+        result.set(
+            "blocked",
+            code,
+            format!(
+                "restart blockers: {:?}; left running without SIGTERM so the dashboard and active sessions stay up — restart manually with `mw-proxy` (environment names: {:?})",
+                m.restart_blockers, m.env_names_set
+            ),
+        );
+        return (result, false);
+    }
     if let Err(refusal) = backend.preflight(m) {
         result.set("blocked", refusal.code, refusal.reason);
         return (result, false);
@@ -759,29 +815,10 @@ async fn handle(
             return (result, false);
         }
     }
-    if !m.restart_blockers.is_empty() {
-        use crate::instance_manifest::RestartBlocker;
-        let code = if m.restart_blockers.contains(&RestartBlocker::Tui) {
-            "blocker_tui"
-        } else if m.restart_blockers.contains(&RestartBlocker::Init) {
-            "blocker_init"
-        } else {
-            "blocker_env_dependent"
-        };
-        result.set(
-            "stopped_not_restarted",
-            code,
-            format!(
-                "restart blockers: {:?}; restore environment names {:?} before using the command",
-                m.restart_blockers, m.env_names_set
-            ),
-        );
-        return (result, false);
-    }
     match backend.start(m) {
         Ok(pid) => {
             result.new_pid = Some(pid);
-            match backend.healthy(pid, addr).await {
+            match backend.healthy(pid, addr, m).await {
                 Ok(true) => {
                     result.outcome = "restarted";
                     result.reason_code = Some("restarted");
@@ -895,7 +932,9 @@ async fn commit(home: &Path, log: File, tmpdir: Option<PathBuf>) -> io::Result<(
     // Validate/create the private directory before enumeration. Readers still
     // open every leaf through protected helpers (never follow a manifest link).
     sensitive_file::create_private_directory_tree(&directory)?;
-    let outgoing = read_outgoing_at(Path::new(OUTGOING));
+    let outgoing = read_outgoing_at(Path::new(OUTGOING))
+        .or_else(|_| read_private_outgoing_snapshot(&transactions));
+    let _ = sensitive_file::remove_protected_file(&transactions.join(PRIVATE_OUTGOING_FILE));
     if outgoing.is_err() {
         report.notes.push("Outgoing executable identity receipt unavailable or untrusted; running instances were left alone".into());
     }

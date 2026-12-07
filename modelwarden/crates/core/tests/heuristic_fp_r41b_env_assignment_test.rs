@@ -1,5 +1,5 @@
-//! The other half of R41. An `env` call whose assignment value uses a literal
-//! binding (`S=/…; env OUT=$S/out.json $S/run.sh`) used to stay
+//! R41b: the other half of R41. An `env` call whose assignment value uses a
+//! literal binding (`S=/…; env OUT=$S/out.json $S/run.sh`) used to stay
 //! `command_analysis_incomplete`, so the live judge was asked about a command
 //! it could not read. The assignment is data `env` sets in its child, never a
 //! program; D7 ignores exactly that gap when the same rules as R41's program
@@ -74,7 +74,7 @@ fn a_binding_the_r41_rules_cannot_prove_keeps_the_incomplete_flag() {
         "T=/home/user/project/scripts; S=$T; env OUT=$S/out.json /usr/bin/run.sh",
         // Bound after the use.
         "env OUT=$S/out.json /usr/bin/run.sh; S=/home/user/project/scripts",
-        // Re-bound after the use.
+        // Re-bound after the use (R41 requires one assignment in the text).
         "S=/home/user/project/scripts; env OUT=$S/out.json /usr/bin/run.sh; S=/home/user/project/other",
         // A shell-maintained name has no stable value.
         "PWD=/home/user/project/scripts; env OUT=$PWD/out.json /usr/bin/run.sh",
@@ -95,9 +95,10 @@ fn a_binding_the_r41_rules_cannot_prove_keeps_the_incomplete_flag() {
     }
 }
 
-/// Dropping D7's vote for a resolved assignment must not hide the program that
-/// follows it. Each program keeps the verdict it gets without the `env` prefix.
-/// Hazard words are joined from parts; every path is inert.
+/// reviewer's review check: dropping D7's vote for a resolved assignment must
+/// not hide the program that follows it. Each program keeps the verdict it
+/// gets without the `env` prefix. Hazard words are joined from parts; every
+/// path is inert.
 #[test]
 fn a_program_after_a_resolved_assignment_keeps_its_own_verdict() {
     let engine = HeuristicEngine::new();

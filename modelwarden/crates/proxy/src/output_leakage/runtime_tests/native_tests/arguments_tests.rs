@@ -124,7 +124,7 @@ async fn malformed_arguments(mode: &str) {
                 .call(ingress, stream, "native-malformed-arguments")
                 .await;
             let args = tool_arguments(ingress, stream, &wire);
-            if mode == "enforce" {
+            if mode == "enforce" || mode == "default" {
                 assert!(
                     !args
                         .values()
@@ -163,10 +163,13 @@ async fn malformed_arguments(mode: &str) {
                         .find(|e| e.tool_args_redacted["_raw_arguments"] == raw)
                         .expect("audit preserves malformed source for inspection");
                     assert!(audit.tool_args_redacted["_parse_error"].is_string());
-                    assert_eq!(audit.heuristic_result, "flag:malformed_tool_arguments");
+                    assert_eq!(audit.heuristic_result, "block:malformed_tool_arguments");
                     assert_eq!(audit.wire_format, "ollama");
                     assert!(audit.trace_id.is_some_and(|id| !id.is_nil()));
-                    assert_eq!(audit.final_action.starts_with("Deny"), mode == "enforce");
+                    assert_eq!(
+                        audit.final_action.starts_with("Deny"),
+                        mode == "enforce" || mode == "default"
+                    );
                 }
                 assert_eq!(
                     events

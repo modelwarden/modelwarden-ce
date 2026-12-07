@@ -35,7 +35,7 @@
 //!
 //! The digest is SHA-256, not the 64-bit FNV hash that matches asks: here an
 //! equal digest skips an evaluation, and FNV collisions can be built on purpose
-//! by whoever controls part of the arguments.
+//! by whoever controls part of the arguments (reviewer's S1 review).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -72,7 +72,7 @@ struct Noted {
     seq: u64,
     digest: CallDigest,
     /// The tool name the proxy path evaluated: the disarmed form is only
-    /// accepted under the same tool.
+    /// accepted under the same tool (review #12682).
     tool_name: String,
 }
 
@@ -214,9 +214,44 @@ fn evaluated() -> std::sync::MutexGuard<'static, EvaluatedCalls> {
 pub(crate) fn call_digest(tool_name: &str, arguments: &Value) -> CallDigest {
     let canonical = Value::Array(vec![
         Value::String(tool_name.to_string()),
-        mw_core::argument_hash::canonical_arguments(arguments),
+        mw_core::approvals::canonical_args(arguments),
     ]);
     Sha256::digest(canonical.to_string().as_bytes()).into()
+}
+
+/// Deterministically normalize a `call_id` to satisfy `hook_gateway::is_label`
+/// (`[A-Za-z0-9._-]`, 1..=256 bytes), matching the plugin contract so provider
+/// call IDs containing characters outside `is_label` (e.g. `:` or `/`) still
+/// match between routed proxy evaluation and hook dedupe.
+pub(crate) fn normalize_call_id(call_id: &str) -> String {
+    if super::is_label(call_id, super::MAX_TOOL_USE_ID_BYTES) {
+        call_id.to_string()
+    } else {
+        format!("mw_{:x}", Sha256::digest(call_id.as_bytes()))
+    }
+}
+
+/// Canonicalize proxy built-in views before hashing for dedupe so
+/// `local_shell_call` (`exec_command` + `_builtin_item`/`env`/`timeout_ms`/`user`)
+/// matches `map_codex_tool`'s `{cmd, workdir?}` shape (`env` is already encoded
+/// into `cmd` by `local_shell_views`).
+fn canonical_dedupe_arguments<'a>(
+    tool_name: &str,
+    arguments: &'a Value,
+) -> std::borrow::Cow<'a, Value> {
+    if tool_name == "exec_command"
+        && arguments.get("_builtin_item").and_then(Value::as_str) == Some("local_shell_call")
+        && let Some(obj) = arguments.as_object()
+        && let Some(cmd) = obj.get("cmd").and_then(Value::as_str)
+    {
+        let mut mapped = serde_json::Map::new();
+        mapped.insert("cmd".to_string(), Value::String(cmd.to_string()));
+        if let Some(workdir) = obj.get("workdir").and_then(Value::as_str) {
+            mapped.insert("workdir".to_string(), Value::String(workdir.to_string()));
+        }
+        return std::borrow::Cow::Owned(Value::Object(mapped));
+    }
+    std::borrow::Cow::Borrowed(arguments)
 }
 
 /// Called by `SafetyPipeline::evaluate_with_context_sinks`, the funnel of every
@@ -231,8 +266,27 @@ pub(crate) fn note_proxy_evaluation(
     if session_id.is_empty() || call_id.is_empty() {
         return;
     }
-    let digest = call_digest(tool_name, arguments);
-    evaluated().note(session_id, call_id, tool_name, digest, Instant::now());
+    // Multi-hunk Codex `apply_patch` evaluates the raw `apply_patch` call first
+    // (`views.calls[0]`) and then synthetic file sub-views (`write_file`,
+    // `edit`) tagged with `_builtin_item: "apply_patch"`. Do not overwrite the
+    // canonical `apply_patch` entry with a sub-view, or multi-hunk patches miss
+    // dedupe and `take_disarmed`.
+    if tool_name != crate::builtin_items::CODEX_PATCH_TOOL
+        && arguments.get("_builtin_item").and_then(Value::as_str)
+            == Some(crate::builtin_items::CODEX_PATCH_TOOL)
+    {
+        return;
+    }
+    let normalized_id = normalize_call_id(call_id);
+    let canonical_args = canonical_dedupe_arguments(tool_name, arguments);
+    let digest = call_digest(tool_name, canonical_args.as_ref());
+    evaluated().note(
+        session_id,
+        &normalized_id,
+        tool_name,
+        digest,
+        Instant::now(),
+    );
 }
 
 /// True when the proxy path already evaluated this pair, whatever the call.
@@ -240,7 +294,8 @@ pub(crate) fn note_proxy_evaluation(
 /// [`proxy_evaluated_same_call`].
 #[cfg(test)]
 pub(crate) fn proxy_already_evaluated(session_id: &str, call_id: &str) -> bool {
-    evaluated().contains(session_id, call_id, Instant::now())
+    let normalized_id = normalize_call_id(call_id);
+    evaluated().contains(session_id, &normalized_id, Instant::now())
 }
 
 /// True when the proxy path evaluated exactly this call (the pair and the
@@ -252,15 +307,17 @@ pub(crate) fn proxy_evaluated_same_call(
     tool_name: &str,
     arguments: &Value,
 ) -> bool {
+    let normalized_id = normalize_call_id(call_id);
     let digest = call_digest(tool_name, arguments);
-    evaluated().take_same(session_id, call_id, digest, Instant::now())
+    evaluated().take_same(session_id, &normalized_id, digest, Instant::now())
 }
 
 /// True when the proxy path noted exactly this `(session, call id, tool)` and
 /// the hook reports the delivered disarmed command under it. Consumes the note
 /// either way, so a mismatch is evaluated and never answers a second hook.
 pub(crate) fn take_disarmed(session_id: &str, call_id: &str, tool_name: &str) -> bool {
-    evaluated().take_disarmed(session_id, call_id, tool_name, Instant::now())
+    let normalized_id = normalize_call_id(call_id);
+    evaluated().take_disarmed(session_id, &normalized_id, tool_name, Instant::now())
 }
 
 /// Log one skipped hook call (tests also see it in [`skipped_calls`]).
@@ -477,6 +534,16 @@ mod tests {
     fn only_the_exact_anchored_shape_is_a_delivered_disarm() {
         let good = crate::block::format_disarmed_command("reason");
         assert!(is_disarmed_command(&good));
+        // U9: an expired stub with its audit link (`?`, `=`, `:` and `/`)
+        // beside a full-length call id is still a delivered disarm.
+        let event = "0f6c8a3e-5b1d-4c2e-9a7f-3d2e1b0c9a8f";
+        let expired = crate::block::format_disarmed_command_for(
+            Some(&"c".repeat(128)),
+            &format!(
+                "approval expired (audit event {event}: http://127.0.0.1:65535/admin/audit?event_id={event})"
+            ),
+        );
+        assert!(is_disarmed_command(&expired), "{expired}");
 
         for bad in [
             // the old POSIX-escaped form
@@ -513,5 +580,113 @@ mod tests {
             !ledger.take_disarmed("s", "d", "bash", now),
             "one note answers one hook"
         );
+    }
+
+    #[test]
+    fn multi_hunk_apply_patch_views_preserve_canonical_apply_patch_dedupe() {
+        let session = format!("dedupe-patch-{}", uuid::Uuid::new_v4());
+        let call_id = "call_multi_hunk_1";
+        let patch = "*** Begin Patch\n*** Add File: a.txt\n+one\n*** Update File: b.txt\n@@\n-old\n+new\n*** Delete File: c.txt\n*** End Patch\n";
+        let views = crate::builtin_items::codex_patch_views(0, call_id, patch);
+        assert!(
+            views.calls.len() >= 4,
+            "multi-hunk patch expands to sub-views"
+        );
+        for call in &views.calls {
+            note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+        }
+        assert!(
+            proxy_evaluated_same_call(
+                &session,
+                call_id,
+                "apply_patch",
+                &Value::String(patch.to_string()),
+            ),
+            "sub-views must not overwrite the canonical apply_patch digest"
+        );
+        // Also preserves `take_disarmed` tool_name == "apply_patch".
+        for call in &views.calls {
+            note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+        }
+        assert!(
+            take_disarmed(&session, call_id, "apply_patch"),
+            "disarmed multi-hunk patch must still match apply_patch"
+        );
+    }
+
+    #[test]
+    fn local_shell_call_dedupe_aligns_with_map_codex_tool() {
+        let session = format!("dedupe-lsh-{}", uuid::Uuid::new_v4());
+        let call_id = "call_lsh_1";
+        let item = serde_json::json!({
+            "type": "local_shell_call",
+            "id": "lsh_1",
+            "call_id": call_id,
+            "action": {
+                "type": "exec",
+                "command": ["ls", "-la"],
+                "working_directory": "/work/proj",
+                "timeout_ms": 5000,
+                "user": "alice"
+            }
+        });
+        let views = crate::builtin_items::item_views(
+            crate::builtin_items::ItemKind::LocalShell,
+            0,
+            call_id,
+            &item,
+        );
+        assert_eq!(views.calls.len(), 1);
+        let call = &views.calls[0];
+        note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+        assert!(
+            proxy_evaluated_same_call(
+                &session,
+                call_id,
+                "exec_command",
+                &serde_json::json!({"cmd": "ls -la", "workdir": "/work/proj"}),
+            ),
+            "local_shell_call dedupe digest must align with map_codex_tool"
+        );
+    }
+
+    #[test]
+    fn normalize_call_id_seeded_property_always_satisfies_is_label() {
+        // Deterministic xorshift64 seeded sweep: prints failing seed + counterexample.
+        let seed: u64 = 0xA004_CA11_1D5E_ED01;
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[char] = &[
+            'a', 'Z', '0', '_', '-', '.', ':', '/', '+', ' ', '@', '!', '\n', '\t', 'ü', '空',
+        ];
+        for case in 0..512 {
+            let len = (next() as usize % 300) + 1;
+            let raw: String = (0..len)
+                .map(|_| alphabet[next() as usize % alphabet.len()])
+                .collect();
+            let norm = normalize_call_id(&raw);
+            assert!(
+                super::super::is_label(&norm, super::super::MAX_TOOL_USE_ID_BYTES),
+                "seed={seed:#x} case={case} raw={raw:?} produced non-label {norm:?}"
+            );
+            assert_eq!(
+                normalize_call_id(&norm),
+                norm,
+                "seed={seed:#x} case={case} normalize_call_id must be idempotent for {raw:?}"
+            );
+            if super::super::is_label(&raw, super::super::MAX_TOOL_USE_ID_BYTES) {
+                assert_eq!(norm, raw, "seed={seed:#x} valid label changed: {raw:?}");
+            } else {
+                assert!(
+                    norm.starts_with("mw_") && norm.len() == 67,
+                    "seed={seed:#x} non-label hashed unexpectedly: {raw:?} -> {norm:?}"
+                );
+            }
+        }
     }
 }

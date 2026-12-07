@@ -94,8 +94,45 @@ async fn output_leakage_native_gemini_rejects_unsupported_controls_before_receiv
     }
 }
 
+/// Reviewer lm-g2 (review #24768 pin 1): a client's own `generationConfig` and
+/// `top_k` reach the native Gemini codec from every client wire, a Messages
+/// client's included, and arrive in the native body's `generationConfig`.
 #[tokio::test]
-async fn output_leakage_native_gemini_late_fault_has_one_error_and_partial_wire() {
+async fn output_leakage_native_gemini_takes_a_clients_own_controls_from_every_client() {
+    for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let world = gemini_world().await;
+        let mut request = if ingress == "/v1/responses" {
+            json!({"model":"fixture","input":"inert request","stream":false})
+        } else {
+            json!({"model":"fixture","max_tokens":500,"messages":[{"role":"user","content":"inert request"}],"stream":false})
+        };
+        request["generationConfig"] = json!({"responseMimeType":"text/plain"});
+        request["top_k"] = json!(40);
+        let response = world
+            .build
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ingress)
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let received = world.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1, "{ingress}: {status}");
+        let generation = &received[0]["generationConfig"];
+        assert_eq!(generation["responseMimeType"], "text/plain", "{ingress}");
+        assert_eq!(generation["topK"], 40, "{ingress}");
+    }
+}
+
+#[tokio::test]
+async fn output_leakage_native_gemini_late_fault_has_one_error_and_failed_replay() {
     for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
         for prompt in ["gemini-missing-terminal", "gemini-late-private-error"] {
             let world = gemini_world().await;
@@ -378,8 +415,8 @@ async fn output_leakage_native_gemini_rejects_erased_active_controls() {
             json!(["file_search_call.results"]),
         ),
         ("/v1/responses", "truncation", json!("auto")),
-        // `enabled` with a budget is now stripped and answered
-        // (tests/gemini_thinking_test.rs); a `thinking` shape the adapter does
+        // `enabled` with a budget is now stripped and answered (review #4934,
+        // tests/gemini_thinking_test.rs); a `thinking` shape the adapter does
         // not know is still refused before any upstream attempt.
         (
             "/v1/messages",

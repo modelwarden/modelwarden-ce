@@ -193,6 +193,7 @@ async fn judge_twice_with(
             role: "user".into(),
             content: "Review this synthetic command.".into(),
             user_request: true,
+            user_words: true,
         }],
         mark_newest_request: true,
         referenced_files: Vec::new(),
@@ -202,6 +203,7 @@ async fn judge_twice_with(
         working_directory_note: None,
         session_file_notes: Vec::new(),
         not_shown: Vec::new(),
+        ..JudgeContext::empty(&mw_core::config::ModelWardenConfig::default_valid())
     };
     let heuristic = HeuristicVerdict::Flag("synthetic-risk".into());
     let mut actions = Vec::new();

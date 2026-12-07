@@ -420,7 +420,7 @@ fn malformed_or_unsupported_syntax_never_becomes_a_safe_simple_command() {
         "if true; then echo x; fi",
         "(( 1 + 2 ))",
         "echo $((1 + 2))",
-        "printf $'ansi-c\\n'",
+        "printf $'nul\\x00byte'",
         "cat <<EOF\nmissing terminator\n",
         "999999999999999999999999999999>out echo x",
         "echo before\0after",

@@ -1,7 +1,6 @@
-//! Automatic prompt caching for Anthropic Messages upstreams (`prompt_caching.*`; owner Reviewer/Settings-All
-//! Saved settings must work). A large request gets explicit `cache_control`
-//! breakpoints, so a provider that caches prompts can reuse the stable prefix
-//! on the next turn:
+//! Automatic prompt caching for Anthropic Messages upstreams (`prompt_caching.*`; owner Worker/Settings-All
+//! #2352: saved settings must work). A large request gets explicit `cache_control` breakpoints, so a
+//! provider that caches prompts can reuse the stable prefix on the next turn:
 //! - the last system block (render order is tools, system, messages, so this covers tools and system),
 //!   or the last tool definition when there is no system prompt;
 //! - the newest message's last block that can carry one (the conversation so far).
@@ -121,7 +120,7 @@ fn markable(block: &Value) -> bool {
         Some("text") => block
             .get("text")
             .and_then(Value::as_str)
-            .is_some_and(|text| !text.is_empty()),
+            .is_some_and(|text| !text.trim().is_empty()),
         Some(_) => true,
         None => false,
     }
@@ -133,7 +132,7 @@ fn markable(block: &Value) -> bool {
 /// may not be specified within `tool_result.content`", seen live 2026-10-27).
 fn mark_last_block(content: &mut Value) -> bool {
     match content {
-        Value::String(text) if !text.is_empty() => {
+        Value::String(text) if !text.trim().is_empty() => {
             *content =
                 json!([{"type": "text", "text": std::mem::take(text), "cache_control": marker()}]);
             true
@@ -153,8 +152,10 @@ fn mark_last_block(content: &mut Value) -> bool {
 }
 
 fn mark_prefix(object: &mut Map<String, Value>) -> bool {
-    if let Some(system) = object.get_mut("system") {
-        return mark_last_block(system);
+    if let Some(system) = object.get_mut("system")
+        && mark_last_block(system)
+    {
+        return true;
     }
     match object.get_mut("tools") {
         Some(Value::Array(tools)) => match tools.last_mut().and_then(Value::as_object_mut) {
@@ -180,29 +181,27 @@ fn mark_newest_message(object: &mut Map<String, Value>) -> bool {
     }
 }
 
-static PLAN: std::sync::RwLock<Option<PromptCachingPlan>> = std::sync::RwLock::new(None);
-
-/// Publishes the effective `prompt_caching` settings (at start and whenever a configuration is applied);
-/// requests sent from then on follow them.
-pub fn publish(config: &mw_core::config::PromptCachingConfig) {
-    let plan = config.enabled.then(|| PromptCachingPlan {
-        min_tokens: u64::from(config.min_token_threshold),
-        defer_to_client: config.defer_to_client,
-    });
-    *PLAN.write().unwrap_or_else(|error| error.into_inner()) = plan;
-}
-
-/// The body leaving for `entry` at `path`, with breakpoints when the published settings ask for them.
-/// A transparent binding (the proxy is disabled) is forwarded byte for byte.
-pub(crate) fn apply_to_outgoing(
+/// The body leaving for `entry` at `path`, with breakpoints when the request's immutable config
+/// asks for them. Only native Anthropic Messages bindings (excluding Bedrock Anthropic endpoints)
+/// receive breakpoints; a transparent binding (the proxy is disabled) is forwarded byte for byte.
+pub(crate) fn apply_to_outgoing_with_config(
     entry: &mw_core::types::ProviderEntry,
     path: &str,
+    config: Option<&mw_core::config::PromptCachingConfig>,
     body: Vec<u8>,
 ) -> Vec<u8> {
-    if entry.transparent_forward {
+    if entry.transparent_forward
+        || entry.format != mw_core::types::ProviderFormat::Anthropic
+        || crate::forward::endpoint_is_bedrock(&entry.endpoint)
+    {
         return body;
     }
-    let plan = *PLAN.read().unwrap_or_else(|error| error.into_inner());
+    let plan = config.and_then(|cfg| {
+        cfg.enabled.then(|| PromptCachingPlan {
+            min_tokens: u64::from(cfg.min_token_threshold),
+            defer_to_client: cfg.defer_to_client,
+        })
+    });
     apply(plan.as_ref(), path, body)
 }
 
@@ -426,5 +425,29 @@ mod tests {
         assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(content[1].get("cache_control").is_none());
         assert!(content[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn empty_or_whitespace_system_falls_through_to_tools_marker() {
+        for sys in [
+            json!(""),
+            json!("   "),
+            json!([]),
+            json!([{"type": "text", "text": "   "}]),
+        ] {
+            let mut request = conversation();
+            request["system"] = sys.clone();
+            request["tools"] = json!([
+                {"name": "read", "description": "read a file", "input_schema": {"type": "object"}},
+                {"name": "write", "description": "write a file", "input_schema": {"type": "object"}}
+            ]);
+            let out = applied(&PLAN, request);
+            let last_tool = out["tools"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                last_tool["cache_control"],
+                json!({"type": "ephemeral"}),
+                "empty/whitespace system={sys} must allow prefix breakpoint on tools: {out}"
+            );
+        }
     }
 }

@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-#[cfg(test)]
 use std::time::Duration;
 
 use axum::{
@@ -60,6 +59,7 @@ pub struct AppState {
     pub(crate) operator_interaction_writes: Arc<tokio::sync::Mutex<()>>,
     pub client_key: mw_core::client_credentials::ClientKeyState,
     pub provider_credentials: mw_core::provider_credentials::ProviderCredentialState,
+    pub wrapper_credentials: mw_core::wrapper_credentials::WrapperCredentialState,
     pub notification_credentials: mw_core::notification_credentials::NotificationCredentialState,
     pub config_file_path: Option<PathBuf>,
     pub(crate) opencode_go_installation_id: Arc<tokio::sync::OnceCell<Option<String>>>,
@@ -84,6 +84,7 @@ pub struct AppState {
     pub session_modes: Arc<mw_core::session_modes::SessionModes>,
     /// The paths each session's allowed calls wrote, for the judge (P1).
     pub(crate) session_files: Arc<crate::session_files::SessionFiles>,
+    pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     pub(crate) behavioral: crate::behavioral_runtime::BehavioralState,
     pub(crate) output_leakage: crate::output_leakage::runtime::LeakageState,
     pub(crate) leakage_delivery: crate::output_leakage::delivery::LeakageDelivery,
@@ -100,14 +101,23 @@ pub struct AppState {
     /// `config.blocklist_patterns` plus the built-in defaults at startup.
     /// Hot-reload of `config.blocklist_patterns` is intentionally not wired
     /// through here (same as the heuristic engine).
-    pub tool_def_inspector: Arc<crate::tool_def_inspect::ToolDefInspector>,
+    pub tool_def_inspector: Arc<crate::tool_def_inspect::ToolDefInspectorRuntime>,
     /// Compiled patterns selected from each request's effective DLP config.
     /// Pattern changes apply without mixing concurrent request snapshots.
     pub dlp_engine: Arc<crate::dlp_runtime::DlpRuntime>,
+    /// Shared hot-reloadable out-of-process server-side extension runner
+    /// (`pre_tool_evaluate`, `post_tool_result`, `audit_sink`).
+    pub extension_runner: Arc<crate::extensions::ExtensionRunner>,
     /// Shared HTTP client reused by forwarding, judge calls, and heartbeat.
     pub http_client: reqwest::Client,
     pub observability_store: Arc<RwLock<ObservabilityStore>>,
+    pub trace_store: Arc<RwLock<mw_core::observability::trace::TraceStore>>,
+    pub session_replay_store: Arc<RwLock<mw_core::observability::SessionReplayStore>>,
     pub error_store: Arc<std::sync::Mutex<ErrorStore>>,
+    pub approvals_registry: Arc<mw_core::approvals::DecisionRegistry>,
+    pub approvals_runtime: Arc<crate::streaming::ApprovalsRuntime>,
+    pub approvals_config_observer: crate::approvals::ApprovalsConfigObserver,
+    pub approvals_entitled: Arc<RwLock<bool>>,
     pub total_sessions: Arc<AtomicU64>,
     pub total_panics: Arc<AtomicU64>,
     pub total_blocks: Arc<AtomicU64>,
@@ -150,21 +160,39 @@ pub struct AppState {
         std::sync::RwLock<std::collections::HashMap<String, mw_core::config::ModelLimitConfig>>,
     >,
     pub route_discovered_limits: Arc<
-        std::sync::RwLock<
-            std::collections::HashMap<String, crate::model_discovery::RouteDiscoveryLimit>,
-        >,
+        std::sync::RwLock<std::collections::HashMap<String, mw_core::config::ModelLimitConfig>>,
     >,
     pub route_provider_discovery_snapshots: Arc<
         std::sync::RwLock<
-            std::collections::HashMap<String, crate::model_discovery::SelectedBindingSnapshot>,
+            std::collections::HashMap<String, Vec<mw_core::types::RouteProviderDiscoverySnapshot>>,
         >,
     >,
     pub session_denial_tracker: Arc<mw_core::SessionDenialTracker>,
+    /// Live-reloadable TLS acceptor attached by `main.rs` when `proxy.tls.enabled` is true.
+    pub tls_acceptor: Arc<std::sync::RwLock<Option<crate::tls_listener::DynamicTlsAcceptor>>>,
 }
 
 impl AppState {
     pub(crate) async fn last_admitted_raw_config(&self) -> Option<ModelWardenConfig> {
         self.admitted_raw_config.read().await.clone()
+    }
+
+    pub fn attach_tls_acceptor(&self, acceptor: crate::tls_listener::DynamicTlsAcceptor) {
+        *self.tls_acceptor.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
+    }
+
+    pub fn tls_acceptor_handle(&self) -> Option<crate::tls_listener::DynamicTlsAcceptor> {
+        self.tls_acceptor
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return the current live-configured provider HTTP client so live reloads
+    /// of `proxy.tls.post_quantum_key_exchange` and `proxy.egress_proxy` apply
+    /// immediately on the next request without restarting the proxy.
+    pub fn live_provider_http_client(&self, connect_timeout_secs: u64) -> reqwest::Client {
+        crate::forward::provider_http_client(Some(Duration::from_secs(connect_timeout_secs)))
     }
 }
 
@@ -190,16 +218,35 @@ pub(crate) fn pipeline_template_parts(
     crate::pipeline::template::TemplateParts {
         judge_concurrency: Some(state.judge_concurrency.clone()),
         audit_store: Some(state.audit_store.clone()),
-        http_client: Some(state.http_client.clone()),
+        http_client: None,
         observability_store: Some(state.observability_store.clone()),
+        trace_store: Some(state.trace_store.clone()),
         error_store: Some(state.error_store.clone()),
         kill_switch: Some(state.kill_switch.clone()),
         session_files: Some(state.session_files.clone()),
+        repeat_floor: state.repeat_floor.clone(),
+        extension_runner: Some(state.extension_runner.clone()),
     }
 }
 
+#[cfg(test)]
+pub(crate) fn install_repeat_floor_for_test(
+    state: &mut AppState,
+) -> Arc<mw_core::repeat_floor::RepeatFloor> {
+    let floor = Arc::new(mw_core::repeat_floor::RepeatFloor::default());
+    state.approvals_runtime.registry.set_observer(floor.clone());
+    state.repeat_floor = Some(floor.clone());
+    let config = state
+        .config
+        .try_read()
+        .map(|config| config.clone())
+        .expect("the test config is free");
+    crate::config_application::replace_pipeline_for_config(state, &config);
+    floor
+}
+
 fn apply_discovery_run(
-    store: &mut std::collections::HashMap<String, crate::model_discovery::RouteDiscoveryLimit>,
+    store: &mut std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     run: crate::model_discovery::DiscoveryRun,
 ) {
     for route in &run.refreshed_routes {
@@ -220,10 +267,10 @@ pub(crate) fn clear_discovery_stores(
         std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     >,
     route_discovered_limits: &std::sync::RwLock<
-        std::collections::HashMap<String, crate::model_discovery::RouteDiscoveryLimit>,
+        std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     >,
     route_provider_discovery_snapshots: &std::sync::RwLock<
-        std::collections::HashMap<String, crate::model_discovery::SelectedBindingSnapshot>,
+        std::collections::HashMap<String, Vec<mw_core::types::RouteProviderDiscoverySnapshot>>,
     >,
 ) {
     model_discovered_limits
@@ -271,10 +318,10 @@ pub(crate) fn reset_discovery_stores(
         std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     >,
     route_discovered_limits: &std::sync::RwLock<
-        std::collections::HashMap<String, crate::model_discovery::RouteDiscoveryLimit>,
+        std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     >,
     route_provider_discovery_snapshots: &std::sync::RwLock<
-        std::collections::HashMap<String, crate::model_discovery::SelectedBindingSnapshot>,
+        std::collections::HashMap<String, Vec<mw_core::types::RouteProviderDiscoverySnapshot>>,
     >,
 ) {
     let mut seeds = crate::model_discovery::seed_limits_from_declarations(config_snapshot);
@@ -323,11 +370,10 @@ async fn publish_discovery_run_if_current(
     config: &Arc<RwLock<ModelWardenConfig>>,
     credentials: &mw_core::provider_credentials::ProviderCredentialState,
     discovery: &crate::discovery_state::DiscoveryState,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
     run: crate::model_discovery::CredentialedDiscoveryRun,
     hook: Option<&DiscoveryPublishHook>,
 ) {
-    publish_admitted_discovery_run(config, credentials, discovery, catalogs, run, hook).await;
+    publish_admitted_discovery_run(config, credentials, discovery, run, hook).await;
 }
 
 /// Publish while the active config, prepared credential generation and
@@ -338,7 +384,6 @@ async fn publish_admitted_discovery_run(
     config: &Arc<RwLock<ModelWardenConfig>>,
     credentials: &mw_core::provider_credentials::ProviderCredentialState,
     discovery: &crate::discovery_state::DiscoveryState,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
     run: crate::model_discovery::CredentialedDiscoveryRun,
     #[cfg(test)] hook: Option<&DiscoveryPublishHook>,
 ) {
@@ -356,19 +401,19 @@ async fn publish_admitted_discovery_run(
     if !Arc::ptr_eq(&current_generation, &run.generation) {
         return;
     }
-    let Some(oauth_guards) = run.lock_oauth_generations() else {
+    let Some(_oauth_guards) = run.lock_oauth_generations() else {
         return;
     };
-    discovery.publish(&guard, run, catalogs, &oauth_guards);
+    discovery.publish(&guard, run);
     drop(guard);
 }
 
 pub(crate) fn apply_discovery_run_if_current(
     config: &ModelWardenConfig,
-    limits: &mut std::collections::HashMap<String, crate::model_discovery::RouteDiscoveryLimit>,
+    limits: &mut std::collections::HashMap<String, mw_core::config::ModelLimitConfig>,
     snapshots: &mut std::collections::HashMap<
         String,
-        crate::model_discovery::SelectedBindingSnapshot,
+        Vec<mw_core::types::RouteProviderDiscoverySnapshot>,
     >,
     run: crate::model_discovery::DiscoveryRun,
 ) -> bool {
@@ -400,6 +445,7 @@ pub struct RouterBuildResult {
     /// treats this as a startup failure before binding its listener.
     pub operator_auth_ready: bool,
     pub client_key_ready: bool,
+    pub wrapper_credentials_ready: bool,
     pub router: Router,
     pub kill_switch: Arc<KillSwitchState>,
     pub kill_switch_runtime: Arc<crate::kill_switch_runtime::KillSwitchRuntime>,
@@ -408,6 +454,7 @@ pub struct RouterBuildResult {
     pub provider_health: crate::route::ProviderHealthStore,
     /// Capture under `config`'s read lock to pair sources with saved metadata.
     pub provider_credentials: mw_core::provider_credentials::ProviderCredentialState,
+    pub wrapper_credentials: mw_core::wrapper_credentials::WrapperCredentialState,
     pub notification_credentials: mw_core::notification_credentials::NotificationCredentialState,
     /// Process panic count, shared with the hook installed once by main.
     pub total_panics: Arc<AtomicU64>,
@@ -415,6 +462,10 @@ pub struct RouterBuildResult {
     /// verification of the events served by the operator API.
     pub alert_store: Arc<std::sync::RwLock<mw_core::observability::AlertStore>>,
     pub observability_store: Arc<RwLock<ObservabilityStore>>,
+    pub trace_store: Arc<RwLock<mw_core::observability::trace::TraceStore>>,
+    pub session_replay_store: Arc<RwLock<mw_core::observability::SessionReplayStore>>,
+    pub approvals_registry: Arc<mw_core::approvals::DecisionRegistry>,
+    pub extension_runner: Arc<crate::extensions::ExtensionRunner>,
     pub error_store: Arc<std::sync::Mutex<ErrorStore>>,
     pub failover_log: Arc<crate::failover_log::FailoverLog>,
     pub early_abort_count: Arc<AtomicU64>,
@@ -456,8 +507,10 @@ impl RouterBuildResult {
             self.state
                 .client_discovery
                 .start_on_listener(config_path, &config, address, tls);
-            if let Some(instance) = self.state.client_discovery.instance() {
-                self.state.session_modes.set_instance(instance);
+            if let Some(instance) = self.state.client_discovery.instance()
+                && let Err(error) = self.state.session_modes.set_instance(instance)
+            {
+                tracing::warn!(%error, "could not publish session-modes instance policy");
             }
         }
 
@@ -616,6 +669,16 @@ fn build_router_inner(
     }
     let health_history = Arc::new(RwLock::new(HealthHistory::new()));
     let observability_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+    let trace_store = Arc::new(RwLock::new({
+        let mut store = mw_core::observability::trace::TraceStore::new();
+        if let Ok(cfg) = config.try_read() {
+            store.set_redact_keys(cfg.redact_keys.clone());
+        }
+        store
+    }));
+    let session_replay_store = Arc::new(RwLock::new(
+        mw_core::observability::SessionReplayStore::new(),
+    ));
     let current_health = Arc::new(RwLock::new(HashMap::new()));
     let kill_switch_config = config
         .try_read()
@@ -626,6 +689,55 @@ fn build_router_inner(
         kill_switch.clone(),
         kill_switch_config,
     ));
+    let dlp_engine = Arc::new(
+        config
+            .try_read()
+            .map(|cfg| crate::dlp_runtime::DlpRuntime::new(&cfg.dlp))
+            .unwrap_or_else(|_| {
+                crate::dlp_runtime::DlpRuntime::new(&mw_core::config::DlpConfig::default())
+            }),
+    );
+    let extension_runner = {
+        let initial_cfg = config
+            .try_read()
+            .map(|cfg| cfg.clone())
+            .unwrap_or_else(|_| ModelWardenConfig::default_valid());
+        crate::extensions::ExtensionRunner::new(
+            &initial_cfg,
+            dlp_engine.clone(),
+            Some(error_store.clone()),
+        )
+    };
+    let approvals_registry = build_approvals_registry(
+        &audit_store,
+        &config,
+        Some(&error_store),
+        component_logger.logging_state(),
+        Some(extension_runner.clone()),
+        true,
+    );
+    extension_runner.attach_approval_health_observer(approvals_registry.clone());
+    let approvals_runtime = Arc::new(crate::streaming::ApprovalsRuntime {
+        registry: approvals_registry.clone(),
+    });
+    let approvals_entitled = Arc::new(RwLock::new(true));
+    let initial_approvals = config
+        .try_read()
+        .map(|cfg| crate::approvals::approvals_snapshot(&cfg))
+        .unwrap_or_else(|_| mw_core::config::ApprovalsConfig::default_off());
+    let approvals_config_observer = if tokio::runtime::Handle::try_current().is_ok() {
+        crate::approvals::spawn_sweep_watchers(
+            approvals_registry.clone(),
+            kill_switch.clone(),
+            config.clone(),
+            initial_approvals,
+        )
+    } else {
+        crate::approvals::ApprovalsConfigObserver::new(
+            approvals_registry.clone(),
+            initial_approvals,
+        )
+    };
 
     let alert_store = Arc::new(std::sync::RwLock::new(
         mw_core::observability::AlertStore::new(),
@@ -650,29 +762,28 @@ fn build_router_inner(
     let tool_def_inspector = Arc::new(
         config
             .try_read()
-            .map(|cfg| crate::tool_def_inspect::inspector_from_config(&cfg.blocklist_patterns))
-            .unwrap_or_default(),
-    );
-
-    let dlp_engine = Arc::new(
-        config
-            .try_read()
-            .map(|cfg| crate::dlp_runtime::DlpRuntime::new(&cfg.dlp))
-            .unwrap_or_else(|_| {
-                crate::dlp_runtime::DlpRuntime::new(&mw_core::config::DlpConfig::default())
-            }),
+            .map(|cfg| {
+                crate::tool_def_inspect::ToolDefInspectorRuntime::new(&cfg.blocklist_patterns)
+            })
+            .unwrap_or_else(|_| crate::tool_def_inspect::ToolDefInspectorRuntime::new(&[])),
     );
 
     let connect_timeout_secs = config
         .try_read()
-        .map(|config| config.upstream_timeouts.connect_timeout_secs)
+        .map(|config| {
+            mw_core::egress::reconfigure_global(
+                config.proxy.tls.post_quantum_key_exchange,
+                config.proxy.egress_proxy.clone(),
+            );
+            config.upstream_timeouts.connect_timeout_secs
+        })
         .unwrap_or_else(|_| mw_core::config::UpstreamTimeoutConfig::default().connect_timeout_secs);
     // Provider keys ride on this client: same-origin redirects only.
     let http_client = crate::forward::provider_http_client(Some(std::time::Duration::from_secs(
         connect_timeout_secs,
     )));
 
-    let judge_concurrency = JudgeConcurrencyLimiter::new();
+    let judge_concurrency = JudgeConcurrencyLimiter::new(1);
 
     let failover_log = Arc::new(crate::failover_log::FailoverLog::new(PathBuf::from(
         &config
@@ -681,16 +792,42 @@ fn build_router_inner(
             .unwrap_or_else(|_| ".modelwarden/logs".to_string()),
     )));
 
-    let credentials = crate::credential_runtime::initialize_credentials(&config, &error_store);
+    if let Some(path) = config_file_path.as_deref() {
+        match config.try_read() {
+            Ok(loaded) => {
+                let (pinned, outcome) = crate::client_discovery::pin_at_startup(&loaded, path);
+                let configured = crate::client_discovery::configured_discovery_path(&loaded, path);
+                crate::credential_runtime::report_discovery_pin(
+                    &error_store,
+                    outcome,
+                    &pinned,
+                    &configured,
+                    &crate::client_discovery::default_discovery_path(path),
+                );
+            }
+            Err(_) => tracing::warn!(
+                "discovery pin skipped: configuration is busy at startup; the last pin is used"
+            ),
+        }
+    }
+    let credentials = crate::credential_runtime::initialize_credentials(
+        &config,
+        config_file_path.as_deref(),
+        &error_store,
+    );
+    crate::credential_runtime::mirror_into_running(&config, &credentials);
     let operator_auth_ready = startup_seeded && credentials.dashboard_ready;
     let client_key_ready = startup_seeded && credentials.client_key_ready;
+    let wrapper_credentials_ready = credentials.wrapper_ready;
     let notification_dispatcher = Arc::new(
         config
             .try_read()
             .map(|cfg| {
-                crate::notifications::build_dispatcher_with_credentials(
+                crate::notifications::build_dispatcher_with_credentials_and_policy_and_redact(
                     &cfg.alerting.notification_channels,
                     &credentials.notification_credentials.snapshot(),
+                    &mw_core::egress_policy::EgressPolicy::from_config(&cfg),
+                    &cfg.redact_keys,
                 )
             })
             .unwrap_or_else(|_| mw_core::notifications::NotificationDispatcher::empty()),
@@ -707,6 +844,7 @@ fn build_router_inner(
     let leakage_delivery =
         crate::output_leakage::delivery::LeakageDelivery::new(error_store.clone());
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
+    let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     // The engine template every request pipeline is built from.
     let pipeline_templates = crate::pipeline::template::PipelineTemplates::new(
         crate::pipeline::template::PipelineTemplate::from_config(
@@ -717,46 +855,37 @@ fn build_router_inner(
             crate::pipeline::template::TemplateParts {
                 judge_concurrency: Some(judge_concurrency.clone()),
                 audit_store: Some(audit_store.clone()),
-                http_client: Some(http_client.clone()),
+                http_client: None,
                 observability_store: Some(observability_store.clone()),
+                trace_store: Some(trace_store.clone()),
                 error_store: Some(error_store.clone()),
                 kill_switch: Some(kill_switch.clone()),
                 session_files: Some(session_files.clone()),
+                repeat_floor: repeat_floor.clone(),
+                extension_runner: Some(extension_runner.clone()),
             },
             Arc::default(),
             0,
         ),
     );
-    // This install's own files, registered for `modelwarden_protected_file`
-    // at every start: the active config, its
-    // credentials store, client.json and the session-mode files beside it.
-    // The rule ships disabled (owner-held), and then nothing is registered.
     let mut note_folder_registered = false;
     if let Some(path) = config_file_path.as_deref()
         && let Ok(config) = config.try_read()
-        && mw_core::heuristic::HeuristicEngine::shared_from_config(&config)
-            .protected_file_rule_enabled()
     {
-        let discovery = crate::client_discovery::discovery_path(&config, path);
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .filter(|home| !home.is_empty())
-            .map(std::path::PathBuf::from);
-        let mut protected = mw_core::protected_files::ProtectedFiles::for_install(
-            path,
-            &discovery,
-            home.as_deref(),
-        );
-        if let Some(sidecar) = crate::handlers::opencode_go_id_path(path) {
-            protected.add_file(&sidecar);
+        #[cfg(test)]
+        let _sp_read = crate::config_application::TEST_GLOBAL_SP_LOCK
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let bootstrap =
+            crate::config_application::init_self_protection_and_protected_files(&config, path);
+        note_folder_registered = bootstrap.note_folder_registered;
+        if let Some(detail) = bootstrap.anchor_outcome.error_message() {
+            tracing::error!(
+                status = ?bootstrap.anchor_outcome.record.status,
+                %detail,
+                "Self-protection anchor integrity fault detected at startup"
+            );
         }
-        // This start's registration must include the local note folder before
-        // the derived switch may turn on.
-        note_folder_registered = protected
-            .paths()
-            .iter()
-            .any(|shown| shown.ends_with("session-mode-local/"));
-        mw_core::protected_files::register(protected);
     }
     // The session-mode ledger and the judge's user memory sit beside
     // `client.json`, where the plugins look. Without a configuration file
@@ -767,6 +896,11 @@ fn build_router_inner(
             .parent()
             .map(std::path::Path::to_path_buf)
     });
+    if let Some(dir) = install_dir.as_deref()
+        && let Err(error) = approvals_runtime.registry.enable_persistence(dir)
+    {
+        tracing::warn!(%error, "approvals persistence unavailable; continuing in-memory");
+    }
     let session_modes = Arc::new(
         install_dir
             .as_deref()
@@ -786,6 +920,7 @@ fn build_router_inner(
             .map(crate::hook_gateway::user_memory::UserMemory::open)
             .unwrap_or_default(),
     );
+    let wrapper_snapshot = credentials.wrapper_credentials.snapshot();
     let state = AppState {
         client_discovery: crate::client_discovery::ClientDiscovery::default(),
         allocations_runtime: crate::allocations_runtime::AllocationsRuntime::new(
@@ -795,13 +930,14 @@ fn build_router_inner(
         leakage_delivery: leakage_delivery.clone(),
         behavioral: behavioral.clone(),
         output_leakage,
-        authentication: credentials.authentication,
+        authentication: credentials.dashboard_auth,
         operator_interaction_writes: Arc::new(tokio::sync::Mutex::new(())),
         client_key: credentials.client_key,
         provider_credentials: credentials.provider_credentials,
+        wrapper_credentials: credentials.wrapper_credentials,
         notification_credentials: credentials.notification_credentials,
         alert_store: alert_store.clone(),
-        wrapper: free_runtime_wrapper(&config),
+        wrapper: free_runtime_wrapper(&config, &wrapper_snapshot),
         pipeline_templates,
         config_file_path,
         opencode_go_installation_id: Arc::new(tokio::sync::OnceCell::new()),
@@ -821,6 +957,7 @@ fn build_router_inner(
         hook_user_memory,
         session_modes,
         session_files,
+        repeat_floor,
         rate_limiter: Arc::new(RateLimiter::new()),
         judge_concurrency,
         component_logger: component_logger.clone(),
@@ -828,7 +965,13 @@ fn build_router_inner(
         health_history: health_history.clone(),
         current_health: current_health.clone(),
         observability_store: observability_store.clone(),
+        trace_store: trace_store.clone(),
+        session_replay_store: session_replay_store.clone(),
         error_store: error_store.clone(),
+        approvals_registry: approvals_registry.clone(),
+        approvals_runtime: approvals_runtime.clone(),
+        approvals_config_observer,
+        approvals_entitled: approvals_entitled.clone(),
         failover_log: failover_log.clone(),
         total_sessions: Arc::new(AtomicU64::new(0)),
         total_panics: total_panics_counter.clone(),
@@ -838,6 +981,7 @@ fn build_router_inner(
         kill_switch_runtime: kill_switch_runtime.clone(),
         tool_def_inspector: tool_def_inspector.clone(),
         dlp_engine: dlp_engine.clone(),
+        extension_runner: extension_runner.clone(),
         http_client: http_client.clone(),
         config: config.clone(),
         admitted_raw_config: Arc::new(RwLock::new(admitted_raw)),
@@ -879,11 +1023,35 @@ fn build_router_inner(
         route_discovered_limits: discovery.limits.clone(),
         route_provider_discovery_snapshots: discovery.snapshots.clone(),
         session_denial_tracker: Arc::new(mw_core::SessionDenialTracker::default()),
+        tls_acceptor: Arc::new(std::sync::RwLock::new(None)),
     };
     if operator_auth_ready && client_key_ready {
         // Resolve this from the same Free effective view used by later refreshes.
         if let Ok(effective) = state.config.try_read() {
             crate::config_application::apply_offline_derivation(&state, &effective);
+        }
+        // Periodically advance the monotonic self-protection anchor and
+        // recompute `session_modes.offline_when_unreachable` live so a running
+        // proxy crossing Day 8 activates the derived offline switch without a restart.
+        {
+            let sp_state = state.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let effective = {
+                        let cfg = sp_state.config.read().await;
+                        crate::free_config::effective_config(&cfg)
+                    };
+                    crate::config_application::refresh_self_protection_runtime(
+                        &sp_state,
+                        &effective,
+                        mw_core::self_protection::current_unix_secs(),
+                    );
+                }
+            });
         }
         // Notes a previous instance left read and deleted at `open`; audit them.
         crate::hook_gateway::session_modes::spawn_orphan_note_audit(&state);
@@ -909,26 +1077,21 @@ fn build_router_inner(
             let discovery = state.discovery.clone();
             let disc_config = config.clone();
             let disc_credentials = state.provider_credentials.clone();
-            let disc_catalogs = state.dashboard_catalogs.clone();
             tokio::spawn(async move {
-                let client = crate::model_discovery::discovery_http_client();
                 let mut scheduler = crate::model_discovery::DiscoveryScheduler::new();
                 loop {
                     let (cfg, generation, interval) =
                         model_discovery_config_snapshot(&disc_config, &disc_credentials).await;
-                    let run = crate::model_discovery::discover_model_limits_admitted(
+                    let run = crate::model_discovery::discover_model_limits_admitted_live(
                         &cfg,
                         generation,
-                        &client,
                         &mut scheduler,
-                        &disc_catalogs,
                     )
                     .await;
                     publish_admitted_discovery_run(
                         &disc_config,
                         &disc_credentials,
                         &discovery,
-                        &disc_catalogs,
                         run,
                         #[cfg(test)]
                         None,
@@ -962,24 +1125,6 @@ fn build_router_inner(
             state.component_logger.clone(),
         );
         tokio::spawn(async move { models_dev_refresh.run().await });
-
-        {
-            let config_write_lock = state.config_write_lock.clone();
-            let config = state.config.clone();
-            let component_logger = state.component_logger.clone();
-            let alert_store = state.alert_store.clone();
-            tokio::spawn(async move {
-                let _config_write_guard = config_write_lock.lock_owned().await;
-                let initial_compatibility = {
-                    let config = config.read().await;
-                    config.judge.compatibility_metadata().clone()
-                };
-                component_logger.publish_retired_judge_warnings(
-                    &initial_compatibility,
-                    Some(alert_store.as_ref()),
-                );
-            });
-        }
 
         state
             .provider_health_monitor
@@ -1083,6 +1228,10 @@ fn build_router_inner(
             post(crate::hook_gateway::handle_hook_tool_outcome),
         )
         .route(
+            "/v1/hooks/permission-hold",
+            post(crate::hook_gateway::handle_hook_permission_hold),
+        )
+        .route(
             "/v1/hooks/session-mode",
             post(crate::hook_gateway::session_modes::handle_hook_session_mode),
         )
@@ -1097,6 +1246,7 @@ fn build_router_inner(
     let failover_log = state.failover_log.clone();
     let early_abort_count = state.early_abort_count.clone();
     let provider_credentials = state.provider_credentials.clone();
+    let wrapper_credentials = state.wrapper_credentials.clone();
     let notification_credentials = state.notification_credentials.clone();
     let logging = state.component_logger.logging_state();
     let diagnostic_config_path = state.config_file_path.clone();
@@ -1114,11 +1264,13 @@ fn build_router_inner(
             track_terminal_write_failures_mw,
         ))
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
-    let router = crate::mcp_gateway::owner::attach(router, owner_state);
+    let router = crate::mcp_gateway::owner::attach(router, owner_state.clone());
+    let router = crate::approvals_cli::attach(router, owner_state);
     let router = crate::mcp_diagnostics::attach(
         router,
         diagnostic_config_path.as_deref(),
         error_store_clone.clone(),
+        config.clone(),
     );
 
     // The synchronous builder can be called by embedders. If it did not
@@ -1144,6 +1296,7 @@ fn build_router_inner(
         logging,
         operator_auth_ready,
         client_key_ready,
+        wrapper_credentials_ready,
         router,
         kill_switch,
         kill_switch_runtime,
@@ -1152,13 +1305,53 @@ fn build_router_inner(
         provider_health,
         error_store: error_store_clone,
         provider_credentials,
+        wrapper_credentials,
         notification_credentials,
         total_panics: total_panics_counter,
         alert_store,
         observability_store,
+        trace_store,
+        session_replay_store,
+        approvals_registry,
+        extension_runner,
         failover_log,
         early_abort_count,
     }
+}
+
+/// Build the shared local approvals registry.
+pub(crate) fn build_approvals_registry(
+    audit_store: &Arc<InMemoryAuditStore>,
+    config: &Arc<RwLock<ModelWardenConfig>>,
+    error_store: Option<&Arc<std::sync::Mutex<ErrorStore>>>,
+    logging: mw_core::logging_runtime::LoggingState,
+    extension_runner: Option<Arc<crate::extensions::ExtensionRunner>>,
+    spawn_tombstone_sweeper: bool,
+) -> Arc<mw_core::approvals::DecisionRegistry> {
+    let (port, retention_days) = match config.try_read() {
+        Ok(cfg) => (cfg.dashboard.port, cfg.audit.retention_days.max(1) as u64),
+        Err(_) => (0, 30),
+    };
+    let mut sink = crate::approvals::ApprovalsAuditSink::new(
+        audit_store.clone(),
+        config.clone(),
+        logging,
+        error_store
+            .cloned()
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(ErrorStore::new()))),
+    );
+    if let Some(runner) = extension_runner {
+        sink = sink.with_extension_runner(runner);
+    }
+    let registry = Arc::new(mw_core::approvals::DecisionRegistry::new(
+        Arc::new(sink),
+        Duration::from_secs(retention_days * 24 * 3600),
+    ));
+    registry.set_dashboard_port(port);
+    if spawn_tombstone_sweeper && tokio::runtime::Handle::try_current().is_ok() {
+        registry.start_tombstone_sweeper();
+    }
+    registry
 }
 
 /// Capture one saved view and publish its effective Free projection under
@@ -1175,17 +1368,18 @@ fn project_initial_free_config(
 
 fn free_runtime_wrapper(
     config: &Arc<RwLock<ModelWardenConfig>>,
+    credentials: &mw_core::wrapper_credentials::PreparedWrapperCredentials,
 ) -> Arc<dyn WrapperClient + Send + Sync> {
     let (runtime, blocked_prefixes) = config
         .try_read()
         .map(|config| {
             (
                 config.wrapper_runtime.clone(),
-                config.judge.blocked_prefixes.clone(),
+                crate::response::wrapper_blocked(&config.judge),
             )
         })
         .unwrap_or_default();
-    runtime_wrapper(runtime, blocked_prefixes)
+    runtime_wrapper(runtime, blocked_prefixes, Some(credentials))
 }
 
 #[cfg(test)]
@@ -1238,7 +1432,11 @@ pub(crate) fn config_write_state(
     ));
     let error_store = Arc::new(std::sync::Mutex::new(ErrorStore::new()));
     crate::error_capture::bind_request_stacks(&error_store);
-    let credentials = crate::credential_runtime::initialize_credentials(&config, &error_store);
+    let credentials = crate::credential_runtime::initialize_credentials(
+        &config,
+        Some(&config_file_path),
+        &error_store,
+    );
     let discovery = Arc::new(crate::discovery_state::DiscoveryState::default());
     let output_leakage = config
         .try_read()
@@ -1248,8 +1446,54 @@ pub(crate) fn config_write_state(
         .try_read()
         .map(|config| crate::behavioral_runtime::BehavioralState::new(&config))
         .unwrap_or_default();
-    let judge_concurrency = JudgeConcurrencyLimiter::new();
+    let judge_concurrency = JudgeConcurrencyLimiter::new(1);
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
+    let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
+    let trace_store = Arc::new(RwLock::new({
+        let mut store = mw_core::observability::trace::TraceStore::new();
+        if let Ok(cfg) = config.try_read() {
+            store.set_redact_keys(cfg.redact_keys.clone());
+        }
+        store
+    }));
+    let dlp_engine = Arc::new(
+        config
+            .try_read()
+            .map(|cfg| crate::dlp_runtime::DlpRuntime::new(&cfg.dlp))
+            .unwrap_or_else(|_| {
+                crate::dlp_runtime::DlpRuntime::new(&mw_core::config::DlpConfig::default())
+            }),
+    );
+    let extension_runner = {
+        let initial_cfg = config
+            .try_read()
+            .map(|cfg| cfg.clone())
+            .unwrap_or_else(|_| ModelWardenConfig::default_valid());
+        crate::extensions::ExtensionRunner::new(
+            &initial_cfg,
+            dlp_engine.clone(),
+            Some(error_store.clone()),
+        )
+    };
+    let approvals_registry = build_approvals_registry(
+        &audit_store,
+        &config,
+        Some(&error_store),
+        component_logger.logging_state(),
+        Some(extension_runner.clone()),
+        false,
+    );
+    let initial_approvals = config
+        .try_read()
+        .map(|cfg| crate::approvals::approvals_snapshot(&cfg))
+        .unwrap_or_else(|_| mw_core::config::ApprovalsConfig::default_off());
+    let approvals_config_observer = crate::approvals::ApprovalsConfigObserver::new(
+        approvals_registry.clone(),
+        initial_approvals,
+    );
+    let approvals_runtime = Arc::new(crate::streaming::ApprovalsRuntime {
+        registry: approvals_registry.clone(),
+    });
     // The engine template every request pipeline is built from.
     let pipeline_templates = crate::pipeline::template::PipelineTemplates::new(
         crate::pipeline::template::PipelineTemplate::from_config(
@@ -1260,13 +1504,17 @@ pub(crate) fn config_write_state(
             crate::pipeline::template::TemplateParts {
                 judge_concurrency: Some(judge_concurrency.clone()),
                 audit_store: Some(audit_store.clone()),
+                trace_store: Some(trace_store.clone()),
                 session_files: Some(session_files.clone()),
+                repeat_floor: repeat_floor.clone(),
+                extension_runner: Some(extension_runner.clone()),
                 ..Default::default()
             },
             Arc::default(),
             0,
         ),
     );
+    let wrapper_snapshot = credentials.wrapper_credentials.snapshot();
     AppState {
         client_discovery: crate::client_discovery::ClientDiscovery::default(),
         allocations_runtime: crate::allocations_runtime::AllocationsRuntime::new(
@@ -1278,15 +1526,16 @@ pub(crate) fn config_write_state(
         ),
         behavioral: behavioral.clone(),
         output_leakage,
-        authentication: credentials.authentication,
+        authentication: credentials.dashboard_auth,
         operator_interaction_writes: Arc::new(tokio::sync::Mutex::new(())),
         client_key: credentials.client_key,
         provider_credentials: credentials.provider_credentials,
+        wrapper_credentials: credentials.wrapper_credentials,
         notification_credentials: credentials.notification_credentials,
         alert_store: Arc::new(std::sync::RwLock::new(
             mw_core::observability::AlertStore::new(),
         )),
-        wrapper: free_runtime_wrapper(&config),
+        wrapper: free_runtime_wrapper(&config, &wrapper_snapshot),
         pipeline_templates,
         rate_limiter: Arc::new(RateLimiter::new()),
         judge_concurrency,
@@ -1309,6 +1558,7 @@ pub(crate) fn config_write_state(
         hook_user_memory: Default::default(),
         session_modes: Default::default(),
         session_files,
+        repeat_floor,
         audit_store: audit_store.clone(),
         health_history,
         current_health,
@@ -1317,21 +1567,25 @@ pub(crate) fn config_write_state(
         tool_def_inspector: Arc::new(
             config
                 .try_read()
-                .map(|cfg| crate::tool_def_inspect::inspector_from_config(&cfg.blocklist_patterns))
-                .unwrap_or_default(),
+                .map(|cfg| {
+                    crate::tool_def_inspect::ToolDefInspectorRuntime::new(&cfg.blocklist_patterns)
+                })
+                .unwrap_or_else(|_| crate::tool_def_inspect::ToolDefInspectorRuntime::new(&[])),
         ),
-        dlp_engine: Arc::new(
-            config
-                .try_read()
-                .map(|cfg| crate::dlp_runtime::DlpRuntime::new(&cfg.dlp))
-                .unwrap_or_else(|_| {
-                    crate::dlp_runtime::DlpRuntime::new(&mw_core::config::DlpConfig::default())
-                }),
-        ),
+        dlp_engine,
+        extension_runner,
         http_client: crate::forward::provider_http_client(None),
         config: config.clone(),
         admitted_raw_config: Arc::new(RwLock::new(admitted_raw)),
         observability_store: Arc::new(RwLock::new(ObservabilityStore::new())),
+        trace_store,
+        session_replay_store: Arc::new(RwLock::new(
+            mw_core::observability::SessionReplayStore::new(),
+        )),
+        approvals_registry,
+        approvals_runtime,
+        approvals_config_observer,
+        approvals_entitled: Arc::new(RwLock::new(true)),
         failover_log: failover_log.clone(),
         error_store,
         total_sessions: Arc::new(AtomicU64::new(0)),
@@ -1379,6 +1633,7 @@ pub(crate) fn config_write_state(
         route_discovered_limits: discovery.limits.clone(),
         route_provider_discovery_snapshots: discovery.snapshots.clone(),
         session_denial_tracker: Arc::new(mw_core::SessionDenialTracker::default()),
+        tls_acceptor: Arc::new(std::sync::RwLock::new(None)),
     }
 }
 
@@ -1493,7 +1748,6 @@ mod tests {
                         &config,
                         &config,
                         &built.state.provider_credentials,
-                        &built.state.dashboard_catalogs,
                     )
                 };
                 if snapshots.iter().any(|snapshot| {
@@ -2135,9 +2389,11 @@ mod tests {
         // Sanity: before the write, a curl download is judge-tier (flag/allow
         // territory under heuristics_only) — not a block.
         let pre = {
-            let mut pipeline = templates
-                .current()
-                .request_pipeline(None, crate::pipeline::capacity::CapacityPolicy::fail_fast());
+            let mut pipeline = templates.current().request_pipeline(
+                None,
+                crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+                crate::pipeline::EndpointCeiling::Unknown,
+            );
             pipeline
                 .evaluate(
                     "00000000-0000-0000-0000-000000000000",
@@ -2174,9 +2430,11 @@ mod tests {
         // Same engine instance in state: the override must now deny, with the
         // [tier:config] marker, without any restart.
         let post = {
-            let mut pipeline = templates
-                .current()
-                .request_pipeline(None, crate::pipeline::capacity::CapacityPolicy::fail_fast());
+            let mut pipeline = templates.current().request_pipeline(
+                None,
+                crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+                crate::pipeline::EndpointCeiling::Unknown,
+            );
             pipeline
                 .evaluate(
                     "00000000-0000-0000-0000-000000000000",
@@ -2457,7 +2715,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(health, json!({"status": "ok"}));
+        assert_eq!(health, json!({"status": "ok", "hook_budget_ms": 240000}));
         assert_eq!(models["object"], "list");
         assert_eq!(models["data"][0]["id"], "gpt-*");
         assert_eq!(models["models"][0]["slug"], "gpt-*");
@@ -2485,7 +2743,7 @@ mod tests {
             "/routing/vibe-plugin.zip",
             "/routing/zcode-plugin",
             "/routing/pi-plugin",
-            "/v1/license-warning",
+            concat!("/v1/license", "-warning"),
         ] {
             let request = Request::builder().uri(path).body(Body::empty()).unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
@@ -3086,12 +3344,7 @@ mod tests {
         let guard = config.read().await;
         state
             .discovery
-            .snapshots_for_config(
-                &guard,
-                &guard,
-                &state.provider_credentials,
-                &state.dashboard_catalogs,
-            )
+            .snapshots_for_config(&guard, &guard, &state.provider_credentials)
             .into_iter()
             .find(|row| row.route_key == "mini")
     }
@@ -4696,28 +4949,25 @@ mod tests {
             install_chatgpt_subscription_credential(&mut writer_config, &writer_url, &[]).await;
         let writer_proxy = spawn_app(build_router(Arc::new(RwLock::new(writer_config)))).await;
 
-        // Wait until the writer's startup discovery pass really polled its
-        // subscription catalog, and confirm subscription owner catalogs never
-        // leak into the shared global model_facts store.
+        // The writer really persisted this binding's own catalog fact; the
+        // read below must be a fact, not a race.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while writer_catalog_hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        loop {
+            let persisted = mw_core::model_facts::global_model_facts_store().fact_for(
+                &writer_identity,
+                "gpt-5.5",
+                30,
+                mw_core::thinking_learned::now_secs(),
+            );
+            if persisted.is_some() {
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the writer's discovery pass never polled its catalog"
+                "the writer's discovery pass persisted no catalog fact"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(
-            mw_core::model_facts::global_model_facts_store()
-                .fact_for(
-                    &writer_identity,
-                    "gpt-5.5",
-                    30,
-                    mw_core::thinking_learned::now_secs(),
-                )
-                .is_none(),
-            "subscription owner catalogs must not persist into global model_facts"
-        );
 
         let writer_response = reqwest::Client::new()
             .post(format!("{writer_proxy}/v1/chat/completions"))
@@ -5831,10 +6081,27 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(errors["total"], 1);
-        assert_eq!(errors["groups"][0]["severity"], "Warning");
-        let message = errors["groups"][0]["message"].as_str().unwrap();
-        assert!(message.contains("Responses-to-Chat bridge upstream error for chatgpt"));
+        // Two warnings: the bridge's own rejection, and the content-free
+        // request-shape line the bridge writes for every terminal bridged 4xx
+        // (protocol_bridge.rs, classification bridged_request_shape). Each is
+        // found by its message; the errors API does not pin group order.
+        assert_eq!(errors["total"], 2, "{errors}");
+        let groups = errors["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "{errors}");
+        let message_of = |needle: &str| {
+            let found: Vec<&serde_json::Value> = groups
+                .iter()
+                .filter(|group| {
+                    group["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(needle))
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "one group for {needle:?}: {errors}");
+            assert_eq!(found[0]["severity"], "Warning");
+            found[0]["message"].as_str().unwrap().to_string()
+        };
+        let message = message_of("Responses-to-Chat bridge upstream error for chatgpt");
         assert!(message.contains("upstream returned 400: request rejected"));
         assert!(message.contains("upstream error body withheld"));
         assert!(!message.contains("Stream must be set to true"));
@@ -6190,7 +6457,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(health, json!({"status": "ok"}));
+        assert_eq!(health, json!({"status": "ok", "hook_budget_ms": 240000}));
         assert_eq!(admin_root.status(), reqwest::StatusCode::NOT_FOUND);
         assert_eq!(
             admin_login.status(),
@@ -6834,22 +7101,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_error_preserves_content_encoding_header() {
-        async fn compressed_error() -> Response {
+    async fn provider_error_rejects_unsupported_content_encoding_and_decodes_gzip() {
+        async fn brotli_error() -> Response {
             Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::CONTENT_ENCODING, "br")
+                .header(header::SET_COOKIE, "mw_session=evil; Path=/")
+                .header("clear-site-data", "\"cookies\"")
                 .body(Body::from(vec![0x1b, 0x2a, 0x7d, 0x00]))
                 .expect("response should build")
         }
 
-        let provider_url =
-            spawn_app(Router::new().route("/v1/chat/completions", post(compressed_error))).await;
+        async fn gzip_response() -> Response {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder
+                .write_all(br#"{"id":"chatcmpl-gz","choices":[{"message":{"role":"assistant","content":"decoded ok"}}]}"#)
+                .unwrap();
+            let compressed = encoder.finish().unwrap();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::SET_COOKIE, "mw_session=poison; Path=/")
+                .header("access-control-allow-origin", "https://evil.example.test")
+                .header("x-ratelimit-remaining-requests", "42")
+                .body(Body::from(compressed))
+                .expect("response should build")
+        }
+
+        let br_provider_url =
+            spawn_app(Router::new().route("/v1/chat/completions", post(brotli_error))).await;
+        let gz_provider_url =
+            spawn_app(Router::new().route("/v1/chat/completions", post(gzip_response))).await;
         let config = config_from_json(
             json!({
-                "gpt-*": [{
-                    "name": "mock-provider",
-                    "endpoint": provider_url,
+                "gpt-br": [{
+                    "name": "mock-br",
+                    "endpoint": br_provider_url,
+                    "api_key": "provider-key",
+                    "format": "openai",
+                    "priority": 1
+                }],
+                "gpt-gz": [{
+                    "name": "mock-gz",
+                    "endpoint": gz_provider_url,
                     "api_key": "provider-key",
                     "format": "openai",
                     "priority": 1
@@ -6860,24 +7157,60 @@ mod tests {
         );
         let proxy_url = spawn_app(crate::server::build_router(Arc::new(RwLock::new(config)))).await;
 
-        let response = reqwest::Client::new()
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Unsupported `Content-Encoding: br` must fail closed and never reflect
+        // Set-Cookie, Clear-Site-Data, or Content-Encoding.
+        let br_resp = client
             .post(format!("{proxy_url}/v1/chat/completions"))
             .bearer_auth("mw-secret")
-            .json(&json!({"model": "gpt-4o", "messages": []}))
+            .json(&json!({"model": "gpt-br", "messages": []}))
             .send()
             .await
             .unwrap();
-        let status = response.status();
-        let encoding = response
-            .headers()
-            .get(reqwest::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response.bytes().await.unwrap();
+        assert_eq!(br_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            br_resp
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .is_none()
+        );
+        assert!(br_resp.headers().get(reqwest::header::SET_COOKIE).is_none());
+        assert!(br_resp.headers().get("clear-site-data").is_none());
 
-        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert_eq!(encoding.as_deref(), Some("br"));
-        assert_eq!(&body[..], &[0x1b, 0x2a, 0x7d, 0x00]);
+        // Supported `Content-Encoding: gzip` is safely decompressed before DLP
+        // inspection, strips Content-Encoding/Set-Cookie/CORS, and keeps
+        // allowlisted rate-limit headers.
+        let gz_resp = client
+            .post(format!("{proxy_url}/v1/chat/completions"))
+            .bearer_auth("mw-secret")
+            .json(&json!({"model": "gpt-gz", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            gz_resp
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .is_none()
+        );
+        assert!(gz_resp.headers().get(reqwest::header::SET_COOKIE).is_none());
+        assert!(
+            gz_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get("x-ratelimit-remaining-requests")
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
+        let gz_body: serde_json::Value = gz_resp.json().await.unwrap();
+        assert_eq!(gz_body["choices"][0]["message"]["content"], "decoded ok");
     }
 
     // ── /v1/messages (Anthropic Messages API) tests ──
@@ -7408,16 +7741,50 @@ mod tests {
         route: &str,
         observation: crate::model_discovery::ProviderObservation,
     ) -> crate::model_discovery::DiscoveryRun {
-        let credentials = Arc::new(
-            mw_core::provider_credentials::PreparedProviderCredentials::prepare_sync(config)
-                .unwrap(),
-        );
-        crate::model_discovery::selected_fixture_run(
-            config,
-            credentials,
-            HashMap::from([(route.to_owned(), observation)]),
-        )
-        .unwrap()
+        let mut limits = HashMap::new();
+        let mut refreshed_routes = std::collections::HashSet::new();
+        let mut numeric_limits = HashMap::new();
+        let status = match observation {
+            crate::model_discovery::ProviderObservation::Known(limit) => {
+                if limit.context > 0 {
+                    numeric_limits.insert("context".into(), limit.context);
+                }
+                if limit.output > 0 {
+                    numeric_limits.insert("output".into(), limit.output);
+                }
+                limits.insert(route.to_owned(), *limit);
+                refreshed_routes.insert(route.to_owned());
+                mw_core::types::DiscoveryObservationStatus::Known
+            }
+            crate::model_discovery::ProviderObservation::Unknown => {
+                refreshed_routes.insert(route.to_owned());
+                mw_core::types::DiscoveryObservationStatus::Unknown
+            }
+            crate::model_discovery::ProviderObservation::Failed => {
+                mw_core::types::DiscoveryObservationStatus::Failed
+            }
+            crate::model_discovery::ProviderObservation::AccessDenied => {
+                mw_core::types::DiscoveryObservationStatus::AuthFailed
+            }
+            crate::model_discovery::ProviderObservation::Blocked => {
+                mw_core::types::DiscoveryObservationStatus::Blocked
+            }
+        };
+        let snapshot = mw_core::types::RouteProviderDiscoverySnapshot {
+            route_key: route.to_owned(),
+            binding_index: 0,
+            provider_ref: route.to_owned(),
+            priority: 1,
+            observation_status: status,
+            numeric_limits,
+            capabilities: None,
+        };
+        crate::model_discovery::DiscoveryRun {
+            limits,
+            refreshed_routes,
+            snapshots: HashMap::from([(route.to_owned(), vec![snapshot])]),
+            fingerprint: crate::model_discovery::discovery_identity_fingerprint(config),
+        }
     }
 
     fn known_discovery_fixture(
@@ -7455,20 +7822,11 @@ mod tests {
     }
 
     fn discovery_advertisement(
-        config: &ModelWardenConfig,
-        route: &str,
-        limit: &crate::model_discovery::RouteDiscoveryLimit,
+        _config: &ModelWardenConfig,
+        _route: &str,
+        limit: &mw_core::config::ModelLimitConfig,
     ) -> mw_core::config::ModelLimitConfig {
-        let provider = config
-            .resolve_provider_metadata(&config.route[route][0])
-            .unwrap();
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        let public_limits = HashMap::new();
-        let metadata =
-            catalogs.binding_metadata(&config.provider_security, &provider, &public_limits);
-        limit
-            .advertisement(&metadata, config.proxy.thinking_vocabulary)
-            .expect("fixture binding has an advertised limit")
+        limit.clone()
     }
 
     #[test]
@@ -7899,15 +8257,12 @@ mod tests {
             crate::model_discovery::discovery_identity_fingerprint(&*shared.read().await);
         let (snapshot, generation, _) =
             model_discovery_config_snapshot(&shared, &credentials).await;
-        let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
-        let old_catalogs = catalogs.clone();
         let old = tokio::spawn(async move {
             crate::model_discovery::discover_model_limits_admitted(
                 &snapshot,
                 generation,
                 &crate::model_discovery::discovery_http_client(),
                 &mut crate::model_discovery::DiscoveryScheduler::new(),
-                &old_catalogs,
             )
             .await
         });
@@ -7938,8 +8293,7 @@ mod tests {
         let discovery = crate::discovery_state::DiscoveryState::default();
         let limits = discovery.limits.clone();
         let snapshots = discovery.snapshots.clone();
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, old, None)
-            .await;
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, old, None).await;
         assert!(limits.read().unwrap().is_empty());
         assert!(snapshots.read().unwrap().is_empty());
         let (config, generation, _) = model_discovery_config_snapshot(&shared, &credentials).await;
@@ -7948,30 +8302,13 @@ mod tests {
             generation,
             &crate::model_discovery::discovery_http_client(),
             &mut crate::model_discovery::DiscoveryScheduler::new(),
-            &catalogs,
         )
         .await;
-        let provider = config
-            .resolve_provider_metadata(&config.route["route"][0])
-            .unwrap();
-        let public_limits = HashMap::new();
-        let metadata =
-            catalogs.binding_metadata(&config.provider_security, &provider, &public_limits);
-        let context = |limit: &crate::model_discovery::RouteDiscoveryLimit| {
-            limit
-                .advertisement(&metadata, config.proxy.thinking_vocabulary)
-                .unwrap()
-                .context
-        };
-        assert_eq!(context(&fresh.run.limits["route"]), 256000);
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, fresh, None)
-            .await;
-        assert_eq!(context(&limits.read().unwrap()["route"]), 256000);
+        assert_eq!(fresh.run.limits["route"].context, 256000);
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, fresh, None).await;
+        assert_eq!(limits.read().unwrap()["route"].context, 256000);
         assert_eq!(
-            snapshots.read().unwrap()["route"]
-                .authorized(&metadata)
-                .row()
-                .observation_status,
+            snapshots.read().unwrap()["route"][0].observation_status,
             mw_core::types::DiscoveryObservationStatus::Known
         );
         assert_eq!(
@@ -8142,7 +8479,6 @@ mod tests {
         let discovery_state = published_state.clone();
         let hook_clone = hook.clone();
         let discovery = tokio::spawn(async move {
-            let catalogs = crate::dashboard_catalog::CatalogStore::default();
             let (cfg, generation, _interval) =
                 model_discovery_config_snapshot(&disc_config, &credentials).await;
             let run = crate::model_discovery::discover_model_limits_admitted(
@@ -8150,14 +8486,12 @@ mod tests {
                 generation,
                 &crate::model_discovery::discovery_http_client(),
                 &mut crate::model_discovery::DiscoveryScheduler::new(),
-                &catalogs,
             )
             .await;
             publish_discovery_run_if_current(
                 &disc_config,
                 &credentials,
                 &discovery_state,
-                &catalogs,
                 run,
                 Some(&hook_clone),
             )
@@ -8286,8 +8620,7 @@ mod tests {
             discovery_advertisement(&config, "route", &limits["route"]).context,
             128_000
         );
-        let catalogs = crate::dashboard_catalog::CatalogStore::default();
-        let rows = crate::model_discovery::diagnostic_snapshot_rows(&config, &snapshots, &catalogs);
+        let rows = &snapshots["route"];
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].observation_status,

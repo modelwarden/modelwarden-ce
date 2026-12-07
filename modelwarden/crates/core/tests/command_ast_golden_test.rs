@@ -1,4 +1,4 @@
-//! Golden for the strict shell parser.
+//! Golden for the strict shell parser (shared-command-parser plan T0.3).
 //!
 //! `parse_command` must stay byte-identical: allocations and the W5M heredoc
 //! sanitizer depend on it. Each corpus input maps to the SHA-256 of the JSON

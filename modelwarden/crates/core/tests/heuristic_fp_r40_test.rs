@@ -1,8 +1,9 @@
-//! The escaped-rm trigger on a read-only window listing. Its ingredients sat in
-//! separate data programs: `$(echo …)` in a `cut` stage, `-r` from `read -r`,
-//! and an escape decoded by `tr ',' '\n'`. The I4 exception that drops such a
-//! scattered trigger kept the Block only because the pipeline's first stage ran
-//! a Python script. That runner takes literal words and reads no other stage's
+//! R40: the escaped-rm trigger on a read-only window listing (Reviewer, audit
+//! 96bd8284, 2026-10-18). Its ingredients sat in separate data programs:
+//! `$(echo …)` in a `cut` stage, `-r` from `read -r`, and an escape decoded
+//! by `tr ',' '\n'`. The I4 exception that drops such a scattered trigger
+//! kept the Block only because the pipeline's first stage ran a Python
+//! script. That runner takes literal words and reads no other stage's
 //! output, so no decoded text can reach it.
 //!
 //! All commands are inert data under /w/mw; none is run.
@@ -28,7 +29,7 @@ fn escaped_rm_block(verdict: &HeuristicVerdict) -> bool {
         if reason.starts_with("rm_rf_root"))
 }
 
-/// Since Worker 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
+/// Since worker-2 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
 /// only the recursive-force root shape; without it, code that may run goes to
 /// the judge as a Flag. Either way it is reviewed, never allowed.
 fn reviewed(verdict: &HeuristicVerdict) -> bool {

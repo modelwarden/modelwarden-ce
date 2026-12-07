@@ -1,12 +1,19 @@
-use mw_core::{
-    config::ModelWardenConfig,
-    types::{ProviderEntry, RouteProviderDiscoverySnapshot},
-};
+use std::collections::HashMap;
+
+use mw_core::{config::ModelWardenConfig, types::ProviderEntry};
 use serde_json::Value;
 
-use crate::failover_log::{RequestCapability, StrictField};
+use crate::failover_log::StrictField;
 use crate::protocol_bridge::WireProtocol;
 
+/// Capability tier of a provider entry for image routing.
+///
+/// - [`ImageCapabilityTier::Capable`]: bound (`account_ref` present) and
+///   declared `capabilities.input.image == true`.
+/// - [`ImageCapabilityTier::Unknown`]: bound but no declared input direction
+///   for the model binding — capability state can still come from discovery.
+/// - [`ImageCapabilityTier::Incapable`]: declared `image == false`, or no
+///   `account_ref` binding / unresolvable model name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageCapabilityTier {
     Capable,
@@ -14,34 +21,27 @@ pub(crate) enum ImageCapabilityTier {
     Incapable,
 }
 
-/// Discovery belongs to the one admitted binding; unrelated rows cannot lend support.
-fn known_discovery<'a>(
-    entry: &ProviderEntry,
-    discovery: Option<&'a RouteProviderDiscoverySnapshot>,
-) -> Option<&'a RouteProviderDiscoverySnapshot> {
-    let paired = discovery.filter(|snapshot| {
-        snapshot.provider_ref == entry.name && snapshot.priority == entry.priority
-    });
-    debug_assert!(
-        discovery.is_none() || paired.is_some(),
-        "discovery snapshot must belong to the admitted binding"
-    );
-    paired.filter(|snapshot| {
-        snapshot.observation_status == mw_core::types::DiscoveryObservationStatus::Known
-    })
-}
-
-pub(crate) fn image_capability_tier(
+/// Classify one entry using an explicit input direction first and the
+/// authenticated per-binding discovery snapshot when input was omitted.
+/// Matching both provider identity and priority keeps duplicate model
+/// bindings from borrowing another binding's catalog result.
+pub(crate) fn image_capability_tier_with_discovery(
     config: &ModelWardenConfig,
     entry: &ProviderEntry,
-    discovery: Option<&RouteProviderDiscoverySnapshot>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
 ) -> ImageCapabilityTier {
-    let discovery = known_discovery(entry, discovery);
     if entry.account_ref.is_none() {
         return ImageCapabilityTier::Incapable;
     }
     match capability_tier_for_model(config, &entry.name) {
-        ImageCapabilityTier::Unknown => discovery
+        ImageCapabilityTier::Unknown => snapshots
+            .iter()
+            .find(|snapshot| {
+                snapshot.provider_ref == entry.name
+                    && snapshot.priority == entry.priority
+                    && snapshot.observation_status
+                        == mw_core::types::DiscoveryObservationStatus::Known
+            })
             .and_then(|snapshot| snapshot.capabilities.as_ref())
             .and_then(|capabilities| capabilities.pointer("/input/image"))
             .and_then(Value::as_bool)
@@ -53,6 +53,126 @@ pub(crate) fn image_capability_tier(
                 }
             }),
         declared => declared,
+    }
+}
+
+/// Single shared predicate for "this entry can serve current-message
+/// images". [`partition_image_capability`] remains the planner-side truth;
+/// route resolution reuses this exact predicate for its pre-filter
+/// starvation probe (`RouteResolution::unfiltered_has_capable`) so the two
+/// views cannot drift.
+pub(crate) fn entry_is_image_capable_with_discovery(
+    config: &ModelWardenConfig,
+    entry: &ProviderEntry,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+) -> bool {
+    image_capability_tier_with_discovery(config, entry, snapshots) == ImageCapabilityTier::Capable
+}
+
+pub(crate) fn entry_can_serve_current_image_with_discovery(
+    config: &ModelWardenConfig,
+    entry: &ProviderEntry,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+) -> bool {
+    matches!(
+        image_capability_tier_with_discovery(config, entry, snapshots),
+        ImageCapabilityTier::Capable | ImageCapabilityTier::Unknown
+    )
+}
+
+/// Per-entry health-recording flag derived from the capability tier (D2c):
+/// unknown-tier failures must not write provider-health cooldowns; capable
+/// and incapable entries record normally.
+pub(crate) fn records_provider_health(tier: ImageCapabilityTier) -> bool {
+    tier != ImageCapabilityTier::Unknown
+}
+
+/// A routing group: entries plus a parallel per-entry health-record slice
+/// aligned by index. `record_health[i]` is `false` ONLY for unknown-tier
+/// entries.
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderGroup {
+    pub entries: Vec<ProviderEntry>,
+    pub record_health: Vec<bool>,
+}
+
+impl ProviderGroup {
+    fn new(entries: Vec<ProviderEntry>, record_health: Vec<bool>) -> Self {
+        debug_assert_eq!(entries.len(), record_health.len());
+        Self {
+            entries,
+            record_health,
+        }
+    }
+
+    fn from_pairs(pairs: impl IntoIterator<Item = (ProviderEntry, bool)>) -> Self {
+        let pairs: Vec<(ProviderEntry, bool)> = pairs.into_iter().collect();
+        Self::new(
+            pairs.iter().map(|(entry, _)| entry.clone()).collect(),
+            pairs.into_iter().map(|(_, record)| record).collect(),
+        )
+    }
+
+    fn all_records(entries: Vec<ProviderEntry>) -> Self {
+        Self::new(entries.clone(), vec![true; entries.len()])
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+pub(crate) struct ImageCapabilityPartition {
+    pub capable: ProviderGroup,
+    pub unknown: ProviderGroup,
+    /// Kept available for partition-level tests; resolver traffic goes
+    /// through the interleaved `non_capable` group.
+    #[allow(dead_code)]
+    pub incapable: ProviderGroup,
+    /// Merged last-resort group (unknown + incapable) preserving the
+    /// original relative order across both sub-tiers.
+    pub non_capable: ProviderGroup,
+}
+
+/// Partition entries into capable / unknown / incapable groups while
+/// preserving relative order within each group.
+#[cfg(test)]
+pub(crate) fn partition_image_capability(
+    config: &ModelWardenConfig,
+    providers: &[ProviderEntry],
+) -> ImageCapabilityPartition {
+    partition_image_capability_with_discovery(config, providers, &[])
+}
+
+fn partition_image_capability_with_discovery(
+    config: &ModelWardenConfig,
+    providers: &[ProviderEntry],
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+) -> ImageCapabilityPartition {
+    let mut capable = Vec::new();
+    let mut unknown = Vec::new();
+    let mut incapable = Vec::new();
+    let mut non_capable = Vec::new();
+    for entry in providers {
+        let tier = image_capability_tier_with_discovery(config, entry, snapshots);
+        let record = records_provider_health(tier);
+        match tier {
+            ImageCapabilityTier::Capable => capable.push((entry.clone(), true)),
+            ImageCapabilityTier::Unknown => {
+                unknown.push((entry.clone(), record));
+                non_capable.push((entry.clone(), record));
+            }
+            ImageCapabilityTier::Incapable => {
+                incapable.push((entry.clone(), record));
+                non_capable.push((entry.clone(), record));
+            }
+        }
+    }
+    ImageCapabilityPartition {
+        capable: ProviderGroup::from_pairs(capable),
+        unknown: ProviderGroup::from_pairs(unknown),
+        incapable: ProviderGroup::from_pairs(incapable),
+        non_capable: ProviderGroup::from_pairs(non_capable),
     }
 }
 
@@ -367,6 +487,36 @@ fn strip_latest_user_nested_tool_images(item: &mut Value, image_type: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared image-routing policy
+// ---------------------------------------------------------------------------
+
+/// Which provider group to try first in the image-routing decision.
+///
+/// Time-exclusion 503 handling reads the exclusion set from the route
+/// resolution directly (see [`time_excluded_covers_image_capable`]); the
+/// plan itself needs no copy of it.
+#[derive(Debug, Clone)]
+pub(crate) enum ImageRoutingPlan {
+    /// Current message has an image — try image-capable providers first,
+    /// then unknown-tier providers as last resort (D2b).  `image_error_for_non_capable`
+    /// is the error message to use when all image-capable providers fail and no
+    /// non-capable fallback is allowed.
+    CurrentImage {
+        image_capable: ProviderGroup,
+        unknown_capable: ProviderGroup,
+    },
+    /// Historical images with `drop_historical_image_fallback` enabled —
+    /// try image-capable first, then strip and try the rest (unknown +
+    /// incapable, in original relative order) on failure.
+    HistoricalFallback {
+        image_capable: ProviderGroup,
+        non_image_capable: ProviderGroup,
+    },
+    /// No image constraints — route to all providers in priority order.
+    All { providers: ProviderGroup },
+}
+
 /// Resolve a model binding's image tier for the shared entry classifier.
 fn capability_tier_for_model(config: &ModelWardenConfig, name: &str) -> ImageCapabilityTier {
     let Some(model) = config.provider_models.get(name) else {
@@ -389,7 +539,7 @@ fn capability_tier_for_model(config: &ModelWardenConfig, name: &str) -> ImageCap
 fn binding_capability(
     config: &ModelWardenConfig,
     entry: &ProviderEntry,
-    discovery: Option<&RouteProviderDiscoverySnapshot>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
     declared: impl Fn(&mw_core::config::CapabilityDeclaration) -> Option<bool>,
     pointer: &str,
 ) -> Option<bool> {
@@ -401,7 +551,13 @@ fn binding_capability(
     {
         return Some(value);
     }
-    known_discovery(entry, discovery)
+    snapshots
+        .iter()
+        .find(|snapshot| {
+            snapshot.provider_ref == entry.name
+                && snapshot.priority == entry.priority
+                && snapshot.observation_status == mw_core::types::DiscoveryObservationStatus::Known
+        })
         .and_then(|snapshot| snapshot.capabilities.as_ref())
         .and_then(|capabilities| capabilities.pointer(pointer))
         .and_then(Value::as_bool)
@@ -410,7 +566,7 @@ fn binding_capability(
 fn capability_support(
     config: &ModelWardenConfig,
     entry: &ProviderEntry,
-    discovery: Option<&RouteProviderDiscoverySnapshot>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
     capability: crate::failover_log::RequestCapability,
 ) -> Option<bool> {
     use crate::failover_log::RequestCapability;
@@ -418,14 +574,14 @@ fn capability_support(
         RequestCapability::Tools => binding_capability(
             config,
             entry,
-            discovery,
+            snapshots,
             |declared| declared.toolcall,
             "/toolcall",
         ),
         RequestCapability::Documents => binding_capability(
             config,
             entry,
-            discovery,
+            snapshots,
             |declared| declared.input.as_ref().map(|input| input.pdf),
             "/input/pdf",
         ),
@@ -458,55 +614,109 @@ impl BindingParameterSupport {
 pub(crate) fn binding_parameter_support(
     config: &ModelWardenConfig,
     entry: &ProviderEntry,
-    discovery: Option<&RouteProviderDiscoverySnapshot>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
 ) -> BindingParameterSupport {
     BindingParameterSupport {
         temperature: binding_capability(
             config,
             entry,
-            discovery,
+            snapshots,
             |declared| declared.temperature,
             "/temperature",
         ),
         parallel_tool_calls: binding_capability(
             config,
             entry,
-            discovery,
+            snapshots,
             |declared| declared.parallel_tool_calls,
             "/parallel_tool_calls",
         ),
         verbosity: binding_capability(
             config,
             entry,
-            discovery,
+            snapshots,
             |declared| declared.verbosity,
             "/verbosity",
         ),
     }
 }
 
-/// Advisory only: unsupported ordinary capabilities never remove the sole binding.
-pub(crate) struct CapabilityWarning {
-    pub required: Vec<RequestCapability>,
+/// Per-binding parameter support keyed by the binding identity the resolved
+/// entry carries. Built once per forwarding stage; forward time reads it by
+/// `(name, priority)`.
+pub(crate) fn parameter_support_map<'a>(
+    config: &ModelWardenConfig,
+    entries: impl IntoIterator<Item = &'a ProviderEntry>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+) -> HashMap<(String, u32), BindingParameterSupport> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            (
+                (entry.name.clone(), entry.priority),
+                binding_parameter_support(config, entry, snapshots),
+            )
+        })
+        .collect()
 }
 
-pub(crate) fn capability_warning(
+/// The result of request-time capability filtering.
+pub(crate) struct CapabilityFilterOutcome {
+    /// Bindings to route to. The full input list when `fallback` is non-empty.
+    pub providers: Vec<ProviderEntry>,
+    /// Explicitly incapable bindings, with the reason, when at least one
+    /// capable/unknown binding remains. Empty on fallback (those bindings are
+    /// attempted, so skip rows would contradict their attempt rows).
+    pub excluded: Vec<(ProviderEntry, crate::failover_log::SkipReason)>,
+    /// Needed capabilities that every binding explicitly lacks. Non-empty
+    /// means today's behaviour was kept: try every binding.
+    pub fallback: Vec<crate::failover_log::RequestCapability>,
+}
+
+/// Skip bindings that explicitly report they cannot serve a capability this
+/// request needs. Unknown support stays usable; if every binding is excluded,
+/// fall back to the whole list rather than failing the request.
+pub(crate) fn filter_bindings_for_request(
     config: &ModelWardenConfig,
-    entry: Option<&ProviderEntry>,
-    discovery: Option<&RouteProviderDiscoverySnapshot>,
+    providers: Vec<ProviderEntry>,
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
     protocol: WireProtocol,
     body: Option<&Value>,
-) -> Option<CapabilityWarning> {
-    let required = request_required_capabilities(protocol, body);
-    if required.is_empty() {
-        return None;
+) -> CapabilityFilterOutcome {
+    use crate::failover_log::SkipReason;
+    let needed = request_required_capabilities(protocol, body);
+    if needed.is_empty() {
+        return CapabilityFilterOutcome {
+            providers,
+            excluded: Vec::new(),
+            fallback: Vec::new(),
+        };
     }
-    let unsupported = entry.is_none_or(|entry| {
-        required.iter().copied().any(|capability| {
-            capability_support(config, entry, discovery, capability) == Some(false)
-        })
-    });
-    unsupported.then_some(CapabilityWarning { required })
+    let mut survivors = Vec::with_capacity(providers.len());
+    let mut excluded = Vec::new();
+    for entry in &providers {
+        let missing = needed.iter().copied().find(|capability| {
+            capability_support(config, entry, snapshots, *capability) == Some(false)
+        });
+        match missing {
+            Some(capability) => {
+                excluded.push((entry.clone(), SkipReason::CapabilityMissing { capability }))
+            }
+            None => survivors.push(entry.clone()),
+        }
+    }
+    if survivors.is_empty() {
+        return CapabilityFilterOutcome {
+            providers,
+            excluded: Vec::new(),
+            fallback: needed,
+        };
+    }
+    CapabilityFilterOutcome {
+        providers: survivors,
+        excluded,
+        fallback: Vec::new(),
+    }
 }
 
 /// The strict structured-output guarantee a client request asks for, read from
@@ -599,8 +809,8 @@ pub(crate) enum StrictBindingSupport {
 /// a request that actually carries `strict: true`, so the pair is admitted
 /// exactly when the bridged body carries `strict: true`.
 ///
-/// A Messages-wire binding is never `Enforced`, whatever its host: the Messages
-/// map refuses `strict: true` rather than pretending to keep it.
+/// A Messages-wire binding is never `Enforced`, whatever its host: the
+/// Messages map refuses `strict: true` (B2) rather than pretending to keep it.
 pub(crate) fn strict_binding_support(
     entry: &ProviderEntry,
     client_protocol: WireProtocol,
@@ -622,29 +832,163 @@ pub(crate) fn strict_binding_support(
     StrictBindingSupport::Unknown
 }
 
-/// A required strict guarantee fails closed; other forms keep downstream handling.
-pub(crate) fn check_strict_binding(
+/// The result of request-time strict structured-output filtering.
+pub(crate) struct StrictFilterOutcome {
+    /// Bindings the request may use. Empty when `unsatisfied` is set: a
+    /// guarantee request is never quietly downgraded to best effort.
+    pub providers: Vec<ProviderEntry>,
+    /// Excluded bindings, with the reason, recorded as skip rows.
+    pub excluded: Vec<(ProviderEntry, crate::failover_log::SkipReason)>,
+    /// Set when a strict guarantee was required and no binding remains: the
+    /// caller refuses the request before any upstream call.
+    pub unsatisfied: Option<StrictField>,
+}
+
+/// Skip bindings that cannot guarantee the strict structured output this
+/// request demands. Unlike [`filter_bindings_for_request`] this is fail-closed:
+/// when nothing remains the request is refused, never retried across bindings
+/// that would silently treat `strict: true` as best effort.
+pub(crate) fn filter_bindings_for_strict_output(
     client_protocol: WireProtocol,
-    entry: Option<&ProviderEntry>,
+    providers: Vec<ProviderEntry>,
     body: Option<&Value>,
-) -> Result<(), StrictField> {
+) -> StrictFilterOutcome {
+    use crate::failover_log::SkipReason;
+    let keep_all = |providers: Vec<ProviderEntry>| StrictFilterOutcome {
+        providers,
+        excluded: Vec::new(),
+        unsatisfied: None,
+    };
     let Some(body) = body else {
-        return Ok(());
+        return keep_all(providers);
     };
     let StrictStructuredOutput::Required { field } =
         strict_structured_output(client_protocol, body)
     else {
-        return Ok(());
+        return keep_all(providers);
     };
-    if entry.is_some_and(|entry| {
-        matches!(
-            strict_binding_support(entry, client_protocol),
-            StrictBindingSupport::PassThrough | StrictBindingSupport::Enforced
-        )
-    }) {
-        Ok(())
+    let mut survivors = Vec::with_capacity(providers.len());
+    let mut excluded = Vec::new();
+    for entry in &providers {
+        match strict_binding_support(entry, client_protocol) {
+            StrictBindingSupport::PassThrough | StrictBindingSupport::Enforced => {
+                survivors.push(entry.clone())
+            }
+            StrictBindingSupport::Unknown => excluded.push((
+                entry.clone(),
+                SkipReason::StrictResponseFormatUnproven { field },
+            )),
+        }
+    }
+    if survivors.is_empty() {
+        return StrictFilterOutcome {
+            providers: Vec::new(),
+            excluded,
+            unsatisfied: Some(field),
+        };
+    }
+    StrictFilterOutcome {
+        providers: survivors,
+        excluded,
+        unsatisfied: None,
+    }
+}
+
+/// Whether an actual excluded binding could satisfy the current-image plan.
+/// Inspect exact candidates so a same-name sibling is never added by identity.
+#[cfg(test)]
+pub(crate) fn time_excluded_covers_image_capable(
+    config: &ModelWardenConfig,
+    time_excluded_entries: &[ProviderEntry],
+) -> bool {
+    time_excluded_covers_image_capable_with_discovery(config, time_excluded_entries, &[])
+}
+
+pub(crate) fn time_excluded_covers_image_capable_with_discovery(
+    config: &ModelWardenConfig,
+    time_excluded_entries: &[ProviderEntry],
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+) -> bool {
+    time_excluded_entries
+        .iter()
+        .any(|entry| entry_can_serve_current_image_with_discovery(config, entry, snapshots))
+}
+
+/// Decide the image-routing plan given the request body and provider set.
+///
+/// This function encapsulates the protocol-independent decision/policy
+/// layer.  It does **not** perform any body conversion or upstream
+/// forwarding — handlers remain responsible for those protocol-specific
+/// concerns.
+///
+/// Returns `None` when the current message has an image but no
+/// image-capable provider exists, signalling the handler to return a 400 —
+/// or a 503 when the exclusion was caused by time-window schedules (checked
+/// via [`time_excluded_covers_image_capable`] at the call site).
+#[cfg(test)]
+pub(crate) fn resolve_image_routing_plan(
+    config: &ModelWardenConfig,
+    providers: &[ProviderEntry],
+    protocol: WireProtocol,
+    body: Option<&Value>,
+) -> Option<ImageRoutingPlan> {
+    resolve_image_routing_plan_with_discovery(config, providers, &[], protocol, body)
+}
+
+pub(crate) fn resolve_image_routing_plan_with_discovery(
+    config: &ModelWardenConfig,
+    providers: &[ProviderEntry],
+    snapshots: &[mw_core::types::RouteProviderDiscoverySnapshot],
+    protocol: WireProtocol,
+    body: Option<&Value>,
+) -> Option<ImageRoutingPlan> {
+    let current_message_has_image =
+        body.is_some_and(|b| body_has_current_message_image(protocol, b));
+    let request_has_images = body.is_some_and(|b| request_has_images(protocol, b));
+
+    if current_message_has_image {
+        let partition = partition_image_capability_with_discovery(config, providers, snapshots);
+        if partition.capable.is_empty() && partition.unknown.is_empty() {
+            return None;
+        }
+        Some(ImageRoutingPlan::CurrentImage {
+            image_capable: partition.capable,
+            unknown_capable: partition.unknown,
+        })
+    } else if request_has_images && config.proxy.drop_historical_image_fallback {
+        let partition = partition_image_capability_with_discovery(config, providers, snapshots);
+        Some(ImageRoutingPlan::HistoricalFallback {
+            image_capable: partition.capable,
+            non_image_capable: partition.non_capable,
+        })
     } else {
-        Err(field)
+        Some(ImageRoutingPlan::All {
+            providers: ProviderGroup::all_records(providers.to_vec()),
+        })
+    }
+}
+
+/// Extract the primary provider list from a routing plan (the first group
+/// to try).  For `HistoricalFallback` this is `image_capable`; for the
+/// other variants it is the single embedded group.
+#[cfg(test)]
+pub(crate) fn plan_primary_group(plan: &ImageRoutingPlan) -> &[ProviderEntry] {
+    match plan {
+        ImageRoutingPlan::CurrentImage { image_capable, .. } => &image_capable.entries,
+        ImageRoutingPlan::HistoricalFallback { image_capable, .. } => &image_capable.entries,
+        ImageRoutingPlan::All { providers, .. } => &providers.entries,
+    }
+}
+
+/// Extract the fallback (non-capable) provider list from a routing plan,
+/// if the plan is `HistoricalFallback`.
+#[cfg(test)]
+pub(crate) fn plan_fallback_group(plan: &ImageRoutingPlan) -> Option<&[ProviderEntry]> {
+    match plan {
+        ImageRoutingPlan::HistoricalFallback {
+            non_image_capable, ..
+        } => Some(&non_image_capable.entries),
+        _ => None,
     }
 }
 
@@ -1254,44 +1598,12 @@ mod tests {
                     }),
                     context_window: None,
                     catalog_filled: false,
+                    default_parameters: None,
                 },
             );
         }
         config.proxy.drop_historical_image_fallback = drop_historical;
         config
-    }
-
-    fn prepare_image_fixture(
-        config: &ModelWardenConfig,
-        entry: ProviderEntry,
-        body: Value,
-    ) -> Result<
-        crate::image_routing::PreparedImageRequest,
-        crate::image_routing::ImagePreparationRefusal,
-    > {
-        let binding = crate::route::SingleBinding::for_test(
-            crate::route::MatchedRouteFacts {
-                identity: crate::route::RouteIdentity {
-                    requested_model: "test-model".into(),
-                    canonical: Some("test-model".into()),
-                    route_key: "test-model".into(),
-                },
-                credential_generation: std::sync::Arc::new(
-                    mw_core::provider_credentials::PreparedProviderCredentials::prepare_sync(
-                        config,
-                    )
-                    .unwrap(),
-                ),
-            },
-            entry,
-            None,
-        );
-        crate::image_routing::prepare_image_request(
-            config,
-            &binding,
-            WireProtocol::ChatCompletions,
-            body,
-        )
     }
 
     fn make_entries(count: usize) -> Vec<ProviderEntry> {
@@ -1313,6 +1625,7 @@ mod tests {
             priority: (i + 1) as u32,
             model: String::new(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: Some(format!("acct-{i}")),
             time_schedule: None,
             thinking_profile: None,
@@ -1321,6 +1634,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -1348,20 +1663,40 @@ mod tests {
     #[test]
     fn authenticated_discovery_fills_an_undeclared_image_capability() {
         use mw_core::types::DiscoveryObservationStatus;
+
         let config = make_config_tiers(&[None, None], false);
-        let first = make_entry(0);
-        let second = make_entry(1);
-        let capable = discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(true));
-        let incapable =
-            discovered_image_snapshot(1, DiscoveryObservationStatus::Known, Some(false));
+        let entries = make_entries(2);
+        let snapshots = vec![
+            discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(true)),
+            discovered_image_snapshot(1, DiscoveryObservationStatus::Known, Some(false)),
+        ];
+
         assert_eq!(
-            image_capability_tier(&config, &first, Some(&capable)),
+            image_capability_tier_with_discovery(&config, &entries[0], &snapshots),
             ImageCapabilityTier::Capable
         );
         assert_eq!(
-            image_capability_tier(&config, &second, Some(&incapable)),
+            image_capability_tier_with_discovery(&config, &entries[1], &snapshots),
             ImageCapabilityTier::Incapable
         );
+        let plan = resolve_image_routing_plan_with_discovery(
+            &config,
+            &entries,
+            &snapshots,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        )
+        .expect("a discovered image-capable binding should produce a plan");
+        let ImageRoutingPlan::CurrentImage {
+            image_capable,
+            unknown_capable,
+        } = plan
+        else {
+            panic!("current image should use the current-image plan");
+        };
+        assert_eq!(image_capable.entries.len(), 1);
+        assert_eq!(image_capable.entries[0].name, "provider-0");
+        assert!(unknown_capable.entries.is_empty());
     }
 
     #[test]
@@ -1380,7 +1715,7 @@ mod tests {
         let entry = make_entry(0);
 
         assert_eq!(
-            image_capability_tier(&config, &entry, None),
+            image_capability_tier_with_discovery(&config, &entry, &[]),
             ImageCapabilityTier::Unknown,
             "omitted input is unknown, not an explicit image=false"
         );
@@ -1388,7 +1723,7 @@ mod tests {
         let discovered_true =
             discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(true));
         assert_eq!(
-            image_capability_tier(&config, &entry, Some(&discovered_true)),
+            image_capability_tier_with_discovery(&config, &entry, &[discovered_true]),
             ImageCapabilityTier::Capable,
             "reasoning-only declaration must defer image support to discovery"
         );
@@ -1396,7 +1731,7 @@ mod tests {
         let discovered_false =
             discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(false));
         assert_eq!(
-            image_capability_tier(&config, &entry, Some(&discovered_false)),
+            image_capability_tier_with_discovery(&config, &entry, &[discovered_false]),
             ImageCapabilityTier::Incapable,
             "known discovery may establish that omitted input.image is unsupported"
         );
@@ -1408,18 +1743,18 @@ mod tests {
 
         let config = make_config(&[false, true], false);
         let entries = make_entries(2);
-        let snapshots = [
+        let snapshots = vec![
             discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(true)),
             discovered_image_snapshot(1, DiscoveryObservationStatus::Known, Some(false)),
         ];
 
         assert_eq!(
-            image_capability_tier(&config, &entries[0], Some(&snapshots[0])),
+            image_capability_tier_with_discovery(&config, &entries[0], &snapshots),
             ImageCapabilityTier::Incapable,
             "an explicit false declaration must not be upgraded"
         );
         assert_eq!(
-            image_capability_tier(&config, &entries[1], Some(&snapshots[1])),
+            image_capability_tier_with_discovery(&config, &entries[1], &snapshots),
             ImageCapabilityTier::Capable,
             "an explicit true declaration must not be downgraded"
         );
@@ -1439,7 +1774,7 @@ mod tests {
         ] {
             let snapshot = discovered_image_snapshot(0, status, Some(true));
             assert_eq!(
-                image_capability_tier(&config, &entry, Some(&snapshot)),
+                image_capability_tier_with_discovery(&config, &entry, &[snapshot]),
                 ImageCapabilityTier::Unknown
             );
         }
@@ -1447,21 +1782,10 @@ mod tests {
         let mut mismatched =
             discovered_image_snapshot(0, DiscoveryObservationStatus::Known, Some(true));
         mismatched.provider_ref = "another-provider".into();
-        if cfg!(debug_assertions) {
-            assert!(
-                std::panic::catch_unwind(|| image_capability_tier(
-                    &config,
-                    &entry,
-                    Some(&mismatched)
-                ))
-                .is_err()
-            );
-        } else {
-            assert_eq!(
-                image_capability_tier(&config, &entry, Some(&mismatched)),
-                ImageCapabilityTier::Unknown
-            );
-        }
+        assert_eq!(
+            image_capability_tier_with_discovery(&config, &entry, &[mismatched]),
+            ImageCapabilityTier::Unknown
+        );
     }
 
     fn entry_without_account_ref(i: usize) -> ProviderEntry {
@@ -1489,164 +1813,347 @@ mod tests {
     #[test]
     fn policy_current_image_routes_to_capable_only() {
         let config = make_config(&[true, false], false);
-        let body = current_image_body();
-        let capable = prepare_image_fixture(&config, make_entry(0), body.clone()).unwrap();
-        assert_eq!(capable.body, body);
-        assert!(capable.record_health);
-        assert_eq!(
-            capable.failure_family,
-            crate::image_routing::ImageFailureFamily::Current
-        );
-        assert!(matches!(
-            prepare_image_fixture(&config, make_entry(1), body),
-            Err(crate::image_routing::ImagePreparationRefusal::UnsupportedCurrentImage)
-        ));
+        let providers = make_entries(2);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        )
+        .expect("plan exists");
+        let group = plan_primary_group(&plan);
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].name, "provider-0");
     }
 
     #[test]
     fn policy_historical_toggle_true_tries_capable_then_noncapable() {
         let config = make_config(&[true, false], true);
-        let body = historical_image_body();
-        let capable = prepare_image_fixture(&config, make_entry(0), body.clone()).unwrap();
-        let incapable = prepare_image_fixture(&config, make_entry(1), body.clone()).unwrap();
-        assert_eq!(capable.body, body);
-        assert_eq!(
-            incapable.body,
-            strip_historical_images(WireProtocol::ChatCompletions, &body)
-        );
-        assert!(capable.record_health && incapable.record_health);
-        assert_eq!(
-            capable.failure_family,
-            crate::image_routing::ImageFailureFamily::Historical
-        );
-        assert_eq!(
-            incapable.failure_family,
-            crate::image_routing::ImageFailureFamily::Historical
-        );
+        let providers = make_entries(2);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&historical_image_body()),
+        )
+        .expect("plan exists");
+        let primary = plan_primary_group(&plan);
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].name, "provider-0");
+        let fallback = plan_fallback_group(&plan).expect("fallback exists");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "provider-1");
     }
 
     #[test]
     fn policy_historical_toggle_false_routes_to_all() {
-        let config = make_config_tiers(&[Some(true), None, Some(false)], false);
-        let body = historical_image_body();
-        for i in 0..3 {
-            let prepared = prepare_image_fixture(&config, make_entry(i), body.clone()).unwrap();
-            assert_eq!(prepared.body, body);
-            assert!(prepared.record_health);
-            assert_eq!(
-                prepared.failure_family,
-                crate::image_routing::ImageFailureFamily::Plain
-            );
-        }
+        let config = make_config(&[true, false], false);
+        let providers = make_entries(2);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&historical_image_body()),
+        )
+        .expect("plan exists");
+        let group = plan_primary_group(&plan);
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].name, "provider-0");
+        assert_eq!(group[1].name, "provider-1");
+        assert!(plan_fallback_group(&plan).is_none());
     }
 
     #[test]
     fn policy_text_only_no_images_routes_to_all() {
-        let config = make_config_tiers(&[Some(true), None, Some(false)], false);
-        let body = text_only_body();
-        for i in 0..3 {
-            let prepared = prepare_image_fixture(&config, make_entry(i), body.clone()).unwrap();
-            assert_eq!(prepared.body, body);
-            assert!(prepared.record_health);
-            assert_eq!(
-                prepared.failure_family,
-                crate::image_routing::ImageFailureFamily::Plain
-            );
-        }
+        let config = make_config(&[true, false], true);
+        let providers = make_entries(2);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&text_only_body()),
+        )
+        .expect("plan exists");
+        let group = plan_primary_group(&plan);
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].name, "provider-0");
+        assert_eq!(group[1].name, "provider-1");
     }
 
     #[test]
     fn policy_inline_provider_stays_noncapable_via_partition() {
-        let config = make_config(&[true], false);
+        let config = make_config(&[false], false);
+        let providers = make_entries(1);
+        let partition = partition_image_capability(&config, &providers);
+        assert!(partition.capable.is_empty());
+        assert_eq!(partition.incapable.entries.len(), 1);
         assert_eq!(
-            image_capability_tier(&config, &entry_without_account_ref(0), None),
-            ImageCapabilityTier::Incapable
+            partition.incapable.record_health,
+            vec![true],
+            "incapable entries keep cooling normally"
         );
     }
 
     #[test]
     fn partition_unknown_tier_unknown_class_is_last_resort_group() {
-        let config = make_config_tiers(&[None], false);
+        // account_ref present but no CapabilityDeclaration at all.
+        let config = make_config_tiers(&[None], true);
+        let providers = make_entries(1);
+        let partition = partition_image_capability(&config, &providers);
+        assert!(partition.capable.is_empty());
+        assert!(partition.incapable.is_empty());
+        assert_eq!(partition.unknown.entries.len(), 1);
         assert_eq!(
-            image_capability_tier(&config, &make_entry(0), None),
-            ImageCapabilityTier::Unknown
+            partition.unknown.record_health,
+            vec![false],
+            "unknown-tier entries must not record provider-health cooldowns"
         );
     }
 
     #[test]
     fn partition_unknown_tier_declared_false_goes_to_incapable() {
-        let config = make_config(&[false], false);
-        assert_eq!(
-            image_capability_tier(&config, &make_entry(0), None),
-            ImageCapabilityTier::Incapable
-        );
+        let config = make_config_tiers(&[Some(false)], true);
+        let providers = make_entries(1);
+        let partition = partition_image_capability(&config, &providers);
+        assert!(partition.capable.is_empty());
+        assert!(partition.unknown.is_empty());
+        assert_eq!(partition.incapable.entries.len(), 1);
+        assert_eq!(partition.incapable.record_health, vec![true]);
     }
 
     #[test]
     fn partition_unknown_tier_account_ref_none_with_declared_caps_is_incapable() {
-        let config = make_config(&[true], false);
+        // Capabilities ARE declared for provider-0, but the entry has no
+        // account_ref binding — unreachable model binding → incapable.
+        let config = make_config_tiers(&[Some(true)], true);
+        let providers = vec![entry_without_account_ref(0)];
+        let partition = partition_image_capability(&config, &providers);
+        assert!(partition.capable.is_empty());
+        assert!(partition.unknown.is_empty());
+        assert_eq!(partition.incapable.entries.len(), 1);
+        assert_eq!(partition.incapable.record_health, vec![true]);
+    }
+
+    #[test]
+    fn partition_unknown_group_preserves_relative_ordering() {
+        // Mixed tiers with reversed priorities; both unknown-tier entries
+        // must appear in post-evaluation order within the unknown group.
+        let config = make_config_tiers(&[None, Some(false), Some(true), None], true);
+        let mut providers = make_entries(4);
+        providers[0].priority = 40;
+        providers[3].priority = 10;
+
+        let partition = partition_image_capability(&config, &providers);
         assert_eq!(
-            image_capability_tier(&config, &entry_without_account_ref(0), None),
-            ImageCapabilityTier::Incapable
+            partition
+                .unknown
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["provider-0", "provider-3"],
+            "unknown group preserves post-evaluation order"
+        );
+        assert_eq!(partition.unknown.record_health, vec![false, false]);
+
+        // Fallback absorption keeps interleaved order across unknown+incapable.
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&historical_image_body()),
+        )
+        .expect("plan exists");
+        let fallback = plan_fallback_group(&plan).expect("fallback exists");
+        assert_eq!(
+            fallback.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["provider-0", "provider-1", "provider-3"]
         );
     }
 
     #[test]
     fn policy_current_image_unknown_last_resort() {
-        let config = make_config_tiers(&[None], true);
-        let body = current_image_body();
-        let prepared = prepare_image_fixture(&config, make_entry(0), body.clone()).unwrap();
-        assert_eq!(prepared.body, body);
-        assert!(!prepared.record_health);
-        assert_eq!(
-            prepared.failure_family,
-            crate::image_routing::ImageFailureFamily::UnknownCurrent
-        );
+        // Only an unknown-tier provider is available — current-image
+        // requests still produce a plan (unknown tried as last resort).
+        let config = make_config_tiers(&[None], false);
+        let providers = make_entries(1);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        )
+        .expect("plan must exist when unknown tier is non-empty");
+        match &plan {
+            ImageRoutingPlan::CurrentImage {
+                image_capable,
+                unknown_capable,
+            } => {
+                assert!(image_capable.is_empty());
+                assert_eq!(unknown_capable.entries.len(), 1);
+                assert_eq!(unknown_capable.record_health, vec![false]);
+            }
+            other => panic!("expected CurrentImage plan, got {other:?}"),
+        }
+
+        // With a capable provider present it stays in the primary group
+        // and the unknown one trails separately.
+        let config = make_config_tiers(&[Some(true), None], false);
+        let providers = make_entries(2);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        )
+        .expect("plan exists");
+        let ImageRoutingPlan::CurrentImage {
+            image_capable,
+            unknown_capable,
+        } = &plan
+        else {
+            panic!("expected CurrentImage plan, got {plan:?}")
+        };
+        assert_eq!(image_capable.entries.len(), 1);
+        assert_eq!(image_capable.record_health, vec![true]);
+        assert_eq!(unknown_capable.entries.len(), 1);
+        assert_eq!(unknown_capable.record_health, vec![false]);
     }
 
     #[test]
     fn policy_current_image_no_capable_returns_none() {
+        // Declared-false only: capable AND unknown groups are empty.
         let config = make_config(&[false], false);
-        assert!(matches!(
-            prepare_image_fixture(&config, make_entry(0), current_image_body()),
-            Err(crate::image_routing::ImagePreparationRefusal::UnsupportedCurrentImage)
-        ));
+        let providers = make_entries(1);
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        );
+        assert!(
+            plan.is_none(),
+            "no capable or unknown provider with current image must return None"
+        );
+    }
+
+    #[test]
+    fn pin_ordering_from_time_evaluation_survives_partition() {
+        // Simulates post-evaluation order: provider-0 arrives FIRST despite
+        // a higher priority number (as a time-window pin would place it).
+        // partition_image_capable must preserve relative order within each
+        // group so failover follows the time-evaluator's pin-first ordering,
+        // not raw priority.
+        let config = make_config(&[true, true], true);
+        let mut providers = make_entries(2);
+        providers[0].priority = 5;
+        assert!(providers[0].priority > providers[1].priority);
+
+        // CurrentImage path: pinned stays ahead of normal.
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&current_image_body()),
+        )
+        .expect("plan exists");
+        let group = plan_primary_group(&plan);
+        assert_eq!(group.len(), 2);
+        assert_eq!(
+            group[0].name, "provider-0",
+            "pin-first order must survive re-partition"
+        );
+        assert_eq!(group[0].priority, 5);
+        assert_eq!(group[1].name, "provider-1");
+
+        // HistoricalFallback path: both groups preserve post-eval order.
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&historical_image_body()),
+        )
+        .expect("plan exists");
+        let primary = plan_primary_group(&plan);
+        assert_eq!(primary[0].name, "provider-0");
+        assert_eq!(primary[1].name, "provider-1");
+
+        // All path: same preservation.
+        let plan = resolve_image_routing_plan(
+            &config,
+            &providers,
+            WireProtocol::ChatCompletions,
+            Some(&text_only_body()),
+        )
+        .expect("plan exists");
+        let all = plan_primary_group(&plan);
+        assert_eq!(all[0].name, "provider-0");
+        assert_eq!(all[1].name, "provider-1");
+    }
+
+    fn excluded(name: &str, account_ref: Option<&str>) -> ProviderEntry {
+        let mut entry = make_entry(0);
+        entry.name = name.to_string();
+        entry.account_ref = account_ref.map(str::to_string);
+        entry
     }
 
     #[test]
     fn time_exclusion_image_intersection_matches_capable_excluded_entries() {
+        // provider-0 declared image-capable, provider-1 text-only.
         let config = make_config(&[true, false], false);
-        assert_eq!(
-            image_capability_tier(&config, &make_entry(0), None),
-            ImageCapabilityTier::Capable
-        );
-        assert_eq!(
-            image_capability_tier(&config, &make_entry(1), None),
-            ImageCapabilityTier::Incapable
+
+        let capable_only = Vec::from([excluded("provider-0", Some("acct-0"))]);
+        assert!(time_excluded_covers_image_capable(&config, &capable_only));
+
+        let text_only = Vec::from([excluded("provider-1", Some("acct-1"))]);
+        assert!(!time_excluded_covers_image_capable(&config, &text_only));
+
+        let mixed = Vec::from([
+            excluded("provider-1", Some("acct-1")),
+            excluded("provider-0", Some("acct-0")),
+        ]);
+        assert!(time_excluded_covers_image_capable(&config, &mixed));
+
+        assert!(
+            !time_excluded_covers_image_capable(&config, &[]),
+            "empty exclusion set must never block image requests"
         );
     }
 
     #[test]
     fn time_exclusion_image_intersection_requires_account_ref_and_declaration() {
         let config = make_config(&[true], false);
-        assert_eq!(
-            image_capability_tier(&config, &entry_without_account_ref(0), None),
-            ImageCapabilityTier::Incapable
-        );
-        assert_eq!(
-            image_capability_tier(&config, &make_entry(99), None),
-            ImageCapabilityTier::Incapable
-        );
+
+        // No account_ref: partition rule ignores such entries entirely.
+        let no_account = Vec::from([excluded("provider-0", None)]);
+        assert!(!time_excluded_covers_image_capable(&config, &no_account));
+
+        // Unknown name (no model binding at all): never matches any tier.
+        let unknown_name = Vec::from([excluded("ghost-provider", Some("acct-x"))]);
+        assert!(!time_excluded_covers_image_capable(&config, &unknown_name));
     }
 
     #[test]
     fn time_exclusion_unknown_tier_model_counts_as_covering() {
+        // provider-0 has an account_ref but NO CapabilityDeclaration →
+        // unknown tier. Excluding it empties capable∪unknown just like a
+        // declared-capable exclusion, so it must count as covering.
         let config = make_config_tiers(&[None], false);
-        assert_eq!(
-            image_capability_tier(&config, &make_entry(0), None),
-            ImageCapabilityTier::Unknown
-        );
-        assert!(prepare_image_fixture(&config, make_entry(0), current_image_body()).is_ok());
+        let unknown_tier = Vec::from([excluded("provider-0", Some("acct-0"))]);
+        assert!(time_excluded_covers_image_capable(&config, &unknown_tier));
+
+        // Declared-false models still do not cover.
+        let incapable_config = make_config(&[false], false);
+        let declared_false = Vec::from([excluded("provider-0", Some("acct-0"))]);
+        assert!(!time_excluded_covers_image_capable(
+            &incapable_config,
+            &declared_false
+        ));
+
+        // Unknown tier WITHOUT account_ref is still non-covering.
+        let no_binding = Vec::from([excluded("ghost-provider", None)]);
+        assert!(!time_excluded_covers_image_capable(&config, &no_binding));
     }
 
     // ----- D4: tool-result-nested image detection/stripping (Messages) -----
@@ -1901,7 +2408,7 @@ mod tests {
                 .temperature,
             Some(false)
         );
-        let support = binding_parameter_support(&config, &entry("declared"), None);
+        let support = binding_parameter_support(&config, &entry("declared"), &[]);
         assert_eq!(support.temperature, Some(false));
         assert_eq!(support.parallel_tool_calls, Some(true));
         assert_eq!(support.verbosity, None);
@@ -1924,7 +2431,7 @@ mod tests {
             priority: 1,
             ..entry("discovered")
         };
-        let support = binding_parameter_support(&config, &discovered, Some(&snapshots[0]));
+        let support = binding_parameter_support(&config, &discovered, &snapshots);
         assert_eq!(support.temperature, Some(false));
         assert_eq!(support.parallel_tool_calls, Some(false));
         assert_eq!(support.verbosity, Some(true));
@@ -1933,84 +2440,84 @@ mod tests {
         let mut unknown = snapshots.clone();
         unknown[0].observation_status = mw_core::types::DiscoveryObservationStatus::Failed;
         assert_eq!(
-            binding_parameter_support(&config, &discovered, Some(&unknown[0])),
+            binding_parameter_support(&config, &discovered, &unknown),
             BindingParameterSupport::default()
         );
     }
 
     #[test]
     fn tools_request_skips_only_explicit_false_and_keeps_unknown() {
+        use crate::failover_log::{RequestCapability, SkipReason};
         let config = config_with(&[
             ("false", toolcall(Some(false))),
             ("unknown", toolcall(None)),
             ("true", toolcall(Some(true))),
         ]);
-        let body = json!({"tools":[{"type":"function","function":{"name":"x"}}]});
-        let warning = capability_warning(
+        let providers = vec![entry("false"), entry("unknown"), entry("true")];
+        let body = json!({"tools": [{"type": "function", "function": {"name": "x"}}]});
+
+        let outcome = filter_bindings_for_request(
             &config,
-            Some(&entry("false")),
-            None,
+            providers.clone(),
+            &[],
             WireProtocol::ChatCompletions,
             Some(&body),
-        )
-        .unwrap();
-        assert_eq!(warning.required, vec![RequestCapability::Tools]);
-        for name in ["unknown", "true"] {
-            assert!(
-                capability_warning(
-                    &config,
-                    Some(&entry(name)),
-                    None,
-                    WireProtocol::ChatCompletions,
-                    Some(&body)
-                )
-                .is_none()
-            );
-        }
-        assert!(
-            capability_warning(
-                &config,
-                Some(&entry("false")),
-                None,
-                WireProtocol::ChatCompletions,
-                Some(&json!({"messages":[{"role":"user","content":"hi"}]}))
-            )
-            .is_none()
         );
+        assert_eq!(
+            outcome
+                .providers
+                .iter()
+                .map(|provider| provider.name.as_str())
+                .collect::<Vec<_>>(),
+            ["unknown", "true"]
+        );
+        assert_eq!(outcome.excluded.len(), 1);
+        assert_eq!(outcome.excluded[0].0.name, "false");
+        assert_eq!(
+            outcome.excluded[0].1,
+            SkipReason::CapabilityMissing {
+                capability: RequestCapability::Tools
+            }
+        );
+        assert!(outcome.fallback.is_empty());
+
+        // A request without tool definitions keeps every binding.
+        let no_tools = filter_bindings_for_request(
+            &config,
+            providers,
+            &[],
+            WireProtocol::ChatCompletions,
+            Some(&json!({"messages": [{"role": "user", "content": "hi"}]})),
+        );
+        assert_eq!(no_tools.providers.len(), 3);
+        assert!(no_tools.excluded.is_empty());
     }
 
     #[test]
     fn all_incapable_tools_request_falls_back_to_trying_every_binding() {
-        let config = config_with(&[("one", toolcall(Some(false)))]);
-        let body = json!({"tools":[{"type":"function","function":{"name":"x"}}],"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAA"}}]}]});
-        let needed = request_required_capabilities(WireProtocol::Messages, Some(&body));
-        assert_eq!(
-            needed,
-            vec![RequestCapability::Tools, RequestCapability::Documents]
+        use crate::failover_log::RequestCapability;
+        let config = config_with(&[
+            ("one", toolcall(Some(false))),
+            ("two", toolcall(Some(false))),
+        ]);
+        let outcome = filter_bindings_for_request(
+            &config,
+            vec![entry("one"), entry("two")],
+            &[],
+            WireProtocol::ChatCompletions,
+            Some(&json!({"tools": [{"type": "function", "function": {"name": "x"}}]})),
         );
-        assert_eq!(
-            capability_warning(
-                &config,
-                Some(&entry("one")),
-                None,
-                WireProtocol::Messages,
-                Some(&body)
-            )
-            .unwrap()
-            .required,
-            needed
+        assert_eq!(outcome.providers.len(), 2);
+        assert!(
+            outcome.excluded.is_empty(),
+            "attempted bindings get no skip rows"
         );
-        assert_eq!(
-            capability_warning(&config, None, None, WireProtocol::Messages, Some(&body))
-                .unwrap()
-                .required,
-            needed
-        );
+        assert_eq!(outcome.fallback, vec![RequestCapability::Tools]);
     }
 
     #[test]
     fn document_request_skips_an_explicitly_pdf_incapable_binding() {
-        use crate::failover_log::RequestCapability;
+        use crate::failover_log::{RequestCapability, SkipReason};
         let config = config_with(&[
             (
                 "no-pdf",
@@ -2041,35 +2548,28 @@ mod tests {
                 "source": {"type": "base64", "media_type": "application/pdf", "data": "AAA"}
             }]}]
         });
-        assert_eq!(
-            capability_warning(
-                &config,
-                Some(&entry("no-pdf")),
-                None,
-                WireProtocol::Messages,
-                Some(&body)
-            )
-            .unwrap()
-            .required,
-            vec![RequestCapability::Documents]
+        let outcome = filter_bindings_for_request(
+            &config,
+            vec![entry("no-pdf"), entry("pdf")],
+            &[],
+            WireProtocol::Messages,
+            Some(&body),
         );
-        assert!(
-            capability_warning(
-                &config,
-                Some(&entry("pdf")),
-                None,
-                WireProtocol::Messages,
-                Some(&body)
-            )
-            .is_none()
+        assert_eq!(outcome.providers.len(), 1);
+        assert_eq!(outcome.providers[0].name, "pdf");
+        assert_eq!(
+            outcome.excluded[0].1,
+            SkipReason::CapabilityMissing {
+                capability: RequestCapability::Documents
+            }
         );
     }
 
     #[test]
     fn known_discovery_snapshot_can_supply_an_explicit_false() {
         let config = ModelWardenConfig::default_valid();
-        let providers = [entry("snapshotted"), entry("unknown-status")];
-        let snapshots = [
+        let providers = vec![entry("snapshotted"), entry("unknown-status")];
+        let snapshots = vec![
             mw_core::types::RouteProviderDiscoverySnapshot {
                 route_key: "route".into(),
                 binding_index: 0,
@@ -2090,26 +2590,16 @@ mod tests {
             },
         ];
         let body = json!({"tools": [{"type": "function", "function": {"name": "x"}}]});
-        assert!(
-            capability_warning(
-                &config,
-                Some(&providers[0]),
-                Some(&snapshots[0]),
-                WireProtocol::ChatCompletions,
-                Some(&body)
-            )
-            .is_some()
+        let outcome = filter_bindings_for_request(
+            &config,
+            providers,
+            &snapshots,
+            WireProtocol::ChatCompletions,
+            Some(&body),
         );
-        assert!(
-            capability_warning(
-                &config,
-                Some(&providers[1]),
-                Some(&snapshots[1]),
-                WireProtocol::ChatCompletions,
-                Some(&body)
-            )
-            .is_none()
-        );
+        assert_eq!(outcome.providers.len(), 1);
+        assert_eq!(outcome.providers[0].name, "unknown-status");
+        assert_eq!(outcome.excluded[0].0.name, "snapshotted");
     }
 
     #[test]
@@ -2478,7 +2968,14 @@ mod tests {
                 "verbosity": "low"
             }
         });
-        assert!(check_strict_binding(WireProtocol::Responses, Some(&binding), Some(&body)).is_ok());
+        let outcome = filter_bindings_for_strict_output(
+            WireProtocol::Responses,
+            vec![binding.clone()],
+            Some(&body),
+        );
+        assert!(outcome.unsatisfied.is_none());
+        assert_eq!(outcome.providers.len(), 1, "the enforced binding is kept");
+        assert!(outcome.excluded.is_empty());
 
         let bridged = crate::protocol_bridge::convert_request(
             WireProtocol::Responses,
@@ -2562,8 +3059,9 @@ mod tests {
 
     #[test]
     fn strict_filter_fails_closed_and_keeps_best_effort_untouched() {
+        use crate::failover_log::{SkipReason, StrictField};
         use mw_core::types::ProviderFormat;
-        for binding in [
+        let unknown = vec![
             bound_entry(
                 "deepseek",
                 ProviderFormat::OpenAI,
@@ -2574,45 +3072,50 @@ mod tests {
                 ProviderFormat::Anthropic,
                 "https://api.anthropic.com",
             ),
-        ] {
-            assert_eq!(
-                check_strict_binding(
-                    WireProtocol::Responses,
-                    Some(&binding),
-                    Some(&responses_strict(json!(true)))
-                ),
-                Err(StrictField::ResponsesTextFormat)
-            );
-            for body in [
-                responses_strict(json!(false)),
-                responses_strict(json!(null)),
-                responses_strict(json!("invalid")),
-                json!({"input":"hi"}),
-            ] {
-                assert!(
-                    check_strict_binding(WireProtocol::Responses, Some(&binding), Some(&body))
-                        .is_ok()
-                );
-            }
-        }
-        assert_eq!(
-            check_strict_binding(
-                WireProtocol::Responses,
-                None,
-                Some(&responses_strict(json!(true)))
-            ),
-            Err(StrictField::ResponsesTextFormat)
+        ];
+        let outcome = filter_bindings_for_strict_output(
+            WireProtocol::Responses,
+            unknown.clone(),
+            Some(&responses_strict(json!(true))),
         );
+        assert!(
+            outcome.providers.is_empty(),
+            "a strict request is never sent to a binding that cannot guarantee it"
+        );
+        assert_eq!(outcome.unsatisfied, Some(StrictField::ResponsesTextFormat));
+        assert_eq!(outcome.excluded.len(), 2);
+        assert!(outcome.excluded.iter().all(|(_, reason)| matches!(
+            reason,
+            SkipReason::StrictResponseFormatUnproven {
+                field: StrictField::ResponsesTextFormat
+            }
+        )));
+
+        // Best effort (false, null, absent, non-structured) is unchanged.
+        for body in [
+            responses_strict(json!(false)),
+            responses_strict(json!(null)),
+            json!({"input": "hi"}),
+        ] {
+            let outcome = filter_bindings_for_strict_output(
+                WireProtocol::Responses,
+                unknown.clone(),
+                Some(&body),
+            );
+            assert_eq!(outcome.providers.len(), 2, "{body}");
+            assert!(outcome.excluded.is_empty());
+            assert_eq!(outcome.unsatisfied, None);
+        }
     }
 
     #[test]
     fn strict_filter_skips_the_unknown_binding_and_keeps_the_guaranteeing_one() {
         use mw_core::types::ProviderFormat;
-        for (protocol, unknown, guaranteed, body, field) in [
-            (
-                WireProtocol::Responses,
+        let outcome = filter_bindings_for_strict_output(
+            WireProtocol::Responses,
+            vec![
                 bound_entry(
-                    "unknown",
+                    "deepseek",
                     ProviderFormat::OpenAI,
                     "https://api.deepseek.com/v1",
                 ),
@@ -2621,11 +3124,23 @@ mod tests {
                     ProviderFormat::OpenAIResponses,
                     "https://api.openai.com/v1",
                 ),
-                responses_strict(json!(true)),
-                StrictField::ResponsesTextFormat,
-            ),
-            (
-                WireProtocol::ChatCompletions,
+            ],
+            Some(&responses_strict(json!(true))),
+        );
+        assert!(outcome.unsatisfied.is_none());
+        assert_eq!(outcome.providers.len(), 1);
+        assert_eq!(outcome.providers[0].name, "native");
+        assert_eq!(outcome.excluded.len(), 1);
+        assert_eq!(outcome.excluded[0].0.name, "deepseek");
+        assert_eq!(
+            outcome.excluded[0].1.detail(),
+            "skipped: binding does not prove a strict JSON schema for text.format.strict"
+        );
+
+        // The Chat spelling partitions the same way.
+        let outcome = filter_bindings_for_strict_output(
+            WireProtocol::ChatCompletions,
+            vec![
                 bound_entry(
                     "unknown",
                     ProviderFormat::OpenAI,
@@ -2636,22 +3151,11 @@ mod tests {
                     ProviderFormat::OpenAI,
                     "https://api.openai.com/v1",
                 ),
-                chat_strict(json!(true)),
-                StrictField::ChatResponseFormat,
-            ),
-        ] {
-            assert_eq!(
-                check_strict_binding(protocol, Some(&unknown), Some(&body)),
-                Err(field)
-            );
-            assert!(check_strict_binding(protocol, Some(&guaranteed), Some(&body)).is_ok());
-        }
-        assert_eq!(
-            crate::failover_log::SkipReason::StrictResponseFormatUnproven {
-                field: StrictField::ResponsesTextFormat
-            }
-            .detail(),
-            "skipped: binding does not prove a strict JSON schema for text.format.strict"
+            ],
+            Some(&chat_strict(json!(true))),
         );
+        assert_eq!(outcome.providers.len(), 1);
+        assert_eq!(outcome.providers[0].name, "openai");
+        assert_eq!(outcome.excluded[0].0.name, "unknown");
     }
 }

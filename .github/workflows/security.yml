@@ -1,0 +1,328 @@
+name: Security CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec-audit:
+    name: RustSec Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo-audit on modelwarden/Cargo.lock
+        run: cargo audit --file modelwarden/Cargo.lock
+
+  cargo-deny:
+    name: Dependency Policy & Licenses (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Enforce advisories, bans, and sources
+        run: cargo deny --manifest-path modelwarden/Cargo.toml --config deny.toml check advisories bans sources
+
+      - name: Enforce third-party dependency licenses
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              [
+                  "cargo",
+                  "deny",
+                  "--manifest-path",
+                  "modelwarden/Cargo.toml",
+                  "--config",
+                  "deny.toml",
+                  "--format",
+                  "json",
+                  "check",
+                  "licenses",
+              ],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode == 0:
+              print("cargo-deny license check passed with zero errors.")
+              sys.exit(0)
+
+          workspace_crates = {"mw-core", "mw-proxy", "mw-wrapper"}
+          exact_crate_re = re.compile(r"(?:^|[^A-Za-z0-9_-])(mw-core|mw-proxy|mw-wrapper)(?:$|[^A-Za-z0-9_-])")
+          expected_workspace_errors = 0
+          unexpected = []
+          unparsed_lines = []
+
+          def is_expected_workspace_unlicensed(fields: dict) -> bool:
+              if fields.get("code") != "unlicensed":
+                  return False
+              blob = json.dumps(fields)
+              if "registry+" in blob or "git+" in blob:
+                  return False
+              graphs = fields.get("graphs")
+              if isinstance(graphs, list) and len(graphs) > 0 and isinstance(graphs[0], dict):
+                  root = graphs[0]
+                  node = root.get("Krate") if isinstance(root.get("Krate"), dict) else root
+                  return isinstance(node, dict) and node.get("name") in workspace_crates and not node.get("source")
+              labels = fields.get("labels")
+              if isinstance(labels, list) and len(labels) == 1 and isinstance(labels[0], dict):
+                  span_file = str((labels[0].get("span") or {}).get("file", ""))
+                  if span_file.endswith("Cargo.lock"):
+                      return False
+              message = str(fields.get("message", ""))
+              match = exact_crate_re.search(message)
+              return bool(match and match.group(1) in workspace_crates)
+
+          for stream in (proc.stderr, proc.stdout):
+              for raw_line in stream.splitlines():
+                  line = raw_line.strip()
+                  if not line:
+                      continue
+                  try:
+                      event = json.loads(line)
+                  except json.JSONDecodeError:
+                      unparsed_lines.append(line)
+                      continue
+                  if not isinstance(event, dict):
+                      unexpected.append({"non_object": line})
+                      continue
+                  event_type = event.get("type")
+                  if event_type != "diagnostic":
+                      if event.get("severity") == "error" or event.get("level") == "error":
+                          unexpected.append(event)
+                      continue
+                  fields = event.get("fields")
+                  if not isinstance(fields, dict):
+                      unexpected.append(event)
+                      continue
+                  if fields.get("severity") != "error":
+                      continue
+                  if is_expected_workspace_unlicensed(fields):
+                      expected_workspace_errors += 1
+                  else:
+                      unexpected.append(fields)
+
+          if unexpected or expected_workspace_errors == 0:
+              print(f"cargo-deny failed (exit={proc.returncode}, expected_workspace_errors={expected_workspace_errors})", file=sys.stderr)
+              for err in unexpected:
+                  print(json.dumps(err, indent=2), file=sys.stderr)
+              for line in unparsed_lines:
+                  print(line, file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"All third-party dependency licenses satisfy deny.toml "
+              f"(ignored {expected_workspace_errors} workspace FSL-1.1-ALv2 Cargo.toml notice(s))."
+          )
+          PY
+
+  zero-openssl-zero-rsa:
+    name: Verify Zero OpenSSL & Zero RSA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Assert no OpenSSL, native-tls, aws-lc, or RSA crates in dependency tree
+        run: |
+          set -euo pipefail
+          tree_out="$(cargo tree --manifest-path modelwarden/Cargo.toml --locked)"
+          if echo "$tree_out" | grep -E '(^|[[:space:]])(openssl|openssl-sys|native-tls|rsa|aws-lc-sys|aws-lc-rs) v'; then
+            echo "ERROR: Forbidden OpenSSL/native-tls/aws-lc/RSA crate detected in dependency tree." >&2
+            exit 1
+          fi
+          if grep -E '^name = "(openssl|openssl-sys|native-tls|rsa|aws-lc-sys|aws-lc-rs)"$' modelwarden/Cargo.lock; then
+            echo "ERROR: Forbidden OpenSSL/native-tls/aws-lc/RSA package detected in modelwarden/Cargo.lock." >&2
+            exit 1
+          fi
+          echo "Verified zero OpenSSL, zero native-tls, zero aws-lc, and zero RSA crates (pure-Rust rustls + ring + fips203)."
+
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: rust
+            build-mode: none
+            source-root: modelwarden
+          - language: javascript-typescript
+            build-mode: none
+            source-root: .
+          - language: python
+            build-mode: none
+            source-root: .
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (for edition 2024 analysis)
+        if: matrix.language == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          source-root: ${{ matrix.source-root }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  fluid-attacks:
+    name: Fluid Attacks OSS SAST & SCA
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fluid Attacks SAST (OSS)
+        uses: fluidattacks/sast-action@v1
+        continue-on-error: true
+        with:
+          scanner_mode: diff
+          strict: false
+
+      - name: Fluid Attacks SCA (OSS)
+        uses: fluidattacks/sca-action@v1
+        continue-on-error: true
+        with:
+          scanner_mode: diff
+          strict: false
+
+  config-and-hygiene:
+    name: Config Schema & Repository Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON examples and YAML workflows
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          config_path = pathlib.Path("examples/config.example.json")
+          if not config_path.is_file():
+              print("Missing examples/config.example.json", file=sys.stderr)
+              sys.exit(1)
+
+          for path in sorted(pathlib.Path("examples").rglob("*.json")):
+              data = json.loads(path.read_text(encoding="utf-8"))
+              print(f"Valid JSON: {path}")
+              if path == config_path:
+                  for key in ("proxy", "route", "judge", "approvals", "mcp_gateway", "audit"):
+                      if key not in data:
+                          print(f"examples/config.example.json missing required section: {key}", file=sys.stderr)
+                          sys.exit(1)
+                  if data["proxy"].get("host") not in ("127.0.0.1", "::1", "localhost"):
+                      print("examples/config.example.json proxy.host must be loopback", file=sys.stderr)
+                      sys.exit(1)
+
+          raw = config_path.read_text(encoding="utf-8")
+          forbidden_patterns = (
+              r"sk-[A-Za-z0-9]{16,}",
+              r"AKIA[0-9A-Z]{16}",
+              "192" + r"\.168\.",
+              "modelwarden" + r"\.dev",
+          )
+          for pattern in forbidden_patterns:
+              if re.search(pattern, raw):
+                  print(f"Forbidden secret or private pattern {pattern!r} matched in {config_path}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
+      - name: Ensure PyYAML is available
+        run: python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml)
+
+      - name: Validate workflow YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              with path.open("r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"Valid YAML: {path}")
+          PY
+
+      - name: Check documentation and config hygiene
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          forbidden = re.compile(r"(?:" + "modelwarden" + r"\.dev|" + "192" + r"\.168\.)")
+          roots = [
+              pathlib.Path(".github"),
+              pathlib.Path("examples"),
+              pathlib.Path("docs"),
+              pathlib.Path("README.md"),
+              pathlib.Path("ARCHITECTURE.md"),
+              pathlib.Path("SECURITY.md"),
+              pathlib.Path("CLA.md"),
+              pathlib.Path("CONTRIBUTING.md"),
+          ]
+          hits = []
+          for root in roots:
+              files = [root] if root.is_file() else sorted(root.rglob("*"))
+              for path in files:
+                  if not path.is_file():
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      if forbidden.search(line):
+                          hits.append(f"{path}:{lineno}: {line}")
+          if hits:
+              print("ERROR: Forbidden domain or private LAN IP found:", file=sys.stderr)
+              for hit in hits:
+                  print(hit, file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene check passed.")
+          PY

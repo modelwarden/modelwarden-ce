@@ -1,10 +1,11 @@
-// The user's newest words reach ModelWarden whole (plugin 0.3.28). Before
-// 0.3.28 every message was clipped to 2,000 characters before the proxy saw it,
-// so a long last prompt lost its end whatever the judge budget. Since 0.3.30
-// every message of the read tail goes whole: the plugin keeps no per-message
-// cut, message count or total of its own, and the proxy's judge budget decides
-// what the judge reads. Only the hook request stays under HOOK_BODY_MAX_BYTES,
-// where the newest words are the last to go.
+// The user's newest words reach ModelWarden whole (owner #20231, worker-1
+// #20250/#20267, plugin 0.3.28). Before 0.3.28 every message was clipped to
+// 2,000 characters before the proxy saw it, so a long last prompt lost its
+// end whatever the judge budget. Since 0.3.30 (owner 2026-11-24, plan
+// hook-deadline-follows-timeout-020) every message of the read tail goes whole:
+// the plugin keeps no per-message cut, message count or total of its own, and
+// the proxy's judge budget decides what the judge reads. Only the hook request
+// stays under HOOK_BODY_MAX_BYTES, where the newest words are the last to go.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +27,7 @@ const {
   SUBAGENT_TASK_LABEL,
   TRANSCRIPT_TAIL_BYTES,
   fitContextToBody,
+  isAgentRelay,
   readTranscriptContext,
   subagentTranscriptPath,
 } = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
@@ -110,22 +112,108 @@ describe("the user's newest words go whole (0.3.28)", () => {
     assert.ok(messages.at(-1).content.startsWith("[subagent] sub step 159 "));
   });
 
-  test("a wake line or a typed-but-unshown message is not the newest words", () => {
-    // With no per-message cut left, being the newest words matters only under
-    // the body limit: those are the last to go (fitContextToBody).
-    const wake = "[Workspace Notice] New for user: latest in project/example/judge from teammate. Read them with workspace_messages forMe=true.";
-    const prompt = `ship it ${"w".repeat(2_000)}`;
-    const typed = `[typed, not yet shown to the agent] ${"p".repeat(2_000)}`;
-    const context = { messages: [
-      { role: "user", content: prompt },
-      { role: "user", content: wake },
-      { role: "user", content: typed },
-    ] };
-    const whole = fitContextToBody({ tool_name: "Bash", context }, 1_000_000);
-    assert.deepEqual(whole.context.messages.map((message) => message.content), [prompt, wake, typed], "under the limit all go whole");
-    const fitted = fitContextToBody({ tool_name: "Bash", context }, 2_200);
-    assert.deepEqual(fitted.context.messages.map((message) => message.content), [prompt],
-      "the wake line and the typed message go before the newest words");
+  test("a configured wake line or a typed-but-unshown message is not the newest words", () => {
+    const prevWake = process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
+    process.env.MODELWARDEN_WAKE_NOTICE_REGEX = String.raw`^\s*\[Workspace\] New for .+\. Read them via workspace_messages\.\s*$`;
+    try {
+      const wake = "[Workspace] New for Alpha: latest in proj/main from Beta. Read them via workspace_messages.";
+      const prompt = `ship it ${"w".repeat(2_000)}`;
+      const typed = `[typed, not yet shown to the agent] ${"p".repeat(2_000)}`;
+      const context = { messages: [
+        { role: "user", content: prompt },
+        { role: "user", content: wake },
+        { role: "user", content: typed },
+      ] };
+      const whole = fitContextToBody({ tool_name: "Bash", context }, 1_000_000);
+      assert.deepEqual(whole.context.messages.map((message) => message.content), [prompt, wake, typed], "under the limit all go whole");
+      const fitted = fitContextToBody({ tool_name: "Bash", context }, 2_200);
+      assert.deepEqual(fitted.context.messages.map((message) => message.content), [prompt],
+        "the wake line and the typed message go before the newest words");
+    } finally {
+      if (prevWake === undefined) delete process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
+      else process.env.MODELWARDEN_WAKE_NOTICE_REGEX = prevWake;
+    }
+  });
+});
+
+describe("a configured relayed agent post is not the newest words", () => {
+  const RELAY_RE = String.raw`^\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?\[Relay · from ([^\]\n·]{1,120}) · [^\]\n]{1,260}\]`;
+  const relay = (who = "Beta") =>
+    `[Relay · from ${who} · proj/main #20460] END Beta: the gate passed, slot 1 is free.`;
+
+  test("default unconfigured mode is inert; configured relay header shapes demote agents only", () => {
+    assert.equal(isAgentRelay(relay()), false);
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = RELAY_RE;
+    try {
+      for (const text of [
+        relay(),
+        relay("Gamma (agent)"),
+        `[typed while the agent was working] ${relay()}`,
+        `[typed, not yet shown to the agent] ${relay("Delta")}`,
+        `  ${relay()}`,
+      ]) {
+        assert.equal(isAgentRelay(text), true, text);
+      }
+      for (const text of [
+        relay("alice (person)"),
+        `Please read this: ${relay()}`,
+        "[Workspace] New for Alpha: latest in proj/main from Beta. Read them via workspace_messages.",
+        "[Relay · from  · proj/main #1] text",
+        "Ship it.",
+      ]) {
+        assert.equal(isAgentRelay(text), false, text);
+      }
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
+  });
+
+  test("a long prompt followed by a routine relay goes whole, its end included", () => {
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = RELAY_RE;
+    try {
+      const ws = workspace();
+      const prompt = longPrompt("RELAYED-AFTER-END");
+      ws.write([user(prompt), assistant("Working on it."), user(`${relay()} ${"r".repeat(40_000)}`)]);
+      const messages = readTranscriptContext(ws.file);
+      ws.cleanup();
+      const sent = messages.find((message) => message.content.startsWith("Publish the notes."));
+      assert.equal(sent?.content, prompt, "the prompt is whole");
+      assert.ok(sent.content.endsWith("RELAYED-AFTER-END"));
+      const relayed = messages.at(-1);
+      assert.equal(relayed.content, `${relay()} ${"r".repeat(40_000)}`, "the relay goes whole too (0.3.30)");
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
+  });
+
+  test("a relay typed mid-turn is not the newest words either; a person's post is", () => {
+    const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+    process.env.MODELWARDEN_AGENT_RELAY_REGEX = RELAY_RE;
+    try {
+      const prompt = `ship it ${"w".repeat(2_000)}`;
+      const typedRelay = `[typed while the agent was working] ${relay()} ${"x".repeat(2_000)}`;
+      const relayed = fitContextToBody({ tool_name: "Bash", context: { messages: [
+        { role: "user", content: prompt },
+        { role: "user", content: typedRelay },
+      ] } }, 2_200);
+      assert.deepEqual(relayed.context.messages.map((message) => message.content), [prompt],
+        "the relay goes first; the user's prompt stays whole");
+
+      const person = `${relay("alice (person)")} ${"y".repeat(2_000)}`;
+      const owner = fitContextToBody({ tool_name: "Bash", context: { messages: [
+        { role: "user", content: prompt },
+        { role: "user", content: person },
+      ] } }, 2_300);
+      assert.deepEqual(owner.context.messages.map((message) => message.content), [person],
+        "a person's post is the user's words, so the older prompt goes first");
+    } finally {
+      if (prevRelay === undefined) delete process.env.MODELWARDEN_AGENT_RELAY_REGEX;
+      else process.env.MODELWARDEN_AGENT_RELAY_REGEX = prevRelay;
+    }
   });
 });
 

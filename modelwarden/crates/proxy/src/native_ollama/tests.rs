@@ -90,8 +90,8 @@ fn native_ollama_request_validates_native_controls_and_rejects_unrepresentable_m
 
 #[test]
 fn native_ollama_request_refuses_json_schema_strict_true() {
-    // Ollama's `format` carries the schema alone and has no strictness switch,
-    // so `strict: true` is refused rather than answered unenforced;
+    // B4: Ollama's `format` carries the schema alone and has no strictness
+    // switch, so `strict: true` is refused rather than answered unenforced;
     // absent/false keeps the existing schema mapping.
     let mut input = chat();
     input["response_format"] = json!({
@@ -378,17 +378,23 @@ fn native_ollama_ndjson_feeds_real_leakage_detector_and_excludes_thinking_and_to
         ..Default::default()
     })
     .unwrap();
-    let mut request = chat();
-    let mut scan = detector
-        .prepare_request("native-fixture", &ProviderFormat::OpenAI, &mut request)
-        .unwrap();
-    let native = from_chat_request(&request).unwrap();
-    let instruction = native["messages"][0]["content"].as_str().unwrap();
-    let marker = instruction
-        .split("Verification token: ")
-        .nth(1)
-        .unwrap()
-        .trim_end_matches(']');
+    let prepare_with_marker = |det: &mut OutputLeakageDetector, session: &str| {
+        let mut req = chat();
+        let scan = det
+            .prepare_request(session, &ProviderFormat::OpenAI, &mut req)
+            .unwrap();
+        let native = from_chat_request(&req).unwrap();
+        let instruction = native["messages"][0]["content"].as_str().unwrap();
+        let marker = instruction
+            .split("Verification token: ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']')
+            .to_string();
+        (scan, marker)
+    };
+    let (mut scan, marker) = prepare_with_marker(&mut detector, "native-fixture");
+    let marker = marker.as_str();
     let split = marker.len() / 2;
     let frames = [
         json!({"message":{"content":"","thinking":marker},"done":false}),
@@ -425,8 +431,32 @@ fn native_ollama_ndjson_feeds_real_leakage_detector_and_excludes_thinking_and_to
         .finish(|_| panic!("all frames already delivered"))
         .unwrap();
     assert_eq!(observed, 5);
-    assert_eq!(matching_frames, [3]);
+    // BUG-014-06: Ollama thinking/reasoning and tool_calls arguments are scanned
+    // alongside assistant content so canary leaks cannot hide in those channels;
+    // `scan` latches on first detection at frame 0 (`thinking`).
+    assert_eq!(matching_frames, [0]);
+    assert!(scan.was_detected());
     assert_eq!(text, format!("🛡️ {marker}"));
+    // Verify `tool_calls` arguments (frame 1) and chunk-split `content` (frames 2..=3)
+    // each independently trigger real leakage detection as well.
+    let (mut tool_args_scan, args_marker) =
+        prepare_with_marker(&mut detector, "native-fixture-args");
+    let args_frame = json!({"message":{"content":"","tool_calls":[{"function":{"name":"inert","arguments":{"text":args_marker}}}]},"done":false});
+    assert!(tool_args_scan.observe_json(&ProviderFormat::Ollama, &args_frame, true));
+
+    let (mut content_scan, content_marker) =
+        prepare_with_marker(&mut detector, "native-fixture-content");
+    let content_split = content_marker.len() / 2;
+    assert!(!content_scan.observe_json(
+        &ProviderFormat::Ollama,
+        &json!({"message":{"content":format!("🛡️ {}", &content_marker[..content_split])},"done":false}),
+        true,
+    ));
+    assert!(content_scan.observe_json(
+        &ProviderFormat::Ollama,
+        &json!({"message":{"content":&content_marker[content_split..]},"done":false}),
+        true,
+    ));
     let upstream: ProviderEntry = serde_json::from_value(json!({"name":"native-fixture","model":"native-model","endpoint":"http://127.0.0.1:9/api/chat","format":"ollama","api_key":"","priority":1})).unwrap();
     let context = || LeakageEventContext {
         session_id: "native-fixture",

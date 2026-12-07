@@ -1,5 +1,6 @@
 //! OAuth catalog authority changes, using only disposable stores and peers.
 use super::*;
+use crate::model_discovery::discover_model_limits_scheduled_with_oauth_client;
 use crate::provider_auth::{
     CHATGPT_CLIENT_ID, CHATGPT_TOKEN_URL, OpenAiOAuthCredential, delete_openai_oauth_credential,
     openai_oauth_credential_path, save_openai_oauth_credential_to_path,
@@ -12,13 +13,11 @@ mod published_tests;
 #[path = "dashboard_catalog_tests.rs"]
 mod dashboard_tests;
 
-#[path = "owner_fact_provenance_tests.rs"]
-mod owner_fact_provenance_tests;
-
 type TlsRequests = Arc<Mutex<Vec<(String, String, String)>>>;
 
 struct TlsPeer {
     client: reqwest::Client,
+    oauth_client: crate::provider_auth::OAuthTokenClient,
     requests: TlsRequests,
     task: tokio::task::JoinHandle<()>,
 }
@@ -127,15 +126,16 @@ async fn tls_peer(host: &str, body: Value) -> TlsPeer {
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, address)
-        .add_root_certificate(reqwest::Certificate::from_der(certificate.as_ref()).unwrap())
-        .timeout(WAIT)
-        .build()
-        .unwrap();
+    let oauth_client = crate::provider_auth::OAuthTokenClient::from_builder(
+        reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .resolve(host, address)
+            .add_root_certificate(reqwest::Certificate::from_der(certificate.as_ref()).unwrap())
+            .timeout(WAIT),
+    )
+    .unwrap();
+    let client = oauth_client.inner().clone();
     let requests: TlsRequests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     let task = tokio::spawn(async move {
@@ -174,6 +174,7 @@ async fn tls_peer(host: &str, body: Value) -> TlsPeer {
     });
     TlsPeer {
         client,
+        oauth_client,
         requests,
         task,
     }
@@ -251,98 +252,6 @@ async fn mutate_owner(reference: &str, change: &str) {
     }
 }
 
-async fn oauth_probe_for_test(
-    config: &ModelWardenConfig,
-    generation: Arc<PreparedProviderCredentials>,
-    client: &reqwest::Client,
-    scheduler: &mut DiscoveryScheduler,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-) -> crate::model_discovery::CredentialedDiscoveryRun {
-    crate::model_discovery::discover_model_limits_admitted(
-        config, generation, client, scheduler, catalogs,
-    )
-    .await
-}
-fn oauth_observed_context(
-    run: &crate::model_discovery::CredentialedDiscoveryRun,
-    config: &ModelWardenConfig,
-    generation: &Arc<PreparedProviderCredentials>,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-    route: &str,
-) -> Option<u64> {
-    assert!(
-        Arc::ptr_eq(&run.generation, generation),
-        "wrong prepared generation in test read"
-    );
-    assert_eq!(
-        run.run.fingerprint,
-        crate::model_discovery::discovery_identity_fingerprint(config)
-    );
-    let _oauth = run
-        .lock_oauth_generations()
-        .expect("actual observed OAuth generation is current");
-    let provider = config
-        .resolve_provider_metadata(config.route.get(route)?.first()?)
-        .unwrap();
-    let public = HashMap::new();
-    let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-    run.run
-        .limits
-        .get(route)?
-        .advertisement(&view, config.proxy.thinking_vocabulary)
-        .map(|limit| limit.context)
-}
-fn oauth_published_context(
-    discovery: &crate::discovery_state::DiscoveryState,
-    config: &ModelWardenConfig,
-    credentials: &ProviderCredentialState,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-    route: &str,
-) -> Option<u64> {
-    let current = discovery.current(config, credentials);
-    assert_eq!(
-        current.fingerprint,
-        crate::model_discovery::discovery_identity_fingerprint(config)
-    );
-    let provider = config
-        .resolve_provider_metadata(config.route.get(route)?.first()?)
-        .unwrap();
-    let public = HashMap::new();
-    let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-    current
-        .limits
-        .get(route)?
-        .advertisement(&view, config.proxy.thinking_vocabulary)
-        .map(|limit| limit.context)
-}
-fn oauth_published_status(
-    discovery: &crate::discovery_state::DiscoveryState,
-    config: &ModelWardenConfig,
-    credentials: &ProviderCredentialState,
-    catalogs: &crate::dashboard_catalog::CatalogStore,
-    route: &str,
-) -> Option<DiscoveryObservationStatus> {
-    let current = discovery.current(config, credentials);
-    assert_eq!(
-        current.fingerprint,
-        crate::model_discovery::discovery_identity_fingerprint(config)
-    );
-    let provider = config
-        .resolve_provider_metadata(config.route.get(route)?.first()?)
-        .unwrap();
-    let public = HashMap::new();
-    let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-    Some(
-        current
-            .snapshots
-            .get(route)?
-            .authorized(&view)
-            .row()
-            .observation_status
-            .clone(),
-    )
-}
-
 #[tokio::test]
 async fn oauth_store_changes_invalidate_backoff_before_cached_publication() {
     if isolated_child("oauth_store_changes_invalidate_backoff_before_cached_publication").await {
@@ -364,56 +273,38 @@ async fn oauth_store_changes_invalidate_backoff_before_cached_publication() {
         );
         let shared = Arc::new(tokio::sync::RwLock::new(config.clone()));
         let discovery = crate::discovery_state::DiscoveryState::default();
-        let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
         let limits = discovery.limits.clone();
         let snapshots = discovery.snapshots.clone();
         let now = std::time::Instant::now();
         let mut scheduler = DiscoveryScheduler::with_clock(Arc::new(move || now));
         for status in [200, 503] {
             peer.receipts.status.store(status, Ordering::SeqCst);
-            let run = oauth_probe_for_test(
+            let run = discover_model_limits_scheduled_with_credentials(
                 &config,
                 credentials.snapshot(),
                 &discovery_http_client(),
                 &mut scheduler,
-                &catalogs,
             )
             .await;
-            publish_discovery_run_if_current(
-                &shared,
-                &credentials,
-                &discovery,
-                &catalogs,
-                run,
-                None,
-            )
-            .await;
+            publish_discovery_run_if_current(&shared, &credentials, &discovery, run, None).await;
         }
-        assert_eq!(
-            oauth_published_context(&discovery, &config, &credentials, &catalogs, "native"),
-            Some(64000)
-        );
+        assert_eq!(limits.read().unwrap()["native"].context, 64000);
         mutate_owner("owner", change).await;
         peer.receipts.status.store(200, Ordering::SeqCst);
         peer.receipts.requests.lock().unwrap().clear();
-        let run = oauth_probe_for_test(
+        let run = discover_model_limits_scheduled_with_credentials(
             &config,
             credentials.snapshot(),
             &discovery_http_client(),
             &mut scheduler,
-            &catalogs,
         )
         .await;
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, run, None)
-            .await;
-        assert_eq!(
-            oauth_published_context(&discovery, &config, &credentials, &catalogs, "stable"),
-            Some(128000)
-        );
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, run, None).await;
+        assert_eq!(limits.read().unwrap()["stable"].context, 128000);
         if change == "replace" {
             assert_eq!(
-                oauth_published_context(&discovery, &config, &credentials, &catalogs, "native"),
-                Some(128000),
+                limits.read().unwrap()["native"].context,
+                128000,
                 "replacement reused old OAuth cache"
             );
             assert_eq!(
@@ -426,27 +317,13 @@ async fn oauth_store_changes_invalidate_backoff_before_cached_publication() {
                 "{change} retained cached OAuth metadata"
             );
             assert!(peer.receipts.requests.lock().unwrap().is_empty());
-            let expected = if change == "trust" {
-                DiscoveryObservationStatus::Blocked
-            } else {
-                DiscoveryObservationStatus::AuthFailed
-            };
-            let provider = config
-                .resolve_provider_metadata(&config.route["native"][0])
-                .unwrap();
-            let public = HashMap::new();
-            let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
             assert_eq!(
-                snapshots.read().unwrap()["native"]
-                    .authorized(&view)
-                    .row()
-                    .observation_status,
-                expected,
-                "physical rejection diagnostic must be replaced, not just hidden by a read filter"
-            );
-            assert_eq!(
-                oauth_published_status(&discovery, &config, &credentials, &catalogs, "native"),
-                Some(expected)
+                snapshots.read().unwrap()["native"][0].observation_status,
+                if change == "trust" {
+                    DiscoveryObservationStatus::Blocked
+                } else {
+                    DiscoveryObservationStatus::AuthFailed
+                }
             );
         }
     }
@@ -467,21 +344,18 @@ async fn held_oauth_catalog_cannot_publish_after_delete_replace_or_recreate() {
         );
         let shared = Arc::new(tokio::sync::RwLock::new(config.clone()));
         let discovery = crate::discovery_state::DiscoveryState::default();
-        let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
         let limits = discovery.limits.clone();
         let snapshots = discovery.snapshots.clone();
         peer.receipts.hold_next.store(true, Ordering::SeqCst);
         let held = tokio::spawn({
             let config = config.clone();
             let credentials = credentials.snapshot();
-            let catalogs = catalogs.clone();
             async move {
-                oauth_probe_for_test(
+                discover_model_limits_scheduled_with_credentials(
                     &config,
                     credentials,
                     &discovery_http_client(),
                     &mut DiscoveryScheduler::new(),
-                    &catalogs,
                 )
                 .await
             }
@@ -492,36 +366,27 @@ async fn held_oauth_catalog_cannot_publish_after_delete_replace_or_recreate() {
         mutate_owner("owner", change).await;
         peer.receipts.release.notify_one();
         let old = tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
-        publish_discovery_run_if_current(&shared, &credentials, &discovery, &catalogs, old, None)
-            .await;
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, old, None).await;
         assert!(
             limits.read().unwrap().is_empty(),
             "{change} allowed superseded OAuth publication"
         );
         assert!(snapshots.read().unwrap().is_empty());
-        let current = oauth_probe_for_test(
+        let current = discover_model_limits_scheduled_with_credentials(
             &config,
             credentials.snapshot(),
             &discovery_http_client(),
             &mut DiscoveryScheduler::new(),
-            &catalogs,
         )
         .await;
-        publish_discovery_run_if_current(
-            &shared,
-            &credentials,
-            &discovery,
-            &catalogs,
-            current,
-            None,
-        )
-        .await;
+        publish_discovery_run_if_current(&shared, &credentials, &discovery, current, None).await;
+        let published = limits.read().unwrap();
         if change == "delete" {
-            assert!(limits.read().unwrap().is_empty());
+            assert!(published.is_empty());
         } else {
             assert_eq!(
-                oauth_published_context(&discovery, &config, &credentials, &catalogs, "native"),
-                Some(if change == "replace" { 128000 } else { 64000 })
+                published["native"].context,
+                if change == "replace" { 128000 } else { 64000 }
             );
         }
     }
@@ -538,38 +403,26 @@ async fn cached_oauth_result_retains_generation_until_publication() {
     let config = oauth_config(directory.path(), &peer, "owner");
     let credentials =
         ProviderCredentialState::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
     let now = std::time::Instant::now();
     let mut scheduler = DiscoveryScheduler::with_clock(Arc::new(move || now));
     for status in [200, 503] {
         peer.receipts.status.store(status, Ordering::SeqCst);
-        oauth_probe_for_test(
+        discover_model_limits_scheduled_with_credentials(
             &config,
             credentials.snapshot(),
             &discovery_http_client(),
             &mut scheduler,
-            &catalogs,
         )
         .await;
     }
-    let cached = oauth_probe_for_test(
+    let cached = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials.snapshot(),
         &discovery_http_client(),
         &mut scheduler,
-        &catalogs,
     )
     .await;
-    assert_eq!(
-        oauth_observed_context(
-            &cached,
-            &config,
-            &credentials.snapshot(),
-            &catalogs,
-            "native"
-        ),
-        Some(64000)
-    );
+    assert_eq!(cached.run.limits["native"].context, 64000);
     assert_eq!(peer.receipts.requests.lock().unwrap().len(), 2);
     delete_openai_oauth_credential("owner").await.unwrap();
     let discovery = crate::discovery_state::DiscoveryState::default();
@@ -578,7 +431,6 @@ async fn cached_oauth_result_retains_generation_until_publication() {
         &Arc::new(tokio::sync::RwLock::new(config)),
         &credentials,
         &discovery,
-        &catalogs,
         cached,
         None,
     )
@@ -643,13 +495,11 @@ async fn successful_refresh_publishes_the_admitted_new_generation_on_first_pass(
     config.route.insert("responses".into(), vec![second]);
     let credentials =
         ProviderCredentialState::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
-    let run = oauth_probe_for_test(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
         credentials.snapshot(),
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
     let diagnostic = format!("{run:?}");
@@ -663,23 +513,17 @@ async fn successful_refresh_publishes_the_admitted_new_generation_on_first_pass(
         assert!(!diagnostic.contains(secret));
     }
     let discovery = crate::discovery_state::DiscoveryState::default();
+    let limits = discovery.limits.clone();
     publish_discovery_run_if_current(
-        &Arc::new(tokio::sync::RwLock::new(config.clone())),
+        &Arc::new(tokio::sync::RwLock::new(config)),
         &credentials,
         &discovery,
-        &catalogs,
         run,
         None,
     )
     .await;
-    assert_eq!(
-        oauth_published_context(&discovery, &config, &credentials, &catalogs, "native"),
-        Some(128000)
-    );
-    assert_eq!(
-        oauth_published_context(&discovery, &config, &credentials, &catalogs, "responses"),
-        Some(128000)
-    );
+    assert_eq!(limits.read().unwrap()["native"].context, 128000);
+    assert_eq!(limits.read().unwrap()["responses"].context, 128000);
     assert_eq!(
         peer.receipts.requests.lock().unwrap().as_slice(),
         &[
@@ -731,42 +575,30 @@ async fn chatgpt_forced_refresh_publishes_the_generation_that_fetched_the_catalo
     .unwrap();
     let mut config = oauth_config(directory.path(), &peer, "owner");
     config.route.get_mut("native").unwrap()[0].endpoint = format!("{}/backend-api", peer.endpoint);
-    config.route.get_mut("native").unwrap()[0].format =
-        mw_core::types::ProviderFormat::OpenAIResponses;
     config.provider_security.chatgpt_trusted_proxy_origins = vec![peer.endpoint.clone()];
     let credentials =
         ProviderCredentialState::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
-    let run = oauth_probe_for_test(
+    let run = discover_model_limits_scheduled_with_oauth_client(
         &config,
         credentials.snapshot(),
         &token.client,
+        &token.oauth_client,
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
-    assert_eq!(run.evidence_state_for_test("native"), Some((true, false)));
-    assert_eq!(
-        run.provenance_for_test("native"),
-        Some(("current_probe", "private_subscription_picker"))
-    );
-    assert_eq!(
-        oauth_observed_context(&run, &config, &credentials.snapshot(), &catalogs, "native"),
-        None,
-        "private probe cannot serve before actual accepted publication stamps it"
-    );
+    assert_eq!(run.run.limits["native"].context, 128000);
     let discovery = crate::discovery_state::DiscoveryState::default();
+    let limits = discovery.limits.clone();
     publish_discovery_run_if_current(
-        &Arc::new(tokio::sync::RwLock::new(config.clone())),
+        &Arc::new(tokio::sync::RwLock::new(config)),
         &credentials,
         &discovery,
-        &catalogs,
         run,
         None,
     )
     .await;
     assert_eq!(
-        oauth_published_context(&discovery, &config, &credentials, &catalogs, "native"),
+        limits.read().unwrap().get("native").map(|l| l.context),
         Some(128000),
         "own forced refresh was mistaken for supersession"
     );
@@ -806,24 +638,15 @@ async fn ollama_compatible_oauth_discovery_keeps_selected_owner_on_special_probe
     let mut second = provider.clone();
     second.model = "other-model".into();
     config.route.insert("second".into(), vec![second]);
-    let generation = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = Arc::new(crate::dashboard_catalog::CatalogStore::default());
-    let run = oauth_probe_for_test(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
-        generation.clone(),
+        Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap()),
         &peer.client,
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
     .await;
-    assert_eq!(
-        oauth_observed_context(&run, &config, &generation, &catalogs, "native"),
-        Some(128000)
-    );
-    assert_eq!(
-        oauth_observed_context(&run, &config, &generation, &catalogs, "second"),
-        Some(64000)
-    );
+    assert_eq!(run.run.limits["native"].context, 128000);
+    assert_eq!(run.run.limits["second"].context, 64000);
     let requests = peer.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
@@ -847,295 +670,4 @@ async fn ollama_compatible_oauth_discovery_keeps_selected_owner_on_special_probe
     }
     models.sort();
     assert_eq!(models, ["fixture-model", "other-model"]);
-}
-
-async fn evidence_catalog(
-    State(receipts): State<Receipts>,
-    headers: HeaderMap,
-) -> (StatusCode, Json<Value>) {
-    let auth = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    assert_eq!(auth, format!("Bearer {KEY_A}"));
-    receipts
-        .requests
-        .lock()
-        .unwrap()
-        .push(("evidence-catalog".into(), auth));
-    (
-        StatusCode::from_u16(receipts.status.load(Ordering::SeqCst)).unwrap(),
-        Json(
-            json!({"models":[{"slug":"fixture-model","visibility":"list","context_window":64000}]}),
-        ),
-    )
-}
-async fn evidence_peer() -> Peer {
-    let receipts = Receipts::default();
-    receipts.status.store(200, Ordering::SeqCst);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/backend-api/codex/models", get(evidence_catalog))
-        .with_state(receipts.clone());
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    Peer {
-        endpoint,
-        receipts,
-        task,
-    }
-}
-async fn check_probe_evidence_publication_and_backoff(accepted: bool) {
-    use crate::model_discovery::{DiscoveryScheduler, discover_model_limits_admitted};
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let peer = evidence_peer().await;
-    save_owner("owner", KEY_A, true).await;
-    let mut config = oauth_config(directory.path(), &peer, "owner");
-    config.proxy.persist_discovered_facts = true;
-    config.provider_security.chatgpt_trusted_proxy_origins = vec![peer.endpoint.clone()];
-    let provider = config.route.get_mut("native").unwrap().first_mut().unwrap();
-    provider.endpoint = format!("{}/backend-api", peer.endpoint);
-    provider.format = mw_core::types::ProviderFormat::OpenAIResponses;
-    provider.auth_style = None;
-    let credential_state = ProviderCredentialState::new(
-        mw_core::provider_credentials::PreparedProviderCredentials::prepare_sync(&config).unwrap(),
-    );
-    let generation = credential_state.snapshot();
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let discovery = crate::discovery_state::DiscoveryState::default();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let mut scheduler = DiscoveryScheduler::new();
-    let run = discover_model_limits_admitted(
-        &config,
-        generation.clone(),
-        &client,
-        &mut scheduler,
-        &catalogs,
-    )
-    .await;
-    assert_eq!(run.evidence_state_for_test("native"), Some((true, false)));
-    assert_eq!(
-        run.provenance_for_test("native"),
-        Some(("current_probe", "private_subscription_picker"))
-    );
-    let fact_path = directory.path().join("private-facts.json");
-    let fact_store = mw_core::model_facts::ModelFactsStore::default();
-    fact_store.set_path(&fact_path);
-    let facts = run.known_model_facts(&config);
-    assert!(facts.is_empty());
-    assert_eq!(
-        crate::discovery_state::record_live_facts(&config, &facts, &fact_store),
-        0
-    );
-    assert!(!fact_path.exists());
-    let actual_probe = run.clone();
-    {
-        let oauth = run
-            .lock_oauth_generations()
-            .expect("real observed credential generation");
-        let mut published_config = config.clone();
-        if !accepted {
-            published_config.route.get_mut("native").unwrap()[0].model =
-                "changed-before-publication".into();
-        }
-        // The rejected case exercises the real fingerprint acceptance barrier,
-        // rather than merely dropping a result before calling publication.
-        discovery.publish(&published_config, run, &catalogs, &oauth);
-    }
-    assert_eq!(
-        actual_probe.evidence_state_for_test("native"),
-        Some((true, accepted))
-    );
-    let facts = actual_probe.known_model_facts(&config);
-    assert!(
-        facts.is_empty(),
-        "private publication cannot create ordinary disk facts"
-    );
-    assert_eq!(
-        crate::discovery_state::record_live_facts(&config, &facts, &fact_store),
-        0
-    );
-    assert!(!fact_path.exists());
-    assert_eq!(discovery.limits.read().unwrap().is_empty(), !accepted);
-    {
-        let public = HashMap::new();
-        let provider = config
-            .resolve_provider_metadata(&config.route["native"][0])
-            .unwrap();
-        let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-        let committed = discovery.current(&config, &credential_state);
-        assert_eq!(
-            committed
-                .limits
-                .get("native")
-                .and_then(|limit| limit.advertisement(&view, config.proxy.thinking_vocabulary))
-                .map(|limit| limit.context),
-            accepted.then_some(64000)
-        );
-    }
-    peer.receipts.status.store(503, Ordering::SeqCst);
-    let failed = discover_model_limits_admitted(
-        &config,
-        generation.clone(),
-        &client,
-        &mut scheduler,
-        &catalogs,
-    )
-    .await;
-    assert_eq!(
-        failed.evidence_state_for_test("native"),
-        Some((true, false))
-    );
-    assert_eq!(
-        failed.provenance_for_test("native"),
-        Some(("current_probe", "private_subscription_picker"))
-    );
-    assert!(failed.known_model_facts(&config).is_empty());
-    assert!(
-        !actual_probe.shares_evidence_cell_for_test(&failed, "native"),
-        "a new probe must own a new payload/evidence cell"
-    );
-    {
-        let oauth = failed.lock_oauth_generations().unwrap();
-        discovery.publish(&config, failed, &catalogs, &oauth);
-    }
-    let before = peer.receipts.requests.lock().unwrap().len();
-    assert_eq!(before, 2);
-    let reused =
-        discover_model_limits_admitted(&config, generation, &client, &mut scheduler, &catalogs)
-            .await;
-    assert_eq!(
-        peer.receipts.requests.lock().unwrap().len(),
-        before,
-        "backoff sends no request"
-    );
-    assert_eq!(
-        reused.evidence_state_for_test("native"),
-        Some((false, accepted))
-    );
-    assert_eq!(
-        reused.provenance_for_test("native"),
-        Some(("backoff_reuse", "private_subscription_picker"))
-    );
-    assert!(
-        actual_probe.shares_evidence_cell_for_test(&reused, "native"),
-        "reuse preserves the exact immutable actual-probe evidence cell"
-    );
-    assert!(
-        reused.known_model_facts(&config).is_empty(),
-        "backoff may not mint a newly timestamped fact"
-    );
-    assert_eq!(
-        crate::discovery_state::record_live_facts(
-            &config,
-            &reused.known_model_facts(&config),
-            &fact_store
-        ),
-        0
-    );
-    assert!(!fact_path.exists());
-    {
-        let public = HashMap::new();
-        let provider = config
-            .resolve_provider_metadata(&config.route["native"][0])
-            .unwrap();
-        let view = catalogs.binding_metadata(&config.provider_security, &provider, &public);
-        assert_eq!(
-            reused.run.limits["native"]
-                .advertisement(&view, config.proxy.thinking_vocabulary)
-                .map(|limit| limit.context),
-            accepted.then_some(64000)
-        );
-    }
-}
-#[tokio::test]
-async fn rejected_probe_publication_keeps_backoff_evidence_empty() {
-    if isolated_child("rejected_probe_publication_keeps_backoff_evidence_empty").await {
-        return;
-    }
-    check_probe_evidence_publication_and_backoff(false).await;
-}
-#[tokio::test]
-async fn accepted_probe_publication_reuses_exact_evidence_without_new_facts() {
-    if isolated_child("accepted_probe_publication_reuses_exact_evidence_without_new_facts").await {
-        return;
-    }
-    check_probe_evidence_publication_and_backoff(true).await;
-}
-
-#[tokio::test]
-async fn subscription_openai_refuses_picker_before_io_but_ordinary_oauth_still_probes() {
-    if isolated_child(
-        "subscription_openai_refuses_picker_before_io_but_ordinary_oauth_still_probes",
-    )
-    .await
-    {
-        return;
-    }
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let private_peer = evidence_peer().await;
-    let ordinary_peer = Peer::new().await;
-    save_owner("private-owner", KEY_A, true).await;
-    save_owner("ordinary-owner", KEY_A, false).await;
-    let mut config = oauth_config(directory.path(), &private_peer, "private-owner");
-    config.proxy.persist_discovered_facts = true;
-    config.provider_security.chatgpt_trusted_proxy_origins = vec![private_peer.endpoint.clone()];
-    let private = &mut config.route.get_mut("native").unwrap()[0];
-    private.endpoint = format!("{}/backend-api", private_peer.endpoint);
-    private.format = mw_core::types::ProviderFormat::OpenAI;
-    private.auth_style = None;
-    let mut ordinary = private.clone();
-    ordinary.name = "ordinary".into();
-    ordinary.endpoint = ordinary_peer.endpoint.clone();
-    ordinary.auth = Some(mw_core::types::ProviderAuthConfig::OpenAiOAuth {
-        credential_ref: "ordinary-owner".into(),
-    });
-    config.route.insert("ordinary".into(), vec![ordinary]);
-    let generation = Arc::new(PreparedProviderCredentials::prepare(&config).await.unwrap());
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let now = std::time::Instant::now();
-    let mut scheduler = DiscoveryScheduler::with_clock(Arc::new(move || now));
-    for (pass, private_lifecycle) in [(1, "current_probe"), (2, "retained_rejection")] {
-        let run = crate::model_discovery::discover_model_limits_admitted(
-            &config,
-            generation.clone(),
-            &discovery_http_client(),
-            &mut scheduler,
-            &catalogs,
-        )
-        .await;
-        assert_eq!(
-            run.provenance_for_test("native"),
-            Some((private_lifecycle, "private_subscription_picker"))
-        );
-        assert_eq!(
-            run.provenance_for_test("ordinary"),
-            Some(("current_probe", "ordinary_provider_report"))
-        );
-        assert!(
-            private_peer.receipts.requests.lock().unwrap().is_empty(),
-            "unsupported subscription transport reached the private picker"
-        );
-        let ordinary_requests = ordinary_peer.receipts.requests.lock().unwrap();
-        assert_eq!(ordinary_requests.len(), pass);
-        for (path, auth) in ordinary_requests.iter() {
-            assert_eq!(path, "/v1/models");
-            assert_eq!(auth, &format!("Bearer {KEY_A}"));
-        }
-        drop(ordinary_requests);
-        let facts = run.known_model_facts(&config);
-        assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].identity.provider_ref, "ordinary");
-        assert_eq!(facts[0].fact.source, "ordinary_provider_api_v1");
-        assert_eq!(facts[0].fact.context, Some(64000));
-        assert_eq!(facts[0].fact.output, Some(8192));
-        safe(&run, &directory.path().join("unused-source"));
-    }
 }

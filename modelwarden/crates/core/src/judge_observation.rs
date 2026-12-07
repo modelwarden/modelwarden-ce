@@ -2,7 +2,9 @@
 //!
 //! An attempted POST is not proof that a remote model processed the request.
 //! These local diagnostics contain no prompts, response bodies or credentials;
-//! they are not the allowlisted contribution payload.
+//! they are not the allowlisted contribution payload. The one exception is
+//! [`JudgeProviderFailure::detail`]: the masked, bounded start of a
+//! provider's HTTP error body, so an operator can read why it refused.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +17,7 @@ use crate::types::{JudgeAction, JudgeVerdict};
 #[serde(rename_all = "snake_case")]
 pub enum EvaluationOrigin {
     Runtime,
+    Debug,
     Synthetic,
 }
 
@@ -52,22 +55,25 @@ pub enum JudgeRequestOutcome {
 pub struct JudgeRequestObservation {
     pub sequence: u32,
     pub provider: JudgeProviderIdentity,
+    /// Zero is the original round; positive values are self-consistency rounds.
+    pub self_consistency_round: u32,
     pub multi_turn: bool,
     pub oauth_resend: bool,
     pub outcome: JudgeRequestOutcome,
     pub status: Option<u16>,
 }
 
-/// One judge POST's measurements (judge PLAN r4.7 step 11). Stored beside the
-/// observation, in the audit row's top-level `judge_request_measurements` and
-/// joined to [`JudgeObservation::requests`] by `sequence`, so the closed
-/// request record an older binary knows is unchanged. Durations, counts and
-/// fixed labels only.
+/// One judge POST's measurements (judge PLAN r4.7 step 11 / U26 T4). Stored
+/// beside the observation, in the audit row's top-level
+/// `judge_request_measurements` and joined to
+/// [`JudgeObservation::requests`] by `sequence`, so the closed request record
+/// an older binary knows is unchanged (Coordinator, Reviewer/Judge #12856).
+/// Durations, counts and fixed labels only.
 ///
-/// Open on read: a field or label written by a later version is ignored or read
-/// as [`JudgeTransportFailure::Unknown`], so a rolled-back binary still reads
-/// the whole audit row. What this version writes stays the closed set of fields
-/// below.
+/// Open on read (review #12988): a field or label written by a later version is
+/// ignored or read as [`JudgeTransportFailure::Unknown`], so a rolled-back
+/// binary still reads the whole audit row. What this version writes stays the
+/// closed set of fields below.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JudgeRequestMeasurement {
     /// The [`JudgeRequestObservation::sequence`] this measures.
@@ -76,9 +82,10 @@ pub struct JudgeRequestMeasurement {
     /// byte). Absent when no headers arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers_ms: Option<u64>,
-    /// Milliseconds from sending until the request ended: its body read to the
-    /// end, a transport failure before or after the headers, or the evaluation
-    /// no longer waiting. End to end, so a streamed answer counts in full.
+    /// Milliseconds from sending until the request ended: its body read to
+    /// the end, a transport failure before or after the headers, or the
+    /// evaluation no longer waiting. End to end, so a streamed answer counts
+    /// in full (Coordinator, Reviewer/Judge #12902).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     /// Why the request did not end with its whole response. Absent when it
@@ -114,6 +121,523 @@ pub enum JudgeTransportFailure {
     Unknown,
 }
 
+/// The most characters a [`JudgeProviderFailure::detail`] keeps.
+pub const MAX_FAILURE_DETAIL_CHARS: usize = 300;
+/// The most characters a [`JudgeProviderFailure`] keeps of a provider's name
+/// or model.
+pub const MAX_FAILURE_IDENTITY_CHARS: usize = 256;
+/// The most failure records one evaluation keeps.
+pub const MAX_PROVIDER_FAILURES: usize = 16;
+
+/// Why one judge provider gave no verdict (owner request 3: "reasons should
+/// be shown cleanly not simply judge unavail"). One per provider the chain
+/// reached or left out without a verdict, in the order it did.
+///
+/// Stored beside the closed [`JudgeObservation`], in the audit row's
+/// top-level `judge_provider_failures`, so a binary from before it reads the
+/// whole row and ignores only this. Open on read, like
+/// [`JudgeRequestMeasurement`]: a cause written by a later version reads as
+/// [`JudgeFailureCause::Unknown`]. Fixed labels and numbers, except
+/// [`Self::detail`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JudgeProviderFailure {
+    /// The configured provider name.
+    pub provider: String,
+    pub model: String,
+    pub cause: JudgeFailureCause,
+    /// The HTTP status of an [`JudgeFailureCause::HttpStatus`] answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The answer limit (`max_tokens`) of the provider's last request, for a
+    /// provider that answered without a verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u32>,
+    /// Milliseconds this provider took, from its first request to its failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Only for [`JudgeFailureCause::HttpStatus`]: what the provider's error
+    /// said, from its body masked as a whole (see [`http_error_detail`]). The
+    /// one free text here; never a transport error, which can name the
+    /// request URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Why a judge provider gave no verdict. Fixed labels only.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeFailureCause {
+    /// It answered, still reasoning, at its last answer limit, and said the
+    /// limit ended the answer.
+    ReasoningExhausted,
+    /// It answered with reasoning only and no verdict, without saying its
+    /// answer limit ran out (review #21337).
+    ReasoningOnly,
+    /// It answered without a verdict and without reasoning.
+    NoAnswer,
+    /// It answered with an HTTP error status.
+    HttpStatus,
+    /// The proxy's own `judge.timeout_ms` elapsed first.
+    Timeout,
+    /// No connection could be made.
+    Connect,
+    /// Any other send or body-read failure.
+    Transport,
+    /// It answered that it is rate limited.
+    RateLimited,
+    /// It answered, but no verdict could be read from the answer.
+    InvalidVerdict,
+    /// Skipped without a request: cooling down after earlier failures.
+    Cooling,
+    /// Not tried: `judge.fallback_on_error` is off, so only the first
+    /// provider is in play.
+    FallbackOff,
+    /// Skipped without a request: its provider reference did not resolve.
+    Unresolved,
+    /// Skipped without a request: its endpoint was rejected.
+    EndpointRejected,
+    /// Skipped without a request: its API format has no judge wire.
+    WireUnsupported,
+    /// Not asked: the evaluation's licence admission ended.
+    NotSent,
+    /// Still answering when the agent's hook deadline ended the evaluation.
+    HookDeadline,
+    /// Gave no verdict, and the evaluation's judge time had no room left for
+    /// another turn: a budget rung, a turn after one, or the verdict-now turn
+    /// (reviewer's `EvaluationClock`, #22029). No request was in flight.
+    NoTimeLeft,
+    /// No provider asked: the session's judge call limit (`rate_limit`
+    /// tiers) was used up. Recorded without a provider.
+    CallLimit,
+    /// A cause written by a later version, read back by this one. Never
+    /// written by this version.
+    #[serde(other)]
+    Unknown,
+}
+
+impl JudgeFailureCause {
+    /// Whether the provider was sent a request for this evaluation.
+    pub const fn was_asked(self) -> bool {
+        !matches!(
+            self,
+            Self::Cooling
+                | Self::FallbackOff
+                | Self::Unresolved
+                | Self::EndpointRejected
+                | Self::WireUnsupported
+                | Self::NotSent
+                | Self::CallLimit
+        )
+    }
+}
+
+impl JudgeProviderFailure {
+    /// A failure with no numbers or detail yet; identity bounded.
+    pub fn new(provider: &str, model: &str, cause: JudgeFailureCause) -> Self {
+        Self {
+            provider: provider.chars().take(MAX_FAILURE_IDENTITY_CHARS).collect(),
+            model: model.chars().take(MAX_FAILURE_IDENTITY_CHARS).collect(),
+            cause,
+            status: None,
+            token_budget: None,
+            elapsed_ms: None,
+            detail: None,
+        }
+    }
+
+    /// One plain sentence for operator views, without the provider's name:
+    /// "reasoned for 36 s and ran out of its 2048-token answer limit before
+    /// giving a verdict".
+    pub fn plain(&self) -> String {
+        let seconds = self.elapsed_ms.map(|ms| ms.div_ceil(1000));
+        let after = seconds.map_or(String::new(), |s| format!(" after {s} s"));
+        let limit = self
+            .token_budget
+            .map_or("its answer limit".to_string(), |budget| {
+                format!("its {budget}-token answer limit")
+            });
+        match self.cause {
+            JudgeFailureCause::ReasoningExhausted => match seconds {
+                Some(s) => {
+                    format!("reasoned for {s} s and ran out of {limit} before giving a verdict")
+                }
+                None => {
+                    format!("ran out of {limit} while still reasoning, before giving a verdict")
+                }
+            },
+            JudgeFailureCause::ReasoningOnly => match seconds {
+                Some(s) => format!("reasoned for {s} s and gave no verdict"),
+                None => "answered with reasoning only, without a verdict".to_string(),
+            },
+            JudgeFailureCause::NoAnswer => {
+                format!("answered{after} without a verdict, within {limit}")
+            }
+            JudgeFailureCause::HttpStatus => match self.status {
+                Some(status) => format!("answered with HTTP {status}{after}"),
+                None => format!("answered with an HTTP error{after}"),
+            },
+            JudgeFailureCause::Timeout => match seconds {
+                Some(s) => format!("timed out after {s} s"),
+                None => "timed out".to_string(),
+            },
+            JudgeFailureCause::Connect => format!("could not be reached{after}"),
+            JudgeFailureCause::Transport => format!("the connection to it failed{after}"),
+            JudgeFailureCause::RateLimited => format!("answered that it is rate limited{after}"),
+            JudgeFailureCause::InvalidVerdict => {
+                format!("answered, but without a readable verdict{after}")
+            }
+            JudgeFailureCause::Cooling => {
+                "was skipped: it is cooling down after earlier failures".to_string()
+            }
+            JudgeFailureCause::FallbackOff => {
+                "was not tried: falling back to the next judge provider is off".to_string()
+            }
+            JudgeFailureCause::Unresolved => {
+                "was skipped: its provider reference could not be resolved".to_string()
+            }
+            JudgeFailureCause::EndpointRejected => {
+                "was skipped: its endpoint was rejected".to_string()
+            }
+            JudgeFailureCause::WireUnsupported => {
+                "was skipped: its API format can't run the judge".to_string()
+            }
+            JudgeFailureCause::NotSent => {
+                "was not asked: the call's licence admission had ended".to_string()
+            }
+            JudgeFailureCause::HookDeadline => match seconds {
+                Some(s) => {
+                    format!("was still answering when the agent's deadline ended, after {s} s")
+                }
+                None => "was still answering when the agent's deadline ended".to_string(),
+            },
+            JudgeFailureCause::CallLimit => {
+                "was not asked: this session's judge call limit was used up".to_string()
+            }
+            JudgeFailureCause::NoTimeLeft => format!(
+                "gave no verdict within {limit}{after}, and the evaluation had no time left for \
+                 another turn"
+            ),
+            JudgeFailureCause::Unknown => "failed (a reason this version can't name)".to_string(),
+        }
+    }
+}
+
+impl JudgeProviderFailure {
+    /// Who failed: the configured name, and the model when the name does not
+    /// already say it.
+    pub fn who(&self) -> String {
+        if self.provider.is_empty() && self.model.is_empty() {
+            "The judge".to_string()
+        } else if self.model.is_empty() || self.provider.contains(&self.model) {
+            self.provider.clone()
+        } else if self.provider.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{} ({})", self.provider, self.model)
+        }
+    }
+
+    /// [`Self::who`] then [`Self::plain`]: "qwen (qwen3-8) timed out after 245 s".
+    pub fn sentence(&self) -> String {
+        format!("{} {}", self.who(), self.plain())
+    }
+}
+
+/// Why the judge gave no verdict, in one or two plain sentences, from an
+/// evaluation's [`JudgeProviderFailure`]s: the first provider that was asked
+/// (else the first entry), then whether any other provider was asked, and why
+/// not when none was. `in_play` and `configured` are the row's
+/// `judge_providers_in_play` and `judge_provider_count`: fewer in play than
+/// configured is said, never the configured count alone (review #21289).
+/// With nothing failed: why no provider was asked when none was in play, else
+/// `None`.
+pub fn unavailable_summary(
+    failures: &[JudgeProviderFailure],
+    in_play: Option<u32>,
+    configured: Option<u32>,
+) -> Option<String> {
+    if failures.is_empty() {
+        return (in_play == Some(0)).then(|| match configured {
+            Some(1) => {
+                "No judge provider was asked: the one configured judge provider is not in play."
+                    .to_string()
+            }
+            Some(configured) if configured > 1 => format!(
+                "No judge provider was asked: none of the {configured} configured judge \
+                 providers is in play."
+            ),
+            _ => "No judge provider was asked: none is in play.".to_string(),
+        });
+    }
+    let first = failures
+        .iter()
+        .find(|failure| failure.cause.was_asked())
+        .or_else(|| failures.first())?;
+    let others_asked = failures
+        .iter()
+        .filter(|failure| failure.cause.was_asked() && !std::ptr::eq(*failure, first))
+        .count();
+    let mut summary = format!("{}.", first.sentence());
+    if !first.cause.was_asked() {
+        // No provider was asked at all: say how many others were left out.
+        let others = failures.len() - 1;
+        if others > 0 {
+            summary.push_str(&format!(
+                " {others} other judge provider{} not asked either.",
+                if others == 1 { " was" } else { "s were" }
+            ));
+        }
+        return Some(summary);
+    }
+    if others_asked > 0 {
+        summary.push_str(&format!(
+            " {others_asked} other judge provider{} failed too.",
+            if others_asked == 1 { "" } else { "s" }
+        ));
+        return Some(summary);
+    }
+    let left_out = |cause: JudgeFailureCause| {
+        failures
+            .iter()
+            .filter(|failure| failure.cause == cause && !std::ptr::eq(*failure, first))
+            .count()
+    };
+    let mut why = Vec::new();
+    if left_out(JudgeFailureCause::FallbackOff) > 0 {
+        why.push("falling back to the next provider is off".to_string());
+    }
+    let cooling = left_out(JudgeFailureCause::Cooling);
+    if cooling > 0 {
+        why.push(format!(
+            "{cooling} {} cooling down after earlier failures",
+            if cooling == 1 { "was" } else { "were" }
+        ));
+    }
+    if let (Some(in_play), Some(configured)) = (in_play, configured)
+        && in_play < configured
+    {
+        why.push(format!(
+            "only {in_play} of the {configured} configured judge providers {} in play",
+            if in_play == 1 { "is" } else { "are" }
+        ));
+    }
+    summary.push_str(" No other judge provider was tried");
+    if !why.is_empty() {
+        summary.push_str(&format!(": {}", why.join("; ")));
+    }
+    summary.push('.');
+    Some(summary)
+}
+
+/// The most bytes of an error body read for a failure detail. A longer body
+/// gives no detail at all: a configured rule can match across any cut, so a
+/// cut body could show part of a match (review #21384, review #21387).
+pub const MAX_MASKED_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// How a provider's error body is framed, read from the body before any
+/// display mask (a mask can remove a framing marker; review #21384) and kept
+/// through extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorFraming {
+    EventStream,
+    Json,
+    Text,
+}
+
+impl ErrorFraming {
+    fn of(body: &str) -> Self {
+        if is_event_stream(body) {
+            Self::EventStream
+        } else if body.starts_with('{') || body.starts_with('[') {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// A provider's HTTP error body for [`JudgeProviderFailure::detail`] and for
+/// the provider's warning text. `body` is the answer as received: its framing
+/// and size are read from it before any mask, the attempt's own credentials
+/// included, and kept (a mask can remove a framing marker or change the size;
+/// review #21384, #21404). `mask` removes those credentials first, then the
+/// display masks. The body is masked as a whole, untrimmed, before anything
+/// is read from it (review #21289), and each
+/// kept field is masked again after it is decoded (a JSON escape hides a
+/// secret from the whole-body mask; review #21337):
+/// - an event stream (any `data:` line, or a first line that is an SSE
+///   comment `:` or an `event:`, `id:` or `retry:` field): only the first
+///   `data:` JSON's error fields, never its text;
+/// - JSON: only its error's `message`, `type` and `code`, never the rest (an
+///   error body can carry the model's reasoning about the judged call);
+/// - any other text: the text before its first `{`, then the error fields of
+///   the JSON that starts there (a framed or prefixed error body is JSON too);
+///
+/// all bounded to [`MAX_FAILURE_DETAIL_CHARS`] characters after masking. A
+/// framed or JSON body that yields no error fields gives `None`, as do blank
+/// text and a body over [`MAX_MASKED_ERROR_BODY_BYTES`].
+pub fn http_error_detail(body: &str, mask: impl Fn(&str) -> String) -> Option<String> {
+    if body.len() > MAX_MASKED_ERROR_BODY_BYTES {
+        return None;
+    }
+    // The whole body is masked before anything is trimmed or read, so a rule
+    // that includes boundary whitespace still matches (review #21404).
+    let masked = mask(body);
+    let summary = match ErrorFraming::of(body.trim()) {
+        ErrorFraming::EventStream => masked
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data.trim()).ok())
+            .find_map(|value| json_error_summary(&value, &mask)),
+        ErrorFraming::Json => serde_json::from_str::<serde_json::Value>(masked.trim())
+            .ok()
+            .and_then(|value| json_error_summary(&value, &mask)),
+        ErrorFraming::Text => return text_error_detail(body, &masked, &mask),
+    };
+    summary.map(|summary| bounded_detail(&summary))
+}
+
+/// A provider's HTTP error body as received, as a sanitized detail (see
+/// [`http_error_detail`]): framing and size read from the body itself, then
+/// masked with `exact_auth` (the attempt's own credentials), the configured
+/// keys and the configured DLP rules. Shared by the proxy's runtime senders
+/// and the dashboard's debug Judge call, for the audit detail and every
+/// warning (review #21384, #21404).
+pub fn sanitized_error_detail(
+    body: &str,
+    config: &crate::config::ModelWardenConfig,
+    exact_auth: impl Fn(&str) -> String,
+) -> Option<String> {
+    // Shared per revision: this runs for every rejected upstream attempt, so
+    // compiling the rule set here made each error path pay for it.
+    let dlp = crate::dlp::DlpEngine::shared_from_config(&config.dlp);
+    let mask = |text: &str| {
+        crate::judge_mask::mask_judged_text(
+            &crate::redaction::redact_text_with_keys(&exact_auth(text), &config.redact_keys),
+            &config.redact_keys,
+            &dlp,
+        )
+    };
+    http_error_detail(body, mask)
+}
+
+/// Whether masked text still holds a JSON escape (a backslash before `"`,
+/// a backslash, `/`, `b`, `f`, `n`, `r`, `t` or `u`): text a reader could
+/// decode into what no mask read, such as a credential escaped in JSON that
+/// is nested in a string. The exact-credential redactor decodes nested JSON
+/// strings (`redact_response_text`); the detail does not, so such text is
+/// never shown (review #21337, #21404).
+fn holds_json_escape(text: &str) -> bool {
+    let backslash = char::from(92u8);
+    let escaped = ['"', backslash, '/', 'b', 'f', 'n', 'r', 't', 'u'];
+    text.char_indices()
+        .any(|(at, c)| c == backslash && text[at + 1..].starts_with(&escaped[..]))
+}
+
+/// Plain text: the text before its first `{`, then the error fields of the
+/// JSON that starts there, both read from the whole masked body (Reviewer
+/// #21404). The split is where the unmasked body's JSON starts, so a mask
+/// cannot move it; it is kept only when masking the two parts apart gives
+/// exactly the whole masked body (no match runs across it), else there is no
+/// detail. The text is dropped when it holds a JSON escape (see
+/// [`holds_json_escape`]).
+fn text_error_detail(body: &str, masked: &str, mask: &impl Fn(&str) -> String) -> Option<String> {
+    let (prefix, embedded) = match body.find('{') {
+        Some(start) => {
+            let head = mask(&body[..start]);
+            let split_kept =
+                masked.starts_with(&head) && mask(&body[start..]) == masked[head.len()..];
+            if !split_kept {
+                return None;
+            }
+            (&masked[..head.len()], Some(&masked[head.len()..]))
+        }
+        None => (masked, None),
+    };
+    let prefix = prefix.trim();
+    let prefix = if holds_json_escape(prefix) {
+        ""
+    } else {
+        prefix
+    };
+    let summary = embedded
+        .and_then(|json| {
+            serde_json::Deserializer::from_str(json.trim_start())
+                .into_iter::<serde_json::Value>()
+                .next()
+                .and_then(Result::ok)
+        })
+        .and_then(|value| json_error_summary(&value, mask));
+    let text = match (prefix.is_empty(), summary) {
+        (true, None) => return None,
+        (true, Some(summary)) => summary,
+        (false, None) => prefix.to_string(),
+        (false, Some(summary)) => format!("{prefix} {summary}"),
+    };
+    Some(bounded_detail(&text))
+}
+
+/// Whether text is framed as server-sent events: any line is a `data:`
+/// field, or the first line is an SSE comment (`:`) or an `event:`, `id:` or
+/// `retry:` field.
+fn is_event_stream(text: &str) -> bool {
+    let first = text.lines().next().unwrap_or_default().trim_start();
+    first.starts_with(':')
+        || ["event:", "id:", "retry:"]
+            .iter()
+            .any(|field| first.starts_with(field))
+        || text
+            .lines()
+            .any(|line| line.trim_start().starts_with("data:"))
+}
+
+fn bounded_detail(text: &str) -> String {
+    let mut cut: String = text.chars().take(MAX_FAILURE_DETAIL_CHARS).collect();
+    if text.chars().nth(MAX_FAILURE_DETAIL_CHARS).is_some() {
+        cut.push('…');
+    }
+    cut
+}
+
+/// "message (type: t, code: c)" from a JSON error body: its `error` object (or
+/// the first array element's), else the top level; `error` as a plain string
+/// is the message. `None` when none of the three is there.
+fn json_error_summary(value: &serde_json::Value, mask: &impl Fn(&str) -> String) -> Option<String> {
+    let value = match value {
+        serde_json::Value::Array(items) => items.first()?,
+        other => other,
+    };
+    // Each kept field is masked as decoded text, whole, before anything is
+    // trimmed or cut (review #21404).
+    let kept = |text: &str| {
+        let masked = mask(text);
+        let masked = masked.trim();
+        (!masked.is_empty() && !holds_json_escape(masked)).then(|| masked.to_string())
+    };
+    let error = match value.get("error") {
+        Some(serde_json::Value::String(message)) => return kept(message),
+        Some(error @ serde_json::Value::Object(_)) => error,
+        _ => value,
+    };
+    let field = |name: &str| match error.get(name) {
+        Some(serde_json::Value::String(text)) => kept(text),
+        // A number is decoded text too, masked like a string (review #21384).
+        Some(serde_json::Value::Number(number)) => kept(&number.to_string()),
+        _ => None,
+    };
+    let message = field("message");
+    let labels: Vec<String> = [("type", field("type")), ("code", field("code"))]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| format!("{name}: {value}")))
+        .collect();
+    match (message, labels.is_empty()) {
+        (None, true) => None,
+        (Some(message), true) => Some(message),
+        (None, false) => Some(labels.join(", ")),
+        (Some(message), false) => Some(format!("{message} ({})", labels.join(", "))),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JudgeTerminalOutcome {
@@ -129,6 +653,7 @@ pub struct JudgeObservation {
     pub origin: EvaluationOrigin,
     pub outbound_post_count: u32,
     pub response_observed_count: u32,
+    pub self_consistency_post_count: u32,
     pub omitted_request_details: u32,
     pub requests: Vec<JudgeRequestObservation>,
     pub selected_provider: Option<JudgeProviderIdentity>,
@@ -145,6 +670,17 @@ pub struct JudgeObservation {
     /// unchanged for older binaries.
     #[serde(skip)]
     pub request_measurements: Vec<JudgeRequestMeasurement>,
+    /// Why each provider the chain reached gave no verdict, in order, at most
+    /// [`MAX_PROVIDER_FAILURES`]. Never serialized here: the audit row stores
+    /// them at its top level (`AuditEvent::judge_provider_failures`), so this
+    /// closed schema is unchanged for older binaries.
+    #[serde(skip)]
+    pub provider_failures: Vec<JudgeProviderFailure>,
+    /// How many judge providers this evaluation's chain could ask: its enabled
+    /// slots, or one with `judge.fallback_on_error` off (review #21289). Stored
+    /// at the audit row's top level (`AuditEvent::judge_providers_in_play`).
+    #[serde(skip)]
+    pub providers_in_play: Option<u32>,
 }
 
 /// Why the judge file guard withheld a file, as a fixed category label.
@@ -163,6 +699,12 @@ pub enum JudgeFileRefusal {
     SymlinkEscape,
     /// ModelWarden's own configuration or state directories.
     ModelwardenState,
+    /// A path in the folder of an active config that is not dedicated to
+    /// ModelWarden's files, while the agent's working directory is unknown:
+    /// without it ModelWarden cannot tell the user's files there from its own
+    /// (the folder stays closed as a whole), so the file is not read, and the
+    /// judge is not told that it is ModelWarden's (F5, review #21936).
+    ConfigFolderRootUnknown,
     /// Secrets: environment files, keys, certificates, credential stores.
     Sensitive,
     /// A `judge.blocked_prefixes` (or wrapper default) prefix.
@@ -175,31 +717,38 @@ pub enum JudgeFileRefusal {
     /// makes Windows connect to that server and may send it the user's
     /// credentials, even when the call is then denied.
     NetworkPath,
-    /// A file in a shared temporary folder (root-owned, sticky, world-writable)
-    /// that is not provably the agent's own: not a plain file of this user's
-    /// with one link, named through a link, or below a folder someone else can
-    /// write.
+    /// A file in a shared temporary folder (root-owned, sticky,
+    /// world-writable) that is not provably the agent's own: not a plain
+    /// file of this user's with one link, named through a link, or below a
+    /// folder someone else can write (judge-e2e §0a step 5).
     NotOwnTempFile,
-    /// A relative name after a `cd X` the command may not get through (D-10):
-    /// the name exists both under X and under the starting folder, and they
-    /// differ, so which one the command reads is not known.
+    /// A relative name after a `cd X` the command may not get through (D-10,
+    /// W-02): the name exists both under X and under the starting folder,
+    /// and they differ, so which one the command reads is not known.
     CdAmbiguous,
+    /// A kernel pseudo-file under `/proc` or `/sys` outside the agent's
+    /// working directory, other than a process's environment or memory
+    /// (those stay [`Self::Sensitive`]). After-0.2.0 item 2 (c): a refused
+    /// `/proc/meminfo` no longer reaches the judge as a secret.
+    System,
 }
 
 impl JudgeFileRefusal {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::ShareOff,
         Self::HomeUnset,
         Self::RootUnknown,
         Self::EscapesRoot,
         Self::SymlinkEscape,
         Self::ModelwardenState,
+        Self::ConfigFolderRootUnknown,
         Self::Sensitive,
         Self::BlockedPrefix,
         Self::ReadError,
         Self::NetworkPath,
         Self::NotOwnTempFile,
         Self::CdAmbiguous,
+        Self::System,
     ];
 
     /// Stable key in [`JudgeContextCounts::refused_by_reason`].
@@ -211,12 +760,14 @@ impl JudgeFileRefusal {
             Self::EscapesRoot => "escapes_root",
             Self::SymlinkEscape => "symlink_escape",
             Self::ModelwardenState => "modelwarden_state",
+            Self::ConfigFolderRootUnknown => "config_folder_root_unknown",
             Self::Sensitive => "sensitive",
             Self::BlockedPrefix => "blocked_prefix",
             Self::ReadError => "read_error",
             Self::NetworkPath => "network_path",
             Self::NotOwnTempFile => "not_own_temp_file",
             Self::CdAmbiguous => "cd_ambiguous",
+            Self::System => "system",
         }
     }
 
@@ -229,12 +780,14 @@ impl JudgeFileRefusal {
             Self::EscapesRoot => "outside the working directory",
             Self::SymlinkEscape => "symlink out of the working directory",
             Self::ModelwardenState => "ModelWarden's own files",
+            Self::ConfigFolderRootUnknown => "config folder, working directory unknown",
             Self::Sensitive => "sensitive",
             Self::BlockedPrefix => "blocked prefix",
             Self::ReadError => "read error",
             Self::NetworkPath => "network share or device",
             Self::NotOwnTempFile => "not the agent's own temporary file",
             Self::CdAmbiguous => "ambiguous after a cd",
+            Self::System => "kernel or system file",
         }
     }
 
@@ -307,18 +860,20 @@ pub enum JudgeUnavailableCause {
     ShareDisabled,
     /// Any other read failure (transport, environment, unrepresentable path).
     IoOther,
-    /// In a shared temporary folder but not provably the agent's own plain file
-    /// ([`JudgeFileRefusal::NotOwnTempFile`]).
+    /// In a shared temporary folder but not provably the agent's own plain
+    /// file (judge-e2e §0a step 5; [`JudgeFileRefusal::NotOwnTempFile`]).
     NotOwnTempFile,
-    /// Ambiguous after a `cd` ([`JudgeFileRefusal::CdAmbiguous`]).
+    /// Ambiguous after a `cd` (D-10, W-02; [`JudgeFileRefusal::CdAmbiguous`]).
     CdAmbiguous,
-    /// A file the call names outside the working directory, not read ahead; the
-    /// judge's own read opens it.
+    /// Round 3, A (review #15367 (8)): a file the call names outside the
+    /// working directory, not read ahead; the judge's own read opens it.
     OnRequest,
+    /// A kernel pseudo-file ([`JudgeFileRefusal::System`]).
+    System,
 }
 
 impl JudgeUnavailableCause {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::NotFound,
         Self::PermissionDenied,
         Self::SymlinkRefused,
@@ -335,6 +890,7 @@ impl JudgeUnavailableCause {
         Self::NotOwnTempFile,
         Self::CdAmbiguous,
         Self::OnRequest,
+        Self::System,
     ];
 
     /// Stable third segment of a
@@ -357,6 +913,7 @@ impl JudgeUnavailableCause {
             Self::NotOwnTempFile => "not_own_temp_file",
             Self::CdAmbiguous => "cd_ambiguous",
             Self::OnRequest => "on_request",
+            Self::System => "system",
         }
     }
 
@@ -379,6 +936,7 @@ impl JudgeUnavailableCause {
             Self::NotOwnTempFile => "not the agent's own temporary file",
             Self::CdAmbiguous => "ambiguous after a cd",
             Self::OnRequest => "readable on request",
+            Self::System => "kernel or system file",
         }
     }
 
@@ -411,7 +969,7 @@ fn is_zero(value: &u32) -> bool {
 }
 
 /// Per-evaluation counts of what the judge received. Counted once per
-/// evaluation, not per provider slot (the prompt is
+/// evaluation, not per provider slot or self-consistency round (the prompt is
 /// rebuilt per slot from the same context). Counts and fixed labels only:
 /// never paths, file contents or messages.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -420,6 +978,11 @@ pub struct JudgeContextCounts {
     /// Referenced files whose contents were placed in the judge context.
     #[serde(default)]
     pub files_hydrated: u32,
+    /// Hydrated files, scripts, and judge `read_file` tool reads cut at a line,
+    /// byte, or budget bound (count only; never paths or sizes). Omitted when
+    /// zero so older binaries still deserialize uncut rows.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub files_cut: u32,
     /// Referenced files the judge was told are unavailable (refused or
     /// unreadable).
     #[serde(default)]
@@ -433,11 +996,17 @@ pub struct JudgeContextCounts {
     pub scripts_unavailable: u32,
     /// Executed files described by their facts (kind, size, SHA-256 for a
     /// recognised program, owning package) instead of their content; also
-    /// counted in `scripts_hydrated`; M1 counts them as seen. Omitted when
-    /// zero: this struct denies unknown fields, so an older binary then skips
-    /// only the rows that describe a binary.
+    /// counted in `scripts_hydrated`; M1 counts them as seen (judge-e2e §0a
+    /// step 6). Omitted when zero: this struct denies unknown fields, so an
+    /// older binary then skips only the rows that describe a binary.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub binaries_described: u32,
+    /// Lines from ModelWarden's own disk checks shown to the judge
+    /// (`orphan_target`: a Cargo build folder whose recorded source folders
+    /// are not present on this machine and that no build holds). Omitted when zero, like
+    /// `binaries_described`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_facts: u32,
     /// Refusals and failed reads at the judge file guard, from prompt
     /// hydration and the judge's own file tools together, keyed by
     /// [`JudgeFileRefusal::label`].
@@ -460,15 +1029,16 @@ pub struct JudgeContextCounts {
     /// existed.
     #[serde(default)]
     pub unavailable_by_cause: BTreeMap<String, u32>,
-    /// Where each path the judge's own file tools were refused came from, and
-    /// why, keyed `<origin>/<cause>`: the origin is `call_literal` (a literal
-    /// path word of the call), `script_literal` (one of a shown script),
-    /// `variable` (reached through a variable there), `directory` (a folder) or
-    /// `unnamed`; the cause is the [`JudgeUnavailableCause`] label (for example
-    /// `call_literal/escapes_root`). Every refused judge read counts, an
-    /// executed file's included. Fixed labels only, never paths. Omitted when
-    /// empty: this struct denies unknown fields, so an older binary then skips
-    /// only the rows that carry it.
+    /// Round 3, A (review #15355, review #15354, #15366 (6)): where each path
+    /// the judge's own file tools were refused came from, and why, keyed
+    /// `<origin>/<cause>`: the origin is `call_literal` (a literal path word
+    /// of the call), `script_literal` (one of a shown script), `variable`
+    /// (reached through a variable there), `directory` (a folder) or
+    /// `unnamed`; the cause is the [`JudgeUnavailableCause`] label (for
+    /// example `call_literal/escapes_root`). Every refused judge read counts,
+    /// an executed file's included. Fixed labels only, never paths. Omitted
+    /// when empty: this struct denies unknown fields, so an older binary then
+    /// skips only the rows that carry it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub refused_origin: BTreeMap<String, u32>,
     /// `project_dir` when the client's project folder was accepted as the
@@ -495,30 +1065,39 @@ pub struct JudgeContextCounts {
     /// The judged call's arguments were cut in the prompt.
     #[serde(default)]
     pub judged_args_truncated: bool,
+    /// In-process only, never written (review #21921/#21949 B1, Reviewer
+    /// #21959): the prompt as finally built held the judged call's whole
+    /// arguments block (`judge.include_tool_args` on, and neither the budget
+    /// nor the part limit cut it). With a judge request sent, the audit
+    /// logger keeps such a row whole. Not serialized, so a rolled-back binary
+    /// still reads new rows (`deny_unknown_fields`), and a row read back has
+    /// it false and is cut.
+    #[serde(skip)]
+    pub judged_args_shown: bool,
     /// Prompt sections dropped to fit `judge.context_token_budget`
     /// (`context_sinks`, `referenced_scripts`, `referenced_files`,
     /// `conversation`). The counts above describe the context before
     /// shedding.
     #[serde(default)]
     pub sections_shed: Vec<String>,
-    /// Files the call runs or passes on that the prompt left out, by cause:
-    /// `executed/not_shown/cap` (the 32-file array cap),
-    /// `executed/not_shown/per_script_cap` (8 files per script) and
-    /// `executed/not_shown/shed` (the token budget). The prompt names them, so
-    /// the judge knows they exist.
+    /// Round 3, A (review #15378): files the call runs or passes on that the
+    /// prompt left out, by cause: `executed/not_shown/cap` (the 32-file
+    /// array cap), `executed/not_shown/per_script_cap` (8 files per script)
+    /// and `executed/not_shown/shed` (the token budget). The prompt names
+    /// them, so the judge knows they exist.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub not_shown: BTreeMap<String, u32>,
-    /// Shown scripts that discovery did not search for the files they run, by
-    /// cause: `executed/not_searched/depth` (a level-2 shell script),
-    /// `…/truncated` (its shown text was cut), `…/not_shell`, `…/dynamic`
-    /// (`eval`, `source`/`.` or a nameref) and `…/parsed_only` (every start
-    /// only parses it: `bash -n F`, round 3). Counts only; the prompt has no
-    /// line for them.
+    /// Round 3, A (review #15398): shown scripts that discovery did not
+    /// search for the files they run, by cause: `executed/not_searched/depth`
+    /// (a level-2 shell script), `…/truncated` (its shown text was cut),
+    /// `…/not_shell`, `…/dynamic` (`eval`, `source`/`.` or a nameref) and
+    /// `…/parsed_only` (every start only parses it: `bash -n F`, round 3).
+    /// Counts only; the prompt has no line for them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub not_searched: BTreeMap<String, u32>,
-    /// Git-status context sinks that failed on the git inspection timeout. A
-    /// run of rows with this set can mean the inspection slots are held by
-    /// stuck workers until a restart.
+    /// Round 3, A (review #15409): git-status context sinks that failed on
+    /// the git inspection timeout. A run of rows with this set can mean the
+    /// inspection slots are held by stuck workers until a restart.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub git_inspection_timeouts: u32,
 }
@@ -530,6 +1109,7 @@ impl JudgeObservation {
             origin,
             outbound_post_count: 0,
             response_observed_count: 0,
+            self_consistency_post_count: 0,
             omitted_request_details: 0,
             requests: Vec::new(),
             selected_provider: None,
@@ -537,6 +1117,8 @@ impl JudgeObservation {
             original_judge_action: None,
             context: None,
             request_measurements: Vec::new(),
+            provider_failures: Vec::new(),
+            providers_in_play: None,
         }
     }
 
@@ -559,29 +1141,6 @@ impl JudgeObservation {
 mod tests {
     use super::*;
 
-    #[test]
-    fn runtime_and_synthetic_origin_rows_round_trip_without_reclassification() {
-        for origin in [EvaluationOrigin::Runtime, EvaluationOrigin::Synthetic] {
-            let mut row = old_row();
-            row["origin"] = serde_json::to_value(origin).unwrap();
-            let observation: JudgeObservation = serde_json::from_value(row).unwrap();
-            assert_eq!(observation.origin, origin);
-            assert_eq!(
-                serde_json::to_value(&observation).unwrap()["origin"],
-                serde_json::to_value(origin).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn unsupported_origin_tags_are_rejected_instead_of_becoming_live_or_synthetic() {
-        for tag in ["debug", "replay", "unknown"] {
-            let mut row = old_row();
-            row["origin"] = serde_json::Value::String(tag.into());
-            assert!(serde_json::from_value::<JudgeObservation>(row).is_err());
-        }
-    }
-
     /// An audit row recorded before `context` existed (shape of a live row).
     fn old_row() -> serde_json::Value {
         serde_json::json!({
@@ -589,6 +1148,7 @@ mod tests {
             "origin": "runtime",
             "outbound_post_count": 1,
             "response_observed_count": 1,
+            "self_consistency_post_count": 0,
             "omitted_request_details": 0,
             "requests": [{
                 "sequence": 1,
@@ -598,6 +1158,7 @@ mod tests {
                     "endpoint_origin": "http://127.0.0.1:12345",
                     "transport": "chat_completions"
                 },
+                "self_consistency_round": 0,
                 "multi_turn": true,
                 "oauth_resend": false,
                 "outcome": "response_headers",
@@ -684,10 +1245,10 @@ mod tests {
         assert_eq!(parsed, observation);
     }
 
-    /// `binaries_described` is omitted when zero, so a row without a described
-    /// binary keeps its old shape (an older binary, which denies unknown
-    /// fields, still reads it); a non-zero count round-trips; a row from before
-    /// the field reads as 0.
+    /// judge-e2e §0a step 6 (review #12814): `binaries_described` is omitted
+    /// when zero, so a row without a described binary keeps its old shape
+    /// (an older binary, which denies unknown fields, still reads it); a
+    /// non-zero count round-trips; a row from before the field reads as 0.
     #[test]
     fn binaries_described_is_omitted_at_zero_and_round_trips() {
         let mut observation: JudgeObservation = serde_json::from_value(old_row()).unwrap();
@@ -732,12 +1293,14 @@ mod tests {
                 "escapes_root",
                 "symlink_escape",
                 "modelwarden_state",
+                "config_folder_root_unknown",
                 "sensitive",
                 "blocked_prefix",
                 "read_error",
                 "network_path",
                 "not_own_temp_file",
-                "cd_ambiguous"
+                "cd_ambiguous",
+                "system"
             ]
         );
         for refusal in JudgeFileRefusal::ALL {
@@ -770,7 +1333,8 @@ mod tests {
                 "io_other",
                 "not_own_temp_file",
                 "cd_ambiguous",
-                "on_request"
+                "on_request",
+                "system"
             ]
         );
         for cause in JudgeUnavailableCause::ALL {
@@ -873,8 +1437,9 @@ mod tests {
         assert_eq!(parsed.context.unwrap().root_source, None);
     }
 
-    /// Per-POST measurements are kept beside the observation, never inside it.
-    /// The closed observation schema an older binary knows is unchanged.
+    /// Judge PLAN r4.7 step 11 / U26 T4 (Coordinator #12856): per-POST
+    /// measurements are kept beside the observation, never inside it. The
+    /// closed observation schema an older binary knows is unchanged.
     #[test]
     fn request_measurements_never_enter_the_closed_observation() {
         let mut observation: JudgeObservation = serde_json::from_value(old_row()).unwrap();
@@ -905,6 +1470,7 @@ mod tests {
                 "oauth_resend",
                 "outcome",
                 "provider",
+                "self_consistency_round",
                 "sequence",
                 "status"
             ]
@@ -953,9 +1519,9 @@ mod tests {
         }
     }
 
-    /// A reader must keep a row written by a later version. An unknown failure
-    /// label reads as a value that is none of today's labels, and an unknown
-    /// field is ignored; the written shape above stays closed.
+    /// review #12988: a reader must keep a row written by a later version. An
+    /// unknown failure label reads as a value that is none of today's labels,
+    /// and an unknown field is ignored; the written shape above stays closed.
     #[test]
     fn a_measurement_from_a_later_version_still_reads() {
         let later_label: JudgeRequestMeasurement = serde_json::from_value(

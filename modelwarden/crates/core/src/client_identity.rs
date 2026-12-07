@@ -1,9 +1,11 @@
-//! Terminal (agent session) identity for Audit and Logs.
+//! Terminal (agent session) identity for Audit and Logs (user04).
 //!
 //! [`ClientIdentity`] is a display copy of what a client reported about the
-//! session a call came from. It never decides a verdict, a session gate, a
-//! denial limit or a judge prompt, and never changes the judge's file root. It
-//! is never sent to the portal, telemetry or contribution. Local desktop
+//! session a call came from. It never decides a verdict, a session gate, or a
+//! denial limit, and never changes the judge's file root. Its `host` field may
+//! only *narrow* a loopback-verified local standing-grant lookup (never select
+//! or widen a machine). It is never sent to the portal, telemetry or
+//! contribution. Local desktop
 //! approval cards use its sanitized client and terminal display labels. A log
 //! drain receives it only when that drain opts in
 //! (`logging.drains[].include_terminal_identity`).
@@ -102,6 +104,15 @@ pub struct ClientIdentity {
     /// Fields the sanitizer changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adjusted: Vec<FieldAdjustment>,
+    /// The OS of the machine the agent runs on as its plugin reported it
+    /// (`linux`, `windows`, `macos`), or the proxy host's when it reported
+    /// nothing usable: the OS whose judge read lists applied (owner #20126).
+    /// A display copy; the selection never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_os: Option<String>,
+    /// `reported`, or `default` when the proxy host's OS was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_os_source: Option<String>,
 }
 
 fn unknown_client() -> String {
@@ -184,6 +195,10 @@ pub enum IdentitySource {
     /// Mistral Vibe's `x-affinity` header (its session family's root id),
     /// read only when no session header is present.
     AffinityHeader,
+    /// Display-only client attribution from `x-modelwarden-client` or
+    /// `User-Agent` when no explicit session was present. Carries only
+    /// `client` (never `cwd`, `project_dir`, `host`, or terminal bucket).
+    UserAgent,
     #[default]
     #[serde(other)]
     Unknown,
@@ -273,6 +288,8 @@ impl ClientIdentity {
             terminal_name_source: None,
             source,
             adjusted: Vec::new(),
+            client_os: None,
+            client_os_source: None,
         };
         if let Some(client) = identity.sanitized(IdentityField::Client, client) {
             identity.client = client;
@@ -299,6 +316,13 @@ impl ClientIdentity {
     /// empty value after cleanup leaves it absent.
     pub fn set_client_version(&mut self, raw: &str) {
         self.client_version = self.sanitized(IdentityField::ClientVersion, raw);
+    }
+
+    /// Names the call's client OS and where it came from (owner #20126).
+    /// Closed values only, so nothing the client sent is copied.
+    pub fn set_client_os(&mut self, report: crate::config::ClientOsReport) {
+        self.client_os = Some(report.os.as_str().to_owned());
+        self.client_os_source = Some(report.source.as_str().to_owned());
     }
 
     /// The client label with its reported plugin version (`opencode/1.0.0`),
@@ -593,6 +617,10 @@ pub fn terminal_view(
     }
     let short = short_session(session_id);
     match identity {
+        // Display-only attribution without an explicit session names the
+        // client in traces/audit detail without fabricating a synthetic
+        // terminal session bucket (e.g. `s:model:...`).
+        Some(identity) if identity.source == IdentitySource::UserAgent => unknown(),
         Some(identity) => {
             // Stored values passed the sanitizer; rows from elsewhere may not
             // have, so the displayed folder is cleaned again.
@@ -1061,12 +1089,12 @@ mod tests {
     fn label_uses_last_component_and_last_eight() {
         let session = "0f4e9a7c-1d2b-4c3a-9e8f-7a6b3f9c2a1b";
         let cases = [
-            ("/path/to/ModelWarden", "ModelWarden"),
-            ("/path/to/ModelWarden/", "ModelWarden"),
-            ("/path/to/ModelWarden//", "ModelWarden"),
-            ("C:\\Users\\user\\ModelWarden", "ModelWarden"),
-            ("C:\\Users\\user\\ModelWarden\\", "ModelWarden"),
-            ("C:/Users/user/mixed\\ModelWarden", "ModelWarden"),
+            ("/home/alice/projects/ModelWarden", "ModelWarden"),
+            ("/home/alice/projects/ModelWarden/", "ModelWarden"),
+            ("/home/alice/projects/ModelWarden//", "ModelWarden"),
+            ("C:\\Users\\alice\\ModelWarden", "ModelWarden"),
+            ("C:\\Users\\alice\\ModelWarden\\", "ModelWarden"),
+            ("C:/Users/alice/mixed\\ModelWarden", "ModelWarden"),
             ("\\\\server\\share\\", "share"),
             ("C:\\", "C:"),
             ("C:", "C:"),
@@ -1270,6 +1298,7 @@ mod tests {
             (IdentitySource::SessionHeader, "session_header"),
             (IdentitySource::ClientMetadata, "client_metadata"),
             (IdentitySource::AffinityHeader, "affinity_header"),
+            (IdentitySource::UserAgent, "user_agent"),
         ] {
             assert_eq!(serde_json::to_value(source).unwrap(), json!(name));
         }
@@ -1589,9 +1618,9 @@ mod tests {
     #[test]
     fn a_terminal_name_round_trips_and_an_unknown_stored_source_reads_as_unknown() {
         let mut identity = ClientIdentity::new("claude-code", IdentitySource::Hook);
-        identity.set_terminal_name("Reviewer", Some("claude_code_custom_title"));
+        identity.set_terminal_name("Worker", Some("claude_code_custom_title"));
         let value = serde_json::to_value(&identity).unwrap();
-        assert_eq!(value["terminal_name"], "Reviewer");
+        assert_eq!(value["terminal_name"], "Worker");
         assert_eq!(value["terminal_name_source"], "claude_code_custom_title");
         assert_eq!(
             serde_json::from_value::<ClientIdentity>(value).unwrap(),

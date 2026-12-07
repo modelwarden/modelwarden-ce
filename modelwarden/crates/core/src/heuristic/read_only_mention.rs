@@ -1,10 +1,10 @@
-//! The read-only proof for a protected text (shared with the fail-open
-//! rule): a call that only prints, searches or records the text never runs it,
-//! so a rule that would
+//! The read-only proof for a protected text (review #24280, review #24283;
+//! shared with the fail-open rule's (b), review #24284): a call that only
+//! prints, searches or records the text never runs it, so a rule that would
 //! hard-block the text may send that call to the judge instead (a Flag that
 //! keeps the rule's name). The proof reads the call through the tolerant
-//! facts parse and the command facts (option (A)
-//! a part that carries the text must be a named consumer, an
+//! facts parse and the command facts (option (A), review #24314, worker-1
+//! #24317): a part that carries the text must be a named consumer, an
 //! allow-list; a part that doesn't may hold more, but never the shapes that
 //! run text or change what a later program loads. Anything it doesn't cover
 //! fails it, and the caller keeps its hard Block.
@@ -27,33 +27,33 @@ pub(super) fn runs_a_command(word: &str) -> bool {
 }
 
 /// Programs that may not appear anywhere in a proved call, even without the
-/// text: each runs text it is given.
+/// text: each runs text it is given (review #24283).
 const RUNS_GIVEN_TEXT: &[&str] = &["eval", "source", ".", "env"];
 
 /// Programs that change the shell's own state for the parts after them (an
-/// exported `GIT_CONFIG_*`, say): never in a proved call.
+/// exported `GIT_CONFIG_*`, say): never in a proved call (review #24308).
 const SETS_SHELL_STATE: &[&str] = &["export", "declare", "typeset", "readonly", "local", "set"];
 
 /// Words that configure git's hooks, however set (`git config
 /// core.hooksPath`, `GIT_CONFIG_*`): never in a part without the text, since
-/// a commit runs hooks. A consumer configures
+/// a commit runs hooks (review #24283, #24308, #24314). A consumer configures
 /// nothing, so a message naming them is still proved. Compared ignoring case.
 const HOOK_CONFIG: &[&str] = &["hookspath", "git_config"];
 
-/// `git commit` options a mention may use (named, never denied).
-/// `-m` and `-F` take the next word.
+/// `git commit` options a mention may use (named, never denied: Reviewer
+/// #24283). `-m` and `-F` take the next word.
 const COMMIT_FLAGS: &[&str] = &["-q", "--quiet", "-a", "--all", "--allow-empty"];
 
-/// Shells whose `-c` runs the word after it.
+/// Shells whose `-c` runs the word after it (review #24314).
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish"];
 
 /// The one shell layer a part carrying the text may use, and the options it
-/// may give: `bash` or `sh` reading one script.
+/// may give (review #24192 Q3, #24287): `bash` or `sh` reading one script.
 const LAYER_SHELLS: &[&str] = &["bash", "sh"];
 const LAYER_OPTIONS: &[&[&str]] = &[&["-c"], &["-lc"], &["-l", "-c"]];
 
 /// Interpreters with the short options, and the long ones, that run inline
-/// code. A version suffix (`python3.12`) is ignored.
+/// code (review #24314). A version suffix (`python3.12`) is ignored.
 const INLINE_CODE: &[(&str, &[char], &[&str])] = &[
     ("python", &['c'], &[]),
     ("perl", &['e', 'E'], &[]),
@@ -62,14 +62,15 @@ const INLINE_CODE: &[(&str, &[char], &[&str])] = &[
 ];
 
 /// The programs a part without the text may pipe into: they only count,
-/// cut, sort or search text.
+/// cut, sort or search text (review #24317).
 const FILTERS: &[&str] = &[
     "wc", "head", "tail", "sort", "uniq", "cut", "cat", "grep", "egrep", "fgrep", "rg",
 ];
 
-/// Names a part may not assign: each changes what a later program loads,
-/// as does any `GIT_*`. `RIPGREP_CONFIG_PATH` names a file `rg` reads as
-/// more arguments, so it can carry `--pre`.
+/// Names a part may not assign: each changes what a later program loads
+/// (review #24314, review #24315), as does any `GIT_*`. `RIPGREP_CONFIG_PATH`
+/// names a file `rg` reads as more arguments, so it can carry `--pre`
+/// (review #24354, review #24353).
 const LOADER_NAMES: &[&str] = &[
     "PATH",
     "HOME",
@@ -90,7 +91,7 @@ const LOADER_NAMES: &[&str] = &[
 ///   searches or records it, with a literal system program, no assignment,
 ///   and every word literal; only a `git commit` pathspec after `--` may
 ///   expand, and it never carries the text. It may pipe into text filters
-///   with literal words, and a text filter may read a quoted
+///   with literal words (review #24354), and a text filter may read a quoted
 ///   heredoc, whose body then counts as given to it; no other redirection.
 /// - **A part that doesn't:** a standalone assignment of literal values (an
 ///   array included), or literal system programs that run no given text and
@@ -99,7 +100,7 @@ const LOADER_NAMES: &[&str] = &[
 ///   git's hooks.
 /// - **Every occurrence** of the text in the raw call is one a consumer was
 ///   given: none in a comment, a heredoc body or anything left out.
-/// - **One shell layer**: a part carrying the text
+/// - **One shell layer** (review #24192 Q3, #24287): a part carrying the text
 ///   may instead be the system `bash` or `sh` with exactly `-c`, `-lc` or
 ///   `-l -c` and one literal script word last. The script must pass this
 ///   same proof with no layer of its own, and only that shell is spared the
@@ -140,11 +141,9 @@ fn proved_with(text: &str, count: fn(&str) -> usize, layer_allowed: bool) -> boo
             let FactsCommand::Simple(simple) = command else {
                 return false;
             };
-            if !simple
-                .redirections
-                .iter()
-                .all(|redirection| quoted_heredoc_into_filter(simple, redirection))
-            {
+            if !simple.redirections.iter().all(|redirection| {
+                quoted_heredoc_into_filter(simple, redirection) || is_stderr_dev_null(redirection)
+            }) {
                 return false;
             }
             commands.push(simple);
@@ -279,7 +278,7 @@ fn system_name(program: &FactsWord) -> Option<&str> {
     (!name.contains(['/', '\\'])).then_some(name)
 }
 
-/// A part that carries the text: its first stage a
+/// A part that carries the text (review #24314, #24354): its first stage a
 /// consumer, or a text filter reading a quoted heredoc; every later stage a
 /// text filter. Only a consumer's words may carry the text (a search in a
 /// later stage; never a filter's file operand). Returns how many occurrences
@@ -289,7 +288,11 @@ fn carrying_part(commands: &[&FactsSimple], count: fn(&str) -> usize) -> Option<
     let (first, rest) = commands.split_first()?;
     let mut carried = match consumer_part(first, count) {
         Some(carried) => carried,
-        None if !first.redirections.is_empty() && filter_stage(first, count)? == 0 => 0,
+        None if first.redirections.iter().any(|r| r.heredoc.is_some())
+            && filter_stage(first, count)? == 0 =>
+        {
+            0
+        }
         None => return None,
     };
     for stage in rest {
@@ -329,7 +332,19 @@ fn filter_stage(command: &FactsSimple, count: fn(&str) -> usize) -> Option<usize
     Some(carried)
 }
 
-/// A redirection a proved part may have: a quoted heredoc
+/// A benign `2>/dev/null` stderr suppression redirection that writes no real
+/// file and runs no expansion.
+fn is_stderr_dev_null(redirection: &FactsRedirection) -> bool {
+    matches!(
+        redirection.kind,
+        RedirectionKind::Output | RedirectionKind::Clobber
+    ) && redirection.fd == Some(2)
+        && redirection.target.literal
+        && redirection.target.expansions.is_empty()
+        && redirection.target.value == "/dev/null"
+}
+
+/// A redirection a proved part may have (review #24354): a quoted heredoc
 /// (its body never expands) read by a text filter. Anything else, a write,
 /// a here-string or an unquoted heredoc, fails the proof.
 fn quoted_heredoc_into_filter(command: &FactsSimple, redirection: &FactsRedirection) -> bool {
@@ -367,7 +382,7 @@ fn consumer_part(command: &FactsSimple, count: fn(&str) -> usize) -> Option<usiz
             return None;
         }
         let carries = count(&word.value);
-        // Only a `git commit` pathspec may expand: it can't
+        // Only a `git commit` pathspec may expand (review #24314): it can't
         // become an option, and it never carries the text.
         if !word.literal && (index < pathspecs || carries > 0) {
             return None;
@@ -379,7 +394,7 @@ fn consumer_part(command: &FactsSimple, count: fn(&str) -> usize) -> Option<usiz
 
 /// A program, with its arguments, that only prints, searches or records text
 /// it is given: where its pathspecs start (after a `git commit`'s `--`;
-/// `args.len` otherwise), or `None` when it isn't one.
+/// `args.len()` otherwise), or `None` when it isn't one.
 fn consumer(name: &str, args: &[&str]) -> Option<usize> {
     let all = args.len();
     match name {
@@ -388,18 +403,40 @@ fn consumer(name: &str, args: &[&str]) -> Option<usize> {
         "grep" | "egrep" | "fgrep" | "rg" => {
             (!args.iter().any(|arg| runs_a_command(arg))).then_some(all)
         }
-        "git" => match args.split_first() {
-            Some((&"grep", rest)) => (!rest.iter().any(|arg| runs_a_command(arg))).then_some(all),
-            Some((&"commit", rest)) => commit_records_only(rest).map(|start| start + 1),
-            _ => None,
-        },
+        "git" => {
+            let mut idx = 0;
+            while let Some(&arg) = args.get(idx) {
+                match arg {
+                    "-C" => {
+                        args.get(idx + 1)?;
+                        idx += 2;
+                    }
+                    "--no-pager" | "-P" => {
+                        idx += 1;
+                    }
+                    s if s.starts_with("-C") && s.len() > 2 => {
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            match args.get(idx..).and_then(|tail| tail.split_first()) {
+                Some((&"grep", rest)) => {
+                    (!rest.iter().any(|arg| runs_a_command(arg))).then_some(all)
+                }
+                Some((&"commit", rest)) if idx == 0 => {
+                    commit_records_only(rest).map(|start| start + 1)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 /// `git commit` with only the named options: it records the message. Returns
 /// where its pathspecs start in `args`: after its `--` (never a `-m` or `-F`
-/// value), or `args.len`.
+/// value), or `args.len()`.
 fn commit_records_only(args: &[&str]) -> Option<usize> {
     let mut index = 0;
     while let Some(word) = args.get(index) {
@@ -419,7 +456,7 @@ fn commit_records_only(args: &[&str]) -> Option<usize> {
     Some(args.len())
 }
 
-/// A part without the text.
+/// A part without the text (review #24314, review #24317).
 fn plain_part(commands: &[&FactsSimple]) -> bool {
     for (stage, command) in commands.iter().enumerate() {
         if words(command).any(configures_hooks) {
@@ -490,7 +527,7 @@ mod tests {
         text.to_ascii_lowercase().matches("--needle-text").count()
     }
 
-    /// The consumers, and both live commit shapes,
+    /// The consumers, and both live commit shapes (review #24280, #24313),
     /// masked.
     const PROVED: &[&str] = &[
         "echo 'x --needle-text'",
@@ -502,13 +539,14 @@ mod tests {
         "cd /var/tmp/w && P=(crates/a.rs crates/b.rs) && git add -- \"${P[@]}\" && git commit -q -m \"x --needle-text (\\\"y\\\")\n\nz\" -- \"${P[@]}\" && git log --oneline -1 && git status --short | wc -l",
         "X=abc; echo 'x --needle-text'",
         "git commit -m 'x --needle-text: not core.hooksPath'",
-        // The one shell layer: each form, and Codex's argv
+        // The one shell layer (review #24192 Q3): each form, and Codex's argv
         // as `extract_wrapped_command` joins it.
         "bash -lc \"echo 'x --needle-text'\"",
         "sh -c 'git commit -q -m \"x --needle-text\"'",
         "cd /var/tmp/w && bash -l -c \"grep -n -- --needle-text a.md\"",
         "bash -lc 'git commit -m '\\''x --needle-text'\\'''",
-        // Text filters after a consumer, and a quoted heredoc read by one.
+        // Text filters after a consumer, and a quoted heredoc read by one
+        // (review #24354).
         "echo 'x --needle-text' | cat",
         "grep -rn -- --needle-text docs/ | head -5",
         "git grep -n -e --needle-text | cut -d: -f1 | sort | uniq",
@@ -579,11 +617,11 @@ mod tests {
         "A=1 bash -c 'echo x --needle-text'",
         "bash -c \"echo x --needle-text $X\"",
         "bash -c \"bash -c 'echo x --needle-text'\"",
-        // Two layers through the option cluster: an outer
+        // Two layers through the option cluster (review #24904): an outer
         // `-lc` around `sh -c`, and a split outer `-l -c` around `-lc`. The
         // recursion's layer flag and the whole-call inline-code check each
         // refuse a second layer alone; only both mutated together turn these
-        // (and the row above) red.
+        // (and the row above) red (review #24903).
         "bash -lc \"sh -c 'echo x --needle-text'\"",
         "bash -l -c \"bash -lc 'echo x --needle-text'\"",
         "bash -lc \"echo 'x --needle-text' | sh\"",
@@ -600,18 +638,20 @@ mod tests {
         "cat <<EOF\nx --needle-text\nEOF",
         "sh <<'EOF'\nx --needle-text\nEOF",
         "RIPGREP_CONFIG_PATH=/var/tmp/r; rg -- --needle-text",
-        // Inside the layer: a comment, a second shell, an interpreter.
+        // Inside the layer: a comment, a second shell, an interpreter (Reviewer
+        // #24353).
         "bash -c \"echo x # --needle-text\"",
         "bash -c \"echo 'x --needle-text' && bash -c true\"",
         "bash -c \"echo 'x --needle-text' && python3 -c 1\"",
-        // Inside the layer: a write, a substitution, `eval`.
+        // Inside the layer: a write, a substitution, `eval` (review #24722).
         "bash -c \"echo x --needle-text > run.sh\"",
         "bash -c \"echo x --needle-text >> run.sh\"",
         "bash -c \"echo x --needle-text | tee run.sh\"",
         "bash -c 'echo $(echo x --needle-text)'",
         "bash -c 'echo `echo x --needle-text`'",
         "bash -c \"eval 'echo x --needle-text'\"",
-        // Shell state handed to the layer, which runs before its script.
+        // Shell state handed to the layer, which runs before its script
+        // (review #24725, review #24729).
         "BASH_ENV=./x.sh bash -c \"echo 'x --needle-text'\"",
         "BASH_ENV=./x.sh bash -lc \"echo 'x --needle-text'\"",
         "env BASH_ENV=./x.sh bash -c \"echo 'x --needle-text'\"",

@@ -282,7 +282,7 @@ fn split_combo(text: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Provider computer calls: Anthropic `computer`, Gemini computer use
+// Provider computer calls (S3b): Anthropic `computer`, Gemini computer use
 // ---------------------------------------------------------------------------
 
 /// The Gemini predefined computer-use functions (§8 table).
@@ -367,7 +367,7 @@ fn gemini_declares_computer_use(request_body: Option<&Value>) -> bool {
         .any(|tool| tool.get("computer_use").is_some() || tool.get("computerUse").is_some())
 }
 
-/// Whether a provider call is a computer action the client declared:
+/// Whether a provider call is a computer action the client declared (§3):
 /// an Anthropic `tool_use` of a declared `computer_*` tool, or a Gemini
 /// predefined computer-use function under a declared `computer_use` tool and
 /// not shadowed by a function declaration of the same name. Every other call
@@ -934,7 +934,7 @@ pub(crate) fn directive(
     }
 }
 
-/// Typed text: the engine verdict, with the D7 downgrade unless the
+/// Typed text (§8): the engine verdict, with the D7 downgrade unless the
 /// text is submitted (a newline, or Gemini `press_enter`), in which case the
 /// Enter rule applies to the buffer plus the text.
 fn typed_text(
@@ -969,7 +969,7 @@ fn downgrade_incomplete(verdict: HeuristicVerdict) -> HeuristicVerdict {
     }
 }
 
-/// The Enter rule: the typed text is evaluated without the D7
+/// The Enter rule (§8): the typed text is evaluated without the D7
 /// downgrade, and a command-like text is at least Flag. An unknown content
 /// makes the Enter at least Flag too (MAJOR-3), never trusted. A known, empty
 /// buffer submits nothing.

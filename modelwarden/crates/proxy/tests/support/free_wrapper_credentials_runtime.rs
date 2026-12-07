@@ -46,7 +46,17 @@ async fn loopback_wrapper_ignores_dormant_remote_inputs_and_reads_the_local_work
     });
     let mut unsupported = raw.clone();
     unsupported["wrapper_runtime"]["mode"] = json!("remote");
-    assert!(serde_json::from_value::<ModelWardenConfig>(unsupported).is_err());
+    let parsed_remote: ModelWardenConfig = serde_json::from_value(unsupported).unwrap();
+    let projected_remote = mw_proxy::free_config::effective_config(&parsed_remote);
+    assert!(matches!(
+        projected_remote.wrapper_runtime.mode,
+        mw_core::config::WrapperMode::Loopback
+    ));
+    assert!(projected_remote.wrapper_runtime.endpoint.is_empty());
+    assert!(projected_remote.wrapper_runtime.wrapper_id.is_empty());
+    assert!(projected_remote.wrapper_runtime.auth_token.is_empty());
+    assert!(projected_remote.wrapper_runtime.auth_token_ref.is_none());
+    assert!(projected_remote.wrapper_runtime.tls_ca_path.is_empty());
 
     let saved_path = root.path().join("config.json");
     let saved = serde_json::to_vec(&raw).unwrap();
@@ -54,9 +64,9 @@ async fn loopback_wrapper_ignores_dormant_remote_inputs_and_reads_the_local_work
         .await
         .unwrap();
     let config: ModelWardenConfig = serde_json::from_value(raw).unwrap();
-    let wrapper = serde_json::to_value(&config.wrapper_runtime).unwrap();
-    assert!(wrapper.get("endpoint").is_none());
-    assert!(wrapper.get("auth_token_ref").is_none());
+    let effective = mw_proxy::free_config::effective_config(&config);
+    assert!(effective.wrapper_runtime.endpoint.is_empty());
+    assert!(effective.wrapper_runtime.auth_token_ref.is_none());
     let built = build_router_with_config_path_and_listener(
         Arc::new(RwLock::new(config)),
         saved_path.clone(),
@@ -102,6 +112,11 @@ fn _free_launch_credential_child() {
                     "protocolVersion":"2025-06-18",
                     "capabilities":{"tools":{}},
                     "serverInfo":{"name":"fixture-launch-child","version":"1"}
+                }
+            }),
+            Some("tools/list") => json!({
+                "jsonrpc":"2.0", "id":id, "result":{
+                    "tools":[{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}]
                 }
             }),
             Some("tools/call") => {

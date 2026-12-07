@@ -1,6 +1,9 @@
-//! The pipeline passes the call's validated working directory to heuristics so
-//! the built-in `write_system_path` rule joins relative paths against where the
-//! agent runs and flags relative paths when no working directory is known.
+//! Wave B item 1 (#20881): the pipeline hands the ordinary heuristics the
+//! call's validated working directory (the owner-mode guard's join base), so
+//! the built-in `write_system_path` row joins a relative path to where the
+//! agent runs, and judges one whose working directory is unknown.
+//! `src/new.rs` resolves under this test process's folder (the crate root,
+//! under /home), so the proxy-folder resolution alone allows it.
 #![cfg(unix)]
 
 use mw_core::arbitration::Arbitrator;
@@ -27,7 +30,7 @@ async fn heuristic_verdict(root: Option<crate::judge_files::JudgeClientRoot>) ->
     }
     let call = ToolCall {
         provider: "anthropic".into(),
-        call_id: "relative-write-cwd".into(),
+        call_id: "wave-b-relative-write".into(),
         name: "Write".into(),
         arguments: json!({"file_path": "src/new.rs", "content": "x"}),
         index: None,
@@ -35,7 +38,7 @@ async fn heuristic_verdict(root: Option<crate::judge_files::JudgeClientRoot>) ->
     pipeline
         .evaluate(
             "00000000-0000-0000-0000-0000000000b1",
-            "relative-write-cwd-session",
+            "wave-b-relative-session",
             &call,
             &config,
         )
@@ -48,7 +51,7 @@ async fn a_relative_write_is_joined_to_the_calls_validated_cwd() {
     let flagged = HeuristicVerdict::Flag("write_system_path".into());
     let call = ToolCall {
         provider: "anthropic".into(),
-        call_id: "relative-write-cwd".into(),
+        call_id: "wave-b-relative-write".into(),
         name: "Write".into(),
         arguments: json!({"file_path": "src/new.rs", "content": "x"}),
         index: None,

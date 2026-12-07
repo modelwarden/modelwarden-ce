@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn output_leakage_native_limits_complete_frames_ignore_incomplete_budget() {
-    let bypass = false;
-    {
+    for bypass in [false] {
         for command in [
             "native-large-response tool-fixture",
             "native-large-response native-single-frame with-prefix tool-fixture",

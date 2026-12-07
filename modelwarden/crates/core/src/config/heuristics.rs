@@ -1,4 +1,4 @@
-//! Heuristic tuning configuration.
+//! Heuristic tuning configuration (plan `heuristic-tier-softening`).
 //!
 //! Two knobs:
 //! - `pattern_tiers`: per-pattern enforcement-tier overrides applied to each
@@ -62,17 +62,17 @@ pub struct HeuristicsConfig {
     /// not set that row's tier; see `HeuristicEngine::evaluate`.
     #[serde(default = "default_incomplete_block_overrides_flag")]
     pub incomplete_block_overrides_flag: bool,
-    /// Programs that never run their arguments: for a listed program, only the
-    /// `unknown_command_runner` row goes quiet (`mxgit grep sudo` only
-    /// searches). Every other rule still applies. Matched by basename, any
-    /// case. Empty by default.
+    /// Programs that never run their arguments (owner #2070): for a listed
+    /// program, only the `unknown_command_runner` row goes quiet (`mxgit grep
+    /// sudo` only searches). Every other rule still applies. Matched by
+    /// basename, any case. Empty by default.
     #[serde(default)]
     pub non_runner_programs: Vec<String>,
-    /// Programs that run the command you can see after `--`: for a listed
-    /// program with a literal `--` and literal words after it, the heuristics
-    /// evaluate those words as a command of their own, with every rule, instead
-    /// of flagging the wrapper. Matched by basename, any case. Empty by
-    /// default.
+    /// Programs that run the command you can see after `--` (owner #2514):
+    /// for a listed program with a literal `--` and literal words after it,
+    /// the heuristics evaluate those words as a command of their own, with
+    /// every rule, instead of flagging the wrapper. Matched by basename, any
+    /// case. Empty by default.
     #[serde(default)]
     pub visible_command_programs: Vec<String>,
 }
@@ -104,11 +104,12 @@ impl HeuristicsConfig {
     /// `env`, `timeout`, …) or a runner word (`sh`, `bash`, `python`, …).
     /// Listing one of those would hide a real runner.
     ///
-    /// `heuristics.visible_command_programs` also takes `program subcommand`: a
-    /// program name, one space and one subcommand word of the same characters,
-    /// not starting with `-`. Only that subcommand, as the program's first
-    /// word, is unwrapped ([`crate::heuristic::visible_entry_runs`]). Any other
-    /// entry with a space is refused, as before.
+    /// `heuristics.visible_command_programs` also takes `program subcommand`
+    /// (review #16127, #16176): a program name, one space and one subcommand
+    /// word of the same characters, not starting with `-`. Only that
+    /// subcommand, as the program's first word, is unwrapped
+    /// ([`crate::heuristic::visible_entry_runs`]). Any other entry with a
+    /// space is refused, as before.
     pub fn program_list_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (key, list) in [
@@ -204,7 +205,7 @@ mod tests {
             "version": "heuristics-config-test",
             "heuristics_only": true,
             "judge": {"provider_chain": []},
-            "audit": {"log_dir": "/tmp"},
+            "audit": {"log_dir": "/tmp", "retention_days": 7},
             "heuristics": judge_overrides
         })
     }
@@ -214,7 +215,7 @@ mod tests {
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "t", "heuristics_only": true,
             "judge": {"provider_chain": []},
-            "audit": {"log_dir": "/tmp"}
+            "audit": {"log_dir": "/tmp", "retention_days": 7}
         }))
         .unwrap();
         assert!(config.heuristics.pattern_tiers.is_empty());
@@ -238,7 +239,7 @@ mod tests {
         let omitted: ModelWardenConfig = serde_json::from_value(json!({
             "version": "t", "heuristics_only": true,
             "judge": {"provider_chain": []},
-            "audit": {"log_dir": "/tmp"}
+            "audit": {"log_dir": "/tmp", "retention_days": 7}
         }))
         .unwrap();
         let empty: ModelWardenConfig = serde_json::from_value(base_config_json(json!({}))).unwrap();
@@ -306,7 +307,7 @@ mod tests {
         let config: ModelWardenConfig = serde_json::from_value(json!({
             "version": "t", "heuristics_only": true,
             "judge": {"provider_chain": []},
-            "audit": {"log_dir": "/tmp"},
+            "audit": {"log_dir": "/tmp", "retention_days": 7},
             "heuristic_patterns": [{
                 "name": "my_custom_pattern", "pattern_type": {"CommandMatch": ["bash"]},
                 "risk_level": "low", "enabled": "judge", "allowed_dirs": null

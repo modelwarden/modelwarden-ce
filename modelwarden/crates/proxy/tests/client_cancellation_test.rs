@@ -74,6 +74,11 @@ impl Wire {
             }
         }
     }
+    fn buffered_request(self) -> Value {
+        let mut req = self.request();
+        req["stream"] = json!(false);
+        req
+    }
     fn prefix(self) -> String {
         match self {
         Self::Chat => format!("data: {}\n\n", json!({"id":"cancel-chat","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":{"role":"assistant","content":MARKER},"finish_reason":null}]})),
@@ -429,14 +434,19 @@ async fn run_case_with_provider_model(
     let built = build_router_with_config_path_and_kill_switch(Arc::new(RwLock::new(config)), path);
     let (base, _proxy) = serve(built.router.clone()).await;
     let client = reqwest::Client::new();
+    let buffered = is_buffered_bridge(client_wire, upstream_wire);
+    let body = if buffered {
+        client_wire.buffered_request()
+    } else {
+        client_wire.request()
+    };
     let request = client
         .post(format!("{base}{}", client_wire.path()))
         .bearer_auth(KEY)
         .header("x-api-key", KEY)
-        .json(&client_wire.request());
+        .json(&body);
     let response_task = tokio::spawn(async move { request.send().await });
     wait_for_upstream_selected(&built, &peer).await;
-    let buffered = is_buffered_bridge(client_wire, upstream_wire);
     if buffered && matches!(ending, Ending::Cancel) {
         assert!(
             !response_task.is_finished(),
@@ -446,7 +456,21 @@ async fn run_case_with_provider_model(
         let _ = response_task.await;
         drop(client);
         wait_for_upstream_drop(&peer).await;
-        assert!(built.error_store.lock().unwrap().is_empty());
+        {
+            let store = built.error_store.lock().unwrap();
+            let reports = store.all(0, 50);
+            assert!(
+                !reports.is_empty(),
+                "buffered cancel records client-gone info"
+            );
+            assert!(
+                reports.iter().all(|r| {
+                    r.fingerprint.as_deref() == Some("protocol_bridge:buffered_stream_client_gone")
+                        && r.severity == mw_core::observability::ErrorSeverity::Info
+                }),
+                "{reports:?}"
+            );
+        }
         assert!(built.audit_store.is_empty());
         assert_eq!(peer.hits.load(Ordering::SeqCst), 1);
         assert_eq!(peer.drops.load(Ordering::SeqCst), 1);
@@ -496,11 +520,16 @@ async fn run_case_with_provider_model(
         return;
     }
     assert_eq!(status, StatusCode::OK);
+    let expected_content_type = if buffered {
+        "application/json"
+    } else {
+        "text/event-stream"
+    };
     assert!(
         response.headers()[header::CONTENT_TYPE]
             .to_str()
             .unwrap()
-            .contains("text/event-stream")
+            .contains(expected_content_type)
     );
     let mut stream = response.bytes_stream();
     let mut received = Vec::new();

@@ -1,6 +1,9 @@
-// Launch marker tests (0.3.31): SessionStart appends one fixed line to
-// CLAUDE_ENV_FILE so processes started through Bash inherit
-// MODELWARDEN_LAUNCHED_BY=claude-code.
+// The launch marker (0.3.31; Security #2, the depth canary): SessionStart
+// appends one fixed line to Claude Code's CLAUDE_ENV_FILE, so every process the
+// session starts through Bash inherits MODELWARDEN_LAUNCHED_BY. Measured with
+// real Claude Code 2.1.332 in a disposable lab (dossier waveb-canary-20261129):
+// the line reaches the session's Bash commands, a child shell and a nested
+// `claude -p`, for a settings hook and for a plugin hook.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -29,6 +32,9 @@ function input(overrides = {}) {
     hook_event_name: "SessionStart", source: "startup", ...overrides };
 }
 
+// The test runner's own environment never reaches the hook (it may carry a
+// marker of its own): only these variables do. Every spawn names its proxy:
+// without MODELWARDEN_BASE_URL the packaged defaults.json would be used.
 function run(args, { env = {}, stdin = JSON.stringify(input()) } = {}) {
   assert.ok(env.MODELWARDEN_BASE_URL, "a hook spawn must name its proxy (MODELWARDEN_BASE_URL)");
   return new Promise((resolve, reject) => {
@@ -82,7 +88,7 @@ describe("launch marker", () => {
     try {
       for (const source of ["startup", "resume", "clear", "compact"]) {
         const file = path.join(freshDir(), "env.sh");
-        writeFileSync(file, "export MW_OTHER_HOOK=1");
+        writeFileSync(file, "export MW_OTHER_HOOK=1"); // another hook's line, with no newline
         const r = await sessionStart({ env: { MODELWARDEN_BASE_URL: proxy.url, CLAUDE_ENV_FILE: file },
           stdin: JSON.stringify(input({ source })) });
         assert.equal(r.code, 0, r.stderr);
@@ -112,6 +118,14 @@ describe("launch marker", () => {
     assert.equal(marked.code, 0);
     assert.match(without.stdout, /not reachable/);
     assert.equal(marked.stdout, without.stdout);
+    assert.equal(readFileSync(file, "utf8"), LINE);
+  });
+
+  test("a settings error returns early, after the marker is written", async () => {
+    const file = path.join(freshDir(), "env.sh");
+    const r = await sessionStart({ env: { MODELWARDEN_BASE_URL: "ftp://proxy.example.test", CLAUDE_ENV_FILE: file } });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /destination refused/); // prepareRequest's error: the return before /health
     assert.equal(readFileSync(file, "utf8"), LINE);
   });
 
@@ -157,7 +171,7 @@ describe("launch marker", () => {
     assert.equal(existsSync(file), false);
   });
 
-  test("through the shipped launcher (run-hook.sh)", { skip: NO_POSIX_SH || IS_WINDOWS }, async () => {
+  test("through the shipped launcher (run-hook.sh)", { skip: NO_POSIX_SH || (IS_WINDOWS && "launcher env on Windows is covered by hooks.test.mjs") }, async () => {
     const proxy = await healthyProxy();
     try {
       const file = path.join(freshDir(), "env.sh");

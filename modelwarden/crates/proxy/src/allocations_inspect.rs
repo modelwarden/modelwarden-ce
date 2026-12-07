@@ -58,9 +58,11 @@ pub fn inspect(
                 command: text,
                 tool_name: tool,
                 route_scope: route,
+                context_scope: None,
                 workspace_root,
                 now,
                 // Match inspection never authorizes unpinned learned Allow entries.
+                allow_live_judge: false,
             },
             kind,
         )

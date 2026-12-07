@@ -51,7 +51,7 @@ function counts(f) {
   return Object.fromEntries(["loaded", "request", "connect", "dns", "fetch"].map((kind) => [kind, rows.filter((row) => row.kind === kind).length]));
 }
 
-function typed(mode = "offline", args = "48h", extra = {}) {
+function typed(mode = "offline", args = "24h", extra = {}) {
   return { hook_event_name: "UserPromptExpansion", expansion_type: "slash_command",
     command_name: `modelwarden-cc:${mode}`, command_source: "plugin", command_args: args,
     session_id: SESSION, ...extra };
@@ -107,7 +107,7 @@ test("positive hook transport control records exactly one explicit POST and matc
   assert.match(result.output.reason, /proxy recorded/);
   assert.equal(proxy.requests.length, 1);
   assert.equal(proxy.requests[0].path, "/v1/hooks/session-mode");
-  assert.equal(proxy.requests[0].body.duration_secs, 172800);
+  assert.equal(proxy.requests[0].body.duration_secs, 86400);
   assert.equal(counts(f).request, 1);
   assert.ok(counts(f).connect > 0);
   assert.equal(counts(f).loaded, 1);
@@ -158,7 +158,7 @@ test("the typed origin gate precedes all local mutation and reachable POSTs", as
 test("bad/trailing/overflow arguments change nothing and never contact a proxy", async (t) => {
   const f = fixture();
   const proxy = await server(t, (_request, response, body) => receipt(response, body));
-  for (const [mode, args] of [["offline", "0h"], ["offline", "2h trailing"], ["offline", "999999999999999999h"], ["on", "2h"]]) {
+  for (const [mode, args] of [["offline", "0h"], ["offline", "25h"], ["offline", "48h"], ["offline", "2h trailing"], ["offline", "999999999999999999h"], ["on", "2h"]]) {
     const result = await run(f, "prompt-expansion.mjs", typed(mode, args), { MODELWARDEN_BASE_URL: proxy.url });
     assert.match(result.output.reason, /Nothing changed/);
   }
@@ -166,16 +166,14 @@ test("bad/trailing/overflow arguments change nothing and never contact a proxy",
   assert.equal(proxy.requests.length, 0);
 });
 
-test("every check/health/outcome/permission hook skips before helper and HTTP with writer notice", async (t) => {
+test("every check/health/outcome/permission hook skips before helper and HTTP; outcome and permission stay stdout-silent", async (t) => {
   const f = fixture();
-  setOwnerMode("claude-code", SESSION, "offline", 172800, f.env);
+  setOwnerMode("claude-code", SESSION, "offline", 86400, f.env);
   const marker = path.join(f.root, "helper-ran");
   const helper = `printf x >> '${marker}'; printf 'k72-helper-key\\n'`;
   const proxy = await server(t, (_request, response) => response.end(JSON.stringify({ decision: "deny" })));
   const base = { session_id: SESSION, tool_name: "Bash", tool_use_id: "k72-fixture-call", tool_input: { command: "echo inert" } };
-  for (const [script, event] of [["pre-tool-use.mjs", "PreToolUse"], ["session-start.mjs", "SessionStart"],
-    ["tool-outcome.mjs", "PostToolUse"], ["tool-outcome.mjs", "PostToolUseFailure"],
-    ["tool-outcome.mjs", "PermissionDenied"]]) {
+  for (const [script, event] of [["pre-tool-use.mjs", "PreToolUse"], ["session-start.mjs", "SessionStart"]]) {
     const result = await run(f, script, { ...base, hook_event_name: event }, {
       MODELWARDEN_BASE_URL: proxy.url, CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER: helper,
     });
@@ -183,6 +181,15 @@ test("every check/health/outcome/permission hook skips before helper and HTTP wi
     assert.match(result.output.systemMessage, /recorded writer claude-code/);
     assert.match(result.output.systemMessage, new RegExp(SESSION));
     assert.equal(result.output.hookSpecificOutput, undefined, "Offline never invents native Allow");
+  }
+  for (const [script, event] of [
+    ["tool-outcome.mjs", "PostToolUse"], ["tool-outcome.mjs", "PostToolUseFailure"],
+    ["tool-outcome.mjs", "PermissionDenied"], ["permission-request.mjs", "PermissionRequest"],
+  ]) {
+    const result = await run(f, script, { ...base, hook_event_name: event }, {
+      MODELWARDEN_BASE_URL: proxy.url, CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER: helper,
+    });
+    assert.equal(result.stdout, "", `${script} (${event}) must not leak JSON onto stdout while Offline`);
   }
   assert.equal(proxy.requests.length, 0);
   assert.equal(existsSync(marker), false);
@@ -221,7 +228,7 @@ test("valid discovery records once; missing discovery credentials never become k
   }
 });
 
-test("recording HTTP/invalid/legacy-cap failures never shorten a 48-hour intent", async (t) => {
+test("recording HTTP/invalid/legacy-cap failures never shorten a 24-hour intent", async (t) => {
   for (const responseBody of [{ status: 500, body: "{}" }, { status: 200, body: "not JSON" },
     { status: 200, body: '{"ok":true}' }, { status: 422, body: '{"error":"maximum is 24 hours"}' }]) {
     const f = fixture();
@@ -229,7 +236,7 @@ test("recording HTTP/invalid/legacy-cap failures never shorten a 48-hour intent"
     const result = await run(f, "prompt-expansion.mjs", typed(), { MODELWARDEN_BASE_URL: proxy.url });
     assert.match(result.output.reason, /recording was not confirmed/);
     const record = JSON.parse(readFileSync(ownerModeRecordFile("claude-code", SESSION, f.env)));
-    assert.equal(record.expires_at - record.created_at, 172800);
+    assert.equal(record.expires_at - record.created_at, 86400);
     assert.equal(proxy.requests.length, 1);
   }
 });

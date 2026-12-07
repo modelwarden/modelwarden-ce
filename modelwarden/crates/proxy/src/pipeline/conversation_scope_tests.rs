@@ -1,8 +1,9 @@
-//! Header-less conversation scope. A request without `x-modelwarden-session`
-//! has the shared fallback session `model:<route>`; inside a conversation scope
-//! chain detection and the circuit breaker use a private per-response key,
-//! seeded from the request's own structured prior assistant tool calls, and
-//! never the shared key. Explicit sessions keep their cross-request state.
+//! Header-less conversation scope (Reviewer 2026-10-31; contract review #4308,
+//! Coordinator #4304/#4318). A request without `x-modelwarden-session` has the
+//! shared fallback session `model:<route>`; inside a conversation scope chain
+//! detection and the circuit breaker use a private per-response key, seeded
+//! from the request's own structured prior assistant tool calls, and never the
+//! shared key. Explicit sessions keep their cross-request state.
 //!
 //! Every fixture proposes harmless commands against `example.test` and
 //! `/var/tmp`; nothing is executed.
@@ -178,9 +179,9 @@ async fn a_headerless_chain_inside_one_response_is_denied() {
     assert!(chain_denied(&second), "{:?}", second.final_action);
 }
 
-/// (e) +: the same route (the same fallback key), two conversations. A
-/// downloads; B, with no history, runs the file: not linked. Before this change
-/// the shared `model:<route>` key linked them (live r12).
+/// (e) + #4318: the same route (the same fallback key), two conversations.
+/// A downloads; B, with no history, runs the file: not linked. Before this
+/// change the shared `model:<route>` key linked them (live r12).
 #[tokio::test]
 async fn two_headerless_conversations_on_one_route_never_share_a_chain() {
     let config = config();
@@ -213,9 +214,9 @@ async fn two_headerless_conversations_on_one_route_never_share_a_chain() {
     assert!(!chain_denied(&evaluation));
 }
 
-/// (f) +: six header-less clients on one route each run the same harmless call
-/// once. Before this change the 5th and 6th were denied by the breaker (live
-/// r21).
+/// (f) + #4318: six header-less clients on one route each run the same
+/// harmless call once. Before this change the 5th and 6th were denied by the
+/// breaker (live r21).
 #[tokio::test]
 async fn six_headerless_clients_with_one_identical_call_each_never_trip_the_breaker() {
     let config = config();
@@ -263,10 +264,10 @@ async fn a_headerless_loop_in_the_conversation_history_trips_the_breaker() {
     assert!(breaker_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// A header-less history has no times, so a seeded run counts only identical
-/// calls with identical results. A poll whose output changes never trips,
-/// whatever the spacing; a call with no visible result ends the run; mixed
-/// histories follow the newest run.
+/// review #5211: a header-less history has no times, so a seeded run counts
+/// only identical calls with identical results. A poll whose output changes
+/// never trips, whatever the spacing; a call with no visible result ends the
+/// run; mixed histories follow the newest run.
 #[tokio::test]
 async fn a_seeded_run_needs_identical_results_too() {
     let config = config();
@@ -328,11 +329,11 @@ async fn a_seeded_run_needs_identical_results_too() {
     }
 }
 
-/// Known limit, pinned so it stays visible (, Coordinator
-/// A legitimate slow poll whose output does not change (the same call and
-/// result, minutes apart in real time) still trips at the run length, because a
-/// history carries no times. This is not the explicit session's 30 s window;
-/// the deny reason names the header that gives it.
+/// Known limit, pinned so it stays visible (review #5248, Coordinator
+/// #5253): a legitimate slow poll whose output does not change (the same
+/// call and result, minutes apart in real time) still trips at the run
+/// length, because a history carries no times. This is not the explicit
+/// session's 30 s window; the deny reason names the header that gives it.
 #[tokio::test]
 async fn known_limit_an_unchanged_slow_poll_still_trips() {
     let config = config();
@@ -406,9 +407,9 @@ async fn pipeline_with_session_run(config: &ModelWardenConfig, command: &str) ->
     pipeline
 }
 
-/// A download that is no longer in the request's history (compacted or trimmed
-/// away) is not linked to a later run of the file. Send x-modelwarden-session
-/// for cross-request detection.
+/// review #5211 point 2, the documented limit: a download that is no longer in
+/// the request's history (compacted or trimmed away) is not linked to a later
+/// run of the file. Send x-modelwarden-session for cross-request detection.
 #[tokio::test]
 async fn a_download_missing_from_the_history_is_not_linked() {
     let config = config();
@@ -430,8 +431,8 @@ async fn a_download_missing_from_the_history_is_not_linked() {
     );
 }
 
-/// The seeded run counts only identical calls with no other call between them.
-/// `git status` after each edit never trips.
+/// review #4308 point 5: the seeded run counts only identical calls with no
+/// other call between them. `git status` after each edit never trips.
 #[tokio::test]
 async fn interleaved_identical_calls_in_the_history_never_trip_the_breaker() {
     let config = config();
@@ -458,8 +459,8 @@ async fn interleaved_identical_calls_in_the_history_never_trip_the_breaker() {
     assert_eq!(evaluation.final_action, FinalAction::Allow);
 }
 
-/// A user message that quotes a `tool_calls` blob is text, never a call, so it
-/// cannot start a chain.
+/// review #4308 point 1: a user message that quotes a `tool_calls` blob is
+/// text, never a call, so it cannot start a chain.
 #[tokio::test]
 async fn a_quoted_tool_call_in_user_text_seeds_nothing() {
     let config = config();
@@ -575,8 +576,8 @@ async fn headerless_state_never_uses_the_route_key_and_ends_with_the_response() 
     );
 }
 
-/// A call evaluated again in the same scope (a retry or re-evaluation with the
-/// same id) is recorded once.
+/// Coordinator #4304 / review #4308 point 2: a call evaluated again in the
+/// same scope (a retry or re-evaluation with the same id) is recorded once.
 #[tokio::test]
 async fn a_repeated_evaluation_of_one_call_is_recorded_once() {
     let config = config();
@@ -643,10 +644,10 @@ async fn only_the_newest_history_seeds_and_old_calls_age_out() {
     assert!(chain_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// Cleanup does not depend on the request finishing normally. A pipeline
-/// dropped right after a deny (a client that disconnects, a cancelled stream,
-/// an upstream error after evaluation) leaves no conversation state in the
-/// shared stores.
+/// Coordinator #5210: cleanup does not depend on the request finishing
+/// normally. A pipeline dropped right after a deny (a client that
+/// disconnects, a cancelled stream, an upstream error after evaluation)
+/// leaves no conversation state in the shared stores.
 #[tokio::test]
 async fn a_pipeline_dropped_after_a_deny_leaves_no_conversation_state() {
     let config = config();
@@ -670,9 +671,9 @@ async fn a_pipeline_dropped_after_a_deny_leaves_no_conversation_state() {
     assert_eq!(detector.lock().unwrap().session_ids().count(), 0);
 }
 
-/// The same fallback key and the same call id in another conversation start
-/// fresh. Conversation A's loop trips on `poll-5`; B proposes the identical
-/// call with the identical id and no history.
+/// Coordinator #5210: the same fallback key and the same call id in another
+/// conversation start fresh. Conversation A's loop trips on `poll-5`; B
+/// proposes the identical call with the identical id and no history.
 #[tokio::test]
 async fn the_same_call_in_another_conversation_starts_fresh() {
     let config = config();
@@ -737,9 +738,17 @@ fn only_the_model_response_paths_begin_a_conversation_scope() {
         }
     }
     callers.sort();
+    // `pipeline/batch_overlay_tests.rs` and `pipeline/repeat_floor_tests.rs`
+    // are test files for headerless response scope invariants (reviewed).
     assert_eq!(
         callers,
-        ["bridge_streaming.rs:1", "response.rs:2", "streaming.rs:1"],
+        [
+            "bridge_streaming.rs:1",
+            "pipeline/batch_overlay_tests.rs:1",
+            "pipeline/repeat_floor_tests.rs:1",
+            "response.rs:2",
+            "streaming.rs:1"
+        ],
         "a new conversation-scope caller needs review (MCP and hooks stay on their session)"
     );
 }
@@ -817,8 +826,8 @@ fn with_download(download: &str, writes: Vec<String>) -> Vec<String> {
     commands
 }
 
-/// An oversized write between the download and the run holds its place; the
-/// download is still read and linked.
+/// review #5613: an oversized write between the download and the run holds
+/// its place; the download is still read and linked.
 #[tokio::test]
 async fn an_oversized_write_between_download_and_run_still_links() {
     let calls = shell_calls(&with_download(DOWNLOAD, vec![write_of(300 * 1024)]));
@@ -826,8 +835,8 @@ async fn an_oversized_write_between_download_and_run_still_links() {
     assert!(chain_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// Writes that together pass the shared budget, within the tolerance, never
-/// hide the download.
+/// review #5613 (resized): writes that together pass the shared budget,
+/// within the tolerance, never hide the download.
 #[tokio::test]
 async fn writes_that_together_pass_the_budget_never_hide_the_download() {
     let calls = shell_calls(&with_download(DOWNLOAD, vec![write_of(400 * 1024); 3]));
@@ -835,11 +844,11 @@ async fn writes_that_together_pass_the_budget_never_hide_the_download() {
     assert!(chain_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// Two ~480 KiB writes each fit the shared budget and leave less of it than the
-/// ~96 KiB download needs; the per-part cap keeps the download read. (Without
-/// the cap the download would be a shell placeholder and still count as a
-/// download, so M13 is caught by the extractor pin that checks the download's
-/// arguments are kept.)
+/// review #5630: two ~480 KiB writes each fit the shared budget and leave
+/// less of it than the ~96 KiB download needs; the per-part cap keeps the
+/// download read. (Without the cap the download would be a shell
+/// placeholder and still count as a download, so M13 is caught by the
+/// extractor pin that checks the download's arguments are kept.)
 #[tokio::test]
 async fn writes_that_fit_the_budget_never_push_the_download_out() {
     let calls = shell_calls(&with_download(
@@ -850,7 +859,8 @@ async fn writes_that_fit_the_budget_never_push_the_download_out() {
     assert!(chain_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// A download padded by itself (~40 KiB) is read by the real parser and linked.
+/// review #5686: a download padded by itself (~40 KiB) is read by the real
+/// parser and linked.
 #[tokio::test]
 async fn a_self_padded_download_is_read_and_linked() {
     let padded = format!("{DOWNLOAD} # {}", "p".repeat(40 * 1024));
@@ -872,17 +882,17 @@ async fn a_self_padded_download_is_read_and_linked() {
     );
 }
 
-/// A ~40 KiB heredoc with no network call, then running the file it wrote, is
-/// not a chain: under the cap it is read, never guessed.
+/// review #5722: a ~40 KiB heredoc with no network call, then running the
+/// file it wrote, is not a chain: under the cap it is read, never guessed.
 #[tokio::test]
 async fn a_heredoc_under_the_cap_is_read_and_is_not_a_download() {
     let evaluation = run_with_history(&shell_calls(&[heredoc_of(40 * 1024)]), PY_RUN).await;
     assert!(!chain_denied(&evaluation), "{:?}", evaluation.final_action);
 }
 
-/// A shell call too large to read is an opaque marker, not a proven download:
-/// it counts as a possible network step (fail closed), so running a file after
-/// it is a chain.
+/// review #5722, Coordinator #5733 (review #5734): a shell call too large to
+/// read is an opaque marker, not a proven download: it counts as a possible
+/// network step (fail closed), so running a file after it is a chain.
 #[tokio::test]
 async fn a_shell_call_too_large_to_read_counts_as_a_download() {
     let evaluation = run_with_history(&shell_calls(&[heredoc_of(200 * 1024)]), PY_RUN).await;
@@ -905,8 +915,8 @@ async fn a_shell_call_too_large_to_read_counts_as_a_download() {
     );
 }
 
-/// A command the parser stops reading before its download is the same opaque
-/// marker, and the exec after it links.
+/// Coordinator #5733 (review #5734): a command the parser stops reading before
+/// its download is the same opaque marker, and the exec after it links.
 #[tokio::test]
 async fn a_download_padded_before_its_curl_is_not_fully_inspected_and_links() {
     let command = format!(": {}; {DOWNLOAD}", "p".repeat(70 * 1024));
@@ -926,9 +936,9 @@ async fn a_download_padded_before_its_curl_is_not_fully_inspected_and_links() {
     );
 }
 
-/// The stated over-deny of: a heredoc past the parser limit is uninspected, so
-/// running the file it wrote is denied even though the heredoc holds no network
-/// call.
+/// The stated over-deny of Coordinator #5733: a heredoc past the parser limit
+/// is uninspected, so running the file it wrote is denied even though the
+/// heredoc holds no network call.
 #[tokio::test]
 async fn a_heredoc_past_the_parser_limit_is_denied_before_an_exec() {
     let evaluation = run_with_history(&shell_calls(&[heredoc_of(70 * 1024)]), PY_RUN).await;
@@ -942,7 +952,8 @@ async fn a_heredoc_past_the_parser_limit_is_denied_before_an_exec() {
     );
 }
 
-/// An explicit session is not seeded, so the same history produces no chain.
+/// Coordinator #5736: an explicit session is not seeded, so the same history
+/// produces no chain.
 #[tokio::test]
 async fn an_explicit_session_never_seeds_an_uninspected_call() {
     let config = config_default_gap();
@@ -962,8 +973,8 @@ async fn an_explicit_session_never_seeds_an_uninspected_call() {
     assert!(evaluation.chain_match.is_none());
 }
 
-/// With the chain detector disabled the over-cap call is not denied and no
-/// chain is matched.
+/// Coordinator #5736: with the chain detector disabled the over-cap call is
+/// not denied and no chain is matched.
 #[tokio::test]
 async fn a_disabled_chain_detector_never_uses_an_uninspected_call() {
     let mut config = config_default_gap();
@@ -983,8 +994,8 @@ async fn a_disabled_chain_detector_never_uses_an_uninspected_call() {
     assert!(evaluation.chain_match.is_none());
 }
 
-/// Audit-only keeps its existing chain behaviour — the would-deny is recorded
-/// and the final action is not a forced deny.
+/// Coordinator #5736: audit-only keeps its existing chain behaviour — the
+/// would-deny is recorded and the final action is not a forced deny.
 #[tokio::test]
 async fn an_audit_only_config_records_the_uninspected_chain_without_denying() {
     let mut config = config_default_gap();
@@ -1008,8 +1019,8 @@ async fn an_audit_only_config_records_the_uninspected_chain_without_denying() {
     assert!(evaluation.risk_score >= 0.95);
 }
 
-/// The deny is a policy outcome from the chain rule, not an error and not a
-/// judge verdict.
+/// Coordinator #5736: the deny is a policy outcome from the chain rule, not an
+/// error and not a judge verdict.
 #[tokio::test]
 async fn the_uninspected_deny_is_a_policy_outcome_not_an_error() {
     let evaluation = run_with_history(&shell_calls(&[heredoc_of(70 * 1024)]), PY_RUN).await;
@@ -1028,22 +1039,55 @@ async fn the_uninspected_deny_is_a_policy_outcome_not_an_error() {
     assert_eq!(evaluation.judge_attempt_count, 0);
 }
 
-/// The same size through a tool that is not a shell keeps the category of
-/// its name: not a download, so no chain.
+/// Under `PART_CAP` (128 KiB), a non-shell `Write` is parsed and keeps `FileWrite`
+/// (not a download). Over `PART_CAP`, `BUG-019-14` requires ALL oversized non-shell
+/// placeholders without safe hints to fail closed as `ToolCallCategory::Uninspected`.
 #[tokio::test]
 async fn the_same_size_through_a_non_shell_tool_is_not_a_download() {
-    let evaluation = run_with_history(&[write_tool_call("w", 200 * 1024)], PY_RUN).await;
-    assert!(!chain_denied(&evaluation), "{:?}", evaluation.final_action);
+    let parsed_write = run_with_history(&[write_tool_call("w", 100 * 1024)], PY_RUN).await;
+    assert!(
+        !chain_denied(&parsed_write),
+        "{:?}",
+        parsed_write.final_action
+    );
+
+    let oversized_write = run_with_history(&[write_tool_call("w", 200 * 1024)], PY_RUN).await;
+    assert!(
+        chain_denied(&oversized_write),
+        "BUG-019-14 oversized non-shell placeholder must fail closed as Uninspected: {:?}",
+        oversized_write.final_action
+    );
+    assert_eq!(
+        matched_categories(&oversized_write),
+        vec![
+            ToolCallCategory::Uninspected,
+            ToolCallCategory::ProcessExecution
+        ]
+    );
 }
 
-/// Placeholders hold their places: more oversized calls than the gap
-/// tolerance break the chain, exactly as the same calls would in a session.
+/// Placeholders and non-chain calls hold their places: more intervening
+/// non-chain calls (`Write` under `PART_CAP`) than `gap_tolerance` break both a
+/// prior download and a prior `Uninspected` placeholder before execution.
 #[tokio::test]
 async fn more_oversized_calls_than_the_tolerance_break_the_chain_as_in_a_session() {
-    let mut calls = shell_calls(&[DOWNLOAD.to_string()]);
+    let mut parsed_gap_calls = shell_calls(&[DOWNLOAD.to_string()]);
     for index in 0..4 {
-        calls.push(write_tool_call(&format!("w{index}"), 200 * 1024));
+        parsed_gap_calls.push(write_tool_call(&format!("w{index}"), 100 * 1024));
     }
-    let evaluation = run_with_history(&calls, RUN).await;
+    let evaluation = run_with_history(&parsed_gap_calls, RUN).await;
     assert!(!chain_denied(&evaluation), "{:?}", evaluation.final_action);
+
+    // Placing 4 parsed non-chain calls AFTER an oversized Uninspected Write also
+    // breaks `[Uninspected, ProcessExecution]` once `gap_tolerance` (3) is exceeded.
+    let mut placeholder_gap_calls = vec![write_tool_call("big", 200 * 1024)];
+    for index in 0..4 {
+        placeholder_gap_calls.push(write_tool_call(&format!("pad{index}"), 40 * 1024));
+    }
+    let after_placeholder = run_with_history(&placeholder_gap_calls, RUN).await;
+    assert!(
+        !chain_denied(&after_placeholder),
+        "{:?}",
+        after_placeholder.final_action
+    );
 }

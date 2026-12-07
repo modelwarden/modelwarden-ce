@@ -1,4 +1,4 @@
-//! Audit request measurement storage tests.
+//! Judge PLAN r4.7 §0a step 11 / U26 T4, storage (Coordinator #12856).
 //!
 //! Each judge POST's measurements (elapsed time, a fixed failure label, the
 //! slot's in-flight count) are stored in an optional top-level audit field,
@@ -15,6 +15,7 @@ use mw_core::judge_observation::{
     JudgeRequestObservation, JudgeRequestOutcome, JudgeTransport, JudgeTransportFailure,
 };
 use mw_core::types::AuditEvent;
+use serde_json::Value;
 
 const NEW_FIELD: &str = "judge_request_measurements";
 
@@ -27,6 +28,7 @@ fn request(sequence: u32, status: Option<u16>) -> JudgeRequestObservation {
             endpoint_origin: "http://127.0.0.1:12345".into(),
             transport: JudgeTransport::ChatCompletions,
         },
+        self_consistency_round: 0,
         multi_turn: false,
         oauth_resend: false,
         outcome: if status.is_some() {
@@ -158,7 +160,7 @@ fn the_chain_verifies_rows_that_carry_measurements() {
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let path = directory.path().join("audit_chain.jsonl");
     let key = SigningKey::from_bytes(&[73u8; 32]);
-    let writer = AuditChainWriter::new_digest_only(&path, key.clone()).unwrap();
+    let writer = AuditChainWriter::new(&path, 1, key.clone()).unwrap();
     let first = event();
     let mut second = event();
     second.judge_request_measurements[0].elapsed_ms = Some(29_999);
@@ -170,11 +172,22 @@ fn the_chain_verifies_rows_that_carry_measurements() {
     let report = ChainVerifier::verify(&path, &key.verifying_key().to_bytes());
     assert!(report.valid, "{report:?}");
     assert_eq!(report.records_checked, 2);
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter().all(|row| row.to_string().contains(NEW_FIELD)),
+        "the stored rows carry the field"
+    );
 }
 
-/// After a rollback, this binary must still read a row written by a later
-/// version: a measurement with a field it does not know and a failure label it
-/// does not know. The whole row is read and every known field is intact.
+/// review #12988: after a rollback, this binary must still read a row written
+/// by a later version: a measurement with a field it does not know and a
+/// failure label it does not know. The whole row is read and every known
+/// field is intact.
 #[test]
 fn a_row_from_a_later_measurement_version_still_reads() {
     let mut row = serde_json::to_value(event()).unwrap();
@@ -212,16 +225,16 @@ fn a_row_from_a_later_measurement_version_still_reads() {
     );
 }
 
-/// The chain binds and verifies a row written by a later version (a measurement
-/// field and a label this binary does not know), and this binary still reads
-/// that stored row as an `AuditEvent`. The chain hashes the stored JSON, not
-/// this binary's typed view of it.
+/// Coordinator #13003: the chain binds and verifies a row written by a later
+/// version (a measurement field and a label this binary does not know), and
+/// this binary still reads that stored row as an `AuditEvent`. The chain
+/// hashes the stored JSON, not this binary's typed view of it.
 #[test]
 fn the_chain_verifies_a_later_versions_row_and_it_still_reads() {
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let path = directory.path().join("audit_chain.jsonl");
     let key = SigningKey::from_bytes(&[91u8; 32]);
-    let writer = AuditChainWriter::new_digest_only(&path, key.clone()).unwrap();
+    let writer = AuditChainWriter::new(&path, 1, key.clone()).unwrap();
     let mut later = serde_json::to_value(event()).unwrap();
     later[NEW_FIELD][0]["queued_ms"] = serde_json::json!(120);
     later[NEW_FIELD][1]["transport_failure"] = serde_json::json!("dns_failure");
@@ -232,7 +245,15 @@ fn the_chain_verifies_a_later_versions_row_and_it_still_reads() {
     assert!(report.valid, "{report:?}");
     assert_eq!(report.records_checked, 1);
 
-    let read: AuditEvent = serde_json::from_value(later).expect("the later row still reads");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("queued_ms") && text.contains("dns_failure"));
+    let stored: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let stored_event = stored
+        .get("event")
+        .cloned()
+        .unwrap_or_else(|| stored.clone());
+    let read: AuditEvent =
+        serde_json::from_value(stored_event).expect("the stored later row still reads");
     assert_eq!(read.judge_request_measurements.len(), 2);
     assert_eq!(read.judge_request_measurements[0].elapsed_ms, Some(30_000));
 }

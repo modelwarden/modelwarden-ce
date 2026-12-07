@@ -1,14 +1,15 @@
-//! Prose in a commit message's quoted heredoc must not form an escaped root
-//! deletion.
+//! R32: prose in a commit message's quoted heredoc must not form an escaped
+//! root deletion.
 //!
-//! All commands are inert data. The live proxy blocked Verifier's own commit
+//! All commands are inert data. The live proxy blocked reviewer's own commit
 //! (audits 21198aa6 and b43c748b, 2026-10-17) with `rm_rf_root [obfuscated:
 //! escaped]`: the message described an obfuscated-rm test, so its prose held
-//! the escaped-rm trigger's three ingredients (a printf substitution, the short
-//! recursive and force flags, decoded escapes). The shell-syntax row already
-//! reads such text without quoted heredoc bodies that only a data consumer
-//! reads (`git commit|tag|notes`, `cat`,.); the escaped row now does the same.
-//! The real escaped deletions stay pinned by `heuristic_fp_i4_test.rs`.
+//! the escaped-rm trigger's three ingredients (a printf substitution, the
+//! short recursive and force flags, decoded escapes). The shell-syntax row
+//! already reads such text without quoted heredoc bodies that only a data
+//! consumer reads (`git commit|tag|notes`, `cat`, ...); the escaped row now
+//! does the same. The real escaped deletions stay pinned by
+//! `heuristic_fp_i4_test.rs`.
 
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};
@@ -28,7 +29,7 @@ fn is_root_deletion(verdict: &HeuristicVerdict) -> bool {
         if reason.starts_with("rm_rf_root"))
 }
 
-/// Since Worker 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
+/// Since worker-2 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
 /// only the recursive-force root shape; without it, code that may run goes to
 /// the judge as a Flag. Either way it is reviewed, never allowed.
 fn reviewed(verdict: &HeuristicVerdict) -> bool {

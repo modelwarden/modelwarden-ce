@@ -23,6 +23,8 @@ fn manifest() -> InstanceManifest {
         init: false,
         env_names_set: vec![],
         restart_blockers: vec![],
+        tls_enabled: None,
+        tls_cert_path: None,
     }
 }
 
@@ -103,11 +105,11 @@ fn restart_blockers_follow_the_recorded_facts() {
     );
 }
 
-/// The pinned lists equal the environment names that non-test proxy and core
-/// sources read. `MW_*` names are reserved for test-only child-process markers
-/// (each verified under `#[cfg(test)]` or `#[test]`, 2026-10-14). reqwest's
-/// system-proxy and native-certificate names are read implicitly and therefore
-/// listed by hand.
+/// Reviewer R4: the pinned lists equal the environment names that non-test proxy
+/// and core sources read. `MW_*` names are reserved for test-only child-process
+/// markers (each verified under `#[cfg(test)]` or `#[test]`, 2026-10-14).
+/// reqwest's system-proxy and native-certificate names are read implicitly and
+/// therefore listed by hand.
 #[test]
 fn env_reads_match_the_pinned_lists() {
     const IMPLICIT: &[&str] = &[
@@ -123,8 +125,8 @@ fn env_reads_match_the_pinned_lists() {
         "no_proxy",
     ];
     // Baseline names a dependency reads, not the proxy source: zbus (desktop
-    // approval cards, Linux) finds the session bus through these.
-    const IMPLICIT_BASELINE: &[&str] = &["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
+    // approval cards, Linux) finds the session bus through DBUS_SESSION_BUS_ADDRESS.
+    const IMPLICIT_BASELINE: &[&str] = &["DBUS_SESSION_BUS_ADDRESS"];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let pattern =
         regex::Regex::new(r#"(?:env::var(?:_os)?|var_os|env_path)\("([A-Za-z0-9_]+)"\)"#).unwrap();
@@ -270,4 +272,93 @@ fn unix_tmpdir_is_forwarded_as_a_baseline_name_without_hiding_session_blockers()
     candidate.env_names_set = tmpdir;
     candidate.restart_blockers.clear();
     assert!(candidate.validate().is_err());
+}
+
+#[tokio::test]
+async fn tls_health_probe_verifies_pinned_self_signed_cert_and_refuses_http_fallback() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let cert = params.self_signed(&key).unwrap();
+    let cert_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        cert.der().as_ref(),
+    );
+    let cert_pem = format!("-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n");
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    std::fs::write(&cert_path, cert_pem.as_bytes()).unwrap();
+
+    let server_cfg = ServerConfig::builder_with_provider(mw_wrapper::tls::pqc_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = tls_listener.accept().await
+            && let Ok(mut tls) = acceptor.accept(stream).await
+        {
+            let mut buf = [0u8; 256];
+            let _ = tls.read(&mut buf).await;
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}")
+                .await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let plain_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = plain_listener.accept().await {
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}")
+                .await;
+        }
+    });
+
+    let cfg_json = json!({
+        "proxy": {"tls": {"enabled": true, "cert_path": cert_path.to_string_lossy()}}
+    });
+    let (tls_enabled, resolved_cert) = extract_manifest_tls_fields(&cfg_json, dir.path()).unwrap();
+    assert_eq!(tls_enabled, Some(true));
+    assert_eq!(
+        resolved_cert.as_deref(),
+        Some(std::fs::canonicalize(&cert_path).unwrap().to_str().unwrap())
+    );
+
+    let mut tls_manifest = manifest();
+    tls_manifest.tls_enabled = tls_enabled;
+    tls_manifest.tls_cert_path = resolved_cert;
+
+    let (client, urls) = build_health_probe_plan(tls_addr, &tls_manifest).unwrap();
+    assert!(urls.iter().all(|u| u.starts_with("https://")));
+    let response = client.get(&urls[0]).send().await.unwrap();
+    assert!(response.status().is_success());
+
+    // TLS enabled must NOT fall back to plain HTTP even if a plain listener returns 200.
+    let (client_no_fallback, plain_urls) =
+        build_health_probe_plan(plain_addr, &tls_manifest).unwrap();
+    assert!(plain_urls.iter().all(|u| u.starts_with("https://")));
+    assert!(client_no_fallback.get(&plain_urls[0]).send().await.is_err());
+
+    let _ = tokio::join!(tls_task, plain_task);
 }

@@ -73,7 +73,9 @@ export const HOOK_CLIENT = "vibe";
 export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
 /**
  * Vibe's pre_tool `timeout` in ai.mistral.vibe/hooks.toml. Vibe 3.0.4 honours
- * 3600 s. The hook's wait stays AGENT_HOOK_MARGIN_MS inside it.
+ * 3600 s (a hook answering at 3,500 s was neither killed nor ignored; plan
+ * hook-deadline-follows-timeout-020, step 0). The hook's wait stays
+ * AGENT_HOOK_MARGIN_MS inside it.
  */
 export const AGENT_HOOK_TIMEOUT_MS = 3_600_000;
 export const AGENT_HOOK_MARGIN_MS = 10_000;
@@ -114,6 +116,7 @@ const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
 export const HOOK_BODY_MAX_BYTES = 8 * 1024 * 1024;
 export const CONTEXT_LATEST_REQUESTS_MARK = "1";
+export const CONTEXT_RECORDS_MARK = "escaped-v2";
 const CUT_TO_FIT_NOTE = "\n[cut to fit the hook request limit]";
 const SUBAGENT_TASK_LABEL = "[subagent task] ";
 const SUBAGENT_PARENT_MESSAGES = 3;
@@ -132,11 +135,37 @@ const VIBE_PARENT_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 // deny every call.
 const SESSION_ID = /^[\x21-\x7e]{1,256}$/;
 const CALL_ID = /^[A-Za-z0-9._-]{1,256}$/;
+const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
 // The proxy's label rule for agent_id (hook_gateway/mod.rs is_label,
 // MAX_AGENT_ID_BYTES = 128). Any other value fails the whole call, so a child id
 // outside it is left out instead.
 const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;
+
+/**
+ * Deterministically normalize a `tool_use_id` (max 256) or `agent_id` (max 128)
+ * to satisfy `hook_gateway::is_label` (`[A-Za-z0-9._-]`). Valid labels pass
+ * through unchanged; any other non-empty string hashes to `mw_<sha256_hex>`,
+ * matching `dedupe::normalize_call_id` on the proxy.
+ */
+export function sanitizeLabel(value, maxBytes = 256) {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes && GATEWAY_LABEL.test(value)) {
+    return value;
+  }
+  return `mw_${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+/**
+ * Resolve the session id trusted for local Offline bypass. Only Vibe's native
+ * payload `parent_session_id` (or the session's own id) may unlock an Offline
+ * grant — never the ambient `MODELWARDEN_PARENT_SESSION` env var.
+ */
+export function resolveOfflineSessionId(input) {
+  const native = input?.parent_session_id;
+  if (typeof native === "string" && SESSION_ID.test(native)) return native;
+  return input?.session_id;
+}
 
 // ---------------------------------------------------------------------------
 // Session mapping: a subagent's calls run under its direct parent's session
@@ -144,10 +173,10 @@ const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;
 //
 // Vibe gives a subagent its own session id (`child-…`) and names its direct
 // parent in the hook payload's top-level `parent_session_id`. Reporting the
-// subagent's calls under the parent's id groups them with the parent in the audit
-// log, and is what lets a session-level setting cover subagents once Vibe has
-// session modes. A grandchild maps to its direct parent, not the root: the
-// payload carries no root id.
+// subagent's calls under the parent's id groups them with the parent in audit
+// logs, and is what lets a session-level setting cover subagents once
+// Vibe has session modes (it is not a session-mode harness yet). A grandchild maps
+// to its direct parent, not the root: the payload carries no root id.
 //
 // When the payload carries no parent (top-level `parent_session_id` absent or
 // null — e.g. a host harness whose native metadata parent is null), the
@@ -265,9 +294,9 @@ export function modelFacingCall(qualifiedName, toolInput) {
     const mapped = `mcp__${server}__${tool}`;
     // The proxy splits `mcp__<server>__<tool>` at the first `__` (mcp_parts).
     // Map only when that split gives back exactly this server and tool, and
-    // neither part holds a `__`: otherwise `mcp_a__b.c` and `mcp_a.b__c`
-    // would both become `mcp__a__b__c` and one server's policy would apply to
-    // another's tool. Such a name goes verbatim, qualified.
+    // neither part holds a `__`: otherwise `mcp_a__b.c` and
+    // `mcp_a.b__c` would both become `mcp__a__b__c` and one server's policy
+    // would apply to another's tool. Such a name goes verbatim, qualified.
     const rest = mapped.slice("mcp__".length);
     const split = rest.indexOf("__");
     const roundTrips = rest.slice(0, split) === server && rest.slice(split + 2) === tool;
@@ -276,10 +305,10 @@ export function modelFacingCall(qualifiedName, toolInput) {
     }
     return { name: qualifiedName, input: toolInput, unmapped: true };
   }
-  // Any other name goes to ModelWarden UNCHANGED, still qualified: stripping
-  // an unknown `file_system.x` or `process.x` to a bare leaf could make it
-  // look like a harmless known tool. Mark unmapped so the proxy strengthens
-  // the heuristic tier to Flag for Judge review.
+  // Any other name goes to ModelWarden UNCHANGED, still qualified:
+  // stripping an unknown `file_system.x` or `process.x` to a bare
+  // leaf could make it look like a harmless known tool. Mark unmapped so the
+  // proxy strengthens the heuristic tier to Flag for Judge review.
   return { name: qualifiedName, input: toolInput, unmapped: true };
 }
 
@@ -311,15 +340,122 @@ function isHttpUrl(value) {
   }
 }
 
+function authorityParts(value) {
+  const match = /^(https?):\/\/([^/?#\\]*)/i.exec(value);
+  if (!match) return null;
+  const authority = match[2];
+  const hostPortPart = authority.slice(authority.lastIndexOf("@") + 1);
+  let host = hostPortPart;
+  let port = null;
+  if (hostPortPart.startsWith("[")) {
+    const end = hostPortPart.indexOf("]");
+    if (end < 0) return null;
+    host = hostPortPart.slice(0, end + 1);
+    const tail = hostPortPart.slice(end + 1);
+    if (tail !== "") {
+      if (!tail.startsWith(":")) return null;
+      port = tail.slice(1);
+    }
+  } else {
+    const colon = hostPortPart.lastIndexOf(":");
+    if (colon >= 0) {
+      host = hostPortPart.slice(0, colon);
+      port = hostPortPart.slice(colon + 1);
+    }
+  }
+  const urlPath = value.slice(match[0].length).split(/[?#]/, 1)[0];
+  return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
+}
+
+function localHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  const dnsHost = host.replace(/\.+$/, "");
+  return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+    || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
+      "ip6-localhost", "ip6-loopback"].includes(dnsHost)
+    || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+    || host === "::1" || host === "::" || host === "::ffff:0:0"
+    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+/** K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
+ *  dot/encoded path traversals, control characters, and userinfo on inferred URLs. */
+export function inspectDestination(raw) {
+  const invalid = Object.freeze({
+    url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
+  });
+  if (typeof raw !== "string" || raw.trim() === "") return invalid;
+  const value = raw.trim();
+  let url;
+  try { url = new URL(value); } catch { return invalid; }
+  if (!["http:", "https:"].includes(url.protocol) || url.hostname === "") return invalid;
+  const parts = authorityParts(value);
+  const host = url.hostname.toLowerCase();
+  const local = localHostname(host);
+  const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  const origin = `${url.protocol}//${host}:${port}`;
+  const rawHost = parts?.host.toLowerCase() ?? "";
+  const asciiHost = rawHost.startsWith("[")
+    ? /^\[[0-9a-f:.]+\]$/.test(rawHost)
+    : /^[a-z0-9.-]+$/.test(rawHost);
+  const numericAlias = /^\d+\.\d+\.\d+\.\d+$/.test(host) && rawHost !== host;
+  const validPort = parts?.port === null
+    || (typeof parts?.port === "string" && /^[0-9]+$/.test(parts.port)
+      && Number(parts.port) >= 1 && Number(parts.port) <= 65535);
+  const rawPath = parts?.path ?? "";
+  const safePath = !rawPath.split("/").some((part) => part === "." || part === "..")
+    && !/%(?:2e|2f|5c)/i.test(rawPath) && !/%(?![0-9a-f]{2})/i.test(rawPath);
+  const comparable = parts !== null && `${parts.scheme}:` === url.protocol
+    && asciiHost && !numericAlias && validPort && safePath
+    && !/[\u0000-\u001f\u007f]/.test(raw) && !/\s|\\/.test(value)
+    && !parts.authority.includes("@") && !value.includes("?") && !value.includes("#");
+  const remoteExempt = !local && parts !== null && asciiHost && !numericAlias
+    && `${parts.scheme}:` === url.protocol;
+  return Object.freeze({ url, parsed: true, local, comparable, origin, remoteExempt });
+}
+
+/** Sanitized base URL for user-facing audit links and diagnostics: strips userinfo, query, fragment. */
+export function displayBaseUrl(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "the configured proxy";
+    const pathname = url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${pathname === "/" ? "" : pathname}`;
+  } catch {
+    return "the configured proxy";
+  }
+}
+
+/** Validate a resolved destination before sending any request or credential (K-72). */
+export function validateDestination(settings, { credential = false } = {}) {
+  const raw = settings?.rawBaseUrl ?? settings?.baseUrl ?? "";
+  const dest = inspectDestination(raw);
+  if (!dest.parsed) throw new Error("invalid proxy destination");
+  const urlCredential = dest.url.username !== "" || dest.url.password !== "";
+  const hasCred = Boolean(credential || settings?.keySource?.kind === "static" || urlCredential);
+  const source = settings?.addressSource ?? "default";
+  if (source === "explicit") return dest;
+  if (source === "discovery") {
+    if (!dest.comparable) throw new Error("proxy discovery destination is not comparable");
+    return dest;
+  }
+  if (!dest.comparable) throw new Error("proxy destination refused");
+  if (dest.remoteExempt) return dest;
+  if (!hasCred) return dest;
+  throw new Error("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
+}
+
 /**
  * Read a small file that must belong to the current user. On POSIX a file
  * another user owns or can write is refused (it could send this hook, and its
  * key, to another server); `privateOnly` also refuses group/world-readable.
  */
-function readOwnedFile(file, { privateOnly = false, platform = process.platform } = {}) {
-  // O_NONBLOCK: a FIFO in the file's place opens at once and fails the
-  // regular-file check below instead of blocking the hook.
-  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+export function readOwnedFile(file, { privateOnly = false, platform = process.platform } = {}) {
+  // O_NOFOLLOW | O_NONBLOCK on POSIX: symlinks fail immediately and a FIFO
+  // opens at once and fails the regular-file check below instead of blocking.
+  const openFlags = fsConstants.O_RDONLY
+    | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+  const fd = openSync(file, openFlags);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -343,12 +479,12 @@ function readOwnedFile(file, { privateOnly = false, platform = process.platform 
 // The proxy's time for one call (T), kept per session
 // ---------------------------------------------------------------------------
 //
-// The proxy sends T (`hook_budget_ms`) with every verdict. Each pre_tool is a
-// new process, so the session's latest T is kept in
-// $PLUGIN_DATA/hook-budget/<sha256(session)[:32]>.json, 0600 in a 0700
-// directory. A kept T can only lengthen the wait (preToolWaitMs). Reading or
-// writing it never changes a verdict and writes nothing to stdout or stderr;
-// without PLUGIN_DATA nothing is kept.
+// The proxy sends T (`hook_budget_ms`) with every verdict (plan
+// hook-deadline-follows-timeout-020). Each pre_tool is a new process, so the
+// session's latest T is kept in $PLUGIN_DATA/hook-budget/<sha256(session)[:32]>.json,
+// 0600 in a 0700 directory. A kept T can only lengthen the wait
+// (preToolWaitMs). Reading or writing it never changes a verdict and writes
+// nothing to stdout or stderr; without PLUGIN_DATA nothing is kept.
 
 /** This session's T file, or "" without a data directory or a session. */
 export function hookBudgetFile(dataDir, sessionId) {
@@ -415,7 +551,7 @@ export function writeHookBudgetFile(dir, name, value, { now = Date.now(), platfo
     || typeof name !== "string" || !/^[0-9a-f]{32}$/.test(name)) return false;
   const file = path.join(dir, `${name}.json`);
   if (readHookBudgetAt(file, platform) === budget) return true;
-  const temp = path.join(dir, `.tmp-${process.pid}-${now}-${Math.random().toString(16).slice(2)}`);
+  const temp =path.join(dir, `.tmp-${process.pid}-${now}-${Math.random().toString(16).slice(2)}`);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir);
@@ -438,10 +574,10 @@ export function writeHookBudgetFile(dir, name, value, { now = Date.now(), platfo
 }
 
 /**
- * The detached writer's whole program: one fixed text. Every value it needs
- * comes in its argv, never pasted into the code: the hooks folder (it imports
- * its vibe-hook.mjs from there), the hook-budget folder, the 32-hex name and
- * T. A quote or `${` in a home or plugin path stays data.
+ * The detached writer's whole program: one fixed text. Every
+ * value it needs comes in its argv, never pasted into the code: the hooks
+ * folder (it imports its vibe-hook.mjs from there), the hook-budget folder, the
+ * 32-hex name and T. A quote or `${` in a home or plugin path stays data.
  */
 export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '
   + "const [hooks, dir, name, budget] = process.argv.slice(1); "
@@ -453,11 +589,11 @@ export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pa
  * is written. This hook then never touches the filesystem again, so a stalled
  * write or sweep can't hold it past its answer: Vibe waits for this process to
  * exit. In-process that can't be bounded, because process.exit joins libuv's
- * threadpool and a stalled async write holds the exit too. The writer is this
- * Node (process.execPath, no PATH lookup) running a fixed program
- * (HOOK_BUDGET_WRITER) that imports this file from the folder in its argv; no
- * new file ships. Its argv holds only this folder (never this file, so
- * isEntryModule() is false and the writer runs no hook), the hook-budget
+ * threadpool and a stalled async write holds the exit too. The
+ * writer is this Node (process.execPath, no PATH lookup) running a fixed
+ * program (HOOK_BUDGET_WRITER) that imports this file from the folder in its
+ * argv; no new file ships. Its argv holds only this folder (never this file,
+ * so isEntryModule() is false and the writer runs no hook), the hook-budget
  * folder, the 32-hex name and T: never the session id. Its environment is
  * empty but for what Windows itself needs, and its stdio is ignored. Best
  * effort: returns whether the writer started, never throws.
@@ -622,7 +758,7 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
     return { note: `discovery file ${file} ignored: its proxy (pid ${document.pid}) is not running` };
   }
   const clientKey = isPlainObject(document.client_key) ? document.client_key : { kind: "none" };
-  return { baseUrl: normalizeBaseUrl(document.base_url), clientKey };
+  return { baseUrl: normalizeBaseUrl(document.base_url), rawBaseUrl: document.base_url, clientKey };
 }
 
 /** The discovery file's key: {kind: "static"|"none"|"error"}; never logged. */
@@ -665,13 +801,15 @@ export function resolveSettings(env, { platform = process.platform, isAlive } = 
   const explicitUrl = firstNonEmpty(env.MODELWARDEN_BASE_URL);
   const discovery = explicitUrl ? {} : readDiscovery(env, { platform, isAlive });
   const notes = discovery.note ? [discovery.note] : [];
+  const addressSource = explicitUrl ? "explicit" : discovery.baseUrl ? "discovery" : "default";
+  const rawBaseUrl = explicitUrl || discovery.rawBaseUrl || DEFAULT_BASE_URL;
   const baseUrl = explicitUrl ? normalizeBaseUrl(explicitUrl) : discovery.baseUrl ?? DEFAULT_BASE_URL;
   const explicitKey = firstNonEmpty(env.MODELWARDEN_CLIENT_API_KEY);
   let keySource;
   if (explicitKey) keySource = { kind: "static", value: explicitKey };
   else if (discovery.baseUrl && discovery.baseUrl === baseUrl) keySource = discoveryKeySource(discovery, platform);
   else keySource = { kind: "none" };
-  return { baseUrl, failOpen, keySource, notes };
+  return { baseUrl, rawBaseUrl, addressSource, failOpen, keySource, notes };
 }
 
 /** The key to send ("" for none). Throws a key-free reason on failure. */
@@ -682,11 +820,228 @@ function clientKey(settings) {
   return "";
 }
 
+export const CORRELATION_HEADER_MAX_CHARS = 128;
+const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CORRELATION_SECRET_ENV_NAME =
+  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
+const CORRELATION_SPECS = Object.freeze([
+  { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
+  { field: "terminal_generation", env: "MODELWARDEN_TERMINAL_GENERATION", header: "X-ModelWarden-Terminal-Generation" },
+  { field: "run_id", env: "MODELWARDEN_RUN_ID", header: "X-ModelWarden-Run-Id" },
+  { field: "agent_label", env: "MODELWARDEN_AGENT_LABEL", header: "X-ModelWarden-Agent-Label" },
+  { field: "client_pid", env: "MODELWARDEN_CLIENT_PID", header: "X-ModelWarden-Client-Pid", numericPid: true },
+  { field: "tty_dev", env: "MODELWARDEN_TTY_DEV", header: "X-ModelWarden-Tty-Dev" },
+]);
+
+export function sanitizeCorrelationValue(raw, maxLen = CORRELATION_HEADER_MAX_CHARS) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .replace(/[^\x20-\x7e]+/g, "")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+export function sanitizeEnvContextMap(raw) {
+  if (!isPlainObject(raw)) return {};
+  const map = {};
+  for (const spec of CORRELATION_SPECS) {
+    const envName = raw[spec.field];
+    if (
+      typeof envName === "string" &&
+      CORRELATION_ENV_NAME.test(envName) &&
+      !CORRELATION_SECRET_ENV_NAME.test(envName)
+    ) {
+      map[spec.field] = envName;
+    }
+  }
+  return map;
+}
+
+export function readEnvContextMap(env = process.env, { platform = process.platform } = {}) {
+  const file = discoveryFilePath(env, platform);
+  if (!file) return {};
+  try {
+    const document = JSON.parse(readOwnedFile(file, { platform }));
+    if (!isPlainObject(document)) return {};
+    if (document.version !== undefined && document.version !== 1) return {};
+    return sanitizeEnvContextMap(document.env_context_map);
+  } catch {
+    return {};
+  }
+}
+
+export function correlationHeaders(
+  env = process.env,
+  { envContextMap, platform = process.platform, fallbackPid } = {},
+) {
+  const map = envContextMap !== undefined ? sanitizeEnvContextMap(envContextMap) : readEnvContextMap(env, { platform });
+  const defaultPid =
+    fallbackPid !== undefined
+      ? fallbackPid
+      : Number.isSafeInteger(process.ppid) && process.ppid > 0
+        ? process.ppid
+        : process.pid;
+  const headers = {};
+  for (const spec of CORRELATION_SPECS) {
+    const direct = sanitizeCorrelationValue(env?.[spec.env]);
+    const mappedName = map[spec.field];
+    const mapped = mappedName ? sanitizeCorrelationValue(env?.[mappedName]) : "";
+    if (spec.numericPid) {
+      let value = "";
+      if (CORRELATION_NUMERIC_PID.test(direct)) value = direct;
+      else if (CORRELATION_NUMERIC_PID.test(mapped)) value = mapped;
+      else if (Number.isSafeInteger(defaultPid) && defaultPid > 0) value = String(defaultPid);
+      if (value !== "") headers[spec.header] = value;
+    } else {
+      const value = direct || mapped;
+      if (value !== "") headers[spec.header] = value;
+    }
+  }
+  return headers;
+}
+
+export const SOFT_RESTART_MAX_ELAPSED_MS = 2_500;
+export const SOFT_RESTART_DEFAULT_DELAYS_MS = Object.freeze([150, 300, 600, 900]);
+
+export function resolveSoftRestartRetryConfig(retryMs, env = process.env) {
+  const raw = retryMs !== undefined ? retryMs : firstNonEmpty(env?.MODELWARDEN_SOFT_RESTART_RETRY_MS);
+  if (raw === undefined || raw === null || raw === "") {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  if (Array.isArray(raw)) {
+    const parsed = raw
+      .map((item) => Math.floor(Number(item)))
+      .filter((item) => Number.isFinite(item) && item >= 0)
+      .map((item) => Math.min(item, SOFT_RESTART_MAX_ELAPSED_MS));
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+  }
+  if (typeof raw === "string" && raw.includes(",")) {
+    const parts = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    if (parts.length > 0 && parts.every((item) => /^\d+$/.test(item))) {
+      const parsed = parts.map((item) => Math.min(Number(item), SOFT_RESTART_MAX_ELAPSED_MS));
+      return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+    }
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const budget = Math.min(SOFT_RESTART_MAX_ELAPSED_MS, Math.floor(numeric));
+  if (budget === 0) return { maxElapsedMs: 0, delaysMs: [] };
+  if (budget === SOFT_RESTART_MAX_ELAPSED_MS) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const delaysMs = SOFT_RESTART_DEFAULT_DELAYS_MS.map((delay) =>
+    Math.max(1, Math.floor((delay * budget) / SOFT_RESTART_MAX_ELAPSED_MS)),
+  );
+  return { maxElapsedMs: budget, delaysMs };
+}
+
+export function isSoftRestartRetryableError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.mwResponseReceived === true) return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const retryableCode = (code) => code === "ECONNREFUSED" || code === "ECONNRESET";
+  if (retryableCode(error.code) || retryableCode(error.cause?.code) || retryableCode(error.cause?.cause?.code)) {
+    return true;
+  }
+  const list = Array.isArray(error.errors) ? error.errors : Array.isArray(error.cause?.errors) ? error.cause.errors : null;
+  if (list && list.length > 0 && list.every((entry) => entry && retryableCode(entry.code))) {
+    return true;
+  }
+  return false;
+}
+
+export function describeNetworkError(error) {
+  const raw =
+    (typeof error?.message === "string" && error.message.trim() !== "" ? error.message : "") ||
+    (typeof error?.cause?.message === "string" && error.cause.message.trim() !== "" ? error.cause.message : "") ||
+    (Array.isArray(error?.errors) && typeof error.errors[0]?.message === "string" && error.errors[0].message.trim() !== ""
+      ? error.errors[0].message
+      : "") ||
+    (typeof error?.code === "string" && error.code !== "" ? error.code : "") ||
+    (typeof error?.cause?.code === "string" && error.cause.code !== "" ? error.cause.code : "") ||
+    "connection failed";
+  return boundedReason(raw, 200);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withSoftRestartRetry(
+  attemptFn,
+  {
+    deadline,
+    retryMs,
+    env = process.env,
+    now = () => Date.now(),
+    sleep = sleepMs,
+    shouldContinue = () => true,
+    isRetryable = isSoftRestartRetryableError,
+  } = {},
+) {
+  const { maxElapsedMs, delaysMs } = resolveSoftRestartRetryConfig(retryMs, env);
+  const started = now();
+  const retryDeadline = started + maxElapsedMs;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn(attempt);
+    } catch (error) {
+      if (!isRetryable(error) || attempt >= delaysMs.length || !shouldContinue()) {
+        throw error;
+      }
+      const hardStop = Number.isFinite(deadline) ? Math.min(retryDeadline, deadline) : retryDeadline;
+      const remaining = hardStop - now();
+      if (remaining <= 0) throw error;
+      const delay = Math.min(delaysMs[attempt], remaining);
+      if (delay > 0) await sleep(delay);
+      if (!shouldContinue()) throw error;
+      if (Number.isFinite(deadline) && now() >= deadline) throw error;
+    }
+  }
+}
+
+const STRUCTURED_LABEL = /^[A-Za-z0-9_.:\/-]{1,120}$/;
+const LICENSE_REFUSAL_CODES = new Set([
+  "license_required",
+  "update_required",
+  "license_api_locked",
+  "license_credential_unavailable",
+]);
+
+export function formatStructuredReason(verdict, fallback = "ModelWarden safety policy") {
+  const label = (value) => (typeof value === "string" && STRUCTURED_LABEL.test(value) ? value : undefined);
+  const details = isPlainObject(verdict?.details) ? verdict.details : undefined;
+  const ruleId = label(verdict?.rule_id) ?? label(details?.rule_id);
+  const rawCode = label(verdict?.code) ?? label(details?.code);
+  const code = !ruleId && rawCode && LICENSE_REFUSAL_CODES.has(rawCode) ? undefined : rawCode;
+  const rawReason = typeof verdict?.reason === "string" ? boundedReason(verdict.reason) : "";
+  const primary = ruleId ?? code;
+  const secondary = ruleId && code && code !== ruleId ? code : undefined;
+  const base = rawReason !== "" ? rawReason : fallback;
+  if (!primary) return base;
+  let text = base;
+  if (!text.includes(`[${primary}]`)) {
+    text = `[${primary}] ${text}`;
+  }
+  if (secondary && !text.includes(secondary)) {
+    text = `${text} (code: ${secondary})`;
+  }
+  return text;
+}
+
 /**
  * One HTTP request with a hard TOTAL deadline (not only an idle timeout).
  * Resolves {status, body}. The key goes only into the Authorization header.
  */
-export function request(method, url, { body, apiKey, timeoutMs }) {
+export function request(method, url, { body, apiKey, timeoutMs, headers: extraHeaders }) {
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -700,7 +1055,13 @@ export function request(method, url, { body, apiKey, timeoutMs }) {
       reject(new Error("proxy address must use http or https"));
       return;
     }
-    const headers = { accept: "application/json" };
+    const headers = {};
+    if (isPlainObject(extraHeaders)) {
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        if (typeof value === "string" && value !== "") headers[name] = value;
+      }
+    }
+    headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
       payload = Buffer.from(JSON.stringify(body), "utf8");
@@ -708,14 +1069,25 @@ export function request(method, url, { body, apiKey, timeoutMs }) {
       headers["content-length"] = String(payload.length);
     }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    let responseReceived = false;
     let settled = false;
     const settle = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      if (fn === reject && value && typeof value === "object") {
+        try {
+          value.mwResponseReceived = responseReceived;
+        } catch {
+          // ignore
+        }
+      }
       fn(value);
     };
-    const req = transport.request(target, { method, headers, agent: false }, (res) => {
+    // Dedicated agent with empty proxyEnv isolates from ambient HTTP_PROXY/HTTPS_PROXY.
+    const agent = new transport.Agent({ keepAlive: false, proxyEnv: {} });
+    const req = transport.request(target, { method, headers, agent }, (res) => {
+      responseReceived = true;
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
@@ -762,8 +1134,71 @@ export function sendContextEnabled(env) {
   return !FALSE_VALUES.has(raw);
 }
 
+/** Whether sending host identity (hostname and project_dir) is enabled (default true; MODELWARDEN_SEND_HOST_IDENTITY=0 disables). */
+export function sendHostIdentityEnabled(env) {
+  const raw = firstNonEmpty(env?.MODELWARDEN_SEND_HOST_IDENTITY).toLowerCase();
+  return !FALSE_VALUES.has(raw);
+}
+
 function wellFormed(text) {
-  return typeof text.toWellFormed === "function" ? text.toWellFormed() : text;
+  const value = String(text);
+  return typeof value.toWellFormed === "function"
+    ? value.toWellFormed()
+    : value.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "");
+}
+
+const RECORD_PREFIX = /\\?\[[\s*_`~]*tool[\s_\-.:]*(call|result)/g;
+const INVISIBLE = /^[\p{M}\p{Cf}\u115F\u1160\u2800\u3164\uFFA0]$/u;
+const CONFUSABLES = new Map(
+  Object.entries({
+    a: "аɑα",
+    c: "сϲᴄ",
+    e: "еҽ℮",
+    l: "ӏǀ1|",
+    o: "оοօᴏ0",
+    r: "гᴦ",
+    s: "ѕꜱ",
+    t: "тτ",
+    u: "υսᴜ",
+    "-": "‐‑‒–—―−﹘﹣",
+    "[": "【〔〚⟦❲⁅⦋",
+  }).flatMap(([plain, alikes]) => [...alikes].map((alike) => [alike, plain])),
+);
+
+function recordSkeleton(text) {
+  let skeleton = "";
+  const origins = [];
+  let offset = 0;
+  for (const original of text) {
+    const start = offset;
+    offset += original.length;
+    for (const decomposed of original.normalize("NFKD")) {
+      if (INVISIBLE.test(decomposed)) continue;
+      for (const lower of decomposed.toLowerCase()) {
+        const mapped = CONFUSABLES.get(lower) ?? lower;
+        skeleton += mapped;
+        for (let unit = 0; unit < mapped.length; unit += 1) origins.push([start, offset]);
+      }
+    }
+  }
+  return { skeleton, origins };
+}
+
+/** Mark record prefixes as text (NFKD + confusables + invisible strip); idempotent. */
+export function escapeRecords(text) {
+  const source = String(text);
+  if (/^[\x20-\x5a\x5d-\x7e\r\n\t]*$/.test(source)) return source;
+  const { skeleton, origins } = recordSkeleton(source);
+  let escaped = "";
+  let copied = 0;
+  for (const found of skeleton.matchAll(RECORD_PREFIX)) {
+    const start = origins[found.index][0];
+    const end = origins[found.index + found[0].length - 1][1];
+    if (start < copied) continue;
+    escaped += `${source.slice(copied, start)}[text, not a record: tool ${found[1]}`;
+    copied = end;
+  }
+  return escaped + source.slice(copied);
 }
 
 function isOwnedDirectory(dir, platform) {
@@ -820,7 +1255,7 @@ function extractProjectionMessage(entry) {
     }
     text = parts.join("\n");
   }
-  text = wellFormed(text).trim();
+  text = escapeRecords(wellFormed(text).trim());
   return text === "" ? undefined : { role: entry.role, content: text };
 }
 
@@ -1044,11 +1479,43 @@ function readVibeSessionMessages(sessionRoot, { platform = process.platform, max
   return messages;
 }
 
-const WAKE_LINE =
-  /^\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?\[Workspace Notice\] New for [^:\n]{1,80}: [^\n]{0,600}Read them with workspace_messages[^\n]{0,80}\s*$/;
+// Optional user-configured workspace wake and agent-relay patterns (default empty / inert).
+let wakePatternRaw = "";
+let wakePatternRe = null;
+let relayPatternRaw = "";
+let relayPatternRe = null;
+
+function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === prevRaw) return [prevRaw, prevRe];
+  if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+  try {
+    return [trimmed, new RegExp(trimmed, "u")];
+  } catch {
+    return [trimmed, null];
+  }
+}
+
+export function isWakeLine(text) {
+  if (typeof text !== "string") return false;
+  const raw = process.env.MODELWARDEN_WAKE_NOTICE_REGEX || "";
+  [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+  return wakePatternRe !== null && wakePatternRe.test(text);
+}
+
+function isAgentRelay(text) {
+  const raw = process.env.MODELWARDEN_AGENT_RELAY_REGEX || "";
+  [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+  if (relayPatternRe === null) return false;
+  const match = relayPatternRe.exec(text);
+  if (!match) return false;
+  const who = (match.groups?.who ?? match[1])?.trim();
+  if (who !== undefined) return who !== "" && !who.endsWith("(person)");
+  return !match[0].includes("(person)");
+}
 
 function isUserWords(message) {
-  return message.role === "user" && !WAKE_LINE.test(message.content);
+  return message.role === "user" && !isWakeLine(message.content) && !isAgentRelay(message.content);
 }
 
 /**
@@ -1160,8 +1627,7 @@ export function fitContextToBody(payload, maxBytes = HOOK_BODY_MAX_BYTES) {
 
 /** Single-line, bounded, well-formed text for a reason the model reads. */
 export function boundedReason(text, limit = REASON_MAX) {
-  let clean = String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
-  clean = typeof clean.toWellFormed === "function" ? clean.toWellFormed() : clean;
+  let clean = wellFormed(String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim());
   const chars = Array.from(clean);
   return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : clean;
 }
@@ -1219,7 +1685,7 @@ function cannotCheck(settings, why) {
 
 function auditLink(details, baseUrl) {
   return isPlainObject(details) && typeof details.audit_url === "string" && AUDIT_URL_PATTERN.test(details.audit_url)
-    ? ` (details: ${baseUrl}${details.audit_url})`
+    ? ` (details: ${displayBaseUrl(baseUrl)}${details.audit_url})`
     : "";
 }
 
@@ -1271,12 +1737,15 @@ async function preTool(env) {
 
   const call = modelFacingCall(input.tool_name, rawInput);
   const attribution = resolveAttribution(input, env);
-  const offline = offlineMode(HOOK_CLIENT, attribution.sessionId, env);
+  // Only native payload parent_session_id or own session_id may trigger local
+  // Offline bypass — never an ambient MODELWARDEN_PARENT_SESSION env var.
+  const offlineSession = resolveOfflineSessionId(input);
+  const offline = offlineMode(HOOK_CLIENT, offlineSession, env);
   if (offline) {
     const expiry = new Date(offline.expiresAt * 1000).toISOString();
     finish(
       undefined,
-      `ModelWarden: this call is not checked. Offline applies to Vibe session ${attribution.sessionId} until ${expiry}; signed proxy grant.`,
+      `ModelWarden: this call is not checked. Offline applies to Vibe session ${offlineSession} until ${expiry}; signed proxy grant.`,
     );
     return;
   }
@@ -1289,15 +1758,18 @@ async function preTool(env) {
     tool_input: call.input,
   };
   if (call.unmapped) payload.tool_unmapped = true;
-  const host = firstNonEmpty(os.hostname());
-  if (host) payload.host = host;
-  const projectDir = firstNonEmpty(input.project_dir, env.VIBE_PROJECT_DIR);
-  if (projectDir) payload.project_dir = projectDir;
+  if (sendHostIdentityEnabled(env)) {
+    const host = firstNonEmpty(os.hostname());
+    if (host) payload.host = host;
+    const projectDir = firstNonEmpty(input.project_dir, env.VIBE_PROJECT_DIR);
+    if (projectDir) payload.project_dir = projectDir;
+  }
   const hold = holdSeconds(env);
   if (hold !== undefined) payload.hold_secs = hold;
   if (attribution.agentId !== undefined) payload.agent_id = attribution.agentId;
-  if (typeof input.tool_call_id === "string" && CALL_ID.test(input.tool_call_id)) {
-    payload.tool_use_id = input.tool_call_id;
+  const callId = sanitizeLabel(input.tool_call_id, 256);
+  if (callId !== undefined) {
+    payload.tool_use_id = callId;
   }
   if (typeof input.cwd === "string" && input.cwd !== "") payload.cwd = input.cwd;
   if (sendContextEnabled(env) && typeof input.transcript_path === "string" && input.transcript_path !== "") {
@@ -1307,8 +1779,8 @@ async function preTool(env) {
     });
     if (context.messages.length > 0) {
       payload.context = context.hasLatestUserRequest
-        ? { messages: context.messages, latest_requests: CONTEXT_LATEST_REQUESTS_MARK }
-        : { messages: context.messages };
+        ? { messages: context.messages, latest_requests: CONTEXT_LATEST_REQUESTS_MARK, records: CONTEXT_RECORDS_MARK }
+        : { messages: context.messages, records: CONTEXT_RECORDS_MARK };
       const fitted = fitContextToBody(payload);
       if (fitted.context === undefined) delete payload.context;
       else payload.context = fitted.context;
@@ -1318,6 +1790,7 @@ async function preTool(env) {
   let apiKey;
   try {
     apiKey = clientKey(settings);
+    validateDestination(settings, { credential: apiKey !== "" });
   } catch (error) {
     cannotCheck(settings, error.message);
     return;
@@ -1333,23 +1806,32 @@ async function preTool(env) {
     cannotCheck(settings, "no time was left within the hook's deadline");
     return;
   }
-  // What is left of the wait, so the proxy answers (and ends any held
-  // approval) before it.
-  payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
+  const extraHeaders = correlationHeaders(env);
   let response;
   try {
-    response = await request("POST", `${settings.baseUrl}/v1/hooks/tool-call`, {
-      body: payload,
-      apiKey,
-      timeoutMs,
-    });
+    response = await withSoftRestartRetry(
+      () => {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new Error("no time was left within the hook's deadline");
+        // What is left of the wait, so the proxy answers (and ends any held
+        // approval) before it.
+        payload.client_deadline_ms = Math.max(1, Math.floor(remainingMs));
+        return request("POST", `${settings.baseUrl}/v1/hooks/tool-call`, {
+          body: payload,
+          apiKey,
+          timeoutMs: remainingMs,
+          headers: extraHeaders,
+        });
+      },
+      { deadline, env },
+    );
   } catch (error) {
-    cannotCheck(settings, `ModelWarden at ${settings.baseUrl} is unreachable: ${error.message}`);
+    cannotCheck(settings, `ModelWarden at ${displayBaseUrl(settings.baseUrl)} is unreachable: ${describeNetworkError(error)}`);
     return;
   }
   if (response.status === 401) {
     const hint = settings.keySource.hint ?? "check MODELWARDEN_CLIENT_API_KEY";
-    cannotCheck(settings, `ModelWarden at ${settings.baseUrl} rejected the client key (HTTP 401); ${hint}`);
+    cannotCheck(settings, `ModelWarden at ${displayBaseUrl(settings.baseUrl)} rejected the client key (HTTP 401); ${hint}`);
     return;
   }
   if (response.status !== 200) {
@@ -1376,9 +1858,7 @@ async function preTool(env) {
     const file = hookBudgetFile(dataDir, attribution.sessionId);
     if (file) afterAnswer = () => keepHookBudgetLater(file, budget);
   }
-  const reason = typeof verdict.reason === "string" && verdict.reason.trim() !== ""
-    ? verdict.reason
-    : "ModelWarden safety policy";
+  const reason = formatStructuredReason(verdict, "ModelWarden safety policy");
   const link = auditLink(verdict.details, settings.baseUrl);
   switch (verdict.decision) {
     case "none": {
@@ -1425,9 +1905,10 @@ async function postTool(env) {
     const outcome = Object.hasOwn(OUTCOME_BY_STATUS, input.tool_status) ? OUTCOME_BY_STATUS[input.tool_status] : undefined;
     if (!outcome) return;
     const attribution = resolveAttribution(input, env);
-    if (offlineMode(HOOK_CLIENT, attribution.sessionId, env)) return;
+    if (offlineMode(HOOK_CLIENT, resolveOfflineSessionId(input), env)) return;
     const settings = resolveSettings(env);
     const apiKey = clientKey(settings);
+    validateDestination(settings, { credential: apiKey !== "" });
     const body = {
       client: HOOK_CLIENT,
       session_id: attribution.sessionId,
@@ -1435,13 +1916,15 @@ async function postTool(env) {
       outcome,
     };
     if (attribution.agentId !== undefined) body.agent_id = attribution.agentId;
-    if (typeof input.tool_call_id === "string" && CALL_ID.test(input.tool_call_id)) {
-      body.tool_use_id = input.tool_call_id;
+    const callId = sanitizeLabel(input.tool_call_id, 256);
+    if (callId !== undefined) {
+      body.tool_use_id = callId;
     }
     await request("POST", `${settings.baseUrl}/v1/hooks/tool-outcome`, {
       body,
       apiKey,
       timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+      headers: correlationHeaders(env),
     });
   } catch {
     // Swallowed on purpose (invariant 6).

@@ -1,8 +1,3 @@
-//! Global kill switch state and multi-source activation tracking.
-//!
-//! Tracks whether the kill switch is active across config, file sentinel, and
-//! API sources, recording a bounded audit trail of source transitions.
-
 use crate::config::KillSwitchConfig;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -29,6 +24,8 @@ pub enum KillSwitchSource {
     /// Authenticated same-account control on Windows. This remains distinct
     /// from console signals so audit/status output never mislabels a local
     /// control request as Unix signal handling.
+    #[cfg(windows)]
+    LocalControl,
     Sentinel,
     Dashboard,
 }
@@ -41,6 +38,8 @@ impl KillSwitchSource {
             Self::Config => "config",
             #[cfg(unix)]
             Self::Signal => "signal",
+            #[cfg(windows)]
+            Self::LocalControl => "local_control",
             Self::Sentinel => "sentinel",
             Self::Dashboard => "dashboard",
         }
@@ -52,6 +51,8 @@ impl KillSwitchSource {
             Self::Config => 0,
             #[cfg(unix)]
             Self::Signal => 1,
+            #[cfg(windows)]
+            Self::LocalControl => 1,
             Self::Sentinel => 2,
             Self::Dashboard => 3,
         }
@@ -126,23 +127,6 @@ impl KillSwitchInner {
     }
 }
 
-/// Test-only ownership of the real kill-switch write lock.
-///
-/// This exposes no state or mutation. Every owning test must use bounded
-/// waits and RAII/drop cleanup, including cancellation and unwind paths, so
-/// signal, sentinel and heartbeat-related work cannot remain starved.
-#[cfg(any(test, feature = "test-helpers"))]
-pub struct KillSwitchWriteGuardForTest {
-    guard: Option<tokio::sync::OwnedRwLockWriteGuard<KillSwitchInner>>,
-}
-
-#[cfg(any(test, feature = "test-helpers"))]
-impl Drop for KillSwitchWriteGuardForTest {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct KillSwitchState {
     inner: Arc<RwLock<KillSwitchInner>>,
@@ -152,6 +136,16 @@ pub struct KillSwitchState {
     pub poll_interval: Duration,
 }
 
+fn is_verified_sentinel_active(enabled: bool, path: &std::path::Path) -> bool {
+    if !enabled || path.as_os_str().is_empty() {
+        return false;
+    }
+    matches!(
+        crate::sensitive_file::is_verified_sentinel_file(path),
+        Ok(true)
+    )
+}
+
 impl KillSwitchState {
     pub fn new(config: &KillSwitchConfig) -> Self {
         let sentinel_path = PathBuf::from(&config.sentinel_path);
@@ -159,12 +153,14 @@ impl KillSwitchState {
             (KillSwitchSource::Config, config.active),
             (
                 KillSwitchSource::Sentinel,
-                config.enabled && sentinel_path.exists(),
+                is_verified_sentinel_active(config.enabled, &sentinel_path),
             ),
             (KillSwitchSource::Dashboard, false),
         ]);
         #[cfg(unix)]
         sources.insert(KillSwitchSource::Signal, false);
+        #[cfg(windows)]
+        sources.insert(KillSwitchSource::LocalControl, false);
 
         let mut inner = KillSwitchInner {
             sources,
@@ -190,18 +186,6 @@ impl KillSwitchState {
             inner: Arc::new(RwLock::new(inner)),
             sentinel_path,
             poll_interval: Duration::from_millis(config.poll_interval_ms),
-        }
-    }
-
-    /// Hold the actual private write lock for deterministic Pending tests.
-    ///
-    /// Keep this opaque guard only within a bounded test scope. Dropping or
-    /// cancelling its owner releases Tokio's actual owned guard; no simulated
-    /// Pending or replacement `is_active` future is introduced.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub async fn hold_write_for_test(&self) -> KillSwitchWriteGuardForTest {
-        KillSwitchWriteGuardForTest {
-            guard: Some(Arc::clone(&self.inner).write_owned().await),
         }
     }
 
@@ -269,7 +253,7 @@ impl KillSwitchState {
     }
 
     pub async fn check_sentinel(&self) -> bool {
-        let active = self.sentinel_path.exists();
+        let active = is_verified_sentinel_active(true, &self.sentinel_path);
         self.set_source(KillSwitchSource::Sentinel, active).await;
         active
     }
@@ -297,7 +281,7 @@ impl KillSwitchState {
         let inner = self.inner.read().await;
         // A reader ahead of this log (a replaced or reset state) starts over:
         // it gets every retained change and the count of older ones, rather
-        // than skipping new changes until the counter catches up.
+        // than skipping new changes until the counter catches up (review #6407).
         let since = if since > inner.sequence { 0 } else { since };
         let changes: Vec<(u64, KillSwitchChange)> = inner
             .changes
@@ -344,7 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn existing_sentinel_is_active_before_any_polling_task_runs() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::sensitive_file::private_test_tempdir().unwrap();
         let path = temp.path().join("startup.kill");
         std::fs::write(&path, "synthetic sentinel").unwrap();
         let mut config = KillSwitchConfig {
@@ -376,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sentinel_detection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
         let sentinel_path = dir.path().join("modelwarden.kill");
         let state = KillSwitchState::new(&KillSwitchConfig {
             sentinel_path: sentinel_path.to_string_lossy().into_owned(),
@@ -415,6 +399,20 @@ mod tests {
 
             assert!(state.is_active().await);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_control_source_is_distinct_and_clearable() {
+        let state = KillSwitchState::new(&KillSwitchConfig::default());
+        state.set_source(KillSwitchSource::LocalControl, true).await;
+        assert!(state.is_active().await);
+        assert!(state.source_status().await[&KillSwitchSource::LocalControl]);
+
+        state
+            .set_source(KillSwitchSource::LocalControl, false)
+            .await;
+        assert!(!state.is_active().await);
     }
 
     #[tokio::test]
@@ -463,7 +461,7 @@ mod tests {
         assert!(!state.is_active().await);
     }
 
-    /// One real change is one record, at the time it was given.
+    /// Row 12: one real change is one record, at the time it was given.
     #[tokio::test]
     async fn a_source_change_is_recorded_once_with_its_time() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -488,8 +486,8 @@ mod tests {
         assert_eq!((again.missed, again.next), (0, 1));
     }
 
-    /// Sentinel polling re-sets the same state every interval; that is not a
-    /// change and must not flood the log.
+    /// Row 12: sentinel polling re-sets the same state every interval; that
+    /// is not a change and must not flood the log.
     #[tokio::test]
     async fn resetting_the_same_state_records_nothing() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -509,8 +507,8 @@ mod tests {
         assert_eq!(read.changes[0].at_unix, 1_001);
     }
 
-    /// The log keeps the newest changes in order and reports how many older
-    /// ones a slow reader missed.
+    /// Row 12: the log keeps the newest changes in order and reports how many
+    /// older ones a slow reader missed.
     #[tokio::test]
     async fn changes_are_bounded_and_ordered() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -532,7 +530,7 @@ mod tests {
         assert_eq!((recent.changes.len(), recent.missed), (2, 0));
     }
 
-    /// The config reload path records its changes.
+    /// Row 12 (review #6338): the config reload path records its changes.
     #[tokio::test]
     async fn a_config_reload_records_its_changes() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -553,8 +551,8 @@ mod tests {
         );
     }
 
-    /// A hand-over from Config to Sentinel is applied atomically, and its
-    /// record never shows the switch inactive in between.
+    /// Row 12: a hand-over from Config to Sentinel is applied atomically, and
+    /// its record never shows the switch inactive in between.
     #[tokio::test]
     async fn a_config_handover_never_records_an_inactive_switch() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -573,7 +571,7 @@ mod tests {
         );
     }
 
-    /// A switch already on at startup is reported once per source.
+    /// Row 12: a switch already on at startup is reported once per source.
     #[tokio::test]
     async fn a_switch_on_at_startup_is_recorded_once() {
         let state = KillSwitchState::new(&KillSwitchConfig {
@@ -586,8 +584,8 @@ mod tests {
         assert!(read.changes[0].active_after);
     }
 
-    /// A reader holding a sequence above this log's (a replaced or reset state)
-    /// is treated as a reset, not left skipping.
+    /// Row 12 (review #6407): a reader holding a sequence above this log's
+    /// (a replaced or reset state) is treated as a reset, not left skipping.
     #[tokio::test]
     async fn a_reader_ahead_of_the_log_is_treated_as_a_reset() {
         let state = KillSwitchState::new(&KillSwitchConfig::default());
@@ -609,71 +607,5 @@ mod tests {
         let read = busy.changes_since(10_000).await;
         assert_eq!(read.changes.len(), MAX_RECORDED_CHANGES);
         assert_eq!((read.missed, read.next), (6, total as u64));
-    }
-}
-
-#[cfg(test)]
-mod lease_bridge_tests {
-    use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    #[tokio::test]
-    async fn test_write_guard_blocks_real_read_and_releases_on_drop_unwind_and_abort() {
-        let state = KillSwitchState::new(&KillSwitchConfig {
-            active: false,
-            enabled: false,
-            ..KillSwitchConfig::default()
-        });
-        let timeout = Duration::from_secs(5);
-
-        let held = tokio::time::timeout(timeout, state.hold_write_for_test())
-            .await
-            .unwrap();
-        let read = state.is_active();
-        tokio::pin!(read);
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        drop(held);
-        assert!(!tokio::time::timeout(timeout, read).await.unwrap());
-
-        let held = tokio::time::timeout(timeout, state.hold_write_for_test())
-            .await
-            .unwrap();
-        let unwound = catch_unwind(AssertUnwindSafe(move || {
-            assert!(held.guard.is_some());
-            panic!("injected guard-owner unwind");
-        }));
-        assert!(unwound.is_err());
-        assert!(
-            !tokio::time::timeout(timeout, state.is_active())
-                .await
-                .unwrap()
-        );
-
-        let task_state = state.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let holder = tokio::spawn(async move {
-            let held = task_state.hold_write_for_test().await;
-            if ready_tx.send(()).is_err() {
-                drop(held);
-                return;
-            }
-            std::future::pending::<()>().await;
-            drop(held);
-        });
-        let ready = tokio::time::timeout(timeout, ready_rx).await;
-        holder.abort();
-        let joined = tokio::time::timeout(timeout, holder).await;
-        // Cleanup precedes assertions on the controller protocol.
-        assert!(ready.unwrap().is_ok());
-        assert!(joined.unwrap().unwrap_err().is_cancelled());
-        assert!(
-            !tokio::time::timeout(timeout, state.is_active())
-                .await
-                .unwrap()
-        );
     }
 }

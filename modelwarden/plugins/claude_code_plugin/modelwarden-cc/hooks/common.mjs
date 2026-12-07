@@ -11,14 +11,18 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   opendirSync,
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -38,7 +42,7 @@ const DISCOVERY_RAW = new WeakMap();
 const SNAPSHOT_DETAILS = new WeakMap();
 const SETTINGS_META = new WeakMap();
 const REQUEST_PLANS = new WeakMap();
-const DESTINATION_GUARD_ACTIVE = process.platform !== "win32";
+const DESTINATION_GUARD_ACTIVE = true;
 
 export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
 
@@ -50,16 +54,17 @@ export const PLUGIN_VERSION = "0.3.32";
 
 /**
  * Claude Code's own PreToolUse `timeout` in hooks.json. Claude Code 2.1.331
- * honours 3600 s. The plugin's wait stays AGENT_HOOK_MARGIN_MS inside it, so
- * its own fail policy always decides first: Claude Code's timeout blocks the
- * call ("onFailure": "block", Claude Code 2.1.295+) or, on older versions,
- * lets it run unchecked.
+ * honours 3600 s (a hook answering at 3,500 s was neither killed nor ignored;
+ * plan hook-deadline-follows-timeout-020, step 0). The plugin's wait stays
+ * AGENT_HOOK_MARGIN_MS inside it, so its own fail policy always decides first:
+ * Claude Code's timeout blocks the call ("onFailure": "block", Claude Code
+ * 2.1.295+) or, on older versions, lets it run unchecked.
  */
 export const AGENT_HOOK_TIMEOUT_MS = 3_600_000;
 export const AGENT_HOOK_MARGIN_MS = 10_000;
 /**
  * The proxy's time for one call (T, `hook_budget_ms`) before it has said one:
- * fixed 240 s (wire contract v1.1).
+ * today's fixed 240 s (wire contract v1.1).
  */
 export const DEFAULT_HOOK_BUDGET_MS = 240_000;
 /**
@@ -118,7 +123,7 @@ const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
 /**
  * Bytes read from the end of the session transcript for judge context. The
  * proxy's judge budget decides what the judge is shown, so the plugin sends
- * enough for the largest budget.
+ * enough for the largest budget (~28 ms per call on a synthetic transcript).
  */
 export const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
 /**
@@ -128,10 +133,11 @@ export const TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
  */
 export const REQUEST_SCAN_BYTES = 16 * 1024 * 1024;
 /*
- * The plugin keeps no message count, per-message cut or total of its own:
- * every message and tool-call record in the read windows above goes whole, and
- * the proxy's judge budget decides what the judge reads, exactly as on /v1.
- * Only the transport limit below remains.
+ * The plugin keeps no message count, per-message cut or total of its own
+ * (owner 2026-11-24, plan hook-deadline-follows-timeout-020): every message and
+ * tool-call record in the read windows above goes whole, and the proxy's judge
+ * budget decides what the judge reads, exactly as on /v1. Only the transport
+ * limit below remains.
  */
 /**
  * The hook request is kept under this many bytes (the proxy refuses a body
@@ -231,10 +237,28 @@ function isHttpUrl(value) {
  * this plugin (and its key) to a different server. `privateOnly` also refuses
  * files that others can read. Returns the text, or throws with a short reason.
  */
+const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Deterministically normalize a `tool_use_id` (max 256) or `agent_id` (max 128)
+ * to satisfy `hook_gateway::is_label` (`[A-Za-z0-9._-]`). Valid labels pass
+ * through unchanged; any other non-empty string hashes to `mw_<sha256_hex>`,
+ * matching `dedupe::normalize_call_id` on the proxy.
+ */
+export function sanitizeLabel(value, maxBytes = 256) {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes && GATEWAY_LABEL.test(value)) {
+    return value;
+  }
+  return `mw_${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
 export function readOwnedFile(file, { privateOnly = false, platform = process.platform } = {}) {
-  // O_NONBLOCK: a FIFO in the file's place opens at once and fails the
-  // regular-file check below instead of blocking the hook.
-  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  // O_NOFOLLOW | O_NONBLOCK on POSIX: symlinks fail immediately and a FIFO
+  // opens without blocking and fails the regular-file check below.
+  const openFlags = fsConstants.O_RDONLY
+    | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+  const fd = openSync(file, openFlags);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -276,7 +300,7 @@ export function discoveryFilePath(env, platform = process.platform) {
 }
 
 /**
- * The directory of the owner's session-mode ledger:
+ * The directory of the owner's session-mode ledger (plan session-modes.md):
  * the directory of `client.json`, where the proxy writes it.
  */
 export function sessionModeDir(env, platform = process.platform) {
@@ -343,7 +367,7 @@ export function offlineNotice(mode, sessionId) {
 export function reportOffline(harness, sessionId, env = process.env, options = {}) {
   const mode = effectiveOfflineMode(harness, sessionId, env, options);
   if (!mode) return false;
-  writeJson({ systemMessage: offlineNotice(mode, sessionId) });
+  if (!options?.silent) writeJson({ systemMessage: offlineNotice(mode, sessionId) });
   return true;
 }
 
@@ -351,14 +375,14 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1";
 
 /**
- * This session's Offline mode, when the owner set one: an `offline` entry of
- * the proxy's ledger for this harness and session, unexpired, with a valid
- * Ed25519 signature by the key the proxy's policy file names. While it holds,
- * the plugin acts as if ModelWarden were not installed: no request, no
- * verdict. Anything else (no ledger, a file another user can read, no or a bad
- * signature, expiry) returns undefined, so ModelWarden checks the call as
- * usual. A signature is always required: an unsigned entry is never trusted,
- * whatever the policy file says.
+ * This session's Offline mode, when the owner set one (plan session-modes.md
+ * rev 4): an `offline` entry of the proxy's ledger for this harness and
+ * session, unexpired, with a valid Ed25519 signature by the key the proxy's
+ * policy file names. While it holds, the plugin acts as if ModelWarden were
+ * not installed: no request, no verdict. Anything else (no ledger, a file
+ * another user can read, no or a bad signature, expiry) returns undefined,
+ * so ModelWarden checks the call as usual. A signature is always required:
+ * an unsigned entry is never trusted, whatever the policy file says.
  */
 export function offlineMode(harness, sessionId, env = process.env, { now = Date.now(), platform = process.platform } = {}) {
   try {
@@ -430,7 +454,7 @@ function sameInstance(a, b) {
  * public key, `signed: true`, `offline_when_unreachable: true`, a usable
  * maximum duration and a well-formed instance. Anything else (missing,
  * readable by others, malformed, a field not as expected) is undefined, which
- * keeps fail-closed behaviour. It is always read fresh, never cached. Native
+ * keeps today's behaviour. It is always read fresh, never cached. Native
  * Windows has no owner/mode checks for these files yet, so it stays closed.
  */
 export function readOfflinePolicy(env = process.env, { platform = process.platform } = {}) {
@@ -467,11 +491,11 @@ function isPrivateOwnedEntry(file, platform, { directory = false } = {}) {
 }
 
 /**
- * The proxy-instance rule: `client.json` is read with the same owned/private
- * checks as the ledger; a real symlink, another owner, a group/world-readable
- * file and malformed content all close the feature. Only an absent file
- * (ENOENT) leaves the policy alone, and the pid may be dead there (a crash).
- * Native Windows stays closed.
+ * The proxy-instance rule (Coordinator #8605). `client.json` is read with the
+ * same owned/private checks as the ledger; a real symlink, another owner, a
+ * group/world-readable file and malformed content all close the feature.
+ * Only an absent file (ENOENT) leaves the policy alone, and the pid may be
+ * dead there (a crash). Native Windows stays closed.
  */
 export function offlineInstanceAllows(policy, env = process.env, { platform = process.platform } = {}) {
   if (platform === "win32") return false;
@@ -791,7 +815,7 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   return discovery;
 }
 
-/** The listener address packaged with a download, if any. */
+/** The listener address packaged in defaults.json, if any. */
 export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR) {
   try {
     const value = JSON.parse(readFileSync(path.join(hooksDir, "defaults.json"), "utf8"))?.proxy_url;
@@ -1016,8 +1040,8 @@ function suppliedCredential(options) {
 
 /**
  * The machine and project a tool call comes from, for audit log display
- * (display only; never a verdict input). `host` is this machine's name as the
- * OS reports it; `project_dir` is Claude Code's project root,
+ * (display only; never a verdict input). `host` is this machine's name as
+ * the OS reports it; `project_dir` is Claude Code's project root,
  * CLAUDE_PROJECT_DIR. That variable is the only environment value read here.
  * A missing, failing or empty value is left out, and the call is checked
  * either way. send_host_identity off sends neither.
@@ -1163,6 +1187,199 @@ export async function obtainClientKey(settings, { refresh = false, cacheOnly = f
   }
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export const CORRELATION_HEADER_MAX_CHARS = 128;
+const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CORRELATION_SECRET_ENV_NAME =
+  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
+const CORRELATION_SPECS = Object.freeze([
+  { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
+  { field: "terminal_generation", env: "MODELWARDEN_TERMINAL_GENERATION", header: "X-ModelWarden-Terminal-Generation" },
+  { field: "run_id", env: "MODELWARDEN_RUN_ID", header: "X-ModelWarden-Run-Id" },
+  { field: "agent_label", env: "MODELWARDEN_AGENT_LABEL", header: "X-ModelWarden-Agent-Label" },
+  { field: "client_pid", env: "MODELWARDEN_CLIENT_PID", header: "X-ModelWarden-Client-Pid", numericPid: true },
+  { field: "tty_dev", env: "MODELWARDEN_TTY_DEV", header: "X-ModelWarden-Tty-Dev" },
+]);
+
+export function sanitizeCorrelationValue(raw, maxLen = CORRELATION_HEADER_MAX_CHARS) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .replace(/[^\x20-\x7e]+/g, "")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+export function sanitizeEnvContextMap(raw) {
+  if (!isPlainObject(raw)) return {};
+  const map = {};
+  for (const spec of CORRELATION_SPECS) {
+    const envName = raw[spec.field];
+    if (
+      typeof envName === "string" &&
+      CORRELATION_ENV_NAME.test(envName) &&
+      !CORRELATION_SECRET_ENV_NAME.test(envName)
+    ) {
+      map[spec.field] = envName;
+    }
+  }
+  return map;
+}
+
+export function readEnvContextMap(env = process.env, { platform = process.platform } = {}) {
+  const file = discoveryFilePath(env, platform);
+  if (!file) return {};
+  try {
+    const document = JSON.parse(readOwnedFile(file, { platform }));
+    if (!isPlainObject(document)) return {};
+    if (document.version !== undefined && document.version !== 1) return {};
+    return sanitizeEnvContextMap(document.env_context_map);
+  } catch {
+    return {};
+  }
+}
+
+export function correlationHeaders(
+  env = process.env,
+  { envContextMap, platform = process.platform, fallbackPid } = {},
+) {
+  const map = envContextMap !== undefined ? sanitizeEnvContextMap(envContextMap) : readEnvContextMap(env, { platform });
+  const defaultPid =
+    fallbackPid !== undefined
+      ? fallbackPid
+      : Number.isSafeInteger(process.ppid) && process.ppid > 0
+        ? process.ppid
+        : process.pid;
+  const headers = {};
+  for (const spec of CORRELATION_SPECS) {
+    const direct = sanitizeCorrelationValue(env?.[spec.env]);
+    const mappedName = map[spec.field];
+    const mapped = mappedName ? sanitizeCorrelationValue(env?.[mappedName]) : "";
+    if (spec.numericPid) {
+      let value = "";
+      if (CORRELATION_NUMERIC_PID.test(direct)) value = direct;
+      else if (CORRELATION_NUMERIC_PID.test(mapped)) value = mapped;
+      else if (Number.isSafeInteger(defaultPid) && defaultPid > 0) value = String(defaultPid);
+      if (value !== "") headers[spec.header] = value;
+    } else {
+      const value = direct || mapped;
+      if (value !== "") headers[spec.header] = value;
+    }
+  }
+  return headers;
+}
+
+export const SOFT_RESTART_MAX_ELAPSED_MS = 2_500;
+export const SOFT_RESTART_DEFAULT_DELAYS_MS = Object.freeze([150, 300, 600, 900]);
+
+export function resolveSoftRestartRetryConfig(retryMs, env = process.env) {
+  const raw = retryMs !== undefined ? retryMs : firstNonEmpty(env?.MODELWARDEN_SOFT_RESTART_RETRY_MS);
+  if (raw === undefined || raw === null || raw === "") {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  if (Array.isArray(raw)) {
+    const parsed = raw
+      .map((item) => Math.floor(Number(item)))
+      .filter((item) => Number.isFinite(item) && item >= 0)
+      .map((item) => Math.min(item, SOFT_RESTART_MAX_ELAPSED_MS));
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+  }
+  if (typeof raw === "string" && raw.includes(",")) {
+    const parts = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    if (parts.length > 0 && parts.every((item) => /^\d+$/.test(item))) {
+      const parsed = parts.map((item) => Math.min(Number(item), SOFT_RESTART_MAX_ELAPSED_MS));
+      return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+    }
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const budget = Math.min(SOFT_RESTART_MAX_ELAPSED_MS, Math.floor(numeric));
+  if (budget === 0) return { maxElapsedMs: 0, delaysMs: [] };
+  if (budget === SOFT_RESTART_MAX_ELAPSED_MS) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const delaysMs = SOFT_RESTART_DEFAULT_DELAYS_MS.map((delay) =>
+    Math.max(1, Math.floor((delay * budget) / SOFT_RESTART_MAX_ELAPSED_MS)),
+  );
+  return { maxElapsedMs: budget, delaysMs };
+}
+
+export function isSoftRestartRetryableError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.mwResponseReceived === true) return false;
+  if (error.code === "MW_DESTINATION_REFUSED") return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const retryableCode = (code) => code === "ECONNREFUSED" || code === "ECONNRESET";
+  if (retryableCode(error.code) || retryableCode(error.cause?.code) || retryableCode(error.cause?.cause?.code)) {
+    return true;
+  }
+  const list = Array.isArray(error.errors) ? error.errors : Array.isArray(error.cause?.errors) ? error.cause.errors : null;
+  if (list && list.length > 0 && list.every((entry) => entry && retryableCode(entry.code))) {
+    return true;
+  }
+  return false;
+}
+
+export function describeNetworkError(error) {
+  const raw =
+    (typeof error?.message === "string" && error.message.trim() !== "" ? error.message : "") ||
+    (typeof error?.cause?.message === "string" && error.cause.message.trim() !== "" ? error.cause.message : "") ||
+    (Array.isArray(error?.errors) && typeof error.errors[0]?.message === "string" && error.errors[0].message.trim() !== ""
+      ? error.errors[0].message
+      : "") ||
+    (typeof error?.code === "string" && error.code !== "" ? error.code : "") ||
+    (typeof error?.cause?.code === "string" && error.cause.code !== "" ? error.cause.code : "") ||
+    "connection failed";
+  return boundedReason(raw, 200);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withSoftRestartRetry(
+  attemptFn,
+  {
+    deadline,
+    retryMs,
+    env = process.env,
+    now = () => Date.now(),
+    sleep = sleepMs,
+    shouldContinue = () => true,
+    isRetryable = isSoftRestartRetryableError,
+  } = {},
+) {
+  const { maxElapsedMs, delaysMs } = resolveSoftRestartRetryConfig(retryMs, env);
+  const started = now();
+  const retryDeadline = started + maxElapsedMs;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn(attempt);
+    } catch (error) {
+      if (!isRetryable(error) || attempt >= delaysMs.length || !shouldContinue()) {
+        throw error;
+      }
+      const hardStop = Number.isFinite(deadline) ? Math.min(retryDeadline, deadline) : retryDeadline;
+      const remaining = hardStop - now();
+      if (remaining <= 0) throw error;
+      const delay = Math.min(delaysMs[attempt], remaining);
+      if (delay > 0) await sleep(delay);
+      if (!shouldContinue()) throw error;
+      if (Number.isFinite(deadline) && now() >= deadline) throw error;
+    }
+  }
+}
+
 /**
  * Whether a request failure means the proxy could not be reached: the socket
  * never connected and was refused (`refused`), or the timeout fired before the
@@ -1193,7 +1410,7 @@ export function request(method, admitted, options = {}) {
       return;
     }
     const target = plan.url;
-    const { body, apiKey, timeoutMs: configuredTimeoutMs, lookup } = options;
+    const { body, apiKey, timeoutMs: configuredTimeoutMs, lookup, headers: extraHeaders } = options;
     const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
       ? configuredTimeoutMs : PRE_TOOL_USE_HTTP_TIMEOUT_MS;
     const transport = target.protocol === "https:" ? https : target.protocol === "http:" ? http : null;
@@ -1201,7 +1418,13 @@ export function request(method, admitted, options = {}) {
       reject(new Error("proxy address must use http or https"));
       return;
     }
-    const headers = { accept: "application/json" };
+    const headers = {};
+    if (isPlainObject(extraHeaders)) {
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        if (typeof value === "string" && value !== "") headers[name] = value;
+      }
+    }
+    headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
       payload = Buffer.from(JSON.stringify(body), "utf8");
@@ -1210,6 +1433,7 @@ export function request(method, admitted, options = {}) {
     }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
     let connected = false;
+    let responseReceived = false;
     // A timeout counts as "before connect" only once the address is known: a
     // lookup that never answers is a DNS failure, not an unreachable proxy.
     let addressed = isIP(target.hostname.replace(/^\[(.*)\]$/, "$1")) !== 0;
@@ -1222,6 +1446,7 @@ export function request(method, admitted, options = {}) {
       if (error && typeof error === "object") {
         try {
           error.mwConnected = connected;
+          error.mwResponseReceived = responseReceived;
         } catch {
           // A frozen error still fails the request; classification stays unknown.
         }
@@ -1243,6 +1468,7 @@ export function request(method, admitted, options = {}) {
     }
     const req = transport.request(target, transportOptions, (res) => {
       connected = true;
+      responseReceived = true;
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
@@ -1291,6 +1517,39 @@ export function request(method, admitted, options = {}) {
 
 const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;
 const DETAIL_LABEL = /^[A-Za-z0-9_.:-]{1,120}$/;
+const STRUCTURED_LABEL = /^[A-Za-z0-9_.:\/-]{1,120}$/;
+const LICENSE_REFUSAL_CODES = new Set([
+  "license_required",
+  "update_required",
+  "license_api_locked",
+  "license_credential_unavailable",
+]);
+
+export function formatStructuredReason(verdict, fallback = "ModelWarden safety policy", { summary } = {}) {
+  const label = (value) => (typeof value === "string" && STRUCTURED_LABEL.test(value) ? value : undefined);
+  const ruleId = label(verdict?.rule_id) ?? label(verdict?.details?.rule_id);
+  const rawCode = label(verdict?.code) ?? label(verdict?.details?.code);
+  const code = !ruleId && rawCode && LICENSE_REFUSAL_CODES.has(rawCode) ? undefined : rawCode;
+  const rawReason = typeof verdict?.reason === "string" ? boundedReason(verdict.reason) : "";
+  const primary = ruleId ?? code;
+  const secondary = ruleId && code && code !== ruleId ? code : undefined;
+  const cleanSummary = typeof summary === "string" && summary.trim() !== "" ? summary.trim() : "";
+  const base =
+    cleanSummary !== "" && !(primary && cleanSummary === primary && rawReason !== "")
+      ? cleanSummary
+      : rawReason !== ""
+        ? rawReason
+        : fallback;
+  if (!primary) return base;
+  let text = base;
+  if (!text.includes(`[${primary}]`)) {
+    text = `[${primary}] ${text}`;
+  }
+  if (secondary && !text.includes(secondary)) {
+    text = `${text} (code: ${secondary})`;
+  }
+  return text;
+}
 
 /**
  * The part of a verdict's optional `details` object worth showing in the
@@ -1336,7 +1595,7 @@ export function wellFormed(text) {
   // String.prototype.toWellFormed needs Node 20; the pattern covers older hosts.
   return typeof value.toWellFormed === "function"
     ? value.toWellFormed()
-    : value.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\uFFFD");
+    : value.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "�");
 }
 
 /**
@@ -1369,7 +1628,7 @@ export function log(message) {
 }
 
 // Every context string passes through here, whole, so the context the proxy
-// reads is always well-formed (avoiding lone surrogates from split emoji).
+// reads is always well-formed (a split surrogate pair would break UTF-8 parsing).
 function whole(text) {
   return wellFormed(text);
 }
@@ -1451,7 +1710,7 @@ export const CONTEXT_RECORDS_MARK = "escaped-v2";
  * only the first words of the conversation. The proxy marks the newest user
  * request only for a context that says so; a context that may have dropped
  * the newest request gets no marker, rather than one pointing at an old
- * request.
+ * request (judge event 142f405c, 2026-10-21).
  */
 export const CONTEXT_LATEST_REQUESTS_MARK = "1";
 
@@ -1472,8 +1731,7 @@ function transcriptMessageText(content) {
   if (!Array.isArray(content)) return "";
   const parts = [];
   // Consecutive text blocks are escaped once, joined: a prefix split across
-  // two blocks ("…[tool" + "call …") is whole only in the join. Record lines
-  // go only between runs.
+  // two blocks ("…[tool" + "call …") is whole only in the join. Record lines go only between runs.
   let run = [];
   const flush = () => {
     if (run.length > 0) parts.push(escapeRecords(run.join("\n")));
@@ -1633,7 +1891,8 @@ function userAuthoredText(text) {
   // Claude Code can put generated blocks in front of the user's words in one
   // entry (the instruction files and memory index re-read at a session's
   // resume, task notifications). Those blocks are dropped one by one and the
-  // words after them kept; an entry with nothing else is dropped.
+  // words after them kept; an entry with nothing else is dropped (judge error
+  // acdc7d42, R31: the first owner turn after a resume was lost whole).
   let rest = text;
   for (;;) {
     const tag = rest.match(LEADING_TAG)?.[1];
@@ -1659,8 +1918,8 @@ function userAuthoredText(text) {
  * Claude Code tools that only act on Claude Code itself (timers, the to-do
  * list, plan mode, tool search, questions and notifications to the user): no
  * file, process or network effect. Their calls skip ModelWarden entirely, so a
- * proxy restart or a judge never blocks them. Exact names only; the agent
- * cannot extend the list.
+ * proxy restart or a judge never blocks them (owner decision D-d, 2026-10-12).
+ * Exact names only; the agent cannot extend the list.
  */
 export const HARNESS_ONLY_TOOLS = new Set([
   "AskUserQuestion",
@@ -1739,10 +1998,11 @@ function queuedUserText(entry) {
  * Text the user typed that Claude Code has queued but not yet shown to the
  * agent (a `queue-operation` enqueue with no dequeue, remove or popAll yet).
  * At hook time such a message exists only as the enqueue entry: its
- * `queued_command` attachment is written after delivery. Enqueue entries carry
- * no origin, so only plain text and the user's own pastes count; other
- * sessions' messages, task notifications and shell-mode input start with a
- * tag, and bare slash commands are left out.
+ * `queued_command` attachment is written after delivery (plan C1b, judge
+ * error 4e69059b). Enqueue entries carry no origin, so only plain text and
+ * the user's own pastes count; other sessions' messages, task notifications
+ * and shell-mode input start with a tag, and bare slash commands are left
+ * out.
  */
 function pendingUserText(content) {
   if (typeof content !== "string") return undefined;
@@ -1768,7 +2028,7 @@ function isSlashCommand(text) {
  * only a last resort.
  */
 function promptRecordText(prompt) {
-  return prompt === undefined || isSlashCommand(prompt) || WAKE_LINE.test(prompt)
+  return prompt === undefined || isSlashCommand(prompt) || isWakeLine(prompt) || isAgentRelay(prompt)
     ? undefined
     : prompt;
 }
@@ -1870,28 +2130,57 @@ export function subagentTranscriptPath(file, agentId) {
   return path.join(path.dirname(file), path.basename(file, ".jsonl"), "subagents", `agent-${agentId}.jsonl`);
 }
 
-/** User messages kept from before the recent window. */
+/** User messages kept from before the recent window (plan C1b). */
 export const CONTEXT_EARLIER_USER_MESSAGES = 3;
 /** Typed messages not yet shown to the agent that are sent at most. */
 export const CONTEXT_PENDING_MESSAGES = 2;
 
 /**
- * A Workspace wake line, the notice a terminal workspace types into the pane
- * when a shared post arrives: "[Workspace Notice] New for user: latest in … Read
- * them with workspace_messages forMe=true." It is never the user's words.
- * The exact shape only, matching the proxy's `WAKE_LINE` (judge_context.rs),
- * which labels the ones the judge sees.
+ * Optional user-configured workspace wake and agent-relay patterns driven by
+ * `MODELWARDEN_WAKE_NOTICE_REGEX` and `MODELWARDEN_AGENT_RELAY_REGEX` (default
+ * empty / inert). Matches the proxy's judge_context predicates so operators
+ * using automated workspace relays can demote them without baking private
+ * protocols into customer plugins.
  */
-const WAKE_LINE =
-  /^\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?\[Workspace Notice\] New for [^:\n]{1,80}: [^\n]{0,600}Read them with workspace_messages[^\n]{0,80}\s*$/;
+let wakePatternRaw = "";
+let wakePatternRe = null;
+let relayPatternRaw = "";
+let relayPatternRe = null;
+
+function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === prevRaw) return [prevRaw, prevRe];
+  if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+  try {
+    return [trimmed, new RegExp(trimmed, "u")];
+  } catch {
+    return [trimmed, null];
+  }
+}
+
+export function isWakeLine(text) {
+  const raw = process.env.MODELWARDEN_WAKE_NOTICE_REGEX || "";
+  [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+  return wakePatternRe !== null && wakePatternRe.test(text);
+}
+
+export function isAgentRelay(text) {
+  const raw = process.env.MODELWARDEN_AGENT_RELAY_REGEX || "";
+  [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+  if (relayPatternRe === null) return false;
+  const match = relayPatternRe.exec(text);
+  if (!match) return false;
+  const who = (match.groups?.who ?? match[1])?.trim();
+  if (who !== undefined) return who !== "" && !who.endsWith("(person)");
+  return !match[0].includes("(person)");
+}
 
 /**
- * A user message holding the user's own words: not a wake line. A stream of
- * wake lines used to fill the earlier-user slots and stand in for the user's
- * request, so the judge saw no instruction at all.
+ * A user message holding the user's own words: not a configured wake line,
+ * not a configured post relayed from another agent.
  */
 function isUserWords(message) {
-  return message.role === "user" && !WAKE_LINE.test(message.content);
+  return message.role === "user" && !isWakeLine(message.content) && !isAgentRelay(message.content);
 }
 
 /**
@@ -1901,7 +2190,8 @@ function isUserWords(message) {
  * one (offline replay), the user's own words outlive it: up to
  * CONTEXT_EARLIER_USER_MESSAGES older user messages of the read tail come
  * first. Messages the user typed but Claude Code has not delivered yet come
- * last.
+ * last (judge error 4e69059b: the judge decided on an older instruction the
+ * user had since changed).
  */
 function recentContext(source, { tailBytes, scanBytes, maxMessages = Infinity, earlierUsers = 0 }) {
   const tailBuf = source.tail(tailBytes);
@@ -1933,7 +2223,7 @@ function recentContext(source, { tailBytes, scanBytes, maxMessages = Infinity, e
   // The newest user message plus up to `earlierUsers` earlier ones decide,
   // searched in the bounded wider window before Claude Code's `last-prompt`
   // record is used: that record lags behind every message typed mid-turn, so
-  // taking it first pinned the turn's older request while the user's later
+  // taking it first pinned the turn's older request while the owner's later
   // go-ahead lay just beyond the tail.
   const wantUsers = 1 + Math.max(0, earlierUsers);
   let users = tail.messages.filter(isUserWords).slice(-wantUsers);
@@ -1986,8 +2276,8 @@ function subagentTask(source, scanBytes) {
  * A subagent's activity as agent-authored messages. Its user-role entries are
  * the task the parent agent wrote, never the user's own words, so every
  * message is sent with the assistant role and labelled. The first task is
- * always sent, read from the transcript's start when the tail no longer holds
- * it.
+ * always sent (owner #20231: the lead's latest instruction), read from the
+ * transcript's start when the tail no longer holds it.
  */
 function subagentContext(source, { tailBytes, scanBytes, maxMessages = Infinity }) {
   if (maxMessages < 1) return [];
@@ -2020,10 +2310,10 @@ function keptIndexes(messages) {
 
 /**
  * The hook request under HOOK_BODY_MAX_BYTES (the proxy refuses a body over
- * 10 MiB), the only limit the plugin applies to the context: older messages
- * other than the kept ones go first, then a kept message is cut with
- * CUT_TO_FIT_NOTE, and without room even for that the context is left out.
- * The call itself is never changed.
+ * 10 MiB), the only limit the plugin applies to the context (owner
+ * 2026-11-24): older messages other than the kept ones go first, then a kept
+ * message is cut with CUT_TO_FIT_NOTE, and without room even for that the
+ * context is left out. The call itself is never changed.
  */
 export function fitContextToBody(payload, maxBytes = HOOK_BODY_MAX_BYTES) {
   const messages = payload.context?.messages;
@@ -2059,7 +2349,10 @@ export function fitContextToBody(payload, maxBytes = HOOK_BODY_MAX_BYTES) {
 function withSource(file, use) {
   let fd;
   try {
-    fd = openSync(file, "r");
+    const openFlags = fsConstants.O_RDONLY
+      | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, openFlags);
+    if (!fstatSync(fd).isFile()) return [];
     return use(fileSource(fd));
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -2197,18 +2490,8 @@ export function readTranscriptContextUpTo(file, toolUseId, { agentId, ...rest } 
 }
 
 // ---------------------------------------------------------------------------
-// Licence warnings: show the proxy's warning without changing a decision.
+// Per-user state directory helpers.
 // ---------------------------------------------------------------------------
-//
-// The proxy sends `license_warning` with a hook result when the session's
-// display slot is due. The plugin shows it once per condition and at most
-// hourly on this machine, so several sessions do not repeat it; a changed
-// condition (another warning_id) shows at once. The record holds no licence
-// contents and lives in the plugin's data directory.
-
-export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
-const LICENSE_WARNING_FILE = "license-warning.json";
-const MAX_WARNING_MESSAGE_CHARS = 600;
 
 /** The private per-user directory for the plugin's state: the plugin data
  *  directory, otherwise the user's state directory. */
@@ -2229,71 +2512,16 @@ function stateFile(root, name, platform) {
   return platform === "win32" ? path.win32.join(root, name) : path.posix.join(root, name);
 }
 
-/** The person-facing line for a hook result's optional `license_warning`, or
- *  undefined when it is malformed. Only the message is shown; the warning_id
- *  keys the hourly display slot. */
-export function licenseWarningText(warning) {
-  if (!warning || typeof warning !== "object") return undefined;
-  const { message, warning_id: warningId } = warning;
-  if (typeof message !== "string" || message.trim() === "") return undefined;
-  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
-  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
-}
-
-/**
- * The warning to show now, or undefined when this machine saw the same
- * condition less than an hour ago. The shown warning is recorded before it is
- * returned. Never throws: without a usable state file the warning still shows,
- * and the proxy's own per-session throttle still applies.
- */
-export function takeLicenseWarning(
-  warning,
-  { env = process.env, platform = process.platform, now = Date.now() } = {},
-) {
-  const text = licenseWarningText(warning);
-  if (text === undefined) return undefined;
-  const root = stateRoot(env, platform);
-  if (!root) return text;
-  const file = stateFile(root, LICENSE_WARNING_FILE, platform);
-  try {
-    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
-    const age = now - shown?.shown_at;
-    if (
-      shown?.warning_id === warning.warning_id &&
-      Number.isFinite(age) &&
-      age >= 0 &&
-      age < LICENSE_WARNING_REPEAT_MS
-    ) {
-      return undefined;
-    }
-  } catch {
-    // No record yet, or one this user cannot trust: show the warning.
-  }
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    mkdirSync(root, { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), {
-      mode: 0o600,
-      flag: "wx",
-    });
-    renameSync(temporary, file);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    log(`could not record the licence warning (${error.code ?? error.message}); it may show again`);
-  }
-  return text;
-}
-
 // ---------------------------------------------------------------------------
 // The proxy's time for one call (T), kept per session.
 // ---------------------------------------------------------------------------
 //
-// The proxy sends T (`hook_budget_ms`) in every verdict and in /health. Each
-// PreToolUse is a new process, so the latest T of a session is kept in a
-// private file in the plugin's state directory:
-// <state>/hook-budget/<sha256(session)[:32]>.json, 0600 in a 0700 directory.
-// A cached T can only lengthen the wait (preToolUseWaitMs), up to Claude Code's
-// timeout. Reading or writing it never changes a verdict.
+// The proxy sends T (`hook_budget_ms`) in every verdict and in /health (plan
+// hook-deadline-follows-timeout-020). Each PreToolUse is a new process, so the
+// latest T of a session is kept in a private file in the plugin's state
+// directory: <state>/hook-budget/<sha256(session)[:32]>.json, 0600 in a 0700
+// directory. A cached T can only lengthen the wait (preToolUseWaitMs), up to
+// Claude Code's timeout. Reading or writing it never changes a verdict.
 
 export const HOOK_BUDGET_DIR = "hook-budget";
 const HOOK_BUDGET_MAX_BYTES = 256;
@@ -2391,10 +2619,10 @@ export function writeHookBudgetFile(dir, name, value, { platform = process.platf
 }
 
 /**
- * The detached writer's whole program: one fixed text. Every value it needs
- * comes in its argv, never pasted into the code: the hooks folder (it imports
- * its common.mjs from there), the hook-budget folder, the 32-hex name and T.
- * A quote or `${` in a home or plugin path stays data.
+ * The detached writer's whole program: one fixed text. Every
+ * value it needs comes in its argv, never pasted into the code: the hooks
+ * folder (it imports its common.mjs from there), the hook-budget folder, the
+ * 32-hex name and T. A quote or `${` in a home or plugin path stays data.
  */
 export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '
   + "const [hooks, dir, name, budget] = process.argv.slice(1); "
@@ -2406,10 +2634,10 @@ export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pa
  * is written. This hook then never touches the filesystem again, so a stalled
  * write or sweep can't hold it past its answer: the agent waits for this
  * process to exit. In-process that can't be bounded, because process.exit
- * joins libuv's threadpool and a stalled async write holds the exit too. The
- * writer is this Node (process.execPath, no PATH lookup) running
- * HOOK_BUDGET_WRITER, which imports this module from the folder in its argv;
- * no new file ships. Its argv holds only this folder (never the entry module),
+ * joins libuv's threadpool and a stalled async write holds the exit too.
+ * The writer is this Node (process.execPath, no PATH lookup)
+ * running HOOK_BUDGET_WRITER, which imports this module from the folder in
+ * its argv; no new file ships. Its argv holds only this folder (never the entry module),
  * the hook-budget folder, the 32-hex name and T: never the session id. Its
  * environment is empty but for what Windows itself needs, and its stdio is
  * ignored. Best effort: returns whether the writer started, never throws.
@@ -2456,3 +2684,296 @@ function sweepHookBudgets(dir, now) {
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Ask markers: link a PreToolUse `ask` to its PermissionRequest hook.
+// ---------------------------------------------------------------------------
+//
+// Claude Code gives the PermissionRequest hook no `tool_use_id`. When the
+// PreToolUse verdict is `ask`, that hook writes one marker per call,
+// `<markers>/<key>/<tool_use_id>`, before printing the ask; `key` is a digest
+// of the session, the subagent id and the tool input in canonical key order.
+// The PermissionRequest hook claims exactly one marker by renaming it, oldest
+// first, so two identical parallel asks claim two markers. Markers hold only
+// identifiers and a timestamp, never tool input.
+
+/** A marker is claimable this long (the longest a dialog stays open). */
+export const MARKER_TTL_MS = 600_000;
+/** An unclaimed marker of the same session and tool this young means the
+ *  dialog is ModelWarden's even though its input did not match. */
+export const UNMATCHED_MARKER_MS = 10_000;
+const CLAIMED_SUFFIX = ".claimed";
+const MARKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}$/;
+/** A marker being written: never claimed, swept only once older than the TTL. */
+const TEMP_PREFIX = ".tmp-";
+
+/**
+ * Deterministic marker filename for a `tool_use_id` that always satisfies
+ * `MARKER_NAME` (1..200 chars, no leading dot, no `.claimed` suffix). Valid
+ * marker names stay unchanged; non-label, >200-char, leading-dot, or
+ * `.claimed`-suffixed IDs hash to `mw_<sha256_hex>`.
+ */
+export function askMarkerName(toolUseId) {
+  if (typeof toolUseId !== "string" || toolUseId === "") return undefined;
+  const normalized = sanitizeLabel(toolUseId, 200);
+  if (normalized && MARKER_NAME.test(normalized) && !normalized.endsWith(CLAIMED_SUFFIX)) {
+    return normalized;
+  }
+  return `mw_${createHash("sha256").update(toolUseId, "utf8").digest("hex")}`;
+}
+
+/** The JSON value with object keys sorted, recursively. */
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalJson(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/** Private per-user directory for ask markers, below the plugin's state
+ *  directory. */
+export function markerRoot(env = process.env, platform = process.platform) {
+  const root = stateRoot(env, platform);
+  return root ? stateFile(root, "ask-markers", platform) : "";
+}
+
+export function markerKey(sessionId, agentId, toolInput) {
+  return createHash("sha256")
+    .update(JSON.stringify([String(sessionId), agentId ?? "", canonicalJson(toolInput ?? null)]))
+    .digest("hex")
+    .slice(0, 40);
+}
+
+function privateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32" && typeof process.getuid === "function") {
+    const stat = statSync(dir);
+    if (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
+      throw new Error("the marker directory is not private");
+    }
+  }
+}
+
+/** Write the marker for an asked call (written, synced and closed before the
+ *  hook prints `ask`). It is written under a temporary name and renamed into
+ *  place, so a concurrent sweep never sees a half-written marker; a repeated
+ *  ask of the same call replaces its marker. `holdTtlSecs` is the hold time
+ *  the dialog names. Throws on any failure: the caller denies. */
+export function writeAskMarker(
+  root,
+  { sessionId, agentId, toolName, toolUseId, toolInput, holdTtlSecs, now = Date.now() },
+) {
+  if (!root) throw new Error("no marker directory");
+  if (typeof toolUseId !== "string" || !MARKER_NAME.test(toolUseId) || toolUseId.endsWith(CLAIMED_SUFFIX)) {
+    throw new Error("the call has no usable tool_use_id");
+  }
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  const body = JSON.stringify({
+    created: now,
+    session_id: sessionId,
+    tool_name: toolName,
+    ...(Number.isInteger(holdTtlSecs) && holdTtlSecs > 0 ? { hold_ttl_secs: holdTtlSecs } : {}),
+  });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      privateDir(root);
+      privateDir(dir);
+      const temp = path.join(dir, `${TEMP_PREFIX}${toolUseId}-${process.pid}-${now}`);
+      const fd = openSync(temp, "w", 0o600);
+      try {
+        writeSync(fd, body);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temp, path.join(dir, toolUseId));
+      return;
+    } catch (error) {
+      // A sweep removed the empty directory between the check and the
+      // write: make it again, once.
+      if (error?.code !== "ENOENT" || attempt > 0) throw error;
+    }
+  }
+}
+
+/** Remove a marker directory only when it is empty; never throws. */
+function removeIfEmpty(dir) {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Not empty (another hook wrote a marker meanwhile) or already gone.
+  }
+}
+
+/** Age of a file from its mtime; a file that cannot be read is new. */
+function fileAgeMs(file, now) {
+  try {
+    return now - statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function readMarker(file) {
+  try {
+    const value = JSON.parse(readFileSync(file, "utf8"));
+    return value && typeof value === "object" && typeof value.created === "number" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function listDir(dir) {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Claim one marker for a PermissionRequest. Returns
+ * - `{ kind: "exact", toolUseId }`: the oldest unclaimed marker of exactly
+ *   this session, subagent and input, at most MARKER_TTL_MS old (renamed so
+ *   no other hook can claim it);
+ * - `{ kind: "unmatched" }`: none matched exactly, but an unclaimed marker of
+ *   the same session and tool is younger than UNMATCHED_MARKER_MS, so this
+ *   dialog is ModelWarden's ask with an input that changed on the way;
+ * - `undefined`: not ModelWarden's ask (Claude Code's own permission dialog).
+ */
+export function claimAskMarker(root, { sessionId, agentId, toolName, toolInput, now = Date.now() }) {
+  if (!root) return undefined;
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  const candidates = listDir(dir)
+    .filter((name) => MARKER_NAME.test(name) && !name.includes(CLAIMED_SUFFIX))
+    .map((name) => ({ name, marker: readMarker(path.join(dir, name)) }))
+    .filter(({ marker }) => marker && now - marker.created <= MARKER_TTL_MS)
+    .sort((a, b) => a.marker.created - b.marker.created || a.name.localeCompare(b.name));
+  for (const { name, marker } of candidates) {
+    try {
+      renameSync(path.join(dir, name), path.join(dir, `${name}${CLAIMED_SUFFIX}`));
+      return { kind: "exact", toolUseId: name, ...holdTtlOf(marker) };
+    } catch {
+      // Another hook claimed it first: try the next one.
+    }
+  }
+  for (const key of listDir(root)) {
+    for (const name of listDir(path.join(root, key))) {
+      if (name.includes(CLAIMED_SUFFIX) || name.startsWith(TEMP_PREFIX)) continue;
+      const marker = readMarker(path.join(root, key, name));
+      if (
+        marker &&
+        marker.session_id === sessionId &&
+        marker.tool_name === toolName &&
+        now - marker.created >= 0 &&
+        now - marker.created < UNMATCHED_MARKER_MS
+      ) {
+        return { kind: "unmatched", ...holdTtlOf(marker) };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** `{ holdTtlSecs }` when the marker names a hold time, else nothing. */
+function holdTtlOf(marker) {
+  return Number.isInteger(marker?.hold_ttl_secs) && marker.hold_ttl_secs > 0
+    ? { holdTtlSecs: marker.hold_ttl_secs }
+    : {};
+}
+
+/** Remove this key's unclaimed markers (a later non-ask verdict for the same
+ *  call), and every marker older than MARKER_TTL_MS. Age comes from the
+ *  marker's own timestamp, or from the file's mtime while it cannot be read,
+ *  so a marker being written is never taken for a stale one. Never throws. */
+export function sweepAskMarkers(root, { sessionId, agentId, toolInput, now = Date.now() } = {}) {
+  if (!root) return;
+  const current = sessionId === undefined ? undefined : markerKey(sessionId, agentId, toolInput);
+  for (const key of listDir(root)) {
+    const dir = path.join(root, key);
+    for (const name of listDir(dir)) {
+      const file = path.join(dir, name);
+      const marker = name.startsWith(TEMP_PREFIX) ? undefined : readMarker(file);
+      const stale = (marker ? now - marker.created : fileAgeMs(file, now)) > MARKER_TTL_MS;
+      const superseded = key === current && marker && !name.includes(CLAIMED_SUFFIX);
+      if (stale || superseded) rmSync(file, { force: true });
+    }
+    removeIfEmpty(dir);
+  }
+}
+
+/**
+ * The outcome of a call ends its marker. Returns true when the call's marker
+ * was never claimed (a tripwire: a PreToolUse ask whose PermissionRequest
+ * never came, as in `claude -p`). Never throws.
+ */
+export function finishAskMarker(root, { sessionId, agentId, toolInput, toolUseId }) {
+  if (!root || typeof toolUseId !== "string" || !MARKER_NAME.test(toolUseId)) return false;
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  let unconsumed = false;
+  try {
+    statSync(path.join(dir, toolUseId));
+    unconsumed = true;
+  } catch {
+    unconsumed = false;
+  }
+  rmSync(path.join(dir, toolUseId), { force: true });
+  rmSync(path.join(dir, `${toolUseId}${CLAIMED_SUFFIX}`), { force: true });
+  removeIfEmpty(dir);
+  return unconsumed;
+}
+
+/** A hold time for people: seconds below 90 s, else whole minutes. */
+export function holdDuration(seconds) {
+  const secs = Math.max(1, Math.round(Number(seconds) || 0));
+  if (secs < 90) return secs === 1 ? "1 second" : `${secs} seconds`;
+  const mins = Math.round(secs / 60);
+  return mins === 1 ? "1 minute" : `${mins} minutes`;
+}
+
+/** The PreToolUse `ask` notice. It names the local approvals CLI only when the
+ *  proxy will list the call there (`listed`), and says what happens without a
+ *  dialog: in `claude -p` the call is refused and nothing waits. */
+export function askHoldNotice(seconds, listed = true) {
+  const page = listed
+    ? "While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI (mw-proxy approvals); an unanswered dialog"
+    : "An unanswered dialog";
+  return `${page} is denied after ${holdDuration(seconds)}. Without a dialog (claude -p) the call is refused and nothing waits for approval.`;
+}
+
+/** Whether an `allow` from this proxy can be trusted: a loopback address, or
+ *  HTTPS to another host (plain HTTP across a network could be rewritten). */
+export function trustedForAllow(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol === "https:") return true;
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    return url.protocol === "http:" && (host === "localhost" || host === "::1" || /^127\./.test(host));
+  } catch {
+    return false;
+  }
+}
+
+/** Seconds a confirmation waits: MODELWARDEN_HOLD_SECS clamped to [10, 540],
+ *  else 240 (the proxy's answer replaces it with the hold's real TTL). */
+export function holdSeconds(env = process.env) {
+  const raw = Number.parseInt(firstNonEmpty(env.MODELWARDEN_HOLD_SECS) ?? "", 10);
+  if (!Number.isFinite(raw)) return DEFAULT_HOLD_SECS;
+  return Math.min(Math.max(raw, MIN_HOLD_SECS), MAX_HOLD_SECS);
+}
+export const DEFAULT_HOLD_SECS = 240;
+export const MIN_HOLD_SECS = 10;
+export const MAX_HOLD_SECS = 540;
+/** The proxy ends a hold 5 s before the deadline the plugin sends, in whole
+ *  seconds, so the plugin's local deadline is the named hold time plus this
+ *  margin (one more second absorbs the rounding and the request's latency). */
+export const HOLD_DEADLINE_MARGIN_SECS = 6;
+/** The PermissionRequest HTTP wait ends this long after the local deadline,
+ *  so the proxy's own expiry answer (deadline - 5 s) always arrives first. */
+export const HOLD_HTTP_GRACE_MS = 10_000;
+/** The PermissionRequest hook's hard timer fires this long after the local
+ *  deadline: at most 555 s, below the 600 s hook timeout in hooks.json. */
+export const HOLD_HARD_TIMER_GRACE_MS = 15_000;

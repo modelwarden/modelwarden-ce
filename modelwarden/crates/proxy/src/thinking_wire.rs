@@ -1,4 +1,4 @@
-//! Wire-level translation of a canonical thinking level (C7,
+//! Wire-level translation of a canonical thinking level (C7, owner decision
 //! 2026-10-21).
 //!
 //! Three kinds of model accept "how hard to think" in three different ways:
@@ -25,7 +25,7 @@
 //! the tables come from provider documentation, so a shipped default must wait
 //! for one recorded real call per format.
 
-use mw_core::config::{ModelLimitConfig, ThinkingOverride};
+use mw_core::config::{ModelLimitConfig, ProviderConfig, ThinkingOverride};
 use mw_core::thinking::{
     RoundingPolicy, ThinkingKind, ThinkingLevel, ThinkingOff, ThinkingProfile, ThinkingWire,
     WireLevel, clamp_budget, resolve_with,
@@ -502,7 +502,7 @@ pub(crate) fn native_thinking(
     let requested = requested_level(object)?;
     let profile = entry.thinking_profile.clone()?;
     // `off` is not rounded here: the owner's rule maps it onto the model's own
-    // off form, and only a model that cannot turn thinking off falls back
+    // off form (§4), and only a model that cannot turn thinking off falls back
     // to its weakest level (inside `emit_messages`).
     let level = if requested == ThinkingLevel::Off {
         ThinkingLevel::Off
@@ -518,7 +518,7 @@ pub(crate) fn native_thinking(
     })
 }
 
-/// The native Gemini adapter's level plan (Gemini defect 4).
+/// The native Gemini adapter's level plan (Gemini defect 4, review #4934).
 ///
 /// Unlike [`native_thinking`], every client wire counts (Chat
 /// `reasoning_effort`, Responses `reasoning.effort`, Messages
@@ -530,8 +530,8 @@ pub(crate) fn native_thinking(
 /// `thinking: {type: "disabled"}` means off and wins over an
 /// `output_config.effort` beside it: on Anthropic the two are independent, on
 /// Gemini the level is the only knob, so the explicit off decides (Reviewer
-/// ). `None` sends no `thinkingConfig`; the caller strips the client's fields
-/// either way.
+/// #4978). `None` sends no `thinkingConfig`; the caller strips the client's
+/// fields either way.
 pub(crate) fn gemini_native_thinking(
     entry: &mw_core::types::ProviderEntry,
     body: &Value,
@@ -609,6 +609,27 @@ pub(crate) fn emit_gemini_native(native: &NativeThinking, body: &mut Value) {
 /// The binding's wire plan, as route resolution stored it.
 pub(crate) fn plan_for(entry: &mw_core::types::ProviderEntry) -> Option<ThinkingWire> {
     entry.thinking_wire
+}
+
+/// The operator's kind for a binding, used by route resolution.
+pub(crate) fn operator_wire(provider: &ProviderConfig) -> Option<ThinkingWire> {
+    let override_ = provider.thinking.as_ref()?;
+    override_.thinking_kind().ok().flatten().map(|kind| {
+        let off = override_
+            .thinking_off_form()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        match kind {
+            ThinkingKind::Levels => ThinkingWire::levels(off),
+            ThinkingKind::BudgetTable => ThinkingWire {
+                kind,
+                off,
+                budget_table: builtin_row(&provider.model).and_then(|row| row.wire.budget_table),
+            },
+            ThinkingKind::BudgetRatio => ThinkingWire::budget_ratio(off),
+        }
+    })
 }
 
 #[cfg(test)]

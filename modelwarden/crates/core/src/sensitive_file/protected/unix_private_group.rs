@@ -3,7 +3,8 @@
 //! Debian/Ubuntu and Fedora/RHEL give each user a group of their own and a
 //! umask of 002, so folders such as `~/.local` and `~/.local/share` are 0775.
 //! Such a group holds only the user, so its write access is the user's own
-//! (rule by). Every condition below must hold; any lookup error refuses.
+//! (Reviewer/Home-restart-notice #2718, rule by review #2721 with reviewer's #2723).
+//! Every condition below must hold; any lookup error refuses.
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -66,7 +67,7 @@ fn accepts(owner: u32, gid: u32, mode: u32, effective_uid: u32, accounts: &dyn A
     }
     // The per-user-group shape above is the proof. This scan of the local
     // account file is only an extra refusal: with SSSD or LDAP it cannot see
-    // every user, so it never counts as proof.
+    // every user (review #2723, review #2734), so it never counts as proof.
     matches!(
         accounts.primary_group_accounts(gid),
         Ok(uids) if uids.iter().all(|uid| *uid == effective_uid)

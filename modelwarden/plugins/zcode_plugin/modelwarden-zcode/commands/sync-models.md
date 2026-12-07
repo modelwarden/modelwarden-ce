@@ -1,79 +1,40 @@
 ---
-description: Refresh the ModelWarden model list in ZCode and report sync and hook health
+description: Force a ModelWarden model-list sync into ZCode now (bypasses the 1h cache), then report hook health
 ---
 
-Refresh the model list using the sync script bundled with the enabled
-ModelWarden ZCode plugin. This is a manual workflow; do not assume a source
-checkout exists or that the newest cached copy is the one ZCode has enabled.
+Run the ModelWarden ZCode sync plugin manually with the cache bypassed, then report its health.
 
-1. Locate the script for the enabled plugin version. Use one of these known
-   locations after checking that the file exists:
+Steps:
 
-   - In the marketplace folder installed by the user:
-     `<marketplace-folder>/modelwarden-zcode/hooks/sync-models.mjs`.
-   - If ZCode supplies `ZCODE_PLUGIN_ROOT` for this command:
-     `<ZCODE_PLUGIN_ROOT>/hooks/sync-models.mjs`.
-   - In the installed versioned cache:
-     `~/.zcode/cli/plugins/cache/<marketplace>/modelwarden-zcode/<version>/hooks/sync-models.mjs`.
-     Match the enabled plugin's marketplace and version; do not select a
-     different cached version just because it sorts last.
-   - If the user has a Free source checkout:
-     `<source-root>/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs`,
-     where `<source-root>` is the directory containing that workspace's
-     `Cargo.toml`.
+1. Locate the newest installed copy of the sync script:
 
-   `~` means the user's home directory on this machine. If none of these
-   locations exists, report that the installed/bundled sync script could not
-   be found and that the plugin must be installed or its folder located.
-   Do not invent a repository path, download another script or run a guessed
-   command. Node.js must be available to the process running the script.
-
-2. Read the existing sync log before forcing an update. Its directory is
-   `$XDG_CACHE_HOME/modelwarden-zcode` when `XDG_CACHE_HOME` is set, otherwise
-   `~/.cache/modelwarden-zcode`. The log is `last-run.log` in that directory.
-   If it reports `SCHEMA-DRIFT` or `AMBIGUOUS`, explain that state and resolve
-   compatibility or duplicate-provider ambiguity before using `--force`.
-   A forced refresh clears the schema-drift guard; it is not a compatibility
-   check.
-
-3. Check parsing and schema survival with the selected script:
-
-   ```text
-   node "<script-path>" --check
+   ```bash
+   ls -1d ~/.zcode/cli/plugins/cache/*/modelwarden-zcode/*/hooks/sync-models.mjs 2>/dev/null | sort -V | tail -1
    ```
 
-   This does not change ZCode's configuration. It can contact the configured
-   proxy and append diagnostic logs. Inspect the resulting log entry; an
-   exit code of zero alone does not prove success because this sync script
-   also exits zero after reporting a failure.
+   If that glob is empty, fall back to the repo copy at
+   `modelwarden/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs`
+   (workspace root).
 
-4. If the script was found and the check shows no unresolved ambiguity or
-   schema drift, refresh with the cache bypassed:
+2. Run it with the forced flag (the script never writes to stdout; diagnostics go to
+   stderr and `~/.cache/modelwarden-zcode/last-run.log`):
 
-   ```text
-   node "<script-path>" --force
+   ```bash
+   node <script-path> --force
    ```
 
-   The script keeps stdout empty; diagnostics go to stderr and the sync log.
-   Inspect the new log entries and report whether it fetched a fresh catalog,
-   used a cached/stale fallback, changed models, or refused to write. Do not
-   present a stale fallback as a fresh successful fetch.
+3. Report health to the user:
+   - The mtime of `~/.cache/modelwarden-zcode/last-run.log` and its last 5 lines
+     (`tail -5 ~/.cache/modelwarden-zcode/last-run.log`). An mtime older than ~7 days
+     means the SessionStart hook is not firing (plugin disabled, hook-schema breakage,
+     or dead distribution).
+   - The current model count on the modelwarden provider:
+     `jq '.provider | to_entries | map(select(.value.name == "modelwarden")) | .[0].value.models | length' ~/.zcode/v2/config.json`
 
-5. Report a redacted health summary:
+Caveat: `--force` also CLEARS a latched `SCHEMA-DRIFT` state (writes re-enabled).
+If the log showed `SCHEMA-DRIFT` before this run, the smoke suite
+(`tests/zcode_plugin_smoke/run_smoke.sh`) should be re-run — say so in the summary.
 
-   - The script's source and enabled plugin version, and whether Node.js was
-     available. Never print credentials, environment values, credential-file
-     contents or the complete ZCode configuration.
-   - The latest log timestamp and relevant outcome, with sensitive details
-     removed. An old log can mean an idle session, a disabled hook or a broken
-     install; age alone does not prove which one.
-   - The number of models in the matching `modelwarden` provider in
-     `~/.zcode/v2/config.json`. If multiple providers match, report ambiguity
-     rather than silently choosing the first.
-   - Changes are consumed by the next ZCode session. Ask the user to start a
-     new session if the current picker was already loaded.
-
-A populated model picker confirms catalog sync only. To check PreToolUse,
-use the plugin README's harmless tool-call Audit verification with allowed
-logging enabled. This command does not run that check or prove that every
-hook is firing.
+Notes for the user-visible summary: changes take effect for the next session (the
+current session's picker may already be loaded); `SCHEMA-DRIFT` or `AMBIGUOUS` lines
+in the log need attention — see the plugin README.

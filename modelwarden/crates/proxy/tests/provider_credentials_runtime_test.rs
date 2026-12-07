@@ -369,9 +369,12 @@ async fn native_protected_provider_sources_authenticate_and_fresh_missing_source
         {
             let reports = fresh.error_store.lock().unwrap();
             let reports = reports.all(0, 100);
-            assert!(reports.iter().any(|report| {
-                report.fingerprint.as_deref() == Some("provider_credentials.startup")
-            }));
+            assert!(
+                reports.iter().any(|report| {
+                    report.fingerprint.as_deref() == Some("provider_credentials.startup")
+                }),
+                "inline={inline}: reports={reports:?}"
+            );
             let safe = serde_json::to_string(&reports).unwrap();
             assert!(!safe.contains("provider.secret") && !safe.contains("PROVIDER_RUNTIME_A"));
         }

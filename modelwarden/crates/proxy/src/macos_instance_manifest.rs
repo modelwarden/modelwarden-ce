@@ -67,7 +67,15 @@ pub fn publish_current(
         "{:x}",
         Sha256::digest(canonical_config.as_os_str().as_bytes())
     );
-    let mut env_names_set = {
+    let working_directory = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("working directory unavailable: {error}"),
+            )
+        })?;
+    let (env_names_set, tls_enabled, tls_cert_path) = {
         let bytes = read_sensitive_file_sync(
             config_path,
             mw_core::sensitive_file::MAX_TRACKED_CONFIG_BYTES,
@@ -75,8 +83,15 @@ pub fn publish_current(
         let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "config document is not JSON")
         })?;
-        env_names_set(&document, |name| std::env::var_os(name).is_some())
+        let (tls_enabled, tls_cert_path) =
+            extract_manifest_tls_fields(&document, &working_directory)?;
+        (
+            env_names_set(&document, |name| std::env::var_os(name).is_some()),
+            tls_enabled,
+            tls_cert_path,
+        )
     };
+    let mut env_names_set = env_names_set;
     // Private IPC path resolution requires the GUI launch session's TMPDIR.
     // Only its name is persisted; restart reads its value from the helper.
     if std::env::var_os("TMPDIR").is_some() {
@@ -100,14 +115,6 @@ pub fn publish_current(
         device: executable_metadata.dev(),
         inode: executable_metadata.ino(),
     };
-    let working_directory = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("working directory unavailable: {error}"),
-            )
-        })?;
     let utf8_path = |path: &Path| -> io::Result<String> {
         path.to_str()
             .map(str::to_owned)
@@ -130,6 +137,8 @@ pub fn publish_current(
         init: options.init,
         restart_blockers: unix_restart_blockers(options, launch_mode, &env_names_set),
         env_names_set,
+        tls_enabled,
+        tls_cert_path,
     };
     let directory = mw_core::config_paths::state_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no local state directory"))?
@@ -164,6 +173,8 @@ mod tests {
             init: false,
             env_names_set: vec![],
             restart_blockers: vec![],
+            tls_enabled: None,
+            tls_cert_path: None,
         }
     }
 

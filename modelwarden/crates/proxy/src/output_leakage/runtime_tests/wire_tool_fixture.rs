@@ -1,10 +1,10 @@
 //! Actual upstream wire fixtures; the two bash calls are inert data only.
 use super::*;
 
-pub(super) fn native_body(format: &str, text: &str) -> Value {
+pub(super) fn native_body(format: &str, text: &str, denied_command: &str) -> Value {
     let calls = [
         ("wire-safe", json!({"command":"echo inert-fixture"})),
-        ("wire-denied", json!({"command":"rm -rf /"})),
+        ("wire-denied", json!({"command":denied_command})),
     ];
     match format {
         "gemini" => {
@@ -39,10 +39,10 @@ pub(super) fn native_body(format: &str, text: &str) -> Value {
     }
 }
 
-pub(super) fn response(path: &str, stream: bool, text: &str) -> Response {
+pub(super) fn response(path: &str, stream: bool, text: &str, denied_command: &str) -> Response {
     let calls = [
         ("wire-safe", json!({"command":"echo inert-fixture"})),
-        ("wire-denied", json!({"command":"rm -rf /"})),
+        ("wire-denied", json!({"command":denied_command})),
     ];
     let mut events = Vec::new();
     let response = match path {

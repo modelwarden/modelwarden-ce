@@ -1,11 +1,14 @@
 use super::{Delivery, Event, FailureKind};
-use mw_core::observability::{ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore};
+use mw_core::{
+    config::ModelWardenConfig,
+    observability::{ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -18,22 +21,31 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    sync::RwLock,
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
 
 const MAX_MESSAGE: usize = 1024;
+const MAX_QUEUED: usize = 64;
 const MAX_CLIENTS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_millis(750);
-const CONTEXT_SETUP_DEADLINE: Duration = Duration::from_secs(2);
+const DISK_DEADLINE: Duration = Duration::from_secs(2);
 const CLOCK_SLOP_MS: i64 = 300_000;
+// Interrupted writes, the lock, the set-aside folder and foreign names are
+// skipped without consuming the MAX_QUEUED record bound, so they cannot hide
+// valid records. This separate, generous bound on raw entries keeps a
+// directory flooded with such names from making a one-second drain unbounded.
+const MAX_SCANNED: usize = 16 * MAX_QUEUED;
+const INVALID_DIRECTORY: &str = "invalid";
+
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or memory preconditions.
     unsafe { libc::geteuid() }
 }
 
 fn now() -> i64 {
-    mw_core::observability::current_unix_ms()
+    mw_core::observability::trace::current_unix_ms()
 }
 
 fn private(metadata: &fs::Metadata) -> bool {
@@ -208,18 +220,34 @@ struct Context {
     runtime: PathBuf,
     socket: PathBuf,
     receiver_lock: PathBuf,
+    queue: PathBuf,
 }
 
-async fn bounded_context_setup<T: Send + 'static>(
+fn queue_lock(path: &Path) -> io::Result<FileLease> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match lock(path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn bounded_disk<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     // Blocking filesystem calls cannot be cancelled once admitted. A timeout
-    // means unconfirmed delivery; it never claims that context setup completed
-    // or that an admitted operating-system call was cancelled. The failing CLI can still return its nonzero exit.
-    tokio::time::timeout(CONTEXT_SETUP_DEADLINE, tokio::task::spawn_blocking(work))
+    // means unconfirmed delivery, never a claim that a queue write succeeded
+    // or did not happen. The failing CLI can still return its nonzero exit.
+    tokio::time::timeout(DISK_DEADLINE, tokio::task::spawn_blocking(work))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "diagnostic context setup deadline"))?
-        .map_err(|_| io::Error::other("diagnostic context setup worker unavailable"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "diagnostic disk deadline"))?
+        .map_err(|_| io::Error::other("diagnostic disk worker unavailable"))?
 }
 
 impl Context {
@@ -244,11 +272,17 @@ impl Context {
         let runtime = layout.runtime_dir;
         let socket = layout.socket;
         let receiver_lock = layout.receiver_lock;
+        let sidecar = |suffix: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
         Ok(Self {
             id,
             runtime,
             socket,
             receiver_lock,
+            queue: sidecar(".mcp-errors"),
         })
     }
 }
@@ -318,6 +352,10 @@ impl Notice {
                 "MCP startup failed: the child process could not be started. Check the executable and its permissions.",
                 "mcp.startup.spawn",
             ),
+            FailureKind::WrapperCredentials => (
+                "MCP startup failed: remote wrapper credentials are unavailable. Check the configured wrapper credential source.",
+                "mcp.startup.wrapper",
+            ),
             FailureKind::ChildTimeout => (
                 "MCP runtime operation failed: the child did not answer the request before its deadline.",
                 "mcp.runtime.child_timeout",
@@ -346,6 +384,18 @@ impl Notice {
                 "MCP safety pipeline failed: the required judge did not return a verdict. Check provider availability and credential sources.",
                 "mcp.pipeline.judge_unavailable",
             ),
+            FailureKind::AuditPersistence => (
+                "MCP safety pipeline failed: an audit event could not be persisted. Check audit storage and permissions.",
+                "mcp.pipeline.audit_persistence",
+            ),
+            FailureKind::LogDrainConfiguration => (
+                "MCP safety pipeline failed: a log drain is unavailable because its configuration or credential sources could not be used.",
+                "mcp.pipeline.log_drain_configuration",
+            ),
+            FailureKind::LogDrainDelivery => (
+                "MCP safety pipeline failed: an audit event could not be delivered to a log drain.",
+                "mcp.pipeline.log_drain_delivery",
+            ),
             FailureKind::AllocationEnforcement => (
                 "MCP allocation enforcement failed; the tool call was not forwarded. Check allocation storage and its owner.",
                 "mcp.runtime.allocation_enforcement",
@@ -357,19 +407,18 @@ impl Notice {
         };
         let startup = matches!(
             self.kind,
-            FailureKind::LaunchCredentials | FailureKind::ChildSpawn
+            FailureKind::LaunchCredentials
+                | FailureKind::WrapperCredentials
+                | FailureKind::ChildSpawn
         );
-        let category = match self.kind {
-            FailureKind::LaunchCredentials | FailureKind::ChildSpawn => ErrorCategory::ConfigError,
-            FailureKind::JudgeUnavailable => ErrorCategory::JudgeFailure,
-            FailureKind::ClientRead
-            | FailureKind::ClientWrite
-            | FailureKind::PipelineFailure
-            | FailureKind::AllocationEnforcement => ErrorCategory::InternalError,
-            _ => ErrorCategory::UpstreamError,
-        };
         let mut report = ErrorReport::new(
-            category,
+            match self.kind {
+                FailureKind::LaunchCredentials | FailureKind::WrapperCredentials | FailureKind::ChildSpawn => ErrorCategory::ConfigError,
+                FailureKind::LogDrainConfiguration => ErrorCategory::ConfigError,
+                FailureKind::JudgeUnavailable => ErrorCategory::JudgeFailure,
+                FailureKind::ClientRead | FailureKind::ClientWrite | FailureKind::AuditPersistence | FailureKind::LogDrainDelivery | FailureKind::PipelineFailure | FailureKind::AllocationEnforcement => ErrorCategory::InternalError,
+                _ => ErrorCategory::UpstreamError,
+            },
             if self.fatal {ErrorSeverity::Fatal} else {ErrorSeverity::Error},
             message.into(),
             String::new(),
@@ -382,9 +431,11 @@ impl Notice {
     }
 }
 
+/// A notice's id is its delivery key: the acknowledgement, the queue import
+/// and a repeated delivery all look it up, so it is stored as its own entry.
 fn record(store: &mut ErrorStore, notice: Notice) {
     if store.get(notice.id).is_none() {
-        store.push(notice.into_report());
+        store.push_distinct(notice.into_report());
     }
 }
 
@@ -473,8 +524,8 @@ async fn receive(
         if pending.is_none() {
             return Err(io::Error::other("diagnostic store did not accept record"));
         }
-        // Store contention must not block a Tokio worker. The caller bounds
-        // this wait and acknowledgement follows actual live admission.
+        // A queue flush must not block a Tokio worker or create an unbounded
+        // collection of detached blocking tasks. The caller bounds this wait.
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     stream.write_all(id.as_bytes()).await
@@ -502,14 +553,304 @@ async fn send(context: &Context, notice: &Notice) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-async fn report(path: &Path, kind: FailureKind) -> Delivery {
-    report_event(path, Event::new(kind)).await
+fn enqueue(context: &Context, notice: &Notice) -> io::Result<()> {
+    ensure_directory(&context.queue)?;
+    let _lock = queue_lock(&context.queue.join(".lock"))?;
+    let mut count = 0;
+    // Set-aside records live below their own bounded folder and never consume
+    // queue capacity.
+    for entry in fs::read_dir(&context.queue)?.take(MAX_QUEUED + 3) {
+        let name = entry?.file_name();
+        if name != ".lock" && name != INVALID_DIRECTORY {
+            count += 1;
+        }
+    }
+    if count >= MAX_QUEUED {
+        return Err(io::Error::other("diagnostic queue full"));
+    }
+    let bytes =
+        serde_json::to_vec(notice).map_err(|_| io::Error::other("invalid diagnostic message"))?;
+    let temporary = context.queue.join(format!("{}.tmp", notice.id));
+    let target = context.queue.join(format!("{}.json", notice.id));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, target)?;
+        File::open(&context.queue)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
-pub(super) async fn report_event(path: &Path, event: Event) -> Delivery {
+fn read_notice(path: &Path) -> io::Result<Notice> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !private(&metadata) || metadata.len() > MAX_MESSAGE as u64 {
+        return Err(io::Error::other("unsafe queued diagnostic"));
+    }
+    let mut bytes = Vec::new();
+    Read::take(&mut file, (MAX_MESSAGE + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MESSAGE {
+        return Err(io::Error::other("queued diagnostic too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid queued diagnostic"))
+}
+
+enum Queued {
+    Notice(Notice),
+    Invalid,
+    Missing,
+    Transient(io::Error),
+}
+
+fn classify(entry: &fs::DirEntry) -> Queued {
+    // The listed type never follows the entry. Links, sockets, FIFOs and
+    // directories are rejected without being opened.
+    if entry
+        .file_type()
+        .is_ok_and(|file_type| !file_type.is_file())
+    {
+        return Queued::Invalid;
+    }
+    match read_notice(&entry.path()) {
+        Ok(notice) => Queued::Notice(notice),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Queued::Missing,
+        // read_notice reports its own type, mode, size and parse checks as
+        // Other. ELOOP is a link that replaced the entry after listing.
+        Err(error)
+            if error.kind() == io::ErrorKind::Other
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            Queued::Invalid
+        }
+        // EACCES, EIO, EMFILE and similar may clear; the record stays queued.
+        Err(error) => Queued::Transient(error),
+    }
+}
+
+// Imports validated records and removes those the store admitted.
+fn import(store: &Mutex<ErrorStore>, pending: Vec<(PathBuf, Notice)>) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut store = store
+        .lock()
+        .map_err(|_| io::Error::other("diagnostic store unavailable"))?;
+    if !store.is_persistent() {
+        return Ok(());
+    }
+    let paths: Vec<_> = pending
+        .iter()
+        .map(|(path, notice)| (path.clone(), notice.id))
+        .collect();
+    for (_, notice) in pending {
+        record(&mut store, notice);
+    }
+    store.flush_persistence()?;
+    // Keep the queue when eligibility changed or the store did not admit a
+    // record. The journal remains owned solely by the dashboard ErrorStore.
+    if store.is_persistent() {
+        for (path, id) in paths {
+            if store.get(id).is_some() {
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn touch(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("diagnostic path contains a NUL byte"))?;
+    // SAFETY: the path is NUL-terminated and outlives the call. Null times
+    // mean "now"; AT_SYMLINK_NOFOLLOW updates a link itself, never its target.
+    let result = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// Moves rejected records into the queue's invalid folder once, so they no
+// longer fail every import. rename moves a link itself, never its target.
+// The folder holds at most MAX_QUEUED entries; further rejected records are
+// deleted instead. Returns how many records were set aside.
+fn set_aside(context: &Context, rejected: Vec<std::ffi::OsString>) -> io::Result<usize> {
+    if rejected.is_empty() {
+        return Ok(0);
+    }
+    let count = rejected.len();
+    let invalid = context.queue.join(INVALID_DIRECTORY);
+    ensure_directory(&invalid)?;
+    let mut held = fs::read_dir(&invalid)?.take(MAX_QUEUED).count();
+    let mut moved = false;
+    for name in rejected {
+        let source = context.queue.join(&name);
+        if held >= MAX_QUEUED {
+            fs::remove_file(source)?;
+            continue;
+        }
+        // rename replaces an existing target, so an earlier record with the
+        // same name keeps its place and this one gets a unique suffix.
+        let target = match fs::symlink_metadata(invalid.join(&name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => invalid.join(name),
+            Ok(_) => {
+                let mut unique = name;
+                unique.push(format!(".{}", Uuid::new_v4()));
+                invalid.join(unique)
+            }
+            Err(error) => return Err(error),
+        };
+        fs::rename(source, &target)?;
+        // rename keeps the record's own mtime. Retention starts when it is
+        // set aside; a failed update only allows earlier pruning.
+        let _ = touch(&target);
+        held += 1;
+        moved = true;
+    }
+    if moved {
+        File::open(invalid)?.sync_all()?;
+    }
+    File::open(&context.queue)?.sync_all()?;
+    Ok(count)
+}
+
+// Removes set-aside entries whose mtime is older than the retention window.
+// Directories are kept and links are never followed. The scan is bounded.
+fn prune(context: &Context, oldest: i64) -> io::Result<()> {
+    let invalid = context.queue.join(INVALID_DIRECTORY);
+    match fs::symlink_metadata(&invalid) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !private_directory(&metadata) => {
+            return Err(io::Error::other("unsafe diagnostic queue directory"));
+        }
+        Ok(_) => {}
+    }
+    let mut removed = false;
+    for entry in fs::read_dir(&invalid)?.take(MAX_SCANNED) {
+        let path = entry?.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if metadata.is_dir() || metadata.mtime().saturating_mul(1000) >= oldest {
+            continue;
+        }
+        fs::remove_file(path)?;
+        removed = true;
+    }
+    if removed {
+        File::open(invalid)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn drain(context: &Context, store: &Mutex<ErrorStore>, retention_days: u32) -> io::Result<usize> {
+    if !store
+        .lock()
+        .map_err(|_| io::Error::other("diagnostic store unavailable"))?
+        .is_persistent()
+    {
+        return Ok(0);
+    }
+    match fs::symlink_metadata(&context.queue) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            return Err(io::Error::other("unsafe diagnostic queue directory"));
+        }
+        Ok(_) => {}
+    }
+    check_directory(&context.queue)?;
+    let _lock = queue_lock(&context.queue.join(".lock"))?;
+    let oldest = now().saturating_sub(i64::from(retention_days.max(1)).saturating_mul(86_400_000));
+    let mut pending = Vec::new();
+    // Rejected names are collected and moved only after read_dir completes.
+    let mut rejected = Vec::new();
+    let mut transient = None;
+    let mut records = 0;
+    for entry in fs::read_dir(&context.queue)?.take(MAX_SCANNED) {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        if records > MAX_QUEUED {
+            break;
+        }
+        records += 1;
+        let notice = match classify(&entry) {
+            Queued::Notice(notice) => notice,
+            Queued::Invalid => {
+                rejected.push(entry.file_name());
+                continue;
+            }
+            Queued::Missing => continue,
+            Queued::Transient(error) => {
+                transient = Some(error);
+                continue;
+            }
+        };
+        if path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            != Some(notice.id)
+        {
+            rejected.push(entry.file_name());
+            continue;
+        }
+        if notice.config != context.id || notice.version != 1 || notice.id.is_nil() {
+            rejected.push(entry.file_name());
+            continue;
+        }
+        if notice.timestamp_ms < oldest {
+            fs::remove_file(path)?;
+            continue;
+        }
+        if notice.valid(context, oldest) {
+            pending.push((path, notice));
+        } else {
+            rejected.push(entry.file_name());
+        }
+    }
+    import(store, pending)?;
+    // Records are set aside only after a complete import, so every Ok count
+    // is reported with valid records already imported. After a failure they
+    // stay queued and are set aside by the next complete drain.
+    if let Some(error) = transient {
+        return Err(error);
+    }
+    prune(context, oldest)?;
+    set_aside(context, rejected)
+}
+
+#[cfg(test)]
+async fn report(path: &Path, kind: FailureKind, persistence_allowed: bool) -> Delivery {
+    report_event(path, Event::new(kind), persistence_allowed).await
+}
+
+pub(super) async fn report_event(path: &Path, event: Event, persistence_allowed: bool) -> Delivery {
     let path = path.to_owned();
-    let Ok(context) = bounded_context_setup(move || Context::new(&path)).await else {
+    let Ok(context) = bounded_disk(move || Context::new(&path)).await else {
         return Delivery::Unavailable;
     };
     let notice = Notice::from_event(&context, event);
@@ -519,7 +860,33 @@ pub(super) async fn report_event(path: &Path, event: Event) -> Delivery {
     {
         return Delivery::Received;
     }
-    Delivery::Unavailable
+    if persistence_allowed
+        && bounded_disk(move || enqueue(&context, &notice))
+            .await
+            .is_ok()
+    {
+        Delivery::Queued
+    } else {
+        Delivery::Unavailable
+    }
+}
+
+fn set_aside_report(count: usize) -> ErrorReport {
+    // Paths are deliberately omitted, matching the other queue reports.
+    let message = if count == 1 {
+        "1 queued MCP diagnostic record was invalid and was set aside in the \"invalid\" folder of the \".mcp-errors\" queue next to the config file. Any valid records were imported.".to_owned()
+    } else {
+        format!(
+            "{count} queued MCP diagnostic records were invalid and were set aside in the \"invalid\" folder of the \".mcp-errors\" queue next to the config file. Any valid records were imported."
+        )
+    };
+    ErrorReport::new(
+        ErrorCategory::InternalError,
+        ErrorSeverity::Warning,
+        message,
+        String::new(),
+    )
+    .with_fingerprint("mcp.diagnostics.queue.invalid")
 }
 
 struct Receiver(JoinHandle<()>);
@@ -533,6 +900,7 @@ pub(super) fn attach(
     router: axum::Router,
     path: Option<&Path>,
     store: Arc<Mutex<ErrorStore>>,
+    config: Arc<RwLock<ModelWardenConfig>>,
 ) -> axum::Router {
     let Some(path) = path else {
         return router;
@@ -555,6 +923,10 @@ pub(super) fn attach(
     let task = tokio::spawn(async move {
         let _lease = lease;
         let mut clients = JoinSet::new();
+        let mut queue_jobs = JoinSet::new();
+        let mut queue_error_reported = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 result = listener.accept() => {
@@ -571,7 +943,33 @@ pub(super) fn attach(
                     }
                 }
                 _ = clients.join_next(), if !clients.is_empty() => {},
-
+                _ = interval.tick(), if queue_jobs.is_empty() => {
+                    let Some(retention) = config.try_read().ok().map(|config| config.audit.retention_days) else { continue; };
+                    let context = context.clone(); let queue_store = store.clone();
+                    // Disk replay and its bounded journal flush never run on a
+                    // Tokio worker. The queue's own lock serializes importers.
+                    queue_jobs.spawn_blocking(move || drain(&context, &queue_store, retention));
+                }
+                result = queue_jobs.join_next(), if !queue_jobs.is_empty() => {
+                    match result {
+                        Some(Ok(Ok(count))) => {
+                            queue_error_reported = false;
+                            if count > 0 && let Ok(mut store) = store.lock() {
+                                store.push(set_aside_report(count));
+                            }
+                        }
+                        Some(Ok(Err(error))) if error.kind() == io::ErrorKind::WouldBlock => {},
+                        None => {},
+                        _ if !queue_error_reported => {
+                            if let Ok(mut store) = store.lock() {
+                                store.push(ErrorReport::new(ErrorCategory::InternalError, ErrorSeverity::Error,
+                                    "Queued MCP startup errors could not be imported completely. Check the diagnostic queue and storage permissions; unacknowledged records are retained.".into(), String::new()).with_fingerprint("mcp.diagnostics.queue"));
+                            }
+                            queue_error_reported = true;
+                        }
+                        _ => {},
+                    }
+                }
             }
         }
     });

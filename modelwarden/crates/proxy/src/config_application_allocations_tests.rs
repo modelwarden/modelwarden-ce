@@ -76,6 +76,7 @@ fn admitted_pipeline(state: &AppState) -> SafetyPipeline {
         .request_pipeline(
             state.behavioral.snapshot(),
             crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
         )
         .with_judge_concurrency(state.judge_concurrency.clone())
 }

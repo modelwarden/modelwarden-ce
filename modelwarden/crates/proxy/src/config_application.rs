@@ -5,7 +5,6 @@ use crate::{
         ConfigApplyError, ConfigPrepareOptions, PreparedConfigApply, PreparedConfigSources,
     },
     free_config,
-    operator_auth::OperatorAuthState,
     server::AppState,
 };
 use mw_core::{
@@ -35,12 +34,8 @@ pub(crate) fn offline_when_unreachable_derived(
     config: &ModelWardenConfig,
 ) -> bool {
     let engine = mw_core::heuristic::HeuristicEngine::shared_from_config(config);
-    let rule = engine
-        .builtin_patterns
-        .iter()
-        .find(|pattern| pattern.name == "modelwarden_protected_file");
-    let rule_enabled = rule.is_some_and(|pattern| pattern.enabled != "false");
-    let rule_blocks = rule.is_some_and(|pattern| pattern.enabled == "true");
+    let rule_enabled = engine.protected_file_rule_enabled();
+    let rule_blocks = engine.protected_file_rule_blocks();
     mw_core::session_modes::derive_offline_when_unreachable(
         config.proxy.session_modes.offline_when_unreachable,
         rule_enabled,
@@ -48,13 +43,147 @@ pub(crate) fn offline_when_unreachable_derived(
         state.session_modes.protected_folder_registered(),
         state.session_modes.signed(),
         config.audit_only,
-        false,
+        cfg!(windows),
     )
 }
 
 pub(crate) fn apply_offline_derivation(state: &AppState, config: &ModelWardenConfig) {
     let derived = offline_when_unreachable_derived(state, config);
-    state.session_modes.set_offline_when_unreachable(derived);
+    if let Err(error) = state.session_modes.set_offline_when_unreachable(derived) {
+        tracing::warn!(%error, "could not publish offline_when_unreachable policy");
+    }
+}
+
+/// Advance the monotonic self-protection anchor (persisting the Day-8 latch on
+/// disk if crossed), recompute `session_modes.offline_when_unreachable` live,
+/// and keep the operator-auth read-only hint synchronized.
+pub(crate) fn refresh_self_protection_runtime(
+    state: &AppState,
+    config: &ModelWardenConfig,
+    now_secs: u64,
+) {
+    mw_core::self_protection::advance_registered_anchor(now_secs);
+    mw_core::self_protection::set_dashboard_read_only(state.authentication.is_read_only_mode());
+    apply_offline_derivation(state, config);
+}
+
+/// Outcome of bootstrapping graduated self-protection and protected-file
+/// registrations for a config file path (shared between `server.rs` and
+/// standalone `mw-proxy mcp` in `main.rs`).
+#[derive(Debug, Clone)]
+pub struct SelfProtectionBootstrap {
+    pub anchor_outcome: mw_core::self_protection::AnchorLoadOutcome,
+    pub note_folder_registered: bool,
+}
+
+fn process_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Build the complete install-wide [`mw_core::protected_files::ProtectedFiles`]
+/// set for `config` at `config_path`, including config-anchored secrets,
+/// sidecars, backups, and the operator auth store.
+pub(crate) fn build_install_protected_files(
+    config: &ModelWardenConfig,
+    config_path: &std::path::Path,
+) -> mw_core::protected_files::ProtectedFiles {
+    let discovery = crate::client_discovery::discovery_path(config, config_path);
+    let home = process_home_dir();
+    let mut protected = mw_core::protected_files::ProtectedFiles::for_install(
+        config_path,
+        &discovery,
+        home.as_deref(),
+    )
+    .with_config_anchored_secrets(config_path, config);
+    if let Some(store) = mw_core::dashboard_auth_store::StorePaths::for_config(config_path) {
+        protected = protected.with_dashboard_auth_store(&store);
+    }
+    if let Some(sidecar) = crate::handlers::opencode_go_id_path(config_path) {
+        protected.add_file(&sidecar);
+    }
+    protected
+}
+
+/// Register the complete install-wide protected files in process-global state
+/// and return whether the local Offline notes folder (`session-mode-local/`)
+/// was included.
+pub(crate) fn register_install_protected_files(
+    config: &ModelWardenConfig,
+    config_path: &std::path::Path,
+) -> bool {
+    let protected = build_install_protected_files(config, config_path);
+    let note_folder_registered = protected
+        .paths()
+        .iter()
+        .any(|shown| shown.ends_with("session-mode-local/"));
+    mw_core::protected_files::register(protected);
+    note_folder_registered
+}
+
+/// Test-only coordinator protecting process-global `protected_files` and
+/// `self_protection` registries from concurrent router builds during invariant sweeps.
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_SP_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Register only paths, never resolve credential values.
+pub(crate) fn register_owner_mode_paths(config: &ModelWardenConfig, config_path: &std::path::Path) {
+    let discovery = crate::client_discovery::discovery_path(config, config_path);
+    let client_key = match &config.api_key_ref {
+        Some(mw_core::credentials::SecretReference::File { path }) => Some(path.as_path()),
+        _ => None,
+    };
+    let home = process_home_dir();
+    let mut owner_modes = mw_core::protected_files::ProtectedFiles::for_owner_modes(
+        &discovery,
+        client_key,
+        home.as_deref(),
+    )
+    .with_config_anchored_secrets(config_path, config);
+    if let Some(pin) = mw_core::discovery_pin::pin_file(config_path) {
+        owner_modes = owner_modes.with_discovery_pin(&pin);
+    }
+    if let Some(store) = mw_core::dashboard_auth_store::StorePaths::for_config(config_path) {
+        owner_modes = owner_modes.with_dashboard_auth_store(&store);
+        if let mw_core::dashboard_auth_store::StoredAuth::Protected(authentication) =
+            mw_core::dashboard_auth_store::load(&store)
+            && let mw_core::credentials::SecretReference::File { path } =
+                &authentication.admin_bearer_ref
+        {
+            owner_modes = owner_modes.with_admin_bearer_file(path);
+        }
+    }
+    mw_core::protected_files::register_owner_modes(owner_modes);
+}
+
+/// Shared bootstrap helper invoked by both the HTTP proxy server (`server.rs`)
+/// and standalone `mw-proxy mcp` (`main.rs`).
+pub fn init_self_protection_and_protected_files(
+    config: &ModelWardenConfig,
+    config_path: &std::path::Path,
+) -> SelfProtectionBootstrap {
+    register_owner_mode_paths(config, config_path);
+    let config_dir = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let now_secs = mw_core::self_protection::current_unix_secs();
+    let anchor_outcome = mw_core::self_protection::load_or_create_anchor_in_dir(
+        config_dir,
+        Some(config_path),
+        now_secs,
+    );
+    mw_core::self_protection::register_anchor(
+        anchor_outcome.clone(),
+        Some(config_dir.to_path_buf()),
+    );
+    let note_folder_registered = register_install_protected_files(config, config_path);
+    SelfProtectionBootstrap {
+        anchor_outcome,
+        note_folder_registered,
+    }
 }
 
 /// Persistent engine inputs and the attached behavioral detector generation
@@ -132,6 +261,7 @@ pub(crate) async fn prepare(
     let (
         revision,
         previous_provider_credentials,
+        previous_wrapper_credentials,
         previous_notification_credentials,
         previous_logging,
     ) = {
@@ -150,6 +280,7 @@ pub(crate) async fn prepare(
         (
             state.config_version.load(Ordering::Relaxed),
             state.provider_credentials.snapshot(),
+            state.wrapper_credentials.snapshot(),
             state.notification_credentials.snapshot(),
             state.component_logger.logging_state().snapshot(),
         )
@@ -180,6 +311,19 @@ pub(crate) async fn prepare(
         .await
     }
     .map_err(|_| ConfigApplyError::Credential("Provider credentials"))?;
+    let wrapper_credentials = if options.reload_wrapper {
+        mw_core::wrapper_credentials::PreparedWrapperCredentials::prepare_reload(
+            &candidate.wrapper_runtime,
+        )
+        .await
+    } else {
+        mw_core::wrapper_credentials::PreparedWrapperCredentials::prepare_update(
+            &candidate.wrapper_runtime,
+            previous_wrapper_credentials,
+        )
+        .await
+    }
+    .map_err(|_| ConfigApplyError::Credential("Wrapper credentials"))?;
     let notification_credentials = if let Some(name) = options.reload_notification_channel {
         if let Some(reference) = options.notification_reload_reference {
             mw_core::notification_credentials::PreparedNotificationCredentials::prepare_channel_source_reload(
@@ -200,10 +344,13 @@ pub(crate) async fn prepare(
         mw_core::logging_runtime::PreparedLogging::prepare_update(&candidate, previous_logging)
             .await
             .map_err(|_| ConfigApplyError::Credential("Logging settings"))?;
-    let authentication = OperatorAuthState::prepare_config_with_client_key(&candidate, &client_key)
+    let authentication = state
+        .authentication
+        .prepare_config_with_client_key(&candidate, &client_key)
         .await
         .map_err(|_| ConfigApplyError::Credential("Operator authentication"))?;
-    let effective = free_config::effective_config(&candidate);
+    let mut effective = free_config::effective_config(&candidate);
+    state.authentication.mirror_credential(&mut effective);
     let allocations = state
         .allocations_runtime
         .prepare_config(effective.allocations.clone(), chrono::Utc::now())
@@ -212,6 +359,7 @@ pub(crate) async fn prepare(
     let sources = PreparedConfigSources {
         client_key,
         provider_credentials,
+        wrapper_credentials,
         notification_credentials,
         logging,
     };
@@ -244,6 +392,9 @@ pub(crate) async fn prepare(
             .provider_credentials
             .apply_snapshot(sources.provider_credentials);
         state
+            .wrapper_credentials
+            .apply_snapshot(sources.wrapper_credentials);
+        state
             .notification_credentials
             .apply_snapshot(sources.notification_credentials);
         state.authentication.apply(authentication);
@@ -253,6 +404,22 @@ pub(crate) async fn prepare(
             .publish(Arc::new(sources.logging.project_config(&effective)));
         state.behavioral.apply_config(&effective);
         state.output_leakage.apply_config(&effective);
+        state
+            .tool_def_inspector
+            .for_config(&effective.blocklist_patterns);
+        state.dlp_engine.for_config(&effective.dlp);
+        state.extension_runner.apply_config(&effective);
+        if let Some(path) = state.config_file_path.as_deref() {
+            #[cfg(test)]
+            let _sp_read = TEST_GLOBAL_SP_LOCK
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            register_owner_mode_paths(&effective, path);
+            let note_folder_registered = register_install_protected_files(&effective, path);
+            state
+                .session_modes
+                .set_protected_folder_registered(note_folder_registered);
+        }
         *config = effective.clone();
         if rebuild_pipeline {
             replace_pipeline_for_config(&state, &effective);
@@ -271,13 +438,44 @@ pub(crate) async fn finish_config_publication(state: &AppState, effective: &Mode
         barrier.wait().await;
     }
 
+    if crate::audit_runtime::apply_effective_audit_lifecycle(&state.config)
+        .await
+        .is_err()
+    {
+        tracing::warn!("derived audit index lifecycle unavailable; effective config applied");
+    }
+
     state.client_discovery.refresh(effective);
     if let Some(provider_health) = state.provider_health_monitor.get() {
         let _ = provider_health.refresh();
     }
     apply_offline_derivation(state, effective);
     crate::console_log::apply(&effective.logging);
-    crate::prompt_caching::publish(&effective.prompt_caching);
+    // Live TLS/PQC & egress proxy reconfiguration (Antinomy #013 Bugs 2 & 9).
+    mw_core::egress::reconfigure_global(
+        effective.proxy.tls.post_quantum_key_exchange,
+        effective.proxy.egress_proxy.clone(),
+    );
+    if effective.proxy.tls.enabled
+        && let Some(dynamic_acceptor) = state.tls_acceptor_handle()
+    {
+        match crate::tls_listener::build_tls_acceptor(&effective.proxy.tls).await {
+            Ok(acceptor) => {
+                dynamic_acceptor.replace(acceptor);
+                tracing::info!(
+                    post_quantum_key_exchange = effective.proxy.tls.post_quantum_key_exchange,
+                    "reloaded live TLS acceptor after config update"
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to rebuild live TLS acceptor on config update; keeping previous acceptor");
+            }
+        }
+    }
+    state
+        .approvals_config_observer
+        .observe_shared_config(&state.config)
+        .await;
     state
         .kill_switch_runtime
         .apply(effective.kill_switch.clone())
@@ -287,6 +485,11 @@ pub(crate) async fn finish_config_publication(state: &AppState, effective: &Mode
         .write()
         .unwrap_or_else(|error| error.into_inner())
         .apply_config_rules(&effective.alerting.rules);
+    state
+        .trace_store
+        .write()
+        .await
+        .set_redact_keys(effective.redact_keys.clone());
     state
         .error_store
         .lock()
@@ -496,7 +699,7 @@ mod tests {
             1_800_000_000,
         ));
         state.session_modes.set_protected_folder_registered(true);
-        state
+        let _ = state
             .session_modes
             .set_instance(mw_core::session_modes::Instance {
                 pid: 7,
@@ -816,6 +1019,7 @@ mod tests {
                 }),
             );
         }
+        state.component_logger.flush_async().await;
         let text = std::fs::read_to_string(
             dir.path()
                 .join("saved")
@@ -867,6 +1071,7 @@ mod tests {
                 .component_logger
                 .log_event("fixture.free", &json!({"private_current":"CURRENT_SECRET"}));
         }
+        state.component_logger.flush_async().await;
         let local = dir
             .path()
             .join("current")
@@ -881,7 +1086,11 @@ mod tests {
             0
         );
         let serialized = serde_json::to_value(&*state.config.read().await).unwrap();
-        assert!(serialized["logging"].get("drains").is_none());
+        assert!(
+            serialized["logging"]["drains"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
         assert!(!legacy_drain.exists());
 
         // An unrelated save keeps logging and its current redaction keys
@@ -898,7 +1107,7 @@ mod tests {
             "fixture.restricted",
             &json!({"private_current":"RESTRICTED_SECRET"}),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.component_logger.flush_async().await;
         let restricted = std::fs::read_to_string(
             state
                 .component_logger
@@ -1338,13 +1547,14 @@ mod tests {
 
         let before_config = serde_json::to_value(&*state.config.read().await).unwrap();
         let before_file = std::fs::read(&path).unwrap();
+        // A genuinely unknown channel variant fails typed decoding without mutating state.
         let mut incompatible = serde_json::to_value(&candidate).unwrap();
         incompatible["alerting"]["notification_channels"]
             .as_array_mut()
             .unwrap()
             .push(json!({
                 "name": "unknown-channel",
-                "kind": "Slack",
+                "kind": "UnknownPigeon",
                 "endpoint": "",
                 "credential_refs": {
                     "endpoint": {"kind": "file", "path": dir.path().join("missing-secret")}
@@ -1354,7 +1564,25 @@ mod tests {
         let error = serde_json::from_slice::<ModelWardenConfig>(&incompatible_bytes)
             .expect_err("unknown notification channel must fail typed decoding");
         assert!(error.to_string().contains("unknown variant"));
-        assert!(error.to_string().contains("Slack"));
+        assert!(error.to_string().contains("UnknownPigeon"));
+        // Pro-only channel kinds (Slack, Discord, PagerDuty) decode cleanly for portable
+        // configs but stay filtered out of the active Community Edition runtime projection.
+        let mut pro_channel_doc = serde_json::to_value(&candidate).unwrap();
+        pro_channel_doc["alerting"]["notification_channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "pro-slack",
+                "kind": "Slack",
+                "endpoint": "https://hooks.example.test/services/T/B/X"
+            }));
+        let pro_parsed: ModelWardenConfig = serde_json::from_value(pro_channel_doc).unwrap();
+        let projected = crate::free_config::effective_config(&pro_parsed);
+        assert_eq!(projected.alerting.notification_channels.len(), 1);
+        assert_eq!(
+            projected.alerting.notification_channels[0].kind,
+            AlertChannel::Webhook
+        );
         assert_eq!(
             serde_json::to_value(&*state.config.read().await).unwrap(),
             before_config
@@ -1432,20 +1660,8 @@ mod tests {
                 .unwrap()
                 .contains_key("stale")
         );
-        let current = state.config.read().await.clone();
-        let provider = crate::model_discovery::first_generation_metadata(&current, "route")
-            .expect("the effective first route binding has metadata");
-        let public_metadata = state.model_discovered_limits.read().unwrap().clone();
-        let metadata = state.dashboard_catalogs.binding_metadata(
-            &current.provider_security,
-            &provider,
-            &public_metadata,
-        );
         let route_limit = state.route_discovered_limits.read().unwrap()["route"].clone();
-        let advertised = route_limit
-            .advertisement(&metadata, current.proxy.thinking_vocabulary)
-            .expect("the committed route declaration is advertised");
-        assert_eq!(advertised.context, 500000);
+        assert_eq!(route_limit.context, 500000);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             bytes,
@@ -1483,10 +1699,7 @@ mod tests {
         let mut changed_alert = raw.clone();
         let mut rule = mw_core::observability::alerting::default_alert_rules().remove(0);
         rule.threshold += 0.1;
-        let alert_refusal = format!(
-            "alerting.rules[{}] may only change Email/Webhook delivery",
-            rule.id
-        );
+        let alert_refusal = "Only builtin alert Email/Webhook delivery may be changed";
         changed_alert.alerting.rules = vec![rule];
         for (mut invalid, expected) in [
             (core_invalid, "judge.max_tokens must be greater than 0"),
@@ -1495,7 +1708,7 @@ mod tests {
                 changed_schedule,
                 "Route aliases and schedules run from config; live authoring is unavailable in Free edition",
             ),
-            (changed_alert, alert_refusal.as_str()),
+            (changed_alert, alert_refusal),
         ] {
             invalid.version = "must-not-apply".into();
             invalid.api_key.clear();

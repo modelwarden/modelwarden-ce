@@ -1,13 +1,13 @@
-//! A compound command whose only chmod modes are harmless must not match the
-//! setuid/setgid rows because a `chmod` word that a data program only prints
-//! sits next to an unrelated 4-digit number.
+//! R33: a compound command whose only chmod modes are harmless must not match
+//! the setuid/setgid rows because a `chmod` word that a data program only
+//! prints sits next to an unrelated 4-digit number.
 //!
-//! All commands are inert data under /tmp/mwmarker; none is run. The live proxy
-//! hard-blocked Verifier's restart-17 runner preparation (audit b76da01d,
+//! All commands are inert data under /tmp/mwmarker; none is run. The live
+//! proxy hard-blocked reviewer's restart-17 runner preparation (audit b76da01d,
 //! 2026-10-18) as `chmod_suid`: its only modes were 700, and its queue text
-//! named another lead's `chmod 600` next to port 3758. The shapes come from a
-//! read-only analysis of the chmod scoping (DeepSeek agent), measured and
-//! reviewed by Verifier.
+//! named another lead's `chmod 600` next to port 3758. The shapes come from
+//! a read-only analysis of the chmod scoping (DeepSeek agent, Reviewer/ds4
+//! r33-chmod-analysis.md), measured and reviewed by Reviewer.
 
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};

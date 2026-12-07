@@ -4,7 +4,7 @@
 // is patched to pass the preload on. In the writer, a renameSync into a
 // hook-budget folder records the writer's pid, argv, execArgv and environment
 // names in the marker file, then blocks the thread for good, like a stalled
-// filesystem.
+// filesystem (review #21141, review #21147).
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";

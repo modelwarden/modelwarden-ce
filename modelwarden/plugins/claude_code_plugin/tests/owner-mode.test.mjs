@@ -36,7 +36,7 @@ function privateFile(file, content) {
   chmodSync(file, 0o600);
 }
 
-function write(f, mode = "offline", seconds = 172800, now = NOW, session = SESSION) {
+function write(f, mode = "offline", seconds = 43200, now = NOW, session = SESSION) {
   return writeOwnerMode(f.ledger, CLIENT, session, mode, seconds, { now });
 }
 
@@ -44,14 +44,17 @@ function read(f, now = NOW, session = SESSION) {
   return readOwnerMode(f.ledger, CLIENT, session, { now });
 }
 
-test("owner duration grammar has no policy/quantity cap and rejects overflow", () => {
-  for (const [input, secs] of [["", 7200], ["48h", 172800], ["100000 hours", 360000000],
+test("owner duration grammar enforces [60s, 86400s] cap and rejects overflow", () => {
+  for (const [input, secs] of [["", 7200], ["24h", 86400], ["24 hours", 86400],
     ["2 min", 120], ["3 MINS", 180], ["2 hrs", 7200], ["1 minute", 60]]) {
     assert.deepEqual(parseDuration(input), { secs });
   }
-  for (const input of ["0h", "-1h", "1.5h", "1e3h", "Infinityh", "1h trailing", "99999999999999999999999h"]) {
+  for (const input of ["0h", "-1h", "1.5h", "1e3h", "Infinityh", "1h trailing", "25h", "48h", "1441m", "99999999h"]) {
     assert.equal(typeof parseDuration(input).error, "string", input);
   }
+  const f = fixture();
+  assert.throws(() => writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 86401, { now: NOW }));
+  assert.throws(() => writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 59, { now: NOW }));
   assert.equal(typedExpansion({ expansion_type: "slash_command" }), true);
   for (const expansion_type of [undefined, "mcp_prompt", "api", "rpc", "workflow", "subagent", "replay"]) {
     assert.equal(typedExpansion({ expansion_type, command_source: "plugin" }), false);
@@ -61,7 +64,7 @@ test("owner duration grammar has no policy/quantity cap and rejects overflow", (
 test("local Offline persists without a proxy, policy, discovery or key", () => {
   const f = fixture();
   const mode = write(f);
-  assert.equal(mode.expiresAt, NOW / 1000 + 172800);
+  assert.equal(mode.expiresAt, NOW / 1000 + 43200);
   assert.equal(read(f).mode, "offline");
   assert.equal(read(f).writer.client, CLIENT);
   assert.equal(read(f).writer.session_id, SESSION);
@@ -93,17 +96,21 @@ test("session/client binding does not adopt another session's complete record", 
   assert.equal(readOwnerMode(f.ledger, "codex", SESSION, { now: NOW }).enrolled, false);
 });
 
-test("a structurally valid unchecked forgery remains an explicit unsigned residual", () => {
+test("a structurally valid unchecked forgery within 24h remains an explicit unsigned residual; over 24h is rejected", () => {
   const f = fixture();
   write(f);
   const paths = ownerModePaths(f.ledger, CLIENT, SESSION);
   const record = JSON.parse(readFileSync(paths.record));
-  record.expires_at += 86400;
+  record.expires_at += 3600;
   privateFile(paths.record, record);
   const forged = effectiveOfflineMode(CLIENT, SESSION, f.env, { now: NOW });
   assert.equal(forged.expiresAt, record.expires_at);
   assert.ok(offlineNotice(forged, SESSION).includes("unsigned"));
   assert.ok(offlineNotice(forged, SESSION).includes(`recorded writer ${CLIENT}, session ${SESSION}`));
+  // Exceeding MAX_DURATION_SECS (86_400s) is rejected fail-closed.
+  record.expires_at = record.created_at + 86401;
+  privateFile(paths.record, record);
+  assert.deepEqual(read(f), { enrolled: true, invalid: true });
   delete record.writer;
   privateFile(paths.record, record);
   assert.deepEqual(read(f), { enrolled: true, invalid: true });
@@ -120,7 +127,7 @@ test("on is a durable local tombstone and stale responses cannot overwrite it", 
   assert.equal(acceptOwnerGrant(f.ledger, CLIENT, SESSION, first.commandId,
     { grantId: "fixture-late-grant", expiresAt: grant.expiresAt }, { now: NOW + 1000 }), false);
   assert.equal(read(f, NOW + 1000).commandId, on.commandId);
-  const fresh = write(f, "offline", 172800, NOW + 2000);
+  const fresh = write(f, "offline", 86400, NOW + 2000);
   assert.ok(fresh.sequence > on.sequence);
   assert.equal(read(f, NOW + 2000).mode, "offline");
 });

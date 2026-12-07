@@ -1,5 +1,5 @@
 //! Reason-level heuristic verdict goldens with a change ledger
-//! .
+//! (shared-command-parser plan T0.5).
 //!
 //! Two fixtures:
 //! - default: per input, the verdict for a `bash` call, an `exec_command`
@@ -44,8 +44,8 @@ const SOURCES: &[&str] = &[
     common::SRC_HEURISTIC_ADVERSARIAL,
     common::SRC_PROBES,
     common::SRC_MARKERS,
-    // The benign-compound fixture joins at this fold, which is its first
-    // baseline.
+    // T5.7 (plan rev 2.8): the benign-compound fixture joins at this fold,
+    // which is its first baseline.
     common::SRC_BENIGN_COMPOUND,
 ];
 

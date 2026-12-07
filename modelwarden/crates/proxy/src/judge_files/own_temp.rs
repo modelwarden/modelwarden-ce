@@ -1,4 +1,5 @@
-//! The agent's own file in a shared temporary folder, one file at a time.
+//! judge-e2e §0a step 5 (D-11's narrow roots): the agent's own file in a
+//! shared temporary folder, one file at a time.
 //!
 //! A shared temporary folder is a root-owned, sticky, world-writable folder
 //! (`/tmp`, `/var/tmp`, `/dev/shm`). Inside one, only a file's owner (or root)
@@ -65,8 +66,8 @@ impl Drop for EnabledForTest {
 }
 
 pub(super) fn grant_for(candidate: &Path, canonical: Option<&Path>, euid: u32) -> Grant {
-    // A reader running as root would find every root-owned file in /tmp "its
-    // own"; the rule is off and today's refusal stands.
+    // review #12868 (1): a reader running as root would find every root-owned
+    // file in /tmp "its own"; the rule is off and today's refusal stands.
     if euid == 0 {
         return Grant::NotTemp;
     }
@@ -106,27 +107,19 @@ pub(super) fn grant_for(candidate: &Path, canonical: Option<&Path>, euid: u32) -
     }
 }
 
-/// The call's argument text, with each shell variable the call surely gives an
-/// absolute value expanded where `$NAME` or `${NAME}` is used after it ( (2)):
-/// the rule reads only a path the call under evaluation names, never one the
-/// judge picks on its own. A value may be built from an earlier one
-/// (`SP=/tmp/s); see [`known_values`] for when the shell surely holds it.
+/// The call's argument text, with each shell variable the call surely gives
+/// an absolute value expanded where `$NAME` or `${NAME}` is used after it
+/// (review #12868 (2)): the rule reads only a path the call under evaluation
+/// names, never one the judge picks on its own. A value may be built from an
+/// earlier one (`SP=/tmp/s; R=$SP/r9`, review #13927, live Ask `c9e7083b`);
+/// see [`known_values`] for when the shell surely holds it.
 pub(super) fn named_text(arguments: &serde_json::Value) -> String {
-    fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
-        match value {
-            serde_json::Value::String(text) => out.push(text),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
-            _ => {}
-        }
-    }
     let mut parts = Vec::new();
     strings(arguments, &mut parts);
     let text = parts.join("\n");
     let expanded = parts
         .iter()
-        .copied()
-        .map(expand_known_values)
+        .map(|part| expand_known_values(part, usize::MAX))
         .collect::<Vec<_>>()
         .join("\n");
     if expanded == text {
@@ -136,12 +129,77 @@ pub(super) fn named_text(arguments: &serde_json::Value) -> String {
     }
 }
 
+/// Every string in `value`, in order.
+fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+        _ => {}
+    }
+}
+
+/// [`named_text`] for the judge's read answers, bounded (review #21166): at
+/// most `limit` bytes of the argument text are read, and the text with the
+/// known values written in stops at `limit` bytes too, so a long value used
+/// many times is never copied for every use. A word cut at a limit is
+/// dropped whole ([`within_words`]).
+pub(super) fn named_text_within(arguments: &serde_json::Value, limit: usize) -> String {
+    let mut parts = Vec::new();
+    strings(arguments, &mut parts);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut left = limit;
+    for part in parts {
+        let piece = within_words(part, left);
+        kept.push(piece);
+        left = left.saturating_sub(piece.len() + 1);
+        if piece.len() < part.len() || left == 0 {
+            break;
+        }
+    }
+    let text = kept.join("\n");
+    // Each part is written out within what is left of the limit.
+    let mut expanded = String::new();
+    for (index, part) in kept.iter().enumerate() {
+        if index > 0 {
+            expanded.push('\n');
+        }
+        if expanded.len() > limit {
+            break;
+        }
+        expanded.push_str(&expand_known_values(part, limit - expanded.len()));
+    }
+    let expanded = within_words(&expanded, limit);
+    if expanded == text {
+        text
+    } else {
+        format!("{text}\n{expanded}")
+    }
+}
+
+/// `text` cut to at most `limit` bytes; a word the cut falls inside is
+/// dropped whole, never named in part (review #21166).
+pub(super) fn within_words(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if !text[end..].starts_with(char::is_whitespace) {
+        end = text[..end].rfind(char::is_whitespace).unwrap_or(0);
+    }
+    &text[..end]
+}
+
 /// `text` with each [`known_values`] value written in place of its uses
 /// where the shell surely holds it. Nothing is expanded when the parse has
 /// a gap, runs out of budget, or a builtin may set a name it is given at run
 /// time; a quoted heredoc's body is data the shell never reads, so it is
-/// blanked for every check below and nothing in it is expanded.
-fn expand_known_values(text: &str) -> String {
+/// blanked for every check below and nothing in it is expanded. The result
+/// stops once it passes `limit` bytes (the caller cuts it to the limit).
+pub(super) fn expand_known_values(text: &str, limit: usize) -> String {
     let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
     if parsed.budget_exhausted || !parsed.gaps.is_empty() {
         return text.to_owned();
@@ -152,8 +210,8 @@ fn expand_known_values(text: &str) -> String {
         return text.to_owned();
     }
     let view = blanked(text, &walked.quoted_bodies);
-    // A glob qualifier acts only in an unquoted word, so that one check reads
-    // the text with wholly quoted words blanked as well.
+    // review #14078: a glob qualifier acts only in an unquoted word, so that
+    // one check reads the text with wholly quoted words blanked as well.
     let quoted_words: Vec<(usize, usize)> = walked
         .words
         .iter()
@@ -199,6 +257,9 @@ fn expand_known_values(text: &str) -> String {
         out.push_str(&text[at..start]);
         out.push_str(value);
         at = end;
+        if out.len() > limit {
+            return out;
+        }
     }
     out.push_str(&text[at..]);
     out
@@ -321,14 +382,14 @@ fn one_quoted_span(word: &str, base: usize, skip: &[(usize, usize)]) -> bool {
     }
 }
 
-/// Whether `bare`, the text with wholly quoted words blanked, may hold a zsh
-/// glob qualifier that runs code (`*(e:'…':)`, `*(+cmd)`, also behind `(#q`). A
-/// qualifier acts only in an unquoted word, when file names are generated; a
-/// quoted value is globbed later only through `$~`/`${~`, `${(…)…}`, `eval` or
-/// an option change, and each of those refuses everything already. The copy
-/// without quotes is read too, so a spelling split by quotes after an unquoted
-/// `(` (`*("e":…)`) is seen. Bash has no qualifiers: there `*(e:…:)` is only a
-/// pattern.
+/// review #13944 A1, #14078: whether `bare`, the text with wholly quoted
+/// words blanked, may hold a zsh glob qualifier that runs code (`*(e:'…':)`,
+/// `*(+cmd)`, also behind `(#q`). A qualifier acts only in an unquoted word,
+/// when file names are generated; a quoted value is globbed later only
+/// through `$~`/`${~`, `${(…)…}`, `eval` or an option change, and each of
+/// those refuses everything already. The copy without quotes is read too, so
+/// a spelling split by quotes after an unquoted `(` (`*("e":…)`) is seen.
+/// Bash has no qualifiers: there `*(e:…:)` is only a pattern.
 fn runs_glob_code(bare: &str) -> bool {
     static QUALIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\((?:#q)?[^()\s'\x22]*(?:e[^A-Za-z0-9\s()]|\+[A-Za-z_])")
@@ -384,10 +445,10 @@ const NAME_SETTERS: &[&str] = &[
     "ztie",
 ];
 
-/// The text as the shell reads its words: without a backslash-newline pair (r7:
-/// the shell deletes it before it reads the word, so `S\<newline>P` is `SP`,
-/// also in `setopt`, `IFS` and `$((`; `test_eval_probe10.py`), and without
-/// quotes and backslashes.
+/// The text as the shell reads its words: without a backslash-newline pair
+/// (r7: the shell deletes it before it reads the word, so `S\<newline>P` is
+/// `SP`, also in `setopt`, `IFS` and `$((`; `test_eval_probe10.py`), and
+/// without quotes and backslashes (review #13944).
 fn without_quoting(text: &str) -> String {
     text.replace("\\\n", "")
         .chars()
@@ -459,7 +520,7 @@ fn subscript_in_compound(text: &str) -> bool {
 /// of the command is looked at: an earlier option's own argument does not
 /// end the options (`printf -v X -vSP b`, `read -u 0 -aSP`), and neither
 /// does a `--` that is such an argument (`read -d -- -aSP`, `compgen -P --
-/// -VSP`; Verifier's `r7_neighbours_probe.py`). A table of which options take
+/// -VSP`; reviewer's `r7_neighbours_probe.py`). A table of which options take
 /// an argument would be exact, and one missing entry in it would be a hole.
 /// The cost: an operand that looks like such an option (`printf '%s'
 /// -verbose`) refuses too. For the other builtins of [`NAME_SETTERS`] any
@@ -491,10 +552,11 @@ fn glued_to_option(name: &str, args: &[FactsWord]) -> bool {
 
 /// r7: a word built at run time in `wait`, `compgen` or zsh's `print`. Their
 /// name-taking option (`-p`, `-V`, `-v`) may stand anywhere before the
-/// operands, so the word may be the option and the name together (`O=-pS; wait
-/// -n ${O}P` sets `SP` with nothing glued in the text). `printf`, `read` and
-/// `set` refuse a run-time word in that place already. For these three the arms
-/// below now only repeat this for a first word.
+/// operands, so the word may be the option and the name together
+/// (`O=-pS; wait -n ${O}P` sets `SP` with nothing glued in the text;
+/// measured by Reviewer, round 3). `printf`, `read` and `set` refuse a run-time
+/// word in that place already. For these three the arms below now only
+/// repeat this for a first word.
 fn option_at_run_time(name: &str, args: &[FactsWord]) -> bool {
     matches!(name, "wait" | "compgen" | "print") && args.iter().any(|arg| !arg.literal)
 }
@@ -547,8 +609,9 @@ const MODIFIERS: &[&str] = &[
     "time",
 ];
 
-/// A simple command that may set a variable whose name only exists at run time,
-/// or run code the walk never reads, which no check on the text can see.
+/// Reviewer (review #13934 B3, #13944, #13945; review #13942): a simple command
+/// that may set a variable whose name only exists at run time, or run code
+/// the walk never reads, which no check on the text can see.
 fn sets_names_at_run_time(simple: &FactsSimple) -> bool {
     simple
         .program
@@ -703,9 +766,10 @@ fn sets_through_run_time_word(args: &[FactsWord]) -> bool {
         .any(|arg| !arg.literal)
 }
 
-/// r6: bash's `jobs -x COMMAND ARGS` runs the command in this shell (`jobs -x
-/// unset X` unsets `X`; measured in `runs_command_probe.py`). Refused with a
-/// literal `-x`, and with any word built at run time, which may be that option.
+/// r6 (review #14384): bash's `jobs -x COMMAND ARGS` runs the command in
+/// this shell (`jobs -x unset X` unsets `X`; measured in
+/// `runs_command_probe.py`). Refused with a literal `-x`, and with any word
+/// built at run time, which may be that option.
 fn runs_a_handed_command(args: &[FactsWord]) -> bool {
     args.iter()
         .any(|arg| !arg.literal || (arg.value.starts_with('-') && arg.value.contains('x')))
@@ -904,8 +968,8 @@ static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|
     .expect("valid reference pattern")
 });
 
-/// The absolute values the shell surely holds in `view` (the call's text with
-/// quoted heredoc bodies blanked).
+/// review #13927, review #13923, #13934: the absolute values the shell surely
+/// holds in `view` (the call's text with quoted heredoc bodies blanked).
 ///
 /// Only an assignment that runs at the top level and in order counts (as
 /// `written.rs`'s `in_order`): a standalone `NAME=value` or `export
@@ -928,8 +992,8 @@ static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|
 ///   not read (`eval`, `source`, `.`) is refused by the walk
 ///   ([`runs_hidden_setter`]) before this runs.
 fn known_values(view: &str, list: &FactsList) -> Vec<Known> {
-    // Also in the text without quotes and backslashes, so a quoted spelling
-    // (`s''et -f`, `$'(''(S'…`) is still seen.
+    // review #13944: also in the text without quotes and backslashes, so a
+    // quoted spelling (`s''et -f`, `$'(''(S'…`) is still seen.
     let unquoted = without_quoting(view);
     // r7: an escape that spells a name, read on the text as it is and with
     // line continuations deleted (and nothing else deleted: the copy without
@@ -1046,11 +1110,11 @@ fn cannot_fail(simple: &FactsSimple) -> bool {
         })
 }
 
-/// Names the shell sets, uses or protects itself, so an assignment to one may
-/// fail, be changed by the shell (`cd` sets `PWD`, a bare `read` sets `REPLY`)
-/// or not be a path at all. Every name in the sections cited below (zsh 5.9,
-/// bash 5.3.9, read from the local manual pages), and any `BASH_*`, `ZSH_*` or
-/// `zsh_*` name.
+/// review #13934 B2 (review #13937, review #13939): names the shell sets, uses
+/// or protects itself, so an assignment to one may fail, be changed by the
+/// shell (`cd` sets `PWD`, a bare `read` sets `REPLY`) or not be a path at
+/// all. Every name in the sections cited below (zsh 5.9, bash 5.3.9, read
+/// from the local manual pages), and any `BASH_*`, `ZSH_*` or `zsh_*` name.
 const SHELL_NAMES: &[&str] = &[
     // zshparam(1) PARAMETERS SET BY THE SHELL.
     "ARGC",
@@ -1314,8 +1378,8 @@ fn resolve(assigned: &Assigned, to: usize, known: &[Known]) -> Option<Known> {
         }
     };
     let value = value.trim_end_matches('/');
-    // Bash splits and globs an unquoted `$R/x` and zsh does not, so a value is
-    // named whole only when neither can change it.
+    // review #13928: bash splits and globs an unquoted `$R/x` and zsh does not,
+    // so a value is named whole only when neither can change it.
     let plain = !assigned.raw.contains('\\')
         && !value.chars().any(|ch| {
             ch.is_whitespace()
@@ -1344,12 +1408,12 @@ const PLAIN_SET_OPTIONS: &[&str] = &[
     "noclobber",
 ];
 
-/// Whether the call may change how `$R/x` expands: any mention of `IFS` (r6:
-/// bash also takes it from `printf -v IFS`, `read IFS` and `for IFS in …`, with
-/// no `IFS=` in the text; measured in `test_eval_probe6.py`),
-/// `setopt`/`unsetopt`/`emulate`/`shopt` (zsh's `GLOB_SUBST`/`SH_WORD_SPLIT`,
-/// bash's globbing), `set -f`/`+f`, or `set -o`/`+o` of an option other than
-/// [`PLAIN_SET_OPTIONS`].
+/// review #13928, review #13930: whether the call may change how `$R/x`
+/// expands: any mention of `IFS` (r6: bash also takes it from `printf -v
+/// IFS`, `read IFS` and `for IFS in …`, with no `IFS=` in the text; measured
+/// in `test_eval_probe6.py`), `setopt`/`unsetopt`/`emulate`/`shopt`
+/// (zsh's `GLOB_SUBST`/`SH_WORD_SPLIT`, bash's globbing), `set -f`/`+f`, or
+/// `set -o`/`+o` of an option other than [`PLAIN_SET_OPTIONS`].
 fn changes_expansion(text: &str) -> bool {
     static OPTIONS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\bIFS\b|\b(?:setopt|unsetopt|emulate|shopt)\b")
@@ -1367,17 +1431,18 @@ fn changes_expansion(text: &str) -> bool {
         })
 }
 
-/// Whether the call evaluates arithmetic anywhere (also a subscript behind `#`,
-/// `${#a[…]}`/`$#a[…]`). Arithmetic can assign any name, also through a
-/// variable whose value is an assignment (`B=…; (( B ))` evaluates `B`'s
-/// value), so with it no value is known: `((`/`$((`, `$[`, `[[ … -eq … ]]`, a
-/// subscript, a substring offset, zsh's `${(…)…}` flags, an integer or float
-/// attribute given by option, and bash 5.3's `${ …; }`, which runs in the
-/// current shell. zsh 5.9 also evaluates the numeric arguments of
-/// `printf`/`print -f` as arithmetic, and `printf`'s `%n` creates the parameter
-/// it names (`zshbuiltins(1)`). The builtins that read an operand as arithmetic
-/// (`let`, `shift B`, …) are [`runs_hidden_setter`]'s since r6: a pattern on
-/// the text only saw them at the start of a command.
+/// review #13934 B3, Reviewer: whether the call evaluates arithmetic anywhere
+/// (review #13953 A5: also a subscript behind `#`, `${#a[…]}`/`$#a[…]`).
+/// Arithmetic can assign any name, also through a variable whose value is
+/// an assignment (`B=…; (( B ))` evaluates `B`'s value), so with it no value
+/// is known: `((`/`$((`, `$[`, `[[ … -eq … ]]`, a subscript, a substring
+/// offset, zsh's `${(…)…}` flags, an integer or float attribute given by
+/// option, and bash 5.3's `${ …; }`, which runs in the current shell. zsh
+/// 5.9 also evaluates the numeric arguments of `printf`/`print -f` as
+/// arithmetic, and `printf`'s `%n` creates the parameter it names
+/// (`zshbuiltins(1)`). The builtins that read an operand as arithmetic
+/// (`let`, `shift B`, …) are [`runs_hidden_setter`]'s since r6: a pattern
+/// on the text only saw them at the start of a command.
 fn evaluates_arithmetic(text: &str) -> bool {
     static ARITHMETIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -1389,15 +1454,17 @@ fn evaluates_arithmetic(text: &str) -> bool {
         ))
         .expect("valid arithmetic pattern")
     });
-    // Other paths that evaluate a subscript (or a prompt string) from a value:
-    // bash's `${!Z}` (`Z='a[SP=1]'`), and bash's `${Z@P}` and the other `@`
-    // operators (zsh's `e`/`+` glob qualifiers are [`runs_glob_code`]'s; a
-    // test's `-v` is [`runs_hidden_setter`]'s since r6, on the parsed command
-    // and in every spelling). A4: zsh's `$~Z`/`${~Z}`, which runs a qualifier
-    // held in the value., A6: any `PS4`, which bash expands (arithmetic
-    // included) in this shell before each traced command., A7: a word that
-    // starts with `NAME[` (`unset 'a[$Z]'`, `read 'a[$Z]'`): both shells
-    // evaluate an indexed subscript arithmetically wherever a name is taken.
+    // review #13944 A1: other paths that evaluate a subscript (or a prompt
+    // string) from a value: bash's `${!Z}` (`Z='a[SP=1]'`), and bash's
+    // `${Z@P}` and the other `@` operators (zsh's `e`/`+` glob qualifiers
+    // are [`runs_glob_code`]'s; a test's `-v` is [`runs_hidden_setter`]'s
+    // since r6, on the parsed command and in every spelling). review #13953
+    // A4: zsh's `$~Z`/`${~Z}`, which runs a qualifier held in the value.
+    // review #13952, review #13954 A6: any `PS4`, which bash expands
+    // (arithmetic included) in this shell before each traced command.
+    // review #13956, review #13965 A7: a word that starts with `NAME[`
+    // (`unset 'a[$Z]'`, `read 'a[$Z]'`): both shells evaluate an indexed
+    // subscript arithmetically wherever a name is taken.
     static INDIRECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"\$\{!",
@@ -1411,14 +1478,15 @@ fn evaluates_arithmetic(text: &str) -> bool {
     ARITHMETIC.is_match(text) || INDIRECT.is_match(text)
 }
 
-/// Whether `name` is assigned exactly once in `text` and appears nowhere else
-/// but as a plain `$name` or `${name}` use. Any other occurrence may set or
-/// protect it: `for`/`select`/`foreach name`, `read`/`vared`/`getopts … name`,
-/// `unset`, `readonly`/`integer`/`typeset -n x=name`, `(( name = 1 ))`,
-/// `{name}>file`, `coproc name`, `wait -p name`, `print -v name`,
-/// `${name:=…}`/`${name::=…}`, `$$name`, `\$name`. A name may also be spelled
-/// with quotes inside it (`read "S""P"`), so the text without quotes and
-/// backslashes is checked as well.
+/// Reviewer, review #13934 B3, review #13936, review #13937, review #13939: whether
+/// `name` is assigned exactly once in `text` and appears nowhere else but
+/// as a plain `$name` or `${name}` use. Any other occurrence may set or
+/// protect it: `for`/`select`/`foreach name`, `read`/`vared`/`getopts …
+/// name`, `unset`, `readonly`/`integer`/`typeset -n x=name`, `(( name = 1
+/// ))`, `{name}>file`, `coproc name`, `wait -p name`, `print -v name`,
+/// `${name:=…}`/`${name::=…}`, `$$name`, `\$name`. A name may also be
+/// spelled with quotes inside it (`read "S""P"`), so the text without
+/// quotes and backslashes is checked as well.
 fn assigned_once_and_untouched(text: &str, name: &str) -> bool {
     let unquoted = without_quoting(text);
     [text, unquoted.as_str()]
@@ -1426,13 +1494,50 @@ fn assigned_once_and_untouched(text: &str, name: &str) -> bool {
         .all(|view| assigned_once_and_only_used(view, name))
 }
 
+fn is_regex_word_char(ch: char) -> bool {
+    static UNICODE_WORD_CHAR_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\w$").expect("static regex"));
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    } else {
+        let mut buf = [0u8; 4];
+        UNICODE_WORD_CHAR_RE.is_match(ch.encode_utf8(&mut buf))
+    }
+}
+
+/// One view's occurrences of `name` as a whole word: the assignment itself
+/// must be the only one. This is `\bNAME\b` without compiling a regex per
+/// assignment name; the word test matches the `regex` crate's Unicode `\w`
+/// (`PERL_WORD`) exactly, and a boundary holds where exactly one side is a
+/// word character.
 fn assigned_once_and_only_used(text: &str, name: &str) -> bool {
-    let escaped = regex::escape(name);
-    let word = regex::Regex::new(&format!(r"\b{escaped}\b")).expect("valid name pattern");
+    if name.is_empty() {
+        return false;
+    }
+    let start_is_word = name.chars().next().is_some_and(is_regex_word_char);
+    let end_is_word = name.chars().next_back().is_some_and(is_regex_word_char);
+    let step_char_len = name.chars().next().map_or(1, char::len_utf8);
     let mut other = 0;
-    for found in word.find_iter(text) {
-        let before = &text[..found.start()];
-        let after = &text[found.end()..];
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let start = from + found;
+        let end = start + name.len();
+        let before_is_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_regex_word_char);
+        let after_is_word = text[end..].chars().next().is_some_and(is_regex_word_char);
+        // `\b` at each end: the two sides must disagree about being a word
+        // character. On a failed boundary, advance by a single character so
+        // overlapping matches (e.g. `"a=a"` in `"aa=a=a"`) are not skipped.
+        if before_is_word == start_is_word || end_is_word == after_is_word {
+            from = start + step_char_len;
+            continue;
+        }
+        // Non-overlapping once a `\b...\b` match succeeds, like `Regex::find_iter`.
+        from = end;
+        let before = &text[..start];
+        let after = &text[end..];
         if before.ends_with("$$") || before.ends_with("\\$") {
             return false;
         }
@@ -1463,11 +1568,11 @@ pub(super) fn names(text: &str, path: &str) -> bool {
         })
 }
 
-/// Whether a folder above `path` is a shared temporary folder. Each folder is
-/// looked up without following it; a missing one is not shared. Unlike
-/// [`grant`], this holds for any user, root included. In a unit test it follows
-/// [`grant`]'s switch (the fixtures sit in `/var/tmp`), unless the test names
-/// the shared folders with [`shared_temp_for_test`].
+/// Round 3, A: whether a folder above `path` is a shared temporary folder.
+/// Each folder is looked up without following it; a missing one is not
+/// shared. Unlike [`grant`], this holds for any user, root included. In a
+/// unit test it follows [`grant`]'s switch (the fixtures sit in `/var/tmp`),
+/// unless the test names the shared folders with [`shared_temp_for_test`].
 pub(super) fn in_shared_temp(path: &Path) -> bool {
     #[cfg(test)]
     if let Some(roots) = SHARED_TEMP_FOR_TEST.with(|roots| roots.borrow().clone()) {
@@ -1478,7 +1583,8 @@ pub(super) fn in_shared_temp(path: &Path) -> bool {
         return false;
     }
     path.ancestors().skip(1).any(|folder| {
-        std::fs::symlink_metadata(folder).is_ok_and(|metadata| shared_temp_folder(&metadata))
+        super::pinned_fs::dir_metadata_pinned(folder)
+            .is_some_and(|metadata| shared_temp_folder(&metadata))
     })
 }
 
@@ -1541,12 +1647,12 @@ mod tests {
             Grant::Refuse
         );
         assert_eq!(grant_for(&canonical, None, euid), Grant::NotTemp);
-        // Never for a reader running as root.
+        // review #12868 (1): never for a reader running as root.
         assert_eq!(grant_for(&canonical, Some(&canonical), 0), Grant::NotTemp);
     }
 
-    /// A path counts as named only whole, literally or through a literal
-    /// absolute assignment in the same call.
+    /// review #12868 (2): a path counts as named only whole, literally or
+    /// through a literal absolute assignment in the same call.
     #[test]
     fn a_path_is_named_only_whole_and_through_literal_assignments() {
         let text = named_text(&serde_json::json!({
@@ -1574,11 +1680,12 @@ mod tests {
         named_text(&serde_json::json!({ "command": command }))
     }
 
-    /// A value built from an earlier literal one (`SP=/abs; R=$SP/r9`) names
+    /// review #13927 (live Ask `c9e7083b`), review #13934, review #13936: a
+    /// value built from an earlier literal one (`SP=/abs; R=$SP/r9`) names
     /// its paths too: in a loop body after the assignments, through `export`,
-    /// inside an `&&` chain after a command that may fail, past `exec 3>…`, as
-    /// a program path, and around a quoted heredoc whose body the shell never
-    /// reads.
+    /// inside an `&&` chain after a command that may fail, past `exec 3>…`,
+    /// as a program path, and around a quoted heredoc whose body the shell
+    /// never reads.
     #[test]
     fn a_chained_literal_assignment_names_its_paths() {
         let mut wrong = Vec::new();
@@ -1621,7 +1728,7 @@ mod tests {
                 "SP=/tmp/mw-sp; D=/tmp; declare E=\"${D}/y\"; cat $SP/a.txt",
                 &["/tmp/mw-sp/a.txt"][..],
             ),
-            // The use is inside the chain, so the value holds.
+            // B1's control: the use is inside the chain, so the value holds.
             (
                 "cd /home/u/p && SP=/tmp/mw-sp && python3 $SP/x.py",
                 &["/tmp/mw-sp/x.py"][..],
@@ -1636,15 +1743,15 @@ mod tests {
                 "set -euo pipefail; SP=/tmp/mw-sp; R=$SP/r9; cat $R/x",
                 &["/tmp/mw-sp/r9/x"][..],
             ),
-            // Tracing without PS4 keeps reads.
+            // review #13954 A6's control: tracing without PS4 keeps reads.
             (
                 "set -euxo pipefail; SP=/tmp/mw-sp; cat $SP/x",
                 &["/tmp/mw-sp/x"][..],
             ),
-            // An array assignment with no subscript.
+            // review #13956's control: an array assignment with no subscript.
             ("a=(1 2); SP=/tmp/mw-sp; cat $SP/x", &["/tmp/mw-sp/x"][..]),
-            // A `(…e=` inside a wholly quoted word is text, not a glob
-            // qualifier (20 of 59 past Asks were refused only by it).
+            // review #14078: a `(…e=` inside a wholly quoted word is text, not
+            // a glob qualifier (20 of 59 past Asks were refused only by it).
             (
                 "SP=/tmp/mw-sp; R=$SP/r9; python3 -c \"print(dict(name=1))\"; cat $R/x",
                 &["/tmp/mw-sp/r9/x"][..],
@@ -1704,7 +1811,7 @@ mod tests {
                 "SP=/tmp/mw-sp; set -- $SP/x; cat $SP/x",
                 &["/tmp/mw-sp/x"][..],
             ),
-            // A numbered descriptor sets no name.
+            // review #13936's control: a numbered descriptor sets no name.
             (
                 "SP=/tmp/mw-sp; exec 3>/dev/null; cat $SP/x",
                 &["/tmp/mw-sp/x"][..],
@@ -1717,7 +1824,7 @@ mod tests {
                 "SP=/tmp/mw-sp; R=$SP/r9\npython3 - <<'PY'\nR = ((1, 2))\neval('1')\nPY\ncat $R/x",
                 &["/tmp/mw-sp/r9/x"][..],
             ),
-            // Every quoted delimiter spelling is a quoted body.
+            // review #13942: every quoted delimiter spelling is a quoted body.
             (
                 "SP=/tmp/mw-sp\ncat <<\\EOF\n(( B ))\nEOF\ncat $SP/x",
                 &["/tmp/mw-sp/x"][..],
@@ -1803,9 +1910,9 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A word is exempt from the glob-qualifier check only when it is one
-    /// quoted span from end to end. The word's bounds and its command
-    /// substitutions come from the parser.
+    /// review #14078 condition 1: a word is exempt from the glob-qualifier
+    /// check only when it is one quoted span from end to end. The word's
+    /// bounds and its command substitutions come from the parser.
     #[test]
     fn a_word_is_quoted_only_as_one_whole_span() {
         let mut wrong = Vec::new();
@@ -1841,9 +1948,11 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A value is used only where the shell surely holds it and expands it the
-    /// same way in bash and zsh. Each of these leaves the value unknown at the
-    /// use, so the call's text is not expanded at all.
+    /// review #13927, review #13923, #13930, #13934, #13939, review #13928,
+    /// #13937, review #13936: a value is used only where the shell surely
+    /// holds it and expands it the same way in bash and zsh. Each of these
+    /// leaves the value unknown at the use, so the call's text is not
+    /// expanded at all.
     #[test]
     fn a_variable_the_shell_may_not_hold_names_nothing() {
         let mut wrong = Vec::new();
@@ -1876,12 +1985,12 @@ mod tests {
             "R=/tmp/mw-a | true; cat $R/x",
             "R=/tmp/mw-a & cat $R/x",
             "R=/tmp/mw-a || true; cat $R/x",
-            // After `&&` with a left side that may fail, the inherited value
-            // stands past the chain (also for a value built from it).
+            // B1: after `&&` with a left side that may fail, the inherited
+            // value stands past the chain (also for a value built from it).
             "true && R=/tmp/mw-a; cat $R/x",
             "true && SP=/tmp/mw-a; R=$SP/r; cat $R/x",
             "X=$(false) && R=/tmp/mw-a; cat $R/x",
-            // Names the shell sets, uses or protects itself.
+            // B2: names the shell sets, uses or protects itself.
             "PWD=/tmp/mw-a; cd /home/u/p; cat $PWD/x",
             "REPLY=/tmp/mw-a; read -r; cat $REPLY/x",
             "UID=/tmp/mw-a; cat $UID/x",
@@ -1889,8 +1998,8 @@ mod tests {
             "modules=/tmp/mw-a; cat $modules/x",
             "BASH_MW=/tmp/mw-a; cat $BASH_MW/x",
             "zsh_mw=/tmp/mw-a; cat $zsh_mw/x",
-            // Arithmetic, which can assign any name, also through a value (`B`
-            // holds `SP=1`).
+            // B3: arithmetic, which can assign any name, also through a
+            // value (`B` holds `SP=1`).
             "SP=/tmp/mw-a; (( SP = 1 )); cat $SP/x",
             "SP=/tmp/mw-a; echo $(( SP = 1 )); cat $SP/x",
             "SP=/tmp/mw-a; X=S; Y=P=1; B=$X$Y; (( B )); cat $SP/x",
@@ -1966,7 +2075,7 @@ mod tests {
             "SP=/tmp/mw-a; N=S; set -A ${N}P /etc; cat $SP/x",
             "SP=/tmp/mw-a; N=S; O=-A; set $O ${N}P /etc; cat $SP/x",
             "SP=/tmp/mw-a; N=S; unset ${N}P; cat $SP/x",
-            // the option itself built at run time:
+            // the option itself built at run time (review #14384):
             "SP=/tmp/mw-a; O=-m; unset $O 'S*'; cat $SP/x",
             "SP=/tmp/mw-a; O=-m; typeset $O 'S*'; cat $SP/x",
             // r6: bash's `jobs -x` runs the command it is handed, here.
@@ -1978,7 +2087,7 @@ mod tests {
             // r6: builtins the census found with no decision.
             "SP=/tmp/mw-a; r; cat $SP/x",
             "SP=/tmp/mw-a; compset -P x; cat $SP/x",
-            // A name set, protected or bound by a builtin or syntax.
+            // B3: a name set, protected or bound by a builtin or syntax.
             "R=/tmp/mw-a; read R; cat $R/x",
             "R=/tmp/mw-a; unset R; cat $R/x",
             "R=/tmp/mw-a; printf -v R %s y; cat $R/x",
@@ -2010,8 +2119,8 @@ mod tests {
             "SP=/tmp/mw-a; N=S; typeset -n X=${N}P; X=/etc; cat $SP/x",
             "SP=/tmp/mw-a; N=S; export \"${N}P=/etc\"; cat $SP/x",
             "SP=/tmp/mw-a; N=S; printf -v \"${N}P\" /etc; cat $SP/x",
-            // A setter behind an alias, a precommand modifier, a string run
-            // later, a callback, or a loaded builtin.
+            // review #13942: a setter behind an alias, a precommand modifier,
+            // a string run later, a callback, or a loaded builtin.
             "SP=/tmp/mw-a; N=S\nalias rd=read\nrd ${N}P </dev/null\ncat $SP/x",
             "SP=/tmp/mw-a; N=S; builtin read ${N}P; cat $SP/x",
             "SP=/tmp/mw-a; N=S; command read ${N}P; cat $SP/x",
@@ -2019,8 +2128,8 @@ mod tests {
             "SP=/tmp/mw-a; N=S; sched +0 'read ${N}P'; cat $SP/x",
             "SP=/tmp/mw-a; N=S; mapfile -C 'read ${N}P' -c 1 a </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; enable -f ./mw.so mw; cat $SP/x",
-            // A subscript evaluated from a value, a prompt expansion, a
-            // code-running zsh glob qualifier.
+            // review #13944 A1: a subscript evaluated from a value, a prompt
+            // expansion, a code-running zsh glob qualifier.
             "SP=/tmp/mw-a; X='a[S'; Y='P=1]'; Z=$X$Y; : ${!Z}; cat $SP/x",
             "SP=/tmp/mw-a; X='a[S'; Y='P=1]'; Z=$X$Y; [[ -v $Z ]]; cat $SP/x",
             "SP=/tmp/mw-a; Z=x; : ${Z@P}; cat $SP/x",
@@ -2063,8 +2172,8 @@ mod tests {
             "SP=/tmp/mw-a; X=S; Y=P=1; B=$X$Y; [[ -n x && -t B ]]; cat $SP/x",
             "SP=/tmp/mw-a; [[ -n x && -d /tmp ]]; cat $SP/x",
             "SP=/tmp/mw-a; N=S; print -l *(e:'read ${N}P':); cat $SP/x",
-            // Precommand modifiers are looked through, also to a literal code
-            // string; quoting a command word hides nothing.
+            // review #13945: precommand modifiers are looked through, also to
+            // a literal code string; quoting a command word hides nothing.
             "SP=/tmp/mw-a; N=S; command eval 'read ${N}P'; cat $SP/x",
             "SP=/tmp/mw-a; N=S; builtin trap 'read ${N}P' DEBUG; cat $SP/x",
             "SP=/tmp/mw-a; N=S; time read ${N}P; cat $SP/x",
@@ -2072,49 +2181,51 @@ mod tests {
             "SP=/tmp/mw-a; N=S; $'eval' 'read ${N}P'; cat $SP/x",
             "s''et -f; SP=/tmp/mw-a; cat $SP/x",
             "SP=/tmp/mw-a; N=S; zstyle -e ':mw' s 'read ${N}P'; zstyle -s ':mw' s x; cat $SP/x",
-            // Unquoted heredoc bodies are checked, two heredocs on a line keep
-            // their own quoting, and a body ends at its terminator line.
+            // review #13944 L1-L3: unquoted heredoc bodies are checked, two
+            // heredocs on a line keep their own quoting, and a body ends at
+            // its terminator line.
             "SP=/tmp/mw-a; cat <<EOF\n$(( SP = 1 ))\nEOF\ncat $SP/x",
             "SP=/tmp/mw-a; cat << EOF\n$(( SP = 1 ))\nEOF\ncat $SP/x",
             "SP=/tmp/mw-a; cat <<-EOF\n$(( SP = 1 ))\n\tEOF\ncat $SP/x",
             "SP=/tmp/mw-a; cat <<'A' <<B\nx\nA\n$(( SP = 1 ))\nB\ncat $SP/x",
             "SP=/tmp/mw-a; cat <<'EOF'\nx\nEOF\nSP=/tmp/mw-o; cat $SP/x",
             "SP=/tmp/mw-a; cat <<-'EOF'\nx\n\tEOF\nSP=/tmp/mw-o; cat $SP/x",
-            // A quoted body fed to this shell, a phantom assignment inside a
-            // body, and `<<-` stripping tabs only.
+            // review #13943: a quoted body fed to this shell, a phantom
+            // assignment inside a body, and `<<-` stripping tabs only.
             "SP=/tmp/mw-a; . /dev/stdin <<'EOF'\nSP=/etc\nEOF\ncat $SP/x",
             "SP=/tmp/mw-a; source /dev/stdin <<'EOF'\nSP=/etc\nEOF\ncat $SP/x",
             "SP=/tmp/mw-a; eval \"$(cat <<'EOF'\nSP=/etc\nEOF\n)\"; cat $SP/x",
             "cat <<'EOF'\nSP=/tmp/mw-a\nEOF\ncat $SP/x",
             "cat <<-'EOF'\n  EOF\nSP=/tmp/mw-a\nEOF\ncat $SP/x",
-            // A condition list is walked too.
+            // review #13953: a condition list is walked too.
             "SP=/tmp/mw-a; N=S; if eval 'read ${N}P'; then :; fi; cat $SP/x",
-            // Zsh's `${~Z}`/`$~Z` runs a qualifier held in the value (here
-            // `*(e:SP=1:)`, never written whole).
+            // review #13953 A4: zsh's `${~Z}`/`$~Z` runs a qualifier held in
+            // the value (here `*(e:SP=1:)`, never written whole).
             "SP=/tmp/mw-a; X='*('; Y='e:S'; V='P=1'; W=':)'; Z=$X$Y$V$W; : ${~Z}; cat $SP/x",
             "SP=/tmp/mw-a; X='*('; Y='e:S'; V='P=1'; W=':)'; Z=$X$Y$V$W; : $~Z; cat $SP/x",
-            // A subscript behind `#`.
+            // review #13953 A5: a subscript behind `#`.
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; a=(1); : ${#a[$Z]}; cat $SP/x",
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; a=(1); : $#a[$Z]; cat $SP/x",
-            // Bash expands PS4 before each traced command, in this shell.
+            // review #13952, review #13954 A6: bash expands PS4 before each
+            // traced command, in this shell.
             "SP=/tmp/mw-a; A=\"\\$(\"; B=\"(S\"; C=\"P=1))\"; PS4=$A$B$C; set -x; :; set +x; cat $SP/x",
-            // A subscript in an assignment or a name operand.
+            // review #13956 A7: a subscript in an assignment or a name operand.
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; a[$Z]=1; cat $SP/x",
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; declare a[$Z]=1; cat $SP/x",
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; unset 'a[$Z]'; cat $SP/x",
             "SP=/tmp/mw-a; X=S; Y='P=1'; Z=$X$Y; read 'a[$Z]' </dev/null; cat $SP/x",
-            // An unquoted glob qualifier still refuses everything, in each
-            // place zsh generates file names. Where the parser reads the form
-            // as words, `runs_glob_code` refuses it; where it cannot, the gap
-            // does. A parser that learns such a form must keep these rows not
-            // named.
+            // review #14078: an unquoted glob qualifier still refuses
+            // everything, in each place zsh generates file names. Where the
+            // parser reads the form as words, `runs_glob_code` refuses it;
+            // where it cannot, the gap does. A parser that learns such a
+            // form must keep these rows not named.
             "SP=/tmp/mw-a; N=S; print -l *(#qe:'read ${N}P':); cat $SP/x",
             "SP=/tmp/mw-a; N=S; print -l *(.e:'read ${N}P':); cat $SP/x",
             "SP=/tmp/mw-a; N=S; for f in *(e:'read ${N}P':); do :; done; cat $SP/x",
             "SP=/tmp/mw-a; N=S; a=(*(e:'read ${N}P':)); cat $SP/x",
             // The `e` split off by quotes after an unquoted `(`. r7 refuses
             // `print` with any word not literal, so the `echo` row is the one
-            // only the copy without quoting catches (r7 gate Q5).
+            // only the copy without quoting catches (Reviewer, r7 gate Q5).
             "SP=/tmp/mw-a; N=S; print -l *(\"e\":'read ${N}P':); cat $SP/x",
             "SP=/tmp/mw-a; N=S; echo *(\"e\":'read ${N}P':); cat $SP/x",
             // An escaped quote opens no quote, so the qualifier is bare; and
@@ -2125,10 +2236,10 @@ mod tests {
             // A word that only begins and ends with a quote is not quoted
             // throughout; an escaped `\(` still counts (that costs reads only).
             "SP=/tmp/mw-a; echo \"a\"\\(e:x:\\)\"b\"; cat $SP/x",
-            // A bare qualifier between two quoted words, at top level and
-            // inside a body. If a word's bounds were ever off, the text from
-            // one closing quote to the next opening quote would look like a
-            // quoted span and be blanked with the qualifier.
+            // review #14143: a bare qualifier between two quoted words, at top
+            // level and inside a body. If a word's bounds were ever off, the
+            // text from one closing quote to the next opening quote would
+            // look like a quoted span and be blanked with the qualifier.
             "SP=/tmp/mw-a; N=S; echo 'a' *(e:'read ${N}P':) 'b'; cat $SP/x",
             "SP=/tmp/mw-a; N=S; if true; then echo 'a' *(e:'read ${N}P':) 'b'; fi; cat $SP/x",
             // The quoted value of the shown row, globbed through `$~`.
@@ -2152,8 +2263,8 @@ mod tests {
             "SP=/tmp/mw-a; unset $'\\x53P'; cat $SP/x",
             "SP=/tmp/mw-a; read $'a\\x5bB]' </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; read $'\\x49FS' </dev/null; cat $SP/x",
-            // the same behind a line continuation, found on the text with
-            // continuations deleted:
+            // the same behind a line continuation (review #14767), found on
+            // the text with continuations deleted:
             "SP=/tmp/mw-a; read $\\\n'\\x53P' </dev/null; cat $SP/x",
             // and one that only the text as it is shows: an escaped backslash
             // and a line break in front (it sets nothing in either shell).
@@ -2214,13 +2325,13 @@ mod tests {
             "SP=/tmp/mw-a; set -ASP /tmp/mw-b; cat $SP/x",
             "SP=/tmp/mw-a; true & wait -pSP -n; cat $SP/x",
             "SP=/tmp/mw-a; N=S; set -Afunctions f 'read ${N}P'; f </dev/null; cat $SP/x",
-            // after another option's own argument,
+            // after another option's own argument (review #14767),
             "SP=/tmp/mw-a; printf -v X -vSP /tmp/mw-b; cat $SP/x",
             "SP=/tmp/mw-a; read -u 0 -aSP </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; read -t 1 -aSP </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; read -d x -aSP </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; compgen -A function -VSP; cat $SP/x",
-            // after a `--` that is such an argument,
+            // after a `--` that is such an argument (review #14798),
             "SP=/tmp/mw-a; read -d -- -aSP </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; read -p -- -aSP </dev/null; cat $SP/x",
             "SP=/tmp/mw-a; compgen -P -- -VSP; cat $SP/x",
@@ -2313,11 +2424,12 @@ mod tests {
             "SP=/tmp/mw-a; N=S; X=\"${N}P=7\"; declare -a {x=y\"}\",ARR=\\(\\[X\\]=x\\)}; cat $SP/x",
             "SP=/tmp/mw-a; export S{x\"}\",P}=/tmp/mw-b; cat $SP/x",
             "SP=/tmp/mw-a; unset {x\"}\",S}P; cat $SP/x",
-            // Pins: refused before r7 too. `print -f` and `set -o` by their
-            // rules on the text; `PS4` by its mention; a function nothing calls
-            // because its body is read where it is defined; `{SP}<` and
-            // `${O}SP` because the name stands in the text outside a plain use;
-            // `wait $!` because its first word is built at run time.
+            // Pins: refused before r7 too (review #14767, #14798). `print -f`
+            // and `set -o` by their rules on the text; `PS4` by its mention;
+            // a function nothing calls because its body is read where it is
+            // defined; `{SP}<` and `${O}SP` because the name stands in the
+            // text outside a plain use; `wait $!` because its first word is
+            // built at run time.
             "SP=/tmp/mw-a; print -f %s -vSP /tmp/mw-b; cat $SP/x",
             "SP=/tmp/mw-a; print -f -- -vSP /tmp/mw-b; cat $SP/x",
             "SP=/tmp/mw-a; set -o noglob -ASP /tmp/mw-b; cat $SP/x",
@@ -2329,8 +2441,8 @@ mod tests {
             "SP=/tmp/mw-a; O=-V; compgen -A function ${O}SP; cat $SP/x",
             "SP=/tmp/mw-a; wait $!; cat $SP/x",
             "SP=/tmp/mw-a; wait $pid; cat $SP/x",
-            // Two more pins: a value run as arithmetic. r6's patterns on the
-            // text refuse both, and neither had a row.
+            // Two more pins (review #14867): a value run as arithmetic. r6's
+            // patterns on the text refuse both, and neither had a row.
             "SP=/tmp/mw-a; N=S; X=\"${N}P=7\"; : $[X]; cat $SP/x",
             "SP=/tmp/mw-a; N=S; X=\"${N}P=7\"; printf -v 'A[X]' x; cat $SP/x",
         ] {
@@ -2633,5 +2745,140 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `assigned_once_and_only_used` used to compile `\bNAME\b` with
+    /// `Regex::new` for every assignment name it met on the judge-files path.
+    /// It is now a scan over `find` plus the regex crate's Unicode `\w`
+    /// boundary rule. This pins the two to the same verdict over the character
+    /// classes `\b` actually distinguishes (ASCII, non-ASCII letters, digits,
+    /// underscore, non-word punctuation) and the three `$`/`${`/`$$` special
+    /// cases beside a match.
+    #[test]
+    fn seeded_property_assigned_once_matcher_matches_word_boundary_regex() {
+        // The reference the scan replaced, verbatim: `\bNAME\b` via the engine.
+        let reference = |text: &str, name: &str| -> bool {
+            let Ok(word) = regex::Regex::new(&format!(r"\b{}\b", regex::escape(name))) else {
+                return false;
+            };
+            let mut other = 0;
+            for found in word.find_iter(text) {
+                let before = &text[..found.start()];
+                let after = &text[found.end()..];
+                if before.ends_with("$$") || before.ends_with("\\$") {
+                    return false;
+                }
+                if before.ends_with('$') {
+                    continue;
+                }
+                if before.ends_with("${") {
+                    if after.starts_with('}') {
+                        continue;
+                    }
+                    return false;
+                }
+                other += 1;
+            }
+            other == 1
+        };
+
+        // Explicit corner cases first: a name matches inside a word (no
+        // boundary); a `$`-led name ignores `$NAME`/`${NAME}` references, but
+        // one `$$` spelling refuses the view; a non-word edge takes the
+        // boundary on that side even glued to letters.
+        let cases = [
+            ("SP=7", "SP"),
+            ("SP=7 SP", "SP"),
+            ("SP=7 SP; echo $SP", "SP"),
+            ("SP=7; echo ${SP}", "SP"),
+            ("SP=7; echo $SPX", "SP"),
+            ("SP=7; echo XSP", "SP"),
+            ("SP=7; echo SPSP", "SP"),
+            ("$x=7", "$x"),
+            ("$x=7; echo $x", "$x"),
+            ("$x=7; echo ${x}", "$x"),
+            ("_=7; echo $_", "_"),
+            ("é=7; echo é", "é"),
+            ("é=7; echo xé", "é"),
+            ("中=7; echo 中", "中"),
+            ("SP", "SP"),
+        ];
+        for (text, name) in cases {
+            assert_eq!(
+                assigned_once_and_only_used(text, name),
+                reference(text, name),
+                "corner mismatch text={text:?} name={name:?}"
+            );
+        }
+
+        // Deterministic SplitMix64, seed printed on failure.
+        const SEED: u64 = 0x4153_5349_474E_4544;
+        let rounds: usize = std::env::var("MW_PROP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        let mut state = SEED;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        const TOKENS: &[&str] = &[
+            "SP", "x", "A", "_", "1", "=", ";", " ", "$", "${", "}", "$$", "\\", "é", "中", "🔒",
+            "²", "½", "\u{0301}", "\u{200D}", "＿", "‿", "\n",
+        ];
+        for (text, name) in [
+            ("SP=7; echo SP²", "SP"),
+            ("SP=7; echo SP½", "SP"),
+            ("SP=7; echo SP\u{0301}", "SP"),
+            ("SP=7; echo SP\u{200D}", "SP"),
+            ("SP=7; echo SP＿", "SP"),
+            ("SP=7; echo SP‿", "SP"),
+            ("aa=a=a", "a=a"),
+            ("a=a; aa=a=a", "a=a"),
+            ("xx$x$x", "x$x"),
+            ("x$x; xx$x$x", "x$x"),
+        ] {
+            assert_eq!(
+                assigned_once_and_only_used(text, name),
+                reference(text, name),
+                "pinned Unicode/overlap edge case failed: text={text:?} name={name:?}"
+            );
+        }
+        fn gen_tokens(next_u64: &mut impl FnMut() -> u64, max_tokens: usize) -> String {
+            let len = (next_u64() as usize) % (max_tokens + 1);
+            let mut out = String::new();
+            for _ in 0..len {
+                out.push_str(TOKENS[(next_u64() as usize) % TOKENS.len()]);
+            }
+            out
+        }
+        for case in 0..rounds {
+            let text = gen_tokens(&mut next_u64, 10);
+            // Half the names are a slice of the text, so matches really occur;
+            // a slice cut at a char boundary can also land mid-word, which is
+            // exactly where `\b` and a naive `is_alphanumeric` part.
+            let name = if (next_u64() & 1) == 0 && !text.is_empty() {
+                let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                bounds.push(text.len());
+                let a = bounds[(next_u64() as usize) % bounds.len()];
+                let b = bounds[(next_u64() as usize) % bounds.len()];
+                text[a.min(b)..a.max(b)].to_string()
+            } else {
+                gen_tokens(&mut next_u64, 3)
+            };
+            // An empty name would build `\b\b` in the reference, a different
+            // predicate; the scan answers false for it, so skip it here.
+            if name.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                assigned_once_and_only_used(&text, &name),
+                reference(&text, &name),
+                "seed={SEED:#x} case={case} text={text:?} name={name:?}"
+            );
+        }
     }
 }

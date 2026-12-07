@@ -172,13 +172,14 @@ impl PreparedProviderCredentials {
         Ok(resolved)
     }
 
-    /// Resolve catalog references and manual local Judge slots from this
-    /// admitted credential generation without rereading credential sources.
+    /// Resolve a complete local Judge chain from this admitted generation.
+    /// Signed-only slots remain unavailable without verified license authority.
     pub fn resolve_judge_chain(
         &self,
         config: &ModelWardenConfig,
     ) -> Vec<Result<ProviderConfig, String>> {
         config.resolve_judge_chain_with_all_resolvers(
+            |_| Err("Licensed judge provider unavailable: verified license policy required".into()),
             |reference| self.resolve_provider(config, &ProviderConfig::reference(reference, 0)),
             |provider| self.resolve_manual_judge(config, provider),
         )
@@ -223,6 +224,7 @@ impl PreparedProviderCredentials {
             format: transport.format.clone(),
             auth: account.auth.clone(),
             auth_style: Some(transport.auth_style.clone()),
+            post_quantum_key_exchange: transport.post_quantum_key_exchange,
             ..ProviderConfig::default()
         };
         if transport.auth_style == ProviderAuthStyle::None {

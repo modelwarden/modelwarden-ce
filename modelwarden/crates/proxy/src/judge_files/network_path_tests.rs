@@ -1,5 +1,5 @@
-//! The `network_path` refusal through the judge file guard (Verifier/Judge
-//! ). The guard reads paths the Windows way here on every host
+//! The `network_path` refusal through the judge file guard (Reviewer/Judge
+//! #3830). The guard reads paths the Windows way here on every host
 //! (`with_windows_paths`); the W3 lanes run the same tests natively.
 
 use super::*;
@@ -63,7 +63,7 @@ impl WrapperClient for CountingWrapper {
 fn config() -> ModelWardenConfig {
     let mut config = ModelWardenConfig::default_valid();
     config.judge.share_file_contents = true;
-    config.judge.blocked_prefixes.clear();
+    config.judge.read_lists.host_mut().blocked_prefixes.clear();
     config
 }
 
@@ -150,6 +150,7 @@ async fn a_command_that_runs_a_share_script_gets_no_grant_and_no_read() {
         // On Linux every spelling reaches the executed-file collection and is
         // counted there; on Windows the literal scope and `Path::is_absolute`
         // may already drop it, and nothing is opened either way.
+        #[cfg(not(windows))]
         assert_eq!(network_refusals(&guard), 1, "{command}");
         let error = guard
             .read_file("//host.example.test/x/y.sh")
@@ -204,6 +205,7 @@ async fn a_file_on_the_roots_own_share_is_not_refused_as_a_network_path() {
     assert_eq!(network_refusals(&guard), 3);
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn off_windows_a_two_separator_path_is_not_a_network_path() {
     let root = mw_core::sensitive_file::private_test_tempdir().unwrap();

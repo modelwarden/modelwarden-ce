@@ -20,7 +20,7 @@
 //! - reflection (`getattr(os, "system")`, `__import__("os")`) is left to the
 //!   analyser's existing dynamic-code reason
 //!   (`python_hazards::reason::DYNAMIC_CODE`). `import os as o; o.system(...)`
-//!   and `from os import system` are covered;
+//!   and `from os import system` are covered (Reviewer review);
 //! - the source is scanned lexically, so a comment that mentions an API name
 //!   counts (judge-tier, never a block);
 //! - the stdin here-doc path keeps its own analysis and never raises this
@@ -55,18 +55,22 @@ pub(super) enum FoundSource {
     },
 }
 
-/// The Python source the call runs, from the first of three shapes that
-/// applies: a stdin here-doc (unchanged behaviour, checked first), then the
-/// `-c` operand of an interpreter execution in the facts, then a direct
-/// interpreter tool's own text.
+/// Every Python source the call runs, collecting:
+/// 1. any stdin here-doc (`StdinHeredoc` or `Incomplete`), and
+/// 2. every Python `-c` / bundled (`-uc`, `-Bc`) / attached (`-c"..."`) inline
+///    invocation across all executions in a compound shell command, or
+/// 3. a direct interpreter tool's own text (`Dialect::InterpreterSource`).
 ///
 /// `-m` and `-` are never source: one names a module, the other reads stdin.
-pub(super) fn python_source(tool_call: &ToolCall, facts: &FactsCache) -> Option<FoundSource> {
-    let (dialect, text) = heuristic_input(tool_call)?;
+pub(super) fn python_sources(tool_call: &ToolCall, facts: &FactsCache) -> Vec<FoundSource> {
+    let Some((dialect, text)) = heuristic_input(tool_call) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     // The here-doc check runs for every wrapper text, as it always has: an
     // interpreter tool's argument can carry one too.
     if let Some(found) = extract_python_stdin_heredoc(&text) {
-        return Some(match found {
+        out.push(match found {
             PythonStdinHeredocSource::Incomplete => FoundSource::Incomplete,
             PythonStdinHeredocSource::Complete(source) => FoundSource::Source {
                 origin: SourceOrigin::StdinHeredoc,
@@ -75,25 +79,33 @@ pub(super) fn python_source(tool_call: &ToolCall, facts: &FactsCache) -> Option<
         });
     }
     match dialect {
-        Dialect::PosixShell => facts
-            .get(Dialect::PosixShell, &text)
-            .executions
-            .iter()
-            .find_map(|execution| {
-                is_python(&execution.program.normalized)
-                    .then(|| inline_source(&execution.argv))
-                    .flatten()
-            })
-            .map(|source| FoundSource::Source {
-                origin: SourceOrigin::InlineOption,
-                text: source.to_string(),
-            }),
-        Dialect::InterpreterSource(_) => Some(FoundSource::Source {
+        Dialect::PosixShell => {
+            for execution in &facts.get(Dialect::PosixShell, &text).executions {
+                if is_python(&execution.program.normalized) {
+                    for source in inline_sources(&execution.argv) {
+                        out.push(FoundSource::Source {
+                            origin: SourceOrigin::InlineOption,
+                            text: source.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Dialect::InterpreterSource(_) if out.is_empty() => out.push(FoundSource::Source {
             origin: SourceOrigin::DirectTool,
             text,
         }),
-        _ => None,
+        _ => {}
     }
+    out
+}
+
+/// First Python source found by [`python_sources`]. Retained for focused unit
+/// tests; every production caller iterates over [`python_sources`] so compound
+/// commands cannot mask later invocations.
+#[cfg(test)]
+pub(super) fn python_source(tool_call: &ToolCall, facts: &FactsCache) -> Option<FoundSource> {
+    python_sources(tool_call, facts).into_iter().next()
 }
 
 /// `python`, `python3` and a versioned `python3.<minor>`.
@@ -101,20 +113,11 @@ fn is_python(program: &str) -> bool {
     program == "python" || program == "python3" || program.starts_with("python3.")
 }
 
-/// The word after `-c` in an execution's arguments (the arguments follow the
-/// program word). `-m` (a module name) and `-` (stdin) are not source.
-fn inline_source(argv: &[String]) -> Option<&str> {
-    let mut index = 0;
-    while let Some(word) = argv.get(index) {
-        if word == "-c" {
-            return argv
-                .get(index + 1)
-                .map(String::as_str)
-                .filter(|source| !source.is_empty() && *source != "-");
-        }
-        index += 1;
-    }
-    None
+/// Every inline `-c` / bundled (`-uc`, `-Bc`) / attached (`-c"..."`) operand in
+/// a Python execution's arguments. `-m` (a module name) and `-` (stdin) are not
+/// source.
+fn inline_sources(argv: &[String]) -> Vec<&str> {
+    crate::command_facts::extract_inline_sources("python3", argv)
 }
 
 /// Whether `source` names a process API literally. See the module comment for
@@ -126,9 +129,9 @@ pub(super) fn names_process_api(source: &str) -> bool {
         return true;
     }
     // `os.<name>` where the name starts with one of the process calls, and
-    // `pty.spawn`; the same through an `import os as o` alias or a `from os
-    // import system` name (both are one word away from the dotted form, so
-    // leaving them out made the row trivial to miss).
+    // `pty.spawn`; the same through an `import os as o` alias or a
+    // `from os import system` name (Reviewer review: both are one word away from
+    // the dotted form, so leaving them out made the row trivial to miss).
     const OS_PROCESS: &[&str] = &["system", "popen", "exec", "spawn", "posix_spawn"];
     const PTY_PROCESS: &[&str] = &["spawn"];
     [("os", OS_PROCESS), ("pty", PTY_PROCESS)]
@@ -146,6 +149,60 @@ pub(super) fn names_process_api(source: &str) -> bool {
                     .iter()
                     .any(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
         })
+}
+
+/// Arm N of the heredoc consumer-gate item: whether Python `source` names a
+/// kill API: `os.kill`/`os.killpg` (directly or through an `import os as o`
+/// alias), a `kill`/`killpg` imported from `os` and called, or
+/// `signal.pthread_kill`. Lexical, like [`names_process_api`].
+pub(super) fn names_kill_api(source: &str) -> bool {
+    const OS_KILL: &[&str] = &["kill"];
+    let os = module_imports(source, "os");
+    if dotted_prefix(source, "os", OS_KILL)
+        || os
+            .aliases
+            .iter()
+            .any(|alias| dotted_prefix(source, alias, OS_KILL))
+    {
+        return true;
+    }
+    if (os.star || os.names.iter().any(|name| name.starts_with("kill")))
+        && (calls(source, "kill") || calls(source, "killpg"))
+    {
+        return true;
+    }
+    let signal = module_imports(source, "signal");
+    dotted_prefix(source, "signal", &["pthread_kill"])
+        || signal
+            .aliases
+            .iter()
+            .any(|alias| dotted_prefix(source, alias, &["pthread_kill"]))
+        || ((signal.star || signal.names.iter().any(|name| name == "pthread_kill"))
+            && calls(source, "pthread_kill"))
+}
+
+/// `name` as a whole identifier followed by its call parenthesis.
+fn calls(source: &str, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = source[from..].find(name) {
+        let start = from + at;
+        let end = start + name.len();
+        from = end;
+        if source[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|character| is_identifier_char(character) || character == '.')
+        {
+            continue;
+        }
+        if source[end..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with('(')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// What a source imports from `module`, statement by statement (`;` and line
@@ -355,5 +412,194 @@ mod tests {
         assert!(names_process_api(&prose), "{prose}");
         assert!(!names_process_api("import json\nprint(json.dumps({}))"));
         assert!(!names_process_api("macos.system"));
+    }
+
+    #[test]
+    fn bundled_attached_and_compound_inline_flags_are_all_extracted() {
+        let safe_code = ["print", "(", "1", ")"].concat();
+        let proc_code = ["import os; os.sys", "tem('id')"].concat();
+
+        // Compound command: first `-c` is benign, second `-c` names a process API.
+        let compound = format!("python3 -c \"{safe_code}\" && python3 -c \"{proc_code}\"");
+        let sources = python_sources(
+            &call("Bash", json!({"command": compound})),
+            &FactsCache::new(),
+        );
+        assert_eq!(
+            sources.len(),
+            2,
+            "compound python -c must return both sources: {sources:?}"
+        );
+        assert!(sources.iter().any(|s| matches!(
+            s,
+            FoundSource::Source {
+                origin: SourceOrigin::InlineOption,
+                text
+            } if text == &proc_code
+        )));
+
+        // Bundled short flags (`-uc`, `-Bc`, `-uBc`) and attached inline code (`-c"..."`, `-uc"..."`).
+        for flag_form in [
+            format!("python3 -uc \"{proc_code}\""),
+            format!("python3 -Bc \"{proc_code}\""),
+            format!("python3 -uBc \"{proc_code}\""),
+            format!("python3 -c\"{proc_code}\""),
+            format!("python3 -uc\"{proc_code}\""),
+        ] {
+            let extracted = python_sources(
+                &call("Bash", json!({"command": flag_form})),
+                &FactsCache::new(),
+            );
+            assert!(
+                extracted.iter().any(|s| matches!(
+                    s,
+                    FoundSource::Source {
+                        origin: SourceOrigin::InlineOption,
+                        text
+                    } if text == &proc_code
+                )),
+                "expected inline source from `{flag_form}`, got {extracted:?}"
+            );
+        }
+
+        // Valued options (`-Wignore:c`, `-Xdev`, `-mcli`) must NEVER misclassify operands as `-c`.
+        for non_inline in [
+            "python3 -Wignore:c script.py",
+            "python3 -Xtracemalloc script.py",
+            "python3 -mcli arg",
+            "python3 -umcli arg",
+        ] {
+            let extracted = python_sources(
+                &call("Bash", json!({"command": non_inline})),
+                &FactsCache::new(),
+            );
+            assert!(
+                extracted.is_empty(),
+                "non-inline command `{non_inline}` must not yield inline source: {extracted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prop_seeded_interpreter_bundled_and_attached_inline_flags_invariant() {
+        // Deterministic xorshift64 seeded sweep (< 2s) across Python, Node, Perl, Ruby, PHP.
+        let seed: u64 = 0x5EED_020C_1A55_0003;
+        let mut state = seed;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let py_prefix_flags = ["b", "B", "d", "E", "I", "O", "P", "q", "s", "S", "u", "v"];
+        let perl_prefix_flags = ["n", "p", "a", "w", "W", "l", "l012", "0777", "00"];
+        let ruby_prefix_flags = ["n", "p", "a", "l", "w", "W", "d"];
+        let php_prefix_flags = ["n", "q", "a"];
+        let node_flag_forms = ["-e", "-p", "-pe", "-ep", "-ie", "-ip", "--eval", "--print"];
+
+        let cache = FactsCache::new();
+        for case in 0..160u32 {
+            let marker = format!("mw_prop_marker_{case}");
+            let py_payload = format!("print('{marker}')");
+
+            // 1. Python bundled + optional attached + compound prefix.
+            let n_flags = (next_u64() % 3) as usize;
+            let mut cluster = String::from("-");
+            for _ in 0..n_flags {
+                cluster.push_str(py_prefix_flags[(next_u64() as usize) % py_prefix_flags.len()]);
+            }
+            cluster.push('c');
+            let attached = (next_u64() & 1) == 1;
+            let py_cmd = if attached {
+                format!("python3 -c 'pass' && python3 {cluster}\"{py_payload}\"")
+            } else {
+                format!("python3 -c 'pass' && python3 {cluster} \"{py_payload}\"")
+            };
+            let py_sources = python_sources(&call("Bash", json!({"command": py_cmd})), &cache);
+            assert!(
+                py_sources.iter().any(|s| matches!(
+                    s,
+                    FoundSource::Source {
+                        origin: SourceOrigin::InlineOption,
+                        text
+                    } if text == &py_payload
+                )),
+                "seed={seed:#x} case={case} cmd={py_cmd:?} sources={py_sources:?}"
+            );
+            let facts = cache.get(Dialect::PosixShell, &py_cmd);
+            assert!(
+                facts
+                    .interpreter_sources
+                    .iter()
+                    .any(|s| s.text == py_payload),
+                "seed={seed:#x} case={case} missing CommandFacts::interpreter_sources for {py_cmd:?}"
+            );
+
+            // 2. Node bundled/long/attached + `-p -e` / `--print --eval` modifier forms.
+            let nf = node_flag_forms[(next_u64() as usize) % node_flag_forms.len()];
+            let node_payload = format!("void('{marker}')");
+            let node_cmd = match next_u64() % 6 {
+                0 => format!("node {nf} \"{node_payload}\""),
+                1 => format!("node --eval=\"{node_payload}\""),
+                2 => format!("node -p -e \"{node_payload}\""),
+                3 => format!("node --print --eval \"{node_payload}\""),
+                4 => format!("node -p --eval=\"{node_payload}\""),
+                _ => format!("node -e\"{node_payload}\""),
+            };
+            let nf_facts = cache.get(Dialect::PosixShell, &node_cmd);
+            assert!(
+                nf_facts
+                    .interpreter_sources
+                    .iter()
+                    .any(|s| s.text == node_payload),
+                "seed={seed:#x} case={case} missing node source for {node_cmd:?}: {:?}",
+                nf_facts.interpreter_sources
+            );
+
+            // 3. Perl / Ruby / PHP bundled, attached, and standalone-flag (`-C`, `-D`, `-F`, `-d`, `-de`) forms.
+            let p_flag = perl_prefix_flags[(next_u64() as usize) % perl_prefix_flags.len()];
+            let p_letter = if (next_u64() & 1) == 0 { 'e' } else { 'E' };
+            let p_cmd = match next_u64() % 6 {
+                0 => format!("perl -{p_flag}{p_letter} \"{marker}\""),
+                1 => format!("perl -{p_flag}{p_letter}\"{marker}\""),
+                2 => format!("perl -C -{p_letter} \"{marker}\""),
+                3 => format!("perl -D -F -a{p_letter} \"{marker}\""),
+                4 => format!("perl -d -{p_letter} \"{marker}\""),
+                _ => format!("perl -d{p_letter} \"{marker}\""),
+            };
+            let p_facts = cache.get(Dialect::PosixShell, &p_cmd);
+            assert!(
+                p_facts.interpreter_sources.iter().any(|s| s.text == marker),
+                "seed={seed:#x} case={case} missing perl source for {p_cmd:?}"
+            );
+
+            let r_flag = ruby_prefix_flags[(next_u64() as usize) % ruby_prefix_flags.len()];
+            let r_cmd = if (next_u64() & 1) == 0 {
+                format!("ruby -{r_flag}e \"{marker}\"")
+            } else {
+                format!("ruby -rjson -e\"{marker}\"")
+            };
+            let r_facts = cache.get(Dialect::PosixShell, &r_cmd);
+            assert!(
+                r_facts.interpreter_sources.iter().any(|s| s.text == marker),
+                "seed={seed:#x} case={case} missing ruby source for {r_cmd:?}"
+            );
+
+            let php_flag = php_prefix_flags[(next_u64() as usize) % php_prefix_flags.len()];
+            let php_cmd = if (next_u64() & 1) == 0 {
+                format!("php -{php_flag}r \"{marker}\"")
+            } else {
+                format!("php -{php_flag}r\"{marker}\"")
+            };
+            let php_facts = cache.get(Dialect::PosixShell, &php_cmd);
+            assert!(
+                php_facts
+                    .interpreter_sources
+                    .iter()
+                    .any(|s| s.text == marker),
+                "seed={seed:#x} case={case} missing php source for {php_cmd:?}"
+            );
+        }
     }
 }

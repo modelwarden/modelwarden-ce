@@ -4,7 +4,7 @@
 //! MW_G1_BASELINE=1 only when checking the unchanged master implementation:
 //! every newly detected positive must then be exactly Allow. Negative and
 //! pre-existing coverage expectations stay exact in both modes, except the
-//! Verifier-approved Reviewed heredoc parity case documented below.
+//! Reviewer-approved Reviewed heredoc parity case documented below.
 
 use mw_core::command_facts::{Dialect, analyze};
 use mw_core::heuristic::{HeuristicEngine, default_patterns};
@@ -134,9 +134,9 @@ fn plain_chmod_quoted_heredoc_has_existing_review_policy() {
 
 #[test]
 fn toybox_quoted_heredoc_is_reviewed_in_parity_with_plain_chmod() {
-    // Exact master 2bb8bc34 already reviews the same quoted cat heredoc
-    // containing plain chmod. Toybox recognition extends that existing
-    // destructive-data policy; it proves no execution.
+    // Reviewer decision 2026-10-13: exact master 2bb8bc34 already reviews the
+    // same quoted cat heredoc containing plain chmod. Toybox recognition
+    // extends that existing destructive-data policy; it proves no execution.
     for engine in chmod_engines() {
         check(
             &engine,

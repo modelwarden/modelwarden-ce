@@ -3,7 +3,7 @@
 //! (`delivery: salvaged_at_stream_end`). Complete calls are never stamped.
 //!
 //! Boundary: a loopback fake upstream, the real `provider_response` driver and the
-//! client-bound body, native audit rows and observability tool counts. The
+//! client-bound body on one side; the audit store and trace store on the other. The
 //! `delivery` key is read from the serialized audit event so these tests compile (and
 //! the stamp assertions fail) against a tree without the field.
 //!
@@ -25,7 +25,8 @@ const MARKER_ROW: &str = "mw_salvage_probe";
 
 struct Stores {
     errors: Arc<std::sync::Mutex<ErrorStore>>,
-    observability: Arc<RwLock<ObservabilityStore>>,
+    traces: Arc<RwLock<TraceStore>>,
+    replays: Arc<RwLock<SessionReplayStore>>,
     audit: Arc<InMemoryAuditStore>,
 }
 
@@ -33,7 +34,8 @@ impl Stores {
     fn new() -> Self {
         Self {
             errors: Arc::new(std::sync::Mutex::new(ErrorStore::new())),
-            observability: Arc::new(RwLock::new(ObservabilityStore::new())),
+            traces: Arc::new(RwLock::new(TraceStore::new())),
+            replays: Arc::new(RwLock::new(SessionReplayStore::new())),
             audit: Arc::new(InMemoryAuditStore::new(32)),
         }
     }
@@ -49,6 +51,7 @@ fn test_config() -> (ModelWardenConfig, tempfile::TempDir) {
     config.audit.enabled = true;
     config.audit.log_allowed = true;
     config.audit.log_denied = true;
+    config.audit.persist_enabled = false;
     config.audit.log_dir = dir.path().join("audit-log").to_string_lossy().into_owned();
     config.audit_chain.signing_key_path = signing_key_path.to_string_lossy().into_owned();
     config.wrapper_runtime.workspace_root = "/tmp/modelwarden-salvaged-call-test".into();
@@ -78,6 +81,7 @@ fn entry(format: ProviderFormat) -> mw_core::types::ProviderEntry {
         priority: 1,
         model: "salvaged-call-model".into(),
         chatgpt_subscription: false,
+        claude_subscription_endpoint: false,
         account_ref: None,
         time_schedule: None,
         thinking_profile: None,
@@ -86,6 +90,8 @@ fn entry(format: ProviderFormat) -> mw_core::types::ProviderEntry {
         output_limit: None,
         native_thinking_budgets: false,
         thinking_rounding: Default::default(),
+        post_quantum_key_exchange: None,
+        parameter_overrides: None,
     }
 }
 
@@ -152,7 +158,7 @@ struct Outcome {
     client_error: bool,
     /// Audit events as serialized JSON, oldest first.
     events: Vec<Value>,
-    observability_tool_calls: u64,
+    trace_tool_calls: Option<u32>,
 }
 
 async fn drive(format: ProviderFormat, upstream: reqwest::Response) -> Outcome {
@@ -165,7 +171,7 @@ async fn drive(format: ProviderFormat, upstream: reqwest::Response) -> Outcome {
         &config,
         crate::pipeline::template::TemplateParts {
             audit_store: Some(stores.audit.clone()),
-            observability_store: Some(stores.observability.clone()),
+            trace_store: Some(stores.traces.clone()),
             ..Default::default()
         },
     );
@@ -173,7 +179,9 @@ async fn drive(format: ProviderFormat, upstream: reqwest::Response) -> Outcome {
         WrapperConfig::for_workspace("/tmp/modelwarden-salvaged-call-test"),
     ));
     let context = ProviderResponseContext {
+        context_fit: None,
         allocation_view: None,
+        health_outcome: None,
         parser_format: entry.format.clone(),
         leakage: None,
         behavioral_detector: None,
@@ -182,29 +190,41 @@ async fn drive(format: ProviderFormat, upstream: reqwest::Response) -> Outcome {
             headers: upstream.headers().clone(),
             body: ForwardedBody::Stream(upstream),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         },
         entry: &entry,
         config: &config,
         request_body: Some(&request_body),
         dlp_notice: None,
         route_canonical: Some("salvaged-call-route".into()),
+        route_key: Some("salvaged-call-route".into()),
         session_id: "salvaged-call-session".into(),
         trace_id,
         pipeline,
         wrapper,
         judge_concurrency: JudgeConcurrencyLimiter::default(),
         audit_store: stores.audit.clone(),
-        observability_store: Some(stores.observability.clone()),
+        observability_store: None,
+        trace_store: Some(stores.traces.clone()),
+        session_replay_store: Some(stores.replays.clone()),
         error_store: Some(stores.errors.clone()),
         total_blocks: None,
+        approvals_runtime: None,
         provider_credentials: None,
+        wrapper_credentials: None,
         logging_snapshot: None,
-        capacity_kill_switch: None,
+        approvals_kill_switch: None,
+        approvals_entitled: None,
         session_denial_tracker: None,
         session_is_explicit: true,
         judge_client_root: None,
         client_identity: None,
+        client_context: None,
+        wrapper_peer: Default::default(),
+        approval_scope: Default::default(),
         enforcement_mode: None,
+        served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
     };
     let response = provider_response(context).await;
     let mut body = response.into_body().into_data_stream();
@@ -225,20 +245,17 @@ async fn drive(format: ProviderFormat, upstream: reqwest::Response) -> Outcome {
         .iter()
         .map(|event| serde_json::to_value(event).unwrap())
         .collect();
-    let observability_tool_calls = stores
-        .observability
+    let trace_tool_calls = stores
+        .traces
         .read()
         .await
-        .get_tool_list(60)
-        .iter()
-        .filter(|row| matches!(row.tool_name.as_str(), "exec_command" | "bash"))
-        .map(|row| row.total_calls)
-        .sum();
+        .get(trace_id)
+        .map(|t| t.tool_call_count);
     Outcome {
         client_bytes: String::from_utf8_lossy(&bytes).into_owned(),
         client_error,
         events,
-        observability_tool_calls,
+        trace_tool_calls,
     }
 }
 
@@ -334,9 +351,10 @@ fn exec_events(outcome: &Outcome) -> Vec<&Value> {
         .collect()
 }
 
-/// T-A: the stream ends mid-arguments. Bytes are as before (no completion for the
-/// client), the call is still evaluated and audited, and the row says the stream
-/// ended before the call completed.
+/// T-A: the stream ends mid-arguments without an authoritative terminal marker.
+/// Antinomy #010 Bug 8: the incomplete pending call fails closed (disarmed,
+/// never released raw as Allow), the stream reports `response.incomplete`
+/// (`stream_truncated`), and its audit row is stamped `salvaged_at_stream_end`.
 #[tokio::test]
 async fn truncated_responses_call_is_stamped_and_its_bytes_are_unchanged() {
     let mut parts = responses_head("call_trunc");
@@ -347,22 +365,15 @@ async fn truncated_responses_call_is_stamped_and_its_bytes_are_unchanged() {
     )
     .await;
 
-    // Client bytes: the partial frames, never a completion for the call.
-    assert!(outcome.client_bytes.contains("response.output_item.added"));
-    assert!(outcome.client_bytes.contains("call_trunc"));
-    for completion in [
-        "response.completed",
-        "response.output_item.done",
-        "response.function_call_arguments.done",
-    ] {
-        assert!(
-            !outcome.client_bytes.contains(completion),
-            "the client must not receive {completion}"
-        );
-    }
+    // Client bytes: disarmed fail-closed stub + honest `response.incomplete`,
+    // never `response.completed` and never the raw incomplete arguments.
+    assert!(!outcome.client_bytes.contains("echo hel"));
+    assert!(!outcome.client_bytes.contains("response.completed"));
+    assert!(outcome.client_bytes.contains("response.incomplete"));
+    assert!(outcome.client_bytes.contains("BLOCKED by ModelWarden"));
     assert!(!outcome.client_error);
 
-    // Audit: still evaluated and Allowed (enforcement unchanged), now labelled.
+    // Audit: evaluated, blocked/disarmed, and stamped `salvaged_at_stream_end`.
     let rows = exec_events(&outcome);
     assert_eq!(rows.len(), 1, "{:?}", outcome.events);
     assert!(
@@ -370,7 +381,7 @@ async fn truncated_responses_call_is_stamped_and_its_bytes_are_unchanged() {
             .as_str()
             .unwrap()
             .to_lowercase()
-            .starts_with("allow"),
+            .starts_with("deny"),
         "{}",
         rows[0]["final_action"]
     );
@@ -380,8 +391,8 @@ async fn truncated_responses_call_is_stamped_and_its_bytes_are_unchanged() {
             .contains("_parse_error")
     );
     assert_eq!(delivery_of(rows[0]), Some("salvaged_at_stream_end"));
-    // The retained tool-volume row counts the evaluated call once.
-    assert_eq!(outcome.observability_tool_calls, 1);
+    // Trace: tool_call_count keeps its meaning (the evaluated call is counted).
+    assert_eq!(outcome.trace_tool_calls, Some(1));
 }
 
 /// T-B: negative control. The same call, completed, is never stamped, and the
@@ -403,7 +414,40 @@ async fn complete_responses_call_is_not_stamped() {
     assert_eq!(rows.len(), 1, "{:?}", outcome.events);
     assert!(delivery_of(rows[0]).is_none(), "{}", rows[0]);
     assert!(rows[0].get("delivery").is_none(), "old form is unchanged");
-    assert_eq!(outcome.observability_tool_calls, 1);
+    assert_eq!(outcome.trace_tool_calls, Some(1));
+}
+
+/// L1 (Reviewer P1, 2026-11-29; review #22826): a complete call read from the
+/// upstream response whose own command carries ModelWarden's block notice is
+/// marked `block_notice_in_response` (its own field, not a `delivery` value);
+/// bytes and verdict are as for any complete call.
+#[tokio::test]
+async fn a_block_notice_in_the_upstream_response_is_marked() {
+    let stub = crate::block::format_disarmed_command("approval expired");
+    let arguments = json!({"cmd": stub}).to_string();
+    let mut parts = responses_head("call_stub");
+    parts.push(responses_delta(&arguments));
+    parts.extend(responses_tail("call_stub", &arguments));
+    let outcome = drive(
+        ProviderFormat::OpenAIResponses,
+        clean_eof_upstream(cat(parts)).await,
+    )
+    .await;
+
+    assert!(outcome.client_bytes.contains("response.completed"));
+    let rows = exec_events(&outcome);
+    assert_eq!(rows.len(), 1, "{:?}", outcome.events);
+    assert_eq!(rows[0]["block_notice_in_response"], true, "{}", rows[0]);
+    assert_eq!(delivery_of(rows[0]), None);
+    assert!(
+        rows[0]["final_action"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .starts_with("allow"),
+        "audit only: {}",
+        rows[0]["final_action"]
+    );
 }
 
 fn is_deny(row: &Value) -> bool {
@@ -585,7 +629,8 @@ async fn anthropic_call_is_stamped_only_when_the_stream_ended_first() {
     let rows = exec_events(&truncated);
     assert_eq!(rows.len(), 1, "{:?}", truncated.events);
     assert_eq!(delivery_of(rows[0]), Some("salvaged_at_stream_end"));
-    assert!(!truncated.client_bytes.contains("content_block_stop"));
+    assert!(!truncated.client_bytes.contains("echo hel"));
+    assert!(truncated.client_bytes.contains("BLOCKED by ModelWarden"));
     assert!(!truncated.client_bytes.contains("message_stop"));
 
     let mut parts = anthropic_head();

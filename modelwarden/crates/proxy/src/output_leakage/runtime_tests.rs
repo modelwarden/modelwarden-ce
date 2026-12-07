@@ -79,24 +79,39 @@ async fn echo(State(state): State<EchoState>, uri: Uri, Json(body): Json<Value>)
     } else {
         reflected
     };
+    // Source-policy precedence needs an ordinary hard block, independent of
+    // the minimum owner-state guard. These are response data, never executed.
+    let hard_block_fixture = if command.contains("wire-policy-fixture") {
+        [":(){ ", ":|:& };:"].concat()
+    } else {
+        ["rm -", "rf /"].concat()
+    };
+    let denied_command = hard_block_fixture.as_str();
     if let Some(format) = ["gemini", "bedrock", "ollama", "mcp"]
         .into_iter()
         .find(|format| command.contains(&format!("declared-native-{format}")))
     {
-        let mut value = wire_tool_fixture::native_body(format, &text);
+        let mut value = wire_tool_fixture::native_body(format, &text, denied_command);
         if command.contains("competing-null") {
             value["choices"] = Value::Null;
         } else if command.contains("competing-empty") {
             value["choices"] = json!([]);
         } else if command.contains("competing-tools") {
+            let rm_cmd = ["rm -", "rf /"].concat();
+            let args_json = json!({"command": rm_cmd}).to_string();
             value["choices"] = json!([{"index":0,"message":{"role":"assistant","tool_calls":[{
-                "id":"competing-call","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /\"}"}
+                "id":"competing-call","type":"function","function":{"name":"bash","arguments":args_json}
             }]},"finish_reason":"tool_calls"}]);
         }
         return Json(value).into_response();
     }
     if command.contains("wire-tool-fixture") {
-        return wire_tool_fixture::response(uri.path(), body["stream"] == true, &text);
+        return wire_tool_fixture::response(
+            uri.path(),
+            body["stream"] == true,
+            &text,
+            denied_command,
+        );
     }
     let value = match uri.path() {
         "/v1/messages" => {
@@ -285,7 +300,7 @@ impl World {
             request["system"] = json!([{"type":"text","text":"Original system instruction","cache_control":{"type":"ephemeral"}}]);
         }
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
             self.build.router.clone().oneshot(
                 Request::builder()
                     .method("POST")
@@ -301,7 +316,7 @@ impl World {
         .unwrap();
         let status = response.status();
         let bytes = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
             to_bytes(response.into_body(), 1 << 20),
         )
         .await

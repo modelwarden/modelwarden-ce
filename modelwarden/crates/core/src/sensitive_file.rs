@@ -23,12 +23,17 @@ pub use protected::{
     SecurityMetadataFingerprint, SecurityPolicyFingerprint, apply_legacy_storage_repair,
     create_private_directory, create_protected_file_for_append,
     create_protected_file_if_absent_async, create_protected_file_if_absent_sync,
-    is_recognized_legacy_storage_ancestor, legacy_storage_directory_entries,
-    open_legacy_storage_child, open_legacy_storage_path, open_protected_file,
-    open_protected_file_for_append, protect_library_created_file, remove_protected_file,
-    remove_protected_file_async, remove_protected_file_if_identity, security_metadata_fingerprint,
-    sync_protected_parent_async, write_protected_file_async, write_protected_file_sync,
+    is_recognized_legacy_storage_ancestor, is_verified_sentinel_file,
+    legacy_storage_directory_entries, open_legacy_storage_child, open_legacy_storage_path,
+    open_protected_file, open_protected_file_for_append, protect_library_created_file,
+    remove_protected_file, remove_protected_file_async, remove_protected_file_if_identity,
+    security_metadata_fingerprint, sync_protected_parent_async, sync_protected_parent_sync,
+    write_protected_file_async, write_protected_file_sync,
 };
+/// Descriptor-relative private-directory handle helpers. Unix-only, like the
+/// type they take: every caller is `cfg(any(target_os = "linux",
+/// target_os = "macos"))`, so other platforms must not re-export them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use protected::{
     open_private_child_file, open_private_directory_handle, private_directory_names,
     remove_private_child,
@@ -190,6 +195,60 @@ pub fn read_sensitive_file_sync(path: &Path, max_bytes: usize) -> io::Result<Sen
     Ok(read_sensitive_file_snapshot_sync(path, max_bytes)?.bytes)
 }
 
+/// Read a bounded regular non-symlink file synchronously (using `O_NOFOLLOW`
+/// where supported) without enforcing strict `0o600` private permissions.
+/// Suitable for reading operator-managed configuration files while still
+/// rejecting symlinks, FIFOs, and oversized inputs.
+pub fn read_regular_non_symlink_bounded_sync(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|size| size.checked_add(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid bounded read limit"))?;
+    let sym = std::fs::symlink_metadata(path)?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must refer to a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() >= limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bounded size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bounded size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn sensitive_size_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -229,6 +288,60 @@ pub async fn read_sensitive_file_async(
     Ok(read_sensitive_file_snapshot_async(path, max_bytes)
         .await?
         .bytes)
+}
+
+/// Read a bounded regular non-secret file (for example, a public TLS
+/// certificate PEM) without following a final symbolic link.
+pub fn read_bounded_regular_file_sync(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|size| size.checked_add(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file size limit"))?;
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "path must not be a symbolic link",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "path is not a regular file",
+        ));
+    }
+    if metadata.len() >= limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds the size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Async wrapper around [`read_bounded_regular_file_sync`].
+pub async fn read_bounded_regular_file_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_bounded_regular_file_sync(&path, max_bytes))
+        .await
+        .map_err(|_| io::Error::other("bounded file read worker failed"))?
 }
 
 /// A protected file opened for a **streaming** read: the caller seeks and reads
@@ -282,6 +395,219 @@ pub fn open_sensitive_file_sync(path: &Path) -> io::Result<SensitiveFileHandle> 
     Ok(SensitiveFileHandle {
         protected: open_protected_file(path, ProtectedFileAccess::ReadOnly)?,
     })
+}
+
+/// Open (or privately create) a cross-process OS lock file at `lock_path`.
+/// Uses read-write access so both Unix `flock` and Windows byte-range locks work.
+fn open_protected_lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_directory_tree(parent)?;
+    }
+    let open = || open_protected_file(lock_path, ProtectedFileAccess::ReadWrite);
+    let file = match open() {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match create_protected_file_for_append(lock_path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            open()?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(file.into_file())
+}
+
+/// Acquire an exclusive cross-process OS lock on `lock_path` (blocking).
+/// Dropping the returned `File` releases the lock.
+pub fn lock_file_exclusive_sync(lock_path: &Path) -> io::Result<std::fs::File> {
+    let file = open_protected_lock_file(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Attempt to acquire an exclusive cross-process OS lock on `lock_path` without blocking.
+/// Returns `Ok(None)` when another handle holds the lock.
+pub fn try_lock_file_exclusive_sync(lock_path: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = open_protected_lock_file(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Acquire a shared cross-process OS lock on `lock_path` (blocking).
+/// Dropping the returned `File` releases the lock.
+pub fn lock_file_shared_sync(lock_path: &Path) -> io::Result<std::fs::File> {
+    let file = open_protected_lock_file(lock_path)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Attempt to acquire a shared cross-process OS lock on `lock_path` without blocking.
+/// Returns `Ok(None)` when another handle holds an exclusive lock.
+pub fn try_lock_file_shared_sync(lock_path: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = open_protected_lock_file(lock_path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Read a bounded regular file owned by this user without following symlinks or
+/// reparse points. Unlike [`read_sensitive_file_sync`], this tolerates wider
+/// initial mode bits (such as an operator's initial `0644`/`0664` config file
+/// before the first atomic `0600` rewrite) while still refusing symlinks,
+/// non-regular files, and files owned by another user.
+pub fn read_non_symlink_owned_file_sync(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<SensitiveFileBytes> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to follow symlink for configuration file",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration path is not a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened configuration path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let effective_uid = unsafe { libc::geteuid() };
+        if opened_meta.uid() != effective_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "configuration file is not owned by the current user",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let read_limit = limit.saturating_add(1);
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sensitive file exceeds the size limit",
+        ));
+    }
+    Ok(SensitiveFileBytes(zeroize::Zeroizing::new(bytes)))
+}
+
+/// Async off-executor wrapper around [`read_non_symlink_owned_file_sync`].
+pub async fn read_non_symlink_owned_file_async(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<SensitiveFileBytes> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_non_symlink_owned_file_sync(&path, max_bytes))
+        .await
+        .map_err(|_| io::Error::other("non-symlink file read did not complete"))?
+}
+
+/// Remove a regular non-symlink file owned by the current user without following
+/// symlinks. Returns `Ok(false)` if already absent.
+pub fn remove_non_symlink_owned_file_sync(path: &Path) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to remove symlink as regular file",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to remove non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let effective_uid = unsafe { libc::geteuid() };
+        if meta.uid() != effective_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to remove file owned by another user",
+            ));
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            let _ = sync_protected_parent_sync(path);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Async off-executor wrapper around [`remove_non_symlink_owned_file_sync`].
+pub async fn remove_non_symlink_owned_file_async(path: &Path) -> io::Result<bool> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || remove_non_symlink_owned_file_sync(&path))
+        .await
+        .map_err(|_| io::Error::other("non-symlink file removal did not complete"))?
+}
+
+/// Quarantine a corrupt regular non-symlink file by renaming it to `quarantine_path`
+/// and syncing the parent directory. Refuses symlinks and non-regular files.
+pub fn quarantine_non_symlink_file_sync(path: &Path, quarantine_path: &Path) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to quarantine symlink or non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let effective_uid = unsafe { libc::geteuid() };
+        if meta.uid() != effective_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to quarantine file owned by another user",
+            ));
+        }
+    }
+    std::fs::rename(path, quarantine_path)?;
+    let _ = sync_protected_parent_sync(quarantine_path);
+    Ok(true)
 }
 
 /// Atomically write `content` to `dest` through the shared protected-file
@@ -733,11 +1059,27 @@ pub fn pending_sensitive_file_write_is_current(
     receipt: &SensitiveFileWriteReceipt,
 ) -> io::Result<bool> {
     let snapshot = read_sensitive_file_snapshot_sync(&receipt.dest, MAX_TRACKED_CONFIG_BYTES)?;
-    Ok(pending_sensitive_file_write_matches_snapshot(
-        receipt,
-        &receipt.dest,
-        &snapshot,
-    ))
+    let hash = content_hash(snapshot.bytes.as_slice());
+    let mut map = write_registry()
+        .expected
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = map.get(&receipt.dest) else {
+        return Ok(false);
+    };
+    if generic_entry_is_expired(entry) {
+        map.remove(&receipt.dest);
+        return Ok(false);
+    }
+    Ok(!entry.completed
+        && entry.generation == receipt.generation
+        && entry.hash == receipt.hash
+        && entry.hash == hash
+        && entry.security_fingerprint == snapshot.fingerprint
+        && entry
+            .tracked_content
+            .as_ref()
+            .is_some_and(|tracked| tracked.as_slice() == snapshot.bytes.as_slice()))
 }
 
 /// True when `snapshot` (observed at `dest`) matches the exact still-pending
@@ -771,6 +1113,42 @@ pub fn pending_sensitive_file_write_matches_snapshot(
             .tracked_content
             .as_ref()
             .is_some_and(|tracked| tracked.as_slice() == snapshot.bytes.as_slice())
+}
+
+/// Mark the tracked entry completed and return its content SHA-256 hex digest.
+/// Returns `Ok(None)` if the destination changed or was superseded before
+/// completion.
+pub fn complete_current_sensitive_file_write(
+    receipt: &SensitiveFileWriteReceipt,
+) -> io::Result<Option<String>> {
+    let snapshot = read_sensitive_file_snapshot_sync(&receipt.dest, MAX_TRACKED_CONFIG_BYTES)?;
+    let hash = content_hash(snapshot.bytes.as_slice());
+    let mut map = write_registry()
+        .expected
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = map.get_mut(&receipt.dest) else {
+        return Ok(None);
+    };
+    if generic_entry_is_expired(entry) {
+        map.remove(&receipt.dest);
+        return Ok(None);
+    }
+    if !entry.completed
+        && entry.generation == receipt.generation
+        && entry.hash == receipt.hash
+        && entry.hash == hash
+        && entry.security_fingerprint == snapshot.fingerprint
+        && entry
+            .tracked_content
+            .as_ref()
+            .is_some_and(|tracked| tracked.as_slice() == snapshot.bytes.as_slice())
+    {
+        entry.completed = true;
+        Ok(Some(hash))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Return whether the current bytes have an unobserved tracked write. The
@@ -898,43 +1276,6 @@ pub fn complete_sensitive_file_write(receipt: &SensitiveFileWriteReceipt) {
         && entry.tracked_content.is_some()
     {
         entry.completed = true;
-    }
-}
-
-/// Revalidate that `receipt` still matches the current on-disk file and, if so,
-/// mark the tracked entry completed and return its content SHA-256 hex digest.
-/// Returns `Ok(None)` if the destination changed or was superseded before
-/// completion.
-pub fn complete_current_sensitive_file_write(
-    receipt: &SensitiveFileWriteReceipt,
-) -> io::Result<Option<String>> {
-    let snapshot = read_sensitive_file_snapshot_sync(&receipt.dest, MAX_TRACKED_CONFIG_BYTES)?;
-    let hash = content_hash(snapshot.bytes.as_slice());
-    let mut map = write_registry()
-        .expected
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Some(entry) = map.get_mut(&receipt.dest) else {
-        return Ok(None);
-    };
-    if generic_entry_is_expired(entry) {
-        map.remove(&receipt.dest);
-        return Ok(None);
-    }
-    if !entry.completed
-        && entry.generation == receipt.generation
-        && entry.hash == receipt.hash
-        && entry.hash == hash
-        && entry.security_fingerprint == snapshot.fingerprint
-        && entry
-            .tracked_content
-            .as_ref()
-            .is_some_and(|tracked| tracked.as_slice() == snapshot.bytes.as_slice())
-    {
-        entry.completed = true;
-        Ok(Some(hash))
-    } else {
-        Ok(None)
     }
 }
 
@@ -1784,226 +2125,5 @@ mod tests {
         assert_ne!(replacement.fingerprint, first_token);
         assert_ne!(replacement.identity, first.identity);
         assert_eq!(replacement.policy_fingerprint, first.policy_fingerprint);
-    }
-}
-
-pub use protected::{
-    ConfirmedSensitiveFileQuarantine, ProtectedQuarantineError, ProtectedQuarantineState,
-};
-
-/// Preserve exactly the previously read object; every error is fenceable.
-pub fn quarantine_sensitive_file_snapshot_sync(
-    source: &Path,
-    observed: &SensitiveFileSnapshot,
-) -> Result<ConfirmedSensitiveFileQuarantine, ProtectedQuarantineError> {
-    protected::quarantine_protected_snapshot_sync(source, observed)
-}
-
-pub use protected::{ProtectedF5WriteDisposition, ProtectedF5WriteError};
-
-/// Replace exactly the protected observation supplied by the Free learning writer.
-pub fn write_sensitive_file_sync_with_outcome(
-    dest: &Path,
-    content: &[u8],
-    expected: &SensitiveFileSnapshot,
-) -> Result<(), ProtectedF5WriteError> {
-    finish_sensitive_f5_sync_replace(
-        dest,
-        content,
-        protected::write_protected_file_f5_strict_sync_with_token(dest, content, expected),
-    )
-}
-
-fn finish_sensitive_f5_sync_replace(
-    dest: &Path,
-    content: &[u8],
-    result: Result<SecurityMetadataFingerprint, ProtectedF5WriteError>,
-) -> Result<(), ProtectedF5WriteError> {
-    match result {
-        Ok(fingerprint) => {
-            register_expected_write(dest, content, fingerprint);
-            Ok(())
-        }
-        Err(error) => {
-            if error.disposition() == ProtectedF5WriteDisposition::Installed
-                && let Some(fingerprint) = error.security_fingerprint()
-            {
-                register_expected_write(dest, content, fingerprint);
-            }
-            Err(error)
-        }
-    }
-}
-
-// Kept byte-exact for the existing legacy bookkeeping control.
-#[cfg(test)]
-fn finish_sensitive_sync_replace(
-    dest: &Path,
-    content: &[u8],
-    result: Result<SecurityMetadataFingerprint, ProtectedReplaceError>,
-) -> Result<(), ProtectedReplaceError> {
-    match result {
-        Ok(fingerprint) => {
-            register_expected_write(dest, content, fingerprint);
-            Ok(())
-        }
-        Err(error) => {
-            if error.was_replaced()
-                && let Some(fingerprint) = error.security_fingerprint()
-            {
-                register_expected_write(dest, content, fingerprint);
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Synchronous no-replace creation retaining typed effects and bookkeeping.
-pub fn create_sensitive_file_if_absent_sync(
-    dest: &Path,
-    content: &[u8],
-) -> Result<ProtectedCreateOutcome, ProtectedCreateError> {
-    finish_sensitive_sync_create(
-        dest,
-        content,
-        protected::create_protected_file_if_absent_f5_strict_sync_with_token(dest, content),
-    )
-}
-
-fn finish_sensitive_sync_create(
-    dest: &Path,
-    content: &[u8],
-    result: Result<protected::ProtectedCreateTokenOutcome, ProtectedCreateError>,
-) -> Result<ProtectedCreateOutcome, ProtectedCreateError> {
-    match result {
-        Ok(protected::ProtectedCreateTokenOutcome::Created(fingerprint)) => {
-            register_expected_write(dest, content, fingerprint);
-            Ok(ProtectedCreateOutcome::Created)
-        }
-        Ok(protected::ProtectedCreateTokenOutcome::AlreadyExists) => {
-            Ok(ProtectedCreateOutcome::AlreadyExists)
-        }
-        Err(error) => {
-            if error.state() == ProtectedCreateState::Created
-                && let Some(fingerprint) = error.security_fingerprint()
-            {
-                register_expected_write(dest, content, fingerprint);
-            }
-            Err(error)
-        }
-    }
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod f5_sync_outcome_tests {
-    use super::*;
-
-    #[test]
-    fn f5_sync_replace_registers_success_and_known_post_effect_error() {
-        let directory = private_test_tempdir().unwrap();
-        let path = directory.path().join("state.json");
-        write_sensitive_file_sync(&path, b"baseline").unwrap();
-        let expected = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        write_sensitive_file_sync_with_outcome(&path, b"first", &expected).unwrap();
-        let first = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        assert!(is_expected_write(&path, b"first", first.fingerprint));
-        let result = protected::f5_test_replace_with_sync_error(&path, b"second");
-        let error = finish_sensitive_sync_replace(&path, b"second", result).unwrap_err();
-        assert!(error.was_replaced());
-        let second = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        assert_eq!(second.bytes.as_slice(), b"second");
-        assert_eq!(error.security_fingerprint(), Some(second.fingerprint));
-        assert!(is_expected_write(&path, b"second", second.fingerprint));
-    }
-
-    #[test]
-    fn f5_sync_create_registers_only_its_own_confirmed_effect() {
-        let directory = private_test_tempdir().unwrap();
-        let path = directory.path().join("state.json");
-        assert_eq!(
-            create_sensitive_file_if_absent_sync(&path, b"first").unwrap(),
-            ProtectedCreateOutcome::Created
-        );
-        let first = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        assert!(is_expected_write(&path, b"first", first.fingerprint));
-        assert_eq!(
-            create_sensitive_file_if_absent_sync(&path, b"competitor").unwrap(),
-            ProtectedCreateOutcome::AlreadyExists
-        );
-        let unchanged = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        assert_eq!(unchanged.identity, first.identity);
-        assert_eq!(unchanged.bytes.as_slice(), b"first");
-        assert!(!is_expected_write(
-            &path,
-            b"competitor",
-            unchanged.fingerprint
-        ));
-        let other = directory.path().join("post-create.json");
-        let result = protected::f5_test_create_with_sync_error(&other, b"created");
-        let error = finish_sensitive_sync_create(&other, b"created", result).unwrap_err();
-        assert_eq!(error.state(), ProtectedCreateState::Created);
-        let created = read_sensitive_file_snapshot_sync(&other, 64).unwrap();
-        assert_eq!(error.security_fingerprint(), Some(created.fingerprint));
-        assert!(is_expected_write(&other, b"created", created.fingerprint));
-    }
-
-    #[test]
-    fn f5_sync_pre_effect_failure_does_not_install_bytes() {
-        let directory = private_test_tempdir().unwrap();
-        let parent = directory.path().join("missing");
-        create_private_directory(&parent).unwrap();
-        let path = parent.join("state.json");
-        write_sensitive_file_sync(&path, b"baseline").unwrap();
-        let expected = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        std::fs::rename(&parent, directory.path().join("preserved-parent")).unwrap();
-        let error =
-            write_sensitive_file_sync_with_outcome(&path, b"absent", &expected).unwrap_err();
-        assert_eq!(
-            error.disposition(),
-            ProtectedF5WriteDisposition::BeforeInstall
-        );
-        let error = create_sensitive_file_if_absent_sync(&path, b"absent").unwrap_err();
-        assert_eq!(error.state(), ProtectedCreateState::NotCreated);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn f5_sync_unknown_create_never_registers_an_unconfirmed_object() {
-        let directory = private_test_tempdir().unwrap();
-        let path = directory.path().join("state.json");
-        protected::write_protected_file_sync(&path, b"unregistered").unwrap();
-        let observed = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        let error = finish_sensitive_sync_create(
-            &path,
-            b"unregistered",
-            Err(protected::f5_test_unknown_create_error()),
-        )
-        .unwrap_err();
-        assert_eq!(error.state(), ProtectedCreateState::Unknown);
-        assert!(!is_expected_write(
-            &path,
-            b"unregistered",
-            observed.fingerprint
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), b"unregistered");
-    }
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod f5_strict_create_bookkeeping_tests {
-    use super::*;
-
-    #[test]
-    fn f5_strict_create_known_later_effect_error_retains_token_and_registration() {
-        let directory = private_test_tempdir().unwrap();
-        let path = directory.path().join("strict-created.json");
-        let result = protected::f5_test_strict_create_with_sync_error(&path, b"created");
-        let error = finish_sensitive_sync_create(&path, b"created", result).unwrap_err();
-        let installed = read_sensitive_file_snapshot_sync(&path, 64).unwrap();
-        assert_eq!(error.state(), ProtectedCreateState::Created);
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.security_fingerprint(), Some(installed.fingerprint));
-        assert_eq!(installed.bytes.as_slice(), b"created");
-        assert!(is_expected_write(&path, b"created", installed.fingerprint));
     }
 }

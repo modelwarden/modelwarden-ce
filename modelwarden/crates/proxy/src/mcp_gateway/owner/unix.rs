@@ -1,4 +1,4 @@
-use super::{OwnerReply, OwnerRequest, evaluate};
+use super::{OwnerReply, OwnerRequest, evaluate_with_deadline};
 use crate::server::AppState;
 use mw_core::observability::{ErrorCategory, ErrorReport, ErrorSeverity};
 use sha2::{Digest, Sha256};
@@ -22,10 +22,8 @@ use tokio::{
 };
 
 const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
-const MAX_REPLY_BYTES: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
-const EVALUATION_DEADLINE: Duration = Duration::from_secs(60);
 
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or memory preconditions.
@@ -357,8 +355,9 @@ async fn read_request(stream: &mut UnixStream, context: &Context) -> io::Result<
 }
 
 async fn write_reply(stream: &mut UnixStream, reply: &OwnerReply) -> io::Result<()> {
-    let bytes = serialize_bounded(reply, MAX_REPLY_BYTES)?;
-    write_frame(stream, &bytes, MAX_REPLY_BYTES).await
+    let limit = reply.max_wire_bytes();
+    let bytes = serialize_bounded(reply, limit)?;
+    write_frame(stream, &bytes, limit).await
 }
 
 async fn receive(mut stream: UnixStream, context: Arc<Context>, state: AppState) -> io::Result<()> {
@@ -368,9 +367,14 @@ async fn receive(mut stream: UnixStream, context: Arc<Context>, state: AppState)
     let request = tokio::time::timeout(IO_DEADLINE, read_request(&mut stream, &context))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner receive deadline"))??;
-    let reply = tokio::time::timeout(EVALUATION_DEADLINE, evaluate(&state, request))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner evaluation deadline"))?;
+    let eval_deadline = super::evaluation_deadline(&state).await;
+    let eval_deadline_at = tokio::time::Instant::now() + eval_deadline;
+    let reply = tokio::time::timeout_at(
+        eval_deadline_at,
+        evaluate_with_deadline(&state, request, Some(eval_deadline_at)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner evaluation deadline"))?;
     tokio::time::timeout(IO_DEADLINE, write_reply(&mut stream, &reply))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner write deadline"))?
@@ -449,6 +453,10 @@ pub(super) fn attach(router: axum::Router, state: AppState) -> axum::Router {
         let _lease = lease;
         let mut clients = JoinSet::new();
         loop {
+            if clients.len() >= MAX_CLIENTS {
+                let _ = clients.join_next().await;
+                continue;
+            }
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else {
@@ -458,13 +466,13 @@ pub(super) fn attach(router: axum::Router, state: AppState) -> axum::Router {
                         );
                         break;
                     };
-                    if clients.len() < MAX_CLIENTS {
-                        clients.spawn(receive(stream, context.clone(), state.clone()));
-                    }
+                    clients.spawn(receive(stream, context.clone(), state.clone()));
                 }
                 _ = clients.join_next(), if !clients.is_empty() => {}
             }
         }
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
     });
     router.layer(axum::Extension(Arc::new(Receiver(task))))
 }
@@ -476,15 +484,16 @@ async fn exchange_inner(
 ) -> io::Result<OwnerReply> {
     context.check_socket()?;
     let mut stream = UnixStream::connect(&context.socket).await?;
-    // Contact is sticky before any write: a lost reply must never enable a
-    // later offline fallback that skips an owner which may have evaluated.
-    *contacted = true;
     if stream.peer_cred()?.uid() != uid() {
         return Err(io::Error::other("MCP owner receiver rejected"));
     }
     let bytes = serialize_bounded(request, MAX_REQUEST_BYTES)?;
     write_frame(&mut stream, &bytes, MAX_REQUEST_BYTES).await?;
-    let bytes = read_frame(&mut stream, MAX_REPLY_BYTES).await?;
+    // Contact becomes sticky only after peer verification and framed request
+    // delivery: a rejected peer or pre-delivery failure does not poison the
+    // client, while a lost reply after delivery never enables offline fallback.
+    *contacted = true;
+    let bytes = read_frame(&mut stream, request.max_reply_bytes()).await?;
     serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid MCP owner reply"))
 }
 
@@ -516,6 +525,40 @@ pub(super) async fn exchange(
 }
 
 #[cfg(test)]
+pub(super) struct HangingOwnerGuard {
+    task: JoinHandle<()>,
+    _lease: SocketLease,
+}
+
+#[cfg(test)]
+impl Drop for HangingOwnerGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn spawn_hanging_owner(config_path: &Path) -> io::Result<HangingOwnerGuard> {
+    let context = Context::new(config_path)?;
+    let (listener, lease) = bind(&context)?;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _keep_open = stream;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    Ok(HangingOwnerGuard {
+        task,
+        _lease: lease,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -543,6 +586,11 @@ mod tests {
             server_digest: "1".repeat(64),
             tool: "shell".into(),
             arguments: json!({"command":"echo inert-owner-test"}),
+            action: super::super::OwnerAction::Evaluate,
+            poison_flag_reason: None,
+            audit_event: None,
+            client_cwd: None,
+            post_tool_result: None,
         }
     }
 
@@ -563,6 +611,7 @@ mod tests {
                     id: wrong,
                     allowed: true,
                     reason: String::new(),
+                    notice: None,
                 },
             )
             .await
@@ -594,6 +643,7 @@ mod tests {
                     id: request.id,
                     allowed: false,
                     reason: "fixture denial".into(),
+                    notice: None,
                 },
             )
             .await
@@ -725,9 +775,10 @@ mod tests {
         let reply = OwnerReply::Verdict {
             id: uuid::Uuid::new_v4(),
             allowed: false,
-            reason: "x".repeat(MAX_REPLY_BYTES),
+            reason: "x".repeat(super::super::MAX_STANDARD_REPLY_BYTES),
+            notice: None,
         };
-        assert!(serialize_bounded(&reply, MAX_REPLY_BYTES).is_err());
+        assert!(serialize_bounded(&reply, super::super::MAX_STANDARD_REPLY_BYTES).is_err());
     }
 
     #[tokio::test]
@@ -763,6 +814,7 @@ mod tests {
                     1,
                     "shell",
                     &params,
+                    None,
                     Duration::from_secs(2)
                 )
                 .await
@@ -778,10 +830,83 @@ mod tests {
                     2,
                     "shell",
                     &params,
+                    None,
                     Duration::from_secs(2)
                 )
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ninth_concurrent_client_is_queued_instead_of_dropped() {
+        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let mut config = mw_core::config::ModelWardenConfig::default_valid();
+        config.enabled = true;
+        config.heuristics_only = true;
+        config.allocations.enabled = false;
+        config.mcp_gateway.enabled = true;
+        config.mcp_gateway.servers = vec![mw_core::config::McpServerConfig {
+            name: "burst".into(),
+            ..Default::default()
+        }];
+        let config = crate::free_config::effective_config(&config);
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let state = crate::server::config_write_state(
+            Arc::new(tokio::sync::RwLock::new(config.clone())),
+            path.clone(),
+        );
+        crate::pipeline::template::install_for_test(
+            &state,
+            &config,
+            crate::pipeline::template::TemplateParts::test_stores(&state),
+        )
+        .await;
+        let _router = attach(axum::Router::new(), state.clone());
+        let context = Context::new(&path).unwrap();
+
+        // Hold MAX_CLIENTS connections open without writing their request yet
+        // (occupying all 8 active handler tasks).
+        let mut holders = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            holders.push(UnixStream::connect(&context.socket).await.unwrap());
+        }
+        // Let the accept loop spawn all MAX_CLIENTS handlers.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Spawn the 9th concurrent client while all 8 slots are occupied.
+        let path_9 = path.clone();
+        let config_9 = config.clone();
+        let server_9 = config.mcp_gateway.servers[0].clone();
+        let ninth = tokio::spawn(async move {
+            let mut client = super::super::OwnerClient::new(&path_9, &config_9, &server_9);
+            client
+                .evaluate(
+                    uuid::Uuid::new_v4(),
+                    &uuid::Uuid::new_v4().to_string(),
+                    1,
+                    "echo",
+                    &json!({"arguments": {"text": "ninth-client"}}),
+                    None,
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Release one occupied slot; the queued 9th client must now be accepted
+        // and receive a real verdict instead of a dropped connection.
+        holders.pop();
+        let result = tokio::time::timeout(Duration::from_secs(10), ninth)
+            .await
+            .expect("9th client timed out")
+            .expect("9th client task panicked")
+            .expect("9th client must not be dropped when MAX_CLIENTS are busy");
+        assert!(
+            matches!(result, Some(ref verdict) if verdict.allowed),
+            "expected allowed verdict for 9th client, got {result:?}"
+        );
+        drop(holders);
     }
 }

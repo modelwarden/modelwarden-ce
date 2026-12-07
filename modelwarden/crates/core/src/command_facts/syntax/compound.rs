@@ -51,8 +51,9 @@ impl Stop {
 }
 
 /// An unquoted literal word, the only form a reserved word takes.
+/// Unquoted POSIX `\\\n` line continuations do not quote a keyword (Bug 2).
 pub(super) fn is_keyword(word: &FactsWord) -> bool {
-    word.literal && word.raw == word.value
+    word.literal && !super::raw_has_quotes_or_escapes(&word.raw)
 }
 
 /// Whether a word in command position opens a compound command.
@@ -109,8 +110,8 @@ impl<'source> Parser<'source, '_> {
         Ok((list, close))
     }
 
-    fn keyword_text(&self, span: Span) -> &'source str {
-        &self.source[span.start..span.end]
+    fn keyword_text(&self, span: Span) -> String {
+        super::strip_line_continuations(&self.source[span.start..span.end])
     }
 
     fn skip_newlines(&mut self) -> PResult<()> {
@@ -152,7 +153,7 @@ impl<'source> Parser<'source, '_> {
             let Some(close) = close else {
                 return self.cut_compound(CompoundKind::If, open, Vec::new(), bodies);
             };
-            match self.keyword_text(close) {
+            match self.keyword_text(close).as_str() {
                 "elif" => continue,
                 "else" => {
                     let (body, close) = self.required_list(Stop::Fi, open)?;
@@ -519,33 +520,5 @@ fn single_command_list(command: FactsCommand) -> FactsList {
 /// the index of the closing `))`. Unlike `(( … ))` commands, `;` separates
 /// the three clauses here.
 fn find_loop_arith_close(source: &str, start: usize, end: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut cursor = start;
-    while cursor < end {
-        match bytes[cursor] {
-            b'\\' => {
-                cursor = super::skip_escape(source, cursor, end);
-                continue;
-            }
-            b'\'' | b'"' => {
-                let quote = bytes[cursor];
-                cursor = source[cursor + 1..end]
-                    .find(quote as char)
-                    .map(|offset| cursor + 1 + offset)?;
-            }
-            b'(' => depth += 1,
-            b')' => {
-                if depth == 0 {
-                    return (bytes.get(cursor + 1) == Some(&b')') && cursor + 1 < end)
-                        .then_some(cursor);
-                }
-                depth -= 1;
-            }
-            b'\n' => return None,
-            _ => {}
-        }
-        cursor = super::next_char_boundary(source, cursor, end);
-    }
-    None
+    super::find_arith_close_with_semicolons(source, start, end)
 }

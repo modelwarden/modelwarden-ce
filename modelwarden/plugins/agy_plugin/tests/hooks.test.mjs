@@ -135,8 +135,8 @@ test("PreToolUse: none returns EMPTY stdout (never allow/{}), deny returns reaso
         assert.equal(resAsk.code, 0);
         const outAsk = JSON.parse(resAsk.stdout);
         assert.equal(outAsk.decision, "deny");
-        assert.match(outAsk.reason, /fail closed on Ask decisions in ModelWarden Community Edition/);
-        assert.doesNotMatch(outAsk.reason, /Approvals page/);
+        assert.match(outAsk.reason, /mw-proxy approvals/);
+        assert.doesNotMatch(outAsk.reason, /approvals CLI (mw-proxy approvals)/);
 
         // 4. Harness-only tool skips proxy completely.
         const countBefore = requests.length;
@@ -488,8 +488,9 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
         assert.match(msg, /plugin: modelwarden-agy 0\.1\.1/);
         assert.match(msg, /proxy: answers/);
         assert.match(msg, /config: local config\.json/);
-        assert.doesNotMatch(msg, /\/admin\/approvals/);
+        assert.match(msg, /mw-proxy approvals/);
         assert.doesNotMatch(msg, /\/admin\/judge/);
+        assert.doesNotMatch(msg, /\/admin\/approvals/);
         assert.ok(!msg.includes("test-key"), "status must never leak client key");
 
         const badStatus = await runHook(
@@ -544,6 +545,48 @@ test("PreToolUse: missing cwd (e.g. untrusted modal) omits cwd rather than fabri
         assert.equal(requests.length, 1);
         assert.equal(requests[0].body.cwd, undefined);
         assert.equal(JSON.parse(res.stdout).decision, "deny");
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreToolUse and PostToolUse send identical sanitized mw_<sha256> tool_use_id for non-label and >256B IDs", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-callid-"));
+  try {
+    await withMockProxy(
+      ({ res }) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ decision: "none" }));
+      },
+      async ({ baseUrl, requests }) => {
+        const env = {
+          HOME: tmp,
+          PLUGIN_DATA: path.join(tmp, "data"),
+          MODELWARDEN_BASE_URL: baseUrl,
+          MODELWARDEN_CLIENT_API_KEY: "test-key",
+        };
+        for (const rawId of ["functions.bash:0", "a".repeat(260)]) {
+          requests.length = 0;
+          const preRes = await runHook(
+            "pre-tool-use.mjs",
+            { conversationId: "conv-callid", toolCall: { id: rawId, name: "run_command", args: { CommandLine: "ls" } } },
+            env,
+          );
+          assert.equal(preRes.code, 0);
+          const postRes = await runHook(
+            "tool-outcome.mjs",
+            { conversationId: "conv-callid", toolCall: { id: rawId, name: "run_command", args: { CommandLine: "ls" } } },
+            env,
+          );
+          assert.equal(postRes.code, 0);
+          assert.equal(requests.length, 2, rawId);
+          assert.equal(requests[0].url, "/v1/hooks/tool-call");
+          assert.equal(requests[1].url, "/v1/hooks/tool-outcome");
+          assert.match(requests[0].body.tool_use_id, /^mw_[0-9a-f]{64}$/, rawId);
+          assert.equal(requests[1].body.tool_use_id, requests[0].body.tool_use_id, rawId);
+        }
       },
     );
   } finally {

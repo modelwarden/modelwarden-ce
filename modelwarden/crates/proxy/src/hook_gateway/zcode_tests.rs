@@ -1,7 +1,7 @@
-//! Free ZCode hook controls (`client: "zcode"`, plugin 0.2.0).
-//! Native tool names and inputs are checked unchanged under hook:zcode and the
-//! bare session id; matching routed calls consume their dedupe note only once.
-//! Covers folded-Ask denial, audit identity and signed session modes.
+//! ZCode hooks mode (`client: "zcode"`, plugin 0.2.0): ZCode's own approval
+//! card shows an `ask`, its PermissionRequest hold follows Claude Code's
+//! rules, its tools are evaluated under their own (Claude-shaped) names and
+//! its hook sessions are keyed by the bare id ZCode sends as `x-session-id`.
 //!
 //! A child of `tests`, so it shares that module's fixtures.
 
@@ -31,6 +31,19 @@ fn zcode_bash(session: &str, command: &str, call: &str) -> Value {
     )
 }
 
+/// ZCode's PermissionRequest hold for the call `check` asked about: the same
+/// session, tool and input, naming the call's `tool_use_id`.
+fn zcode_hold_body(check: &Value, tool_use_id: &str) -> Value {
+    json!({
+        "client": "zcode",
+        "session_id": check["session_id"],
+        "tool_use_id": tool_use_id,
+        "tool_name": check["tool_name"],
+        "tool_input": check["tool_input"],
+        "remaining_ms": 600_000
+    })
+}
+
 #[test]
 fn only_zcode_sessions_lose_zcodes_own_prefixes() {
     assert_eq!(client_session_id("zcode", "sess_4f1c"), "4f1c");
@@ -45,6 +58,11 @@ fn only_zcode_sessions_lose_zcodes_own_prefixes() {
             "sess_4f1c",
             "{client}"
         );
+    }
+    assert!(permission_hold::is_dialog_hold_client("zcode"));
+    assert!(permission_hold::is_dialog_hold_client("claude-code"));
+    for client in ["codex", "opencode", "pi", "unknown"] {
+        assert!(!permission_hold::is_dialog_hold_client(client), "{client}");
     }
 }
 
@@ -61,6 +79,7 @@ fn a_zcode_check_keeps_its_call_and_the_plugins_prompt_context() {
     let hook = parse_request(body.to_string().as_bytes()).unwrap();
     assert_eq!(hook.client, "zcode");
     assert_eq!(hook.session_id, "4f1c");
+    assert!(hook.dialog_ask, "ZCode shows an ask in its own card");
     assert_eq!(hook.tool_call.provider, "hook:zcode");
     assert_eq!(hook.tool_call.call_id, "call_zc_parse");
     assert_eq!(hook.tool_call.name, "Bash");
@@ -155,14 +174,175 @@ async fn zcode_calls_are_checked_unchanged_under_hook_zcode_and_the_bare_session
 }
 
 #[tokio::test]
+async fn a_zcode_ask_is_answered_as_ask_for_zcodes_card_and_never_held_here() {
+    let fx = claude_hold_fixture().await;
+    fx.state.config.write().await.approvals.hold_ttl_secs = 900;
+    let session = unique_session();
+    let (status, verdict) =
+        post_json(&fx.router, zcode_bash(&session, &marker(), "call_zc_ask")).await;
+    assert_eq!(
+        (status, verdict["decision"].clone()),
+        (StatusCode::OK, json!("ask")),
+        "{verdict}"
+    );
+    assert!(
+        verdict["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("ModelWarden asks for confirmation")),
+        "{verdict}"
+    );
+    assert_eq!(
+        verdict["hold_ttl_secs"],
+        json!(permission_hold::CLAUDE_CODE_HOOK_BUDGET_SECS),
+        "the dialog budget caps the hold the card names"
+    );
+    assert_eq!(verdict["hold_listed"], json!(true));
+    assert!(
+        fx.state
+            .approvals_runtime
+            .registry
+            .pending_list()
+            .iter()
+            .all(|view| view.session_id != session),
+        "the check itself holds nothing"
+    );
+    assert_eq!(ask_events(&fx.state, &session).len(), 1);
+}
+
+#[tokio::test]
 async fn a_zcode_ask_without_an_approval_flow_folds_to_deny() {
-    let fx = fixture(ask_configure).await;
+    let fx = ask_fixture_without_approvals().await;
     let session = unique_session();
     let (status, body) =
         post_json(&fx.router, zcode_bash(&session, &marker(), "call_zc_fold")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["decision"], "deny", "{body}");
     assert_eq!(body["reason"], ASK_FOLDED_REASON);
+}
+
+#[tokio::test]
+async fn a_zcode_hold_allows_only_after_the_operator_approved_that_exact_call() {
+    let fx = claude_hold_fixture().await;
+    let registry = fx.state.approvals_runtime.registry.clone();
+    let session = unique_session();
+    let check = zcode_bash(&session, &marker(), "call_zc_hold");
+    assert_eq!(
+        post_json(&fx.router, check.clone()).await.1["decision"],
+        "ask"
+    );
+
+    // Only ZCode's hold naming this call claims its ask.
+    let other_call = finish(spawn_hold(&fx, zcode_hold_body(&check, "call_zc_other"))).await;
+    assert_eq!(other_call["answer"], "wait", "{other_call}");
+    let mut claude = zcode_hold_body(&check, "call_zc_hold");
+    claude["client"] = json!("claude-code");
+    claude["session_id"] = json!(session);
+    claude.as_object_mut().unwrap().remove("tool_use_id");
+    let other_client = finish(spawn_hold(&fx, claude)).await;
+    assert_eq!(other_client["answer"], "wait", "{other_client}");
+
+    let hold = spawn_hold(&fx, zcode_hold_body(&check, "call_zc_hold"));
+    let pending = wait_for_pending(&fx, &session, 1).await;
+    assert_eq!(pending[0].state, PendingState::Held);
+    assert_eq!(pending[0].call_id, "call_zc_hold");
+    assert_eq!(pending[0].tool_name, "Bash");
+    assert_eq!(registry.live_holds_for(HoldClass::ClaudeCode), 1);
+    assert_eq!(
+        registry.live_holds(),
+        0,
+        "the stream/Codex budget is untouched"
+    );
+    let ttl = pending[0].expires_at - pending[0].created_at;
+    assert!(
+        ttl <= permission_hold::CLAUDE_CODE_HOOK_BUDGET_SECS as i64,
+        "{ttl}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!hold.is_finished(), "the hold waits for an answer");
+    registry.operator_decide(&pending[0].token, OperatorDecision::Approve);
+    let body = finish(hold).await;
+    assert_eq!(body["answer"], "allow", "{body}");
+    assert_eq!(body["status"], "approved");
+    let actions = final_actions(&fx.state, &session);
+    for expected in ["Ask", "approval_pending", "approval_approved"] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "{expected} in {actions:?}"
+        );
+    }
+    // No grant is left behind: the identical call asks again.
+    let again = zcode_bash(&session, &marker(), "call_zc_hold_again");
+    assert_eq!(post_json(&fx.router, again).await.1["decision"], "ask");
+}
+
+#[tokio::test]
+async fn a_zcode_hold_denies_on_an_operator_deny_or_at_expiry_and_never_strikes() {
+    let fx = claude_hold_fixture().await;
+    let session = unique_session();
+    let check = zcode_bash(&session, &marker(), "call_zc_deny_hold");
+    assert_eq!(
+        post_json(&fx.router, check.clone()).await.1["decision"],
+        "ask"
+    );
+    let hold = spawn_hold(&fx, zcode_hold_body(&check, "call_zc_deny_hold"));
+    let pending = wait_for_pending(&fx, &session, 1).await;
+    fx.state
+        .approvals_runtime
+        .registry
+        .operator_decide(&pending[0].token, OperatorDecision::Deny);
+    let body = finish(hold).await;
+    assert_eq!(body["answer"], "deny", "{body}");
+    assert_eq!(body["status"], "denied");
+
+    // Unanswered: expires to deny even with expiry_action = allow (D1).
+    {
+        let mut config = fx.state.config.write().await;
+        config.approvals.hold_ttl_secs = 1;
+        config.approvals.expiry_action = mw_core::config::ExpiryAction::Allow;
+    }
+    let session = unique_session();
+    let check = zcode_bash(&session, &marker(), "call_zc_expire");
+    assert_eq!(
+        post_json(&fx.router, check.clone()).await.1["decision"],
+        "ask"
+    );
+    let body = finish(spawn_hold(&fx, zcode_hold_body(&check, "call_zc_expire"))).await;
+    assert_eq!(body["answer"], "deny", "{body}");
+    assert_eq!(body["status"], "expired");
+    assert!(
+        final_actions(&fx.state, &session)
+            .iter()
+            .any(|action| action == "approval_expired")
+    );
+    assert!(
+        !fx.state.session_denial_tracker.is_dropped(&session, true),
+        "a hold deny is not a session strike"
+    );
+}
+
+#[tokio::test]
+async fn a_zcode_hold_without_dashboard_login_only_waits() {
+    // Approvals on and entitled, but the dashboard has no password: the hold
+    // is never registered, so nothing can answer `allow` (D5, D18).
+    let fx = codex_hold_fixture().await;
+    assert!(!fx.state.authentication.is_protected());
+    let session = unique_session();
+    let check = zcode_bash(&session, &marker(), "call_zc_unprotected");
+    let (_, verdict) = post_json(&fx.router, check.clone()).await;
+    assert_eq!(verdict["decision"], "ask", "{verdict}");
+    assert_eq!(verdict["hold_listed"], json!(false));
+    let (status, answer) =
+        post_hold(&fx.router, zcode_hold_body(&check, "call_zc_unprotected")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["answer"], "wait", "{answer}");
+    assert!(
+        fx.state
+            .approvals_runtime
+            .registry
+            .pending_list()
+            .iter()
+            .all(|view| view.session_id != session)
+    );
 }
 
 #[tokio::test]
@@ -203,8 +383,8 @@ async fn a_zcode_call_its_route_already_evaluated_is_skipped_once_and_only_uncha
     assert_eq!(dedupe::skipped_calls(&session), vec!["call_zc_routed"]);
 }
 
-/// The ZCode plugin's switch: its UserPromptSubmit hook posts a `modelwarden:
-/// …` line with ZCode's `sess_<id>`.
+/// The ZCode plugin's switch (owner #2484): its UserPromptSubmit hook posts a
+/// `modelwarden: …` line with ZCode's `sess_<id>`.
 fn zcode_mode_switch(session: &str, mode: &str) -> Value {
     json!({
         "client": "zcode",

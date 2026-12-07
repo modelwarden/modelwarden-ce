@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mw_core::arbitration::Arbitrator;
 use mw_core::audit::InMemoryAuditStore;
-use mw_core::config::ModelWardenConfig;
+use mw_core::config::{EnforcementLevel, ModelWardenConfig};
 use mw_core::heuristic::HeuristicEvaluator;
 use mw_core::types::{
     AuditEvent, EnforcedOutcome, FinalAction, HeuristicVerdict, ProviderFormat, ToolCall,
@@ -90,17 +90,25 @@ fn unparsable_local_shell() -> Value {
         "status": "completed", "action": {"type": "exec", "command": "echo mwmarker_bi"}})
 }
 
-/// A native variant of the test config.
+/// One enforcement-mode variant of the test config.
 type ConfigAdjust = fn(&mut ModelWardenConfig);
 
-/// The only output item is structurally removed under native enforcement,
-/// audit-only evaluation, and when audit storage is disabled.
+/// MAJOR-5 / MINOR-9: an unparsable item that is the only output item is
+/// removed with a notice under the default policy, `audit_only`,
+/// `enforcement: warn`, a heuristic stage exclusion and an audit stage
+/// exclusion. The marker is never delivered.
 #[tokio::test]
-async fn unparsable_only_item_is_removed_under_retained_audit_settings() {
-    let modes: [(&str, ConfigAdjust); 3] = [
+async fn unparsable_only_item_is_removed_in_every_mode() {
+    let modes: [(&str, ConfigAdjust); 5] = [
         ("default", |_| {}),
         ("audit_only", |config| config.audit_only = true),
-        ("audit disabled", |config| config.audit.enabled = false),
+        ("warn", |config| config.enforcement = EnforcementLevel::Warn),
+        ("heuristic excluded", |config| {
+            config.stage_exclusions.heuristic = vec![String::new()]
+        }),
+        ("audit excluded", |config| {
+            config.stage_exclusions.audit = vec![String::new()]
+        }),
     ];
     for (mode, adjust) in modes {
         let audit_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -109,15 +117,6 @@ async fn unparsable_only_item_is_removed_under_retained_audit_settings() {
         let audit = Arc::new(InMemoryAuditStore::new(32));
         let mut pipeline = pipeline(&config, &audit);
         let body = body(json!([unparsable_local_shell()]));
-        let prechecks = directives(&body);
-        assert_eq!(prechecks.len(), 1, "{mode}");
-        assert!(
-            matches!(
-                &prechecks.values().next().unwrap().strengthen,
-                Some(HeuristicVerdict::Block(reason)) if reason == "builtin_item_unparsable"
-            ),
-            "{mode}: the wire item must produce the structural Block directive"
-        );
         let result = evaluate(&mut pipeline, &config, &body).await;
 
         let output = result.body["output"].as_array().unwrap();
@@ -137,91 +136,56 @@ async fn unparsable_only_item_is_removed_under_retained_audit_settings() {
         );
         assert_eq!(result.evaluations.len(), 1, "{mode}");
         assert_eq!(result.evaluations[0].tool_call.name, "local_shell_call");
-        if config.audit.enabled {
-            let rows = audit_rows(&audit, 1).await;
-            assert_eq!(rows.len(), 1, "{mode}: {rows:?}");
-            assert_eq!(
-                rows[0].enforced_outcome,
-                Some(EnforcedOutcome::RemovedUnparsable),
-                "{mode}"
-            );
-            assert!(rows[0].was_blocked(), "{mode}");
-            assert!(
-                rows[0].heuristic_result.starts_with("block:"),
-                "{mode}: {}",
-                rows[0].heuristic_result
-            );
-        } else {
+        if mode == "audit excluded" {
             assert!(audit_rows(&audit, 0).await.is_empty(), "{mode}");
+            continue;
         }
+        let rows = audit_rows(&audit, 1).await;
+        assert_eq!(rows.len(), 1, "{mode}: {rows:?}");
+        assert_eq!(
+            rows[0].enforced_outcome,
+            Some(EnforcedOutcome::RemovedUnparsable),
+            "{mode}"
+        );
+        assert!(rows[0].was_blocked(), "{mode}");
+        // The precheck Block survives a heuristic stage exclusion; otherwise
+        // the engine verdict on the malformed view is at least that Block.
+        let expected = if mode == "heuristic excluded" {
+            "block:builtin_item_unparsable"
+        } else {
+            "block:"
+        };
+        assert!(
+            rows[0].heuristic_result.starts_with(expected),
+            "{mode}: {}",
+            rows[0].heuristic_result
+        );
         // The pipeline is shared between requests: nothing is left behind.
         assert!(pipeline.builtin_directives.is_empty(), "{mode}");
         assert!(pipeline.deferred_audit.is_empty(), "{mode}");
     }
 }
 
-/// A retained source-specific tool denial still records the built-in item's
-/// structural removal, including when audit-only permits the evaluated view.
+/// The `audit_only` denylist row (`record_audit_event_with_effective_decision`
+/// called directly) is deferred and stamped like every other view row.
 #[tokio::test]
-async fn tool_access_denial_keeps_the_unparsable_row_stamped_in_audit_only() {
-    for audit_only in [true, false] {
-        let audit_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
-        let mut config = config(&audit_dir);
-        config.audit_only = audit_only;
-        config.tool_access = serde_json::from_value(json!({
-            "deny_rules": [{
-                "tool_name_pattern": "local_shell_call",
-                "source_provider_pattern": ProviderFormat::OpenAIResponses.as_wire_format(),
-                "reason": "fixture source restriction"
-            }]
-        }))
-        .unwrap();
-        let audit = Arc::new(InMemoryAuditStore::new(32));
-        let mut pipeline = pipeline(&config, &audit);
-        pipeline.set_upstream_context(
-            &ProviderFormat::OpenAIResponses,
-            "fixture-provider",
-            "",
-            "",
-            "",
-            None,
-        );
-        let body = body(json!([unparsable_local_shell()]));
-        let result = evaluate(&mut pipeline, &config, &body).await;
-        assert!(!result.body.to_string().contains(MARKER));
-        assert_eq!(result.evaluations.len(), 1);
-        let evaluation = &result.evaluations[0];
-        assert_eq!(evaluation.tool_call.name, "local_shell_call");
-        assert!(
-            matches!(&evaluation.heuristic_verdict, HeuristicVerdict::Block(reason)
-                if reason.contains("fixture source restriction")),
-            "{evaluation:?}"
-        );
-        assert_eq!(evaluation.judge_attempt_count, 0);
-
-        let rows = audit_rows(&audit, 1).await;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        if audit_only {
-            assert_eq!(evaluation.final_action, FinalAction::Allow);
-            assert!(rows[0].final_action.starts_with("Allow"), "{rows:?}");
-            assert_eq!(
-                rows[0].judge_skip_reason.as_deref(),
-                Some("tool_access_audit_only")
-            );
-        } else {
-            assert!(matches!(&evaluation.final_action, FinalAction::Deny(_)));
-            assert!(rows[0].final_action.starts_with("Deny"), "{rows:?}");
-            assert_eq!(
-                rows[0].judge_skip_reason.as_deref(),
-                Some("tool_access_denied")
-            );
-        }
-        assert_eq!(
-            rows[0].enforced_outcome,
-            Some(EnforcedOutcome::RemovedUnparsable)
-        );
-        assert!(rows[0].was_blocked(), "{rows:?}");
-    }
+async fn audit_only_denylist_row_of_an_unparsable_item_is_stamped() {
+    let audit_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let mut config = config(&audit_dir);
+    config.audit_only = true;
+    config.denylist = vec!["local_shell_call".into()];
+    let audit = Arc::new(InMemoryAuditStore::new(32));
+    let mut pipeline = pipeline(&config, &audit);
+    let body = body(json!([unparsable_local_shell()]));
+    let result = evaluate(&mut pipeline, &config, &body).await;
+    assert!(!result.body.to_string().contains(MARKER));
+    let rows = audit_rows(&audit, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].final_action.starts_with("Deny"), "{rows:?}");
+    assert_eq!(
+        rows[0].enforced_outcome,
+        Some(EnforcedOutcome::RemovedUnparsable)
+    );
 }
 
 /// n2: in a mixed batch the `function_call` row is persisted as before

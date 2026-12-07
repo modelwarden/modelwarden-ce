@@ -26,12 +26,24 @@
 //! words; they are never parsed as shell code. After `--`, a known shell or
 //! interpreter can identify a script operand. These rules grant candidates,
 //! not proof that a directory change succeeded or that a file was executed.
+//!
+//! Round 3 (review #20188, case 2; dry case `C3-wrapper-runs-child-script`):
+//! the caller may also give the folder the script starts in, when that is
+//! proved (the call's own folder or a proved `cd` folder, the same for every
+//! start; never assumed). A relative word then joins it, under the same
+//! complete-facts conditions, wherever no `cd` has run before it (the
+//! script's own facts say `CdBase::Start`), behind no wrapper that may start
+//! it elsewhere, with no `..` in the word: that join is lexical and the
+//! kernel's is not through a linked folder. Only the program word and a
+//! shell's or interpreter's script operand join it; a word handed to a
+//! program joins only a `cd` target, since the program may pick its own
+//! folder. Without a start folder a relative word still resolves nothing.
 
 use mw_core::command_facts::syntax::{
     Budget, FactsCommand, FactsList, FactsListOp, FactsWord, TolerantParse, parse_tolerant,
 };
 use mw_core::command_facts::{
-    CommandFacts, Completeness, CompoundKind, Dialect, ExecContext, FactsCache, ScriptRun,
+    CdBase, CommandFacts, Completeness, CompoundKind, Dialect, ExecContext, FactsCache, ScriptRun,
     shell_managed_name,
 };
 use std::collections::HashMap;
@@ -46,9 +58,9 @@ pub(super) enum Relation {
 }
 
 impl Relation {
-    /// The snippet's label. Round 3, A (, (5)): a file found in a parent that
-    /// was itself only passed on says so; "run by x.sh" alone would claim more
-    /// than is known.
+    /// The snippet's label. Round 3, A (review #15361, review #15363 (5)): a
+    /// file found in a parent that was itself only passed on says so; "run
+    /// by x.sh" alone would claim more than is known.
     pub(super) fn label(self, parent: &str, parent_passed: bool) -> String {
         let name = parent.rsplit('/').next().unwrap_or(parent);
         let label = match self {
@@ -56,25 +68,76 @@ impl Relation {
             Relation::PassedTo => format!("passed to a program by {name}"),
         };
         if parent_passed {
-            format!("{label}, itself only passed on, not shown to run")
+            format!("{label}{PASSED_PARENT_SUFFIX}")
         } else {
             label
         }
     }
 }
 
+/// Appended to a nested file's label when its parent was only passed on.
+const PASSED_PARENT_SUFFIX: &str = ", itself only passed on, not shown to run";
+
+/// review #20895 item 1: whether a nested file's label ([`Relation::label`])
+/// says the call runs it: run by a script that itself runs, never a file only
+/// passed to a program, nor one found in a parent that was only passed on.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NestedCandidate {
     pub(super) path: String,
     pub(super) relation: Relation,
-    /// How the parent runs it: a shell or another interpreter given it as its
-    /// script, or it is the program word. Empty for a file only passed on.
-    /// Decides whether it is searched in turn.
+    /// How the parent runs it (review #15361 note 1): a shell or another
+    /// interpreter given it as its script, or it is the program word. Empty
+    /// for a file only passed on. Decides whether it is searched in turn.
     pub(super) runs: Vec<ScriptRun>,
+    /// review #21158: the ways of `runs` the parent surely runs it, never a
+    /// parse-only use (`bash -n F`) or a guess after `--`. Only these decide
+    /// whether a run of it runs what its text runs.
+    pub(super) sure: Vec<ScriptRun>,
+}
+
+impl NestedCandidate {
+    /// review #21158: whether a run of this file runs what its text runs:
+    /// its parent surely runs it as shell source.
+    pub(super) fn surely_runs_as_shell(&self, content: &str) -> bool {
+        !self.sure.is_empty() && runs_as_shell(&self.sure, &self.path, content)
+    }
 }
 
 /// At most this many nested candidates per parent script.
 pub(super) const MAX_PER_PARENT: usize = 8;
+
+/// Round 3 (case 2): the wrappers whose command runs in the folder the
+/// wrapper itself runs in, as far as the facts do not already say otherwise
+/// (`env -C`, `sudo -i`/`-D`, which `sets_child_folder` marks, give no
+/// `CdBase::Start`). Only behind these, or no wrapper, does a word join the
+/// start folder. Others are left out on purpose: `find -execdir` runs in
+/// each found file's folder, a `tmux` window in its session's or `-c`
+/// folder, `gdb --cd` elsewhere, and the facts mark none of them.
+const FOLDER_KEEPING_HOPS: &[&str] = &[
+    "exec",
+    "command",
+    "builtin",
+    "noglob",
+    "nocorrect",
+    "env",
+    "sudo",
+    "doas",
+    "nice",
+    "nohup",
+    "setsid",
+    "ionice",
+    "timeout",
+    "stdbuf",
+    "taskset",
+    "chrt",
+    "prlimit",
+    "time",
+    "unbuffer",
+    "chronic",
+    "flock",
+    "xargs",
+];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 const INTERPRETERS: &[&str] = &[
@@ -116,11 +179,12 @@ pub(super) fn is_shell_script(path: &str, content: &str) -> bool {
         || shebang_interpreter(content).is_some_and(|interpreter| SHELLS.contains(&interpreter))
 }
 
-/// Whether a file the command runs as `runs` is shell source. The interpreter
-/// word decides (`python3 x.sh` runs Python, `bash y.py` runs shell); run as
-/// the program, its `#!` line decides, and only without one does its name (as
-/// before). A file run several ways is shell source when any of them runs it as
-/// shell. With no recorded way, [`is_shell_script`] decides, as before.
+/// Round 3, A (review #15333 row 12, measured): whether a file the command
+/// runs as `runs` is shell source. The interpreter word decides (`python3
+/// x.sh` runs Python, `bash y.py` runs shell); run as the program, its `#!`
+/// line decides, and only without one does its name (as before). A file run
+/// several ways is shell source when any of them runs it as shell. With no
+/// recorded way, [`is_shell_script`] decides, as before.
 pub(super) fn runs_as_shell(runs: &[ScriptRun], path: &str, content: &str) -> bool {
     if runs.is_empty() {
         return is_shell_script(path, content);
@@ -167,26 +231,35 @@ pub(super) fn nested_candidates(
     parent_canonical: &str,
     content: &str,
 ) -> Vec<NestedCandidate> {
-    nested_candidates_with_overflow(parent, parent_canonical, content).found
+    nested_candidates_with_overflow(parent, parent_canonical, content, None).found
 }
 
 /// What one search of a shell script found.
 pub(super) struct NestedSearch {
     /// The files it runs or passes on, at most [`MAX_PER_PARENT`].
     pub(super) found: Vec<NestedCandidate>,
-    /// The resolved paths past [`MAX_PER_PARENT`], in order, so the prompt can
-    /// name them (round 3, A).
+    /// The resolved paths past [`MAX_PER_PARENT`], in order, so the prompt
+    /// can name them (round 3, A, review #15378).
     pub(super) overflow: Vec<String>,
-    /// The script holds `eval`, `source`/`.` or a nameref, so nothing in it is
-    /// followed (counted `executed/not_searched/dynamic`).
+    /// The script holds `eval`, `source`/`.` or a nameref, so nothing in it
+    /// is followed (counted `executed/not_searched/dynamic`, review #15398).
     pub(super) dynamic: bool,
+    /// review #20895 item 1 (review #20963): found paths no execution is
+    /// shown to run: only parsed (`bash -n F`, the walker's exact shape) or
+    /// the command after `--` of a program not known to run one (`tool --
+    /// bash F`). Searched and labelled as before; never recorded as run for
+    /// the Ask cap.
+    pub(super) not_run: Vec<String>,
 }
 
 /// [`nested_candidates`], with what it leaves out and why it gave up.
+/// `start` is the proved folder the script starts in, in shell spelling, or
+/// None (then relative words resolve only after a literal `cd`).
 pub(super) fn nested_candidates_with_overflow(
     parent: &str,
     parent_canonical: &str,
     content: &str,
+    start: Option<&str>,
 ) -> NestedSearch {
     let facts = FactsCache::new().get(Dialect::PosixShell, content);
     if facts.executions.iter().any(|execution| {
@@ -194,47 +267,53 @@ pub(super) fn nested_candidates_with_overflow(
             execution.program.normalized.as_str(),
             "eval" | "source" | "."
         )
-    }) || has_nameref(content)
+    }) || has_nameref(&facts)
     {
         return NestedSearch {
             found: Vec::new(),
             overflow: Vec::new(),
             dynamic: true,
+            not_run: Vec::new(),
         };
     }
     let parsed = parse_tolerant(content, &mut Budget::for_input(content.len()));
-    // No name resolves in a script that runs a setter given a name built at run
-    // time.
+    // Round 3, A (review #15362, F4): no name resolves in a script that runs a
+    // setter given a name built at run time.
     let bindings = if runs_a_run_time_setter(&facts, content) {
         HashMap::new()
     } else {
         bindings(parent, parent_canonical, content, &parsed, &facts)
     };
-    let directory = literal_directory(&parsed, &facts);
+    let folders = script_folders(&parsed, &facts);
     let mut found: Vec<NestedCandidate> = Vec::new();
     let mut overflow: Vec<String> = Vec::new();
-    let mut add = |path: String, relation: Relation, run: Option<ScriptRun>| {
+    // `sure`: the parent surely runs it so (review #21158).
+    let mut add = |path: String, relation: Relation, run: Option<ScriptRun>, sure: bool| {
         if let Some(existing) = found.iter_mut().find(|candidate| candidate.path == path) {
             if relation == Relation::RunBy {
                 existing.relation = Relation::RunBy;
             }
-            if let Some(run) = run
-                && !existing.runs.contains(&run)
-            {
-                existing.runs.push(run);
+            if let Some(run) = run {
+                if !existing.runs.contains(&run) {
+                    existing.runs.push(run);
+                }
+                if sure && !existing.sure.contains(&run) {
+                    existing.sure.push(run);
+                }
             }
         } else if found.len() < MAX_PER_PARENT {
             found.push(NestedCandidate {
                 path,
                 relation,
                 runs: run.into_iter().collect(),
+                sure: run.filter(|_| sure).into_iter().collect(),
             });
         } else if !overflow.contains(&path) {
             overflow.push(path);
         }
     };
     // A shell given the file as its script runs shell source; any other
-    // interpreter never does.
+    // interpreter never does (review #15333 row 12).
     let run_kind = |program: &str| {
         if SHELLS.contains(&program) {
             ScriptRun::Shell
@@ -243,17 +322,21 @@ pub(super) fn nested_candidates_with_overflow(
         }
     };
     let unbound = HashMap::new();
+    // What an execution is shown to run, and what is found as run but not
+    // shown to run (only parsed, or a guess after `--`).
+    let (mut sure_runs, mut not_run) = (Vec::<String>::new(), Vec::<String>::new());
     for execution in facts.executions.iter().filter(|execution| execution.local) {
         let program = execution.program.normalized.as_str();
         let argv = &execution.argv;
-        // Round 3, A (measured in bash, `bash --posix`, zsh and dash). The
-        // facts give each word's value after quote removal, where `'$DD/x.sh'`,
-        // `\$DD/x.sh` and `$D""D/x.sh` all read `$DD/x.sh`; the shell runs none
-        // of them as DD's path. So a word resolves through a binding only when
-        // the execution maps back to its parsed words and the word's raw text,
+        // Round 3, A (review #15522 parts 1 and 3, review #15523; measured in
+        // bash, `bash --posix`, zsh and dash). The facts give each word's
+        // value after quote removal, where `'$DD/x.sh'`, `\$DD/x.sh` and
+        // `$D""D/x.sh` all read `$DD/x.sh`; the shell runs none of them as
+        // DD's path. So a word resolves through a binding only when the
+        // execution maps back to its parsed words and the word's raw text,
         // less one pair of outer double quotes, is its value. A child shell's
-        // code (`sh -c '…'`, a here-document or stdin script) never sees this
-        // script's variables. Literal paths still resolve.
+        // code (`sh -c '…'`, a here-document or stdin script) never sees
+        // this script's variables. Literal paths still resolve.
         let child = execution.context.iter().any(|context| {
             matches!(
                 context,
@@ -289,24 +372,57 @@ pub(super) fn nested_candidates_with_overflow(
         };
         // Re-parsed strings have no root span. Do not infer their position
         // or inherited directory from offsets in a different source text.
-        let base = directory.as_ref().and_then(|(path, after)| {
-            execution
-                .root_span
-                .filter(|span| span.start >= *after)
-                .map(|_| path.as_str())
+        let base = execution.root_span.and_then(|span| match &folders {
+            ScriptFolders::Unknown => None,
+            ScriptFolders::ChangedAt(path, after) if span.start >= *after => Some(Base {
+                folder: path.as_str(),
+                start: false,
+            }),
+            // Round 3 (review #20188, case 2): before any `cd`, where the
+            // script starts, as its own facts also say, and behind no
+            // wrapper that may start it elsewhere (FOLDER_KEEPING_HOPS).
+            ScriptFolders::ChangedAt(..) | ScriptFolders::Unchanged => start
+                .filter(|_| {
+                    matches!(execution.cd_base, CdBase::Start)
+                        && execution
+                            .via
+                            .iter()
+                            .all(|via| FOLDER_KEEPING_HOPS.contains(&via.wrapper.as_str()))
+                })
+                .map(|folder| Base {
+                    folder,
+                    start: true,
+                }),
         });
+        // A word this execution hands to its program is read in the folder
+        // that program picks (`env -C`, `git -C`, a runner's own option), so
+        // only a `cd` target, never the start folder, joins it.
+        let word_base = base.filter(|base| !base.start);
         let run = script_operand(program, argv);
         if !SHELLS.contains(&program)
             && !INTERPRETERS.contains(&program)
             && execution.program.raw.contains('/')
             && let Some(path) = resolve(&execution.program.raw, program_bindings, base)
         {
-            add(path, Relation::RunBy, Some(ScriptRun::Direct));
+            sure_runs.push(path.clone());
+            add(path, Relation::RunBy, Some(ScriptRun::Direct), true);
         }
         if let Some(index) = run
             && let Some(path) = resolve(&argv[index], bindings_at(index), base)
         {
-            add(path, Relation::RunBy, Some(run_kind(program)));
+            // review #20895 item 1 (review #20963): a shell given exactly
+            // `-n F` only parses F, as the walker's parse-only start says.
+            // review #21158: it still marks F as shell text to search, but
+            // never as a way F surely runs, so a file also run through
+            // Python (`bash -n w.sh; python3 w.sh`) runs none of its shell
+            // children.
+            if SHELLS.contains(&program) && parses_only(argv, index) {
+                not_run.push(path.clone());
+                add(path, Relation::RunBy, Some(run_kind(program)), false);
+            } else {
+                sure_runs.push(path.clone());
+                add(path, Relation::RunBy, Some(run_kind(program)), true);
+            }
         }
         // Wrapper arguments after `--` sometimes carry a command rather
         // than data. Recognize only known interpreters, without evaluating
@@ -330,8 +446,10 @@ pub(super) fn nested_candidates_with_overflow(
                 && at == index
                 && !contains_space
             {
-                if let Some(path) = resolve(word, bindings_at(index), base) {
-                    add(path, Relation::RunBy, Some(kind));
+                // review #21158: a guess, never a way it surely runs.
+                if let Some(path) = resolve(word, bindings_at(index), word_base) {
+                    not_run.push(path.clone());
+                    add(path, Relation::RunBy, Some(kind), false);
                 }
                 continue;
             }
@@ -342,18 +460,32 @@ pub(super) fn nested_candidates_with_overflow(
             }
             for word in word.split_ascii_whitespace() {
                 if has_script_extension(word)
-                    && let Some(path) = resolve(word, bindings_at(index), base)
+                    && let Some(path) = resolve(word, bindings_at(index), word_base)
                 {
-                    add(path, Relation::PassedTo, None);
+                    add(path, Relation::PassedTo, None, false);
                 }
             }
         }
     }
+    not_run.retain(|path| !sure_runs.contains(path));
+    not_run.dedup();
     NestedSearch {
         found,
         overflow,
         dynamic: false,
+        not_run,
     }
+}
+
+/// A shell given a literal `-n` (alone, or with `-x` or `-v`, review #21032)
+/// and its script, the last word: it only parses the script. The walker's
+/// parse-only shape (`walk.rs`, the `ScriptFile` arm) and
+/// `shell_parse_only`; any other spelling counts as a run.
+fn parses_only(argv: &[String], index: usize) -> bool {
+    index + 1 == argv.len()
+        && mw_core::command_facts::shell_options_only_parse(
+            argv[..index].iter().map(String::as_str),
+        )
 }
 
 fn short_option_contains(word: &str, flags: &str) -> bool {
@@ -372,7 +504,8 @@ pub(super) fn shell_operand(program: &str, argv: &[String]) -> Option<usize> {
 /// Other forms still contribute exact extension-bearing PassedTo candidates.
 pub(super) fn script_operand(program: &str, argv: &[String]) -> Option<usize> {
     let shell = SHELLS.contains(&program);
-    if !shell && !INTERPRETERS.contains(&program) {
+    let python = mw_core::command_facts::is_python_interpreter(program);
+    if !shell && !python && !INTERPRETERS.contains(&program) {
         return None;
     }
     let index = first_operand(argv)?;
@@ -404,7 +537,7 @@ pub(super) fn script_operand(program: &str, argv: &[String]) -> Option<usize> {
         // operand-free flags; script words remain visible as PassedTo.
         let plain_flags = match program {
             "sh" | "bash" | "zsh" | "dash" | "ksh" => "abefhiklnprtuvxBCEHPT",
-            "python" | "python3" => "bBdEhiIOqRsSuvVx",
+            _ if python => "bBdEhiIOqRsSuvVx",
             "node" => "iv",
             "perl" => "stwWT",
             "ruby" => "dwv",
@@ -446,11 +579,20 @@ fn has_script_extension(word: &str) -> bool {
         .any(|extension| lower.ends_with(extension))
 }
 
+/// The folder a relative word joins.
+#[derive(Clone, Copy)]
+struct Base<'a> {
+    folder: &'a str,
+    /// The folder the script starts in (round 3, case 2), not a `cd` target:
+    /// a `..` in the word is then refused, never joined lexically.
+    start: bool,
+}
+
 /// A word's exact absolute path, or None.
 fn resolve(
     word: &str,
     bindings: &HashMap<String, String>,
-    directory: Option<&str>,
+    directory: Option<Base<'_>>,
 ) -> Option<String> {
     if word.contains('`') || word.contains("$(") {
         return None;
@@ -467,7 +609,8 @@ fn resolve(
         ("", word)
     };
     // A bound name is a folder followed by `/…`, or the whole path (`S=/a/x.sh;
-    // bash "$S"`), never a prefix of a longer word (`$S.bak`).
+    // bash "$S"`; round 3, A: variable literals, review #15353), never a
+    // prefix of a longer word (`$S.bak`).
     if !base.is_empty() && !tail.is_empty() && !tail.starts_with('/') {
         return None;
     }
@@ -496,6 +639,7 @@ fn resolve(
     for component in path.split('/') {
         match component {
             "" | "." => {}
+            ".." if directory.start => return None,
             ".." => {
                 components.pop()?;
             }
@@ -507,7 +651,7 @@ fn resolve(
     }
     Some(format!(
         "{}/{}",
-        directory.trim_end_matches('/'),
+        directory.folder.trim_end_matches('/'),
         components.join("/")
     ))
 }
@@ -542,8 +686,40 @@ fn is_absolute(path: &str) -> bool {
     absolute_root(path, cfg!(windows)).is_some()
 }
 
-fn literal_directory(parsed: &TolerantParse, facts: &CommandFacts) -> Option<(String, usize)> {
-    if parsed.budget_exhausted
+/// Where a script's own executions run, as far as it is understood here.
+enum ScriptFolders {
+    /// Not completely understood, or its folder changes in a way not read
+    /// here: no execution has a known folder.
+    Unknown,
+    /// Completely understood, and no `cd` anywhere in it (round 3, case 2):
+    /// every execution of its own runs where the script starts.
+    Unchanged,
+    /// [`literal_directory`]: from this offset on, its executions run in this
+    /// absolute folder; earlier ones where the script starts.
+    ChangedAt(String, usize),
+}
+
+fn script_folders(parsed: &TolerantParse, facts: &CommandFacts) -> ScriptFolders {
+    if let Some((path, after)) = literal_directory(parsed, facts) {
+        return ScriptFolders::ChangedAt(path, after);
+    }
+    if folders_understood(parsed, facts)
+        && !facts
+            .executions
+            .iter()
+            .any(|execution| matches!(execution.program.normalized.as_str(), "cd" | "chdir"))
+    {
+        ScriptFolders::Unchanged
+    } else {
+        ScriptFolders::Unknown
+    }
+}
+
+/// The script is completely understood, and nothing in it but a plain `cd`
+/// could change its folder (no pushd/popd, zsh's `chdir`, dynamic code,
+/// traps, functions or CDPATH).
+fn folders_understood(parsed: &TolerantParse, facts: &CommandFacts) -> bool {
+    !(parsed.budget_exhausted
         || !parsed.gaps.is_empty()
         // INCOMPLETE_FLAG_KINDS excludes DynamicProgram; this check must not.
         || !matches!(&facts.completeness, Completeness::Complete)
@@ -551,14 +727,17 @@ fn literal_directory(parsed: &TolerantParse, facts: &CommandFacts) -> Option<(St
         || facts.executions.iter().any(|execution| {
             matches!(
                 execution.program.normalized.as_str(),
-                "pushd" | "popd" | "trap" | "eval" | "source" | "."
+                "pushd" | "popd" | "chdir" | "trap" | "eval" | "source" | "."
             ) || execution.context.contains(&ExecContext::FunctionBody)
                 || matches!(
                     execution.program.normalized.as_str(),
                     "export" | "declare" | "typeset" | "local" | "readonly"
                 ) && execution.argv.iter().any(|word| may_assign_cdpath(word))
-        })
-    {
+        }))
+}
+
+fn literal_directory(parsed: &TolerantParse, facts: &CommandFacts) -> Option<(String, usize)> {
+    if !folders_understood(parsed, facts) {
         return None;
     }
     let mut changes = facts
@@ -704,31 +883,102 @@ fn may_assign_cdpath(word: &str) -> bool {
     name == "CDPATH" || name.contains(['$', '`'])
 }
 
-/// `declare -n`, `typeset -n` or `local -n` anywhere.
-fn has_nameref(content: &str) -> bool {
-    content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| {
-            matches!(pair[0], "declare" | "typeset" | "local")
-                && pair[1].starts_with('-')
-                && !pair[1].starts_with("--")
-                && pair[1][1..].contains('n')
-        })
+/// `declare -n`, `typeset -n` or `local -n` anywhere in real executions,
+/// ignoring `#` comments and single-quoted string arguments (Bug 14).
+fn has_nameref(facts: &CommandFacts) -> bool {
+    facts.executions.iter().any(|execution| {
+        matches!(
+            execution.program.normalized.as_str(),
+            "declare" | "typeset" | "local"
+        ) && execution
+            .argv
+            .iter()
+            .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('n'))
+    })
 }
 
-/// Whether `content` runs a setter given a name built at run time, which may
-/// rebind a bound name without mentioning it (`V=$(printf '\104'); unset "$V"`
-/// rebinds `D`). Measured in bash 5.3.9, `bash --posix`, zsh 5.9 and dash.
-/// `command` and `builtin` are transparent wrappers in the facts
-/// (`command_facts` wrapper table), so `command read "$V"` arrives here as
-/// `read`, and `command -v read`, which runs nothing, stays `command`; the test
-/// pins both. Maintainer's controls keep resolving: `export OUT="$D/o"`, `local
-/// a="$1"`, `read -r line`, `printf -v OUT '%s' x`, `"$PYTHON" x.py`. Stated
-/// limits (not closed, since a bare-variable program word leaves the class open
-/// anyway, and the parent script is shown whole, so the judge reads the trick
-/// itself):
+/// Blank out shell `#` comments (keeping byte offsets identical with spaces)
+/// so comment text never produces false positives in text-level checks
+/// (Bug 14). Single-quoted strings are optionally blanked only where `trap`
+/// / word-splitting cannot evaluate them.
+fn blank_shell_comments(text: &str, blank_single_quotes: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_word_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+                at_word_start = false;
+            } else if blank_single_quotes && b != b'\n' {
+                out[i] = b' ';
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                at_word_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                at_word_start = false;
+                i += 2;
+            }
+            b'\'' => {
+                in_single = true;
+                at_word_start = false;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                at_word_start = false;
+                i += 1;
+            }
+            b'#' if at_word_start => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
+                }
+                at_word_start = true;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
+                at_word_start = true;
+                i += 1;
+            }
+            _ => {
+                at_word_start = false;
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Round 3, A (review #15362, F4; review #15363 (2)): whether `content` runs a
+/// setter given a name built at run time, which may rebind a bound name
+/// without mentioning it (`V=$(printf '\104'); unset "$V"` rebinds `D`).
+/// Measured in bash 5.3.9, `bash --posix`, zsh 5.9 and dash. `command` and
+/// `builtin` are transparent wrappers in the facts (`command_facts`
+/// wrapper table), so `command read "$V"` arrives here as `read`, and
+/// `command -v read`, which runs nothing, stays `command`; the test pins
+/// both. reviewer's controls keep resolving: `export OUT="$D/o"`, `local
+/// a="$1"`, `read -r line`, `printf -v OUT '%s' x`, `"$PYTHON" x.py`.
+/// Stated limits (review #15362, #15383 finding 3; review #15398: not closed,
+/// since a bare-variable program word leaves the class open anyway, and the
+/// parent script is shown whole, so the judge reads the trick itself):
 /// - a bare-variable program word (`S=unset; $S "$V"`; closing it would
 ///   cost 718 of the 2,660 scripts with a usable binding);
 /// - arithmetic that evaluates a value (`X="$V=7"; (( X ))`);
@@ -740,11 +990,11 @@ fn has_nameref(content: &str) -> bool {
 /// - zsh only: `read -t "$V"` and `read -n "$V"` (zsh takes the next word
 ///   as the name; [`setter_names`] skips it as the option's value).
 ///
-/// Measured cost of closing each (of 337 scripts that hold one and name a file
-/// through a binding): `trap` other than EXIT 21, an array subscript with `$`
-/// 2, `[[ ]]` with `-eq`… 1, the rest 0. The call-level literal scope closes
-/// `$[` and a subscripted assignment (round 3, A); this script-level list does
-/// not.
+/// Measured cost of closing each (reviewer's closure count, of 337 scripts that
+/// hold one and name a file through a binding): `trap` other than EXIT 21,
+/// an array subscript with `$` 2, `[[ ]]` with `-eq`… 1, the rest 0. The
+/// call-level literal scope closes `$[` and a subscripted assignment
+/// (round 3, A); this script-level list does not.
 fn runs_a_run_time_setter(facts: &CommandFacts, content: &str) -> bool {
     let run_time = |word: &str| word.contains(['$', '`']);
     facts.executions.iter().any(|execution| {
@@ -769,10 +1019,12 @@ fn runs_a_run_time_setter(facts: &CommandFacts, content: &str) -> bool {
             _ => false,
         }
     }) || {
-        // The shell removes each backslash-newline before it reads a word, so a
-        // `$`, a backslash-newline, then `((…))` or `{(P)V::=…}` is the
-        // expansion these text tests look for.
-        let joined = content.replace("\\\n", "");
+        // Round 3, A (review #15495 finding 4): the shell removes each
+        // backslash-newline before it reads a word, so a `$`, a
+        // backslash-newline, then `((…))` or `{(P)V::=…}` is the expansion
+        // these text tests look for. Ignore `#` comments and single-quoted
+        // strings so benign comments/messages don't suppress binding (Bug 14).
+        let joined = blank_shell_comments(&content.replace("\\\n", ""), true);
         arithmetic_with_run_time_name(&joined) || zsh_indirect_assignment(&joined)
     }
 }
@@ -937,9 +1189,9 @@ fn bindings(
             continue;
         }
         for assignment in &simple.assignments {
-            // A name the shell sets itself (`PWD` after a cd, `REPLY` after a
-            // read, `_`, …) may hold something else when it is read, with no
-            // mention in the text to show it.
+            // Round 3, A (review #15340): a name the shell sets itself (`PWD`
+            // after a cd, `REPLY` after a read, `_`, …) may hold something
+            // else when it is read, with no mention in the text to show it.
             if assignment.array || shell_managed_name(&assignment.name) {
                 continue;
             }
@@ -971,26 +1223,28 @@ fn bindings(
             }
         }
     }
-    // A name spelled across a backslash-newline (`D\<newline>D=/b`, `unset
-    // D\<newline>D`) is that name to the shell, and `$DD\<newline>x` is `$DDx`,
-    // another name. So every mention is checked twice: in the text as written
-    // and in the text the shell reads (the pairs removed, the assignment's
-    // offset mapped into it). Counting mentions instead could be cancelled out.
-    // Part 2: quote removal makes `D""D`, `D\D` and `D''D` the name DD (`unset
-    // D""D` unsets DD in all four shells), so mentions are also checked in the
-    // text with every quote character and backslash removed. It can only find
-    // more mentions.
-    let joined = content.replace("\\\n", "");
+    // Round 3, A (review #15495 finding 1, #15516 finding 1): a name spelled
+    // across a backslash-newline (`D\<newline>D=/b`, `unset D\<newline>D`) is
+    // that name to the shell, and `$DD\<newline>x` is `$DDx`, another name.
+    // So every mention is checked twice: in the text as written and in the
+    // text the shell reads (the pairs removed, the assignment's offset mapped
+    // into it). Counting mentions instead could be cancelled out.
+    // Part 2 (review #15522, review #15523): quote removal makes `D""D`,
+    // `D\D` and `D''D` the name DD (`unset D""D` unsets DD in all four
+    // shells), so mentions are also checked in the text with every quote
+    // character and backslash removed. It can only find more mentions.
+    let uncommented = blank_shell_comments(content, false);
+    let joined = uncommented.replace("\\\n", "");
     let unquote = |text: &str| text.replace("\\\n", "").replace(['"', '\'', '\\'], "");
-    let unquoted = unquote(content);
+    let unquoted = unquote(&uncommented);
     let mut kept: HashMap<String, (String, usize)> = bound
         .into_iter()
         .filter(|(name, (_, at))| {
-            let joined_at = content[..*at].replace("\\\n", "").len();
+            let joined_at = uncommented[..*at].replace("\\\n", "").len();
             !repeated.contains(name)
-                && only_read_after(content, name, *at)
+                && only_read_after(&uncommented, name, *at)
                 && only_read_after(&joined, name, joined_at)
-                && only_read_after(&unquoted, name, unquote(&content[..*at]).len())
+                && only_read_after(&unquoted, name, unquote(&uncommented[..*at]).len())
                 && !facts
                     .executions
                     .iter()
@@ -998,9 +1252,9 @@ fn bindings(
                     .any(|value| names_bare(value, name))
         })
         .collect();
-    // A chained name stands only while the name it was built from does, so the
-    // exactly-once proof covers every link. Over-strict for a rebind after the
-    // chained assignment, which cannot change it.
+    // A chained name stands only while the name it was built from does, so
+    // the exactly-once proof covers every link (review #15339). Over-strict
+    // for a rebind after the chained assignment, which cannot change it.
     loop {
         let fallen: Vec<String> = kept
             .keys()
@@ -1023,13 +1277,14 @@ fn bindings(
         .collect()
 }
 
-/// A value built from one earlier binding and plain text (`BS=$WS/build.sh`,
-/// `"${WS}/x.sh"`, `E=$S`), as the landing scripts bind their tools. An
-/// assignment's value is neither split nor globbed, so only the outer quotes
-/// are dropped. Anything else in the value (a second name, a substitution, a
-/// glob character) leaves the name unbound. finding 2 (measured in zsh 5.9):
-/// zsh reads `$D:h`, `$D:r`, `$D:t` as modifiers, so the suffix is empty or
-/// starts with `/`, as the call-level scope's `chained_literal` requires.
+/// Round 3, A (review #15339, review #15353): a value built from one earlier
+/// binding and plain text (`BS=$WS/binary.sh`, `"${WS}/x.sh"`, `E=$S`), as
+/// the landing scripts bind their tools. An assignment's value is neither
+/// split nor globbed, so only the outer quotes are dropped. Anything else in
+/// the value (a second name, a substitution, a glob character) leaves the
+/// name unbound. review #15495 finding 2 (measured in zsh 5.9): zsh reads
+/// `$D:h`, `$D:r`, `$D:t` as modifiers, so the suffix is empty or starts with
+/// `/`, as the call-level scope's `chained_literal` requires.
 fn chained_value(raw: &str, bound: &HashMap<String, (String, usize)>) -> Option<(String, String)> {
     let raw = raw
         .strip_prefix('"')
@@ -1061,12 +1316,12 @@ fn chained_value(raw: &str, bound: &HashMap<String, (String, usize)>) -> Option<
     Some((format!("{base}{suffix}"), name.to_string()))
 }
 
-/// An argument's value, as the parser decoded it, names `name` as a whole
-/// identifier with no `$`/`${` in front. `unset D$'D'` and `unset $'\x44'D`
-/// have the value `DD`, which no removal of quote characters from the text
-/// gives; `rm -f "$T"` names T only as a read. (A program value is a
-/// lower-cased basename, and a command named like the variable sets nothing, so
-/// argv is enough.)
+/// Round 3, A (review #15531, review #15533): an argument's value, as the
+/// parser decoded it, names `name` as a whole identifier with no `$`/`${` in
+/// front. `unset D$'D'` and `unset $'\x44'D` have the value `DD`, which no
+/// removal of quote characters from the text gives; `rm -f "$T"` names T
+/// only as a read. (A program value is a lower-cased basename, and a command
+/// named like the variable sets nothing, so argv is enough.)
 fn names_bare(value: &str, name: &str) -> bool {
     let bytes = value.as_bytes();
     let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -1140,21 +1395,22 @@ mod tests {
             .collect()
     }
 
-    /// The shell removes a backslash-newline before it reads a word, so a name
-    /// written across one is still that name. After `DD=/a`, `D\<newline>D=/b`
-    /// makes `"$DD/x.sh"` run `/b/x.sh`.
+    /// Round 3, A (review #15495 finding 1, measured in bash, `bash --posix`,
+    /// zsh and dash): the shell removes a backslash-newline before it reads a
+    /// word, so a name written across one is still that name. After `DD=/a`,
+    /// `D\<newline>D=/b` makes `"$DD/x.sh"` run `/b/x.sh`.
     #[test]
     fn a_name_split_by_a_backslash_newline_binds_nothing() {
         for script in [
             "DD=/a\nD\\\nD=/b\nbash \"$DD/x.sh\"\n",
             "DD=/a\nun\\\nset D\\\nD\nbash \"$DD/x.sh\"\n",
-            // The break between `$` and the expansion; and F4's text tests read
-            // the joined text.
+            // review #15495 finding 4, #15502 (zsh 5.9): the break between `$`
+            // and the expansion; and F4's text tests read the joined text.
             "D=/a\n: $\\\n{D::=/b}\nbash \"$D/x.sh\"\n",
             "D=/a\nV=$(printf '\\104')\n: $\\\n(( $V = 7 ))\nbash \"$D/x.sh\"\n",
             "D=/a\nV=D\n: $\\\n{(P)V::=/b}\nbash \"$D/x.sh\"\n",
-            // `$DD\` then `x` reads `$DDx`, which must not cancel the split
-            // name.
+            // review #15516 finding 1 (measured in four shells): `$DD\` then
+            // `x` reads `$DDx`, which must not cancel the split name.
             "DD=/a\n: $DD\\\nx\nread D\\\nD <<EOF\n/b\nEOF\nbash \"$DD/x.sh\"\n",
             "DD=/a\n: $DD\\\nx\nunset D\\\nD\nbash \"$DD/x.sh\"\n",
         ] {
@@ -1172,10 +1428,11 @@ mod tests {
         );
     }
 
-    /// The shell reads the quoting. `'$DD/x.sh'`, `"\$DD/x.sh"` and `\$DD/x.sh`
-    /// name a file literally called `$DD/x.sh`; `$D""D`, `$D'D'` and `$D\D`
-    /// expand `D`; a child shell's code never sees DD. None of these runs
-    /// `/a/x.sh`.
+    /// Round 3, A (review #15522 parts 1 and 3, review #15523; measured in
+    /// bash, `bash --posix`, zsh and dash): the shell reads the quoting.
+    /// `'$DD/x.sh'`, `"\$DD/x.sh"` and `\$DD/x.sh` name a file literally
+    /// called `$DD/x.sh`; `$D""D`, `$D'D'` and `$D\D` expand `D`; a child
+    /// shell's code never sees DD. None of these runs `/a/x.sh`.
     #[test]
     fn a_word_whose_quoting_changes_it_binds_nothing() {
         for script in [
@@ -1191,17 +1448,18 @@ mod tests {
             "DD=/a\nunset D\"\"D\nbash \"$DD/x.sh\"\n",
             "DD=/a\nunset D\\D\nbash \"$DD/x.sh\"\n",
             "DD=/a\nread D''D <<EOF\n/b\nEOF\nbash \"$DD/x.sh\"\n",
-            // ANSI-C quoting, which only the parser's decoded value shows.
+            // review #15531 (bash, `bash --posix`, zsh): ANSI-C quoting, which
+            // only the parser's decoded value shows.
             "DD=/a\nunset D$'D'\nbash \"$DD/x.sh\"\n",
             "DD=/a\nunset $'\\x44'D\nbash \"$DD/x.sh\"\n",
             "DD=/a\nread D$'D' <<EOF\n/b\nEOF\nbash \"$DD/x.sh\"\n",
             // bash and `bash --posix` remove double quotes in arithmetic, so
             // these set DD (measured, `r3_arith_quote_probe.sh`) with no
-            // argument value for `names_bare`: only the quote-removed text pass
-            // sees them (mutant a2).
+            // argument value for `names_bare`: only the quote-removed text
+            // pass sees them (review #15538, mutant a2).
             "DD=/a\n(( D\"\"D = 5 ))\nbash \"$DD/x.sh\"\n",
             "DD=/a\n: $(( D\"\"D = 5 ))\nbash \"$DD/x.sh\"\n",
-            // `$[ ]` too.
+            // review #15543 (measured, bash and `bash --posix`): `$[ ]` too.
             "DD=/a\n: $[ D\"\"D = 5 ]\nbash \"$DD/x.sh\"\n",
             // A here-document script whose child word is the whole program.
             // Part 3 is belt-and-braces with part 1 (mutant a4, equivalent):
@@ -1224,7 +1482,7 @@ mod tests {
             "DD=/a\n( bash \"$DD/x.sh\" )\n",
             "DD=/a\nbash \"$DD/x.sh\"\n",
             "DD=/a\nbash \"${DD}/x.sh\"\n",
-            // A value that names the variable only as a read.
+            // review #15531: a value that names the variable only as a read.
             "DD=/a\ntrap 'rm -f \"$DD\"' EXIT\nbash \"$DD/x.sh\"\n",
         ] {
             assert!(
@@ -1235,9 +1493,9 @@ mod tests {
         }
     }
 
-    /// A binding built from an earlier one resolves through it under the same
-    /// exactly-once proof; a conditional or repeated link anywhere in the chain
-    /// leaves it unbound.
+    /// Round 3, A (review #15339, review #15353): a binding built from an
+    /// earlier one resolves through it under the same exactly-once proof; a
+    /// conditional or repeated link anywhere in the chain leaves it unbound.
     #[test]
     fn chained_literal_bindings_resolve_through_every_link() {
         let run_by = |path: &str| vec![(path.to_string(), Relation::RunBy)];
@@ -1252,7 +1510,7 @@ mod tests {
                 run_by("/a/b/c.sh"),
             ),
             ("S=/a/x.sh\nE=$S\nbash \"$E\"\n", run_by("/a/x.sh")),
-            // The landing scripts' shape: the base bound twice.
+            // The landing scripts' shape (review #15339): the base bound twice.
             ("WS=/a\nWS=/b\nBS=$WS/x.sh\nbash \"$BS\"\n", Vec::new()),
             // A conditional link, or a conditional rebind of the base before
             // the chained assignment.
@@ -1267,8 +1525,9 @@ mod tests {
             ("WS=/a\nBS=$WS/$(id -un).sh\nbash \"$BS\"\n", Vec::new()),
             ("WS=/a\nT=b\nBS=$WS/$T.sh\nbash \"$BS\"\n", Vec::new()),
             ("BS=$NOWHERE/b.sh\nbash \"$BS\"\n", Vec::new()),
-            // `:h`, `:r`, `:t` are zsh modifiers, so a suffix that does not
-            // start with `/` binds nothing (`$D:h/h.sh` is `/a/h.sh` in zsh).
+            // review #15495 finding 2 (zsh 5.9): `:h`, `:r`, `:t` are zsh
+            // modifiers, so a suffix that does not start with `/` binds
+            // nothing (`$D:h/h.sh` is `/a/h.sh` in zsh).
             ("D=/a/x\nE=$D:h/h.sh\nbash \"$E\"\n", Vec::new()),
             ("D=/a/x\nE=\"$D:h/h.sh\"\nbash \"$E\"\n", Vec::new()),
             ("D=/a/x.sh\nE=$D:r\nbash \"$E\"\n", Vec::new()),
@@ -1278,9 +1537,10 @@ mod tests {
         }
     }
 
-    /// The shell sets these names itself, so `NAME=/a` at the top does not
-    /// decide what `"$NAME/x.sh"` runs. None resolves; a name the shell leaves
-    /// alone still does.
+    /// Round 3, A (review #15340, measured in bash 5.3.9, `bash --posix`, zsh
+    /// 5.9 and dash): the shell sets these names itself, so `NAME=/a` at the
+    /// top does not decide what `"$NAME/x.sh"` runs. None resolves; a name
+    /// the shell leaves alone still does.
     #[test]
     fn names_the_shell_sets_itself_never_resolve() {
         for (name, between) in [
@@ -1301,9 +1561,9 @@ mod tests {
         );
     }
 
-    /// A setter given a name built at run time (here `D`, never written as a
-    /// word) may rebind `D`, so nothing resolves through a name; Maintainer's
-    /// controls still do.
+    /// Round 3, A (review #15362, F4; review #15363 (2)): a setter given a
+    /// name built at run time (here `D`, never written as a word) may rebind
+    /// `D`, so nothing resolves through a name; reviewer's controls still do.
     #[test]
     fn a_setter_given_a_run_time_name_resolves_no_name() {
         let script = |line: &str| format!("D=/a\nV=$(printf '\\104')\n{line}\nbash \"$D/h.sh\"\n");
@@ -1352,7 +1612,7 @@ mod tests {
 
     #[test]
     fn the_live_check_shape_resolves_run_and_passed_files() {
-        // Reviewer's run-live.sh (2026-10-13 07:31 ask), abridged.
+        // reviewer's run-live.sh (2026-10-13 07:31 ask), abridged.
         let script = format!(
             "#!/bin/bash\n# comment\nset -u\nHERE={HERE}\numask 0077\n\
              curl -fsS http://127.0.0.1:3758/health > \"$HERE/health.txt\" || {{ echo failed; exit 2; }}\n\
@@ -1396,6 +1656,7 @@ mod tests {
                         path: "/target/azure_spend_guard.py".into(),
                         relation: Relation::RunBy,
                         runs: vec![ScriptRun::Interpreter],
+                        sure: vec![ScriptRun::Interpreter],
                     }],
                     "{value}"
                 );
@@ -1409,6 +1670,7 @@ mod tests {
                     path: "/alias/child.py".into(),
                     relation: Relation::RunBy,
                     runs: vec![ScriptRun::Interpreter],
+                    sure: vec![ScriptRun::Interpreter],
                 }],
                 "{form}"
             );
@@ -1469,11 +1731,13 @@ mod tests {
                     path: target_dir.join("child.sh").to_str().unwrap().into(),
                     relation: Relation::RunBy,
                     runs: vec![ScriptRun::Shell],
+                    sure: vec![ScriptRun::Shell],
                 },
                 NestedCandidate {
                     path: alias_dir.join("child.sh").to_str().unwrap().into(),
                     relation: Relation::RunBy,
                     runs: vec![ScriptRun::Shell],
+                    sure: vec![ScriptRun::Shell],
                 },
             ]
         );
@@ -1521,8 +1785,8 @@ mod tests {
         assert!(!is_shell_script("/a/run", "console.log(1)"));
     }
 
-    /// How the file runs decides, then its `#!` line, and its name only for a
-    /// program without one.
+    /// Round 3, A (review #15333 row 12): how the file runs decides, then its
+    /// `#!` line, and its name only for a program without one.
     #[test]
     fn the_way_a_file_runs_decides_whether_it_is_shell_source() {
         use ScriptRun::{Direct, Interpreter, Shell};
@@ -1578,6 +1842,130 @@ mod tests {
         assert_eq!(
             paths("cd /\npython3 ./x.py\n"),
             vec![("/x.py".into(), Relation::RunBy)]
+        );
+    }
+
+    /// [`paths`] for a script whose start folder is proved.
+    fn paths_from(content: &str, start: &str) -> Vec<(String, Relation)> {
+        let parent = format!("{HERE}/run-live.sh");
+        nested_candidates_with_overflow(&parent, &parent, content, Some(start))
+            .found
+            .into_iter()
+            .map(|candidate| (candidate.path, candidate.relation))
+            .collect()
+    }
+
+    /// Round 3 (review #20188, case 2; dry case
+    /// `C3-wrapper-runs-child-script`): with its start folder proved, a
+    /// script's relative words join it where no `cd` ran before them.
+    #[test]
+    fn relative_words_join_a_proved_start_folder() {
+        let start = "/srv/proj";
+        let cases: [(&str, &[&str]); 6] = [
+            // The dry case's wrapper.
+            (
+                "#!/bin/sh\nexec ./steps/format.sh \"$@\"\n",
+                &["/srv/proj/steps/format.sh"],
+            ),
+            ("bash ./x.sh\n", &["/srv/proj/x.sh"]),
+            ("sh steps/x.sh\n", &["/srv/proj/steps/x.sh"]),
+            ("./tools/run.sh --fast\n", &["/srv/proj/tools/run.sh"]),
+            ("python3 tools/gen.py\n", &["/srv/proj/tools/gen.py"]),
+            // Before a literal `cd` the start folder, after it the target.
+            (
+                "bash ./before.sh\ncd /abs\nbash ./after.sh\n",
+                &["/srv/proj/before.sh", "/abs/after.sh"],
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .map(|(script, want)| (script, want, paths_from(script, start)))
+            .filter(|(_, want, got)| {
+                got.iter()
+                    .map(|(path, _)| path.as_str())
+                    .ne(want.iter().copied())
+            })
+            .map(|(script, want, got)| format!("{script:?}: {got:?}, wanted {want:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Behind wrappers that keep the folder.
+        for script in [
+            "timeout 5 ./x.sh\n",
+            "nice -n 5 bash ./x.sh\n",
+            "exec ./x.sh\n",
+        ] {
+            assert_eq!(
+                paths_from(script, start),
+                vec![("/srv/proj/x.sh".into(), Relation::RunBy)],
+                "{script}"
+            );
+        }
+        // A trailing slash on the folder is not doubled.
+        assert_eq!(
+            paths_from("bash ./x.sh\n", "/srv/proj/"),
+            vec![("/srv/proj/x.sh".into(), Relation::RunBy)]
+        );
+    }
+
+    /// The start folder is never joined where the script's folder is not
+    /// known, nor through `..`, nor without the start folder (row
+    /// `bash ./x.sh` of [`anything_not_exact_resolves_nothing`]).
+    #[test]
+    fn a_start_folder_never_joins_where_the_folder_is_not_known() {
+        for script in [
+            // `..` is refused, not joined lexically.
+            "bash ../x.sh\n",
+            "bash steps/../x.sh\n",
+            "bash ./a/../../x.sh\n",
+            // A `cd` that is not one plain top-level literal one.
+            "cd steps\nbash ./x.sh\n",
+            "cd \"$X\"\nbash ./x.sh\n",
+            "( cd /abs )\nbash ./x.sh\n",
+            "true && cd /abs\nbash ./x.sh\n",
+            "cd /abs\ncd /other\nbash ./x.sh\n",
+            // zsh's other `cd`, pushd/popd, functions, traps, CDPATH.
+            "chdir /abs\nbash ./x.sh\n",
+            "pushd /abs\nbash ./x.sh\n",
+            "popd\nbash ./x.sh\n",
+            "f() { :; }\nbash ./x.sh\n",
+            "trap 'cd /abs' USR1\nbash ./x.sh\n",
+            "CDPATH=/abs\nbash ./x.sh\n",
+            // Dynamic code anywhere.
+            "eval \"$CMD\"\nbash ./x.sh\n",
+            "source ./env.sh\nbash ./x.sh\n",
+            ". ./env.sh\nbash ./x.sh\n",
+            // A program word that is not literal.
+            "$RUN\nbash ./x.sh\n",
+            // A wrapper that starts the child elsewhere.
+            "env -C /abs ./x.sh\n",
+            "env --chdir=/abs bash ./x.sh\n",
+            "sudo -i ./x.sh\n",
+            "find . -name '*.txt' -execdir ./x.sh {} \\;\n",
+            "tmux new-window ./x.sh\n",
+            "gdb --cd=/abs --args ./x.sh\n",
+            // A word handed to a program, which picks its own folder.
+            "make -C sub ./x.sh\n",
+            "runner --workdir sub -- bash ./x.sh\n",
+            // A loop that changes folder between rounds.
+            "for d in a b; do cd \"$d\"; bash ./x.sh; done\n",
+            // A shell string's words are never joined.
+            "sh -c './x.sh'\n",
+            // Not path words.
+            "bash ~/x.sh\n",
+            "bash ./*.sh\n",
+        ] {
+            assert_eq!(paths_from(script, "/srv/proj"), Vec::new(), "{script}");
+        }
+        // The interpreter's own script joins; the word it is handed does not.
+        assert_eq!(
+            paths_from("node ./tools/build.mjs ./x.sh\n", "/srv/proj"),
+            vec![("/srv/proj/tools/build.mjs".into(), Relation::RunBy)]
+        );
+        // Without a start folder, nothing relative before a `cd` resolves.
+        assert_eq!(paths("bash ./x.sh\n"), Vec::new());
+        assert_eq!(
+            paths("bash ./before.sh\ncd /abs\nbash ./after.sh\n"),
+            vec![("/abs/after.sh".into(), Relation::RunBy)]
         );
     }
 

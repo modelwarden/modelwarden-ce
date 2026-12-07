@@ -51,6 +51,7 @@ fn make_event(tool_name: &str, args: Value) -> AuditEvent {
         judge_model: None,
         judge_endpoint: None,
         judge_attempt_count: 0,
+        self_consistency_attempt_count: 0,
         judge_latency_ms: None,
         judge_timeout_ms: None,
         judge_provider_count: None,
@@ -78,7 +79,7 @@ fn test_basic_chain() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("audit-chain.jsonl");
     let key = signing_key();
-    let writer = AuditChainWriter::new_digest_only(&path, key).unwrap();
+    let writer = AuditChainWriter::new(&path, 100, key).unwrap();
 
     let first = writer
         .append(&make_event("bash", json!({"command": "ls"})))
@@ -104,7 +105,7 @@ fn test_tamper_detection() {
     let path = dir.path().join("audit-chain.jsonl");
     let key = signing_key();
     let public_key = key.verifying_key().to_bytes();
-    let writer = AuditChainWriter::new_digest_only(&path, key).unwrap();
+    let writer = AuditChainWriter::new(&path, 100, key).unwrap();
 
     writer
         .append(&make_event("bash", json!({"command": "ls"})))
@@ -113,21 +114,8 @@ fn test_tamper_detection() {
         .append(&make_event("read_file", json!({"path": "Cargo.toml"})))
         .unwrap();
 
-    let mut lines: Vec<String> = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
-    let original_hash = second["event_hash"].as_str().unwrap().to_owned();
-    let flipped = if let Some(rest) = original_hash.strip_prefix('0') {
-        format!("1{rest}")
-    } else {
-        format!("0{}", &original_hash[1..])
-    };
-    second["event_hash"] = serde_json::Value::String(flipped);
-    lines[1] = serde_json::to_string(&second).unwrap();
-    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    fs::write(&path, content.replace("read_file", "write_file")).unwrap();
 
     let report = ChainVerifier::verify(&path, &public_key);
     assert!(!report.valid);
@@ -141,7 +129,7 @@ fn test_signed_checkpoint() {
     let path = dir.path().join("audit-chain.jsonl");
     let key = signing_key();
     let public_key = key.verifying_key().to_bytes();
-    let writer = AuditChainWriter::new_digest_only(&path, key).unwrap();
+    let writer = AuditChainWriter::new(&path, 2, key).unwrap();
 
     writer.append(&make_event("one", json!({"n": 1}))).unwrap();
     let checkpoint = writer.append(&make_event("two", json!({"n": 2}))).unwrap();
@@ -159,7 +147,7 @@ fn test_corrupt_trailing_line() {
     let path = dir.path().join("audit-chain.jsonl");
     let key = signing_key();
     let public_key = key.verifying_key().to_bytes();
-    let writer = AuditChainWriter::new_digest_only(&path, key).unwrap();
+    let writer = AuditChainWriter::new(&path, 100, key).unwrap();
 
     writer
         .append(&make_event("bash", json!({"command": "ls"})))
@@ -178,9 +166,13 @@ fn test_corrupt_trailing_line() {
 }
 
 #[test]
-fn test_legacy_records_tolerated() {
+fn test_legacy_unsigned_records_rejected() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("audit-chain.jsonl");
+    let key = signing_key();
+    let public_key = key.verifying_key().to_bytes();
+
+    // Pre-genesis unsigned JSON must never be silently tolerated (Antinomy #012 Bug 6).
     mw_core::sensitive_file::write_sensitive_file_sync(
         &path,
         (serde_json::to_string(&json!({"timestamp": "legacy", "tool_name": "bash"})).unwrap()
@@ -189,15 +181,31 @@ fn test_legacy_records_tolerated() {
     )
     .unwrap();
 
-    let key = signing_key();
-    let public_key = key.verifying_key().to_bytes();
-    let writer = AuditChainWriter::new_digest_only(&path, key).unwrap();
+    assert!(
+        AuditChainWriter::new(&path, 100, key.clone()).is_err(),
+        "writer must refuse a chain file containing arbitrary unsigned JSON"
+    );
+
+    // Even if unsigned JSON is prepended in front of a valid signed chain,
+    // verification MUST report `valid == false` while counting the unsigned line.
+    let clean_path = dir.path().join("clean-chain.jsonl");
+    let writer = AuditChainWriter::new(&clean_path, 100, key).unwrap();
     writer
         .append(&make_event("read_file", json!({"path": "Cargo.toml"})))
         .unwrap();
+    let valid_bytes = fs::read_to_string(&clean_path).unwrap();
+    let injected = format!(
+        "{}\n{}",
+        serde_json::to_string(&json!({"timestamp": "legacy", "tool_name": "bash"})).unwrap(),
+        valid_bytes
+    );
+    mw_core::sensitive_file::write_sensitive_file_sync(&clean_path, injected.as_bytes()).unwrap();
 
-    let report = ChainVerifier::verify(&path, &public_key);
-    assert!(report.valid);
+    let report = ChainVerifier::verify(&clean_path, &public_key);
+    assert!(
+        !report.valid,
+        "arbitrary unsigned JSON prepended before genesis must fail verification"
+    );
     assert_eq!(report.legacy_records, 1);
     assert_eq!(report.records_checked, 1);
 }
@@ -237,7 +245,7 @@ fn independent_writers_serialize_one_chain() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("audit-chain.jsonl");
     let writers: Vec<_> = (0..8)
-        .map(|_| AuditChainWriter::new_digest_only(&path, signing_key()).unwrap())
+        .map(|_| AuditChainWriter::new(&path, 100, signing_key()).unwrap())
         .collect();
 
     std::thread::scope(|scope| {
@@ -275,14 +283,14 @@ fn symlinked_parent_alias_is_rejected() {
     let real_path = real_dir.join("audit-chain.jsonl");
     let alias_path = alias_dir.join("audit-chain.jsonl");
 
-    let first = AuditChainWriter::new_digest_only(&real_path, signing_key()).unwrap();
+    let first = AuditChainWriter::new(&real_path, 100, signing_key()).unwrap();
     assert_eq!(
         first.record_mode(),
-        mw_core::audit_chain::AuditChainRecordMode::DigestOnly
+        mw_core::audit_chain::AuditChainRecordMode::FullEvent
     );
     assert_eq!(first.append(&make_event("one", json!({}))).unwrap().seq, 1);
 
-    let error = match AuditChainWriter::new_digest_only(&alias_path, signing_key()) {
+    let error = match AuditChainWriter::new(&alias_path, 100, signing_key()) {
         Ok(_) => panic!("symlinked parent alias must be rejected"),
         Err(error) => error,
     };
@@ -294,11 +302,66 @@ fn symlinked_parent_alias_is_rejected() {
 }
 
 #[test]
+fn same_path_reload_updates_checkpoint_cadence_without_resetting_chain() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("audit-chain.jsonl");
+    let first = AuditChainWriter::new(&path, 100, signing_key()).unwrap();
+    assert_eq!(first.append(&make_event("one", json!({}))).unwrap().seq, 1);
+
+    let reloaded = AuditChainWriter::new(&path, 2, signing_key()).unwrap();
+    let second = reloaded.append(&make_event("two", json!({}))).unwrap();
+    assert_eq!(second.seq, 2);
+    assert!(second.checkpoint_sig.is_some());
+    assert_eq!(
+        reloaded
+            .append(&make_event("three", json!({})))
+            .unwrap()
+            .seq,
+        3
+    );
+
+    let public_key = signing_key().verifying_key().to_bytes();
+    let report = ChainVerifier::verify(&path, &public_key);
+    assert!(report.valid);
+    assert_eq!(report.checkpoints_verified, 2);
+}
+
+#[test]
+fn same_path_reload_rejects_a_different_signing_key_or_record_mode() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("audit-chain.jsonl");
+    let writer = AuditChainWriter::new(&path, 100, signing_key()).unwrap();
+    writer.append(&make_event("one", json!({}))).unwrap();
+
+    let key_error = AuditChainWriter::new(&path, 100, SigningKey::from_bytes(&[8_u8; 32]));
+    assert!(key_error.is_err());
+    let mode_error = AuditChainWriter::new_digest_only(&path, signing_key());
+    assert!(mode_error.is_err());
+}
+
+#[test]
+fn a_reloaded_full_chain_rejects_a_changed_key_from_the_signed_anchor() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("audit-chain.jsonl");
+    let key = signing_key();
+    let changed_key = SigningKey::from_bytes(&[8_u8; 32]);
+
+    let writer = AuditChainWriter::new(&path, 100, key).unwrap();
+    writer.append(&json!({"tool": "first"})).unwrap();
+    drop(writer);
+
+    let result = AuditChainWriter::new(&path, 100, changed_key);
+    assert!(result.is_err(), "changed signing key unexpectedly accepted");
+}
+
+#[test]
 fn bounded_digest_chain_keeps_signed_evidence_without_event_history() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("audit-chain-evidence.jsonl");
     let key = signing_key();
-    for index in 0..5 {
+    // With 2-segment rotation (limit=3), compaction triggers at 2*3 = 6 entries,
+    // retaining the newest 3 entries [4, 5, 6] instead of rewriting on every append.
+    for index in 0..6 {
         let writer = AuditChainWriter::new_bounded_digest_only(&path, key.clone(), 3).unwrap();
         writer
             .append(&make_event("tool", json!({"secret": index})))
@@ -307,8 +370,8 @@ fn bounded_digest_chain_keeps_signed_evidence_without_event_history() {
 
     let entries = read_entries(&path);
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].seq, 3);
-    assert_eq!(entries[2].seq, 5);
+    assert_eq!(entries[0].seq, 4);
+    assert_eq!(entries[2].seq, 6);
     assert!(entries.iter().all(|entry| entry.event.is_null()));
     assert!(entries.iter().all(|entry| entry.checkpoint_sig.is_some()));
     let report = ChainVerifier::verify(&path, &key.verifying_key().to_bytes());
@@ -325,6 +388,7 @@ fn tampering_with_a_trimmed_digest_record_is_detected() {
     writer.append(&make_event("one", json!({}))).unwrap();
     writer.append(&make_event("two", json!({}))).unwrap();
     writer.append(&make_event("three", json!({}))).unwrap();
+    writer.append(&make_event("four", json!({}))).unwrap();
 
     let mut lines: Vec<_> = fs::read_to_string(&path)
         .unwrap()
@@ -338,7 +402,7 @@ fn tampering_with_a_trimmed_digest_record_is_detected() {
 
     let report = ChainVerifier::verify(&path, &key.verifying_key().to_bytes());
     assert!(!report.valid);
-    assert_eq!(report.first_invalid_seq, Some(2));
+    assert_eq!(report.first_invalid_seq, Some(3));
 }
 
 #[test]
@@ -347,7 +411,7 @@ fn malformed_existing_chain_fails_initialization() {
     let path = dir.path().join("audit-chain.jsonl");
     mw_core::sensitive_file::write_sensitive_file_sync(&path, b"{incomplete\n").unwrap();
 
-    let error = match AuditChainWriter::new_digest_only(&path, signing_key()) {
+    let error = match AuditChainWriter::new(&path, 100, signing_key()) {
         Ok(_) => panic!("malformed chain must fail initialization"),
         Err(error) => error,
     };
@@ -364,7 +428,7 @@ fn unsafe_chain_permissions_are_rejected_for_loading_and_verification() {
     fs::write(&path, b"{}\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let error = match AuditChainWriter::new_digest_only(&path, signing_key()) {
+    let error = match AuditChainWriter::new(&path, 100, signing_key()) {
         Ok(_) => panic!("permissive audit chain must be rejected"),
         Err(error) => error,
     };
@@ -377,13 +441,16 @@ fn unsafe_chain_permissions_are_rejected_for_loading_and_verification() {
 fn append_io_failure_is_returned() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("audit-chain.jsonl");
-    let writer = AuditChainWriter::new_digest_only(&path, signing_key()).unwrap();
+    let writer = AuditChainWriter::new(&path, 100, signing_key()).unwrap();
     fs::remove_file(&path).unwrap_or_default();
     fs::create_dir(&path).unwrap();
 
     let error = writer.append(&make_event("tool", json!({}))).unwrap_err();
     // Each append first reads the chain's tail under the cross-process lock,
     // so the protected open refuses the directory before any write is tried.
+    #[cfg(windows)]
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    #[cfg(not(windows))]
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(path.is_dir());
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
@@ -404,6 +471,23 @@ fn digest_only_evidence_commits_to_original_event_and_detects_substitution() {
     assert!(!first.matches_event(&different));
     assert_ne!(first.event_hash, second.event_hash);
     assert!(ChainVerifier::verify(&path, &key.verifying_key().to_bytes()).valid);
+}
+
+#[test]
+fn full_history_cannot_claim_a_deleted_prefix_is_legitimate_trimming() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("chain.jsonl");
+    let key = signing_key();
+    let writer = AuditChainWriter::new(&path, 1, key.clone()).unwrap();
+    writer.append(&json!({"n":1})).unwrap();
+    writer.append(&json!({"n":2})).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        content.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    assert!(!ChainVerifier::verify(&path, &key.verifying_key().to_bytes()).valid);
 }
 
 #[test]
@@ -437,10 +521,19 @@ fn externally_pinned_checkpoint_detects_suffix_deletion() {
     let public = key.verifying_key().to_bytes();
     assert!(ChainVerifier::verify_against_checkpoint(&path, &public, &checkpoint).valid);
     let content = fs::read_to_string(&path).unwrap();
-    fs::write(&path, content.lines().next().unwrap().to_string() + "\n").unwrap();
+    let truncated = content.lines().next().unwrap().to_string() + "\n";
+    fs::write(&path, &truncated).unwrap();
+    // Signed high-water tip catches suffix truncation even without an external pin
+    // (Antinomy #012 Bug 6), while an external pin also rejects it independently.
     assert!(
-        ChainVerifier::verify(&path, &public).valid,
-        "an unpinned valid prefix is indistinguishable from the earlier complete log"
+        !ChainVerifier::verify(&path, &public).valid,
+        "signed high-water tip must detect suffix truncation"
+    );
+    assert!(
+        ChainVerifier::verify_snapshot(truncated.as_bytes(), &public)
+            .0
+            .valid,
+        "an isolated snapshot without the high-water tip or external pin is a valid prefix"
     );
     assert!(!ChainVerifier::verify_against_checkpoint(&path, &public, &checkpoint).valid);
 }
@@ -450,7 +543,7 @@ fn unsigned_genesis_cannot_anchor_a_forged_chain() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("chain.jsonl");
     let key = signing_key();
-    let writer = AuditChainWriter::new_digest_only(&path, key.clone()).unwrap();
+    let writer = AuditChainWriter::new(&path, 100, key.clone()).unwrap();
     writer.append(&json!({"n": 1})).unwrap();
     writer.append(&json!({"n": 2})).unwrap();
 
@@ -470,11 +563,11 @@ fn unsigned_genesis_cannot_anchor_a_forged_chain() {
 }
 
 #[test]
-fn a_stripped_digest_checkpoint_fails_both_chain_and_external_pin() {
+fn a_stripped_full_history_checkpoint_cannot_satisfy_its_external_pin() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("chain.jsonl");
     let key = signing_key();
-    let writer = AuditChainWriter::new_digest_only(&path, key.clone()).unwrap();
+    let writer = AuditChainWriter::new(&path, 2, key.clone()).unwrap();
     writer.append(&json!({"n": 1})).unwrap();
     let checkpoint = writer.append(&json!({"n": 2})).unwrap();
     let mut entries = read_entries(&path);
@@ -491,7 +584,9 @@ fn a_stripped_digest_checkpoint_fails_both_chain_and_external_pin() {
     .unwrap();
 
     let public = key.verifying_key().to_bytes();
-    assert!(!ChainVerifier::verify(&path, &public).valid);
+    // Full history intentionally permits unsigned records between configured
+    // checkpoints because the verifier does not know the writer cadence.
+    assert!(ChainVerifier::verify(&path, &public).valid);
     assert!(!ChainVerifier::verify_against_checkpoint(&path, &public, &checkpoint).valid);
 }
 
@@ -530,6 +625,8 @@ fn missing_pinned_checkpoint_rejects_a_valid_rotated_suffix() {
     let checkpoint = writer.append(&json!({"n": 1})).unwrap();
     writer.append(&json!({"n": 2})).unwrap();
     writer.append(&json!({"n": 3})).unwrap();
+    // 4th append triggers 2-segment compaction (2 * 2 = 4 -> retains [3, 4]).
+    writer.append(&json!({"n": 4})).unwrap();
 
     let public = key.verifying_key().to_bytes();
     assert!(ChainVerifier::verify(&path, &public).valid);

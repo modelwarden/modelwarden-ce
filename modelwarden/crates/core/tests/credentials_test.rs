@@ -18,6 +18,9 @@ fn reference(path: &Path) -> SecretReference {
 }
 
 fn write_secret(path: &Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    mw_core::sensitive_file::write_sensitive_file_sync(path, bytes).unwrap();
+    #[cfg(not(windows))]
     std::fs::write(path, bytes).unwrap();
     #[cfg(unix)]
     {
@@ -145,6 +148,11 @@ fn reference_schema_is_explicit_and_diagnostics_do_not_disclose_credentials() {
 #[tokio::test]
 async fn files_preserve_exact_secret_bytes_and_failed_reads_are_errors() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(dir.path()).unwrap();
+        mw_core::sensitive_file::create_private_directory(dir.path()).unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -364,9 +372,9 @@ async fn staged_credentials_are_immutable_owner_only_and_reject_unsafe_directori
         .is_err()
     );
     // An ancestor others can write. Group write alone is the user's own on
-    // Linux when the group is the user's private group (umask 002), so the
-    // shared-group refusal is pinned with injected accounts in the protected
-    // backend's unit tests.
+    // Linux when the group is the user's private group (umask 002; Reviewer
+    // Reviewer/Home-restart-notice #2721), so the shared-group refusal is pinned
+    // with injected accounts in the protected backend's unit tests.
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(
         stage_config_secret(

@@ -1,17 +1,22 @@
 use crate::types::{ProviderAuthConfig, ProviderFormat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 
 use super::defaults::default_format;
 use super::provider_schedules::BindingSchedule;
 
 pub const CHATGPT_OFFICIAL_ORIGIN: &str = "https://chatgpt.com";
+/// The only built-in origin a Claude.ai subscription credential may be sent to.
+pub const ANTHROPIC_OFFICIAL_ORIGIN: &str = "https://api.anthropic.com";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderSecurityConfig {
     #[serde(default)]
     pub chatgpt_trusted_proxy_origins: Vec<String>,
+    /// Extra origins (https, or http on loopback only) that may receive a
+    /// Claude.ai subscription credential, besides `api.anthropic.com`.
+    #[serde(default)]
+    pub claude_trusted_proxy_origins: Vec<String>,
 }
 
 impl ProviderSecurityConfig {
@@ -29,9 +34,18 @@ impl ProviderSecurityConfig {
         }
         match url.scheme() {
             "https" => {}
-            "http" if is_loopback_host(url.host_str().unwrap_or_default()) => {}
+            "http" if crate::egress::is_loopback_url_host(&url) => {}
             "http" => return Err("http:// is allowed only for loopback origins".into()),
             _ => return Err("scheme must be http:// or https://".into()),
+        }
+        if crate::egress::validate_http_url(
+            value.trim(),
+            crate::egress::TrustZone::OperatorEndpoint,
+            None,
+        )
+        .is_err()
+        {
+            return Err("origin host is disallowed".into());
         }
         Ok(url.origin().ascii_serialization())
     }
@@ -53,7 +67,48 @@ impl ProviderSecurityConfig {
                 )),
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        for (index, origin) in self.claude_trusted_proxy_origins.iter().enumerate() {
+            match Self::canonical_trusted_origin(origin) {
+                Ok(canonical) if canonical == ANTHROPIC_OFFICIAL_ORIGIN => errors.push(format!(
+                    "provider_security.claude_trusted_proxy_origins[{index}] is built in and must not repeat {ANTHROPIC_OFFICIAL_ORIGIN}"
+                )),
+                Ok(canonical) if !seen.insert(canonical.clone()) => errors.push(format!(
+                    "provider_security.claude_trusted_proxy_origins[{index}] duplicates {canonical}"
+                )),
+                Ok(_) => {}
+                Err(error) => errors.push(format!(
+                    "provider_security.claude_trusted_proxy_origins[{index}] {error}"
+                )),
+            }
+        }
         errors
+    }
+
+    /// Whether a Claude.ai subscription credential may be sent to `endpoint`:
+    /// its origin is `https://api.anthropic.com` or a listed
+    /// `claude_trusted_proxy_origins` entry, with no user information, query
+    /// or fragment. Any path is allowed (the Messages, count_tokens and models
+    /// routes all live under one origin). The one place this rule lives.
+    pub fn is_trusted_anthropic_endpoint(&self, endpoint: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+            return false;
+        };
+        if url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return false;
+        }
+        let origin = url.origin().ascii_serialization();
+        origin == ANTHROPIC_OFFICIAL_ORIGIN
+            || self
+                .claude_trusted_proxy_origins
+                .iter()
+                .filter_map(|candidate| Self::canonical_trusted_origin(candidate).ok())
+                .any(|candidate| candidate == origin)
     }
 
     pub fn is_trusted_chatgpt_endpoint(&self, endpoint: &str) -> bool {
@@ -78,14 +133,6 @@ impl ProviderSecurityConfig {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-}
-
 pub const PROVIDER_CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,7 +142,15 @@ pub enum ProviderAuthStyle {
     FormatDefault,
     Bearer,
     XApiKey,
+    /// Azure OpenAI and compatible gateways expecting an `api-key` header.
+    ApiKey,
     None,
+    /// Proxy mode only: send the client's own Claude.ai login (its single
+    /// `Authorization: Bearer sk-ant-oat…`), byte for byte, and no configured
+    /// credential. Anthropic format at a trusted Anthropic origin only
+    /// (`claude_subscription`); discovery, probes and the Judge get no
+    /// credential from such a binding.
+    ClaudeClientLogin,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +160,12 @@ pub struct ProviderTransportConfig {
     pub format: ProviderFormat,
     #[serde(default)]
     pub auth_style: ProviderAuthStyle,
+    /// Optional per-transport override for TLS 1.3 post-quantum hybrid key
+    /// exchange (`X25519MLKEM768`). `None` inherits `proxy.tls.post_quantum_key_exchange`;
+    /// `Some(false)` opts only this endpoint out to classical ECDHE for broken
+    /// enterprise middleboxes without weakening any other connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_quantum_key_exchange: Option<bool>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -113,8 +174,8 @@ pub struct ProviderAccountConfig {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
-    /// Ordered additional keys for the same endpoint (multi-key rotation).
-    /// `[serde(default)]` keeps old
+    /// Ordered additional keys for the SAME endpoint (multi-key rotation,
+    /// provider-intelligence-megaplan W1). `[serde(default)]` keeps old
     /// documents byte-stable; `skip_serializing_if` keeps absent pools out
     /// of round-trips. The singular `api_key` stays authoritative-first in
     /// [`Self::effective_api_keys`].
@@ -187,12 +248,155 @@ impl ProviderAccountConfig {
     }
 }
 
+/// Typed per-model generation/sampling parameters shared across catalog
+/// model defaults (`ProviderModelConfig`), per-route overrides
+/// (`ProviderConfig`), and per-judge-slot overrides (`JudgeProvider`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelParameters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<crate::thinking::ThinkingLevel>,
+}
+
+impl ModelParameters {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.top_k.is_none()
+            && self.max_tokens.is_none()
+            && self.seed.is_none()
+            && self.presence_penalty.is_none()
+            && self.frequency_penalty.is_none()
+            && self.reasoning_effort.is_none()
+    }
+
+    /// Overlay `self` onto `base`, field-by-field (`self` wins when `Some`).
+    pub fn merge_over(&self, base: &ModelParameters) -> ModelParameters {
+        ModelParameters {
+            temperature: self.temperature.or(base.temperature),
+            top_p: self.top_p.or(base.top_p),
+            top_k: self.top_k.or(base.top_k),
+            max_tokens: self.max_tokens.or(base.max_tokens),
+            seed: self.seed.or(base.seed),
+            presence_penalty: self.presence_penalty.or(base.presence_penalty),
+            frequency_penalty: self.frequency_penalty.or(base.frequency_penalty),
+            reasoning_effort: self.reasoning_effort.or(base.reasoning_effort),
+        }
+    }
+
+    pub fn validate(&self, path: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(temperature) = self.temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+        {
+            errors.push(format!(
+                "{path}.temperature must be a finite number between 0.0 and 2.0"
+            ));
+        }
+        if let Some(top_p) = self.top_p
+            && (!top_p.is_finite() || top_p <= 0.0 || top_p > 1.0)
+        {
+            errors.push(format!(
+                "{path}.top_p must be a finite number greater than 0.0 and at most 1.0"
+            ));
+        }
+        if let Some(top_k) = self.top_k
+            && top_k < 1
+        {
+            errors.push(format!("{path}.top_k must be at least 1"));
+        }
+        if let Some(max_tokens) = self.max_tokens
+            && !(1..=1_000_000).contains(&max_tokens)
+        {
+            errors.push(format!("{path}.max_tokens must be between 1 and 1000000"));
+        }
+        if let Some(presence_penalty) = self.presence_penalty
+            && (!presence_penalty.is_finite() || !(-2.0..=2.0).contains(&presence_penalty))
+        {
+            errors.push(format!(
+                "{path}.presence_penalty must be a finite number between -2.0 and 2.0"
+            ));
+        }
+        if let Some(frequency_penalty) = self.frequency_penalty
+            && (!frequency_penalty.is_finite() || !(-2.0..=2.0).contains(&frequency_penalty))
+        {
+            errors.push(format!(
+                "{path}.frequency_penalty must be a finite number between -2.0 and 2.0"
+            ));
+        }
+        errors
+    }
+}
+
+/// How route-level parameter overrides interact with values already supplied
+/// by the calling client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterOverrideMode {
+    /// Set a parameter only when the client request did not supply it.
+    #[default]
+    DefaultIfOmitted,
+    /// Overwrite the parameter even when the client request supplied one.
+    ForceOverride,
+}
+
+/// Per-route binding parameter overrides layered over the catalog model's
+/// `default_parameters`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouteParameterOverrides {
+    #[serde(default, skip_serializing_if = "ModelParameters::is_empty")]
+    pub parameters: ModelParameters,
+    #[serde(default)]
+    pub mode: ParameterOverrideMode,
+}
+
+impl RouteParameterOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.parameters.is_empty()
+    }
+
+    pub fn validate(&self, path: &str) -> Vec<String> {
+        self.parameters.validate(&format!("{path}.parameters"))
+    }
+}
+
+/// Resolve route-binding parameters by overlaying `route_overrides` onto
+/// catalog `model_defaults` (`mode` comes from `route_overrides`, defaulting
+/// to `DefaultIfOmitted` when only catalog defaults exist).
+pub fn resolve_route_parameters(
+    model_defaults: Option<&ModelParameters>,
+    route_overrides: Option<&RouteParameterOverrides>,
+) -> Option<RouteParameterOverrides> {
+    let base = model_defaults.cloned().unwrap_or_default();
+    let (merged, mode) = match route_overrides {
+        Some(overrides) => (overrides.parameters.merge_over(&base), overrides.mode),
+        None => (base, ParameterOverrideMode::DefaultIfOmitted),
+    };
+    (!merged.is_empty()).then_some(RouteParameterOverrides {
+        parameters: merged,
+        mode,
+    })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderModelConfig {
     pub account_ref: String,
     pub transport_ref: String,
     pub model: String,
-    /// Provenance: `true` = the transport was assigned by
+    /// Provenance (megaplan W2.1): `true` = the transport was assigned by
     /// save-path normalization (suffix inference / seed hint / account
     /// default), NOT authored by the operator. The learned-transports layer
     /// (W6) may override inferred assignments only; an explicit operator
@@ -204,6 +408,11 @@ pub struct ProviderModelConfig {
     pub capabilities: Option<CapabilityDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Default generation/sampling parameters for this catalog model.
+    /// Inherited by route bindings (`DefaultIfOmitted` unless a binding
+    /// overrides the mode) and by Judge slots referencing this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_parameters: Option<ModelParameters>,
     /// Provenance (C8, point 5): `true` = the capabilities and the context
     /// window above were FILLED FROM the models.dev catalog when the model
     /// was added, not authored by the operator.
@@ -305,7 +514,7 @@ pub struct ThinkingOverride {
 /// `off` level is expressed on the wire.
 pub const THINKING_OFF_WIRE_KEY: &str = "off_wire";
 /// Reserved key inside a `thinking` override that names how the model takes a
-/// thinking level: `levels`, `budget_table` or
+/// thinking level (owner decision 2026-10-21): `levels`, `budget_table` or
 /// `budget_ratio`. Operator statements outrank every discovery source.
 pub const THINKING_KIND_KEY: &str = "kind";
 /// Reserved key inside a `thinking` override for a `budget_*` kind: what the
@@ -433,12 +642,12 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_schedule: Option<BindingSchedule>,
     /// RESOLUTION OUTPUT, not a document field (serde-skipped): the ordered
-    /// credential pool from the referenced account. Always
+    /// credential pool from the referenced account (megaplan W1). Always
     /// empty for inline route entries without a `provider_ref`.
     #[serde(skip)]
     pub api_keys: Vec<String>,
     /// RESOLUTION OUTPUT, not a document field (serde-skipped): the
-    /// configured per-binding context window (context gate input).
+    /// configured per-binding context window (megaplan W5 gate input).
     /// `None` = no gate. Discovery overlays at route resolution.
     #[serde(skip)]
     pub context_window: Option<u64>,
@@ -449,10 +658,28 @@ pub struct ProviderConfig {
     /// resolving catalog, manual, or licensed authority.
     #[serde(skip)]
     pub judge_reasoning_effort: Option<crate::thinking::ThinkingLevel>,
+    /// RESOLUTION OUTPUT, not a document field (serde-skipped): resolved
+    /// route-level generation parameters (`provider_ref` catalog
+    /// `default_parameters` overlaid by this binding's `parameter_overrides`).
+    #[serde(skip)]
+    pub resolved_parameters: Option<RouteParameterOverrides>,
+    /// RESOLUTION OUTPUT, not a document field (serde-skipped): resolved
+    /// Judge slot generation parameters (`provider_ref` catalog
+    /// `default_parameters` overlaid by `JudgeProvider.parameters`).
+    #[serde(skip)]
+    pub judge_parameters: Option<ModelParameters>,
+    /// RESOLUTION OUTPUT, not a document field (serde-skipped): resolved
+    /// per-slot custom Judge instructions (Pro+ `custom_prompts` entitlement).
+    #[serde(skip)]
+    pub judge_custom_instructions: Option<String>,
+    /// RESOLUTION OUTPUT, not a document field (serde-skipped): how
+    /// `judge_custom_instructions` combines with global `judge.custom_instructions`.
+    #[serde(skip)]
+    pub judge_instruction_mode: super::JudgeInstructionMode,
     /// RESOLUTION OUTPUT, not a document field (serde-skipped): `true` when
     /// the referenced model's transport was assigned by save-path inference
-    /// rather than authored. Gates the learned-
-    /// transport override: learned > inferred, but never > authored.
+    /// rather than authored (megaplan W2.1 provenance). Gates the learned-
+    /// transport override (W6.1): learned > inferred, but never > authored.
     #[serde(skip)]
     pub transport_inferred: bool,
     /// Per-binding thinking-level support override. Absent = rely on
@@ -460,11 +687,19 @@ pub struct ProviderConfig {
     /// effort values through untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingOverride>,
+    /// Per-binding generation/sampling parameter overrides (layered over the
+    /// referenced catalog model's `default_parameters`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_overrides: Option<RouteParameterOverrides>,
     /// Per-binding models.dev provider-id override. Absent = derive the
     /// provider id from the endpoint host's static map; set to steer the
-    /// models.dev advertisement join even for unknown hosts.
+    /// models.dev advertisement join (Wave 3.2) even for unknown hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dev_provider: Option<String>,
+    /// Optional per-provider override for TLS 1.3 post-quantum hybrid key
+    /// exchange (`X25519MLKEM768`). `None` inherits `proxy.tls.post_quantum_key_exchange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_quantum_key_exchange: Option<bool>,
 }
 
 impl ProviderConfig {
@@ -492,6 +727,77 @@ impl ProviderConfig {
 
     pub fn is_reference(&self) -> bool {
         self.provider_ref.is_some()
+    }
+
+    /// Canonical, non-secret account/credential discriminator for Judge chain
+    /// slot identity (cooldown, rate-limit backoff, duplicate-slot detection).
+    ///
+    /// Two slots targeting the same `(endpoint, model)` with different accounts
+    /// (e.g. ChatGPT Plus `oauth:chatgpt` vs ChatGPT Free `oauth:chatgpt_free`,
+    /// or two distinct API keys) yield distinct scopes so they neither trigger
+    /// false duplicate warnings nor collide on cooldown/throttle state. Genuine
+    /// duplicate slots targeting the same `(endpoint, model)` and the same
+    /// account/credential yield the exact same scope.
+    ///
+    /// Never exposes raw API key bytes: static keys are hashed with SHA-256.
+    pub fn judge_account_scope(&self) -> String {
+        if self.auth_style == Some(ProviderAuthStyle::None) {
+            return "none".to_string();
+        }
+        if let Some(ProviderAuthConfig::OpenAiOAuth { credential_ref }) = &self.auth {
+            return format!("oauth:{}", credential_ref.trim());
+        }
+        let mut keys: Vec<&str> = Vec::new();
+        for raw in
+            std::iter::once(self.api_key.as_str()).chain(self.api_keys.iter().map(String::as_str))
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !keys.contains(&trimmed) {
+                keys.push(trimmed);
+            }
+        }
+        if !keys.is_empty() {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let mut hasher = Sha256::new();
+            hasher.update(b"mw-judge-account-scope-v1\0");
+            for key in keys {
+                hasher.update(key.as_bytes());
+                hasher.update([0]);
+            }
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(4 + 16);
+            out.push_str("key:");
+            for byte in &digest[..8] {
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            return out;
+        }
+        if let Some(reference) = &self.api_key_ref {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let mut hasher = Sha256::new();
+            hasher.update(b"mw-judge-keyref-scope-v1\0");
+            if let Ok(encoded) = serde_json::to_vec(reference) {
+                hasher.update(encoded);
+            }
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(7 + 16);
+            out.push_str("keyref:");
+            for byte in &digest[..8] {
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            return out;
+        }
+        if let Some(provider_ref) = self
+            .provider_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("ref:{provider_ref}");
+        }
+        String::new()
     }
 }
 
@@ -533,7 +839,7 @@ pub struct ModelLimitConfig {
 mod tests {
     use super::*;
 
-    // === Multi-key pool ===
+    // === Task 1.1 (provider-intelligence-megaplan): multi-key pool ===
 
     #[test]
     fn api_keys_field_absent_in_old_documents_roundtrips_byte_stable() {
@@ -626,10 +932,86 @@ mod tests {
                 "https://proxy.example".into(),
                 "http://127.0.0.1:9123".into(),
             ],
+            ..Default::default()
         };
         assert!(policy.is_trusted_chatgpt_endpoint("https://proxy.example/backend-api"));
         assert!(policy.is_trusted_chatgpt_endpoint("http://127.0.0.1:9123/backend-api/codex"));
         assert!(!policy.is_trusted_chatgpt_endpoint("https://other.example/backend-api"));
+    }
+
+    /// Claude.ai credentials go to Anthropic only: the exact official origin,
+    /// or a listed mirror (https, or http on loopback). Look-alike hosts,
+    /// user information, other schemes and query strings are refused.
+    #[test]
+    fn claude_subscription_endpoints_are_the_anthropic_origin_or_a_listed_mirror() {
+        let policy = ProviderSecurityConfig::default();
+        for trusted in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/messages",
+            "https://API.ANTHROPIC.COM/v1",
+        ] {
+            assert!(policy.is_trusted_anthropic_endpoint(trusted), "{trusted}");
+        }
+        for untrusted in [
+            "http://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            "https://api.anthropic.com.evil.example/v1",
+            "https://api.anthropic.com@evil.example/v1",
+            "https://user@api.anthropic.com/v1",
+            "https://evil.example/api.anthropic.com/v1",
+            "https://api.anthropic.com/v1?next=https://evil.example",
+            "https://api.anthropic.com/v1#x",
+            "https://anthropic.com/v1",
+            "https://api.deepseek.com/anthropic",
+            "http://127.0.0.1:9123/v1",
+            "",
+            "not a url",
+        ] {
+            assert!(
+                !policy.is_trusted_anthropic_endpoint(untrusted),
+                "{untrusted}"
+            );
+        }
+        let mirror = ProviderSecurityConfig {
+            claude_trusted_proxy_origins: vec![
+                "https://gateway.example.test".into(),
+                "http://127.0.0.1:9123".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(mirror.is_trusted_anthropic_endpoint("https://gateway.example.test/v1"));
+        assert!(mirror.is_trusted_anthropic_endpoint("http://127.0.0.1:9123/v1/messages"));
+        assert!(!mirror.is_trusted_anthropic_endpoint("http://127.0.0.1:9124/v1"));
+        assert!(!mirror.is_trusted_anthropic_endpoint("https://other.example.test/v1"));
+        // The ChatGPT list never widens the Claude one, nor the other way round.
+        let chatgpt_only = ProviderSecurityConfig {
+            chatgpt_trusted_proxy_origins: vec!["http://127.0.0.1:9123".into()],
+            ..Default::default()
+        };
+        assert!(!chatgpt_only.is_trusted_anthropic_endpoint("http://127.0.0.1:9123/v1"));
+        assert!(!mirror.is_trusted_chatgpt_endpoint("http://127.0.0.1:9123/backend-api"));
+    }
+
+    #[test]
+    fn claude_trusted_origin_validation_rejects_unsafe_builtin_or_duplicate_values() {
+        let policy = ProviderSecurityConfig {
+            claude_trusted_proxy_origins: vec![
+                ANTHROPIC_OFFICIAL_ORIGIN.into(),
+                "http://gateway.example.test".into(),
+                "https://gateway.example.test".into(),
+                "https://gateway.example.test/".into(),
+            ],
+            ..Default::default()
+        };
+        let errors = policy.validate();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.contains("claude_trusted_proxy_origins"))
+        );
     }
 
     #[test]
@@ -654,6 +1036,7 @@ mod tests {
                 "https://proxy.example".into(),
                 "https://proxy.example/".into(),
             ],
+            ..Default::default()
         };
         assert_eq!(policy.validate().len(), 2);
     }

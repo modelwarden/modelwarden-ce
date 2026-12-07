@@ -1,26 +1,10 @@
 use std::{
-    env,
-    ffi::OsString,
-    fmt,
+    env, fmt,
     path::{Component, Path, PathBuf},
 };
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-
-/// Detect a Docker distribution from its explicit environment marker or filesystem marker.
-pub fn is_docker_distribution() -> bool {
-    is_docker_distribution_with(|name| std::env::var_os(name), Path::exists)
-}
-
-/// Probe injection keeps detection independent of the host environment and filesystem.
-pub fn is_docker_distribution_with(
-    env: impl FnOnce(&str) -> Option<OsString>,
-    exists: impl FnOnce(&Path) -> bool,
-) -> bool {
-    env("MODELWARDEN_DISTRIBUTION").is_some_and(|value| value == "docker")
-        || exists(Path::new("/.dockerenv"))
-}
 
 /// The platform naming policy used by the runtime path resolver.
 ///
@@ -35,12 +19,17 @@ pub enum RuntimePlatform {
 }
 
 impl RuntimePlatform {
+    #[cfg(target_os = "windows")]
+    pub const fn current() -> Self {
+        Self::Windows
+    }
+
     #[cfg(target_os = "macos")]
     pub const fn current() -> Self {
         Self::MacOs
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub const fn current() -> Self {
         Self::Linux
     }
@@ -57,7 +46,10 @@ pub struct RuntimePathInputs {
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub xdg_data_home: Option<PathBuf>,
+    pub xdg_state_home: Option<PathBuf>,
     pub xdg_cache_home: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub systemd_runtime_dir: Option<PathBuf>,
     pub appdata: Option<PathBuf>,
     pub local_appdata: Option<PathBuf>,
     pub tmpdir: Option<PathBuf>,
@@ -70,16 +62,88 @@ impl RuntimePathInputs {
             home_dir: dirs::home_dir(),
             xdg_config_home: env_path("XDG_CONFIG_HOME"),
             xdg_data_home: env_path("XDG_DATA_HOME"),
+            xdg_state_home: env_path("XDG_STATE_HOME"),
             xdg_cache_home: env_path("XDG_CACHE_HOME"),
+            xdg_runtime_dir: env_path("XDG_RUNTIME_DIR"),
+            systemd_runtime_dir: first_systemd_runtime_dir(),
             appdata: env_path("APPDATA"),
             local_appdata: env_path("LOCALAPPDATA"),
-            tmpdir: env_path("TMPDIR"),
+            tmpdir: current_tmpdir(),
         }
     }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name).map(PathBuf::from)
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn first_systemd_runtime_dir() -> Option<PathBuf> {
+    let raw = env::var_os("RUNTIME_DIRECTORY").filter(|value| !value.is_empty())?;
+    #[cfg(unix)]
+    {
+        std::env::split_paths(&raw).find(|path| !path.as_os_str().is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(raw))
+    }
+}
+
+fn current_tmpdir() -> Option<PathBuf> {
+    if let Some(path) = env_path("TMPDIR") {
+        return Some(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_confstr_tmpdir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_confstr_tmpdir() -> Option<PathBuf> {
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: passing a valid writable stack/vec buffer to Darwin confstr(_CS_DARWIN_USER_TEMP_DIR).
+    let needed = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if needed == 0 {
+        return None;
+    }
+    if needed > buf.len() {
+        buf.resize(needed, 0);
+        // SAFETY: resized buffer holds `needed` bytes including trailing NUL.
+        let again = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if again == 0 || again > buf.len() {
+            return None;
+        }
+    }
+    let nul_pos = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let trimmed = std::ffi::OsStr::from_bytes(&buf[..nul_pos]);
+    let candidate = trimmed.to_string_lossy().trim_end_matches('/').to_owned();
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(candidate))
+    }
 }
 
 /// The complete set of ModelWarden-owned default locations.
@@ -98,13 +162,14 @@ pub struct RuntimePaths {
     pub sentinel_path: PathBuf,
 }
 
-/// The two Unix local-control namespaces. The short macOS prefixes are part
-/// of the on-disk contract so the diagnostics and owner sockets cannot
-/// collide after their per-user runtime directory is shared.
+/// The three Unix local-control namespaces. The short macOS prefixes are part
+/// of the on-disk contract so the diagnostics, owner, and approvals CLI
+/// sockets cannot collide after their per-user runtime directory is shared.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnixIpcKind {
     Diagnostics,
     Owner,
+    Approvals,
 }
 
 impl UnixIpcKind {
@@ -112,6 +177,7 @@ impl UnixIpcKind {
         match self {
             Self::Diagnostics => "modelwarden-diagnostics",
             Self::Owner => "modelwarden-mcp-owner",
+            Self::Approvals => "modelwarden-approvals",
         }
     }
 
@@ -119,6 +185,7 @@ impl UnixIpcKind {
         match self {
             Self::Diagnostics => "d",
             Self::Owner => "o",
+            Self::Approvals => "a",
         }
     }
 }
@@ -408,27 +475,47 @@ fn canonicalize_macos_tmpdir(value: Option<&PathBuf>) -> Result<PathBuf, Runtime
     Ok(canonical)
 }
 
-/// Resolve all default ModelWarden locations from explicit inputs.
-///
-/// Linux intentionally retains the existing config, log, kill-switch and
-/// Unix endpoint roots. Windows uses roaming `%APPDATA%` only for config and
-/// local `%LOCALAPPDATA%\ModelWarden` for all other application state. macOS
-/// follows the Application Support/Logs conventions and requires a safe
-/// `$TMPDIR` for local IPC.
-pub fn resolve_runtime_paths(
+struct PersistentPaths {
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+    cache_dir: PathBuf,
+    log_dir: PathBuf,
+    linux_state_home: Option<PathBuf>,
+}
+
+fn is_shared_linux_tmp(path: &Path) -> bool {
+    [
+        Path::new("/"),
+        Path::new("/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/dev/shm"),
+    ]
+    .into_iter()
+    .any(|root| {
+        if *root == *Path::new("/") {
+            *path == *root
+        } else {
+            *path == *root || path.starts_with(root)
+        }
+    })
+}
+
+fn resolve_persistent_paths(
     platform: RuntimePlatform,
     inputs: &RuntimePathInputs,
-) -> Result<RuntimePaths, RuntimePathError> {
+) -> Result<PersistentPaths, RuntimePathError> {
     match platform {
         RuntimePlatform::Linux => {
             validate_optional_input(inputs.xdg_config_home.as_ref(), "XDG_CONFIG_HOME")?;
             validate_optional_input(inputs.xdg_data_home.as_ref(), "XDG_DATA_HOME")?;
+            validate_optional_input(inputs.xdg_state_home.as_ref(), "XDG_STATE_HOME")?;
             validate_optional_input(inputs.xdg_cache_home.as_ref(), "XDG_CACHE_HOME")?;
             // Match dirs' Linux policy: a relative XDG value is ignored and
             // falls back to HOME rather than changing the established result.
             let needs_home = [
                 inputs.xdg_config_home.as_deref(),
                 inputs.xdg_data_home.as_deref(),
+                inputs.xdg_state_home.as_deref(),
                 inputs.xdg_cache_home.as_deref(),
             ]
             .into_iter()
@@ -456,12 +543,19 @@ pub fn resolve_runtime_paths(
                 .map(Path::to_path_buf)
                 .or_else(|| home.map(|path| path.join(".config")))
                 .ok_or(RuntimePathError::Missing("HOME"))?;
-            let state_base = inputs
+            let data_base = inputs
                 .xdg_data_home
                 .as_deref()
                 .filter(|path| path.is_absolute())
                 .map(Path::to_path_buf)
                 .or_else(|| home.map(|path| path.join(".local/share")))
+                .ok_or(RuntimePathError::Missing("HOME"))?;
+            let state_home = inputs
+                .xdg_state_home
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|path| path.join(".local/state")))
                 .ok_or(RuntimePathError::Missing("HOME"))?;
             let cache_base = inputs
                 .xdg_cache_home
@@ -470,16 +564,12 @@ pub fn resolve_runtime_paths(
                 .map(Path::to_path_buf)
                 .or_else(|| home.map(|path| path.join(".cache")))
                 .ok_or(RuntimePathError::Missing("HOME"))?;
-            Ok(RuntimePaths {
-                platform,
+            Ok(PersistentPaths {
                 config_dir: config_base.join("modelwarden"),
-                state_dir: state_base.join("modelwarden"),
+                state_dir: data_base.join("modelwarden"),
                 cache_dir: cache_base.join("modelwarden"),
-                // This is a deliberate compatibility path. It is relative
-                // because that is what the current serde defaults publish.
-                log_dir: PathBuf::from(".modelwarden/logs"),
-                runtime_dir: PathBuf::from("/tmp"),
-                sentinel_path: PathBuf::from("/tmp/modelwarden.kill"),
+                log_dir: state_home.join("modelwarden/logs"),
+                linux_state_home: Some(state_home),
             })
         }
         RuntimePlatform::Windows => {
@@ -487,33 +577,113 @@ pub fn resolve_runtime_paths(
             validate_optional_input(inputs.local_appdata.as_ref(), "LOCALAPPDATA")?;
             let appdata = required_absolute(inputs.appdata.as_ref(), "APPDATA")?;
             let local_appdata = required_absolute(inputs.local_appdata.as_ref(), "LOCALAPPDATA")?;
-            let state_dir = local_appdata.join("ModelWarden");
-            let runtime_dir = state_dir.join("Runtime");
-            Ok(RuntimePaths {
-                platform,
+            Ok(PersistentPaths {
                 config_dir: appdata.join("modelwarden"),
-                state_dir,
+                state_dir: local_appdata.join("ModelWarden"),
                 cache_dir: local_appdata.join("ModelWarden/Cache"),
                 log_dir: local_appdata.join("ModelWarden/Logs"),
-                runtime_dir: runtime_dir.clone(),
-                sentinel_path: runtime_dir.join("modelwarden.kill"),
+                linux_state_home: None,
             })
         }
         RuntimePlatform::MacOs => {
             validate_optional_input(inputs.home_dir.as_ref(), "HOME")?;
-            validate_optional_input(inputs.tmpdir.as_ref(), "TMPDIR")?;
             let home = required_absolute(inputs.home_dir.as_ref(), "HOME")?;
-            let tmpdir = macos_tmpdir(inputs.tmpdir.as_ref())?;
             let application_support = home.join("Library/Application Support/modelwarden");
-            let runtime_dir = tmpdir.join("modelwarden");
-            Ok(RuntimePaths {
-                platform,
+            Ok(PersistentPaths {
                 config_dir: application_support.clone(),
                 state_dir: application_support,
                 cache_dir: home.join("Library/Caches/modelwarden"),
                 log_dir: home.join("Library/Logs/ModelWarden"),
-                runtime_dir: runtime_dir.clone(),
+                linux_state_home: None,
+            })
+        }
+    }
+}
+
+/// Resolve all default ModelWarden locations from explicit inputs.
+///
+/// Linux uses XDG config/data/state/cache roots and places transient runtime
+/// state (including the kill-switch sentinel) under owner-verified
+/// `$RUNTIME_DIRECTORY`, `$XDG_RUNTIME_DIR/modelwarden`, or
+/// `$XDG_STATE_HOME/modelwarden/run` — never world-writable `/tmp`. Windows uses
+/// roaming `%APPDATA%` only for config and local `%LOCALAPPDATA%\ModelWarden`
+/// for all other application state. macOS follows Application Support/Logs and
+/// requires a safe private `$TMPDIR` for local IPC.
+pub fn resolve_runtime_paths(
+    platform: RuntimePlatform,
+    inputs: &RuntimePathInputs,
+) -> Result<RuntimePaths, RuntimePathError> {
+    let persistent = resolve_persistent_paths(platform, inputs)?;
+    match platform {
+        RuntimePlatform::Linux => {
+            validate_optional_input(inputs.xdg_runtime_dir.as_ref(), "XDG_RUNTIME_DIR")?;
+            validate_optional_input(inputs.systemd_runtime_dir.as_ref(), "RUNTIME_DIRECTORY")?;
+            if let Some(dir) = inputs
+                .systemd_runtime_dir
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                && is_shared_linux_tmp(dir)
+            {
+                return Err(RuntimePathError::UnsafeTempDir(dir.to_path_buf()));
+            }
+            if let Some(dir) = inputs
+                .xdg_runtime_dir
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                && is_shared_linux_tmp(dir)
+            {
+                return Err(RuntimePathError::UnsafeTempDir(dir.to_path_buf()));
+            }
+            let state_home = persistent
+                .linux_state_home
+                .expect("linux persistent resolution always populates linux_state_home");
+            let runtime_dir = inputs
+                .systemd_runtime_dir
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    inputs
+                        .xdg_runtime_dir
+                        .as_deref()
+                        .filter(|path| path.is_absolute())
+                        .map(|dir| dir.join("modelwarden"))
+                })
+                .unwrap_or_else(|| state_home.join("modelwarden/run"));
+            Ok(RuntimePaths {
+                platform,
+                config_dir: persistent.config_dir,
+                state_dir: persistent.state_dir,
+                cache_dir: persistent.cache_dir,
+                log_dir: persistent.log_dir,
                 sentinel_path: runtime_dir.join("modelwarden.kill"),
+                runtime_dir,
+            })
+        }
+        RuntimePlatform::Windows => {
+            let runtime_dir = persistent.state_dir.join("Runtime");
+            Ok(RuntimePaths {
+                platform,
+                config_dir: persistent.config_dir,
+                state_dir: persistent.state_dir,
+                cache_dir: persistent.cache_dir,
+                log_dir: persistent.log_dir,
+                sentinel_path: runtime_dir.join("modelwarden.kill"),
+                runtime_dir,
+            })
+        }
+        RuntimePlatform::MacOs => {
+            validate_optional_input(inputs.tmpdir.as_ref(), "TMPDIR")?;
+            let tmpdir = macos_tmpdir(inputs.tmpdir.as_ref())?;
+            let runtime_dir = tmpdir.join("modelwarden");
+            Ok(RuntimePaths {
+                platform,
+                config_dir: persistent.config_dir,
+                state_dir: persistent.state_dir,
+                cache_dir: persistent.cache_dir,
+                log_dir: persistent.log_dir,
+                sentinel_path: runtime_dir.join("modelwarden.kill"),
+                runtime_dir,
             })
         }
     }
@@ -581,13 +751,17 @@ pub fn unix_ipc_paths(
     }
 }
 
+fn persistent_paths() -> Result<PersistentPaths, RuntimePathError> {
+    resolve_persistent_paths(RuntimePlatform::current(), &RuntimePathInputs::current())
+}
+
 /// Return the platform-appropriate directory for ModelWarden config files.
 ///
 /// - Linux:   `$XDG_CONFIG_HOME/modelwarden` (fallback `~/.config/modelwarden`)
-/// - macOS:   `~/Library/Application Support/modelwarden`
+/// - macOS:   `~/Library/Application Support/modelwarden` (independent of `$TMPDIR`)
 /// - Windows: `%APPDATA%\modelwarden`
 pub fn config_dir() -> Option<PathBuf> {
-    runtime_paths().ok().map(|paths| paths.config_dir)
+    persistent_paths().ok().map(|paths| paths.config_dir)
 }
 
 /// Return the full path to the default config file inside the config directory.
@@ -597,17 +771,17 @@ pub fn config_file_path() -> Option<PathBuf> {
 
 /// Return the platform default state/data directory.
 pub fn state_dir() -> Option<PathBuf> {
-    runtime_paths().ok().map(|paths| paths.state_dir)
+    persistent_paths().ok().map(|paths| paths.state_dir)
 }
 
 /// Return the platform default cache directory.
 pub fn cache_dir() -> Option<PathBuf> {
-    runtime_paths().ok().map(|paths| paths.cache_dir)
+    persistent_paths().ok().map(|paths| paths.cache_dir)
 }
 
 /// Return the platform default log directory.
 pub fn log_dir() -> Option<PathBuf> {
-    runtime_paths().ok().map(|paths| paths.log_dir)
+    persistent_paths().ok().map(|paths| paths.log_dir)
 }
 
 /// Return the platform default root for local IPC endpoints.
@@ -620,12 +794,22 @@ pub fn sentinel_path() -> Option<PathBuf> {
     runtime_paths().ok().map(|paths| paths.sentinel_path)
 }
 
-/// Ensure the config directory exists, creating it if necessary.
+/// Ensure the config directory exists with private (`0700` / protected DACL)
+/// permissions on creation.
 pub async fn ensure_config_dir() -> std::io::Result<PathBuf> {
     let dir = config_dir().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "no config directory found")
     })?;
-    tokio::fs::create_dir_all(&dir).await?;
+    let create_dir = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        if !create_dir.exists() {
+            crate::sensitive_file::create_private_directory_tree(&create_dir)
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("config directory task failed"))??;
     Ok(dir)
 }
 
@@ -654,52 +838,15 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
 
-    #[test]
-    fn docker_detection_uses_fake_environment_and_filesystem_probes() {
-        for (distribution, dockerenv, expected) in [
-            (None, false, false),
-            (None, true, true),
-            (Some("docker"), false, true),
-            (Some("docker"), true, true),
-            (Some("native"), false, false),
-            (Some("native"), true, true),
-            (Some("Docker"), false, false),
-            (Some(""), false, false),
-        ] {
-            let detected = is_docker_distribution_with(
-                |name| {
-                    assert_eq!(name, "MODELWARDEN_DISTRIBUTION");
-                    distribution.map(OsString::from)
-                },
-                |path| {
-                    assert_eq!(path, Path::new("/.dockerenv"));
-                    dockerenv
-                },
-            );
-            assert_eq!(
-                detected, expected,
-                "{distribution:?}, /.dockerenv={dockerenv}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_unicode_distribution_still_checks_the_docker_filesystem_marker() {
-        use std::os::unix::ffi::OsStringExt;
-        for dockerenv in [false, true] {
-            assert_eq!(
-                is_docker_distribution_with(
-                    |_| Some(OsString::from_vec(vec![0xff])),
-                    |_| dockerenv,
-                ),
-                dockerenv
-            );
-        }
-    }
-
     fn host_absolute(path: &str) -> PathBuf {
-        Path::new("/").join(path)
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\ModelWardenTest").join(path.replace('/', "\\"))
+        }
+        #[cfg(not(windows))]
+        {
+            Path::new("/").join(path)
+        }
     }
 
     fn inputs() -> RuntimePathInputs {
@@ -707,7 +854,10 @@ mod tests {
             home_dir: Some(host_absolute("home/tester")),
             xdg_config_home: None,
             xdg_data_home: None,
+            xdg_state_home: None,
             xdg_cache_home: None,
+            xdg_runtime_dir: None,
+            systemd_runtime_dir: None,
             appdata: Some(host_absolute("profiles/tester/AppData/Roaming")),
             local_appdata: Some(host_absolute("profiles/tester/AppData/Local")),
             // A synthetic private macOS TMPDIR. Shared temporary roots and
@@ -717,23 +867,46 @@ mod tests {
     }
 
     #[test]
-    fn linux_defaults_preserve_existing_paths_and_endpoint_root() {
+    fn linux_defaults_use_private_state_runtime_and_preserve_ipc_root() {
         let paths = resolve_runtime_paths(RuntimePlatform::Linux, &inputs()).unwrap();
+        let home = host_absolute("home/tester");
+        assert_eq!(paths.config_dir, home.join(".config/modelwarden"));
+        assert_eq!(paths.log_dir, home.join(".local/state/modelwarden/logs"));
+        assert_eq!(paths.runtime_dir, home.join(".local/state/modelwarden/run"));
         assert_eq!(
-            paths.config_dir,
-            host_absolute("home/tester").join(".config/modelwarden")
+            paths.sentinel_path,
+            home.join(".local/state/modelwarden/run/modelwarden.kill")
         );
-        assert_eq!(paths.log_dir, PathBuf::from(".modelwarden/logs"));
-        assert_eq!(paths.runtime_dir, PathBuf::from("/tmp"));
-        assert_eq!(paths.sentinel_path, PathBuf::from("/tmp/modelwarden.kill"));
+
+        let mut systemd_inputs = inputs();
+        systemd_inputs.systemd_runtime_dir = Some(host_absolute("run/modelwarden"));
+        systemd_inputs.xdg_state_home = Some(host_absolute("var/lib"));
+        let systemd_paths = resolve_runtime_paths(RuntimePlatform::Linux, &systemd_inputs).unwrap();
         assert_eq!(
-            paths.unix_endpoint_dir("modelwarden-mcp-owner", 1000),
-            PathBuf::from("/tmp/modelwarden-mcp-owner-1000")
+            systemd_paths.log_dir,
+            host_absolute("var/lib/modelwarden/logs")
         );
+        assert_eq!(systemd_paths.runtime_dir, host_absolute("run/modelwarden"));
         assert_eq!(
-            paths.unix_endpoint_dir("modelwarden-diagnostics", 1000),
-            PathBuf::from("/tmp/modelwarden-diagnostics-1000")
+            systemd_paths.sentinel_path,
+            host_absolute("run/modelwarden/modelwarden.kill")
         );
+
+        let mut xdg_runtime_inputs = inputs();
+        xdg_runtime_inputs.xdg_runtime_dir = Some(host_absolute("run/user/1000"));
+        let xdg_runtime_paths =
+            resolve_runtime_paths(RuntimePlatform::Linux, &xdg_runtime_inputs).unwrap();
+        assert_eq!(
+            xdg_runtime_paths.sentinel_path,
+            host_absolute("run/user/1000/modelwarden/modelwarden.kill")
+        );
+
+        let mut shared_tmp_runtime = inputs();
+        shared_tmp_runtime.xdg_runtime_dir = Some(PathBuf::from("/tmp"));
+        assert!(matches!(
+            resolve_runtime_paths(RuntimePlatform::Linux, &shared_tmp_runtime),
+            Err(RuntimePathError::UnsafeTempDir(_))
+        ));
     }
 
     fn synthetic_ipc_paths(platform: RuntimePlatform, runtime_dir: PathBuf) -> RuntimePaths {
@@ -755,6 +928,9 @@ mod tests {
         let owner = paths.unix_ipc_paths(UnixIpcKind::Owner, &id, 1000).unwrap();
         let diagnostics = paths
             .unix_ipc_paths(UnixIpcKind::Diagnostics, &id, 1000)
+            .unwrap();
+        let approvals = paths
+            .unix_ipc_paths(UnixIpcKind::Approvals, &id, 1000)
             .unwrap();
         assert_eq!(
             owner.runtime_dir,
@@ -778,7 +954,13 @@ mod tests {
             diagnostics.runtime_dir,
             PathBuf::from("/tmp/modelwarden-diagnostics-1000")
         );
+        assert_eq!(
+            approvals.runtime_dir,
+            PathBuf::from("/tmp/modelwarden-approvals-1000")
+        );
         assert_ne!(owner.socket, diagnostics.socket);
+        assert_ne!(owner.socket, approvals.socket);
+        assert_ne!(diagnostics.socket, approvals.socket);
     }
 
     #[test]
@@ -789,6 +971,9 @@ mod tests {
         let owner = paths.unix_ipc_paths(UnixIpcKind::Owner, &id, 1000).unwrap();
         let diagnostics = paths
             .unix_ipc_paths(UnixIpcKind::Diagnostics, &id, 1000)
+            .unwrap();
+        let approvals = paths
+            .unix_ipc_paths(UnixIpcKind::Approvals, &id, 1000)
             .unwrap();
         assert_eq!(owner.runtime_dir, runtime);
         assert_eq!(
@@ -802,6 +987,10 @@ mod tests {
         assert_eq!(
             diagnostics.socket,
             PathBuf::from(format!("{}/d{}", runtime.display(), &id[..32]))
+        );
+        assert_eq!(
+            approvals.socket,
+            PathBuf::from(format!("{}/a{}", runtime.display(), &id[..32]))
         );
         assert_ne!(owner.socket, diagnostics.socket);
         assert!(owner.socket.to_str().unwrap().len() <= 103);
@@ -902,6 +1091,7 @@ mod tests {
         let mut values = inputs();
         values.xdg_config_home = Some(host_absolute("custom/config"));
         values.xdg_data_home = Some(host_absolute("custom/data"));
+        values.xdg_state_home = Some(host_absolute("custom/state"));
         values.xdg_cache_home = Some(host_absolute("custom/cache"));
         let paths = resolve_runtime_paths(RuntimePlatform::Linux, &values).unwrap();
         assert_eq!(
@@ -911,6 +1101,10 @@ mod tests {
         assert_eq!(
             paths.state_dir,
             host_absolute("custom/data").join("modelwarden")
+        );
+        assert_eq!(
+            paths.log_dir,
+            host_absolute("custom/state").join("modelwarden/logs")
         );
         assert_eq!(
             paths.cache_dir,
@@ -994,6 +1188,13 @@ mod tests {
             resolve_runtime_paths(RuntimePlatform::MacOs, &values),
             Err(RuntimePathError::Missing("TMPDIR"))
         ));
+        // Persistent directories (config_dir, state_dir, log_dir) remain
+        // available on macOS even when $TMPDIR is unset or invalid.
+        let persistent = resolve_persistent_paths(RuntimePlatform::MacOs, &values).unwrap();
+        assert_eq!(
+            persistent.config_dir,
+            host_absolute("home/tester").join("Library/Application Support/modelwarden")
+        );
 
         for value in [
             PathBuf::from("relative"),
@@ -1051,7 +1252,10 @@ mod tests {
             (RuntimePlatform::Linux, "HOME"),
             (RuntimePlatform::Linux, "XDG_CONFIG_HOME"),
             (RuntimePlatform::Linux, "XDG_DATA_HOME"),
+            (RuntimePlatform::Linux, "XDG_STATE_HOME"),
             (RuntimePlatform::Linux, "XDG_CACHE_HOME"),
+            (RuntimePlatform::Linux, "XDG_RUNTIME_DIR"),
+            (RuntimePlatform::Linux, "RUNTIME_DIRECTORY"),
             (RuntimePlatform::Windows, "APPDATA"),
             (RuntimePlatform::Windows, "LOCALAPPDATA"),
             (RuntimePlatform::MacOs, "HOME"),
@@ -1062,7 +1266,10 @@ mod tests {
                 "HOME" => &mut values.home_dir,
                 "XDG_CONFIG_HOME" => &mut values.xdg_config_home,
                 "XDG_DATA_HOME" => &mut values.xdg_data_home,
+                "XDG_STATE_HOME" => &mut values.xdg_state_home,
                 "XDG_CACHE_HOME" => &mut values.xdg_cache_home,
+                "XDG_RUNTIME_DIR" => &mut values.xdg_runtime_dir,
+                "RUNTIME_DIRECTORY" => &mut values.systemd_runtime_dir,
                 "APPDATA" => &mut values.appdata,
                 "LOCALAPPDATA" => &mut values.local_appdata,
                 "TMPDIR" => &mut values.tmpdir,
@@ -1089,6 +1296,7 @@ mod tests {
 
         values.xdg_config_home = Some(host_absolute("custom/config"));
         values.xdg_data_home = Some(host_absolute("custom/data"));
+        values.xdg_state_home = Some(host_absolute("custom/state"));
         values.xdg_cache_home = Some(host_absolute("custom/cache"));
         values.home_dir = Some(PathBuf::from("/ignored/../home"));
         assert!(resolve_runtime_paths(RuntimePlatform::Linux, &values).is_ok());
@@ -1124,6 +1332,7 @@ mod tests {
                 is_shared_macos_tmpdir(Path::new(value)),
                 "shared TMPDIR root did not match: {value}"
             );
+            #[cfg(not(windows))]
             {
                 let mut values = inputs();
                 values.tmpdir = Some(PathBuf::from(value));

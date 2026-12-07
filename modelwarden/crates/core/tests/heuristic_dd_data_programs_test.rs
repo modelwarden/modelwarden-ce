@@ -1,5 +1,6 @@
-//! The built-in `dd_destructive` row matches any `mkfs`, `mkfs.*`, `fdisk` or
-//! `shred` command word, so a version check (`which mkfs.btrfs …; mkfs.btrfs
+//! R10 (2026-10-13, reviewer's f14c7dbf and 4fbeac18, and 064e8ba3): the built-in
+//! `dd_destructive` row matches any `mkfs`, `mkfs.*`, `fdisk` or `shred`
+//! command word, so a version check (`which mkfs.btrfs …; mkfs.btrfs
 //! --version | head -1`) and a note printed with `printf` that quoted that
 //! command in backticks were hard-blocked, although neither could touch a
 //! device. When every execution of a complete shell text is a data program

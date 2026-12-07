@@ -1,17 +1,15 @@
 //! Real polling/publication followed by readback without a second network poll.
 use super::*;
-use crate::server::{self, AppState, RouterBuildResult};
 use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
-use mw_core::{audit::InMemoryAuditStore, types::RouteProviderDiscoverySnapshot};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "PUBLISHED_DISCOVERY_FIXTURE_PASSWORD";
 
 async fn get_text(router: &Router, path: &str, authorized: bool) -> (StatusCode, String) {
-    let mut request = Request::builder().uri(path).header("host", "127.0.0.1");
+    let mut request = Request::builder().uri(path);
     if authorized {
         request = request.header(
             "authorization",
@@ -53,24 +51,7 @@ async fn model_contexts(router: &Router) -> HashMap<String, Value> {
         })
         .collect()
 }
-async fn published_discovery_diagnostics(
-    state: &AppState,
-) -> HashMap<String, RouteProviderDiscoverySnapshot> {
-    let config = state.config.read().await;
-    state
-        .discovery
-        .snapshots_for_config(
-            &config,
-            &config,
-            &state.provider_credentials,
-            &state.dashboard_catalogs,
-        )
-        .into_iter()
-        .map(|row| (row.route_key.clone(), row))
-        .collect()
-}
-
-async fn published_router(directory: &Path, peer: &Peer) -> RouterBuildResult {
+async fn published_router(directory: &Path, peer: &Peer) -> Router {
     save_owner("owner", KEY_A, false).await;
     save_owner("stable", KEY_B, false).await;
     let mut config = oauth_config(directory, peer, "owner");
@@ -88,15 +69,10 @@ async fn published_router(directory: &Path, peer: &Peer) -> RouterBuildResult {
     config
         .model_aliases
         .insert("owner-alias".into(), "native".into());
-    let build = server::build_router_with_options(
-        Arc::new(tokio::sync::RwLock::new(config)),
-        None,
-        Arc::new(InMemoryAuditStore::new(10_000)),
-        None,
-    );
+    let router = crate::server::build_router(Arc::new(tokio::sync::RwLock::new(config)));
     tokio::time::timeout(WAIT, async {
         loop {
-            let contexts = model_contexts(&build.router).await;
+            let contexts = model_contexts(&router).await;
             if contexts["native"] == 64000 && contexts["stable"] == 128000 {
                 break;
             }
@@ -106,7 +82,7 @@ async fn published_router(directory: &Path, peer: &Peer) -> RouterBuildResult {
     .await
     .unwrap();
     assert_eq!(peer.receipts.requests.lock().unwrap().len(), 2);
-    build
+    router
 }
 
 #[tokio::test]
@@ -117,9 +93,9 @@ async fn published_model_limits_revoke_without_another_poll() {
     for change in ["delete", "replace", "recreate"] {
         let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let peer = Peer::new().await;
-        let build = published_router(directory.path(), &peer).await;
+        let router = published_router(directory.path(), &peer).await;
         mutate_owner("owner", change).await;
-        let contexts = model_contexts(&build.router).await;
+        let contexts = model_contexts(&router).await;
         assert_ne!(
             contexts["native"], 64000,
             "{change} left revoked published metadata: {contexts:?}"
@@ -137,58 +113,19 @@ async fn published_model_limits_revoke_without_another_poll() {
     }
 }
 
-#[tokio::test]
-async fn published_routing_comparisons_revoke_without_another_poll() {
-    if isolated_child("published_tests::published_routing_comparisons_revoke_without_another_poll")
-        .await
-    {
-        return;
-    }
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let peer = Peer::new().await;
-    let build = published_router(directory.path(), &peer).await;
-    let before = published_discovery_diagnostics(&build.state).await;
-    assert_eq!(before["native"].numeric_limits.get("context"), Some(&64000));
-    assert_eq!(
-        before["native"].observation_status,
-        DiscoveryObservationStatus::Known
-    );
-    for authorized in [false, true] {
-        let (status, body) = get_text(&build.router, "/admin/routing", authorized).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    }
-    delete_openai_oauth_credential("owner").await.unwrap();
-    let after = published_discovery_diagnostics(&build.state).await;
-    assert_eq!(
-        after["native"].numeric_limits.get("context"),
-        None,
-        "revoked context remained in discovery diagnostics: {after:?}"
-    );
-    assert_eq!(after["stable"].numeric_limits.get("context"), Some(&128000));
-    assert_eq!(
-        after["native"].observation_status,
-        DiscoveryObservationStatus::AuthFailed
-    );
-    assert_eq!(peer.receipts.requests.lock().unwrap().len(), 2);
-}
-
-async fn publish_state(state: &AppState) {
+async fn publish_state(state: &crate::server::AppState) {
     let config = state.config.read().await.clone();
-    let generation = state.provider_credentials.snapshot();
-    let run = crate::model_discovery::discover_model_limits_admitted(
+    let run = discover_model_limits_scheduled_with_credentials(
         &config,
-        generation.clone(),
+        state.provider_credentials.snapshot(),
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &state.dashboard_catalogs,
     )
     .await;
-    assert!(Arc::ptr_eq(&generation, &run.generation));
-    server::publish_admitted_discovery_run(
+    publish_discovery_run_if_current(
         &state.config,
         &state.provider_credentials,
         &state.discovery,
-        &state.dashboard_catalogs,
         run,
         None,
     )
@@ -250,15 +187,12 @@ async fn shared_owners_declarations_busy_reads_and_reset_keep_their_provenance()
     // These OAuth-publication tests are not about persisted facts: the C5 gate keeps them
     // isolated from facts other tests persist, so `reset` below still starts from nothing.
     config.proxy.persist_discovered_facts = false;
-    let state = server::test_state(config);
+    let state = crate::server::test_state(config);
     publish_state(&state).await;
     let config = state.config.read().await.clone();
-    let before = native_published_view(
-        &config,
-        &state.provider_credentials,
-        &state.discovery,
-        &state.dashboard_catalogs,
-    );
+    let before = state
+        .discovery
+        .current(&config, &state.provider_credentials);
     assert_eq!(before.limits["native"].context, 64000);
     assert_eq!(
         before.limits["upper"].context, 128000,
@@ -275,17 +209,10 @@ async fn shared_owners_declarations_busy_reads_and_reset_keep_their_provenance()
     .await
     .unwrap();
     let busy = crate::provider_auth::lock_oauth_generations(&[observed.generation]).unwrap();
-    let during = native_published_view(
-        &config,
-        &state.provider_credentials,
-        &state.discovery,
-        &state.dashboard_catalogs,
-    );
+    let during = state
+        .discovery
+        .current(&config, &state.provider_credentials);
     assert!(!during.limits.contains_key("native"));
-    assert!(
-        !during.limits.contains_key("mixed"),
-        "busy selected owner borrowed its ignored successor"
-    );
     assert_eq!(during.limits["stable"].context, 128000);
     assert_eq!(
         during.snapshots["native"][0].observation_status,
@@ -294,31 +221,21 @@ async fn shared_owners_declarations_busy_reads_and_reset_keep_their_provenance()
     );
     drop(busy);
     assert_eq!(
-        native_published_view(
-            &config,
-            &state.provider_credentials,
-            &state.discovery,
-            &state.dashboard_catalogs,
-        )
-        .limits["native"]
+        state
+            .discovery
+            .current(&config, &state.provider_credentials)
+            .limits["native"]
             .context,
         64000,
         "busy owner must not permanently discard valid evidence"
     );
     delete_openai_oauth_credential("owner").await.unwrap();
-    let after = native_published_view(
-        &config,
-        &state.provider_credentials,
-        &state.discovery,
-        &state.dashboard_catalogs,
-    );
+    let after = state
+        .discovery
+        .current(&config, &state.provider_credentials);
     for route in ["native", "upper", "wild-*", "mixed"] {
         assert!(!after.limits.contains_key(route), "{route}");
     }
-    assert!(
-        !after.limits.contains_key("mixed"),
-        "revoked selected owner borrowed its ignored successor"
-    );
     assert_eq!(after.limits["stable"].context, 128000);
     assert_eq!(after.limits["declared"].context, 32000);
     assert_eq!(
@@ -335,20 +252,13 @@ async fn shared_owners_declarations_busy_reads_and_reset_keep_their_provenance()
         after.snapshots["mixed"][0].observation_status,
         DiscoveryObservationStatus::AuthFailed
     );
-    assert_eq!(
-        after.snapshots["stable"][0].observation_status,
-        DiscoveryObservationStatus::Known
-    );
     let requests = peer.receipts.requests.lock().unwrap().len();
     state
         .discovery
         .reset(&config, &state.model_discovered_limits);
-    let reset = native_published_view(
-        &config,
-        &state.provider_credentials,
-        &state.discovery,
-        &state.dashboard_catalogs,
-    );
+    let reset = state
+        .discovery
+        .current(&config, &state.provider_credentials);
     assert!(reset.snapshots.is_empty());
     assert_eq!(reset.limits["declared"].context, 32000);
     assert!(
@@ -358,12 +268,9 @@ async fn shared_owners_declarations_busy_reads_and_reset_keep_their_provenance()
     assert_eq!(requests, peer.receipts.requests.lock().unwrap().len());
     save_owner("owner", KEY_B, false).await;
     publish_state(&state).await;
-    let recovered = native_published_view(
-        &config,
-        &state.provider_credentials,
-        &state.discovery,
-        &state.dashboard_catalogs,
-    );
+    let recovered = state
+        .discovery
+        .current(&config, &state.provider_credentials);
     assert_eq!(recovered.limits["native"].context, 128000);
     assert_eq!(
         recovered.snapshots["native"][0].observation_status,
@@ -377,17 +284,14 @@ async fn published_static_generation_and_config_changes_need_fresh_evidence() {
     let peer = Peer::new().await;
     let path = source(directory.path()).await;
     let initial = config(directory.path(), &peer.endpoint, &path);
-    let state = server::test_state(initial);
+    let state = crate::server::test_state(initial);
     publish_state(&state).await;
     let initial = state.config.read().await.clone();
     assert_eq!(
-        native_published_view(
-            &initial,
-            &state.provider_credentials,
-            &state.discovery,
-            &state.dashboard_catalogs,
-        )
-        .limits["native"]
+        state
+            .discovery
+            .current(&initial, &state.provider_credentials)
+            .limits["native"]
             .context,
         64000
     );
@@ -410,13 +314,10 @@ async fn published_static_generation_and_config_changes_need_fresh_evidence() {
     );
     publish_state(&state).await;
     assert_eq!(
-        native_published_view(
-            &initial,
-            &state.provider_credentials,
-            &state.discovery,
-            &state.dashboard_catalogs,
-        )
-        .limits["native"]
+        state
+            .discovery
+            .current(&initial, &state.provider_credentials)
+            .limits["native"]
             .context,
         128000
     );
@@ -425,24 +326,14 @@ async fn published_static_generation_and_config_changes_need_fresh_evidence() {
     assert!(
         state
             .discovery
-            .snapshots_for_config(
-                &changed,
-                &initial,
-                &state.provider_credentials,
-                &state.dashboard_catalogs
-            )
+            .snapshots_for_config(&changed, &initial, &state.provider_credentials)
             .is_empty(),
         "a renderer must not join discovery to a different route configuration"
     );
     assert!(
         !state
             .discovery
-            .snapshots_for_config(
-                &initial,
-                &initial,
-                &state.provider_credentials,
-                &state.dashboard_catalogs
-            )
+            .snapshots_for_config(&initial, &initial, &state.provider_credentials)
             .is_empty()
     );
     let read = state

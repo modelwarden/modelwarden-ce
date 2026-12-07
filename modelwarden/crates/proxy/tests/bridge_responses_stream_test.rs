@@ -582,10 +582,19 @@ fn assert_pipeline_disarm(text: &str, call: &Value, original: &Value, marker: &s
         "the pipeline's printf-to-stderr-and-exit-1 disarm: {command}"
     );
     let quoted = &command[PREFIX.len()..command.len() - SUFFIX.len()];
-    let reason = quoted.replace("'\\''", "'");
+    // The literal ends with the origin note naming the replaced call (P1 L1):
+    // `<reason> (call <id>, replaced by ModelWarden, not your output)`.
+    let (reason, origin) = quoted
+        .rsplit_once(" (call ")
+        .expect("the stub names the call it replaced");
+    let call_id = origin
+        .strip_suffix(", replaced by ModelWarden, not your output)")
+        .expect("the stub's origin note");
+    assert!(!call_id.is_empty(), "the stub names a call: {command}");
+    let reason = reason.replace("'\\''", "'");
     assert_eq!(
         command,
-        mw_proxy::block::format_disarmed_command(&reason),
+        mw_proxy::block::format_disarmed_command_for(Some(call_id), &reason),
         "the reason stays one single-quoted shell word"
     );
     let mut outside = events(text);
@@ -1449,7 +1458,6 @@ async fn s2_index_reuse_with_a_new_name_fails_closed() {
         |_| {},
     )
     .await;
-    let reports_before = report_ids(&fixture);
     let request = responses_request_with_tools(
         "Run both.",
         json!([
@@ -1457,13 +1465,64 @@ async fn s2_index_reuse_with_a_new_name_fails_closed() {
             function_tool("exec_command", "Run a command", "cmd"),
         ]),
     );
-    let stream = start_stream(&fixture, "s2-index-reuse", request).await;
+    // With safety enabled, StreamPipeline relocates colliding index: 0 calls
+    // to distinct canonical indices (0 and 1); when safety is disabled and raw
+    // colliding frames reach `bridge_responses_encoder` directly, the encoder
+    // fails closed with `tool_identity_ambiguous`.
+    let stream = start_stream(&fixture, "s2-index-reuse", request.clone()).await;
+    assert_eq!(stream.status, StatusCode::OK);
+    let observed = stream.finished().await;
+    let text = observed.text();
+    assert!(
+        observed.error.is_none(),
+        "relocated calls complete cleanly: {text}"
+    );
+    assert!(
+        text.contains("call_s2_a") && text.contains("call_s2_b"),
+        "{text}"
+    );
+    let audits = wait_for_audits(&fixture, 2).await;
+    assert!(
+        audits.iter().all(|audit| audit.final_action == "Allow"),
+        "{audits:?}"
+    );
+
+    // Disabled safety bypasses StreamPipeline: raw colliding frames hit the
+    // encoder directly, which MUST fail closed with `tool_identity_ambiguous`.
+    let disabled_fixture = self::fixture(
+        vec![Step::Send(
+            [
+                first_text_frame("Two calls, one index."),
+                tool_frame(
+                    0,
+                    Some("call_s2_a"),
+                    Some("bash"),
+                    &json!({"command": "echo mw-s2-a"}).to_string(),
+                ),
+                tool_frame(
+                    0,
+                    Some("call_s2_b"),
+                    Some("exec_command"),
+                    &json!({"cmd": "echo mw-s2-b"}).to_string(),
+                ),
+                finish_frame("tool_calls"),
+                DONE.into(),
+            ]
+            .concat(),
+        )],
+        |cfg| {
+            cfg.enabled = false;
+        },
+    )
+    .await;
+    let reports_before = report_ids(&disabled_fixture);
+    let stream = start_stream(&disabled_fixture, "s2-index-reuse-disabled", request).await;
     assert_eq!(stream.status, StatusCode::OK);
     let observed = stream.finished().await;
     let text = observed.text();
     assert!(
         observed.error.is_some(),
-        "the stream ends with an error: {text}"
+        "disabled-safety raw collision must fail closed in encoder: {text}"
     );
     assert!(!text.contains("function_call"), "{text}");
     assert!(
@@ -1476,19 +1535,14 @@ async fn s2_index_reuse_with_a_new_name_fails_closed() {
         terminal["response"]["error"],
         json!({"code": "server_error", "message": ENCODER_FAILURE_MESSAGE})
     );
-    let reports = new_reports(&fixture, &reports_before);
+    let reports = new_reports(&disabled_fixture, &reports_before);
     let trips = encoder_reports(&reports, "tool_identity_ambiguous");
     assert_eq!(trips.len(), 1, "{reports:?}");
     assert_eq!(trips[0].severity, ErrorSeverity::Error);
     let metadata = trips[0].metadata.as_ref().unwrap();
     assert_eq!(metadata["provider"], PROVIDER);
-    assert_eq!(metadata["session_id"], "s2-index-reuse");
-    assert_eq!(metadata["safety_mode"], "pipeline");
-    let audits = wait_for_audits(&fixture, 2).await;
-    assert!(
-        audits.iter().all(|audit| audit.final_action == "Allow"),
-        "{audits:?}"
-    );
+    assert_eq!(metadata["session_id"], "s2-index-reuse-disabled");
+    assert_eq!(metadata["safety_mode"], "bypass");
 }
 
 // ───────────────────────── T12: transparent modes ─────────────────────────
@@ -1713,11 +1767,21 @@ async fn t18_websocket_text_keeps_the_buffered_bridge() {
         "{joined}"
     );
     assert!(joined.contains("over websocket"), "{joined}");
+    // WebSocket `/v1/responses` on a Chat upstream streams incrementally
+    // through `bridge_responses_encoder` with strictly monotonic
+    // `sequence_number`s.
+    let seqs: Vec<u64> = received
+        .iter()
+        .map(|event| {
+            event
+                .get("sequence_number")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| panic!("expected streaming sequence_number on {event}"))
+        })
+        .collect();
     assert!(
-        received
-            .iter()
-            .all(|event| event.get("sequence_number").is_none()),
-        "WebSocket output comes from the buffered encoder: {joined}"
+        seqs.windows(2).all(|w| w[1] > w[0]),
+        "WebSocket bridged stream sequence_numbers must be strictly monotonic: {seqs:?}"
     );
     socket.close(None).await.unwrap();
 }

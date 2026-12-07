@@ -158,6 +158,6 @@ async fn output_leakage_actual_audit_persistence_failure_is_reported_without_del
         errors
             .all(0, 100)
             .iter()
-            .any(|e| e.fingerprint.as_deref() == Some("audit_evidence:output_leakage"))
+            .any(|e| e.fingerprint.as_deref() == Some("audit_persistence:output_leakage"))
     );
 }

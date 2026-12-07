@@ -100,6 +100,7 @@ fn config() -> ModelWardenConfig {
     config.enabled = true;
     config.heuristics_only = true;
     config.allocations.enabled = true;
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.kill_switch.enabled = false;
     config.wrapper_runtime.workspace_root = "/tmp/modelwarden-mcp-allocation-test".into();
@@ -109,6 +110,7 @@ fn config() -> ModelWardenConfig {
 fn gateway() -> McpGatewayConfig {
     McpGatewayConfig {
         enabled: true,
+        scan_tool_descriptions: false,
         ..Default::default()
     }
 }
@@ -526,6 +528,7 @@ async fn disabled_surfaces_bypass_missing_allocation_owner() {
         config.allocations.enabled = allocations_enabled;
         let gateway = McpGatewayConfig {
             enabled: gateway_enabled,
+            scan_tool_descriptions: false,
             ..Default::default()
         };
         let audits = Arc::new(InMemoryAuditStore::new(8));

@@ -1,8 +1,7 @@
-//! `prompt_caching.*` works end to end (saved settings must work): a large
-//! request a Messages client sends through a route to an Anthropic Messages
-//! upstream arrives there with explicit `cache_control` breakpoints when the
-//! setting is on, and untouched when it is off, below the threshold, or when
-//! the client placed its own marker.
+//! `prompt_caching.*` works end to end (owner Worker/Settings-All #2352: saved settings must work): a large
+//! request a Messages client sends through a route to an Anthropic Messages upstream arrives there with
+//! explicit `cache_control` breakpoints when the setting is on, and untouched when it is off, below the
+//! threshold, or when the client placed its own marker.
 //!
 //! The published plan is process-wide, so the scenarios run in one test, one after another. Helpers
 //! replicate the file-local pattern of `thinking_wire_test.rs`.
@@ -16,11 +15,10 @@ use axum::{
     routing::post,
 };
 use mw_core::config::{ModelWardenConfig, PromptCachingConfig};
-use mw_proxy::server::build_router;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use mw_proxy as fixture_proxy;
+use mw_proxy::server::build_router as activated_router;
 
 #[derive(Clone)]
 struct UpstreamCapture {
@@ -66,7 +64,7 @@ async fn spawn_messages_upstream() -> (String, UpstreamCapture) {
 
 /// One route `cache-route` with one Anthropic (Messages) binding.
 fn build_config(endpoint: &str) -> ModelWardenConfig {
-    let input = json!({
+    let mut config: ModelWardenConfig = serde_json::from_value(json!({
         "version": "prompt-caching-test",
         "enabled": true,
         "api_key": "mw-secret",
@@ -76,9 +74,9 @@ fn build_config(endpoint: &str) -> ModelWardenConfig {
             "enabled": false,
             "log_dir": "/tmp/modelwarden-prompt-caching-test",
             "retention_days": 7
-        },
-    });
-    let mut config: ModelWardenConfig = serde_json::from_value(input).unwrap();
+        }
+    }))
+    .unwrap();
     config.provider_accounts = [(
         "anthropic".to_string(),
         serde_json::from_value(json!({
@@ -113,7 +111,7 @@ fn build_config(endpoint: &str) -> ModelWardenConfig {
 async fn spawn_proxy(config: ModelWardenConfig) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = build_router(Arc::new(RwLock::new(config)));
+    let router = activated_router(Arc::new(RwLock::new(config)));
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -175,24 +173,23 @@ fn markers(value: &Value) -> usize {
 #[tokio::test]
 async fn prompt_caching_follows_its_settings_on_the_way_to_a_messages_upstream() {
     let (endpoint, capture) = spawn_messages_upstream().await;
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let mut config = build_config(&endpoint);
-    config.audit.log_dir = directory
-        .path()
-        .join("audit")
-        .to_string_lossy()
-        .into_owned();
-    config.logging.folder = directory.path().join("logs").to_string_lossy().into_owned();
-    let proxy = spawn_proxy(config).await;
     let setting =
         |enabled: bool, min_token_threshold: u32, defer_to_client: bool| PromptCachingConfig {
             enabled,
             min_token_threshold,
             defer_to_client,
         };
+    let spawn_with = |prompt_caching: PromptCachingConfig| {
+        let endpoint = endpoint.clone();
+        async move {
+            let mut config = build_config(&endpoint);
+            config.prompt_caching = prompt_caching;
+            spawn_proxy(config).await
+        }
+    };
 
     // On, above the threshold: the prefix and the conversation get a breakpoint each.
-    fixture_proxy::prompt_caching::publish(&setting(true, 10, true));
+    let proxy = spawn_with(setting(true, 10, true)).await;
     post_messages(&proxy, &conversation()).await;
     let sent = last_sent(&capture).await;
     assert_eq!(
@@ -213,25 +210,23 @@ async fn prompt_caching_follows_its_settings_on_the_way_to_a_messages_upstream()
     );
 
     // Off: nothing added.
-    fixture_proxy::prompt_caching::publish(&setting(false, 10, true));
+    let proxy = spawn_with(setting(false, 10, true)).await;
     post_messages(&proxy, &conversation()).await;
     assert_eq!(markers(&last_sent(&capture).await), 0);
 
     // On, but the request is below the threshold: nothing added.
-    fixture_proxy::prompt_caching::publish(&setting(true, 1_000_000, true));
+    let proxy = spawn_with(setting(true, 1_000_000, true)).await;
     post_messages(&proxy, &conversation()).await;
     assert_eq!(markers(&last_sent(&capture).await), 0);
 
     // The client placed its own marker and the proxy defers: exactly the client's marker arrives.
-    fixture_proxy::prompt_caching::publish(&setting(true, 10, true));
+    let proxy = spawn_with(setting(true, 10, true)).await;
     let mut own = conversation();
     own["system"] = json!([{"type": "text", "text": "fixed prefix", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]);
     post_messages(&proxy, &own).await;
     let sent = last_sent(&capture).await;
     assert_eq!(markers(&sent), 1, "{sent}");
     assert_eq!(sent["system"][0]["cache_control"]["ttl"], "1h");
-
-    fixture_proxy::prompt_caching::publish(&PromptCachingConfig::default());
 }
 
 /// The same settings through the real `mw-proxy` binary: the plan it publishes at start, then the one it publishes

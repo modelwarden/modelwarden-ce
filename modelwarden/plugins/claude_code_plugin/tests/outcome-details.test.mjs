@@ -24,6 +24,10 @@ const { OUTCOME_HTTP_TIMEOUT_MS, explainDetails } = await import(pathToFileURL(p
 const SECRET = "mw-test-client-key-never-printed";
 const ISOLATED_HOME = mkdtempSync(path.join(tmpdir(), "mw-outcome-home-"));
 const EVENT_ID = "0b1f6a52-7c1e-4a39-9d3b-5a3e2f4c8d10";
+// The ask text ends with the hold notice (judge-ask plan A2; 240 s default).
+const HOLD_NOTICE =
+  ". While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI (mw-proxy approvals); an unanswered dialog is denied after 4 minutes." +
+  " Without a dialog (claude -p) the call is refused and nothing waits for approval.";
 const AUDIT_URL = `/admin/audit?event_id=${EVENT_ID}`;
 const outputs = [];
 
@@ -121,10 +125,10 @@ describe("ask and deny show why, from details when present", () => {
     const r = await preToolUse({ MODELWARDEN_BASE_URL: srv.url });
     await srv.close();
     const out = reasonOf(r.stdout);
-    assert.equal(out.permissionDecision, "deny");
+    assert.equal(out.permissionDecision, "ask");
     assert.equal(
       out.permissionDecisionReason,
-      `Blocked by ModelWarden: policy:all_tools_review; Judge ask (medium): Writes outside the project directory. (details: ${srv.url}${AUDIT_URL})`,
+      `ModelWarden asks for confirmation: policy:all_tools_review; Judge ask (medium): Writes outside the project directory. (details: ${srv.url}${AUDIT_URL})${HOLD_NOTICE}`,
     );
     assert.ok(!out.permissionDecisionReason.includes("SUMMARY-FROM-REASON"));
   });
@@ -133,7 +137,7 @@ describe("ask and deny show why, from details when present", () => {
     const srv = await startServer((_q, res) => json(res, 200, { decision: "ask", reason: "policy wants a person" }));
     const r = await preToolUse({ MODELWARDEN_BASE_URL: srv.url });
     await srv.close();
-    assert.equal(reasonOf(r.stdout).permissionDecisionReason, `Blocked by ModelWarden: policy wants a person`);
+    assert.equal(reasonOf(r.stdout).permissionDecisionReason, `ModelWarden asks for confirmation: policy wants a person${HOLD_NOTICE}`);
   });
 
   test("ask with only an audit link keeps the reason and adds the link", async () => {
@@ -143,7 +147,7 @@ describe("ask and deny show why, from details when present", () => {
     await srv.close();
     assert.equal(
       reasonOf(r.stdout).permissionDecisionReason,
-      `Blocked by ModelWarden: policy wants a person (details: ${srv.url}${AUDIT_URL})`,
+      `ModelWarden asks for confirmation: policy wants a person (details: ${srv.url}${AUDIT_URL})${HOLD_NOTICE}`,
     );
   });
 
@@ -174,15 +178,15 @@ describe("ask and deny show why, from details when present", () => {
     const srv = await startServer((_q, res) => json(res, 200, { decision: "ask", reason: "policy wants a person", details: bad }));
     const r = await preToolUse({ MODELWARDEN_BASE_URL: srv.url });
     await srv.close();
-    assert.equal(reasonOf(r.stdout).permissionDecisionReason, `Blocked by ModelWarden: policy wants a person`);
+    assert.equal(reasonOf(r.stdout).permissionDecisionReason, `ModelWarden asks for confirmation: policy wants a person${HOLD_NOTICE}`);
   });
 
-  test("details never upgrade a Free denial", async () => {
+  test("details never change the decision", async () => {
     for (const decision of ["ask", "deny"]) {
       const srv = await startServer((_q, res) => json(res, 200, { decision, reason: "r", details: { judge_action: "allow", judge_risk: "low" } }));
       const r = await preToolUse({ MODELWARDEN_BASE_URL: srv.url });
       await srv.close();
-      assert.equal(reasonOf(r.stdout).permissionDecision, decision === "ask" ? "deny" : decision);
+      assert.equal(reasonOf(r.stdout).permissionDecision, decision);
     }
   });
 
@@ -366,7 +370,8 @@ describe("hook registration", () => {
   }
 
   test("PreToolUse and SessionStart are unchanged and the Codex hook document stays empty", () => {
-    // 3600 s since 0.3.30 (was 300): the wait follows the proxy's T inside it.
+    // 3600 s since 0.3.30 (was 300): the wait follows the proxy's T inside it
+    // (plan hook-deadline-follows-timeout-020; Claude Code 2.1.331 honours it).
     assert.equal(hooks.PreToolUse[0].hooks[0].timeout, 3600);
     assert.match(hooks.PreToolUse[0].hooks[0].command, /run-hook\.sh" pre-tool-use$/);
     assert.match(hooks.SessionStart[0].hooks[0].command, /run-hook\.sh" session-start$/);

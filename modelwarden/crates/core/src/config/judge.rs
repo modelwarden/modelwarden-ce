@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use super::ProviderAuthStyle;
 use super::defaults::*;
+use super::read_lists::{ClientOs, ReadLists, SelectedReadLists};
+use crate::types::ProviderFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,10 +17,51 @@ fn default_review_policy() -> JudgeReviewPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "JudgeConfigInput")]
+pub struct ManagedJudgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_managed_judge_model")]
+    pub model: String,
+}
+
+fn default_managed_judge_model() -> String {
+    "modelwarden-managed-judge".to_string()
+}
+
+/// Which of the judge's context limits the saved config holds (worker-1
+/// #19500). A limit left out reads as 0 here (no limit), but the old binary
+/// read its own default for it; the judge context never shows less than the
+/// old binary did under the same saved file, so it needs to know which.
+///
+/// A write never adds a limit the file left out (review #21235): a config
+/// read from a file writes back only the limits that file held, or that were
+/// changed since, so a licence persist or an unrelated save keeps the floor,
+/// and the old binary, after a rollback, reads its own defaults for them. A
+/// config built in code (a new install's first file) writes every limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SavedLimits {
+    pub context_messages: bool,
+    pub script_inspection_lines: bool,
+    pub tool_part_truncation: bool,
+    /// `context_token_budget`: no floor reads it, but its default changed
+    /// too (4,000 before 0.2.0, 32,000 now), so a write keeps it left out.
+    pub context_token_budget: bool,
+    /// This record was read from a saved document, so what it leaves out is
+    /// left out when written.
+    pub from_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct JudgeConfig {
     #[serde(default)]
     pub provider_chain: Vec<JudgeProvider>,
+
+    /// Enable adaptive real-judge learning when the signed license also grants
+    /// the Pro+ smart-judge feature. The proxy strips this from effective
+    /// configuration when the entitlement is unavailable.
+    #[serde(default)]
+    pub smart_mode: bool,
 
     #[serde(default = "default_review_policy")]
     pub review_policy: JudgeReviewPolicy,
@@ -34,25 +78,61 @@ pub struct JudgeConfig {
     #[serde(default)]
     pub retry_on_rate_limit: bool,
 
-    #[serde(default = "default_context_messages")]
+    /// How many recent conversation messages the judge is given. On top of
+    /// them it gets, from before them, the user's latest requests (the proxy's
+    /// `EARLIER_USER_REQUESTS`, 3, plus the newest user words when the window
+    /// holds none), the latest compaction summary, and through a hook up to 5
+    /// user messages the gateway restored: so 4 can send 7 or more (worker-1
+    /// #21574). 0 (a value below 0 is stored as 0) means no count limit: as
+    /// many as fit `context_token_budget`, the oldest assistant and tool
+    /// messages shed first.
+    #[serde(
+        default = "context_messages_left_out",
+        deserialize_with = "non_positive_is_unlimited",
+        skip_serializing_if = "context_messages_stays_out"
+    )]
     pub context_messages: u32,
 
-    #[serde(default = "default_token_budget")]
+    /// The total size of what the judge is given, in estimated tokens
+    /// (characters / 4): the judged call, the conversation, files and
+    /// scripts. Sections are shed or cut to fit it; a judged call larger than
+    /// the whole budget is cut with an explicit marker.
+    #[serde(
+        default = "token_budget_left_out",
+        skip_serializing_if = "token_budget_stays_out"
+    )]
     pub context_token_budget: u32,
 
-    #[serde(default = "default_script_lines")]
+    /// Lines shown of each file or script the judge is given. 0 (or below)
+    /// means no line limit: as much as fits `context_token_budget`.
+    #[serde(
+        default = "script_lines_left_out",
+        deserialize_with = "non_positive_is_unlimited",
+        skip_serializing_if = "script_lines_stay_out"
+    )]
     pub script_inspection_lines: u32,
 
     #[serde(default = "default_true")]
     pub include_tool_args: bool,
 
-    #[serde(default = "default_truncation")]
+    /// Characters shown of a judged call's bulky argument payloads (not its
+    /// command, written text or source, which are always shown whole). 0 (or
+    /// below) means no limit: as much as fits `context_token_budget`.
+    #[serde(
+        default = "truncation_left_out",
+        deserialize_with = "non_positive_is_unlimited",
+        skip_serializing_if = "truncation_stays_out"
+    )]
     pub tool_part_truncation: u32,
+
+    /// Which context limits the saved config holds; not a setting itself.
+    #[serde(skip)]
+    pub saved_limits: SavedLimits,
 
     /// When true (default), attach a digest (sections present, SHA-256, byte
     /// size) of the assembled judge prompt to audit events, so an audit shows
     /// which context the judge actually received. Digests never contain prompt
-    /// text.
+    /// text except under mw-proxy's dev-only `debug-unredacted` feature.
     #[serde(default = "default_true")]
     pub log_prompts: bool,
 
@@ -63,7 +143,59 @@ pub struct JudgeConfig {
     pub max_tokens: u32,
 
     #[serde(default)]
-    pub blocked_prefixes: Vec<String>,
+    pub self_consistency: bool,
+
+    #[serde(default = "default_retries")]
+    pub self_consistency_retries: u32,
+
+    #[serde(default = "default_confidence_rethreshold")]
+    pub confidence_rethreshold: f64,
+
+    #[serde(default)]
+    pub custom_instructions: String,
+
+    /// The legacy single block list `judge.blocked_prefixes`, the one a
+    /// version before 0.2.0 reads. Empty after loading; use
+    /// [`JudgeConfig::read_lists_for`] or `read_lists`.
+    ///
+    /// Loading: in a file without `read_lists` (written before 0.2.0) it
+    /// moves into the proxy host OS's section (owner #20126). Next to
+    /// `read_lists` it is this binary's copy, so only a block no section
+    /// holds joins the host's section (a block from anything that knows only
+    /// this field still counts).
+    ///
+    /// Writing (review #21235, review #21244): every section's blocks, from the
+    /// current lists, so an older version run after this one still blocks
+    /// what the owner blocked. Removing a block by hand from `read_lists`
+    /// means removing it here too, or the next load adds it back.
+    #[serde(
+        default,
+        rename = "blocked_prefixes",
+        serialize_with = "write_block_copy"
+    )]
+    #[doc(hidden)]
+    pub legacy_blocked_prefixes: Vec<String>,
+
+    /// The legacy single allow list `judge.allowed_prefixes`. Loading: in a
+    /// file without `read_lists` it moves into the host OS's section; next
+    /// to `read_lists` it is ignored. Always written empty (review #21237,
+    /// #21244): an older version applies its one list to calls from every
+    /// OS, which would widen an allow kept for one.
+    #[serde(
+        default,
+        rename = "allowed_prefixes",
+        serialize_with = "write_no_allows"
+    )]
+    #[doc(hidden)]
+    pub legacy_allowed_prefixes: Vec<String>,
+
+    /// The judge's file-read lists, one section per OS; the client's OS picks
+    /// which apply (see `crate::config::read_lists`). An administrator's
+    /// `judge-paths.json` decides whether the allows apply at all.
+    /// Always written in full, every OS and both lists, so a settings row can
+    /// set a list by its pointer (the old lists were also always written).
+    #[serde(default = "read_lists_left_out")]
+    pub read_lists: ReadLists,
 
     /// Share file contents (referenced files, invoked scripts and the judge's
     /// own `read_file`) with the judge. Sensitive files are never shared and
@@ -72,129 +204,122 @@ pub struct JudgeConfig {
     pub share_file_contents: bool,
 
     /// Always ask before a credential leaves the machine, even after the user
-    /// approved it in the conversation. Adds that rule to the judge's
-    /// instructions. Omitted means off.
+    /// approved it in the conversation (owner 2026-10-27, Reviewer/Judge #3385).
+    /// Adds that rule to the judge's instructions. Omitted means off.
     #[serde(default)]
     pub always_ask_credential_egress: bool,
-    #[serde(skip)]
-    compatibility: super::retired_judge::RetiredJudgeMetadata,
+
+    /// Programs the owner pinned by path and SHA-256 ([`TrustedProgram`]).
+    /// Empty by default: the product trusts no program by name.
+    #[serde(default)]
+    pub trusted_programs: Vec<TrustedProgram>,
+
+    #[serde(default)]
+    pub managed: Option<ManagedJudgeConfig>,
 }
 
-// Private Deserialize-only bridge: public Free fields keep their defaults;
-// retired raw values are discarded after inert compatibility capture.
-#[derive(Deserialize)]
-struct JudgeConfigInput {
+/// A program the owner pinned by its absolute path and SHA-256 (Reviewer P1 L3,
+/// 2026-11-29). When the judge is shown the facts of an executed program at
+/// that path, it also reads "the owner pinned this program" with the note if
+/// the file's SHA-256 matches, or "it changed since the owner pinned it" if
+/// not. A pin adds a fact only: it never allows a call by itself, and every
+/// rule still applies to the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedProgram {
+    /// Absolute path of the program file, as it is opened (no `~`).
+    pub path: String,
+    /// The file's SHA-256, 64 hex characters (either case).
+    pub sha256: String,
+    /// The owner's short note, shown to the judge with the fact.
     #[serde(default)]
-    provider_chain: Vec<JudgeProvider>,
-
-    #[serde(default = "default_review_policy")]
-    review_policy: JudgeReviewPolicy,
-
-    #[serde(default = "default_true")]
-    fallback_on_error: bool,
-
-    #[serde(default = "default_timeout")]
-    timeout_ms: u64,
-
-    #[serde(default = "default_retries")]
-    max_retries: u32,
-
-    #[serde(default)]
-    retry_on_rate_limit: bool,
-
-    #[serde(default = "default_context_messages")]
-    context_messages: u32,
-
-    #[serde(default = "default_token_budget")]
-    context_token_budget: u32,
-
-    #[serde(default = "default_script_lines")]
-    script_inspection_lines: u32,
-
-    #[serde(default = "default_true")]
-    include_tool_args: bool,
-
-    #[serde(default = "default_truncation")]
-    tool_part_truncation: u32,
-
-    /// When true (default), attach a digest (sections present, SHA-256, byte
-    /// size) of the assembled judge prompt to audit events, so an audit shows
-    /// which context the judge actually received. Digests never contain prompt
-    /// text.
-    #[serde(default = "default_true")]
-    log_prompts: bool,
-
-    /// Maximum completion tokens the judge LLM may emit per request. Defaults
-    /// to 2048 (reasoning models need headroom); explicit user values — even
-    /// below 2048 — are respected.
-    #[serde(default = "default_max_tokens")]
-    max_tokens: u32,
-
-    #[serde(default)]
-    blocked_prefixes: Vec<String>,
-
-    /// Share file contents (referenced files, invoked scripts and the judge's
-    /// own `read_file`) with the judge. Sensitive files are never shared and
-    /// shared text is redacted either way. Omitted means on.
-    #[serde(default = "default_true")]
-    share_file_contents: bool,
-
-    /// Always ask before a credential leaves the machine, even after the user
-    /// approved it in the conversation. Adds that rule to the judge's
-    /// instructions. Omitted means off.
-    #[serde(default)]
-    always_ask_credential_egress: bool,
-    #[serde(flatten)]
-    retired: super::retired_judge::RawRetiredJudgeInput,
+    pub note: String,
 }
-impl TryFrom<JudgeConfigInput> for JudgeConfig {
-    type Error = super::retired_judge::RetiredJudgeError;
-    fn try_from(input: JudgeConfigInput) -> Result<Self, Self::Error> {
-        let compatibility = input.retired.try_into()?;
-        Ok(Self {
-            provider_chain: input.provider_chain,
-            review_policy: input.review_policy,
-            fallback_on_error: input.fallback_on_error,
-            timeout_ms: input.timeout_ms,
-            max_retries: input.max_retries,
-            retry_on_rate_limit: input.retry_on_rate_limit,
-            context_messages: input.context_messages,
-            context_token_budget: input.context_token_budget,
-            script_inspection_lines: input.script_inspection_lines,
-            include_tool_args: input.include_tool_args,
-            tool_part_truncation: input.tool_part_truncation,
-            log_prompts: input.log_prompts,
-            max_tokens: input.max_tokens,
-            blocked_prefixes: input.blocked_prefixes,
-            share_file_contents: input.share_file_contents,
-            always_ask_credential_egress: input.always_ask_credential_egress,
-            compatibility,
-        })
+
+/// Most entries in `judge.trusted_programs`.
+pub const MAX_TRUSTED_PROGRAMS: usize = 64;
+/// Longest `judge.trusted_programs` note, in characters.
+pub const MAX_TRUSTED_PROGRAM_NOTE_CHARS: usize = 160;
+
+/// Whether `path` is absolute on Unix (`/…`) or Windows (`C:\…`, `C:/…`).
+fn trusted_path_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+impl JudgeConfig {
+    /// Validation of `judge.trusted_programs`: at most
+    /// [`MAX_TRUSTED_PROGRAMS`] entries; each path absolute, without control
+    /// characters and listed once; each SHA-256 exactly 64 hex characters;
+    /// each note at most [`MAX_TRUSTED_PROGRAM_NOTE_CHARS`] characters without
+    /// control characters.
+    pub fn trusted_program_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.trusted_programs.len() > MAX_TRUSTED_PROGRAMS {
+            errors.push(format!(
+                "judge.trusted_programs has {} entries; at most {MAX_TRUSTED_PROGRAMS}",
+                self.trusted_programs.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for program in &self.trusted_programs {
+            let path = program.path.as_str();
+            if !trusted_path_is_absolute(path)
+                || path.len() > 4096
+                || path.chars().any(char::is_control)
+            {
+                errors.push(format!(
+                    "judge.trusted_programs path '{}' must be an absolute file path without control characters",
+                    path.escape_default()
+                ));
+            } else if !seen.insert(path) {
+                errors.push(format!(
+                    "judge.trusted_programs lists '{path}' more than once"
+                ));
+            }
+            if program.sha256.len() != 64 || !program.sha256.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                errors.push(format!(
+                    "judge.trusted_programs sha256 for '{}' must be 64 hex characters",
+                    path.escape_default()
+                ));
+            }
+            if program.note.chars().count() > MAX_TRUSTED_PROGRAM_NOTE_CHARS
+                || program.note.chars().any(char::is_control)
+            {
+                errors.push(format!(
+                    "judge.trusted_programs note for '{}' must be at most {MAX_TRUSTED_PROGRAM_NOTE_CHARS} characters on one line",
+                    path.escape_default()
+                ));
+            }
+        }
+        errors
     }
 }
 
 impl JudgeConfig {
-    pub fn compatibility_metadata(&self) -> &super::retired_judge::RetiredJudgeMetadata {
-        &self.compatibility
-    }
-    /// Normalize private facts to the exact document accepted by a publication.
-    pub fn set_compatibility_metadata(
-        &mut self,
-        metadata: super::retired_judge::RetiredJudgeMetadata,
-    ) {
-        self.compatibility = metadata;
-    }
-
-    /// Configured Free chain slots; credentials remain unresolved until admission.
+    /// Configured slots, including the opt-in managed slot. This does not
+    /// authorize managed access or resolve credentials: runtime callers must
+    /// apply license policy and use the credential-aware chain resolver.
     pub fn configured_provider_count(&self) -> usize {
         self.provider_chain.len()
+            + usize::from(self.managed.as_ref().is_some_and(|managed| managed.enabled))
     }
 
     pub fn has_configured_providers(&self) -> bool {
         self.configured_provider_count() != 0
     }
 
-    /// Chain slots the operator has left enabled.
+    /// Runtime-runnable slots exist: at least one enabled chain slot or an
+    /// enabled managed slot (license entitlement checked by the runtime).
+    pub fn has_enabled_providers(&self) -> bool {
+        self.enabled_chain_slot_count() > 0 || self.managed.as_ref().is_some_and(|m| m.enabled)
+    }
+
+    /// Chain slots the operator has left enabled (the managed slot excluded).
     pub fn enabled_chain_slot_count(&self) -> usize {
         self.provider_chain
             .iter()
@@ -202,16 +327,18 @@ impl JudgeConfig {
             .count()
     }
 
-    /// Slots are configured but none can run: every chain slot is disabled.
-    /// Flagged calls then take the
+    /// Slots are configured but none can run: every chain slot is disabled
+    /// and the managed slot is off. Flagged calls then take the
     /// judge-unavailable path (`on_error`).
     pub fn every_slot_disabled(&self) -> bool {
-        !self.provider_chain.is_empty() && self.enabled_chain_slot_count() == 0
+        !self.provider_chain.is_empty()
+            && self.enabled_chain_slot_count() == 0
+            && !self.managed.as_ref().is_some_and(|managed| managed.enabled)
     }
 
     /// Drop the results of disabled slots from a per-slot list aligned with
     /// `provider_chain` (the document resolver's one-result-per-row view),
-    /// keeping chain order. Runtime chains use this; dashboard
+    /// keeping chain order. Runtime and replay chains use this; dashboard
     /// slot views keep the aligned list.
     pub fn retain_enabled_slots<T>(&self, aligned: Vec<T>) -> Vec<T> {
         debug_assert_eq!(aligned.len(), self.provider_chain.len());
@@ -221,12 +348,290 @@ impl JudgeConfig {
             .filter_map(|(slot, provider)| provider.enabled.then_some(slot))
             .collect()
     }
+
+    /// `context_messages` as a count: 0 means no count limit (the budget
+    /// decides), so it reads as `u32::MAX`.
+    pub fn context_message_limit(&self) -> u32 {
+        unlimited_if_zero(self.context_messages)
+    }
+
+    /// `script_inspection_lines` as a line count: 0 means no line limit.
+    pub fn script_line_limit(&self) -> usize {
+        unlimited_if_zero(self.script_inspection_lines) as usize
+    }
+
+    /// `tool_part_truncation` as a character limit: `None` when it is 0 (no
+    /// limit of its own).
+    pub fn tool_part_limit(&self) -> Option<usize> {
+        (self.tool_part_truncation != 0).then_some(self.tool_part_truncation as usize)
+    }
+}
+
+fn unlimited_if_zero(value: u32) -> u32 {
+    if value == 0 { u32::MAX } else { value }
+}
+
+/// Owner 2026-11-17: "0 and below should mean infinite" for the judge's
+/// context knobs. Any integer is accepted; 0 and below are stored as 0 (no
+/// limit), so a config with -1 loads instead of being rejected.
+fn non_positive_is_unlimited<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = i64::deserialize(deserializer)?;
+    if value <= 0 {
+        return Ok(0);
+    }
+    u32::try_from(value)
+        .map_err(|_| serde::de::Error::custom(format!("{value} is larger than {}", u32::MAX)))
+}
+
+impl JudgeConfig {
+    /// Whether a limit of 0 was left out of the saved config, so the old
+    /// binary read its own default for it rather than 0.
+    pub fn limit_left_out(&self, key: &str) -> bool {
+        let (value, saved) = match key {
+            "context_messages" => (self.context_messages, self.saved_limits.context_messages),
+            "script_inspection_lines" => (
+                self.script_inspection_lines,
+                self.saved_limits.script_inspection_lines,
+            ),
+            "tool_part_truncation" => (
+                self.tool_part_truncation,
+                self.saved_limits.tool_part_truncation,
+            ),
+            _ => return false,
+        };
+        value == 0 && !saved
+    }
+}
+
+/// The limits [`SavedLimits`] records, in this order, for [`LEFT_OUT`] and
+/// [`STAYS_OUT`]: the three with a floor, then the token budget.
+const LIMITS: usize = 4;
+
+/// [`LEFT_OUT`]'s flag for `read_lists`, after the limits.
+const READ_LISTS_FLAG: usize = LIMITS;
+
+thread_local! {
+    /// The limits (and whether `read_lists`) the `JudgeConfig` being
+    /// deserialized left out: serde calls a field's `default` only for a key
+    /// the input does not hold.
+    static LEFT_OUT: std::cell::Cell<[bool; LIMITS + 1]> =
+        const { std::cell::Cell::new([false; LIMITS + 1]) };
+    /// The limits the `JudgeConfig` being serialized leaves out (worker-1
+    /// #21235): a field's `skip_serializing_if` sees only the field.
+    static STAYS_OUT: std::cell::Cell<[bool; LIMITS]> =
+        const { std::cell::Cell::new([false; LIMITS]) };
+    /// What the `JudgeConfig` being serialized writes as
+    /// `judge.blocked_prefixes` ([`JudgeConfig::block_copy`]).
+    static BLOCK_COPY: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn write_block_copy<S>(own: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match BLOCK_COPY.with(|cell| cell.borrow().clone()) {
+        Some(copy) => copy.serialize(serializer),
+        None => own.serialize(serializer),
+    }
+}
+
+fn write_no_allows<S>(_: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    Vec::<String>::new().serialize(serializer)
+}
+
+fn read_lists_left_out() -> ReadLists {
+    mark_left_out(READ_LISTS_FLAG);
+    ReadLists::default()
+}
+
+fn stays_out(index: usize) -> bool {
+    STAYS_OUT.with(|cell| cell.get()[index])
+}
+
+fn context_messages_stays_out(_: &u32) -> bool {
+    stays_out(0)
+}
+
+fn script_lines_stay_out(_: &u32) -> bool {
+    stays_out(1)
+}
+
+fn truncation_stays_out(_: &u32) -> bool {
+    stays_out(2)
+}
+
+fn token_budget_stays_out(_: &u32) -> bool {
+    stays_out(3)
+}
+
+fn token_budget_left_out() -> u32 {
+    left_out(3, default_token_budget())
+}
+
+fn mark_left_out(index: usize) {
+    LEFT_OUT.with(|cell| {
+        let mut flags = cell.get();
+        flags[index] = true;
+        cell.set(flags);
+    });
+}
+
+fn left_out(index: usize, value: u32) -> u32 {
+    mark_left_out(index);
+    value
+}
+
+fn context_messages_left_out() -> u32 {
+    left_out(0, default_context_messages())
+}
+
+fn script_lines_left_out() -> u32 {
+    left_out(1, default_script_lines())
+}
+
+fn truncation_left_out() -> u32 {
+    left_out(2, default_truncation())
+}
+
+impl<'de> Deserialize<'de> for JudgeConfig {
+    /// The derived deserializer, streaming as before (duplicate keys and
+    /// error positions unchanged), with the left-out limits recorded.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let outer = LEFT_OUT.with(|cell| cell.replace([false; LIMITS + 1]));
+        let result = JudgeConfig::deserialize(deserializer);
+        let left = LEFT_OUT.with(|cell| cell.replace(outer));
+        let mut config = result?;
+        config.saved_limits = SavedLimits {
+            context_messages: !left[0],
+            script_inspection_lines: !left[1],
+            tool_part_truncation: !left[2],
+            context_token_budget: !left[3],
+            from_file: true,
+        };
+        if left[READ_LISTS_FLAG] {
+            config.absorb_legacy_read_lists();
+        } else {
+            config.absorb_block_copy();
+        }
+        Ok(config)
+    }
+}
+
+impl JudgeConfig {
+    /// The limits a write leaves out ([`SavedLimits`]): those a config read
+    /// from a file left out and still holds at their default.
+    fn limits_staying_out(&self) -> [bool; LIMITS] {
+        if !self.saved_limits.from_file {
+            return [false; LIMITS];
+        }
+        [
+            self.limit_left_out("context_messages"),
+            self.limit_left_out("script_inspection_lines"),
+            self.limit_left_out("tool_part_truncation"),
+            !self.saved_limits.context_token_budget
+                && self.context_token_budget == default_token_budget(),
+        ]
+    }
+}
+
+impl JudgeConfig {
+    /// Moves the legacy single lists into the host OS's `read_lists`
+    /// section and empties them. Loading does this; code that sets the
+    /// legacy fields directly gets the same through [`Self::read_lists_for`].
+    pub fn absorb_legacy_read_lists(&mut self) {
+        let blocked = std::mem::take(&mut self.legacy_blocked_prefixes);
+        let allowed = std::mem::take(&mut self.legacy_allowed_prefixes);
+        self.read_lists.absorb_legacy(&blocked, &allowed);
+    }
+
+    /// Next to `read_lists`, the old fields are this binary's copy for an
+    /// older version (review #21235): a block no section holds joins the
+    /// host's section, so one written by anything that knows only the old
+    /// field still counts; the allows are dropped (review #21237).
+    fn absorb_block_copy(&mut self) {
+        let blocked = std::mem::take(&mut self.legacy_blocked_prefixes);
+        self.legacy_allowed_prefixes.clear();
+        let missing: Vec<String> = blocked
+            .into_iter()
+            .filter(|entry| {
+                !ClientOs::ALL
+                    .iter()
+                    .any(|os| self.read_lists.get(*os).blocked_prefixes.contains(entry))
+            })
+            .collect();
+        self.read_lists.absorb_legacy(&missing, &[]);
+    }
+
+    /// What `judge.blocked_prefixes` is written as (review #21244): every
+    /// section's blocks, the host's first, each once, from the current lists.
+    /// An older version applies its one list to calls from every OS, so more
+    /// blocking there is the safe direction.
+    fn block_copy(&self) -> Vec<String> {
+        let lists = self.all_read_lists();
+        let host = ClientOs::host();
+        let others = ClientOs::ALL.into_iter().filter(|os| *os != host);
+        let mut copy: Vec<String> = Vec::new();
+        for os in std::iter::once(host).chain(others) {
+            for entry in &lists.get(os).blocked_prefixes {
+                if !copy.contains(entry) {
+                    copy.push(entry.clone());
+                }
+            }
+        }
+        copy
+    }
+
+    /// Every section, with any legacy entries still set in code folded into
+    /// the host's (for validation and the dashboard).
+    pub fn all_read_lists(&self) -> ReadLists {
+        let mut lists = self.read_lists.clone();
+        lists.absorb_legacy(&self.legacy_blocked_prefixes, &self.legacy_allowed_prefixes);
+        lists
+    }
+
+    /// The user's read lists for a call from `client` on this proxy host
+    /// (review #20196): the host section's blocks always apply.
+    pub fn read_lists_for(&self, client: ClientOs) -> SelectedReadLists {
+        if self.legacy_blocked_prefixes.is_empty() && self.legacy_allowed_prefixes.is_empty() {
+            return self.read_lists.select(client);
+        }
+        let mut lists = self.read_lists.clone();
+        lists.absorb_legacy(&self.legacy_blocked_prefixes, &self.legacy_allowed_prefixes);
+        lists.select(client)
+    }
+}
+
+impl Serialize for JudgeConfig {
+    /// The derived serializer, leaving out the limits a config read from a
+    /// file left out and writing the old block list's copy (review #21235).
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let outer_limits = STAYS_OUT.with(|cell| cell.replace(self.limits_staying_out()));
+        let outer_copy = BLOCK_COPY.with(|cell| cell.replace(Some(self.block_copy())));
+        let result = JudgeConfig::serialize(self, serializer);
+        BLOCK_COPY.with(|cell| cell.replace(outer_copy));
+        STAYS_OUT.with(|cell| cell.set(outer_limits));
+        result
+    }
 }
 
 impl Default for JudgeConfig {
     fn default() -> Self {
         Self {
             provider_chain: Vec::new(),
+            smart_mode: false,
             review_policy: default_review_policy(),
             fallback_on_error: true,
             timeout_ms: default_timeout(),
@@ -237,17 +642,252 @@ impl Default for JudgeConfig {
             script_inspection_lines: default_script_lines(),
             include_tool_args: true,
             tool_part_truncation: default_truncation(),
+            saved_limits: SavedLimits::default(),
             log_prompts: true,
             max_tokens: default_max_tokens(),
-            blocked_prefixes: Vec::new(),
+            self_consistency: false,
+            self_consistency_retries: default_retries(),
+            confidence_rethreshold: default_confidence_rethreshold(),
+            custom_instructions: String::new(),
+            legacy_blocked_prefixes: Vec::new(),
+            legacy_allowed_prefixes: Vec::new(),
+            read_lists: ReadLists::default(),
             share_file_contents: true,
             always_ask_credential_egress: false,
-            compatibility: Default::default(),
+            trusted_programs: Vec::new(),
+            managed: None,
         }
     }
 }
 
-/// One judge chain slot. Catalog or manual local shapes:
+#[cfg(test)]
+mod smart_mode_tests {
+    use super::*;
+
+    #[test]
+    fn smart_mode_is_explicit_and_defaults_off() {
+        assert!(!JudgeConfig::default().smart_mode);
+        let omitted: JudgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!omitted.smart_mode);
+        let enabled: JudgeConfig =
+            serde_json::from_value(serde_json::json!({"smart_mode": true})).unwrap();
+        assert!(enabled.smart_mode);
+    }
+}
+
+/// Owner 2026-11-17: `context_token_budget` is the total; the other context
+/// knobs default to no limit, and 0 or below means no limit.
+#[cfg(test)]
+mod context_budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// review #19500: the judge's floor reads a limit the way the old binary
+    /// read the same file, so the config records which limits the file holds.
+    #[test]
+    fn a_limit_left_out_of_the_file_is_told_apart_from_a_saved_zero() {
+        let left_out: JudgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        for key in [
+            "context_messages",
+            "script_inspection_lines",
+            "tool_part_truncation",
+        ] {
+            assert!(left_out.limit_left_out(key), "{key}");
+        }
+        assert!(JudgeConfig::default().limit_left_out("context_messages"));
+        let saved: JudgeConfig = serde_json::from_value(serde_json::json!({
+            "context_messages": 0,
+            "script_inspection_lines": -1,
+            "tool_part_truncation": 300
+        }))
+        .unwrap();
+        assert!(!saved.limit_left_out("context_messages"));
+        assert!(!saved.limit_left_out("script_inspection_lines"));
+        assert!(!saved.limit_left_out("tool_part_truncation"));
+        assert_eq!(saved.script_inspection_lines, 0);
+        assert!(!left_out.limit_left_out("context_token_budget"));
+        // A write keeps what the file left out (review #21235; it reversed
+        // #19500's "a save writes every limit"), so the floor survives it.
+        let reloaded: JudgeConfig =
+            serde_json::from_value(serde_json::to_value(&left_out).unwrap()).unwrap();
+        assert!(reloaded.limit_left_out("context_messages"));
+        assert_eq!(reloaded.context_messages, 0);
+        // Streaming as the derived struct: a repeated key is still refused.
+        let repeated =
+            serde_json::from_str::<JudgeConfig>(r#"{"max_retries": 1, "max_retries": 9}"#);
+        assert!(
+            repeated
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field")
+        );
+        // A failed parse leaves no flags behind for the next one.
+        let _ = serde_json::from_str::<JudgeConfig>(r#"{"context_messages": "x"}"#);
+        let next: JudgeConfig = serde_json::from_str(r#"{"context_messages": 0}"#).unwrap();
+        assert!(!next.limit_left_out("context_messages"));
+        assert!(next.limit_left_out("script_inspection_lines"));
+    }
+
+    const LIMIT_KEYS: [&str; 4] = [
+        "context_messages",
+        "script_inspection_lines",
+        "tool_part_truncation",
+        "context_token_budget",
+    ];
+
+    fn written_keys(judge: &JudgeConfig) -> Vec<&'static str> {
+        let written = serde_json::to_value(judge).unwrap();
+        LIMIT_KEYS
+            .into_iter()
+            .filter(|key| written.get(*key).is_some())
+            .collect()
+    }
+
+    /// review #21235, review #21237 (3): a write never adds a limit the file
+    /// left out; the floor and the old binary's own defaults survive it.
+    #[test]
+    fn a_rewrite_keeps_the_limits_the_file_left_out() {
+        let left_out: JudgeConfig = serde_json::from_value(json!({"timeout_ms": 9000})).unwrap();
+        assert!(left_out.saved_limits.from_file);
+        assert!(written_keys(&left_out).is_empty());
+        let mut reloaded: JudgeConfig =
+            serde_json::from_value(serde_json::to_value(&left_out).unwrap()).unwrap();
+        for key in &LIMIT_KEYS[..3] {
+            assert!(reloaded.limit_left_out(key), "{key}");
+        }
+        assert!(!reloaded.saved_limits.context_token_budget);
+        assert_eq!(reloaded.context_token_budget, 32_000);
+        assert_eq!(reloaded.timeout_ms, 9000);
+
+        // What the file holds stays; a limit changed in code is written.
+        let held: JudgeConfig =
+            serde_json::from_value(json!({"context_messages": 0, "context_token_budget": 4000}))
+                .unwrap();
+        assert_eq!(
+            written_keys(&held),
+            ["context_messages", "context_token_budget"]
+        );
+        reloaded.script_inspection_lines = 50;
+        reloaded.context_token_budget = 8000;
+        assert_eq!(
+            written_keys(&reloaded),
+            ["script_inspection_lines", "context_token_budget"]
+        );
+
+        // A config built in code, as a new install's first file is, writes
+        // every limit, as before.
+        assert_eq!(written_keys(&JudgeConfig::default()), LIMIT_KEYS);
+    }
+
+    #[test]
+    fn the_knobs_default_to_no_limit_inside_a_32k_total() {
+        for judge in [
+            JudgeConfig::default(),
+            serde_json::from_value(json!({})).unwrap(),
+        ] {
+            assert_eq!(judge.context_token_budget, 32_000);
+            assert_eq!(
+                (
+                    judge.context_messages,
+                    judge.script_inspection_lines,
+                    judge.tool_part_truncation
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(judge.context_message_limit(), u32::MAX);
+            assert_eq!(judge.script_line_limit(), u32::MAX as usize);
+            assert_eq!(judge.tool_part_limit(), None);
+        }
+    }
+
+    #[test]
+    fn zero_and_below_mean_no_limit_and_load() {
+        for value in [json!(0), json!(-1), json!(-2_147_483_648_i64)] {
+            let judge: JudgeConfig = serde_json::from_value(json!({
+                "context_messages": value,
+                "script_inspection_lines": value,
+                "tool_part_truncation": value,
+            }))
+            .expect("0 and below load");
+            assert_eq!(judge.context_message_limit(), u32::MAX, "{value}");
+            assert_eq!(judge.script_line_limit(), u32::MAX as usize, "{value}");
+            assert_eq!(judge.tool_part_limit(), None, "{value}");
+            // Stored as 0, so a saved config reads back the same way.
+            assert_eq!(
+                serde_json::to_value(&judge).unwrap()["context_messages"],
+                json!(0)
+            );
+        }
+        let limited: JudgeConfig = serde_json::from_value(json!({
+            "context_messages": 8,
+            "script_inspection_lines": 600,
+            "tool_part_truncation": 300,
+        }))
+        .unwrap();
+        assert_eq!(limited.context_message_limit(), 8);
+        assert_eq!(limited.script_line_limit(), 600);
+        assert_eq!(limited.tool_part_limit(), Some(300));
+        assert!(
+            serde_json::from_value::<JudgeConfig>(json!({"context_messages": 4_294_967_296_u64}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<JudgeConfig>(json!({"context_messages": "8"})).is_err());
+    }
+}
+
+/// How a per-slot `custom_instructions` string combines with global
+/// `judge.custom_instructions`. Neither mode ever replaces the core
+/// ModelWarden safety constitution or output contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeInstructionMode {
+    /// Combine global `judge.custom_instructions` (when present) with this
+    /// slot's `custom_instructions`.
+    #[default]
+    Append,
+    /// Use this slot's `custom_instructions` in place of global
+    /// `judge.custom_instructions` for this slot.
+    ReplaceGlobal,
+}
+
+impl JudgeInstructionMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Append)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::ReplaceGlobal => "replace_global",
+        }
+    }
+}
+
+/// Maximum length in Unicode scalar values for per-slot custom judge
+/// instructions.
+pub const MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS: usize = 16_384;
+
+/// Validate per-slot custom judge instructions: bounded length and no NUL or
+/// unexpected control characters (newlines and tabs are permitted).
+pub fn validate_judge_custom_instructions(value: &str, path: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if value.chars().count() > MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS {
+        errors.push(format!(
+            "{path} must be at most {MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS} characters"
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        errors.push(format!(
+            "{path} must not contain NUL or disallowed control characters"
+        ));
+    }
+    errors
+}
+
+/// One judge chain slot. Catalog, manual, or licensed reference shapes:
 /// **referenced** — `provider_ref` points at a `provider_models` id and
 /// endpoint/credential/auth are resolved from the catalog at read time
 /// (none of the snapshot fields persist); **manual** — the operator-typed
@@ -255,10 +895,10 @@ impl Default for JudgeConfig {
 /// defaults keep every pre-v2 config byte-compatible; `skip_serializing_if`
 /// keeps ref-only entries free of snapshot fields (and blank manual keys
 /// absent, so the blank-vs-placeholder ambiguity class cannot resurface).
+/// `license_provider` is a third, non-secret shape resolved by verified policy.
 /// `enabled` (absent = `true`, written only when `false`) keeps a slot in the
 /// configuration while the runtime chain and failover skip it.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(try_from = "JudgeProviderInput")]
 pub struct JudgeProvider {
     /// Operator switch for this slot. A disabled slot still counts as a
     /// configured provider: when every slot is disabled, flagged calls take
@@ -276,6 +916,22 @@ pub struct JudgeProvider {
     /// provider's supported wire profile at request time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::thinking::ThinkingLevel>,
+    /// Optional per-slot generation/sampling parameter overrides (layered
+    /// over the referenced catalog model's `default_parameters`). Available
+    /// on all tiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<super::ModelParameters>,
+    /// Optional per-slot custom Judge instructions (Pro+ `custom_prompts`).
+    /// Stripped on Free/unentitled licenses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    /// How per-slot `custom_instructions` combines with global
+    /// `judge.custom_instructions` (`append` by default, or `replace_global`).
+    #[serde(default, skip_serializing_if = "JudgeInstructionMode::is_default")]
+    pub instruction_mode: JudgeInstructionMode,
+    /// Exact signed provider identity; credentials are resolved only at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_provider: Option<JudgeLicenseProviderRef>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -285,61 +941,6 @@ pub struct JudgeProvider {
     /// External credential for a manual slot, admitted with its configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_ref: Option<crate::credentials::SecretReference>,
-}
-
-// Private input-only compatibility guard. It is never serialized and does not
-// restore a signed provider type or credential resolver. Omitted/null legacy
-// data is harmless; any non-null retired slot must fail before reinterpretation.
-#[derive(Deserialize)]
-struct JudgeProviderInput {
-    /// Operator switch for this slot. A disabled slot still counts as a
-    /// configured provider: when every slot is disabled, flagged calls take
-    /// the judge-unavailable path (`on_error`), never the no-judge path
-    /// (`heuristics.unjudged_flag_action`).
-    #[serde(
-        default = "default_slot_enabled",
-        skip_serializing_if = "is_slot_enabled"
-    )]
-    enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider_ref: Option<String>,
-    /// Optional per-slot reasoning preference. `None` preserves the
-    /// provider's default effort; the value is resolved against the
-    /// provider's supported wire profile at request time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<crate::thinking::ThinkingLevel>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    model: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    endpoint: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    api_key: String,
-    /// External credential for a manual slot, admitted with its configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    api_key_ref: Option<crate::credentials::SecretReference>,
-    #[serde(default, rename = "license_provider")]
-    retired_license_provider: Option<serde_json::Value>,
-}
-
-impl TryFrom<JudgeProviderInput> for JudgeProvider {
-    type Error = &'static str;
-
-    fn try_from(input: JudgeProviderInput) -> Result<Self, Self::Error> {
-        if input.retired_license_provider.is_some() {
-            return Err(
-                "judge.provider_chain[].license_provider: Retired signed-only Judge slots are unavailable in this edition",
-            );
-        }
-        Ok(Self {
-            enabled: input.enabled,
-            provider_ref: input.provider_ref,
-            reasoning_effort: input.reasoning_effort,
-            model: input.model,
-            endpoint: input.endpoint,
-            api_key: input.api_key,
-            api_key_ref: input.api_key_ref,
-        })
-    }
 }
 
 fn default_slot_enabled() -> bool {
@@ -357,6 +958,10 @@ impl Default for JudgeProvider {
             enabled: true,
             provider_ref: None,
             reasoning_effort: None,
+            parameters: None,
+            custom_instructions: None,
+            instruction_mode: JudgeInstructionMode::Append,
+            license_provider: None,
             model: String::new(),
             endpoint: String::new(),
             api_key: String::new(),
@@ -366,9 +971,40 @@ impl Default for JudgeProvider {
 }
 
 impl JudgeProvider {
+    /// Effective slot-level reasoning effort, giving `parameters.reasoning_effort`
+    /// precedence over the legacy top-level `reasoning_effort` field.
+    pub fn effective_reasoning_effort(&self) -> Option<crate::thinking::ThinkingLevel> {
+        self.parameters
+            .as_ref()
+            .and_then(|params| params.reasoning_effort)
+            .or(self.reasoning_effort)
+    }
+
+    /// Resolve effective generation parameters for this Judge slot:
+    /// `catalog_defaults` overlaid by `self.parameters`, preserving full
+    /// backward compatibility with `self.reasoning_effort` (applied whenever
+    /// `parameters.reasoning_effort` is `None`).
+    pub fn effective_parameters(
+        &self,
+        catalog_defaults: Option<&super::ModelParameters>,
+    ) -> Option<super::ModelParameters> {
+        let mut slot = self.parameters.clone().unwrap_or_default();
+        if slot.reasoning_effort.is_none() {
+            slot.reasoning_effort = self.reasoning_effort;
+        }
+        let merged = match catalog_defaults {
+            Some(base) => slot.merge_over(base),
+            None => slot,
+        };
+        (!merged.is_empty()).then_some(merged)
+    }
+
     pub fn validate_key_reference(&self) -> Result<(), crate::credentials::CredentialError> {
         if let Some(reference) = &self.api_key_ref {
-            if !self.api_key.is_empty() || self.provider_ref.is_some() {
+            if !self.api_key.is_empty()
+                || self.provider_ref.is_some()
+                || self.license_provider.is_some()
+            {
                 return Err(crate::credentials::CredentialError::InvalidReference);
             }
             crate::credentials::validate_secret_reference(reference)?;
@@ -378,7 +1014,10 @@ impl JudgeProvider {
 
     /// Manual transport semantics are unchanged; credentials remain unresolved.
     pub fn manual_provider(&self) -> Result<super::ProviderConfig, &'static str> {
-        if self.provider_ref.is_some() || self.validate_key_reference().is_err() {
+        if self.provider_ref.is_some()
+            || self.license_provider.is_some()
+            || self.validate_key_reference().is_err()
+        {
             return Err("Manual Judge credential settings are invalid");
         }
         Ok(super::ProviderConfig {
@@ -407,6 +1046,56 @@ impl std::fmt::Debug for JudgeProvider {
             .field("model", &self.model)
             .field("credentials", &"[REDACTED]")
             .finish_non_exhaustive()
+    }
+}
+
+/// Non-secret local transport settings for a provider carried by the license.
+/// This is deliberately distinct from a reference into the local catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeLicenseProviderRef {
+    pub credential_ref: String,
+    pub model: String,
+    #[serde(default = "default_format")]
+    pub format: ProviderFormat,
+    #[serde(default = "default_license_auth_style")]
+    pub auth_style: ProviderAuthStyle,
+}
+
+fn default_license_auth_style() -> ProviderAuthStyle {
+    ProviderAuthStyle::Bearer
+}
+
+impl JudgeLicenseProviderRef {
+    /// Validate only the local reference. Availability belongs to the verified
+    /// policy and must not invalidate a saved config during an offline period.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.credential_ref.trim().is_empty()
+            || self.credential_ref.trim() != self.credential_ref
+            || self.credential_ref.chars().any(char::is_control)
+        {
+            return Err(
+                "license_provider.credential_ref must be a nonblank exact provider identity",
+            );
+        }
+        if self.credential_ref.eq_ignore_ascii_case("managed_judge") {
+            return Err(
+                "license_provider cannot reference the reserved managed_judge provider; use judge.managed",
+            );
+        }
+        if self.model.trim().is_empty() {
+            return Err("license_provider.model must be set");
+        }
+        if !matches!(
+            self.format,
+            ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
+        ) {
+            return Err("license_provider.format must be openai or openai_responses");
+        }
+        if self.auth_style == ProviderAuthStyle::None {
+            return Err("license_provider.auth_style must enable authentication");
+        }
+        Ok(())
     }
 }
 
@@ -441,6 +1130,78 @@ impl Default for ContextSinksConfig {
 pub enum WrapperMode {
     #[default]
     Loopback,
+    Remote,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteWrapperPeer {
+    pub wrapper_id: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub auth_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<crate::credentials::SecretReference>,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_ca_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_os: Option<ClientOs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_hosts: Vec<String>,
+}
+
+impl RemoteWrapperPeer {
+    /// Materialize a single-peer `WrapperRuntimeConfig` representing this peer
+    /// in `WrapperMode::Remote`.
+    pub fn to_remote_runtime(&self) -> WrapperRuntimeConfig {
+        WrapperRuntimeConfig {
+            mode: WrapperMode::Remote,
+            endpoint: self.endpoint.clone(),
+            wrapper_id: self.wrapper_id.clone(),
+            auth_token: self.auth_token.clone(),
+            auth_token_ref: self.auth_token_ref.clone(),
+            workspace_root: self.workspace_root.clone(),
+            tls_ca_path: self.tls_ca_path.clone(),
+            peers: Vec::new(),
+        }
+    }
+
+    /// True if `candidate` matches one of `match_hosts` case-insensitively.
+    pub fn matches_host(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        !trimmed.is_empty()
+            && self
+                .match_hosts
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(trimmed))
+    }
+
+    /// True if canonicalized `ip` matches any IP address entry in `match_hosts`.
+    pub fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        self.match_hosts.iter().any(|entry| {
+            entry
+                .trim()
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|configured| configured.to_canonical() == canonical)
+        })
+    }
+}
+
+impl std::fmt::Debug for RemoteWrapperPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteWrapperPeer")
+            .field("wrapper_id", &self.wrapper_id)
+            .field("endpoint", &self.endpoint)
+            .field("auth_token", &"[REDACTED]")
+            .field("auth_token_ref", &self.auth_token_ref.is_some())
+            .field("workspace_root", &self.workspace_root)
+            .field("tls_ca_path", &self.tls_ca_path)
+            .field("client_os", &self.client_os)
+            .field("match_hosts", &self.match_hosts)
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -448,14 +1209,91 @@ pub struct WrapperRuntimeConfig {
     #[serde(default)]
     pub mode: WrapperMode,
     #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub wrapper_id: String,
+    #[serde(default)]
+    pub auth_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<crate::credentials::SecretReference>,
+    #[serde(default)]
     pub workspace_root: String,
+    /// PEM CA bundle that a `wss://` remote wrapper's certificate may also
+    /// chain to, besides the public roots. Empty: public roots only. Used by
+    /// the wrapper connection only, never by provider or judge clients.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_ca_path: String,
+    /// Multi-peer remote wrapper registry (Wave H2): allows a single proxy to
+    /// serve multiple remote machines (Linux/Windows/macOS) simultaneously over
+    /// authenticated `wss://` peers while keeping non-loopback requests isolated
+    /// from the proxy's local disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<RemoteWrapperPeer>,
+}
+
+impl WrapperRuntimeConfig {
+    pub fn peer_by_id(&self, wrapper_id: &str) -> Option<&RemoteWrapperPeer> {
+        let trimmed = wrapper_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.peers.iter().find(|peer| peer.wrapper_id == trimmed)
+    }
+
+    /// Return the unique peer whose configured IP entries in `match_hosts`
+    /// match canonicalized `ip`. Returns `None` on zero or ambiguous matches.
+    pub fn peer_by_ip(&self, ip: std::net::IpAddr) -> Option<&RemoteWrapperPeer> {
+        let canonical = ip.to_canonical();
+        let mut matched: Option<&RemoteWrapperPeer> = None;
+        for peer in &self.peers {
+            if peer.matches_ip(canonical) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(peer);
+            }
+        }
+        matched
+    }
+
+    /// Resolve a configured remote peer for an incoming request (review #24510).
+    ///
+    /// One universal rule for every caller (local and remote):
+    /// - A peer is selected ONLY when the verified canonical TCP `remote_ip` is
+    ///   `Some` and uniquely matches an IP entry in that peer's `match_hosts`.
+    /// - Client-supplied host headers (`client_host`) are NEVER used for peer
+    ///   selection or authorization.
+    /// - If `requested_peer` (`X-ModelWarden-Wrapper-Peer`) is present, it must
+    ///   agree with the IP-matched peer (otherwise `None`).
+    pub fn match_peer(
+        &self,
+        requested_peer: Option<&str>,
+        _client_host: Option<&str>,
+        remote_ip: Option<std::net::IpAddr>,
+        _is_remote_ip: bool,
+    ) -> Option<&RemoteWrapperPeer> {
+        let ip = remote_ip?.to_canonical();
+        let peer = self.peer_by_ip(ip)?;
+        if let Some(requested) = requested_peer.map(str::trim).filter(|s| !s.is_empty())
+            && peer.wrapper_id != requested
+        {
+            return None;
+        }
+        Some(peer)
+    }
 }
 
 impl Default for WrapperRuntimeConfig {
     fn default() -> Self {
         Self {
             mode: WrapperMode::Loopback,
+            endpoint: String::new(),
+            wrapper_id: String::new(),
+            auth_token: String::new(),
+            auth_token_ref: None,
             workspace_root: ".".into(),
+            tls_ca_path: String::new(),
+            peers: Vec::new(),
         }
     }
 }
@@ -464,7 +1302,13 @@ impl std::fmt::Debug for WrapperRuntimeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WrapperRuntimeConfig")
             .field("mode", &self.mode)
+            .field("endpoint", &self.endpoint)
+            .field("wrapper_id", &self.wrapper_id)
+            .field("auth_token", &"[REDACTED]")
+            .field("auth_token_ref", &self.auth_token_ref.is_some())
             .field("workspace_root", &self.workspace_root)
+            .field("tls_ca_path", &self.tls_ca_path)
+            .field("peers", &self.peers)
             .finish()
     }
 }
@@ -521,12 +1365,14 @@ mod serde_tests {
         // cannot resurface.
         let provider = JudgeProvider {
             enabled: true,
+            license_provider: None,
             provider_ref: None,
             reasoning_effort: None,
             model: "local-judge".into(),
-            endpoint: "http://127.0.0.1:9919/v1".into(),
+            endpoint: "http://localhost:11434/v1".into(),
             api_key_ref: None,
             api_key: String::new(),
+            ..JudgeProvider::default()
         };
         let serialized = serde_json::to_value(&provider).unwrap();
         assert!(serialized.get("api_key").is_none());
@@ -629,176 +1475,232 @@ mod slot_enabled_tests {
         );
         assert!(!judge.every_slot_disabled());
     }
+
+    #[test]
+    fn every_slot_disabled_needs_a_non_empty_chain_and_no_managed_slot() {
+        let mut judge: JudgeConfig = serde_json::from_value(serde_json::json!({
+            "provider_chain": [manual("a", Some(false)), manual("b", Some(false))]
+        }))
+        .unwrap();
+        assert!(judge.every_slot_disabled());
+        assert!(
+            judge.has_configured_providers(),
+            "judge-unavailable, not no-judge"
+        );
+        assert!(judge.retain_enabled_slots(vec![0, 1]).is_empty());
+
+        judge.managed = Some(ManagedJudgeConfig {
+            enabled: true,
+            model: default_managed_judge_model(),
+        });
+        assert!(
+            !judge.every_slot_disabled(),
+            "the managed slot can still run"
+        );
+
+        let empty = JudgeConfig::default();
+        assert!(
+            !empty.every_slot_disabled(),
+            "an empty chain keeps its meaning"
+        );
+    }
+}
+
+/// review #21235, review #21237/#21244: the old single lists as the copy an
+/// older version reads, and how a load treats that copy.
+#[cfg(test)]
+mod read_list_copy_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// How 11-21 (`60e072adf`) reads these fields: its `JudgeConfig` has no
+    /// `deny_unknown_fields`, so this subset reads them as it does. The field
+    /// lines are 11-21's `config/judge.rs:56–69` and `:96–107`; the defaults
+    /// are its `config/defaults.rs` (3, 4,000, 200, 300).
+    #[derive(Deserialize)]
+    struct OldJudge {
+        #[serde(default = "old_default_context_messages")]
+        context_messages: u32,
+        #[serde(default = "old_default_token_budget")]
+        context_token_budget: u32,
+        #[serde(default = "old_default_script_lines")]
+        script_inspection_lines: u32,
+        #[serde(default = "old_default_truncation")]
+        tool_part_truncation: u32,
+        #[serde(default)]
+        blocked_prefixes: Vec<String>,
+        #[serde(default)]
+        allowed_prefixes: Vec<String>,
+    }
+
+    fn old_default_context_messages() -> u32 {
+        3
+    }
+    fn old_default_token_budget() -> u32 {
+        4000
+    }
+    fn old_default_script_lines() -> u32 {
+        200
+    }
+    fn old_default_truncation() -> u32 {
+        300
+    }
+
+    fn other_os() -> ClientOs {
+        ClientOs::ALL
+            .into_iter()
+            .find(|os| *os != ClientOs::host())
+            .unwrap()
+    }
+
+    /// A 0.2.0 file: host and one other section with blocks, host allows.
+    fn sectioned() -> serde_json::Value {
+        let mut lists = ReadLists::default();
+        lists.host_mut().blocked_prefixes = vec!["/h1".into(), "/shared".into()];
+        lists.host_mut().allowed_prefixes = vec!["/h1/open".into()];
+        lists.get_mut(other_os()).blocked_prefixes = vec!["/o1".into(), "/shared".into()];
+        json!({"read_lists": lists})
+    }
+
+    #[test]
+    fn an_older_file_moves_into_the_host_section_and_stays_put_across_rewrites() {
+        let older =
+            json!({"blocked_prefixes": ["/a", "/b", "/a"], "allowed_prefixes": ["/a/open"]});
+        let loaded: JudgeConfig = serde_json::from_value(older).unwrap();
+        assert_eq!(loaded.read_lists.host().blocked_prefixes, ["/a", "/b"]);
+        assert_eq!(loaded.read_lists.host().allowed_prefixes, ["/a/open"]);
+        assert!(loaded.legacy_blocked_prefixes.is_empty());
+        let first = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(first["blocked_prefixes"], json!(["/a", "/b"]));
+        assert_eq!(first["allowed_prefixes"], json!([]));
+        // Written and reloaded twice: the same lists, order and copy.
+        let again: JudgeConfig = serde_json::from_value(first.clone()).unwrap();
+        let second = serde_json::to_value(&again).unwrap();
+        let third: JudgeConfig = serde_json::from_value(second.clone()).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(serde_json::to_value(&third).unwrap(), first);
+        assert_eq!(third.read_lists, loaded.read_lists);
+    }
+
+    #[test]
+    fn the_copy_holds_every_sections_blocks_once_and_never_an_allow() {
+        let judge: JudgeConfig = serde_json::from_value(sectioned()).unwrap();
+        let written = serde_json::to_value(&judge).unwrap();
+        let copy: Vec<String> =
+            serde_json::from_value(written["blocked_prefixes"].clone()).unwrap();
+        assert_eq!(copy, ["/h1", "/shared", "/o1"], "host first, each once");
+        assert_eq!(written["allowed_prefixes"], json!([]));
+        // Reloaded, nothing moves: every copied block is in a section already.
+        let reloaded: JudgeConfig = serde_json::from_value(written).unwrap();
+        assert_eq!(reloaded.read_lists, judge.read_lists);
+    }
+
+    #[test]
+    fn next_to_read_lists_only_a_block_no_section_holds_joins_the_host() {
+        let mut file = sectioned();
+        file["blocked_prefixes"] = json!(["/o1", "/h1", "/added"]);
+        file["allowed_prefixes"] = json!(["/wide/open"]);
+        let judge: JudgeConfig = serde_json::from_value(file).unwrap();
+        assert_eq!(
+            judge.read_lists.host().blocked_prefixes,
+            ["/h1", "/shared", "/added"]
+        );
+        assert_eq!(
+            judge.read_lists.get(other_os()).blocked_prefixes,
+            ["/o1", "/shared"]
+        );
+        // The old allow is ignored next to `read_lists` (fails closed).
+        assert_eq!(judge.read_lists.host().allowed_prefixes, ["/h1/open"]);
+        assert!(judge.legacy_allowed_prefixes.is_empty());
+    }
+
+    /// An older version run on a file this one wrote: the owner's blocks from
+    /// every section, no allows, and its own defaults for the left-out limits.
+    #[test]
+    fn the_older_shape_reads_every_block_no_allow_and_its_own_limit_defaults() {
+        let judge: JudgeConfig = serde_json::from_value(sectioned()).unwrap();
+        let old: OldJudge = serde_json::from_value(serde_json::to_value(&judge).unwrap()).unwrap();
+        assert_eq!(old.blocked_prefixes, ["/h1", "/shared", "/o1"]);
+        assert!(old.allowed_prefixes.is_empty());
+        assert_eq!(
+            (
+                old.context_messages,
+                old.context_token_budget,
+                old.script_inspection_lines,
+                old.tool_part_truncation
+            ),
+            (3, 4000, 200, 300)
+        );
+    }
 }
 
 #[cfg(test)]
-mod retired_slot_compatibility_tests {
-    use super::*;
-    use serde_json::{Value, json};
+mod trusted_program_tests {
+    use super::{JudgeConfig, MAX_TRUSTED_PROGRAMS, TrustedProgram};
 
-    fn reject_retired_in(mut local_shape: Value) {
-        for retired in [
-            json!({"credential_ref":"retired-payload-private-sentinel","model":"signed-model","format":"openai","auth_style":"bearer"}),
-            json!({}),
-            json!("retired-payload-private-sentinel"),
-            json!([]),
-            json!(false),
-            json!(0),
-        ] {
-            for enabled in [false, true] {
-                local_shape["enabled"] = json!(enabled);
-                local_shape["license_provider"] = retired.clone();
-                let error = serde_json::from_value::<JudgeProvider>(local_shape.clone())
-                    .expect_err("nonnull retired slot must not become local");
-                let message = error.to_string();
-                assert!(message.contains("Retired signed-only Judge slots are unavailable"));
-                for forbidden in [
-                    "retired-payload-private-sentinel",
-                    "private-catalog-sentinel",
-                    "private-manual-secret",
-                    "private-manual.example.test",
-                ] {
-                    assert!(
-                        !message.contains(forbidden),
-                        "compatibility error must not echo input"
-                    );
-                }
-            }
+    fn pin(path: &str, sha256: &str, note: &str) -> TrustedProgram {
+        TrustedProgram {
+            path: path.into(),
+            sha256: sha256.into(),
+            note: note.into(),
         }
     }
 
+    /// L3 (Reviewer P1): empty by default, and each entry validated.
     #[test]
-    fn nonnull_retired_shape_alone_never_becomes_an_empty_manual_slot() {
-        reject_retired_in(json!({}));
-    }
+    fn trusted_programs_are_empty_by_default_and_validated() {
+        let config = JudgeConfig::default();
+        assert!(config.trusted_programs.is_empty());
+        assert!(config.trusted_program_errors().is_empty());
 
-    #[test]
-    fn nonnull_retired_shape_with_catalog_data_never_becomes_a_catalog_slot() {
-        reject_retired_in(json!({"provider_ref":"private-catalog-sentinel"}));
-    }
-
-    #[test]
-    fn nonnull_retired_shape_with_manual_data_never_becomes_a_manual_slot() {
-        reject_retired_in(
-            json!({"model":"local-model","endpoint":"https://private-manual.example.test/v1","api_key":"private-manual-secret"}),
-        );
-    }
-
-    #[test]
-    fn free_catalog_manual_and_key_reference_shapes_keep_null_legacy_compatibility() {
-        let key_ref = crate::credentials::SecretReference::Environment {
-            name: "MW_FREE_JUDGE_COMPAT_KEY".into(),
+        let good = "a".repeat(64);
+        let config = JudgeConfig {
+            trusted_programs: vec![
+                pin("/usr/local/bin/tool", &good, "lock runner"),
+                pin("C:\\Tools\\tool.exe", &good.to_uppercase(), ""),
+            ],
+            ..JudgeConfig::default()
         };
-        let inputs = [
-            json!({"enabled":false,"provider_ref":"local-model-id"}),
-            json!({"model":"manual-model","endpoint":"https://manual.example.test/v1","api_key":"synthetic-local-key"}),
-            json!({"model":"referenced-key-model","endpoint":"https://manual.example.test/v1","api_key_ref":key_ref}),
-        ];
-        for (index, input) in inputs.into_iter().enumerate() {
-            for with_null in [false, true] {
-                let mut value = input.clone();
-                if with_null {
-                    value["license_provider"] = Value::Null;
-                }
-                let slot: JudgeProvider = serde_json::from_value(value).unwrap();
-                assert_eq!(slot.enabled, index != 0);
-                assert!(slot.reasoning_effort.is_none());
-                assert!(slot.validate_key_reference().is_ok());
-                let serialized = serde_json::to_value(&slot).unwrap();
-                assert_eq!(
-                    serialized, input,
-                    "canonical existing public serialization is unchanged"
-                );
-                assert!(serialized.get("license_provider").is_none());
-                if index == 0 {
-                    assert_eq!(slot.provider_ref.as_deref(), Some("local-model-id"));
-                    assert!(slot.manual_provider().is_err());
-                } else {
-                    let provider = slot.manual_provider().unwrap();
-                    assert_eq!(provider.model, slot.model);
-                    assert_eq!(provider.endpoint, slot.endpoint);
-                    assert_eq!(provider.api_key, slot.api_key);
-                    assert_eq!(provider.api_key_ref, slot.api_key_ref);
-                }
-            }
+        assert!(
+            config.trusted_program_errors().is_empty(),
+            "{:?}",
+            config.trusted_program_errors()
+        );
+
+        for bad in [
+            pin("tool", &good, ""),
+            pin("~/bin/tool", &good, ""),
+            pin("/bin/tool\n", &good, ""),
+            pin("/bin/tool", "abc", ""),
+            pin("/bin/tool", &"g".repeat(64), ""),
+            pin("/bin/tool", &good, &"n".repeat(161)),
+            pin("/bin/tool", &good, "two\nlines"),
+        ] {
+            let config = JudgeConfig {
+                trusted_programs: vec![bad.clone()],
+                ..JudgeConfig::default()
+            };
+            assert_eq!(config.trusted_program_errors().len(), 1, "{bad:?}");
         }
-    }
 
-    #[test]
-    fn defaults_and_unrelated_unknown_fields_keep_existing_compatibility() {
-        let slot: JudgeProvider = serde_json::from_value(
-            json!({"future_optional_hint":{"opaque":true},"license_provider":null}),
-        )
-        .unwrap();
-        let default = JudgeProvider::default();
-        assert!(slot.enabled && default.enabled);
-        assert!(slot.provider_ref.is_none() && slot.reasoning_effort.is_none());
-        assert!(slot.model.is_empty() && slot.endpoint.is_empty() && slot.api_key.is_empty());
-        assert!(slot.api_key_ref.is_none());
-        assert_eq!(serde_json::to_value(slot).unwrap(), json!({}));
-        assert_eq!(serde_json::to_value(default).unwrap(), json!({}));
-    }
-
-    #[test]
-    fn ordinary_key_reference_validation_is_not_weakened_by_null_compatibility() {
-        let reference = crate::credentials::SecretReference::Environment {
-            name: "MW_FREE_JUDGE_COMPAT_KEY".into(),
+        let config = JudgeConfig {
+            trusted_programs: vec![pin("/bin/tool", &good, ""), pin("/bin/tool", &good, "")],
+            ..JudgeConfig::default()
         };
-        for shape in [
-            json!({"model":"m","endpoint":"https://manual.example.test/v1","api_key":"synthetic-local-key","api_key_ref":reference.clone(),"license_provider":null}),
-            json!({"provider_ref":"local-model-id","api_key_ref":reference,"license_provider":null}),
-        ] {
-            let slot: JudgeProvider = serde_json::from_value(shape).unwrap();
-            assert!(slot.validate_key_reference().is_err());
-            assert!(slot.manual_provider().is_err());
-        }
-    }
+        assert_eq!(config.trusted_program_errors().len(), 1);
 
-    #[test]
-    fn typed_input_still_rejects_duplicate_fields_instead_of_roundtripping_through_value() {
-        assert!(serde_json::from_str::<JudgeProvider>(r#"{"model":"one","model":"two"}"#).is_err());
-        assert!(
-            serde_json::from_str::<JudgeProvider>(
-                r#"{"license_provider":null,"license_provider":null}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<JudgeProvider>(
-                r#"{"license_provider":{"credential_ref":"retired"},"license_provider":null}"#
-            )
-            .is_err()
-        );
-    }
+        let config = JudgeConfig {
+            trusted_programs: (0..=MAX_TRUSTED_PROGRAMS)
+                .map(|index| pin(&format!("/bin/tool{index}"), &good, ""))
+                .collect(),
+            ..JudgeConfig::default()
+        };
+        assert_eq!(config.trusted_program_errors().len(), 1);
 
-    #[test]
-    fn a_nonnull_retired_slot_rejects_the_whole_config_and_names_its_field() {
-        for local_shape in [
-            serde_json::json!({}),
-            serde_json::json!({"provider_ref":"private-catalog-sentinel"}),
-            serde_json::json!({"model":"manual-model","endpoint":"https://private-manual.example.test/v1","api_key":"private-manual-secret"}),
-        ] {
-            let mut rejected = local_shape;
-            rejected["license_provider"] = serde_json::json!({"credential_ref":"retired-payload-private-sentinel","model":"signed-model"});
-            let mut document =
-                serde_json::to_value(crate::config::ModelWardenConfig::default_valid()).unwrap();
-            document["judge"]["provider_chain"] = serde_json::json!([
-                {"model":"first-local","endpoint":"https://first.example.test/v1"},
-                rejected,
-                {"model":"last-local","endpoint":"https://last.example.test/v1"},
-            ]);
-            let error = serde_json::from_value::<crate::config::ModelWardenConfig>(document)
-                .expect_err("whole configuration must be rejected; never drop just a slot");
-            let message = error.to_string();
-            assert!(message.contains("judge.provider_chain[].license_provider"));
-            for forbidden in [
-                "retired-payload-private-sentinel",
-                "private-catalog-sentinel",
-                "private-manual-secret",
-                "private-manual.example.test",
-            ] {
-                assert!(!message.contains(forbidden));
-            }
-        }
+        // Old files without the key still load.
+        let mut value = serde_json::to_value(JudgeConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("trusted_programs");
+        let loaded: JudgeConfig = serde_json::from_value(value).unwrap();
+        assert!(loaded.trusted_programs.is_empty());
     }
 }

@@ -96,6 +96,12 @@ impl Drop for Peer {
     }
 }
 
+fn captured_methods<'a>(rows: &'a [Value], method: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row["request"]["method"].as_str() == Some(method))
+        .collect()
+}
+
 fn pipeline_world() -> World {
     let mut world = World::new(true, true);
     world.config.audit.enabled = true;
@@ -287,7 +293,17 @@ async fn missing_standalone_judge_source_is_an_operational_error_without_outboun
     );
     gateway.finish().await;
     assert!(peer.receipts.0.lock().unwrap().is_empty());
-    assert!(world.capture("A").is_empty());
+    let captured = world.capture("A");
+    assert!(
+        captured_methods(&captured, "tools/call").is_empty(),
+        "denied tools/call must never reach the child"
+    );
+    assert_eq!(
+        captured_methods(&captured, "tools/list").len(),
+        1,
+        "only the single proactive tools/list scan may contact the child"
+    );
+    assert_eq!(captured.len(), 1);
     assert_eq!(
         audit_events(&built)[0]["final_action"],
         JUDGE_UNAVAILABLE_DENIAL
@@ -315,7 +331,10 @@ async fn standalone_audit_failure_is_visible_without_changing_the_allowed_child_
             == false
     );
     gateway.finish().await;
-    assert_eq!(world.capture("A").len(), 1);
+    let captured = world.capture("A");
+    assert_eq!(captured_methods(&captured, "tools/call").len(), 1);
+    assert_eq!(captured_methods(&captured, "tools/list").len(), 1);
+    assert_eq!(captured.len(), 2);
     assert_eq!(std::fs::read(&blocked).unwrap(), b"owned fixture");
-    check_errors(&world, &built, Some("mcp.pipeline.internal")).await;
+    check_errors(&world, &built, Some("mcp.pipeline.audit_persistence")).await;
 }

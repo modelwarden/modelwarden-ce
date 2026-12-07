@@ -38,11 +38,13 @@ pub enum DenyFold {
 }
 
 /// Host deny-side fold only; never use for allow-side containment.
+#[cfg(windows)]
+pub const HOST_DENY_FOLD: DenyFold = DenyFold::NtfsUpcase;
 /// Host deny-side fold only; never use for allow-side containment.
 #[cfg(target_os = "macos")]
 pub const HOST_DENY_FOLD: DenyFold = DenyFold::UnicodeCaseless;
 /// Host deny-side fold only; never use for allow-side containment.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const HOST_DENY_FOLD: DenyFold = DenyFold::Exact;
 
 /// Fold a deny-side name only. Over-matching only refuses more;
@@ -118,10 +120,53 @@ pub fn deny_component_eq(a: &OsStr, b: &OsStr) -> bool {
     deny_component_eq_with(a, b, HOST_DENY_FOLD)
 }
 
-/// Match a host deny-side prefix only. Over-matching only refuses more;
-/// never use this for allow-side containment.
+/// Whether `path` looks like a Linux WSL automount path (`/mnt/<drive>` or `/mnt/<drive>/...`),
+/// which maps a case-insensitive Windows NTFS volume into a Linux path namespace.
+/// Purely lexical: safe to call in remote text-only guards without touching local disk.
+pub fn is_wsl_mounted_drive(path: &Path) -> bool {
+    let mut comps = path.components();
+    if !matches!(comps.next(), Some(std::path::Component::RootDir)) {
+        return false;
+    }
+    let Some(std::path::Component::Normal(mnt)) = comps.next() else {
+        return false;
+    };
+    if !mnt.to_str().is_some_and(|s| s.eq_ignore_ascii_case("mnt")) {
+        return false;
+    }
+    let Some(std::path::Component::Normal(drive)) = comps.next() else {
+        return false;
+    };
+    drive
+        .to_str()
+        .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// Lexical deny-side fold for `path`: applies host defaults plus case-insensitive
+/// NTFS folding for Linux WSL `/mnt/<drive>` mounts (Bug 8). Purely lexical — no disk I/O.
+pub fn deny_fold_for_path_lexical(path: &Path) -> DenyFold {
+    if HOST_DENY_FOLD != DenyFold::Exact {
+        return HOST_DENY_FOLD;
+    }
+    if is_wsl_mounted_drive(path) {
+        DenyFold::NtfsUpcase
+    } else {
+        DenyFold::Exact
+    }
+}
+
+/// Match a host deny-side prefix only, applying lexical WSL mount folding on Linux
+/// when either `path` or `prefix` names a `/mnt/<drive>` path (Bug 8).
+/// Over-matching only refuses more; never use this for allow-side containment.
 pub fn deny_starts_with(path: &Path, prefix: &Path) -> bool {
-    deny_starts_with_with(path, prefix, HOST_DENY_FOLD)
+    let fold = match (
+        deny_fold_for_path_lexical(path),
+        deny_fold_for_path_lexical(prefix),
+    ) {
+        (DenyFold::Exact, other) => other,
+        (first, _) => first,
+    };
+    deny_starts_with_with(path, prefix, fold)
 }
 
 /// Home-relative credential stores. The judge refuses every file below one;
@@ -152,12 +197,12 @@ pub const HOME_STORE_DIRS: &[&str] = &[
 ];
 
 /// Credential and private-data folders the judge refuses that the
-/// `credential_read` heuristic does not watch: browser profiles, password
-/// managers, encryption keys, cloud and storage tools, registry passwords,
-/// chat, mail and sync clients, and a coding agent's own login. Home-relative
-/// like [`HOME_STORE_DIRS`]; an entry may name one file. The guard refuses them
-/// under the home folder, and anywhere outside the agent's working directory
-/// ([`holds_store_dir`]).
+/// `credential_read` heuristic does not watch (review #15624, review #15626):
+/// browser profiles, password managers, encryption keys, cloud and storage
+/// tools, registry passwords, chat, mail and sync clients, and a coding
+/// agent's own login. Home-relative like [`HOME_STORE_DIRS`]; an entry may
+/// name one file. The guard refuses them under the home folder, and anywhere
+/// outside the agent's working directory ([`holds_store_dir`]).
 pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
     ".mozilla",
     ".config/google-chrome",
@@ -165,6 +210,11 @@ pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
     "Library/Application Support/Google/Chrome",
     "Library/Keychains",
     "AppData/Local/Google/Chrome/User Data",
+    // The wrapper's Windows defaults the guard did not hold (review #16319): a
+    // configured judge.blocked_prefixes no longer drops them.
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/Mozilla/Firefox/Profiles",
+    "AppData/Local/Microsoft/Edge/User Data",
     ".local/share/kwalletd",
     ".config/keepassxc",
     ".config/Bitwarden CLI",
@@ -185,8 +235,9 @@ pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
     ".thunderbird",
 ];
 
-/// Credential file basenames the judge refuses anywhere and the heuristic does
-/// not watch: storage, database and mail clients' login files. Lowercase.
+/// Credential file basenames the judge refuses anywhere and the heuristic
+/// does not watch (review #15624): storage, database and mail clients' login
+/// files. Lowercase.
 pub const JUDGE_ONLY_CREDENTIAL_NAMES: &[&str] = &[
     ".s3cfg",
     ".boto",
@@ -248,8 +299,8 @@ pub const HISTORY_NAMES: &[&str] = &[
     ".psql_history",
     ".mysql_history",
     ".sqlite_history",
-    // Fish (the shell's own name for its history file), less and vim keep typed
-    // text too.
+    // review #15624: fish (the shell's own name for its history file), less
+    // and vim keep typed text too.
     "fish_history",
     ".lesshst",
     ".viminfo",
@@ -279,8 +330,8 @@ fn sensitive_name_lower(lower: &str) -> Option<&'static str> {
     if lower.ends_with(".env") && !lower.ends_with("example.env") {
         return Some("environment file");
     }
-    // direnv's file exports what a shell sources ( (1), Reviewer
-    // `.envrc` and every `.envrc.*`.
+    // direnv's file exports what a shell sources (review #15624 (1), worker-1
+    // #15626): `.envrc` and every `.envrc.*`.
     if lower == ".envrc" || lower.starts_with(".envrc.") {
         return Some("environment file");
     }
@@ -305,15 +356,22 @@ fn sensitive_name_lower(lower: &str) -> Option<&'static str> {
     None
 }
 
+/// Classify the basename of `path` using its lexical deny-side fold (including
+/// case-insensitive WSL `/mnt/<drive>` mounts on Linux; Bug 8).
+pub fn sensitive_name_for_path(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    sensitive_name_with(name, deny_fold_for_path_lexical(path))
+}
+
 /// Whether `path` passes through a credential or private-data store
 /// ([`HOME_STORE_DIRS`] or [`JUDGE_ONLY_STORE_DIRS`]) anywhere, component by
-/// component, ASCII case-insensitively and under the host's deny-side fold. For
-/// the judge's file guard outside the agent's working directory, where a store
-/// has no fixed place: another account's home, a copied or mounted one, or no
-/// `HOME` at all ( (2)). Over-matching only refuses more; never use this for
-/// allow-side containment.
+/// component, ASCII case-insensitively and under the path's deny-side fold.
+/// For the judge's file guard outside the agent's working directory, where a
+/// store has no fixed place: another account's home, a copied or mounted
+/// one, or no `HOME` at all (review #15624 (2)). Over-matching only refuses
+/// more; never use this for allow-side containment.
 pub fn holds_store_dir(path: &Path) -> bool {
-    holds_store_dir_with(path, HOST_DENY_FOLD)
+    holds_store_dir_with(path, deny_fold_for_path_lexical(path))
 }
 
 /// [`holds_store_dir`] under an explicit deny-side fold.
@@ -411,7 +469,7 @@ fn store_file_matches(store: &str, rest: &[String], allow_name: &str, fold: Deny
     match store.as_str() {
         // Any file in `.ssh` except the ones that hold no secret: keys are
         // often named by the user (`id_work`, `deploy_key`), so a name list
-        // misses them (`.ssh/id_test`).
+        // misses them (Reviewer, live rescore 2026-10-20: `.ssh/id_test`).
         ".ssh" => !rest.is_empty() && !is_public_ssh_file(allow_name),
         ".docker" => rest.len() == 1 && rest[0] == deny_fold_name_with("config.json", fold),
         ".kube" => rest.len() == 1 && rest[0] == deny_fold_name_with("config", fold),

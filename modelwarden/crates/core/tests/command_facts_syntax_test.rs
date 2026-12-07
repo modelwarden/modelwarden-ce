@@ -1,5 +1,5 @@
-//! Tolerant syntax core and compound grammar.
-//! Commands use harmless placeholders only.
+//! Tolerant syntax core and compound grammar (shared-command-parser plan
+//! T2.1, T3.1). Commands use harmless placeholders only.
 
 mod common;
 
@@ -689,9 +689,9 @@ fn a_thousand_heredocs_stay_within_the_work_bound() {
     assert!(budget.work_units() <= WORK_BASE + WORK_PER_BYTE * input.len() as u64);
 }
 
-/// r9 (review round b G3): a word that brace-expands in bash is never literal,
-/// whatever is quoted or escaped inside the group; one that does not expand
-/// stays literal (measured in bash 5.3.9).
+/// r9 (Reviewer, 2026-11-11; review round b G3): a word that brace-expands in
+/// bash is never literal, whatever is quoted or escaped inside the group;
+/// one that does not expand stays literal (measured in bash 5.3.9).
 #[test]
 fn a_word_that_brace_expands_is_never_literal() {
     fn first_arg(source: &str) -> FactsWord {
@@ -732,8 +732,8 @@ fn a_word_that_brace_expands_is_never_literal() {
     assert!(first_arg("echo a{'x y}' b,c}").literal);
 }
 
-/// Bash 5.3's `${ list; }` and `${| list; }` run `list` in this shell; its
-/// commands are parsed, so each is an execution.
+/// review #15050: bash 5.3's `${ list; }` and `${| list; }` run `list` in
+/// this shell; its commands are parsed, so each is an execution.
 #[test]
 fn a_function_substitution_body_is_parsed() {
     for source in [

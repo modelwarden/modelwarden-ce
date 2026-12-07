@@ -1,0 +1,1042 @@
+//! Minimum session-state protection. This matcher consumes literal file
+//! effects, never owner-looking prose, origin strings or a tool's `cwd` field.
+//! It is a guard on evaluated calls, not a filesystem sandbox.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::read_only_mention::{self, runs_a_command};
+use crate::command_facts::{CdBase, Dialect, FactsCache, heuristic_input};
+use crate::protected_files::ProtectedFiles;
+use crate::types::ToolCall;
+
+const STATE_NAMES: &[&str] = &[
+    "session-mode-local",
+    "owner-v2",
+    "owner-v2-enrollment",
+    "standing-grants",
+];
+
+fn names_state(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    STATE_NAMES.iter().any(|name| lower.contains(name)) || lower.contains(".clock-")
+}
+
+fn relative_state_path(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if word.starts_with(['/', '~'])
+        || word.starts_with("$HOME/")
+        || word.starts_with("${HOME}/")
+        || bytes.get(1) == Some(&b':')
+    {
+        return false;
+    }
+    word.split(['/', '\\']).any(|part| {
+        let lower = part.to_ascii_lowercase();
+        STATE_NAMES.contains(&part)
+            || part.contains(".clock-")
+            || lower.contains(".standing-grants.")
+    })
+}
+
+/// The owner-only command options (plan dashboard-auth-store.md, Reviewer
+/// #24063): `mw-proxy --move-discovery-pin` moves the folder this module
+/// protects, so no evaluated tool call may run it. Matched on the option
+/// itself, not the program name, so a renamed or copied binary, a wrapper
+/// (`script -c`, `sh -c`, `eval`), PowerShell and cmd are all covered; only
+/// text the shell assembles at run time (a variable) escapes it, which the
+/// threat model already lists for scripts.
+const OWNER_ONLY_OPTIONS: &[&str] = &["--move-discovery-pin"];
+
+/// Programs that only read or print text, for the search carve-out (Reviewer
+/// #24075): a command made only of these, by bare name or from `/usr/bin` or
+/// `/bin`, never runs the option it names.
+const TEXT_ONLY_PROGRAMS: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "nl", "cd",
+    "ls",
+];
+/// `git` subcommands that only read.
+const GIT_READ_SUBCOMMANDS: &[&str] = &["grep", "log", "show", "diff"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliGuardToken {
+    Word(String),
+    Sep,
+}
+
+fn push_cli_word(current: &mut String, had_token: &mut bool, tokens: &mut Vec<CliGuardToken>) {
+    if !current.is_empty() || *had_token {
+        tokens.push(CliGuardToken::Word(std::mem::take(current)));
+        *had_token = false;
+    }
+}
+
+fn balanced_substitution_exists(
+    chars: &std::iter::Peekable<std::str::Chars<'_>>,
+    open: char,
+) -> bool {
+    let close = if open == '(' { ')' } else { '}' };
+    let mut depth = 1usize;
+    let mut lookahead = chars.clone();
+    // Consume the peeked opening delimiter (`(` or `{`) before scanning for its match.
+    lookahead.next();
+    for ch in lookahead.by_ref().take(512) {
+        if ch == '\n' || ch == '\r' {
+            return false;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tokenize_for_cli_guard(text: &str) -> Vec<CliGuardToken> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut had_token = false;
+    let mut after_flag_equals = false;
+    let mut bracket_depth = 0usize;
+    let mut subst_depth = 0usize;
+    let mut subst_open = '(';
+    let mut subst_close = ')';
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if subst_depth > 0 {
+            if ch == subst_open {
+                subst_depth += 1;
+            } else if ch == subst_close {
+                subst_depth -= 1;
+            }
+            if !matches!(ch, '\'' | '"' | '`') {
+                current.push(ch);
+            }
+            had_token = true;
+            continue;
+        }
+
+        if matches!(ch, ';' | '|' | '&' | '\n' | '\r') {
+            push_cli_word(&mut current, &mut had_token, &mut tokens);
+            after_flag_equals = false;
+            if !matches!(tokens.last(), Some(CliGuardToken::Sep)) {
+                tokens.push(CliGuardToken::Sep);
+            }
+            continue;
+        }
+
+        if ch == '$'
+            && let Some(&open) = chars.peek()
+            && matches!(open, '(' | '{')
+            && balanced_substitution_exists(&chars, open)
+        {
+            chars.next();
+            subst_depth = 1;
+            subst_open = open;
+            subst_close = if open == '(' { ')' } else { '}' };
+            current.push('$');
+            current.push(open);
+            had_token = true;
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '\'' | '"' | '`')
+                {
+                    chars.next();
+                    had_token = true;
+                } else {
+                    current.push(ch);
+                    had_token = true;
+                }
+            }
+            '\'' | '"' | '`' => {
+                // Collapse inline quoting obfuscation (`"mw""-proxy"`, `["mw-proxy","approve"]`),
+                // while retaining `had_token = true` so empty quotes (`""` / `''`) emit `Word("")`.
+                had_token = true;
+            }
+            '[' => {
+                bracket_depth += 1;
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = false;
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = false;
+            }
+            '(' | ')' | '{' | '}' => {
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = false;
+            }
+            ',' if bracket_depth > 0 => {
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = false;
+            }
+            '=' if !after_flag_equals && current.starts_with('-') => {
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = true;
+            }
+            c if c.is_whitespace() => {
+                push_cli_word(&mut current, &mut had_token, &mut tokens);
+                after_flag_equals = false;
+            }
+            other => {
+                current.push(other);
+                had_token = true;
+            }
+        }
+    }
+    push_cli_word(&mut current, &mut had_token, &mut tokens);
+    tokens
+}
+
+fn is_mw_proxy_binary_word(word: &str) -> bool {
+    let tail = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let cleaned: String = tail
+        .chars()
+        .filter(|ch| *ch != '\\')
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(cleaned.as_str(), "mw-proxy" | "mw-proxy.exe")
+}
+
+fn is_cli_flag_with_value(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "-c" | "--config" | "--host" | "--port" | "--reason"
+    )
+}
+
+fn is_non_approval_mw_proxy_subcommand(word: &str) -> bool {
+    matches!(
+        word,
+        "mcp"
+            | "doctor"
+            | "auth"
+            | "background"
+            | "models-dev"
+            | "storage"
+            | "wrapper"
+            | "license-preflight"
+            | "installer-restart"
+            | "package-path-check"
+    )
+}
+
+fn approval_cli_occurrences(text: &str) -> usize {
+    let tokens = tokenize_for_cli_guard(text);
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let CliGuardToken::Word(word) = &tokens[index] else {
+            index += 1;
+            continue;
+        };
+        if !is_mw_proxy_binary_word(word) {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        let mut steps = 0usize;
+        let mut in_known_flag_value = false;
+        let mut after_unknown_flag = false;
+        let mut in_approvals_subcommand = false;
+        while cursor < tokens.len() && steps < 128 {
+            steps += 1;
+            let CliGuardToken::Word(next) = &tokens[cursor] else {
+                break;
+            };
+            let normalized: String = next
+                .chars()
+                .filter(|ch| *ch != '\\')
+                .flat_map(char::to_lowercase)
+                .collect();
+            if normalized == "--" {
+                break;
+            }
+            if is_cli_flag_with_value(&normalized) {
+                after_unknown_flag = false;
+                in_known_flag_value = true;
+                cursor += 1;
+                if matches!(tokens.get(cursor), Some(CliGuardToken::Word(_))) {
+                    cursor += 1;
+                }
+                continue;
+            }
+            if normalized.starts_with('-') {
+                in_known_flag_value = false;
+                after_unknown_flag = true;
+                cursor += 1;
+                continue;
+            }
+            if matches!(normalized.as_str(), "approve" | "deny") {
+                count += 1;
+                break;
+            }
+            if !in_approvals_subcommand && normalized == "approvals" {
+                // `mw-proxy approvals` / `mw-proxy approvals list` is read-only;
+                // only `mw-proxy approvals [flags...] approve|deny` is blocked.
+                in_approvals_subcommand = true;
+                in_known_flag_value = false;
+                after_unknown_flag = false;
+                cursor += 1;
+                continue;
+            }
+            if is_non_approval_mw_proxy_subcommand(&normalized) {
+                break;
+            }
+            if in_known_flag_value {
+                // Quoted path/reason values containing spaces (e.g.
+                // `--config "/tmp/my config.json"`) split across tokens; keep
+                // scanning until the subcommand or next flag.
+                cursor += 1;
+                continue;
+            }
+            if after_unknown_flag {
+                // Allow at most one unknown-flag operand (e.g.
+                // `mw-proxy --unknown-future-flag val approve <id>`) without
+                // scanning arbitrary prose, regex, or script tokens.
+                after_unknown_flag = false;
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+        index += 1;
+    }
+    count
+}
+
+fn occurrences(text: &str) -> usize {
+    let lower = text.to_ascii_lowercase();
+    let option_count: usize = OWNER_ONLY_OPTIONS
+        .iter()
+        .map(|option| lower.matches(option).count())
+        .sum();
+    option_count + approval_cli_occurrences(text)
+}
+
+fn git_read_subcommand(argv: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(arg) = argv.get(i) {
+        match arg.as_str() {
+            "-C" => {
+                i += 2;
+            }
+            "--no-pager" | "-P" => {
+                i += 1;
+            }
+            s if s.starts_with("-C") && s.len() > 2 => {
+                i += 1;
+            }
+            s if s.starts_with('-') => return false,
+            sub => return GIT_READ_SUBCOMMANDS.contains(&sub),
+        }
+    }
+    false
+}
+
+fn text_only(execution: &crate::command_facts::Execution) -> bool {
+    let raw = execution.program.raw.as_str();
+    let name = raw
+        .strip_prefix("/usr/bin/")
+        .or_else(|| raw.strip_prefix("/bin/"))
+        .unwrap_or(raw);
+    if !execution.program.literal
+        || !execution.local
+        || !execution.via.is_empty()
+        || name.contains(['/', '\\'])
+        || execution
+            .context
+            .iter()
+            .any(|context| matches!(context, crate::command_facts::ExecContext::FunctionBody))
+    {
+        return false;
+    }
+    let reads_only = if name == "git" {
+        git_read_subcommand(&execution.argv)
+    } else if name == "echo" {
+        // Separator/banner `echo` (carrying no owner-only option or approval CLI
+        // mention of its own) may accompany read-only search pipelines without
+        // turning `echo '--move-discovery-pin' > run.sh` or `echo 'mw-proxy approve'`
+        // into Allow.
+        !execution.argv.iter().any(|word| occurrences(word) > 0)
+            && occurrences(&execution.argv.join(" ")) == 0
+    } else {
+        TEXT_ONLY_PROGRAMS.contains(&name)
+    };
+    reads_only && !execution.argv.iter().any(|word| runs_a_command(word))
+}
+
+/// What a call does with an owner-only option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerOnlyCommand {
+    /// It doesn't name one, or only searches for it (review #24075).
+    Absent,
+    /// Proved read-only: every occurrence is printed, searched or recorded
+    /// (review #24280, review #24283). A Flag, so the judge decides.
+    Mentioned,
+    /// Anything else: the hard Block.
+    Runs,
+}
+
+pub(super) fn owner_only_command(call: &ToolCall, facts: &FactsCache) -> OwnerOnlyCommand {
+    let Some((dialect, text)) = heuristic_input(call) else {
+        return OwnerOnlyCommand::Absent;
+    };
+    let raw = occurrences(&text);
+    if dialect != Dialect::PosixShell {
+        return if raw > 0 {
+            OwnerOnlyCommand::Runs
+        } else {
+            OwnerOnlyCommand::Absent
+        };
+    }
+    let parsed = facts.get(Dialect::PosixShell, &text);
+    let in_operands: usize = parsed
+        .executions
+        .iter()
+        .flat_map(|execution| execution.argv.iter())
+        .map(|word| occurrences(word))
+        .sum();
+    if raw == 0 && in_operands == 0 {
+        return OwnerOnlyCommand::Absent;
+    }
+    let complete = matches!(
+        parsed.completeness,
+        crate::command_facts::Completeness::Complete
+    );
+    // The search carve-out: a complete parse, every execution text-only, and
+    // every occurrence in the text an operand of one of them (an occurrence
+    // in an environment assignment, a heredoc or anything unparsed is not).
+    // When multiple flags/operands of a single pure text-only execution carry
+    // split tokens (e.g. `grep -rn -e 'mw-proxy' -e 'approve'`), verify the
+    // shell has no assignments, heredocs, or non-/dev/null write redirects
+    // before counting across that execution's argv.
+    if complete && parsed.executions.iter().all(text_only) {
+        if in_operands >= raw {
+            return OwnerOnlyCommand::Absent;
+        }
+        let no_write_or_hidden_exec = parsed.derived.redirect_targets.iter().all(|r| {
+            r.target == "/dev/null"
+                || crate::file_effects::redirect_effect(r.kind, &r.target).is_none()
+        }) && parsed.derived.unlisted_write_targets.is_empty()
+            && parsed.derived.script_files_executed.is_empty()
+            && parsed.derived.script_words_executed.is_empty()
+            && parsed.derived.local_executed_files.is_empty()
+            && parsed.derived.unplaced_runs.is_empty()
+            && !parsed.derived.unparsed_zsh_qualifier;
+        if no_write_or_hidden_exec {
+            let mut budget = crate::command_facts::syntax::Budget::for_input(text.len());
+            let tolerant = crate::command_facts::syntax::parse_tolerant(&text, &mut budget);
+            let no_assignments = tolerant.gaps.is_empty()
+                && !tolerant.budget_exhausted
+                && tolerant.list.pipelines.iter().all(|p| {
+                    p.commands.iter().all(|c| {
+                        matches!(
+                            c,
+                            crate::command_facts::syntax::FactsCommand::Simple(simple)
+                                if simple.assignments.is_empty()
+                                    && simple.redirections.iter().all(|r| r.heredoc.is_none())
+                        )
+                    })
+                });
+            if no_assignments {
+                let in_exec_argv: usize = parsed
+                    .executions
+                    .iter()
+                    .map(|execution| occurrences(&execution.argv.join(" ")))
+                    .sum();
+                if in_exec_argv >= raw {
+                    return OwnerOnlyCommand::Absent;
+                }
+            }
+        }
+    }
+    if complete && read_only_mention::proved(&text, occurrences) {
+        return OwnerOnlyCommand::Mentioned;
+    }
+    OwnerOnlyCommand::Runs
+}
+
+/// judge-glob-redirect-state (P4): a relative glob write target one of whose
+/// components is a pattern for a state folder's name (`session-mode-loca?`,
+/// `owner-v[2]`). A component made only of wildcards (`*`, `?*`) names
+/// nothing and does not count.
+fn relative_state_glob(word: &str) -> bool {
+    if word.starts_with(['/', '~'])
+        || word.starts_with('$')
+        || word.as_bytes().get(1) == Some(&b':')
+    {
+        return false;
+    }
+    word.split(['/', '\\']).any(|part| {
+        part.contains(['*', '?', '['])
+            && part
+                .chars()
+                .any(|ch| !matches!(ch, '*' | '?' | '[' | ']' | '!' | '^'))
+            && STATE_NAMES
+                .iter()
+                .any(|name| crate::protected_files::glob_component_matches(part, name))
+    })
+}
+
+pub(super) fn matches(
+    call: &ToolCall,
+    files: &ProtectedFiles,
+    cwd: Option<&Path>,
+    facts: &FactsCache,
+) -> bool {
+    let input = heuristic_input(call);
+    let Some((Dialect::PosixShell, text)) = input else {
+        return direct_match(call, &files.with_cwd(cwd), facts);
+    };
+    let parsed = facts.get(Dialect::PosixShell, &text);
+    if crate::file_effects::file_effects(&parsed)
+        .iter()
+        .any(|effect| relative_state_path(&effect.path))
+        // judge-glob-redirect-state (P4): a glob or quoted write target too,
+        // and a glob that spells a state folder's name with wildcards.
+        || parsed
+            .derived
+            .unlisted_write_targets
+            .iter()
+            .any(|target| {
+                relative_state_path(&target.value)
+                    || target.pattern.as_deref().is_some_and(relative_state_glob)
+            })
+        || parsed
+            .executions
+            .iter()
+            .filter(|execution| execution.local)
+            .any(|execution| {
+                matches!(
+                    execution.program.normalized.as_str(),
+                    "cd" | "pushd" | "chmod" | "chown" | "chgrp" | "chattr" | "setfacl"
+                ) && execution.argv.iter().any(|word| relative_state_path(word))
+            })
+    {
+        return true;
+    }
+    let starting = files.with_cwd(cwd);
+    let mut analysed_wrappers = BTreeSet::new();
+    for child in &parsed.executions {
+        for hop in &child.via {
+            if let Some(span) = hop.span {
+                analysed_wrappers.insert((
+                    std::sync::Arc::as_ptr(&child.scope_text).cast::<()>(),
+                    span.start,
+                    span.end,
+                    hop.wrapper.as_str(),
+                ));
+            }
+        }
+    }
+    if parsed
+        .executions
+        .iter()
+        .filter(|execution| execution.local)
+        .any(|execution| {
+            let analysed_child = execution.program.span.is_some_and(|span| {
+                analysed_wrappers.contains(&(
+                    std::sync::Arc::as_ptr(&execution.scope_text).cast::<()>(),
+                    span.start,
+                    span.end,
+                    execution.program.normalized.as_str(),
+                ))
+            });
+            wrapper_folder_matches(execution, &starting, analysed_child)
+        })
+    {
+        return true;
+    }
+    let changes_cwd = parsed.executions.iter().any(|execution| {
+        execution.local
+            && (["cd", "pushd", "popd"].contains(&execution.program.normalized.as_str())
+                || execution.cd_base != CdBase::Start)
+    });
+    if direct_match(
+        call,
+        &files.with_cwd(if changes_cwd { None } else { cwd }),
+        facts,
+    ) {
+        return true;
+    }
+    if !changes_cwd {
+        return false;
+    }
+
+    let absolute = files.with_cwd(None);
+    // Assignments need not produce executions. The existing quote-aware
+    // lexer retains their dequoted values without expanding environment data.
+    let lexical_words = crate::wrapper_tools::quote_aware_split(&text);
+    // argv and redirect targets are dequoted by the parser. Raw-text matching
+    // loses names split by shell quotes and must not decide this fallback.
+    let names_protected = parsed
+        .executions
+        .iter()
+        .filter(|execution| execution.local)
+        .flat_map(|execution| {
+            std::iter::once(execution.program.normalized.as_str())
+                .chain(execution.argv.iter().map(String::as_str))
+        })
+        .chain(
+            parsed
+                .derived
+                .redirect_targets
+                .iter()
+                .map(|target| target.target.as_str()),
+        )
+        .chain(
+            parsed
+                .derived
+                .unlisted_write_targets
+                .iter()
+                .map(|target| target.value.as_str()),
+        )
+        .chain(lexical_words.iter().map(String::as_str))
+        .any(names_state);
+    // Redirect-only pipelines have no Execution. Account for the redirects
+    // attributed to executable scopes, then fail safe for any remaining write.
+    let mut unattributed = BTreeMap::<String, usize>::new();
+    for redirect in &parsed.derived.redirect_targets {
+        if crate::file_effects::redirect_effect(redirect.kind, &redirect.target).is_some() {
+            *unattributed.entry(redirect.target.clone()).or_default() += 1;
+        }
+    }
+    // judge-glob-redirect-state: glob and quoted write targets are counted the
+    // same way, apart, so a redirect-only pipeline's write is not lost.
+    let mut unattributed_unlisted = BTreeMap::<String, usize>::new();
+    for target in &parsed.derived.unlisted_write_targets {
+        *unattributed_unlisted
+            .entry(target.value.clone())
+            .or_default() += 1;
+    }
+    let mut seen_scopes = BTreeSet::new();
+    let mut stack_unknown = false;
+    let mut stack_candidate = None;
+    for execution in parsed.executions.iter().filter(|execution| execution.local) {
+        if execution.cd_base == CdBase::Start {
+            // The walker restored this shell's starting scope (for example
+            // after a subshell). A child candidate must not leak out.
+            stack_unknown = false;
+            stack_candidate = None;
+        }
+        // Facts attribute each pipeline to its own cd base. An assumed base
+        // is a possible target for denial, never authority to grant access.
+        let scoped_facts = facts.get(Dialect::PosixShell, &execution.scope_text);
+        let nested_change = !["cd", "pushd", "popd"]
+            .contains(&execution.program.normalized.as_str())
+            && scoped_facts.executions.iter().any(|inner| {
+                inner.local && ["cd", "pushd", "popd"].contains(&inner.program.normalized.as_str())
+            });
+        let base = if stack_unknown || nested_change {
+            None
+        } else {
+            match &execution.cd_base {
+                CdBase::Start => cwd.map(|path| path.to_string_lossy().into_owned()),
+                CdBase::Proved(path)
+                | CdBase::Assumed(path)
+                | CdBase::AssumedAfterChanges(path) => starting.literal_path(path),
+                CdBase::Unknown => None,
+            }
+        };
+        let scoped = ToolCall {
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": execution.scope_text.as_ref()}),
+            ..call.clone()
+        };
+        let here = files.with_cwd(base.as_deref().map(Path::new));
+        let state_entry = ["cd", "pushd"].contains(&execution.program.normalized.as_str())
+            && execution
+                .argv
+                .iter()
+                .filter(|word| !word.starts_with('-'))
+                .any(|word| {
+                    here.is_protected(word)
+                        || stack_candidate.as_deref().is_some_and(|candidate| {
+                            files
+                                .with_cwd(Some(Path::new(candidate)))
+                                .is_protected(word)
+                        })
+                });
+        if state_entry {
+            // A persistent shell must not enter this reserved tree and hide a
+            // later write. Ancestors such as / and ~ remain allowed.
+            return true;
+        }
+        // Facts share this Arc within a pipeline. Identical text at another
+        // source location is a separate scope and must account for its writes.
+        if seen_scopes.insert(std::sync::Arc::as_ptr(&execution.scope_text).cast::<()>()) {
+            for redirect in &scoped_facts.derived.redirect_targets {
+                if crate::file_effects::redirect_effect(redirect.kind, &redirect.target).is_some()
+                    && let Some(count) = unattributed.get_mut(&redirect.target)
+                {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            for target in &scoped_facts.derived.unlisted_write_targets {
+                if let Some(count) = unattributed_unlisted.get_mut(&target.value) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+        if direct_match(&scoped, &here, facts) {
+            return true;
+        }
+        // A literal pushd target is a possible new base. Use it only to
+        // strengthen denial; failure/stack ambiguity still takes the fallback.
+        if let Some(path) = stack_candidate.as_deref()
+            && direct_match(&scoped, &files.with_cwd(Some(Path::new(path))), facts)
+        {
+            return true;
+        }
+        // Unknown cd/stack results do not make a later state-looking write
+        // safe. Require both an actual relative effect and a protected name;
+        // a quoted example, metadata read or unrelated project write stays out.
+        if base.is_none() && names_protected {
+            // judge-oms-path-var-effects (review #24328, #24334): the scoped
+            // re-analysis lacks the call's leading path assignments, so an
+            // operand is read through the whole call's resolution of the same
+            // scope. A resolved target is known: state is a Block, anything
+            // else leaves the fallback.
+            //
+            // review #24575 item 3, #24616 item 2: resolution travels with the
+            // effect its own operands produced, never with a word of the same
+            // text. Each outer execution of this scope gives its effects twice,
+            // spelled and resolved (the same code over the same argv, so the
+            // same order). A spelled path maps only when every outer effect
+            // spelled that way resolved to one path, and the scoped effects at
+            // it are no more than those. A quoted literal operand, or a copy
+            // target built from a quoted folder and a resolved source's name,
+            // resolves to itself and keeps the fallback; a nested copy in this
+            // scope's text (`… | bash -c 'cd /tmp && sed -i … $S/x'`) is one
+            // more scoped effect, so it keeps it too. A redirect target
+            // spelled with `$` is never a recorded target (`literal_target_path`).
+            let mut spellings: BTreeMap<String, (Option<String>, bool, usize)> = BTreeMap::new();
+            for outer in parsed
+                .executions
+                .iter()
+                .filter(|outer| std::sync::Arc::ptr_eq(&outer.scope_text, &execution.scope_text))
+            {
+                let resolved = crate::file_effects::execution_effects(outer);
+                let mut bare = outer.clone();
+                bare.argv_resolved.clear();
+                let spelled = crate::file_effects::execution_effects(&bare);
+                let paired = spelled.len() == resolved.len();
+                for (index, effect) in spelled.into_iter().enumerate() {
+                    let to = resolved
+                        .get(index)
+                        .filter(|_| paired)
+                        .map(|target| target.path.clone());
+                    let entry = spellings
+                        .entry(effect.path)
+                        .or_insert_with(|| (to.clone(), true, 0));
+                    entry.1 &= to.is_some() && entry.0 == to;
+                    entry.2 += 1;
+                }
+            }
+            let effects = crate::file_effects::file_effects(&scoped_facts);
+            let mut at: BTreeMap<&str, usize> = BTreeMap::new();
+            for effect in &effects {
+                *at.entry(effect.path.as_str()).or_default() += 1;
+            }
+            let resolved_here = |path: &str| match spellings.get(path) {
+                Some((Some(resolved), true, outer))
+                    if at.get(path).copied().unwrap_or(0) <= *outer =>
+                {
+                    Some(resolved.as_str())
+                }
+                _ => None,
+            };
+            let unresolved =
+                |path: &str| !path.starts_with('/') && absolute.literal_path(path).is_none();
+            if effects
+                .iter()
+                .any(|effect| match resolved_here(effect.path.as_str()) {
+                    Some(path) => absolute.is_protected(path) || unresolved(path),
+                    None => unresolved(&effect.path),
+                })
+            {
+                return true;
+            }
+            // judge-glob-redirect-state (P4): a glob or quoted write target
+            // relative to an unknown folder is unresolved like any other.
+            if scoped_facts
+                .derived
+                .unlisted_write_targets
+                .iter()
+                .any(|target| unresolved(&target.value))
+            {
+                return true;
+            }
+            for found in super::interpreter_source::python_sources(&scoped, facts) {
+                if let super::interpreter_source::FoundSource::Source { text, .. } = found
+                    && crate::python_hazards::literal_file_accesses(&text)
+                        .iter()
+                        .any(|access| {
+                            (access.writes || access.changes_tree) && unresolved(&access.path)
+                        })
+                {
+                    return true;
+                }
+            }
+        }
+        match execution.program.normalized.as_str() {
+            "pushd" => {
+                stack_unknown = true;
+                stack_candidate = execution
+                    .argv
+                    .iter()
+                    .filter(|word| !word.starts_with('-'))
+                    .find_map(|word| {
+                        here.literal_path(word).or_else(|| {
+                            stack_candidate.as_deref().and_then(|old| {
+                                files.with_cwd(Some(Path::new(old))).literal_path(word)
+                            })
+                        })
+                    });
+            }
+            "popd" => {
+                stack_unknown = true;
+                stack_candidate = None;
+            }
+            "cd" => {
+                let candidate = execution
+                    .argv
+                    .iter()
+                    .filter(|word| !word.starts_with('-'))
+                    .find_map(|word| {
+                        here.literal_path(word).or_else(|| {
+                            stack_candidate.as_deref().and_then(|old| {
+                                files.with_cwd(Some(Path::new(old))).literal_path(word)
+                            })
+                        })
+                    });
+                if execution
+                    .argv
+                    .iter()
+                    .any(|word| word.starts_with('/') && !word.contains('$'))
+                {
+                    stack_unknown = false;
+                }
+                // Registered-home/ancestor joins only strengthen denial;
+                // they never grant access when shell success is uncertain.
+                stack_candidate = candidate;
+            }
+            _ => {}
+        }
+    }
+    names_protected
+        && unattributed
+            .iter()
+            .chain(&unattributed_unlisted)
+            .any(|(path, count)| {
+                *count > 0 && !path.starts_with('/') && absolute.literal_path(path).is_none()
+            })
+}
+
+fn direct_match(call: &ToolCall, files: &ProtectedFiles, facts: &FactsCache) -> bool {
+    let name = crate::wrapper_tools::wrapper_match_name(&call.provider, &call.name);
+    if super::transcript_write::EDITOR_TOOLS
+        .iter()
+        .any(|tool| name.eq_ignore_ascii_case(tool))
+        && super::path_candidates_from_tool_call(call)
+            .iter()
+            .any(|path| relative_state_path(path))
+    {
+        return true;
+    }
+    let input = heuristic_input(call);
+    let interpreter = matches!(input.as_ref(), Some((Dialect::InterpreterSource(_), _)));
+    if interpreter {
+        let mut paths = Vec::new();
+        super::collect_path_values(&call.arguments, &mut paths);
+        if paths.iter().any(|path| files.is_secret(path)) {
+            return true;
+        }
+        // Non-Python interpreter tools (`node`, `ruby`, `perl`, `php`, ...)
+        // use the language-aware matcher rather than the Python literal parser.
+        if let Some((Dialect::InterpreterSource(language), text)) = input.as_ref()
+            && !language.starts_with("python")
+        {
+            return super::protected_file::interpreter_source_matches(language, text, files, call);
+        }
+    }
+    if !interpreter && super::protected_file::matches_paths(call, files, facts, true) {
+        return true;
+    }
+    if let Some((Dialect::PosixShell, text)) = input.as_ref() {
+        let parsed = facts.get(Dialect::PosixShell, text);
+        if super::protected_file::inline_interpreters_and_windows_in_facts(
+            call, &parsed, files, facts,
+        ) {
+            return true;
+        }
+    }
+    if let Some((Dialect::PowerShell | Dialect::WindowsCmd, text)) = input.as_ref()
+        && super::protected_file::windows_shell_matches(text, files)
+    {
+        return true;
+    }
+    for found in super::interpreter_source::python_sources(call, facts) {
+        let super::interpreter_source::FoundSource::Source { text, .. } = found else {
+            continue;
+        };
+        if crate::python_hazards::literal_file_accesses(&text)
+            .iter()
+            .any(|access| {
+                if (access.writes || access.changes_tree) && relative_state_path(&access.path) {
+                    return true;
+                }
+                if access.changes_tree {
+                    files.is_protected_or_ancestor(&access.path)
+                } else if access.writes {
+                    files.is_protected(&access.path)
+                } else {
+                    files.is_secret(&access.path)
+                }
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Folder operands are checked even with an analysed child. If an option is
+/// unknown, the remaining words stay conservative until a folder is found.
+fn wrapper_folder_matches(
+    execution: &crate::command_facts::Execution,
+    files: &ProtectedFiles,
+    analysed_child: bool,
+) -> bool {
+    let program = execution.program.normalized.as_str();
+    let directory_options: &[&str] = match program {
+        "env" => &["-C", "--chdir"],
+        "sudo" => &["-D", "--chdir", "-R", "--chroot"],
+        "nsenter" => &["-w", "--wd", "--wdns", "-r", "--root"],
+        "unshare" => &["-w", "--wd", "-R", "--root"],
+        "chroot" => &[],
+        _ => return false,
+    };
+    let value_options: &[&str] = match program {
+        "env" => &["-u", "--unset", "-S", "--split-string"],
+        "sudo" => &[
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-p",
+            "--prompt",
+            "-h",
+            "--host",
+            "-C",
+            "--close-from",
+        ],
+        "nsenter" => &["-t", "--target"],
+        "chroot" => &["--userspec", "--groups"],
+        _ => &[],
+    };
+    let plain_flags: &[&str] = match program {
+        "env" => &[
+            "-i",
+            "--ignore-environment",
+            "-0",
+            "--null",
+            "-v",
+            "--debug",
+        ],
+        "sudo" => &["-n", "-E", "-H", "-b", "-i", "-s", "-k", "-K"],
+        "nsenter" | "unshare" => &[
+            "-m", "-u", "-i", "-n", "-p", "-U", "-C", "--mount", "--uts", "--ipc", "--net",
+            "--pid", "--user",
+        ],
+        "chroot" => &["--skip-chdir"],
+        _ => &[],
+    };
+    let args = &execution.argv;
+    let mut index = 0;
+    let mut unknown_option = None;
+    let mut previous_folder: Option<String> = None;
+    while let Some(word) = args.get(index) {
+        let directory = directory_options
+            .iter()
+            .find_map(|option| {
+                if word == option {
+                    return args.get(index + 1).map(|path| (path.as_str(), index + 2));
+                }
+                let rest = word.strip_prefix(option)?;
+                if option.starts_with("--") {
+                    rest.strip_prefix('=').map(|path| (path, index + 1))
+                } else {
+                    (!rest.is_empty()).then_some((rest, index + 1))
+                }
+            })
+            .or_else(|| {
+                (program == "chroot" && !word.starts_with('-'))
+                    .then_some((word.as_str(), index + 1))
+            });
+        if let Some((directory, tail)) = directory {
+            let previous = files.with_cwd(previous_folder.as_deref().map(Path::new));
+            if files.is_protected(directory)
+                || previous.is_protected(directory)
+                || relative_state_path(directory)
+            {
+                return true;
+            }
+            let base = previous
+                .literal_path(directory)
+                .or_else(|| files.literal_path(directory));
+            let possible = files.with_cwd(base.as_deref().map(Path::new));
+            let sensitive_base = base
+                .as_deref()
+                .is_none_or(|path| files.is_protected_or_ancestor(path));
+            if !analysed_child
+                && args[tail..]
+                    .iter()
+                    .any(|word| possible.is_protected(word) || sensitive_base && names_state(word))
+            {
+                return true;
+            }
+            previous_folder = base;
+            if program == "chroot" {
+                return false;
+            }
+            index = tail;
+            continue;
+        }
+        if value_options.contains(&word.as_str()) {
+            index += 2;
+        } else if value_options.iter().any(|option| {
+            word.strip_prefix(option).is_some_and(|rest| {
+                if option.starts_with("--") {
+                    rest.starts_with('=')
+                } else {
+                    !rest.is_empty()
+                }
+            })
+        }) || plain_flags.contains(&word.as_str())
+        {
+            index += 1;
+        } else if word.starts_with('-') {
+            unknown_option.get_or_insert(index);
+            index += 1;
+        } else if unknown_option.is_some() && !analysed_child {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    !analysed_child
+        && unknown_option.is_some_and(|start| args[start..].iter().any(|word| names_state(word)))
+}

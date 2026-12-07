@@ -60,7 +60,7 @@ pub(crate) struct LeakageObserver {
     route_model: String,
     started: std::time::Instant,
     incomplete_reported: bool,
-    /// The request's terminal identity, display only.
+    /// The request's terminal identity (user04 S7), display only.
     client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
 }
 
@@ -106,7 +106,7 @@ impl LeakageObserver {
         }
     }
 
-    /// The request's terminal identity: stamped on the leakage
+    /// The request's terminal identity (user04 S7): stamped on the leakage
     /// audit row. Display only.
     pub(crate) fn with_client_identity(
         mut self,

@@ -8,8 +8,9 @@
 // - ModelWarden "none"  -> exit 0 with EMPTY stdout (no opinion; Antigravity's
 //   normal permission flow applies; NEVER emits "allow" or "{}").
 // - ModelWarden "deny"  -> exit 0 with {"decision":"deny","reason":"..."}.
-// - ModelWarden "ask"   -> denied in Community Edition (fail-closed;
-//   Antigravity's "force_ask" can run unchecked under always-proceed / -p).
+// - ModelWarden "ask"   -> held for local operator approval via `mw-proxy approvals`
+//   inside /v1/hooks/tool-call; if an older proxy ever returns "ask", denied
+//   (Antigravity's "force_ask" can run unchecked under always-proceed / -p).
 //
 // Invariants (tests: plugins/agy_plugin/tests/):
 // 1. stdout is empty (no opinion) or exactly one {"decision":"deny","reason":...}
@@ -38,10 +39,13 @@ import {
   allowOfflineNote,
   boundedReason,
   canonicalizeToolCall,
+  correlationHeaders,
+  describeNetworkError,
   displayProxyAddress,
   endOfflineNote,
   explainDetails,
   fitContextToBody,
+  formatStructuredReason,
   hookBudgetFile,
   hostIdentity,
   isHarnessOnlyTool,
@@ -57,12 +61,47 @@ import {
   requestedHoldSeconds,
   resolveAttribution,
   resolveSettings,
-  takeLicenseWarning,
+  sanitizeLabel,
   unreachableKind,
-  validCallId,
   validHookBudget,
+  validSessionId,
+  withSoftRestartRetry,
   writeJson,
 } from "./common.mjs";
+
+const BELT_GRACE_MS = 5_000;
+const FAIL_OPEN_VALUES = new Set(["1", "true", "yes", "on"]);
+let emitted = false;
+let belt;
+
+function emitJson(value) {
+  if (emitted) return;
+  emitted = true;
+  writeJson(value);
+}
+
+function safeResolveSettings(env = process.env) {
+  try {
+    return resolveSettings(env);
+  } catch {
+    let failOpen = false;
+    try {
+      failOpen = FAIL_OPEN_VALUES.has(String(env?.MODELWARDEN_FAIL_OPEN ?? "").trim().toLowerCase());
+    } catch {
+      failOpen = false;
+    }
+    return { failOpen, notes: [] };
+  }
+}
+
+function armBelt(delayMs) {
+  if (belt !== undefined) clearTimeout(belt);
+  belt = setTimeout(() => {
+    fail(safeResolveSettings(process.env), "no verdict in time");
+    process.exit(0);
+  }, Math.max(1, Math.floor(delayMs)));
+  belt.unref();
+}
 
 function denyDecision(reason) {
   return {
@@ -72,15 +111,13 @@ function denyDecision(reason) {
 }
 
 function logUserMessages(verdict) {
-  const warning = takeLicenseWarning(verdict?.license_warning);
-  if (warning !== undefined) log(warning);
   if (typeof verdict?.notice === "string" && verdict.notice.trim() !== "") {
     log(boundedReason(verdict.notice));
   }
 }
 
 function fail(settings, why, offline) {
-  if (settings.failOpen) {
+  if (settings?.failOpen) {
     log(`could not check this tool call (${why}); MODELWARDEN_FAIL_OPEN is set, so it is not blocked`);
     return;
   }
@@ -92,7 +129,7 @@ function fail(settings, why, offline) {
     );
     return;
   }
-  writeJson(
+  emitJson(
     denyDecision(
       `ModelWarden could not check this tool call (${why}), so it is blocked (fail-closed).`,
     ),
@@ -105,47 +142,52 @@ function optionalString(value) {
 
 class KeyError extends Error {}
 
-async function send(settings, target, payload, refresh, deadline) {
-  if (reportOffline(HOOK_CLIENT, payload.session_id)) return { skipped: true };
+async function send(settings, target, payload, refresh, deadline, headers, ownSessionId) {
+  if (reportOffline(HOOK_CLIENT, ownSessionId)) return { skipped: true };
   let apiKey;
   try {
     apiKey = await obtainClientKey(settings, { refresh, target });
   } catch (error) {
     throw new KeyError(error.message);
   }
-  if (reportOffline(HOOK_CLIENT, payload.session_id)) return { skipped: true };
+  if (reportOffline(HOOK_CLIENT, ownSessionId)) return { skipped: true };
   const timeoutMs = deadline - Date.now();
   if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
   payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
-  return request("POST", target, { body: payload, apiKey, timeoutMs });
+  return request("POST", target, { body: payload, apiKey, timeoutMs, headers });
 }
 
 let received;
 
 async function main() {
   const started = Date.now();
+  armBelt(preToolUseWaitMs(undefined, undefined) + BELT_GRACE_MS);
   let input;
   try {
     input = JSON.parse(readFileSync(0, "utf8"));
   } catch {
-    fail(resolveSettings(process.env), "the hook input was not valid JSON");
+    fail(safeResolveSettings(process.env), "the hook input was not valid JSON");
     return;
   }
   const toolCall = input && typeof input === "object" ? input.toolCall : undefined;
   const rawToolName = typeof toolCall?.name === "string" ? toolCall.name : "";
+  const ownSessionId = validSessionId(input?.conversationId);
   const attribution = resolveAttribution(input?.conversationId, process.env);
-  if (!rawToolName || !attribution) {
-    fail(resolveSettings(process.env), "the hook input had no tool name or conversation ID");
+  if (!rawToolName || !attribution || !ownSessionId) {
+    fail(safeResolveSettings(process.env), "the hook input had no tool name or conversation ID");
     return;
   }
   const { sessionId, agentId } = attribution;
 
-  if (reportOffline(HOOK_CLIENT, sessionId)) return;
+  // Only this conversation's own Offline grant counts: an env-sourced
+  // MODELWARDEN_PARENT_SESSION is never trusted to bypass checks locally.
+  if (reportOffline(HOOK_CLIENT, ownSessionId)) return;
   if (isHarnessOnlyTool(rawToolName)) return;
 
   const settings = resolveSettings(process.env);
   const kept = readHookBudget(sessionId);
   const deadline = started + preToolUseWaitMs(settings, kept);
+  armBelt(deadline - Date.now() + BELT_GRACE_MS);
   let target;
   try {
     target = prepareRequest(settings, "/v1/hooks/tool-call");
@@ -160,7 +202,7 @@ async function main() {
     client: HOOK_CLIENT,
     plugin_version: PLUGIN_VERSION,
     session_id: sessionId,
-    tool_use_id: validCallId(toolCall?.id),
+    tool_use_id: sanitizeLabel(toolCall?.id, 256),
     tool_name: canonical.name,
     tool_input: canonical.input ?? null,
     cwd: optionalString(input.cwd),
@@ -179,7 +221,8 @@ async function main() {
       payload.context = {
         messages,
         records: CONTEXT_RECORDS_MARK,
-        latest_requests: CONTEXT_LATEST_REQUESTS_MARK,
+        // Never mark a subagent's context as carrying the human user's latest request.
+        ...(agentId === undefined ? { latest_requests: CONTEXT_LATEST_REQUESTS_MARK } : {}),
       };
       const fitted = fitContextToBody(payload);
       if (fitted.context === undefined) delete payload.context;
@@ -187,40 +230,48 @@ async function main() {
     }
   }
 
+  const extraHeaders = correlationHeaders(process.env);
   let response;
   let retried = false;
   try {
-    response = await send(settings, target, payload, false, deadline);
+    response = await withSoftRestartRetry(
+      () => send(settings, target, payload, false, deadline, extraHeaders, ownSessionId),
+      {
+        deadline,
+        env: process.env,
+        shouldContinue: () => !reportOffline(HOOK_CLIENT, ownSessionId),
+      },
+    );
     if (response.skipped) return;
-    if (reportOffline(HOOK_CLIENT, sessionId)) return;
+    if (reportOffline(HOOK_CLIENT, ownSessionId)) return;
     if (response.status === 401 && settings.keySource.kind === "helper") {
       log("the proxy rejected the helper's client key; running MODELWARDEN_CLIENT_KEY_HELPER again");
       retried = true;
-      response = await send(settings, target, payload, true, deadline);
+      response = await send(settings, target, payload, true, deadline, extraHeaders, ownSessionId);
       if (response.skipped) return;
     }
   } catch (error) {
-    if (reportOffline(HOOK_CLIENT, sessionId)) return;
+    if (reportOffline(HOOK_CLIENT, ownSessionId)) return;
     if (error instanceof KeyError) {
       fail(settings, error.message);
     } else if (retried) {
       fail(
         settings,
-        `ModelWarden at ${displayProxyAddress(settings)} did not answer the retry with a new client key: ${error.message}`,
+        `ModelWarden at ${displayProxyAddress(settings)} did not answer the retry with a new client key: ${describeNetworkError(error)}`,
       );
     } else {
       const kind = unreachableKind(error);
       fail(
         settings,
-        `ModelWarden at ${displayProxyAddress(settings)} is unreachable: ${error.message}`,
-        kind === undefined ? undefined : { sessionId, kind },
+        `ModelWarden at ${displayProxyAddress(settings)} is unreachable: ${describeNetworkError(error)}`,
+        kind === undefined ? undefined : { sessionId: ownSessionId, kind },
       );
     }
     return;
   }
 
   try {
-    await endOfflineNote(HOOK_CLIENT, sessionId, settings);
+    await endOfflineNote(HOOK_CLIENT, ownSessionId, settings);
   } catch {
     // Never block the call on the best-effort report.
   }
@@ -244,11 +295,9 @@ async function main() {
   }
 
   received = { sessionId, budget: verdict?.hook_budget_ms, kept };
-  const reason =
-    typeof verdict?.reason === "string" && verdict.reason.trim() !== ""
-      ? verdict.reason
-      : "ModelWarden safety policy";
   const { summary, link } = explainDetails(verdict?.details, settings.baseUrl);
+  const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
+  const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";
   logUserMessages(verdict);
 
@@ -257,15 +306,16 @@ async function main() {
       // Empty stdout + exit 0: no opinion (Antigravity's own policy applies).
       return;
     case "deny":
-      writeJson(denyDecision(`Blocked by ModelWarden: ${reason}${linkSuffix}`));
+      emitJson(denyDecision(`Blocked by ModelWarden: ${denyText}${linkSuffix}`));
       return;
     case "ask":
-      // Antigravity hooks fail closed on "ask" decisions in Community Edition
-      // (no web UI). Never emit force_ask/allow here, because force_ask can
-      // run unchecked under always-proceed or -p mode.
-      writeJson(
+      // Antigravity hooks wait for local approval (`mw-proxy approvals`) inside
+      // /v1/hooks/tool-call and fail closed if an older proxy returns "ask".
+      // Never emit force_ask/allow here, because force_ask can run unchecked
+      // under always-proceed or -p mode.
+      emitJson(
         denyDecision(
-          `ModelWarden requires confirmation: ${summary ?? reason}${linkSuffix}. Blocked because Antigravity hooks fail closed on Ask decisions in ModelWarden Community Edition.`,
+          `ModelWarden requires confirmation: ${askText}${linkSuffix}. Blocked because Antigravity hooks confirm through the ModelWarden approvals CLI (mw-proxy approvals) and fail closed on Ask responses.`,
         ),
       );
       return;
@@ -276,12 +326,14 @@ async function main() {
 
 main().then(
   () => {
+    if (belt !== undefined) clearTimeout(belt);
     if (received === undefined) return;
     const budget = validHookBudget(received.budget);
     const file = hookBudgetFile(received.sessionId);
     if (budget !== undefined && budget !== received.kept && file) keepHookBudgetLater(file, budget);
   },
   (error) => {
-    fail(resolveSettings(process.env), `unexpected error: ${error?.message ?? error}`);
+    if (belt !== undefined) clearTimeout(belt);
+    fail(safeResolveSettings(process.env), `unexpected error: ${error?.message ?? error}`);
   },
 );

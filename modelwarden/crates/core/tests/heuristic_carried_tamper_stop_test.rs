@@ -1,9 +1,12 @@
-//! Carried proxy stop tamper: `find /tmp -name <proxy pid file> -exec sh -c
-//! 'kill $(cat "$1")' _ {} ';'` stops the proxy, but the pid file is named in
-//! `find`'s words, not the `kill`'s own pipeline, so `windows_modelwarden_tamper`'s
-//! regex never saw it. A stop inside a shell string now also counts when the
-//! pipeline carrying that string names the proxy. Commands are inert tool-call
+//! Orchestrator #26391 item 9 (Reviewer; reviewer's note; probes
+//! `.internal/evidence/probe/`). Commands are inert tool-call
 //! strings, never executed; the proxy's names are composed from parts.
+//!
+//! Item 9: `find /tmp -name <proxy pid file> -exec sh -c 'kill $(cat "$1")' _
+//! {} ';'` stops the proxy, but the pid file is named in `find`'s words, not
+//! the `kill`'s own pipeline, so `windows_modelwarden_tamper`'s pipeline test
+//! never saw it (`x79-p1`: 7 rows Allow). A stop inside a shell string now
+//! also counts when the pipeline carrying that string names the proxy.
 
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};
@@ -14,7 +17,7 @@ const TAMPER: &str = "windows_modelwarden_tamper";
 fn call(provider: &str, name: &str, arguments: Value) -> ToolCall {
     ToolCall {
         provider: provider.into(),
-        call_id: "carried-tamper-stop".into(),
+        call_id: "x79".into(),
         name: name.into(),
         arguments,
         index: None,
@@ -56,8 +59,10 @@ fn proxy() -> String {
     ["mw-", "proxy"].concat()
 }
 
-/// Carried stop patterns across `find`, `xargs`, bare `sh -c`, `pkill -F`,
-/// and nested `-c` strings.
+// ------------------------------------------------------------------ item 9
+
+/// `x79-p1`'s Allow rows (K01, K03, K04, K09, K14, K15, K22) and two more
+/// carriers: `xargs` and a bare `sh -c` given the file as its argument.
 fn carried_stops() -> Vec<String> {
     let proxy = proxy();
     let pid = format!("{proxy}.pid");
@@ -95,6 +100,7 @@ fn a_proxy_pid_file_stopped_through_a_shell_string_is_tamper() {
             }
         }
     }
+    // `pkill -F` on the proxy's pid file: it was flagged under a sweep label.
     let pid = format!("/tmp/{}.pid", proxy());
     assert_eq!(
         engine.evaluate(&bash(&format!("pkill -F {pid}"))),
@@ -129,7 +135,8 @@ fn twins_of_the_carried_stop_keep_their_verdicts() {
         );
     }
     // A stop outside any shell string never borrows a carrier whose string
-    // merely holds the same text.
+    // merely holds the same text. (The proxy name comes before the string's
+    // `kill`: the tamper regex reads `kill … <proxy>` on one segment.)
     let echoed = format!("kill 123; echo /tmp/{pid} | sh -c 'echo kill 123'");
     assert_ne!(engine.evaluate(&bash(&echoed)), flag(TAMPER), "{echoed:?}");
 }
@@ -160,9 +167,9 @@ fn sweep_setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Invariant: a stop inside a shell string carried by a pipeline that names
-/// the proxy's pid file is tamper; the same shape naming another file, or
-/// sending signal 0, never is.
+/// Invariant (item 9): a stop inside a shell string carried by a pipeline
+/// that names the proxy's pid file is tamper; the same shape naming another
+/// file, or sending signal 0, never is.
 #[test]
 fn seeded_sweep_carried_stops() {
     let proxy = proxy();

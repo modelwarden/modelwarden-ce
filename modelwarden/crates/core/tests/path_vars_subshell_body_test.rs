@@ -1,9 +1,12 @@
-//! F5 resolves `$NAME/…` through the path variables the outermost list
-//! assigned (`RD=/abs`). Inside a body that runs in a subshell (`( … )`,
-//! `$( … )`, backticks, `<( … )`, `>( … )`, or a substitution in an unquoted
-//! here-document's body), the body's own assignments must cause it to forget
-//! what it may set while it runs, while still lending the parent nothing after
-//! it. Commands are inert strings, never executed.
+//! Reviewer (Orchestrator #26775): F5 resolves `$NAME/…` through the path
+//! variables the outermost list assigned (`RD=/abs`). Inside a body that runs
+//! in a subshell (`( … )`, `$( … )`, backticks, `<( … )`, `>( … )`, a
+//! substitution in an unquoted here-document's body) the
+//! body's own assignments went unseen, so after `RD=-f` or `IFS=d` there the
+//! word still resolved to the parent's value: a value the variable no longer
+//! holds. A brace body already forgot what it may set; a subshell body now
+//! does the same while it runs, and still lends the parent nothing after it.
+//! Commands are inert strings, never executed.
 
 use mw_core::command_facts::{Dialect, analyze};
 
@@ -32,6 +35,7 @@ const WRAPPERS: &[&str] = &[
     "{ ( {B} ); }",
     "( ( {B} ) )",
     "echo $(echo $({B}))",
+    // Reviewer (#26827): a substitution in an unquoted here-document's body.
     "tee /dev/null <<EOF\n$({B})\nEOF",
     "tee /dev/null <<EOF\nx `{B}` y\nEOF",
 ];
@@ -48,7 +52,7 @@ const SETTERS: &[&str] = &[
     "unset RD",
     "eval RD=-f",
     ". /var/tmp/x/env.sh",
-    // A loop forgets only its own name.
+    // A loop forgets only its own name (the brace rule's names-only arm).
     "for RD in -f; do true; done",
 ];
 
@@ -69,6 +73,7 @@ fn a_subshell_body_forgets_what_it_may_set() {
             assert_ne!(cat_operand(&command).as_deref(), Some(OUTER), "{command:?}");
         }
     }
+    // reviewer's three forms.
     for command in [
         "RD=/var/tmp/x/rd; ( RD=-f; cat $RD edit.sed )",
         "RD=/var/tmp/x/rd; echo $(RD=-f; cat $RD edit.sed)",
@@ -144,7 +149,7 @@ fn seeded_sweep_subshell_bodies_never_keep_a_value_they_may_have_changed() {
         let command = command(rng.pick(WRAPPERS), &body);
         let resolved = cat_operand(&command);
         // `IFS` never splits a quoted use: there the parent's value is still
-        // the word's, and forgetting it is only the body rule's caution.
+        // the word's, and forgetting it is only the brace rule's caution.
         if setter == Some("IFS=d") && used.starts_with('"') {
             continue;
         }

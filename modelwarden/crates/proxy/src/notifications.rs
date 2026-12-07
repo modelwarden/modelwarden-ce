@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mw_core::config::NotificationChannelConfig;
+use mw_core::egress_policy::EgressPolicy;
 use mw_core::notifications::{NotificationDispatcher, NotificationError, NotificationSender};
 use mw_core::observability::{AlertChannel, AlertEvent, AlertMetricType};
-use serde_json::json;
-
+use mw_core::redaction::redact_egress_text;
 /// Safe, credential-free classification from the notification runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationTestSendError {
@@ -29,6 +29,7 @@ impl NotificationTestSendError {
         }
     }
 }
+use serde_json::json;
 
 fn http_notification_error(error: reqwest::Error) -> NotificationError {
     if error.is_builder() {
@@ -49,23 +50,45 @@ fn require_prepared(config: &NotificationChannelConfig) -> Result<(), Notificati
     Ok(())
 }
 
-type HttpClient = Result<reqwest::Client, reqwest::Error>;
-
-fn http_client(timeout_ms: u64) -> HttpClient {
-    reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        // Destination URLs, arbitrary headers and bodies can all carry secrets.
-        // A redirect is a delivery failure, never authority to forward them.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+fn redact_alert_event(event: &AlertEvent, redact_keys: &[String]) -> AlertEvent {
+    let mut sanitized = event.clone();
+    sanitized.rule_name = redact_egress_text(&event.rule_name, redact_keys);
+    sanitized.message = redact_egress_text(&event.message, redact_keys);
+    sanitized.subject = event
+        .subject
+        .as_deref()
+        .map(|s| redact_egress_text(s, redact_keys));
+    sanitized
 }
 
-fn http_request(
+type HttpClient = Result<reqwest::Client, reqwest::Error>;
+
+fn http_client(timeout_ms: u64, policy: &EgressPolicy) -> HttpClient {
+    let timeout = Duration::from_millis(timeout_ms.max(100));
+    let connect_timeout = Duration::from_millis(timeout_ms.clamp(100, 10_000));
+    policy.build_http_client(Some(timeout), Some(connect_timeout))
+}
+
+async fn send_http_json(
     client: &HttpClient,
     config: &NotificationChannelConfig,
+    policy: &EgressPolicy,
     endpoint: &str,
-) -> Result<reqwest::RequestBuilder, NotificationError> {
+    payload: &serde_json::Value,
+    channel_label: &str,
+) -> Result<(), NotificationError> {
     require_prepared(config)?;
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|_| NotificationError::Config("invalid notification endpoint URL".into()))?;
+    let addrs = policy
+        .resolve_http_url(&url, true)
+        .await
+        .map_err(|err| match err {
+            mw_core::egress_policy::EgressPolicyError::DnsResolutionFailed(_) => {
+                NotificationError::Http("notification destination lookup failed".into())
+            }
+            _ => NotificationError::Config("notification endpoint blocked by egress policy".into()),
+        })?;
     let client = client
         .as_ref()
         .map_err(|_| NotificationError::Config("notification HTTP client is unavailable".into()))?;
@@ -81,22 +104,86 @@ fn http_request(
             ));
         }
     }
-    Ok(client.post(endpoint).headers(headers))
+    let host = url.host_str().unwrap_or_default().to_string();
+    let response = policy
+        .scope_pinned_dns(
+            &host,
+            addrs,
+            client.post(url).headers(headers).json(payload).send(),
+        )
+        .await
+        .map_err(http_notification_error)?;
+    if !response.status().is_success() {
+        return Err(NotificationError::Http(format!(
+            "{channel_label} returned {}",
+            response.status()
+        )));
+    }
+    Ok(())
 }
 
-fn validate_smtp_relay(host: &str) -> Result<(), NotificationError> {
+fn validate_smtp_relay(
+    host: &str,
+    tls_mode: mw_core::config::SmtpTlsMode,
+) -> Result<(), NotificationError> {
+    let cleaned = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        cleaned.as_str(),
+        "metadata"
+            | "metadata.goog"
+            | "metadata.google.internal"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) {
+        return Err(NotificationError::Config(
+            "SMTP relay targets metadata host".into(),
+        ));
+    }
     tokio_rustls::rustls::pki_types::ServerName::try_from(host)
-        .map(|_| ())
-        .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))
+        .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))?;
+    let zone = match tls_mode {
+        mw_core::config::SmtpTlsMode::LoopbackPlain => mw_core::egress::TrustZone::LocalLoopback,
+        mw_core::config::SmtpTlsMode::Starttls | mw_core::config::SmtpTlsMode::Tls => {
+            mw_core::egress::TrustZone::OperatorEndpoint
+        }
+    };
+    mw_core::egress::validate_domain_for_zone(host, zone)
+        .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))?;
+    Ok(())
+}
+
+fn resolve_smtp_tls_mode(
+    config: &NotificationChannelConfig,
+    port: u16,
+) -> mw_core::config::SmtpTlsMode {
+    config.smtp_tls_mode.unwrap_or(if port == 465 {
+        mw_core::config::SmtpTlsMode::Tls
+    } else {
+        mw_core::config::SmtpTlsMode::Starttls
+    })
 }
 
 pub struct EmailSender {
     config: NotificationChannelConfig,
+    egress_policy: EgressPolicy,
+    redact_keys: Vec<String>,
 }
 
 impl EmailSender {
     pub fn new(config: NotificationChannelConfig) -> Self {
-        Self { config }
+        Self::with_policy(config, EgressPolicy::strict_public(), Vec::new())
+    }
+
+    pub fn with_policy(
+        config: NotificationChannelConfig,
+        egress_policy: EgressPolicy,
+        redact_keys: Vec<String>,
+    ) -> Self {
+        Self {
+            config,
+            egress_policy,
+            redact_keys,
+        }
     }
 }
 
@@ -113,11 +200,21 @@ impl NotificationSender for EmailSender {
     async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
         require_prepared(&self.config)?;
         use lettre::transport::smtp::SmtpTransport;
+        use lettre::transport::smtp::client::{Tls, TlsParameters};
         use lettre::{Message, Transport, transport::smtp::authentication::Credentials};
 
+        let event = redact_alert_event(event, &self.redact_keys);
         let host = self.config.endpoint.trim();
-        validate_smtp_relay(host)?;
-        let port = self.config.smtp_port.unwrap_or(587);
+        let port = self
+            .config
+            .smtp_port
+            .unwrap_or(match self.config.smtp_tls_mode {
+                Some(mw_core::config::SmtpTlsMode::Tls) => 465,
+                Some(mw_core::config::SmtpTlsMode::LoopbackPlain) => 25,
+                _ => 587,
+            });
+        let tls_mode = resolve_smtp_tls_mode(&self.config, port);
+        validate_smtp_relay(host, tls_mode)?;
         let username = self.config.smtp_username.as_deref().unwrap_or("");
         let password = self.config.smtp_password.as_deref().unwrap_or("");
         let from = self
@@ -136,7 +233,7 @@ impl NotificationSender for EmailSender {
             ));
         }
 
-        let subject = email_subject(event);
+        let subject = email_subject(&event);
         let body = format!(
             "Alert: {}\nStatus: {:?}\nRule: {}\n{}Metric: {:?}\nValue: {:.2}\nThreshold: {:.2}\nTime: {}\n\nMessage: {}",
             event.rule_name,
@@ -168,21 +265,77 @@ impl NotificationSender for EmailSender {
             .body(body)
             .map_err(|_| NotificationError::Serialize("failed to build SMTP message".into()))?;
 
+        // Enforce SSRF & DNS-rebinding policy before connecting to SMTP relay,
+        // pinning validated IP addresses while preserving pure-rustls host SNI
+        // and certificate hostname verification.
+        let validated_addrs = self
+            .egress_policy
+            .resolve_socket_addrs(host, port)
+            .await
+            .map_err(|_| NotificationError::Config("SMTP relay blocked or unresolvable".into()))?;
+        if tls_mode == mw_core::config::SmtpTlsMode::LoopbackPlain
+            && validated_addrs
+                .iter()
+                .any(|addr| !mw_core::egress::is_loopback_ip(addr.ip()))
+        {
+            return Err(NotificationError::Config(
+                "plaintext SMTP is allowed only for loopback relays".into(),
+            ));
+        }
+        let tls = match tls_mode {
+            mw_core::config::SmtpTlsMode::Starttls => {
+                let params = TlsParameters::builder(host.to_string())
+                    .build_rustls()
+                    .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))?;
+                Tls::Required(params)
+            }
+            mw_core::config::SmtpTlsMode::Tls => {
+                let params = TlsParameters::builder(host.to_string())
+                    .build_rustls()
+                    .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))?;
+                Tls::Wrapper(params)
+            }
+            mw_core::config::SmtpTlsMode::LoopbackPlain => Tls::None,
+        };
+        let has_creds = !username.is_empty() || !password.is_empty();
         let creds = Credentials::new(username.to_string(), password.to_string());
-        let mailer = SmtpTransport::starttls_relay(host)
-            .map_err(|_| NotificationError::Config("invalid SMTP relay".into()))?
-            .port(port)
-            .credentials(creds)
-            .timeout(Some(Duration::from_millis(self.config.timeout_ms)))
-            .build();
+        let timeout = Duration::from_millis(self.config.timeout_ms);
 
         tokio::task::spawn_blocking(move || {
-            mailer.send(&email).map(|_| ()).map_err(|error| {
-                if error.is_timeout() {
-                    NotificationError::Timeout("SMTP delivery timed out".into())
-                } else {
-                    NotificationError::Smtp("SMTP transport failed".into())
+            let mut last_error = None;
+            for addr in validated_addrs {
+                let mut builder = SmtpTransport::builder_dangerous(addr.ip().to_string())
+                    .port(addr.port())
+                    .tls(tls.clone())
+                    .timeout(Some(timeout));
+                if has_creds {
+                    builder = builder.credentials(creds.clone());
                 }
+                let mailer = builder.build();
+                match mailer.send(&email) {
+                    Ok(_) => return Ok(()),
+                    Err(error) => {
+                        let connect_failover_eligible = !error.is_tls()
+                            && !error.is_response()
+                            && !error.is_client()
+                            && !error.is_permanent()
+                            && !error.is_timeout();
+                        if !connect_failover_eligible {
+                            return Err(if error.is_timeout() {
+                                NotificationError::Timeout("SMTP delivery timed out".into())
+                            } else {
+                                NotificationError::Smtp("SMTP transport failed".into())
+                            });
+                        }
+                        last_error = Some(error);
+                    }
+                }
+            }
+            Err(match last_error {
+                Some(error) if error.is_timeout() => {
+                    NotificationError::Timeout("SMTP delivery timed out".into())
+                }
+                _ => NotificationError::Smtp("SMTP transport failed".into()),
             })
         })
         .await
@@ -192,13 +345,28 @@ impl NotificationSender for EmailSender {
 
 pub struct WebhookSender {
     config: NotificationChannelConfig,
+    egress_policy: EgressPolicy,
+    redact_keys: Vec<String>,
     client: HttpClient,
 }
 
 impl WebhookSender {
     pub fn new(config: NotificationChannelConfig) -> Self {
-        let client = http_client(config.timeout_ms);
-        Self { config, client }
+        Self::with_policy(config, EgressPolicy::strict_public(), Vec::new())
+    }
+
+    pub fn with_policy(
+        config: NotificationChannelConfig,
+        egress_policy: EgressPolicy,
+        redact_keys: Vec<String>,
+    ) -> Self {
+        let client = http_client(config.timeout_ms, &egress_policy);
+        Self {
+            config,
+            egress_policy,
+            redact_keys,
+            client,
+        }
     }
 }
 
@@ -214,6 +382,7 @@ impl NotificationSender for WebhookSender {
 
     async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
         require_prepared(&self.config)?;
+        let event = redact_alert_event(event, &self.redact_keys);
         let payload = json!({
             "rule_id": event.rule_id,
             "rule_name": event.rule_name,
@@ -226,22 +395,243 @@ impl NotificationSender for WebhookSender {
             "subject": event.subject,
         });
 
-        let request =
-            http_request(&self.client, &self.config, self.config.endpoint.trim())?.json(&payload);
-
-        let response = request.send().await.map_err(http_notification_error)?;
-
-        if !response.status().is_success() {
-            return Err(NotificationError::Http(format!(
-                "webhook returned {}",
-                response.status()
-            )));
-        }
-
-        Ok(())
+        send_http_json(
+            &self.client,
+            &self.config,
+            &self.egress_policy,
+            self.config.endpoint.trim(),
+            &payload,
+            "webhook",
+        )
+        .await
     }
 }
 
+pub struct SlackSender {
+    config: NotificationChannelConfig,
+    egress_policy: EgressPolicy,
+    redact_keys: Vec<String>,
+    client: HttpClient,
+}
+
+impl SlackSender {
+    pub fn new(config: NotificationChannelConfig) -> Self {
+        Self::with_policy(config, EgressPolicy::strict_public(), Vec::new())
+    }
+
+    pub fn with_policy(
+        config: NotificationChannelConfig,
+        egress_policy: EgressPolicy,
+        redact_keys: Vec<String>,
+    ) -> Self {
+        let client = http_client(config.timeout_ms, &egress_policy);
+        Self {
+            config,
+            egress_policy,
+            redact_keys,
+            client,
+        }
+    }
+}
+
+#[async_trait]
+impl NotificationSender for SlackSender {
+    fn channel_kind(&self) -> AlertChannel {
+        AlertChannel::Slack
+    }
+
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
+        require_prepared(&self.config)?;
+        let event = redact_alert_event(event, &self.redact_keys);
+        let severity = match event.status {
+            mw_core::observability::AlertStatus::Firing => "danger",
+            mw_core::observability::AlertStatus::Resolved => "good",
+        };
+        let payload = json!({
+            "attachments": [{
+                "color": severity,
+                "title": format!("ModelWarden Alert: {}", event.rule_name),
+                "text": event.message,
+                "fields": [
+                    {"title": "Metric", "value": format!("{:?}", event.metric_type), "short": true},
+                    {"title": "Value", "value": format!("{:.2}", event.metric_value), "short": true},
+                    {"title": "Threshold", "value": format!("{:.2}", event.threshold), "short": true},
+                    {"title": "Status", "value": format!("{:?}", event.status), "short": true},
+                ],
+                "ts": event.triggered_at,
+            }]
+        });
+        Self::post(&self.client, &self.config, &self.egress_policy, payload).await
+    }
+}
+
+impl SlackSender {
+    async fn post(
+        client: &HttpClient,
+        config: &NotificationChannelConfig,
+        policy: &EgressPolicy,
+        payload: serde_json::Value,
+    ) -> Result<(), NotificationError> {
+        send_http_json(
+            client,
+            config,
+            policy,
+            config.endpoint.trim(),
+            &payload,
+            "Slack",
+        )
+        .await
+    }
+}
+
+pub struct DiscordSender {
+    config: NotificationChannelConfig,
+    egress_policy: EgressPolicy,
+    redact_keys: Vec<String>,
+    client: HttpClient,
+}
+
+impl DiscordSender {
+    pub fn new(config: NotificationChannelConfig) -> Self {
+        Self::with_policy(config, EgressPolicy::strict_public(), Vec::new())
+    }
+
+    pub fn with_policy(
+        config: NotificationChannelConfig,
+        egress_policy: EgressPolicy,
+        redact_keys: Vec<String>,
+    ) -> Self {
+        let client = http_client(config.timeout_ms, &egress_policy);
+        Self {
+            config,
+            egress_policy,
+            redact_keys,
+            client,
+        }
+    }
+}
+
+#[async_trait]
+impl NotificationSender for DiscordSender {
+    fn channel_kind(&self) -> AlertChannel {
+        AlertChannel::Discord
+    }
+
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
+        require_prepared(&self.config)?;
+        let event = redact_alert_event(event, &self.redact_keys);
+        let color = match event.status {
+            mw_core::observability::AlertStatus::Firing => 0xFF0000,
+            mw_core::observability::AlertStatus::Resolved => 0x00FF00,
+        };
+        let payload = json!({
+            "embeds": [{
+                "title": format!("ModelWarden Alert: {}", event.rule_name),
+                "description": event.message,
+                "color": color,
+                "fields": [
+                    {"name": "Metric", "value": format!("{:?}", event.metric_type), "inline": true},
+                    {"name": "Value", "value": format!("{:.2}", event.metric_value), "inline": true},
+                    {"name": "Threshold", "value": format!("{:.2}", event.threshold), "inline": true},
+                    {"name": "Status", "value": format!("{:?}", event.status), "inline": true},
+                ],
+                "timestamp": chrono::DateTime::from_timestamp(event.triggered_at, 0)
+                    .map(|timestamp| timestamp.to_rfc3339()),
+            }]
+        });
+        send_http_json(
+            &self.client,
+            &self.config,
+            &self.egress_policy,
+            self.config.endpoint.trim(),
+            &payload,
+            "Discord",
+        )
+        .await
+    }
+}
+
+pub struct PagerDutySender {
+    config: NotificationChannelConfig,
+    egress_policy: EgressPolicy,
+    redact_keys: Vec<String>,
+    client: HttpClient,
+}
+
+impl PagerDutySender {
+    pub fn new(config: NotificationChannelConfig) -> Self {
+        Self::with_policy(config, EgressPolicy::strict_public(), Vec::new())
+    }
+
+    pub fn with_policy(
+        config: NotificationChannelConfig,
+        egress_policy: EgressPolicy,
+        redact_keys: Vec<String>,
+    ) -> Self {
+        let client = http_client(config.timeout_ms, &egress_policy);
+        Self {
+            config,
+            egress_policy,
+            redact_keys,
+            client,
+        }
+    }
+
+    fn severity(metric_type: &AlertMetricType) -> &'static str {
+        match metric_type {
+            AlertMetricType::KillSwitchActivated | AlertMetricType::CircuitBreakerTripped => {
+                "critical"
+            }
+            AlertMetricType::BlockRate
+            | AlertMetricType::ErrorRate
+            | AlertMetricType::JudgeUnavailable
+            | AlertMetricType::ProviderUnhealthy
+            | AlertMetricType::JudgeProviderUnavailable
+            | AlertMetricType::UptimeEndpointDown => "error",
+            AlertMetricType::AskRate
+            | AlertMetricType::AnomalyBlockRate
+            | AlertMetricType::AnomalyErrorRate
+            | AlertMetricType::AnomalyLatency
+            | AlertMetricType::AnomalyScore
+            | AlertMetricType::LicenseExpiryApproaching
+            | AlertMetricType::CronJobAlert
+            | AlertMetricType::UptimePercentageLow => "warning",
+            _ => "info",
+        }
+    }
+}
+
+/// One PagerDuty incident per rule, and per cron job or uptime endpoint for a
+/// subject alert, so one subject's Resolved never closes another's incident.
+/// PagerDuty caps the key at 255 characters; a longer subject (endpoint names
+/// are the user's) is replaced by its SHA-256 prefix.
+fn pagerduty_dedup_key(event: &AlertEvent) -> String {
+    let Some(subject) = &event.subject else {
+        return format!("modelwarden:{}", event.rule_id);
+    };
+    let key = format!("modelwarden:{}:{subject}", event.rule_id);
+    if key.len() <= 255 {
+        return key;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(subject.as_bytes());
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("modelwarden:{}:{hex}", event.rule_id)
+}
+
+/// "[ModelWarden Alert] <rule>", or "[ModelWarden Resolved] <rule>" once an
+/// alert has cleared, with the cron job or uptime endpoint when there is one.
 fn email_subject(event: &AlertEvent) -> String {
     let kind = match event.status {
         mw_core::observability::AlertStatus::Firing => "Alert",
@@ -263,14 +653,101 @@ fn email_subject(event: &AlertEvent) -> String {
         .collect()
 }
 
-fn sender_for_channel(channel: &NotificationChannelConfig) -> Option<Box<dyn NotificationSender>> {
+#[async_trait]
+impl NotificationSender for PagerDutySender {
+    fn channel_kind(&self) -> AlertChannel {
+        AlertChannel::PagerDuty
+    }
+
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
+        require_prepared(&self.config)?;
+        let event = redact_alert_event(event, &self.redact_keys);
+        let routing_key = self.config.routing_key.as_deref().ok_or_else(|| {
+            NotificationError::Config("routing_key required for PagerDuty".into())
+        })?;
+        let payload = json!({
+            "routing_key": routing_key,
+            "event_action": match event.status {
+                mw_core::observability::AlertStatus::Firing => "trigger",
+                mw_core::observability::AlertStatus::Resolved => "resolve",
+            },
+            "dedup_key": pagerduty_dedup_key(&event),
+            "payload": {
+                "summary": format!("ModelWarden Alert: {}", event.rule_name),
+                "source": "modelwarden-proxy",
+                "severity": Self::severity(&event.metric_type),
+                "timestamp": chrono::DateTime::from_timestamp(event.triggered_at, 0)
+                    .map(|timestamp| timestamp.to_rfc3339()),
+                "component": "modelwarden",
+                "group": format!("{:?}", event.metric_type),
+                "class": "alert",
+                "custom_details": {
+                    "rule_id": event.rule_id,
+                    "rule_name": event.rule_name,
+                    "metric_type": format!("{:?}", event.metric_type),
+                    "metric_value": event.metric_value,
+                    "threshold": event.threshold,
+                    "message": event.message,
+                },
+            },
+        });
+        let pd_url = if self.config.endpoint.trim().is_empty() {
+            "https://events.pagerduty.com/v2/enqueue"
+        } else {
+            self.config.endpoint.trim()
+        };
+        send_http_json(
+            &self.client,
+            &self.config,
+            &self.egress_policy,
+            pd_url,
+            &payload,
+            "PagerDuty",
+        )
+        .await
+    }
+}
+
+fn sender_for_channel_with_policy(
+    channel: &NotificationChannelConfig,
+    egress_policy: &EgressPolicy,
+    redact_keys: &[String],
+) -> Option<Box<dyn NotificationSender>> {
     if !channel.enabled {
         return None;
     }
+    let keys = redact_keys.to_vec();
     Some(match channel.kind {
-        AlertChannel::Email => Box::new(EmailSender::new(channel.clone())),
-        AlertChannel::Webhook => Box::new(WebhookSender::new(channel.clone())),
-        _ => return None,
+        AlertChannel::Email => Box::new(EmailSender::with_policy(
+            channel.clone(),
+            egress_policy.clone(),
+            keys,
+        )),
+        AlertChannel::Webhook => Box::new(WebhookSender::with_policy(
+            channel.clone(),
+            egress_policy.clone(),
+            keys,
+        )),
+        AlertChannel::Slack => Box::new(SlackSender::with_policy(
+            channel.clone(),
+            egress_policy.clone(),
+            keys,
+        )),
+        AlertChannel::Discord => Box::new(DiscordSender::with_policy(
+            channel.clone(),
+            egress_policy.clone(),
+            keys,
+        )),
+        AlertChannel::PagerDuty => Box::new(PagerDutySender::with_policy(
+            channel.clone(),
+            egress_policy.clone(),
+            keys,
+        )),
+        AlertChannel::History | AlertChannel::Log => return None,
     })
 }
 
@@ -294,9 +771,11 @@ impl NotificationSender for UnavailableSender {
     }
 }
 
-pub fn build_dispatcher_with_credentials(
+pub fn build_dispatcher_with_credentials_and_policy_and_redact(
     channels: &[NotificationChannelConfig],
     prepared: &mw_core::notification_credentials::PreparedNotificationCredentials,
+    egress_policy: &EgressPolicy,
+    redact_keys: &[String],
 ) -> NotificationDispatcher {
     NotificationDispatcher::with_senders(
         channels
@@ -308,7 +787,9 @@ pub fn build_dispatcher_with_credentials(
                     return None;
                 }
                 match prepared.resolve(channel) {
-                    Ok(resolved) => sender_for_channel(&resolved),
+                    Ok(resolved) => {
+                        sender_for_channel_with_policy(&resolved, egress_policy, redact_keys)
+                    }
                     Err(_) => Some(Box::new(UnavailableSender {
                         name: channel.name.clone(),
                         kind: channel.kind,
@@ -317,16 +798,35 @@ pub fn build_dispatcher_with_credentials(
             })
             .collect(),
     )
+    .with_retry_policy(2, Duration::from_millis(50))
+}
+
+pub fn build_dispatcher_with_credentials(
+    channels: &[NotificationChannelConfig],
+    prepared: &mw_core::notification_credentials::PreparedNotificationCredentials,
+) -> NotificationDispatcher {
+    build_dispatcher_with_credentials_and_policy_and_redact(
+        channels,
+        prepared,
+        &EgressPolicy::strict_public(),
+        &[],
+    )
 }
 
 pub fn build_dispatcher(channels: &[NotificationChannelConfig]) -> NotificationDispatcher {
-    NotificationDispatcher::with_senders(channels.iter().filter_map(sender_for_channel).collect())
+    let policy = EgressPolicy::strict_public();
+    NotificationDispatcher::with_senders(
+        channels
+            .iter()
+            .filter_map(|c| sender_for_channel_with_policy(c, &policy, &[]))
+            .collect(),
+    )
 }
 
-/// The dashboard uses the exact runtime sender, one configured channel and a
-/// fixed test event. No request body, tool arguments or audit payload is sent.
-pub async fn send_test_notification(
+pub async fn send_test_notification_with_policy(
     channel: NotificationChannelConfig,
+    egress_policy: &EgressPolicy,
+    redact_keys: &[String],
 ) -> Result<(), NotificationTestSendError> {
     if !channel.enabled || matches!(channel.kind, AlertChannel::History | AlertChannel::Log) {
         return Err(NotificationTestSendError::Configuration);
@@ -345,7 +845,8 @@ pub async fn send_test_notification(
         message: "This is a test notification from the ModelWarden dashboard.".into(),
         subject: None,
     };
-    let sender = sender_for_channel(&channel).ok_or(NotificationTestSendError::Internal)?;
+    let sender = sender_for_channel_with_policy(&channel, egress_policy, redact_keys)
+        .ok_or(NotificationTestSendError::Internal)?;
     sender.send(&event).await.map_err(|error| match error {
         NotificationError::Http(_) => NotificationTestSendError::Http,
         NotificationError::Smtp(_) => NotificationTestSendError::Smtp,
@@ -354,6 +855,14 @@ pub async fn send_test_notification(
         NotificationError::Timeout(_) => NotificationTestSendError::Timeout,
         NotificationError::Internal(_) => NotificationTestSendError::Internal,
     })
+}
+
+/// The dashboard uses the exact runtime sender, one configured channel and a
+/// fixed test event. No request body, tool arguments or audit payload is sent.
+pub async fn send_test_notification(
+    channel: NotificationChannelConfig,
+) -> Result<(), NotificationTestSendError> {
+    send_test_notification_with_policy(channel, &EgressPolicy::strict_public(), &[]).await
 }
 
 #[cfg(test)]
@@ -387,10 +896,12 @@ mod tests {
             headers: std::collections::HashMap::new(),
             timeout_ms: 5000,
             smtp_port: Some(2525),
+            smtp_tls_mode: None,
             smtp_username: Some("test".to_string()),
             smtp_password: Some("test".to_string()),
             smtp_from: Some("test@example.com".to_string()),
             smtp_to: Some(vec!["alerts@example.com".to_string()]),
+            routing_key: None,
             credential_refs: Default::default(),
         }
     }
@@ -404,10 +915,12 @@ mod tests {
             headers: std::collections::HashMap::new(),
             timeout_ms: 1000,
             smtp_port: None,
+            smtp_tls_mode: None,
             smtp_username: None,
             smtp_password: None,
             smtp_from: None,
             smtp_to: None,
+            routing_key: None,
             credential_refs: Default::default(),
         }
     }
@@ -415,7 +928,10 @@ mod tests {
     #[test]
     fn smtp_relay_validation_accepts_dns_ipv4_and_ipv6_hosts() {
         for host in ["smtp.example.test", "localhost", "127.0.0.1", "2001:db8::1"] {
-            assert!(validate_smtp_relay(host).is_ok(), "rejected {host}");
+            assert!(
+                validate_smtp_relay(host, mw_core::config::SmtpTlsMode::Starttls).is_ok(),
+                "rejected {host}"
+            );
         }
         for host in [
             "",
@@ -423,9 +939,24 @@ mod tests {
             "https://smtp.example.test",
             "smtp.example.test:587",
             "[2001:db8::1]",
+            "169.254.169.254",
+            "metadata.google.internal.",
         ] {
-            assert!(validate_smtp_relay(host).is_err(), "accepted {host}");
+            assert!(
+                validate_smtp_relay(host, mw_core::config::SmtpTlsMode::Starttls).is_err(),
+                "accepted {host}"
+            );
         }
+        assert!(
+            validate_smtp_relay("127.0.0.1", mw_core::config::SmtpTlsMode::LoopbackPlain).is_ok()
+        );
+        assert!(
+            validate_smtp_relay(
+                "smtp.example.test",
+                mw_core::config::SmtpTlsMode::LoopbackPlain
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -456,6 +987,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slack_sender_uses_slack_format() {
+        let config = NotificationChannelConfig {
+            name: "test-slack".to_string(),
+            kind: AlertChannel::Slack,
+            enabled: true,
+            endpoint: "http://127.0.0.1:1/slack".to_string(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: None,
+            credential_refs: Default::default(),
+        };
+        let sender = SlackSender::new(config);
+        let result = sender.send(&test_event()).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn discord_sender_uses_discord_format() {
+        let config = NotificationChannelConfig {
+            name: "test-discord".to_string(),
+            kind: AlertChannel::Discord,
+            enabled: true,
+            endpoint: "http://127.0.0.1:1/discord".to_string(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: None,
+            credential_refs: Default::default(),
+        };
+        let sender = DiscordSender::new(config);
+        let result = sender.send(&test_event()).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn pagerduty_sender_requires_routing_key() {
+        let config = NotificationChannelConfig {
+            name: "test-pd".to_string(),
+            kind: AlertChannel::PagerDuty,
+            enabled: true,
+            endpoint: String::new(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: None,
+            credential_refs: Default::default(),
+        };
+        let sender = PagerDutySender::new(config);
+        let result = sender.send(&test_event()).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("routing_key"));
+    }
+
+    #[tokio::test]
+    async fn pagerduty_sender_fails_on_unreachable_with_key() {
+        let config = NotificationChannelConfig {
+            name: "test-pd".to_string(),
+            kind: AlertChannel::PagerDuty,
+            enabled: true,
+            endpoint: String::new(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: Some("test-key".to_string()),
+            credential_refs: Default::default(),
+        };
+        let sender = PagerDutySender::new(config);
+        let result = sender.send(&test_event()).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn pagerduty_severity_maps_correctly() {
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::KillSwitchActivated),
+            "critical"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::BlockRate),
+            "error"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::AskRate),
+            "warning"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::AnomalyScore),
+            "warning"
+        );
+        // Cron and uptime alerts page with a real severity, not "info"
+        // (reviewer's DS4 review, 2026-10-18).
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::CronJobAlert),
+            "warning"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::UptimeEndpointDown),
+            "error"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::UptimePercentageLow),
+            "warning"
+        );
+        assert_eq!(
+            PagerDutySender::severity(&AlertMetricType::ConfigChangeDetected),
+            "info"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_dispatcher_creates_slack_discord_pd_senders() {
+        let slack = NotificationChannelConfig {
+            name: "slack".to_string(),
+            kind: AlertChannel::Slack,
+            enabled: true,
+            endpoint: "http://127.0.0.1:1/slack".to_string(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: None,
+            credential_refs: Default::default(),
+        };
+        let discord = NotificationChannelConfig {
+            name: "discord".to_string(),
+            kind: AlertChannel::Discord,
+            enabled: true,
+            endpoint: "http://127.0.0.1:1/discord".to_string(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: None,
+            credential_refs: Default::default(),
+        };
+        let pd = NotificationChannelConfig {
+            name: "pd".to_string(),
+            kind: AlertChannel::PagerDuty,
+            enabled: true,
+            endpoint: String::new(),
+            headers: std::collections::HashMap::new(),
+            timeout_ms: 1000,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: Some("key".to_string()),
+            credential_refs: Default::default(),
+        };
+        let dispatcher = build_dispatcher(&[slack, discord, pd]);
+        let event = test_event();
+        let results = dispatcher
+            .dispatch(
+                &event,
+                &[
+                    AlertChannel::Slack,
+                    AlertChannel::Discord,
+                    AlertChannel::PagerDuty,
+                ],
+            )
+            .await;
+        assert_eq!(results.len(), 3);
+    }
+
+    #[tokio::test]
     async fn build_dispatcher_skips_history_and_log() {
         let history = NotificationChannelConfig {
             name: "history".to_string(),
@@ -465,10 +1192,12 @@ mod tests {
             headers: std::collections::HashMap::new(),
             timeout_ms: 5000,
             smtp_port: None,
+            smtp_tls_mode: None,
             smtp_username: None,
             smtp_password: None,
             smtp_from: None,
             smtp_to: None,
+            routing_key: None,
             credential_refs: Default::default(),
         };
         let log = NotificationChannelConfig {
@@ -479,16 +1208,49 @@ mod tests {
             headers: std::collections::HashMap::new(),
             timeout_ms: 5000,
             smtp_port: None,
+            smtp_tls_mode: None,
             smtp_username: None,
             smtp_password: None,
             smtp_from: None,
             smtp_to: None,
+            routing_key: None,
             credential_refs: Default::default(),
         };
         let dispatcher = build_dispatcher(&[history, log]);
         let event = test_event();
         let results = dispatcher.dispatch_all(&event).await;
         assert!(results.is_empty());
+    }
+
+    /// A subject alert's PagerDuty incident is its own: one job's Resolved
+    /// must not close another job's incident under the same rule.
+    #[test]
+    fn pagerduty_dedup_key_separates_subjects_and_stays_within_255() {
+        let mut event = test_event();
+        assert_eq!(pagerduty_dedup_key(&event), "modelwarden:test-rule");
+        event.subject = Some("nightly-backup".to_string());
+        assert_eq!(
+            pagerduty_dedup_key(&event),
+            "modelwarden:test-rule:nightly-backup"
+        );
+        event.subject = Some("health-probe".to_string());
+        assert_eq!(
+            pagerduty_dedup_key(&event),
+            "modelwarden:test-rule:health-probe"
+        );
+
+        let long = "endpoint ".repeat(40);
+        event.subject = Some(long.clone());
+        let key = pagerduty_dedup_key(&event);
+        assert!(key.len() <= 255);
+        assert!(key.starts_with("modelwarden:test-rule:"));
+        assert!(!key.contains("endpoint"));
+        event.subject = Some(long + "x");
+        assert_ne!(
+            pagerduty_dedup_key(&event),
+            key,
+            "distinct subjects stay distinct"
+        );
     }
 
     #[test]
@@ -510,5 +1272,288 @@ mod tests {
             email_subject(&event),
             "[ModelWarden Resolved] Test Rule: api  Bcc: someone@example.test"
         );
+    }
+
+    #[tokio::test]
+    async fn strict_egress_policy_blocks_metadata_and_loopback_notifications_before_connect() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://168.63.129.16/machine",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://127.0.0.1:9999/webhook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let mut cfg = webhook_config();
+            cfg.endpoint = url.to_string();
+            let err = send_test_notification(cfg).await.unwrap_err();
+            assert_eq!(err, NotificationTestSendError::Configuration, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_senders_redact_secrets_urls_and_custom_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let mut cfg = webhook_config();
+        cfg.endpoint = format!("http://{addr}/hook");
+        let sender = WebhookSender::with_policy(
+            cfg,
+            EgressPolicy::loopback_for_test(),
+            vec!["custom_leak_canary".into()],
+        );
+        let mut ev = test_event();
+        ev.rule_name = concat!("JudgeDown sk-a", "nt-api03-SecretCanary12345").into();
+        ev.message = "judge@https://user:topsecret@judge.internal:8443/v1?api_key=abc#frag custom_leak_canary=SECRET_CANARY_999".into();
+        ev.subject = Some("https://admin:pw@internal.corp/secret?t=1".into());
+        sender.send(&ev).await.unwrap();
+        let raw = rx.await.unwrap();
+        for forbidden in [
+            "topsecret",
+            "SecretCanary12345",
+            "SECRET_CANARY_999",
+            "api_key=abc",
+            "admin:pw",
+        ] {
+            assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_plain_smtp_mode_sends_without_auth_or_starttls() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (saw_auth_tx, saw_auth_rx) = tokio::sync::oneshot::channel::<bool>();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            let _ = write.write_all(b"220 localhost ESMTP plain\r\n").await;
+            let mut line = String::new();
+            let mut saw_auth = false;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.starts_with("EHLO") || line.starts_with("HELO") {
+                    let _ = write.write_all(b"250 OK\r\n").await;
+                } else if line.starts_with("AUTH") {
+                    saw_auth = true;
+                    let _ = write.write_all(b"502 not supported\r\n").await;
+                } else if line.starts_with("MAIL FROM") || line.starts_with("RCPT TO") {
+                    let _ = write.write_all(b"250 OK\r\n").await;
+                } else if line.starts_with("DATA") {
+                    let _ = write.write_all(b"354 Go ahead\r\n").await;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == ".\r\n" {
+                            break;
+                        }
+                    }
+                    let _ = write.write_all(b"250 Queued\r\n").await;
+                } else if line.starts_with("QUIT") {
+                    let _ = write.write_all(b"221 Bye\r\n").await;
+                    break;
+                }
+            }
+            let _ = saw_auth_tx.send(saw_auth);
+        });
+
+        let mut cfg = email_config();
+        cfg.endpoint = "127.0.0.1".into();
+        cfg.smtp_port = Some(addr.port());
+        cfg.smtp_tls_mode = Some(mw_core::config::SmtpTlsMode::LoopbackPlain);
+        cfg.smtp_username = None;
+        cfg.smtp_password = None;
+        send_test_notification_with_policy(cfg, &EgressPolicy::loopback_for_test(), &[])
+            .await
+            .unwrap();
+        assert!(
+            !saw_auth_rx.await.unwrap(),
+            "unauthenticated plain SMTP must not send AUTH"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn smtp_starttls_and_implicit_tls_pin_resolved_ip_and_preserve_sni() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for (mode_label, tls_mode) in [
+            ("starttls", mw_core::config::SmtpTlsMode::Starttls),
+            ("tls", mw_core::config::SmtpTlsMode::Tls),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (sni_tx, sni_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if tls_mode == mw_core::config::SmtpTlsMode::Starttls {
+                    let (read, mut write) = stream.split();
+                    let mut reader = BufReader::new(read);
+                    let _ = write
+                        .write_all(b"220 smtp-pin.example.test ESMTP\r\n")
+                        .await;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim_end().to_string();
+                        line.clear();
+                        if cmd.starts_with("EHLO") {
+                            let _ = write
+                                .write_all(b"250-smtp-pin.example.test\r\n250 STARTTLS\r\n")
+                                .await;
+                        } else if cmd == "STARTTLS" {
+                            let _ = write.write_all(b"220 2.0.0 Ready\r\n").await;
+                            break;
+                        }
+                    }
+                }
+                let acceptor = tokio_rustls::LazyConfigAcceptor::new(
+                    tokio_rustls::rustls::server::Acceptor::default(),
+                    stream,
+                );
+                let sni = match acceptor.await {
+                    Ok(start) => start.client_hello().server_name().map(str::to_string),
+                    Err(_) => None,
+                };
+                let _ = sni_tx.send(sni);
+            });
+
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let lookups_clone = lookups.clone();
+            let policy = EgressPolicy::loopback_for_test().with_lookup(Arc::new(move |_, p| {
+                let n = lookups_clone.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    assert_eq!(n, 0, "SMTP must resolve DNS only once");
+                    Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)])
+                })
+            }));
+
+            let mut cfg = email_config();
+            // `.example.test` would fail OS DNS lookup; only pinned `custom_lookup` works.
+            cfg.endpoint = "smtp-pin.example.test".into();
+            cfg.smtp_port = Some(port);
+            cfg.smtp_tls_mode = Some(tls_mode);
+            cfg.smtp_username = None;
+            cfg.smtp_password = None;
+            let res = send_test_notification_with_policy(cfg, &policy, &[]).await;
+            assert!(
+                res.is_err(),
+                "handshake cleanly closes after SNI inspection"
+            );
+            assert_eq!(
+                sni_rx.await.unwrap().as_deref(),
+                Some("smtp-pin.example.test"),
+                "mode={mode_label} must preserve hostname SNI while dialing pinned IP"
+            );
+            assert_eq!(lookups.load(Ordering::SeqCst), 1);
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_hostname_on_blocked_local_port_rejected_with_allow_loopback() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let policy = EgressPolicy::loopback_for_test()
+            .with_blocked_local_port(blocked_port)
+            .with_lookup(Arc::new(|_, port| {
+                Box::pin(
+                    async move { Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]) },
+                )
+            }));
+        let mut cfg = webhook_config();
+        cfg.endpoint = format!("http://self-alias.example.test:{blocked_port}/admin");
+        let err = send_test_notification_with_policy(cfg, &policy, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err, NotificationTestSendError::Configuration);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn smtp_relay_blocks_forbidden_literals_and_post_dns_rebound_ips() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+
+        let strict = EgressPolicy::strict_public();
+        for forbidden in [
+            "169.254.169.254",
+            "::169.254.169.254",
+            "168.63.129.16",
+            "::168.63.129.16",
+            "10.0.0.1",
+            "::10.0.0.1",
+            "fe80::1",
+            "metadata.google.internal",
+        ] {
+            let mut cfg = email_config();
+            cfg.endpoint = forbidden.into();
+            cfg.smtp_port = Some(587);
+            let sender = EmailSender::with_policy(cfg, strict.clone(), Vec::new());
+            let err = sender.send(&test_event()).await.unwrap_err();
+            assert!(
+                matches!(err, NotificationError::Config(_)),
+                "expected Config SSRF rejection for {forbidden}, got {err:?}"
+            );
+        }
+
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 587);
+        for rebound_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            "::169.254.169.254".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+            "::168.63.129.16".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            "::10.0.0.5".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "::127.0.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+        ] {
+            let rebound = SocketAddr::new(rebound_ip, 587);
+            let policy = EgressPolicy::strict_public().with_lookup(Arc::new(move |_, _| {
+                Box::pin(async move { Ok(vec![public, rebound]) })
+            }));
+            let err = policy
+                .resolve_socket_addrs("smtp.example.test", 587)
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(
+                    err,
+                    mw_core::egress_policy::EgressPolicyError::DnsResolutionFailed(_)
+                ),
+                "expected post-DNS SSRF rejection for rebound IP {rebound_ip}, got {err:?}"
+            );
+        }
     }
 }

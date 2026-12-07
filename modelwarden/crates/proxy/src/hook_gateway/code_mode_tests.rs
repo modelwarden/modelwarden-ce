@@ -1,4 +1,4 @@
-//! OpenCode 2 Code Mode: an `execute` call runs
+//! OpenCode 2 Code Mode (S6a, 2026-10-18): an `execute` call runs
 //! model-written JavaScript that can call every other tool, the network and
 //! the file system from inside the one call, so the judge always reviews it.
 //! Other calls keep the configured policy.
@@ -57,6 +57,7 @@ async fn fixture() -> Fixture {
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = false;
+    config.audit.persist_enabled = false;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
     config.kill_switch.enabled = false;
@@ -78,10 +79,7 @@ async fn fixture() -> Fixture {
     crate::pipeline::template::install_for_test(
         &state,
         &config,
-        crate::pipeline::template::TemplateParts {
-            judge_concurrency: Some(state.judge_concurrency.clone()),
-            ..crate::pipeline::template::TemplateParts::test_stores(&state)
-        },
+        crate::pipeline::template::TemplateParts::test_stores(&state),
     )
     .await;
     let router = Router::new()

@@ -1,6 +1,6 @@
-//! Bounded env/timeout gaps must not turn an ordinary chmod's unrelated numeric
-//! or symbolic tail into its mode. Every command below is inert test data with
-//! marker paths; these strings are never executed.
+//! R8: bounded env/timeout gaps must not turn an ordinary chmod's unrelated
+//! numeric or symbolic tail into its mode. Every command below is inert test
+//! data with marker paths; these strings are never executed.
 //!
 //! Calibrated at master 29fee32d52cd3c7652d9e3c079c3648c942d9550: all ten
 //! positives were Block("chmod_suid"); the 81 blocking controls and exact

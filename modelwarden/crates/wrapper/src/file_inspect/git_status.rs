@@ -16,9 +16,9 @@ mod compatibility;
 
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The error text of a git inspection that ran past its timeout. Its blocking
-/// worker keeps its slot until it ends, so repeated timeouts can mean a stuck
-/// worker (round 3, A): the proxy counts them.
+/// The error text of a git inspection that ran past its timeout. Its
+/// blocking worker keeps its slot until it ends, so repeated timeouts can
+/// mean a stuck worker (round 3, A, review #15409): the proxy counts them.
 pub const GIT_INSPECTION_TIMED_OUT: &str = "git inspection timed out";
 static INSPECTION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -50,7 +50,7 @@ pub(super) async fn inspect(
 
 fn unavailable() -> WrapperAccessError {
     // libgit2 diagnostics may include paths or malformed repository-config
-    // values. Keep the error safe before it reaches a remote RPC or caller.
+    // values. Keep the error safe before it reaches a caller.
     WrapperAccessError::Transport("git inspection unavailable for this repository".into())
 }
 

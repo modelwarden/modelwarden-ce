@@ -67,8 +67,8 @@ fn narrow_ssh_grammar_does_not_join_unrelated_words_or_output_paths() {
         "ssh example.test 'cat ordinary.txt > ~/.ssh/id_rsa'",
         "ssh example.test 'cat --help ~/.ssh/id_rsa'",
         "ssh example.test 'cat ordinary.txt' && printf '%s' ~/.ssh/id_rsa",
-        // The remote form is for private keys only. Reading a server's
-        // authorized_keys (public keys) is routine administration.
+        // Reviewer review: the remote form is for private keys only. Reading a
+        // server's authorized_keys (public keys) is routine administration.
         "ssh example.test cat ~/.ssh/authorized_keys",
         "ssh user@example.test 'cat ~/.ssh/authorized_keys'",
         "ssh example.test cat ~/.ssh/id_ed25519.pub",

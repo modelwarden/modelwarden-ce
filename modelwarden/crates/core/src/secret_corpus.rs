@@ -1,0 +1,712 @@
+//! Single canonical secret, token, key-name, and normalization catalog shared
+//! across Zone 1 (DLP), Zone 2 (Safety Judge masking), and Zone 3 (Zero-Leak
+//! Audit, Session Replay, Dashboard, and Extension IPC).
+
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Default placeholder written by Zone 2/3 text redactors.
+pub const MASK: &str = "<redacted>";
+
+/// Zero-width / soft-hyphen invisibles stripped from scan views so obfuscated
+/// tokens like `sk\u{200B}-proj-...` cannot bypass secret or DLP matching.
+#[inline]
+pub fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+/// A zero-width-stripped view over an input `&str` with O(1) mapping of any
+/// non-empty byte span in the cleaned text back to exact UTF-8 character
+/// boundaries in the original text.
+pub struct CleanScanView<'a> {
+    pub text: Cow<'a, str>,
+    byte_starts: Option<Vec<usize>>,
+    byte_ends: Option<Vec<usize>>,
+}
+
+impl<'a> CleanScanView<'a> {
+    /// Build a scan view. Allocates only when `input` actually contains a
+    /// zero-width character (fast path is zero-copy `Cow::Borrowed`).
+    pub fn new(input: &'a str) -> Self {
+        if input.is_ascii() || !input.chars().any(is_zero_width) {
+            return Self {
+                text: Cow::Borrowed(input),
+                byte_starts: None,
+                byte_ends: None,
+            };
+        }
+        let mut cleaned = String::with_capacity(input.len());
+        let mut byte_starts = Vec::with_capacity(input.len());
+        let mut byte_ends = Vec::with_capacity(input.len());
+        for (idx, ch) in input.char_indices() {
+            if is_zero_width(ch) {
+                continue;
+            }
+            let len = ch.len_utf8();
+            let end = idx + len;
+            cleaned.push(ch);
+            for _ in 0..len {
+                byte_starts.push(idx);
+                byte_ends.push(end);
+            }
+        }
+        Self {
+            text: Cow::Owned(cleaned),
+            byte_starts: Some(byte_starts),
+            byte_ends: Some(byte_ends),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.text.as_ref()
+    }
+
+    /// Whether any zero-width characters were stripped (i.e. `self.text` differs
+    /// from the original input).
+    #[inline]
+    pub fn is_modified(&self) -> bool {
+        self.byte_starts.is_some()
+    }
+
+    /// Map a byte span `[start, end)` in `self.as_str()` back to exact UTF-8
+    /// boundaries in the original input.
+    #[inline]
+    pub fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
+        let (Some(starts), Some(ends)) = (&self.byte_starts, &self.byte_ends) else {
+            return (start, end);
+        };
+        if start >= end || start >= starts.len() || end > ends.len() {
+            return (0, 0);
+        }
+        (starts[start], ends[end - 1])
+    }
+}
+
+/// Regex matching `<redacted>` or typed placeholders like
+/// `<redacted:pem-block lines=2>` / `<redacted:openai-key>`.
+static TYPED_REDACTION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<redacted(?::[A-Za-z0-9_=-]+(?:[ \t]+[A-Za-z0-9_=-]+)*)?>")
+        .expect("static redaction marker regex")
+});
+
+/// Whether `value` is already a ModelWarden redaction marker (plain or typed).
+pub fn is_redaction_marker(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("[REDACTED]")
+        || trimmed.eq_ignore_ascii_case("[REDACTED")
+        || trimmed == MASK
+        || (trimmed.starts_with("<redacted:")
+            && trimmed.ends_with('>')
+            && TYPED_REDACTION_MARKER
+                .find(trimmed)
+                .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len()))
+}
+
+/// Replace `<redacted>` and typed `<redacted:...>` markers with `MASK` so `<`
+/// and `>` inside placeholders are never miscounted as shell redirect operators.
+pub fn strip_redaction_markers(text: &str) -> Cow<'_, str> {
+    if !text.contains("<redacted") {
+        return Cow::Borrowed(text);
+    }
+    TYPED_REDACTION_MARKER.replace_all(text, "MASK")
+}
+
+/// Canonical ModelWarden license token regex (`mwf_`, `mwlp_`, `mwsp_`, `mwse_`,
+/// `mwle_`). Legacy prefixes (`mw_`, `mwl_`, `mws_`) are deliberately excluded.
+pub const MW_LICENSE_TOKEN_PATTERN: &str = r"(?:mwf|mwlp|mwsp|mwse|mwle)_[A-Za-z0-9._\-+/=]{8,}";
+
+pub static MW_LICENSE_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(MW_LICENSE_TOKEN_PATTERN).expect("static mw license token regex"));
+
+/// Canonical password hash regex covering Argon2 (`$argon2id$`, `$argon2i$`,
+/// `$argon2d$`) and bcrypt (`$2a$`, `$2b$`, `$2y$`).
+pub const PASSWORD_HASH_PATTERN: &str = concat!(
+    r"\$argon2(?:id|i|d)\$v=[0-9]+\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+",
+    r"|\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}",
+);
+
+pub static PASSWORD_HASH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(PASSWORD_HASH_PATTERN).expect("static password hash regex"));
+
+/// Generic URL credential pattern matching any RFC 3986 scheme
+/// (`https://`, `postgres://`, `postgresql+psycopg2://`, `rediss://`,
+/// `ldaps://`, `sftp://`, `ftp://`, `smtps://`, `mssql://`, `wss://`,
+/// `kafka://`, etc.) and greedily consuming userinfo up to the **last** `@`
+/// before the host boundary (`/`, `?`, `#`, whitespace, quotes, `<`, `>`).
+///
+/// Groups:
+/// - 1: scheme + `://` (including optional JSON escape prefix when anchored)
+/// - 2: userinfo before the last `@`
+/// - 3: `@`
+pub const GENERIC_URL_CREDENTIALS_CORE: &str = r#"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/"'<>?#]+)(@)"#;
+
+/// Known high-signal token regexes (without leading word-boundary anchor so
+/// each zone can apply its own `credential_start!()` or `\b` anchor).
+///
+/// Order matters only when two patterns could overlap; more specific prefixes
+/// (`sk_live_`, `sk-proj-`, `github_pat_`) precede generic `sk-`.
+pub const CANONICAL_TOKEN_RULES: &[(&str, &str)] = &[
+    ("mw_license_token", MW_LICENSE_TOKEN_PATTERN),
+    ("aws_access_key", r"(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("stripe_live_key", r"(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+    (
+        "openai_api_key",
+        r"(?i:sk)-(?:(?i:proj|ant|svcacct|live|test)-)?[A-Za-z0-9_-]{12,}",
+    ),
+    ("github_pat", r"github_pat_[A-Za-z0-9_]{12,}"),
+    ("github_token", r"gh[pousr]_[A-Za-z0-9_]{12,}"),
+    ("gitlab_pat", r"glpat-[A-Za-z0-9_-]{12,}"),
+    ("google_api_key", r"AIza[0-9A-Za-z_-]{35}\b"),
+    ("slack_token", r"xox[abprse]-[A-Za-z0-9-]{10,}"),
+    ("huggingface_token", r"hf_[A-Za-z0-9]{20,}"),
+    ("npm_token", r"npm_[A-Za-z0-9]{20,}"),
+    ("pypi_token", r"pypi-[A-Za-z0-9_-]{20,}"),
+    (
+        "jsonwebtoken",
+        r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+    ),
+];
+
+/// Guard against false-positive `sk-` matches on scikit-learn identifiers
+/// (`sk-learn-*`), lowercase URL slugs (`sk-deployment-scripts`), and
+/// all-uppercase hyphenated environment labels (`SK-PRODUCTION-CLUSTER`).
+///
+/// Structured prefixes (`sk-proj-`, `sk-ant-`, `sk-svcacct-`, `sk-live-`,
+/// `sk-test-`) and `sk_` Stripe keys are always accepted.
+pub fn is_plausible_sk_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("sk-learn") {
+        return false;
+    }
+    if lower.starts_with("sk-proj-")
+        || lower.starts_with("sk-ant-")
+        || lower.starts_with("sk-svcacct-")
+        || lower.starts_with("sk-live-")
+        || lower.starts_with("sk-test-")
+    {
+        return true;
+    }
+    let Some(body) = token
+        .strip_prefix("sk-")
+        .or_else(|| token.strip_prefix("SK-"))
+        .or_else(|| token.strip_prefix("Sk-"))
+        .or_else(|| token.strip_prefix("sK-"))
+    else {
+        return true;
+    };
+    if body.len() < 12 {
+        return false;
+    }
+    // Single-case hyphenated word slugs without digits (`sk-deployment-scripts`,
+    // `SK-PRODUCTION-CLUSTER`) are prose/identifiers, not API keys.
+    if body.contains('-') && !body.bytes().any(|b| b.is_ascii_digit()) {
+        let all_lower_hyphen = body.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        let all_upper_hyphen = body.bytes().all(|b| b.is_ascii_uppercase() || b == b'-');
+        if all_lower_hyphen || all_upper_hyphen {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `value` after bare `Bearer` or `Basic` looks like a real credential
+/// rather than English prose (`basic concepts`, `basic functionality`,
+/// `bearer bond`) or a filesystem path (`basic /etc/config/settings.json`).
+pub fn is_credential_like_scheme_value(value: &str) -> bool {
+    is_credential_like_scheme_value_for("basic", value)
+}
+
+/// Scheme-aware variant of [`is_credential_like_scheme_value`]: `Bearer`
+/// accepts shorter token-shaped values containing digits/punctuation/mixed case
+/// (e.g. `Bearer ab12c`), while `Basic` requires length >= 8 so English prose
+/// (`basic concepts`, `basic auth`) is never masked. Both reject Unix paths.
+pub fn is_credential_like_scheme_value_for(scheme: &str, value: &str) -> bool {
+    let trimmed = value.trim();
+    if looks_like_path_or_url(trimmed) || is_redaction_marker(trimmed) {
+        return false;
+    }
+    let has_digit_or_token_punct = trimmed
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '=' | '+' | '/' | '_' | '.' | '~' | '-'));
+    let has_lower = trimmed.chars().any(|c| c.is_ascii_lowercase());
+    let has_later_upper = trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    let is_mixed_case = has_lower && has_later_upper;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        if trimmed.len() < 3 {
+            return false;
+        }
+        if has_digit_or_token_punct || is_mixed_case || trimmed.chars().count() >= 12 {
+            return true;
+        }
+        return false;
+    }
+    if trimmed.len() < 8 {
+        return false;
+    }
+    has_digit_or_token_punct || trimmed.chars().count() >= 24 || is_mixed_case
+}
+
+/// Known Unix top-level filesystem directories used to distinguish genuine
+/// absolute paths (`/etc/shadow`, `/var/tmp/x`, `/home/u/.ssh/id_rsa`) from
+/// leading-`/` base64 tokens (`/9j/4AAQ...`) or slash-prefixed secrets
+/// (`"/s3cr3t"`).
+const UNIX_ROOT_DIRS: &[&str] = &[
+    "etc",
+    "home",
+    "var",
+    "tmp",
+    "usr",
+    "bin",
+    "sbin",
+    "dev",
+    "proc",
+    "sys",
+    "root",
+    "opt",
+    "lib",
+    "lib64",
+    "mnt",
+    "media",
+    "run",
+    "srv",
+    "boot",
+    "users",
+    "applications",
+    "library",
+    "system",
+    "volumes",
+    "private",
+    "workspace",
+    "workspaces",
+    "app",
+    "data",
+    "src",
+];
+
+/// Whether `value` looks like an actual Unix absolute filesystem path rather
+/// than a base64 token starting with `/` (`/9j/4AAQ...`) or a single-segment
+/// slash-prefixed secret (`"/s3cr3t"`).
+pub fn looks_like_unix_path(value: &str) -> bool {
+    let value = value.trim();
+    let Some(rest) = value.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    // Base64 padding or `+` in a leading-`/` string strongly indicates base64
+    // rather than a Unix path (unless under an explicit system root dir).
+    let first_seg = rest.split('/').next().unwrap_or("");
+    let first_lower = first_seg.to_ascii_lowercase();
+    if UNIX_ROOT_DIRS.contains(&first_lower.as_str()) {
+        // Confirm no interior whitespace; paths like `/etc/shadow` or `/var/tmp/x` match.
+        return !value.chars().any(char::is_whitespace);
+    }
+    // Reject single-segment `/s3cr3t` or base64-shaped `/9j/4AAQ...`
+    if !rest.contains('/') || value.contains('+') || value.ends_with('=') {
+        return false;
+    }
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    // Require multi-segment path with reasonable path-like segments (not
+    // high-entropy base64 mixed-case+digit chunks like `4AAQSkZJRg`).
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        let has_upper = seg.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+        // A segment with all three (upper+lower+digit) and no `.`/`-`/`_` is
+        // base64-shaped (e.g. `4AAQSkZJRg`), not a path component.
+        !(seg.starts_with(|c: char| c.is_ascii_digit())
+            || (has_upper && has_lower && has_digit && !seg.contains(['.', '-', '_'])))
+    })
+}
+
+/// Whether `value` names a filesystem path or URL (and therefore says what is
+/// accessed rather than being an opaque literal secret).
+pub fn looks_like_path_or_url(value: &str) -> bool {
+    let value = value.trim();
+    looks_like_unix_path(value)
+        || value == "~"
+        || value.starts_with("~/")
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.contains("://")
+        || value.as_bytes().get(0..3).is_some_and(|head| {
+            head[0].is_ascii_alphabetic() && head[1] == b':' && matches!(head[2], b'\\' | b'/')
+        })
+}
+
+/// Normalize a key name by keeping only ASCII alphanumerics in lowercase.
+pub fn normalized_key(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Split a key name into lowercase alphanumeric segments on `_`, `-`, `.`,
+/// whitespace, and camelCase / acronym boundaries (`dbPass` -> `["db", "pass"]`,
+/// `APIKey` -> `["api", "key"]`).
+pub fn key_segments(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if idx > 0 && ch.is_ascii_uppercase() && !current.is_empty() {
+            let prev = chars[idx - 1];
+            let next_is_lower = chars.get(idx + 1).is_some_and(char::is_ascii_lowercase);
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                out.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Non-secret telemetry & pagination keys that MUST NOT be clobbered by broad
+/// `"token"` rules in Logs, Session Replay, or Audit redaction unless the exact
+/// key itself is explicitly configured by the operator.
+pub fn is_telemetry_key(key: &str) -> bool {
+    let normalized = normalized_key(key);
+    matches!(
+        normalized.as_str(),
+        "tokencount"
+            | "tokenlimit"
+            | "tokenusage"
+            | "tokenizer"
+            | "maxtokens"
+            | "pagetoken"
+            | "nextpagetoken"
+            | "prevpagetoken"
+            | "continuationtoken"
+            | "numtokens"
+            | "prompttokens"
+            | "completiontokens"
+            | "inputtokens"
+            | "outputtokens"
+            | "totaltokens"
+            | "cachedtokens"
+            | "reasoningtokens"
+            | "tokenbudget"
+            | "tokensused"
+            | "usedtokens"
+            | "cachereadinputtokens"
+            | "cachecreationinputtokens"
+            | "maxcompletiontokens"
+            | "maxoutputtokens"
+            | "tokens"
+    )
+}
+
+/// Names that only look secret on Judge surfaces: file/path/dir/url/uri/env/name
+/// holders, non-session `_id` holders, and token-count/telemetry fields.
+pub fn is_excluded_judge_name(name: &str) -> bool {
+    let lower = name
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if is_telemetry_key(&lower) {
+        return true;
+    }
+    const SUFFIXES: [&str; 7] = ["_file", "_path", "_dir", "_url", "_uri", "_env", "_name"];
+    if SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return true;
+    }
+    if lower.ends_with("_id") && !matches!(lower.as_str(), "session_id" | "sessionid") {
+        return true;
+    }
+    let compact = normalized_key(&lower);
+    compact.contains("token")
+        && [
+            "max", "num", "count", "limit", "budget", "usage", "total", "used", "page",
+        ]
+        .iter()
+        .any(|word| compact.contains(word))
+}
+
+/// Canonical built-in sensitive key classifier (Zone 3 Zero-Leak Audit/Replay/IPC).
+///
+/// Uses whole-segment matching + telemetry allowlist so `access_key`, `api_token`,
+/// `secret_key`, `credential`, `credentials`, `token`, `password`, etc. are always
+/// redacted while `token_count`, `token_limit`, `token_usage`, `tokenizer`,
+/// `max_tokens`, and `page_token` are preserved.
+pub fn is_built_in_sensitive_key(key: &str) -> bool {
+    if is_telemetry_key(key) {
+        return false;
+    }
+    let normalized = normalized_key(key);
+    if normalized.is_empty() {
+        return false;
+    }
+    const EXACT_OR_SUFFIX_COMPOUNDS: &[&str] = &[
+        "password",
+        "passwordverifier",
+        "adminbearer",
+        "hmackey",
+        "passwd",
+        "secret",
+        "secretkey",
+        "apikey",
+        "apitoken",
+        "accesskey",
+        "accesstoken",
+        "refreshtoken",
+        "authorization",
+        "cookie",
+        "privatekey",
+        "licensetoken",
+        "approvaltoken",
+        "credential",
+        "clientsecret",
+        "authtoken",
+    ];
+    let matches_compound = |norm: &str| {
+        EXACT_OR_SUFFIX_COMPOUNDS
+            .iter()
+            .any(|built_in| norm == *built_in || norm.ends_with(built_in))
+    };
+    if matches_compound(&normalized) || normalized.strip_suffix('s').is_some_and(matches_compound) {
+        return true;
+    }
+
+    // Ending-segment check catches `token`, `api_token`, `access_key`, `secret_key`,
+    // `credential`, `credentials`, `auth_token`, `user_password`, etc., while
+    // never matching `tokenizer`, `monkey`, or metadata/reference fields like
+    // `api_key_refs`, `credential_ref`, `password_file`, `secret_url`, or
+    // `fixture-secret-suffix`.
+    let segs = key_segments(key);
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    let last_stem = last.strip_suffix('s').unwrap_or(last.as_str());
+    const SINGLE_END_SEGMENTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "credential",
+    ];
+    if SINGLE_END_SEGMENTS
+        .iter()
+        .any(|word| last == word || last_stem == *word)
+    {
+        return true;
+    }
+
+    if segs.len() >= 2 {
+        let prev = segs[segs.len() - 2].as_str();
+        const PAIR_END_SEGMENTS: &[(&str, &str)] = &[
+            ("api", "key"),
+            ("api", "token"),
+            ("access", "key"),
+            ("access", "token"),
+            ("secret", "key"),
+            ("private", "key"),
+            ("refresh", "token"),
+            ("license", "token"),
+            ("approval", "token"),
+            ("hmac", "key"),
+            ("admin", "bearer"),
+            ("password", "verifier"),
+            ("client", "secret"),
+            ("auth", "token"),
+        ];
+        if PAIR_END_SEGMENTS
+            .iter()
+            .any(|&(first, second)| prev == first && (last == second || last_stem == second))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Whole-segment matcher for operator-configured `redact_keys`.
+///
+/// An exact normalized match always succeeds (even for telemetry names if the
+/// operator explicitly listed that exact key). Prefix/suffix matches operate on
+/// whole segments and never clobber telemetry keys (`token_count`, `tokenizer`,
+/// `page_token`, etc.).
+pub fn matches_configured_key(key: &str, configured_key: &str) -> bool {
+    let conf_norm = normalized_key(configured_key);
+    if conf_norm.is_empty() {
+        return false;
+    }
+    let key_norm = normalized_key(key);
+    if key_norm == conf_norm {
+        return true;
+    }
+    if is_telemetry_key(key) {
+        return false;
+    }
+    let key_segs = key_segments(key);
+    let conf_segs = key_segments(configured_key);
+    if conf_segs.is_empty() || key_segs.len() < conf_segs.len() {
+        return false;
+    }
+    let starts_match = key_segs[..conf_segs.len()] == conf_segs[..];
+    let ends_match = key_segs[key_segs.len() - conf_segs.len()..] == conf_segs[..];
+    if starts_match || ends_match {
+        return true;
+    }
+    // Also support pluralized last segment (e.g. configured `launch_code` matching `launch_codes`).
+    if let Some((last, prefix)) = conf_segs.split_last() {
+        let plural = format!("{last}s");
+        let check_slice = |slice: &[String]| {
+            slice.len() == conf_segs.len()
+                && slice[..prefix.len()] == prefix[..]
+                && slice[prefix.len()] == plural
+        };
+        if check_slice(&key_segs[..conf_segs.len()])
+            || check_slice(&key_segs[key_segs.len() - conf_segs.len()..])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scrub canonical ModelWarden license tokens (`mwf_`, `mwlp_`, `mwsp_`, `mwse_`,
+/// `mwle_`) from free text, including zero-width-obfuscated forms.
+pub fn scrub_mw_tokens_with(text: &str, placeholder: &str) -> String {
+    let view = CleanScanView::new(text);
+    let clean = view.as_str();
+    let mut spans: Vec<(usize, usize)> = MW_LICENSE_TOKEN_RE
+        .find_iter(clean)
+        .map(|m| view.orig_span(m.start(), m.end()))
+        .filter(|(s, e)| s < e)
+        .collect();
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start < cursor {
+            cursor = cursor.max(end);
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(placeholder);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_scan_view_maps_zero_width_spans_exactly() {
+        let raw = "prefix sk\u{200B}-proj-ABCDEFGHIJKLMNOPQRST\u{200B} suffix";
+        let view = CleanScanView::new(raw);
+        let start = view.as_str().find("sk-proj-").unwrap();
+        let end = start + concat!("sk-p", "roj-ABCDEFGHIJKLMNOPQRST").len();
+        let (orig_start, orig_end) = view.orig_span(start, end);
+        assert_eq!(
+            &raw[orig_start..orig_end],
+            "sk\u{200B}-proj-ABCDEFGHIJKLMNOPQRST"
+        );
+    }
+
+    #[test]
+    fn sk_token_guard_rejects_fps_and_keeps_real_keys() {
+        assert!(!is_plausible_sk_token("sk-learn-classifier"));
+        assert!(!is_plausible_sk_token("sk-deployment-scripts"));
+        assert!(!is_plausible_sk_token("SK-PRODUCTION-CLUSTER"));
+        assert!(is_plausible_sk_token("sk-abcdefghijklmnopqrst"));
+        assert!(is_plausible_sk_token(concat!(
+            "sk-p",
+            "roj-ABCDEFGHIJKLMNOPQRST"
+        )));
+        assert!(is_plausible_sk_token(concat!(
+            "sk-a",
+            "nt-api03-ABCDEFGHIJKLMNOPQRST"
+        )));
+        assert!(is_plausible_sk_token("SK-aB3k9zQ1mN2pR4sT"));
+    }
+
+    #[test]
+    fn unix_path_guard_distinguishes_paths_from_base64() {
+        assert!(looks_like_path_or_url("/etc/shadow"));
+        assert!(looks_like_path_or_url("/home/u/.ssh/id_rsa"));
+        assert!(looks_like_path_or_url("/var/tmp/evil.sh"));
+        assert!(looks_like_path_or_url("/workspace/src/main.rs"));
+        assert!(looks_like_path_or_url("~/.ssh/id_rsa"));
+        assert!(!looks_like_path_or_url("/9j/4AAQSkZJRgABAQ=="));
+        assert!(!looks_like_path_or_url("/9j/4AAQSkZJRg"));
+        assert!(!looks_like_path_or_url("/s3cr3t"));
+    }
+
+    #[test]
+    fn telemetry_allowlist_and_built_in_sensitive_keys() {
+        for telemetry in [
+            "token_count",
+            "token_limit",
+            "token_usage",
+            "tokenizer",
+            "max_tokens",
+            "page_token",
+        ] {
+            assert!(!is_built_in_sensitive_key(telemetry), "{telemetry}");
+            assert!(!matches_configured_key(telemetry, "token"), "{telemetry}");
+        }
+        for sensitive in [
+            "token",
+            "api_token",
+            "access_key",
+            "secret_key",
+            "credential",
+            "credentials",
+            "password",
+            "api_key",
+            "authorization",
+        ] {
+            assert!(is_built_in_sensitive_key(sensitive), "{sensitive}");
+        }
+    }
+
+    #[test]
+    fn scheme_credential_guard_rejects_prose_and_paths() {
+        assert!(!is_credential_like_scheme_value("concepts"));
+        assert!(!is_credential_like_scheme_value("functionality"));
+        assert!(!is_credential_like_scheme_value("bond"));
+        assert!(!is_credential_like_scheme_value(
+            "/etc/config/settings.json"
+        ));
+        assert!(is_credential_like_scheme_value("abc123def456ghi"));
+        assert!(is_credential_like_scheme_value("dXNlcjpwYXNzd29yZA=="));
+        assert!(is_credential_like_scheme_value("aBcDeFgHiJkLmN"));
+    }
+}

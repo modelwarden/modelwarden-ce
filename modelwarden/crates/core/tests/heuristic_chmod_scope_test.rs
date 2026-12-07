@@ -1,6 +1,6 @@
 //! The built-in `chmod_suid` and `chmod_symbolic_suid` rows match only a real
 //! mode word of a `chmod` execution, read from the command facts (owner
-//! decision 2026-10-10; command-facts parser deferred follow-up item 1).
+//! decision 2026-10-10; shared-command-parser deferred follow-up item 1).
 //! Before, their regex ran over the whole command text, so
 //! `chmod 700 d && timeout 5400 …` blocked on "5400".
 //!
@@ -254,10 +254,11 @@ fn unreadable_modes_keep_the_whole_text_match() {
     }
 }
 
-/// A literal `--reference` takes the mode from a file, and no later word can
-/// set one (GNU `chmod` refuses a mode beside `--reference`; uutils reads such
-/// words as files). An expansion after it no longer makes the mode unknown, so
-/// a number elsewhere in the text (a date) no longer blocks.
+/// R19 (false positive f56a6488, 2026-10-14): a literal `--reference` takes
+/// the mode from a file, and no later word can set one (GNU `chmod` refuses
+/// a mode beside `--reference`; uutils reads such words as files). An
+/// expansion after it no longer makes the mode unknown, so a number
+/// elsewhere in the text (a date) no longer blocks.
 #[test]
 fn a_literal_reference_fixes_the_mode_despite_later_expansions() {
     let engine = HeuristicEngine::new();

@@ -1,7 +1,7 @@
 {
   "name": "modelwarden-codex",
-  "version": "0.4.22",
-  "description": "Use ModelWarden models and inspect redacted diagnostics in Codex.",
+  "version": "0.4.23",
+  "description": "Use ModelWarden models in Codex, inspect redacted status, and run explicit preview-confirmed management actions.",
   "author": {
     "name": "ModelWarden"
   },
@@ -9,8 +9,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "ModelWarden for Codex",
-    "shortDescription": "Use ModelWarden models and diagnostics in Codex.",
-    "longDescription": "Discovers ModelWarden's public model catalog, installs a dedicated Codex profile, selects a model and reasoning effort, and refreshes the catalog through one coordinated background worker. CLI use leaves the native root configuration untouched. Desktop activation is explicit and reversible, restoring native models, status, and account quota on deactivation. Protected diagnostic tools report configured providers, cached provider health, bounded audit pages, and operational errors.",
+    "shortDescription": "Use and administer ModelWarden from Codex.",
+    "longDescription": "Discovers ModelWarden's public model catalog, installs a dedicated Codex profile, selects a model and reasoning effort, and refreshes the catalog through one coordinated background worker. CLI use leaves the native root configuration untouched. Desktop activation is explicit and reversible, restoring native models, status, and account quota on deactivation. Separate administrator tools expose redacted status and bounded route, alias, Judge, heuristic, approval, credential-reload, and provider-health actions. Every server mutation requires a direct user request, a distinct administrator credential, a read-only preview, and a fresh confirmation. Raw credentials, provider endpoints, model definitions, licensing, and proxy lifecycle remain outside the plugin's write surface.",
     "developerName": "ModelWarden",
     "category": "Productivity",
     "capabilities": [

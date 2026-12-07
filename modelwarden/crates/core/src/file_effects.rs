@@ -96,8 +96,8 @@ pub fn redirect_effect(kind: RedirectionKind, target: &str) -> Option<FileEffect
 
 /// One execution's effects on files, from its own argv.
 pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
-    // An operand resolved through a leading literal path assignment is read
-    // as its literal spelling.
+    // judge-oms-path-var-effects (review #24328): an operand resolved through
+    // a leading literal path assignment is read as its literal spelling.
     let resolved: Vec<String>;
     let argv = if execution.argv_resolved.is_empty() {
         &execution.argv

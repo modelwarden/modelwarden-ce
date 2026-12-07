@@ -1,7 +1,8 @@
-//! The judge reader's secret inventory wins inside the readable roots too.
-//! Production reads are scoped to the agent's root plus the exact files a
-//! command executes (`JudgeStageGuard::build` → `for_command`), so these pins
-//! read through a scoped guard, the way the pipeline does.
+//! Reviewer, PLAN judge-e2e §0a step 1 (D-12): the judge reader's secret
+//! inventory wins inside the readable roots too. Production reads are scoped
+//! to the agent's root plus the exact files a command executes
+//! (`JudgeStageGuard::build` → `for_command`), so these pins read through a
+//! scoped guard, the way the pipeline does.
 use serde_json::json;
 
 use super::*;
@@ -69,6 +70,7 @@ async fn the_install_files_beside_a_project_root_config_are_refused() {
         ("session-mode-policy.json", "mw-fake-policy-9999"),
         ("session-mode.key", "mw-fake-mode-key-aaaa"),
         ("judge-user-memory.json", "mw-fake-user-memory-bbbb"),
+        ("dashboard-sessions.json", "mw-fake-dashboard-sessions-eeee"),
         ("session-mode-local/note.json", "mw-fake-local-note-cccc"),
         ("modelwarden.json.credentials/judge", "mw-fake-store-dddd"),
     ];
@@ -116,6 +118,7 @@ async fn a_file_the_active_config_names_as_a_secret_is_refused() {
     write(&root.join("notes").join("todo.txt"), "ordinary note\n");
 
     let mut config = config();
+    config.api_key.clear();
     config.api_key_ref = Some(mw_core::credentials::SecretReference::File {
         path: token.clone(),
     });
@@ -124,6 +127,10 @@ async fn a_file_the_active_config_names_as_a_secret_is_refused() {
     let inner = LoopbackWrapper::default();
     let guard = scoped(&inner, &root, &config);
 
+    // `mut` is used only by the unix symlink arm below, so on Windows the
+    // binding would be flagged `unused_mut`. Gate the mutability with the arm
+    // instead of allowing the lint for the whole function.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut paths = vec![
         ("notes/tokens.txt".to_string(), "mw-fake-ref-token-eeee"),
         (

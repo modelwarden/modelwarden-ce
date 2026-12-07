@@ -1,7 +1,8 @@
-//! S2 (hook site): a hook waits for the single Free Judge slot within its
-//! request budget. A capacity timeout denies the call without counting toward
-//! the session denial limit. The audit skip reason retains the
-//! `license_capacity_timeout` wire code.
+//! S2 (hook site): a hook whose judge call is refused by the licence limit
+//! is denied with the capacity reason, and such denials never count toward
+//! the session denial limit (plan S-8). Kept outside `hook_gateway/` (C1).
+//! Since S4 a hook waits for a slot within its (here test-scaled) budget and
+//! the refusal is a `license_capacity_timeout`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,7 @@ async fn fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fixture {
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = false;
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
@@ -58,19 +60,22 @@ async fn fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fixture {
     config.loop_prevention.max_denials_per_session = 2;
     config.loop_prevention.drop_connection_on_denial_limit = true;
     configure(&mut config);
+    let config = crate::free_config::effective_config(&config);
     let path = directory.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut state = crate::server::config_write_state(Arc::new(RwLock::new(config)), path);
-    let effective = state.config.read().await.clone();
-    // Test-scaled budget: a hook's slot wait ends 200 ms after its arrival.
+    let mut state = crate::server::config_write_state(Arc::new(RwLock::new(config.clone())), path);
+    // Test-scaled budget: a hook's slot wait still ends 200 ms after its
+    // arrival (B - R is unchanged), but the outer budget and hard guard are
+    // wide so a loaded parallel run cannot push the observed 200 ms wait past
+    // the guard and answer with the wrong reason.
     state.hook_budget = crate::pipeline::capacity::HookBudget {
-        budget: Duration::from_millis(1_200),
-        reserve: Some(Duration::from_millis(1_000)),
+        budget: Duration::from_millis(5_200),
+        reserve: Some(Duration::from_millis(5_000)),
         margin: Duration::from_millis(100),
     };
     crate::pipeline::template::install_for_test(
         &state,
-        &effective,
+        &config,
         crate::pipeline::template::TemplateParts {
             judge_concurrency: Some(state.judge_concurrency.clone()),
             ..crate::pipeline::template::TemplateParts::test_stores(&state)

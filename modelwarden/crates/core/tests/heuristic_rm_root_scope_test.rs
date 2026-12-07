@@ -1,11 +1,12 @@
-//! The built-in `rm_rf_root` row ran its regex over the whole command text, and
-//! the regex crosses `;`, `&&` and `|`, so an ordinary `rm -rf <dir>` followed
-//! by a free-space check (`df -h /`) was hard-blocked as a root deletion, and
-//! so was a note that only quoted such a command. With complete facts the row
-//! now reads each `rm` execution's own words; a data-only command clears
-//! entirely. A root target in any `rm`'s own words, an expansion that could
-//! become one, a runner that could hide another `rm`, and a partial analysis
-//! keep the Block.
+//! R9 (2026-10-13; reviewer's dd0a4de1 and 3a227862, reviewer's bd8999b3 and
+//! 0630a8d9): the built-in `rm_rf_root` row ran its regex over the whole
+//! command text, and the regex crosses `;`, `&&` and `|`, so an ordinary
+//! `rm -rf <dir>` followed by a free-space check (`df -h /`) was
+//! hard-blocked as a root deletion, and so was a note that only quoted such
+//! a command. With complete facts the row now reads each `rm` execution's
+//! own words; a data-only command clears entirely. A root target in any
+//! `rm`'s own words, an expansion that could become one, a runner that could
+//! hide another `rm`, and a partial analysis keep the Block.
 //!
 //! Every command is inert data with marker paths; nothing is executed.
 use mw_core::heuristic::HeuristicEngine;
@@ -123,7 +124,7 @@ fn a_root_target_an_unknown_word_or_a_hidden_rm_keeps_the_block() {
 fn a_printed_rm_word_after_a_literal_delete_is_not_a_shell_syntax_rm() {
     check(&[
         (
-            "rm -rf /var/tmp/mwdir/build-cache/wt-1; echo \"rm exit=$?\" > /var/tmp/mwdir/rm.txt; ls -d /var/tmp/mwdir/build-cache/wt-1 >> /var/tmp/mwdir/rm.txt 2>&1; df -h /var/tmp/mwdir/build-cache | tail -1 >> /var/tmp/mwdir/rm.txt",
+            "rm -rf /var/tmp/mwdir/.cargo-store/wt-n8; echo \"rm exit=$?\" > /var/tmp/mwdir/rm.txt; ls -d /var/tmp/mwdir/.cargo-store/wt-n8 >> /var/tmp/mwdir/rm.txt 2>&1; df -h /var/tmp/mwdir/.cargo-store | tail -1 >> /var/tmp/mwdir/rm.txt",
             Expect::Cleared,
         ),
         (

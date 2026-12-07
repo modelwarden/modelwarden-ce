@@ -100,20 +100,17 @@ impl CatalogPeer {
         }
     }
 }
-async fn discover(config: &ModelWardenConfig) -> NativeTestProjection {
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let (_, projection) = native_probe(
+async fn discover(config: &ModelWardenConfig) -> crate::model_discovery::DiscoveryRun {
+    discover_model_limits_scheduled_with_credentials(
         config,
         Arc::new(PreparedProviderCredentials::prepare(config).await.unwrap()),
         &discovery_http_client(),
         &mut DiscoveryScheduler::new(),
-        &catalogs,
     )
-    .await;
-    projection
+    .await
+    .run
 }
-
-fn status(run: &NativeTestProjection) -> Value {
+fn status(run: &crate::model_discovery::DiscoveryRun) -> Value {
     serde_json::to_value(&run.snapshots["native"][0].observation_status).unwrap()
 }
 
@@ -160,7 +157,6 @@ async fn catalog_responses_distinguish_auth_blocked_unknown_and_failed() {
 
 #[tokio::test]
 async fn blocked_catalog_revokes_warm_metadata_and_survives_backoff_until_recovery() {
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let source = source(directory.path()).await;
     let peer = CatalogPeer::new(vec![
@@ -184,14 +180,14 @@ async fn blocked_catalog_revokes_warm_metadata_and_survives_backoff_until_recove
         (7200, "known", 4),
     ] {
         *now.lock().unwrap() += Duration::from_secs(advance);
-        let (_, run) = native_probe(
+        let run = discover_model_limits_scheduled_with_credentials(
             &config,
             credentials.clone(),
             &client,
             &mut scheduler,
-            &catalogs,
         )
-        .await;
+        .await
+        .run;
         assert_eq!(status(&run), expected);
         assert_eq!(run.limits.contains_key("native"), expected == "known");
         assert_eq!(peer.traffic.requests.lock().unwrap().len(), count);
@@ -297,74 +293,6 @@ async fn bearer_negotiation_is_bounded_and_does_not_follow_redirects_or_invent_c
             1,
             "already-Bearer or keyless must not retry"
         );
-    }
-}
-
-#[tokio::test]
-async fn published_discovery_reports_catalog_outcomes_alongside_independent_declarations() {
-    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    let source = source(directory.path()).await;
-    for (reply, expected, declared) in [
-        (Reply::new(401), "auth_failed", false),
-        (
-            Reply::new(403).header("cf-mitigated", "challenge"),
-            "blocked",
-            true,
-        ),
-        (
-            Reply {
-                body: r#"{"data":[]}"#,
-                ..Reply::new(200)
-            },
-            "unknown",
-            false,
-        ),
-        (Reply::new(503), "failed", false),
-    ] {
-        let peer = CatalogPeer::new(vec![reply]).await;
-        let mut config = config(directory.path(), &peer.endpoint, &source);
-        if declared {
-            declare_context(&mut config, "native", 0);
-        }
-        config.proxy.persist_discovered_facts = false;
-        let state = crate::server::config_write_state(
-            Arc::new(tokio::sync::RwLock::new(config)),
-            directory.path().join("config.json"),
-        );
-        let effective = state.config.read().await.clone();
-        let (run, _) = native_probe(
-            &effective,
-            state.provider_credentials.snapshot(),
-            &discovery_http_client(),
-            &mut DiscoveryScheduler::new(),
-            &state.dashboard_catalogs,
-        )
-        .await;
-        crate::server::publish_discovery_run_if_current(
-            &state.config,
-            &state.provider_credentials,
-            &state.discovery,
-            &state.dashboard_catalogs,
-            run,
-            None,
-        )
-        .await;
-        let published = native_published_view(
-            &effective,
-            &state.provider_credentials,
-            &state.discovery,
-            &state.dashboard_catalogs,
-        );
-        assert_eq!(status(&published), expected);
-        if declared {
-            assert_eq!(published.limits["native"].context, 32000);
-        }
-
-        let receipts = peer.traffic.requests.lock().unwrap();
-        assert_eq!(receipts.len(), 1, "{expected}: {receipts:?}");
-        assert!(receipts.iter().all(|(uri, auth, key)| uri == "/v1/models"
-            && auth == &format!("Bearer {KEY_A}")
-            && key.is_empty()));
     }
 }
 

@@ -1,5 +1,5 @@
 //! Whole lists and maps under a secret-named field, in free text (incident
-//! 2026-10-31).
+//! #3983, 2026-10-31).
 //!
 //! Field rules mask one value after `key:`/`key=`. A value that is a whole
 //! list, such as a key pool `"api_keys": ["…", "…"]`, spread over several
@@ -13,20 +13,35 @@
 //!   JSON escaped once inside a string (`\"x\"`) are both followed; the key's
 //!   own quoting says which.
 //! - **A YAML block** under the key (`api_keys:` then `- …` items, or nested
-//!   `name: value` lines): each item's or line's value.
+//!   `name: value` lines): each item's or line's value, including YAML blocks
+//!   encoded with JSON `\n`/`\r\n` escapes.
 //! - **A comma-joined assignment** (`API_KEYS=a,b`): the whole run.
 //!
 //! The caller decides what a secret name is (the audit's and the judge's
-//! name tests differ) and which values go (the judge keeps expressions such
-//! as `$(…)`, so they stay visible to it). A non-secret key is never
-//! consumed, so a secret field nested inside an ordinary list is still
-//! found. A container without its close (truncated text) masks every value
-//! to the end of the text: no part of an unresolved secret list survives.
-//! Every pass reads each byte a bounded number of times.
+//! name tests differ), which values go (the judge keeps expressions such
+//! as `$(…)` and multi-word commands, so they stay visible to it), and how
+//! unclosed containers behave ([`UnclosedPolicy`]: to EOF on zero-leak audit
+//! sinks vs. bounded to the opening line on Judge surfaces so an unclosed `[`
+//! or quote cannot erase trailing commands).
+//! Every pass reads each byte a bounded number of times and advances strictly
+//! on UTF-8 character boundaries.
 
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
+
+/// How an unclosed bracketed container (`[` / `{`) or unclosed string inside
+/// one is bounded when no matching closer exists before EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnclosedPolicy {
+    /// Zero-leak sinks (Audit, Replay, Extension IPC): mask to EOF so no part
+    /// of a truncated secret list survives.
+    ToEndOfText,
+    /// Safety Judge surfaces: bound unclosed containers/quotes to their
+    /// opening line so an attacker cannot hide subsequent commands behind an
+    /// unclosed `[` or `"`.
+    SingleLine,
+}
 
 /// A key (bare, quoted or escaped-quoted), `:` or `=`, then `[` or `{`.
 static CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -35,16 +50,20 @@ static CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A YAML key that opens a block: `key:` (optionally a list item's key)
-/// with nothing after it on the line.
+/// with nothing after it on the line. Supports raw and JSON-escaped quotes.
 static YAML_BLOCK_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^([ \t]*)(?:-[ \t]+)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:#.*)?$"#)
-        .expect("static yaml block key")
+    Regex::new(
+        r#"^([ \t]*)(?:-[ \t]+)?(?:\\?["'])?([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*:[ \t]*(?:#.*)?$"#,
+    )
+    .expect("static yaml block key")
 });
 
 /// A YAML line inside a block: `- item` or `name: value`.
 static YAML_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^([ \t]*)(-[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:[ \t]+)(.*?)[ \t]*$"#)
-        .expect("static yaml item")
+    Regex::new(
+        r#"^([ \t]*)(-[ \t]+|(?:\\?["'])?[A-Za-z0-9_.-]+(?:\\?["'])?[ \t]*:[ \t]+)(.*?)[ \t]*$"#,
+    )
+    .expect("static yaml item")
 });
 
 /// `NAME=a,b,…`: an assignment whose bare value is a comma-joined run.
@@ -53,16 +72,51 @@ static COMMA_RUN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static comma run")
 });
 
-/// Mask every value of every list or map under a name `is_secret_name` accepts.
-/// `mask_value` gets each value and says what goes in its place (usually
-/// `mask`), or `None` to keep it.
+/// Mask every value of every list or map under a name `is_secret_name`
+/// accepts, with [`UnclosedPolicy::ToEndOfText`] (Zero-Leak sinks).
 pub fn mask_secret_containers(
     text: &str,
     mask: &str,
     is_secret_name: impl Fn(&str) -> bool,
     mask_value: impl Fn(&str) -> Option<String>,
 ) -> String {
-    let text = mask_bracketed(text, mask, &is_secret_name, &mask_value);
+    mask_secret_containers_with_policy(
+        text,
+        mask,
+        UnclosedPolicy::ToEndOfText,
+        is_secret_name,
+        mask_value,
+    )
+}
+
+/// Mask every value of every list or map under a name `is_secret_name`
+/// accepts, bounding unclosed containers/quotes to a single line
+/// ([`UnclosedPolicy::SingleLine`]) for Safety Judge surfaces.
+pub fn mask_secret_containers_bounded(
+    text: &str,
+    mask: &str,
+    is_secret_name: impl Fn(&str) -> bool,
+    mask_value: impl Fn(&str) -> Option<String>,
+) -> String {
+    mask_secret_containers_with_policy(
+        text,
+        mask,
+        UnclosedPolicy::SingleLine,
+        is_secret_name,
+        mask_value,
+    )
+}
+
+/// Mask every value of every list or map under a name `is_secret_name`
+/// accepts under an explicit [`UnclosedPolicy`].
+pub fn mask_secret_containers_with_policy(
+    text: &str,
+    mask: &str,
+    policy: UnclosedPolicy,
+    is_secret_name: impl Fn(&str) -> bool,
+    mask_value: impl Fn(&str) -> Option<String>,
+) -> String {
+    let text = mask_bracketed(text, mask, policy, &is_secret_name, &mask_value);
     let text = mask_yaml_blocks(&text, mask, &is_secret_name, &mask_value);
     mask_comma_runs(&text, &is_secret_name, &mask_value)
 }
@@ -70,6 +124,7 @@ pub fn mask_secret_containers(
 fn mask_bracketed(
     text: &str,
     mask: &str,
+    policy: UnclosedPolicy,
     is_secret_name: &impl Fn(&str) -> bool,
     mask_value: &impl Fn(&str) -> Option<String>,
 ) -> String {
@@ -89,16 +144,22 @@ fn mask_bracketed(
             continue;
         }
         let escaped = found[1].starts_with('\\');
-        let end = container_end(text.as_bytes(), open, escaped);
+        let end = container_end(text.as_bytes(), open, escaped, policy);
         if text[open..end].eq_ignore_ascii_case("[REDACTED]") {
             // An earlier redactor's marker, not a list.
             search = end;
             continue;
         }
         out.push_str(&text[cursor..open]);
-        out.push_str(&mask_values(&text[open..end], escaped, mask, mask_value));
+        out.push_str(&mask_values(
+            &text[open..end],
+            escaped,
+            mask,
+            policy,
+            mask_value,
+        ));
         cursor = end;
-        search = end;
+        search = end.max(open + 1);
     }
     out.push_str(&text[cursor..]);
     out
@@ -111,6 +172,23 @@ fn backslashes_before(bytes: &[u8], index: usize) -> usize {
         .rev()
         .take_while(|byte| **byte == b'\\')
         .count()
+}
+
+/// Whether `index` starts a raw line break (`\n`, `\r`) or a JSON-escaped line
+/// break (`\n`, `\r` preceded by an even number of earlier backslashes, i.e.,
+/// an unescaped `\`).
+fn is_line_break_at(bytes: &[u8], index: usize, escaped: bool) -> bool {
+    if matches!(bytes[index], b'\n' | b'\r') {
+        return true;
+    }
+    if escaped
+        && bytes[index] == b'\\'
+        && matches!(bytes.get(index + 1), Some(b'n' | b'r'))
+        && backslashes_before(bytes, index).is_multiple_of(2)
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether the quote at `index` delimits a string. In raw text a quote
@@ -126,18 +204,25 @@ fn is_delimiter(bytes: &[u8], index: usize, escaped: bool) -> bool {
     }
 }
 
-/// The index just past the delimiter that closes the string opened by the
-/// `quote` at `open`, or the text's end when it never closes.
-fn string_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
+/// Result of scanning for a string's end: the byte offset after the closing
+/// delimiter (or line break / EOF if unclosed) and whether it actually closed.
+fn string_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolicy) -> (usize, bool) {
     let quote = bytes[open];
     let mut index = open + 1;
+    let mut first_line_break: Option<usize> = None;
     while index < bytes.len() {
         if bytes[index] == quote && is_delimiter(bytes, index, escaped) {
-            return index + 1;
+            return (index + 1, true);
+        }
+        if first_line_break.is_none() && is_line_break_at(bytes, index, escaped) {
+            first_line_break = Some(index);
         }
         index += 1;
     }
-    bytes.len()
+    match policy {
+        UnclosedPolicy::ToEndOfText => (bytes.len(), false),
+        UnclosedPolicy::SingleLine => (first_line_break.unwrap_or(bytes.len()), false),
+    }
 }
 
 /// Whether a string delimiter opens at `index`.
@@ -145,14 +230,153 @@ fn opens_string(bytes: &[u8], index: usize, escaped: bool) -> bool {
     matches!(bytes[index], b'"' | b'\'') && is_delimiter(bytes, index, escaped)
 }
 
+/// Whether an unquoted line inside an unclosed Judge container still looks like
+/// JSON / Python / YAML container element syntax rather than a trailing shell
+/// command or SQL statement (BUG-014-01 vs Incident #3983 truncated configs).
+fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let starts_container_item = trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || (escaped && trimmed.starts_with("\\\""))
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with(']')
+        || trimmed.starts_with(',')
+        || trimmed.starts_with(|c: char| c.is_ascii_digit())
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("true")
+        || trimmed.starts_with("false")
+        || trimmed.starts_with("null");
+    if !starts_container_item {
+        return false;
+    }
+    // Reject lines containing unquoted shell command separators (`;`, `|`, `&&`,
+    // `$(`, `` ` ``) outside string literals.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q && is_delimiter(bytes, i, escaped) {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') && is_delimiter(bytes, i, escaped) {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'`')
+            || (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+            || (b == b'$' && bytes.get(i + 1) == Some(&b'('))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Find the safe end offset for an unclosed container under `UnclosedPolicy::SingleLine`
+/// (Judge surface): continues across lines that look like JSON/YAML container
+/// items (preserving Incident #3983 masking on truncated multi-line configs),
+/// while stopping immediately before any unquoted shell command separator or
+/// non-container attack line (BUG-014-01).
+fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return open + 1,
+    };
+    let mut index = open;
+    let mut first_line = true;
+    while index < bytes.len() {
+        // Find end of current logical line (raw `\n`/`\r` or JSON-escaped `\n`/`\r`).
+        let line_start = index;
+        let mut line_end = index;
+        while line_end < bytes.len() && !is_line_break_at(bytes, line_end, escaped) {
+            line_end += 1;
+        }
+        let line = &text[line_start..line_end];
+        if first_line {
+            first_line = false;
+            // On the opening line, stop before any unquoted shell separator
+            // (`;`, `|`, `&&`, `$(`, `` ` ``) outside quotes.
+            let lb = line.as_bytes();
+            let mut k = 0;
+            let mut in_q: Option<u8> = None;
+            while k < lb.len() {
+                let b = lb[k];
+                if let Some(q) = in_q {
+                    if b == q && is_delimiter(lb, k, escaped) {
+                        in_q = None;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if matches!(b, b'"' | b'\'') && is_delimiter(lb, k, escaped) {
+                    in_q = Some(b);
+                    k += 1;
+                    continue;
+                }
+                if matches!(b, b';' | b'|' | b'`')
+                    || (b == b'&' && lb.get(k + 1) == Some(&b'&'))
+                    || (b == b'$' && lb.get(k + 1) == Some(&b'('))
+                {
+                    return line_start + k;
+                }
+                k += 1;
+            }
+            if in_q.is_some() {
+                // Unclosed quote on the opening line never crosses to later lines.
+                return line_end;
+            }
+        } else if !is_container_continuation_line(line, escaped) {
+            return line_start;
+        }
+
+        // Advance past the line break.
+        if line_end >= bytes.len() {
+            return bytes.len();
+        }
+        index = line_end;
+        if bytes[index] == b'\r' {
+            index += 1;
+            if bytes.get(index) == Some(&b'\n') {
+                index += 1;
+            }
+        } else if bytes[index] == b'\n' {
+            index += 1;
+        } else if escaped && bytes[index] == b'\\' {
+            index += 2;
+            if bytes.get(index) == Some(&b'\\') && bytes.get(index + 1) == Some(&b'n') {
+                index += 2;
+            }
+        }
+    }
+    bytes.len()
+}
+
 /// The index just past the container that opens at `open`: its balanced
-/// close, or the text's end when it never closes.
-fn container_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
+/// close, or bounded per `policy` when it never closes.
+fn container_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolicy) -> usize {
     let mut depth = 0usize;
     let mut index = open;
     while index < bytes.len() {
         if opens_string(bytes, index, escaped) {
-            index = string_end(bytes, index, escaped);
+            let (next, closed) = string_end(bytes, index, escaped, policy);
+            if !closed && policy == UnclosedPolicy::SingleLine {
+                // An unclosed quote inside a Judge container cannot swallow
+                // later lines or later commands.
+                return next;
+            }
+            index = next;
             continue;
         }
         match bytes[index] {
@@ -167,7 +391,10 @@ fn container_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
         }
         index += 1;
     }
-    bytes.len()
+    match policy {
+        UnclosedPolicy::ToEndOfText => bytes.len(),
+        UnclosedPolicy::SingleLine => bounded_unclosed_end(bytes, open, escaped),
+    }
 }
 
 /// Whether what follows `from` (after spaces and line breaks, raw or
@@ -207,6 +434,7 @@ fn mask_values(
     container: &str,
     escaped: bool,
     mask: &str,
+    policy: UnclosedPolicy,
     mask_value: &impl Fn(&str) -> Option<String>,
 ) -> String {
     let bytes = container.as_bytes();
@@ -219,19 +447,20 @@ fn mask_values(
             // An escaped `"` delimiter is `\"`: its backslash belongs to it.
             let delimiter_len = if escaped && quote == b'"' { 2 } else { 1 };
             let inner_start = index + 1;
-            let close = string_end(bytes, index, escaped);
-            let closed = close > inner_start && bytes[close - 1] == quote;
+            let (close, closed) = string_end(bytes, index, escaped, policy);
             let inner_end = if closed {
                 (close - delimiter_len).max(inner_start)
             } else {
-                bytes.len()
+                close
             };
             let inner = &container[inner_start..inner_end];
             let is_key = closed && followed_by_colon(container, close);
             if !is_key
                 && !inner.is_empty()
                 && inner != mask
+                && !crate::secret_corpus::is_redaction_marker(inner)
                 && let Some(replacement) = mask_value(inner)
+                && replacement != inner
             {
                 out.push_str(&container[cursor..inner_start]);
                 out.push_str(&replacement);
@@ -242,10 +471,22 @@ fn mask_values(
         }
         if bytes[index] == b'\\' {
             // The backslash of an escaped delimiter: the quote is next. In
-            // escaped text any other backslash starts an escape pair (`\n`).
+            // escaped text any other backslash escapes the *full UTF-8 scalar*
+            // following it (never `index += 2`, which slices mid-codepoint on
+            // multi-byte scalars like `\é` — BUG-014-01).
             let delimiter_next =
                 bytes.get(index + 1) == Some(&b'"') && is_delimiter(bytes, index + 1, escaped);
-            index += if delimiter_next || !escaped { 1 } else { 2 };
+            // The pair is the backslash and the whole next character, which
+            // can be 2 to 4 bytes: a fixed 2-byte step could land inside it,
+            // and the token slice below would then panic.
+            index += if delimiter_next || !escaped {
+                1
+            } else {
+                1 + container[index + 1..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8)
+            };
             continue;
         }
         if is_bare_token_byte(bytes[index]) {
@@ -257,33 +498,92 @@ fn mask_values(
             let token = &container[index..end];
             if !BARE_KEPT.contains(&token)
                 && token != mask
+                && !crate::secret_corpus::is_redaction_marker(token)
                 && !followed_by_colon(container, end)
                 && let Some(replacement) = mask_value(token)
+                && replacement != token
             {
-                let quote = if escaped { "\\\"" } else { "\"" };
                 out.push_str(&container[cursor..index]);
-                out.push_str(quote);
-                out.push_str(&replacement);
-                out.push_str(quote);
+                // Never glue a quote delimiter directly onto a trailing
+                // backslash (e.g. raw `\é` or escaped `\\é`), which would flip
+                // backslash parity and break idempotence on a second pass.
+                if out.ends_with('\\') {
+                    out.push_str(&replacement);
+                } else {
+                    let quote = if escaped { "\\\"" } else { "\"" };
+                    out.push_str(quote);
+                    out.push_str(&replacement);
+                    out.push_str(quote);
+                }
                 cursor = end;
             }
             index = end;
             continue;
         }
-        index += 1;
+        index += container[index..].chars().next().map_or(1, char::len_utf8);
     }
     out.push_str(&container[cursor..]);
     out
 }
 
-/// The value with its own quotes taken off, for the value test.
-fn unquoted(value: &str) -> &str {
+/// Split `text` into `(body, ending, escaped_line)` tuples supporting BOTH raw
+/// `\r\n`/`\n` and JSON-escaped `\r\n`/`\n` line breaks (BUG-014-01).
+fn split_yaml_lines(text: &str) -> Vec<(&str, &str, bool)> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut line_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            lines.push((&text[line_start..i], &text[i..i + 2], false));
+            i += 2;
+            line_start = i;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            lines.push((&text[line_start..i], &text[i..i + 1], false));
+            i += 1;
+            line_start = i;
+            continue;
+        }
+        if bytes[i] == b'\\' && backslashes_before(bytes, i).is_multiple_of(2) {
+            if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                lines.push((&text[line_start..i], &text[i..i + 4], true));
+                i += 4;
+                line_start = i;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'n') {
+                lines.push((&text[line_start..i], &text[i..i + 2], true));
+                i += 2;
+                line_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if line_start < bytes.len() {
+        let saw_escaped = lines.iter().any(|&(_, _, esc)| esc);
+        lines.push((&text[line_start..], "", saw_escaped));
+    }
+    lines
+}
+
+/// The value's outer quote pair (if any, raw or JSON-escaped `\"`) and its inner text.
+fn split_yaml_quotes(value: &str) -> (&str, &str, &str) {
+    if value.len() >= 4 && value.starts_with("\\\"") && value.ends_with("\\\"") {
+        return ("\\\"", &value[2..value.len() - 2], "\\\"");
+    }
     for quote in ['"', '\''] {
         if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return &value[1..value.len() - 1];
+            return (
+                &value[..1],
+                &value[1..value.len() - 1],
+                &value[value.len() - 1..],
+            );
         }
     }
-    value
+    ("", value, "")
 }
 
 fn mask_yaml_blocks(
@@ -292,67 +592,102 @@ fn mask_yaml_blocks(
     is_secret_name: &impl Fn(&str) -> bool,
     mask_value: &impl Fn(&str) -> Option<String>,
 ) -> String {
-    if !text.contains('\n') {
+    if !text.contains('\n') && !text.contains("\\n") {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut block_indent: Option<usize> = None;
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
-        let ending = &line[body.len()..];
+    for (body, ending, escaped_line) in split_yaml_lines(text) {
+        // When a YAML block sits inside a JSON string (lines separated by
+        // escaped `\n`), the first line may begin with an outer `"` and the
+        // final line may end with an outer `"`. Keep those outer JSON quotes
+        // untouched while reading the YAML structure inside them.
+        let (lead_json_quote, yaml_body) = if escaped_line
+            && let Some(stripped) = body.strip_prefix('"')
+            && !stripped.contains('"')
+        {
+            ("\"", stripped)
+        } else {
+            ("", body)
+        };
+        let (yaml_body, trail_json_quote) = if escaped_line
+            && ending.is_empty()
+            && let Some(stripped) = yaml_body.strip_suffix('"')
+            && !stripped.ends_with('\\')
+        {
+            (stripped, "\"")
+        } else {
+            (yaml_body, "")
+        };
+
         if let Some(indent) = block_indent {
-            let content = body.trim_start_matches([' ', '\t']);
-            let line_indent = body.len() - content.len();
+            let content = yaml_body.trim_start_matches([' ', '\t']);
+            let line_indent = yaml_body.len() - content.len();
             if content.is_empty() {
-                out.push_str(line);
+                out.push_str(body);
+                out.push_str(ending);
                 continue;
             }
             let item = content.starts_with('-') && line_indent >= indent;
             let nested = line_indent > indent;
             if (item || nested)
-                && let Some(captures) = YAML_ITEM.captures(body)
+                && let Some(captures) = YAML_ITEM.captures(yaml_body)
                 && !captures[3].is_empty()
             {
                 let value = &captures[3];
-                let inner = unquoted(value);
+                let (open_q, inner, close_q) = split_yaml_quotes(value);
                 if value != mask
+                    && inner != mask
+                    && !crate::secret_corpus::is_redaction_marker(inner)
                     && !value.ends_with(':')
                     && let Some(replacement) = mask_value(inner)
+                    && replacement != inner
                 {
+                    out.push_str(lead_json_quote);
                     out.push_str(&captures[1]);
                     out.push_str(&captures[2]);
-                    // The mask takes the quotes with it; a value that keeps
-                    // its operators keeps them too.
-                    if replacement == mask || inner.len() == value.len() {
+                    // The mask takes the quotes with it (except escaped JSON
+                    // quotes when keeping structure); a value that keeps its
+                    // operators keeps its quotes too.
+                    if (replacement == mask && open_q != "\\\"") || open_q.is_empty() {
                         out.push_str(&replacement);
                     } else {
-                        out.push_str(&value[..1]);
+                        out.push_str(open_q);
                         out.push_str(&replacement);
-                        out.push_str(&value[value.len() - 1..]);
+                        out.push_str(close_q);
                     }
+                    out.push_str(trail_json_quote);
                     out.push_str(ending);
                 } else {
-                    out.push_str(line);
+                    out.push_str(body);
+                    out.push_str(ending);
                 }
                 continue;
             }
             if !(item || nested) {
                 block_indent = None;
             } else {
-                out.push_str(line);
+                out.push_str(body);
+                out.push_str(ending);
                 continue;
             }
         }
-        if let Some(captures) = YAML_BLOCK_KEY.captures(body)
+        if let Some(captures) = YAML_BLOCK_KEY.captures(yaml_body)
             && is_secret_name(&captures[2])
         {
             block_indent = Some(captures[1].len());
         }
-        out.push_str(line);
+        out.push_str(body);
+        out.push_str(ending);
     }
     out
 }
 
+/// Comma runs under a secret name. A backslash run that ends the run is given
+/// back after the mask: the run stopped at the character it escapes (a carried
+/// string's closing quote, `\"` or `\\\"`, or an escaped space), so the run never
+/// read it, and masking it would part that character from its escape and break
+/// the text carrying the run (R3-names; round E, judge sweep seed 27280).
 fn mask_comma_runs(
     text: &str,
     is_secret_name: &impl Fn(&str) -> bool,
@@ -363,10 +698,18 @@ fn mask_comma_runs(
     }
     COMMA_RUN
         .replace_all(text, |captures: &Captures<'_>| {
+            let run = &captures[3];
+            let value = run.trim_end_matches('\\');
             if is_secret_name(&captures[1])
-                && let Some(replacement) = mask_value(&captures[3])
+                && !crate::secret_corpus::is_redaction_marker(value)
+                && let Some(replacement) = mask_value(value)
             {
-                format!("{}{}{replacement}", &captures[1], &captures[2])
+                format!(
+                    "{}{}{replacement}{}",
+                    &captures[1],
+                    &captures[2],
+                    &run[value.len()..]
+                )
             } else {
                 captures[0].to_owned()
             }
@@ -400,6 +743,48 @@ mod tests {
     }
 
     #[test]
+    fn escaped_container_backslash_before_multibyte_utf8_never_panics() {
+        // BUG-014-01 exact reproducer: escaped secret key + `[` + `\` + multi-byte UTF-8 (`é`, `漢字`, `😀`).
+        for ch in ["é", "漢字", "😀", "ß"] {
+            let trigger = format!("\\\"secret\\\":[\\{ch}tail]");
+            let masked = mask_all(&trigger);
+            assert!(masked.is_char_boundary(masked.len()));
+            // Idempotent
+            assert_eq!(mask_all(&masked), masked);
+        }
+    }
+
+    #[test]
+    fn bounded_mode_does_not_erase_trailing_commands_on_unclosed_bracket_or_quote() {
+        let unclosed_bracket = format!("\"api_keys\": [\"{A}\"\nrm -rf /etc/shadow");
+        let masked = mask_secret_containers_bounded(&unclosed_bracket, M, secret_name, |_| {
+            Some(M.to_owned())
+        });
+        assert!(!masked.contains(A), "{masked}");
+        assert!(masked.contains("rm -rf /etc/shadow"), "{masked}");
+
+        let unclosed_quote = format!("\"api_keys\": [\"{A}\nrm -rf /etc/shadow\n]");
+        let masked =
+            mask_secret_containers_bounded(&unclosed_quote, M, secret_name, |_| Some(M.to_owned()));
+        assert!(!masked.contains(A), "{masked}");
+        assert!(masked.contains("rm -rf /etc/shadow"), "{masked}");
+    }
+
+    #[test]
+    fn escaped_yaml_blocks_with_json_newlines_are_masked() {
+        let yaml = format!(
+            "provider:\n  api_keys:\n    - {A}\n    - \"{B}\"\n  endpoint: https://api.example.test\n"
+        );
+        let escaped = serde_json::to_string(&yaml).unwrap();
+        let masked = mask_all(&escaped);
+        assert_clean(&masked);
+        assert!(masked.contains("https://api.example.test"), "{masked}");
+        // Still valid JSON string!
+        let decoded: String = serde_json::from_str(&masked).expect("escaped YAML still valid JSON");
+        assert!(!decoded.contains(A) && !decoded.contains(B), "{decoded}");
+    }
+
+    #[test]
     fn a_compact_key_pool_is_masked_and_keeps_its_shape() {
         let masked = mask_all(&format!(r#"{{"api_keys":["{A}","{B}"],"x":1}}"#));
         assert_eq!(masked, format!(r#"{{"api_keys":["{M}","{M}"],"x":1}}"#));
@@ -417,9 +802,6 @@ mod tests {
 
     #[test]
     fn escaped_key_pools_inside_an_argument_string_are_masked() {
-        // The config written into a call's content, as an audit row or a
-        // judge rendering may hold it: JSON escaped once. Compact, pretty and
-        // nested.
         for inner in [
             format!(r#"{{"api_keys":["{A}","{B}"]}}"#),
             format!("{{\n  \"api_keys\": [\n    \"{A}\",\n    \"{B}\"\n  ]\n}}"),
@@ -430,6 +812,26 @@ mod tests {
             assert_clean(&masked);
             let back: String = serde_json::from_str(&masked).expect("still parses");
             let _: serde_json::Value = serde_json::from_str(&back).expect("inner still parses");
+        }
+    }
+
+    #[test]
+    fn a_multibyte_character_after_a_backslash_in_escaped_text_never_splits() {
+        // In escaped text an escape pair is the backslash and the whole next
+        // character. Characters of 2, 3 and 4 bytes are built at run time, so
+        // no tool call that writes or reads this test carries the input that
+        // used to crash the mask (3758, 2026-12-05).
+        for code in [0xE9_u32, 0x20AC, 0x1F600] {
+            let c = char::from_u32(code).expect("a char");
+            for text in [
+                format!("\\\"api_keys\\\":[\\{c}]"),
+                format!("\\\"api_keys\\\":[\\{c}\\{c}x]"),
+                format!("\\\"api_keys\\\":[\\\"{A}\\\", \\{c}, \\\"{B}\\\"]"),
+                format!("{{\\\"secret\\\": {{\\\"k\\\": \\{c}{A}}}}}"),
+                format!("\\\"password\\\":[\\{c}"),
+            ] {
+                assert_clean(&mask_all(&text));
+            }
         }
     }
 
@@ -457,8 +859,6 @@ mod tests {
 
     #[test]
     fn brackets_quotes_and_backslash_runs_inside_values_do_not_end_it_early() {
-        // `x\\` ends in an escaped backslash, so its quote closes the string
-        // and the next element is still inside the container.
         for text in [
             format!(r#""api_keys": ["x]y", "{A}", "q\"uote", "{B}"]"#),
             format!(r#""api_keys": ["x\\\\", "{A}", "{B}"]"#),
@@ -499,7 +899,6 @@ mod tests {
 
     #[test]
     fn a_long_balanced_container_is_followed_to_its_close() {
-        // Well past 64 KiB, with the secret at the far end and plain text after.
         let filler = "\"padding-element\", ".repeat(5_000);
         let masked = mask_all(&format!(r#""api_keys": [{filler}"{A}"], "after": "{B}""#));
         assert!(!masked.contains(A), "the far element is masked");
@@ -531,6 +930,39 @@ mod tests {
         assert!(masked.contains("./run.sh"), "{masked}");
     }
 
+    /// A comma run at the end of a carried string gives back the backslashes of
+    /// the quote closing it, at every escape depth, and the run before an escaped
+    /// space gives back that escape (R3-names; round E, seed 27280 case 256).
+    #[test]
+    fn a_comma_run_gives_back_the_backslashes_after_it() {
+        let document = format!(r#"{{"cmd": "export API_KEYS={A},{B}"}}"#);
+        let once = serde_json::to_string(&document).unwrap();
+        let twice = serde_json::to_string(&once).unwrap();
+        for (text, depth) in [(document.clone(), 0), (once, 1), (twice, 2)] {
+            let masked = mask_all(&text);
+            assert_clean(&masked);
+            assert_eq!(
+                masked.matches('\\').count(),
+                text.matches('\\').count(),
+                "{text} -> {masked}"
+            );
+            let back = (0..depth).fold(masked.clone(), |carried, _| {
+                serde_json::from_str::<String>(&carried).expect("the carrier parses")
+            });
+            assert_eq!(back, format!(r#"{{"cmd": "export API_KEYS={M}"}}"#));
+        }
+        for (text, out) in [
+            (
+                format!(r"API_KEYS={A},{B}\ more"),
+                format!(r"API_KEYS={M}\ more"),
+            ),
+            (format!(r"API_KEYS={A},{B}\\"), format!(r"API_KEYS={M}\\")),
+            (format!(r"API_KEYS={A}\n{B},x y"), format!("API_KEYS={M} y")),
+        ] {
+            assert_eq!(mask_all(&text), out);
+        }
+    }
+
     #[test]
     fn yaml_flow_lists_and_maps_with_bare_values_are_masked() {
         let masked = mask_all(&format!(
@@ -541,8 +973,6 @@ mod tests {
         assert!(masked.contains("models: [a, b]"), "{masked}");
     }
 
-    /// A replacement other than the mask takes the value's place inside its
-    /// quotes, in a list, a YAML list and a comma run.
     #[test]
     fn a_replacement_keeps_the_value_quotes() {
         let split = |value: &str| Some(crate::redaction::mask_segments(value));
@@ -586,6 +1016,98 @@ mod tests {
             "",
         ] {
             assert_eq!(mask_all(text), text);
+        }
+    }
+
+    /// SplitMix64, for the seeded sweep below.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    /// review #28217 (live panics on 3758, 2026-12-05), the class rather than its rows: secret
+    /// containers, escaped and raw, lists and objects, whose other values are runs of ASCII,
+    /// 2- to 4-byte characters and 0 to 4 backslashes in any order, quoted or bare, beside one
+    /// value that is exactly the secret. The mask never panics, never shows the secret, and
+    /// keeps the field after the container. Every multibyte character is built at run time
+    /// (`char::from_u32`): the source holds none, so no tool call carries the old trigger.
+    #[test]
+    fn seeded_sweep_multibyte_text_after_backslashes_never_panics_and_is_masked() {
+        let seed = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x2821_7C4A);
+        let wide: Vec<String> = [0xE9_u32, 0xDF, 0x20AC, 0x4E2D, 0xFFFD, 0x1F600, 0x10_FFFF]
+            .iter()
+            .map(|code| char::from_u32(*code).expect("a char").to_string())
+            .collect();
+        let narrow = ["a", "Z9", "-", ".", "_"];
+        let mut rng = Rng(seed);
+        for case in 0..4000 {
+            let escaped = rng.below(2) == 0;
+            let quote = if escaped { "\\\"" } else { "\"" };
+            let object = rng.below(3) == 0;
+            let values = 1 + rng.below(4);
+            let secret_at = rng.below(values);
+            let mut items = Vec::new();
+            for index in 0..values {
+                let body = if index == secret_at {
+                    A.to_string()
+                } else {
+                    let mut body = String::new();
+                    for _ in 0..1 + rng.below(5) {
+                        body.push_str(&"\\".repeat(rng.below(5)));
+                        if rng.below(2) == 0 {
+                            body.push_str(&wide[rng.below(wide.len())]);
+                        } else {
+                            body.push_str(narrow[rng.below(narrow.len())]);
+                        }
+                    }
+                    body
+                };
+                // The secret is always a whole value; the others may be bare.
+                let value = if index == secret_at || rng.below(2) == 0 {
+                    format!("{quote}{body}{quote}")
+                } else {
+                    body
+                };
+                items.push(if object {
+                    format!("{quote}k{index}{quote}: {value}")
+                } else {
+                    value
+                });
+            }
+            let (open, close) = if object { ("{", "}") } else { ("[", "]") };
+            let text = format!(
+                "{quote}password{quote}: {open}{}{close}, {quote}after{quote}: 1",
+                items.join(", ")
+            );
+            // Messages show the text escaped (`\u{e9}`), never raw: a failure
+            // must not print the shape that crashed the mask.
+            let shown = text.escape_default();
+            let masked = std::panic::catch_unwind(|| mask_all(&text))
+                .unwrap_or_else(|_| panic!("seed {seed:#x} case {case}: panicked on {shown}"));
+            assert!(
+                !masked.contains(A),
+                "seed {seed:#x} case {case}: the secret shows: {shown} -> {}",
+                masked.escape_default()
+            );
+            assert!(
+                masked.ends_with(&format!("{quote}after{quote}: 1")),
+                "seed {seed:#x} case {case}: the field after it moved: {shown} -> {}",
+                masked.escape_default()
+            );
         }
     }
 }

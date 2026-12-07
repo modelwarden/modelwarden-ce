@@ -424,8 +424,18 @@ fn assert_disarmed_shell_item(item: &Value, call_id: &str, original_marker: &str
         arguments.get("command").is_none(),
         "do not emit the legacy command key into stock exec_command: {arguments:?}"
     );
+    let cmd = arguments["cmd"].as_str().unwrap();
+    // P1 embeds the call's own identity `(call <call_id>, replaced by ModelWarden, not your output)`
+    // inside the inert stub; this fixture deliberately embeds `original_marker` inside `call_id`,
+    // so strip only that exact P1 identity note before asserting zero payload disclosure.
+    let p1_origin_note = format!("(call {call_id}, replaced by ModelWarden, not your output)");
     assert!(
-        !arguments.to_string().contains(original_marker),
+        cmd.contains(&p1_origin_note),
+        "disarmed stub must retain P1 call identity note: {cmd}"
+    );
+    let stripped_cmd = cmd.replace(&p1_origin_note, "");
+    assert!(
+        !stripped_cmd.contains(original_marker),
         "original blocked payload leaked into disarmed arguments: {arguments:?}"
     );
 }
@@ -494,7 +504,8 @@ fn assert_native_custom_deny_text_response(body: &str, stream: bool, reason: &st
 }
 
 fn assert_no_original_marker(body: &str, marker: &str) {
-    fn remove_identity_fields(value: &mut Value) {
+    let p1_origin_note = format!("(call call-{marker}, replaced by ModelWarden, not your output)");
+    fn remove_identity_fields(value: &mut Value, p1_origin_note: &str) {
         match value {
             Value::Object(object) => {
                 // This fixture deliberately embeds the marker in identity.
@@ -504,10 +515,15 @@ fn assert_no_original_marker(body: &str, marker: &str) {
                     object.remove(key);
                 }
                 for value in object.values_mut() {
-                    remove_identity_fields(value);
+                    remove_identity_fields(value, p1_origin_note);
                 }
             }
-            Value::Array(values) => values.iter_mut().for_each(remove_identity_fields),
+            Value::Array(values) => values
+                .iter_mut()
+                .for_each(|v| remove_identity_fields(v, p1_origin_note)),
+            Value::String(text) if text.contains(p1_origin_note) => {
+                *text = text.replace(p1_origin_note, "");
+            }
             _ => {}
         }
     }
@@ -516,7 +532,7 @@ fn assert_no_original_marker(body: &str, marker: &str) {
         .unwrap_or_else(|_| stream_values(body));
     assert!(!values.is_empty(), "response must contain parseable values");
     for mut value in values {
-        remove_identity_fields(&mut value);
+        remove_identity_fields(&mut value, &p1_origin_note);
         assert!(
             !value.to_string().contains(marker),
             "original blocked payload leaked across the native Responses boundary: {value}"

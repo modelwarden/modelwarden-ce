@@ -1,9 +1,16 @@
-//! Request-local resolution of customer-supplied Judge credentials.
-use mw_core::config::{ModelWardenConfig, ProviderConfig};
+//! Request-local Judge provider resolution (Community Edition — BYO only).
+
+use mw_core::config::{
+    JudgeLicenseProviderRef, ModelWardenConfig, ProviderAuthStyle, ProviderConfig,
+};
 use mw_core::provider_credentials::PreparedProviderCredentials;
+use mw_core::types::ProviderAuthConfig;
 
 pub(crate) type ResolvedJudgeChain = Vec<Result<ProviderConfig, String>>;
 
+/// One-shot callers have no shared publisher. Admit sources once for the
+/// complete operation, keeping missing accounts isolated and fail-closed.
+/// Literal-only configurations require neither source I/O nor a blocking task.
 pub(crate) async fn prepare_standalone_judge_credentials(
     config: &ModelWardenConfig,
 ) -> Option<PreparedProviderCredentials> {
@@ -25,16 +32,30 @@ pub(crate) async fn resolve_standalone_judge_chain(
     config: &ModelWardenConfig,
 ) -> ResolvedJudgeChain {
     let credentials = prepare_standalone_judge_credentials(config).await;
-    resolve_runtime_judge_chain_with_credentials(config, credentials.as_ref())
+    config
+        .judge
+        .retain_enabled_slots(resolve_judge_chain_with_credentials(
+            config,
+            credentials.as_ref(),
+        ))
 }
 
+/// Resolve local references only from the admitted generation.
+/// Licensed/managed judge providers are unavailable in Community Edition.
 pub(crate) fn resolve_judge_chain_with_credentials(
     config: &ModelWardenConfig,
     credentials: Option<&PreparedProviderCredentials>,
 ) -> ResolvedJudgeChain {
     config.resolve_judge_chain_with_all_resolvers(
+        resolve_license_provider,
         |reference| {
             let binding = ProviderConfig::reference(reference, 0);
+            let provider = config.resolve_provider_metadata(&binding)?;
+            if provider.auth_style == Some(ProviderAuthStyle::None)
+                || matches!(provider.auth, Some(ProviderAuthConfig::OpenAiOAuth { .. }))
+            {
+                return config.resolve_provider_config(&binding);
+            }
             match credentials {
                 Some(credentials) => credentials.resolve_provider(config, &binding),
                 None => config.resolve_provider_config(&binding),
@@ -50,6 +71,7 @@ pub(crate) fn resolve_judge_chain_with_credentials(
     )
 }
 
+/// Resolve the chain used by one complete runtime evaluation.
 pub(crate) fn resolve_runtime_judge_chain_with_credentials(
     config: &ModelWardenConfig,
     credentials: Option<&PreparedProviderCredentials>,
@@ -57,4 +79,14 @@ pub(crate) fn resolve_runtime_judge_chain_with_credentials(
     config
         .judge
         .retain_enabled_slots(resolve_judge_chain_with_credentials(config, credentials))
+}
+
+fn resolve_license_provider(reference: &JudgeLicenseProviderRef) -> Result<ProviderConfig, String> {
+    reference
+        .validate()
+        .map_err(|error| format!("Licensed judge provider reference is invalid: {error}"))?;
+    Err(format!(
+        "Licensed judge provider '{}' is unavailable in Community Edition",
+        reference.credential_ref
+    ))
 }

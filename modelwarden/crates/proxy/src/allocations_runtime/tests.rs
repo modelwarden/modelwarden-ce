@@ -6,6 +6,12 @@ use mw_core::allocations::{
 use std::{future::Future, task::Poll};
 use tempfile::TempDir;
 
+#[path = "expiry_tests.rs"]
+mod expiry_tests;
+
+#[path = "learning_tests.rs"]
+mod learning_tests;
+
 #[path = "activity_tests.rs"]
 mod activity_tests;
 
@@ -510,8 +516,10 @@ fn observation(view: &AllocationLookupSnapshot) -> AllocationObservation {
         command: "echo counted",
         tool_name: "shell",
         route_scope: None,
+        context_scope: None,
         workspace_root: Path::new("/tmp"),
         now: Utc::now(),
+        allow_live_judge: false,
     })
     .unwrap()
     .unwrap()
@@ -931,8 +939,10 @@ async fn released_request_capture_keeps_an_immutable_view_after_store_mutation()
         command: "echo counted",
         tool_name: "shell",
         route_scope: None,
+        context_scope: None,
         workspace_root: Path::new("/tmp"),
         now: Utc::now(),
+        allow_live_judge: false,
     };
     let old_match = old.lookup(query()).unwrap().unwrap();
     let active = runtime.snapshot().await.snapshot;
@@ -958,9 +968,26 @@ async fn released_request_capture_keeps_an_immutable_view_after_store_mutation()
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 0);
 }
 
-/// An admitted evaluation permit holds a ticket and releases the operation
-/// guard. Four permits can overlap and record usage and activity while a
-/// publication, a request capture, and a saved-allocation read proceed.
+fn overlap_learning(session: &str) -> AllocationLearningInput<'_> {
+    AllocationLearningInput {
+        command: "echo overlap-learning",
+        tool_name: "shell",
+        route_scope: Some("canonical-route"),
+        context_scope: None,
+        verdict: AllocationVerdict::Allow,
+        confidence: 99,
+        risk_tier: 0,
+        header_session_id: Some(session),
+        rejudge: None,
+    }
+}
+
+/// Owner #3535, fix 2: an admitted permit holds a ticket, not the operation
+/// guard. Permits are admitted together (the barrier completes only if all
+/// four are held at once), each records its usage, activity and learning,
+/// and the counts add up. Meanwhile a publication, a request capture (the
+/// chat/messages/responses handlers take it under the config writer) and a
+/// dashboard read do not wait for them.
 #[tokio::test]
 async fn permits_overlap_and_their_usage_adds_up() {
     const PERMITS: usize = 4;
@@ -969,7 +996,7 @@ async fn permits_overlap_and_their_usage_adds_up() {
     let admitted = Arc::new(tokio::sync::Barrier::new(PERMITS + 1));
     let recorded = Arc::new(tokio::sync::Barrier::new(PERMITS + 1));
     let tasks = (0..PERMITS)
-        .map(|_| {
+        .map(|index| {
             let runtime = runtime.clone();
             let view = view.clone();
             let admitted = admitted.clone();
@@ -988,6 +1015,12 @@ async fn permits_overlap_and_their_usage_adds_up() {
                     })
                     .await;
                 permit.record_activity(AllocationActivityEvent::Miss).await;
+                let session = format!("overlap-session-{index}");
+                let learned = permit
+                    .learn_from_judge(&view, overlap_learning(&session), Utc::now())
+                    .await
+                    .unwrap();
+                assert!(learned.changed, "{learned:?}");
                 // Still admitted while the others record.
                 recorded.wait().await;
                 drop(permit);
@@ -1024,14 +1057,22 @@ async fn permits_overlap_and_their_usage_adds_up() {
     let entry = &after.snapshot.document.entries[0];
     assert_eq!(entry.counts.seen, PERMITS as u64);
     assert_eq!(entry.counts.asked, PERMITS as u64);
+    assert_eq!(after.snapshot.document.learning_candidates.len(), 1);
+    assert_eq!(
+        after.snapshot.document.learning_candidates[0]
+            .dual_gate
+            .distinct_sessions,
+        PERMITS
+    );
     assert!(runtime.inner.operation.lock().await.dirty);
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 0);
 }
 
-/// A disabling config still waits for every admitted evaluation, not only the
-/// first, and flushes the usage of all of them. Its wait holds no operation
-/// guard, so the evaluations' usage updates, dashboard reads and publications
-/// go on meanwhile. A permit admitted after the disable retires its old ticket.
+/// Ledger's edge (owner #3535, fix 2): a disabling config still waits for
+/// every admitted evaluation, not only the first, and flushes the usage of
+/// all of them. Its wait holds no operation guard, so the evaluations' usage
+/// updates, dashboard reads and publications go on meanwhile. A permit
+/// admitted after the disable retires its old ticket.
 #[tokio::test]
 async fn disable_waits_for_every_in_flight_ticket_and_flushes_their_usage() {
     let directory = owned_temp();
@@ -1100,11 +1141,12 @@ async fn disable_waits_for_every_in_flight_ticket_and_flushes_their_usage() {
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 0);
 }
 
-/// A config change that keeps saved decisions enabled can finish while an
-/// admitted permit is held. The permit's later usage belongs to the retired
-/// generation, so it leaves the current saved decisions and diagnostics intact.
+/// Fix 2 behaviour change: a config change that keeps saved decisions on no
+/// longer waits for an admitted evaluation. That evaluation's later usage and
+/// learning were captured for the old config, so both retire: no mutation,
+/// no dirty write and no error.
 #[tokio::test]
-async fn config_change_while_a_permit_is_held_retires_its_usage() {
+async fn config_change_while_a_permit_is_held_retires_its_learning_and_usage() {
     let runtime = runtime_with_counted_entry(None).await;
     let view = counted_view(&runtime).await;
     let usage = observation(&view);
@@ -1123,15 +1165,24 @@ async fn config_change_while_a_permit_is_held_retires_its_usage() {
         permit.observe_effective(usage, None).await.unwrap(),
         AllocationObservationResult::Retired { version }
     );
+    let learned = permit
+        .learn_from_judge(&view, overlap_learning("held-across-change"), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        learned.outcome,
+        mw_core::allocations::AllocationLearningOutcome::Retired
+    );
+    assert!(!learned.changed);
     drop(permit);
     assert_eq!(runtime.snapshot().await.snapshot, before);
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 0);
 }
 
-/// RESTART 75: shutdown's wait for admitted evaluations is bounded. An
-/// evaluation still running after `STOP_EVALUATION_WAIT` does not keep the
-/// usage committed before it from being written; new permits are refused, and
-/// that evaluation's later usage is not written.
+/// RESTART 75 (Reviewer, 2026-10-27): shutdown's wait for admitted evaluations
+/// is bounded. An evaluation still running after `STOP_EVALUATION_WAIT` does
+/// not keep the usage committed before it from being written; new permits are
+/// refused, and that evaluation's later usage is not written.
 #[tokio::test]
 async fn shutdown_flushes_committed_usage_within_its_bound_while_an_evaluation_runs() {
     let directory = owned_temp();

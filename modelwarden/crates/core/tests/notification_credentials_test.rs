@@ -13,6 +13,11 @@ fn channel(name: &str) -> NotificationChannelConfig {
 
 fn directory() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(temp.path()).unwrap();
+        mw_core::sensitive_file::create_private_directory(temp.path()).unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -458,7 +463,7 @@ async fn notification_single_source_changes_retain_other_loaded_fields_and_chann
 
 #[test]
 fn disabled_notification_credentials_can_be_removed_but_required_fields_prevent_enable() {
-    for kind in ["Email", "Webhook"] {
+    for kind in ["Email", "Webhook", "Slack", "Discord", "PagerDuty"] {
         let mut cfg = ModelWardenConfig::default_valid();
         cfg.alerting.notification_channels = vec![
             serde_json::from_value(json!({"name":"incomplete", "kind":kind, "enabled":false,"endpoint":"","smtp_from":"fixture@example.invalid","smtp_to":["receiver@example.invalid"]}))
@@ -470,7 +475,7 @@ fn disabled_notification_credentials_can_be_removed_but_required_fields_prevent_
             validate_config(&cfg).is_err(),
             "{kind} enabled without its required credential field"
         );
-        if kind == "Webhook" {
+        if matches!(kind, "Webhook" | "Slack" | "Discord") {
             cfg.alerting.notification_channels[0].enabled = false;
             cfg.alerting.notification_channels[0].endpoint = "invalid nonempty destination".into();
             assert!(

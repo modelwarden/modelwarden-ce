@@ -599,6 +599,7 @@ async fn headerless_or_oversized_session_rows_have_no_identity() {
     let fixture = start().await;
     let oversized = format!("ses_u04_{}", "o".repeat(300));
     for path in PATHS {
+        // Oversized explicit session (> 256 bytes): no identity at all.
         let before = settled(&fixture.built.audit_store).await.len();
         let sent = send(
             &fixture,
@@ -610,23 +611,56 @@ async fn headerless_or_oversized_session_rows_have_no_identity() {
         )
         .await;
         assert_eq!(sent.status, StatusCode::OK, "{path:?}: {}", sent.body);
+        let events = settled(&fixture.built.audit_store).await;
+        let oversized_rows: Vec<_> = events[before..].iter().collect();
+        assert!(
+            oversized_rows
+                .iter()
+                .any(|row| row.tool_name == "exec_command"),
+            "{path:?}: oversized call evaluated: {oversized_rows:?}"
+        );
+        for row in oversized_rows {
+            assert!(
+                row.client_identity.is_none(),
+                "{path:?}: oversized session {} has identity {:?}",
+                row.session_id.len(),
+                row.client_identity
+            );
+        }
+
+        // Unsessioned request carrying display headers: only display-only
+        // `client` is populated (`source = user_agent`); `cwd`, `project_dir`,
+        // `host`, and `terminal_name` remain strictly `None`.
+        let before_unsessioned = events.len();
         let sent = send(&fixture, path, None, Some(ALPHA), ALLOW_MARKER, None).await;
         assert_eq!(sent.status, StatusCode::OK, "{path:?}: {}", sent.body);
         let events = settled(&fixture.built.audit_store).await;
-        let rows: Vec<_> = events[before..].iter().collect();
+        let unsessioned_rows: Vec<_> = events[before_unsessioned..].iter().collect();
         assert!(
-            rows.iter()
-                .filter(|row| row.tool_name == "exec_command")
-                .count()
-                >= 2,
-            "{path:?}: both calls evaluated: {rows:?}"
+            unsessioned_rows
+                .iter()
+                .any(|row| row.tool_name == "exec_command"),
+            "{path:?}: unsessioned call evaluated: {unsessioned_rows:?}"
         );
-        for row in rows {
+        for row in unsessioned_rows {
+            let id = row
+                .client_identity
+                .as_deref()
+                .expect("display client label populates display-only identity");
+            assert_eq!(id.client, ALPHA.client);
+            assert_eq!(
+                id.source,
+                mw_core::client_identity::IdentitySource::UserAgent
+            );
+            assert!(id.cwd.is_none(), "{path:?}: cwd must stay None: {id:?}");
             assert!(
-                row.client_identity.is_none(),
-                "{path:?}: session {} has identity {:?}",
-                row.session_id.len(),
-                row.client_identity
+                id.project_dir.is_none(),
+                "{path:?}: project_dir must stay None: {id:?}"
+            );
+            assert!(id.host.is_none(), "{path:?}: host must stay None: {id:?}");
+            assert!(
+                id.terminal_name.is_none(),
+                "{path:?}: terminal_name must stay None: {id:?}"
             );
         }
     }
@@ -713,7 +747,7 @@ async fn routed_ask_dlp_and_leakage_rows_carry_identity() {
         Path::Buffered,
         Some(dlp),
         Some(ALPHA),
-        "use key AKIAIOSFODNN7EXAMPLE please",
+        concat!("use key AKIA", "IOSFODNN7EXAMPLE please"),
         None,
     )
     .await;

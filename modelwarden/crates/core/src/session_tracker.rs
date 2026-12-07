@@ -1,5 +1,4 @@
 use dashmap::DashMap;
-use dashmap::mapref::entry::{Entry, OccupiedEntry, VacantEntry};
 use std::time::{Duration, Instant};
 
 /// Status returned after recording a tool call denial.
@@ -18,7 +17,6 @@ impl DenialLimitStatus {
 }
 
 /// In-memory state tracked for a session or request trace.
-#[derive(Clone)]
 struct SessionDenialState {
     consecutive_denials: u32,
     last_denied_turn_id: Option<String>,
@@ -29,8 +27,6 @@ struct SessionDenialState {
     /// A client-declared session rather than a request trace. Only such a
     /// stop outlasts idle time: a trace never returns after its request.
     explicit: bool,
-    #[cfg(any(test, feature = "test-helpers"))]
-    drop_probe: Option<std::sync::Arc<SessionStateDropProbe>>,
 }
 
 impl SessionDenialState {
@@ -42,8 +38,6 @@ impl SessionDenialState {
             dropped: false,
             stopped_at: None,
             explicit,
-            #[cfg(any(test, feature = "test-helpers"))]
-            drop_probe: None,
         }
     }
 
@@ -133,169 +127,6 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A session update prepared while holding exactly one tracker shard.
-///
-/// Preparation may collect idle entries, allocate, compare turn identifiers,
-/// and read clocks. `commit` only publishes the already prepared state and
-/// returns whether the session was stopped on entry. A threshold crossed by
-/// this update still returns `false`.
-///
-/// Keep this guard alive through the caller's short synchronous publication
-/// check, then drop it after that check has released its authority lock. Do
-/// not await, call another tracker operation, prepare another update, perform
-/// audit/response work, or re-enter that authority while this guard is held.
-///
-/// Dropping without committing preserves an existing entry and removes a
-/// private missing-key reservation before releasing its shard.
-#[must_use = "commit the prepared session update, or drop it to abandon it"]
-pub struct PreparedSessionUpdate<'a> {
-    prepared: Option<PreparedSessionEntry<'a>>,
-    already_stopped: bool,
-    committed: bool,
-    #[cfg(any(test, feature = "test-helpers"))]
-    drop_observer: Option<std::sync::Arc<SessionStateDropProbe>>,
-}
-
-enum PreparedSessionEntry<'a> {
-    Occupied {
-        candidate: SessionDenialState,
-        held: SessionEntryReservation<'a>,
-    },
-    Vacant(VacantEntry<'a, String, SessionDenialState>),
-}
-
-/// Owns the occupied shard independently of the candidate's destructor.
-///
-/// If candidate destruction unwinds, this guard still removes an abandoned
-/// reservation before releasing the shard. Existing entries never set
-/// `remove_on_drop`; committing a reservation clears it.
-struct SessionEntryReservation<'a> {
-    entry: Option<OccupiedEntry<'a, String, SessionDenialState>>,
-    remove_on_drop: bool,
-}
-
-impl Drop for SessionEntryReservation<'_> {
-    fn drop(&mut self) {
-        if self.remove_on_drop
-            && let Some(entry) = self.entry.take()
-        {
-            // DashMap removes through this already-held entry. It does not
-            // reacquire a shard or look the key up again. The returned empty
-            // reservation/key are destroyed outside the publication check.
-            drop(entry.remove_entry());
-        }
-    }
-}
-
-impl PreparedSessionUpdate<'_> {
-    /// Publish at most once, retaining displaced state until this guard drops.
-    ///
-    /// This method does not allocate, read clocks, compare strings, collect
-    /// idle entries, destroy session state, or acquire another lock. Repeated
-    /// calls return the same precomputed result without swapping again.
-    pub fn commit(&mut self) -> bool {
-        if !self.committed {
-            if let Some(PreparedSessionEntry::Occupied { candidate, held }) = self.prepared.as_mut()
-                && let Some(entry) = held.entry.as_mut()
-            {
-                std::mem::swap(entry.get_mut(), candidate);
-                held.remove_on_drop = false;
-            }
-            self.committed = true;
-        }
-        self.already_stopped
-    }
-}
-
-impl Drop for PreparedSessionUpdate<'_> {
-    fn drop(&mut self) {
-        if let Some(prepared) = self.prepared.take() {
-            match prepared {
-                PreparedSessionEntry::Occupied { candidate, held } => {
-                    // On commit this is the displaced state; otherwise it is
-                    // the unpublished candidate. Destroy it after admission
-                    // unlocks, but before releasing the tracker shard.
-                    //
-                    // `held` is a separate local RAII guard, so its reservation
-                    // cleanup also runs if this destruction unwinds.
-                    #[cfg(any(test, feature = "test-helpers"))]
-                    let candidate = {
-                        let mut candidate = candidate;
-                        if let Some(observer) = self.drop_observer.take() {
-                            // Inject only into the state this guard owns at
-                            // destruction: unpublished on rejection, displaced
-                            // on commit. It never enters live state or Clone.
-                            candidate.drop_probe = Some(observer);
-                        }
-                        candidate
-                    };
-                    drop(candidate);
-                    drop(held);
-                }
-                PreparedSessionEntry::Vacant(entry) => drop(entry),
-            }
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-helpers"))]
-struct SessionStateDropProbe {
-    action: Option<Box<dyn FnOnce() + Send + Sync>>,
-}
-
-#[cfg(any(test, feature = "test-helpers"))]
-impl Drop for SessionStateDropProbe {
-    fn drop(&mut self) {
-        if let Some(action) = self.action.take() {
-            action();
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-helpers"))]
-impl PreparedSessionUpdate<'_> {
-    /// Attach one observer to the state this guard will destroy.
-    ///
-    /// Register after preparation and before the tested publication check,
-    /// outside admission. The observer remains on this guard until Drop, so
-    /// commit cannot publish or clone it. It then observes the unpublished
-    /// candidate on rejection or the displaced old state on successful commit.
-    ///
-    /// Returns false for vacant/no-state updates, repeated registration,
-    /// registration after commit, or an already instrumented internal state.
-    ///
-    /// The callback must be bounded and non-panicking. It may coordinate only
-    /// through the test's message protocol: never call/re-enter this tracker,
-    /// acquire/check admission, join a worker, or assert from the callback.
-    /// An independent worker performs admission and nonblocking shard checks;
-    /// finish dropping guards before joining workers or asserting results.
-    pub fn observe_state_drop_for_test(
-        &mut self,
-        observer: impl FnOnce() + Send + Sync + 'static,
-    ) -> bool {
-        if self.committed || self.drop_observer.is_some() {
-            return false;
-        }
-        let eligible = match self.prepared.as_ref() {
-            Some(PreparedSessionEntry::Occupied { candidate, held }) => {
-                candidate.drop_probe.is_none()
-                    && held
-                        .entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.get().drop_probe.is_none())
-            }
-            _ => false,
-        };
-        if !eligible {
-            return false;
-        }
-        self.drop_observer = Some(std::sync::Arc::new(SessionStateDropProbe {
-            action: Some(Box::new(observer)),
-        }));
-        true
-    }
-}
-
 /// Thread-safe tracker for consecutive tool call denials.
 ///
 /// Designed to prevent agent loop abuse while protecting against DoS:
@@ -304,7 +135,8 @@ impl PreparedSessionUpdate<'_> {
 /// 3. In a mixed turn with both denials and successes, `record_success` is a no-op so clean parallel calls cannot clear strikes.
 /// 4. Fallback sessions (`!is_explicit`) are scoped strictly to their active request trace ID and never accumulate cross-request bans.
 /// 5. Idle sessions that are not stopped are dropped as calls are recorded, so the map stays bounded.
-///    A stopped session never idles out: only an operator lift ends it.
+///    A stopped session never idles out: only an operator's lift ends it (owner requirement 1,
+///    plan `session-stop-and-owner-review` C2; Worker/Settings-All #2850).
 pub struct SessionDenialTracker {
     sessions: DashMap<String, SessionDenialState>,
     idle_ttl: Duration,
@@ -389,15 +221,15 @@ impl SessionDenialTracker {
         }
     }
 
-    /// Whether `scope_key` is stopped and, when it is not, record `outcome`, in
-    /// one step under the session's map lock. A hook call decides its final
-    /// verdict with this (plan `session-stop-and-owner-review` C2), so an
-    /// operator's lift or a parallel call crossing the threshold is ordered
-    /// against it: either it happened first and this call sees it, or this
-    /// call's outcome counts first. Returns `true` when the session was already
-    /// stopped; then nothing is recorded (a stopped session takes no strikes
-    /// and no resets). Its key is the hook's own session id, so the session is
-    /// explicit.
+    /// Whether `scope_key` is stopped and, when it is not, record `outcome`,
+    /// in one step under the session's map lock. A hook call decides its
+    /// final verdict with this (plan `session-stop-and-owner-review` C2;
+    /// Reviewer review r1, finding 3), so an operator's lift or a parallel call
+    /// crossing the threshold is ordered against it: either it happened
+    /// first and this call sees it, or this call's outcome counts first.
+    /// Returns `true` when the session was already stopped; then nothing is
+    /// recorded (a stopped session takes no strikes and no resets). Its key is
+    /// the hook's own session id, so the session is explicit.
     pub fn stopped_or_record(
         &self,
         scope_key: &str,
@@ -405,14 +237,55 @@ impl SessionDenialTracker {
         outcome: SessionOutcome,
         threshold: u32,
     ) -> bool {
-        let now = Instant::now();
-        self.collect_idle(now);
-        match self.sessions.entry(scope_key.to_string()) {
+        self.record_if_released(scope_key, turn_id, outcome, threshold, None, || true) == Some(true)
+    }
+
+    /// [`Self::stopped_or_record`] for an answer whose release is decided in
+    /// the same step (review #21152): the wait for the session's entry comes
+    /// first, then `release` is asked while the entry is held, and only on
+    /// `true` is `outcome` applied. So any wait here falls before the release
+    /// decision, and an answer withheld at it leaves no strike or reset.
+    /// With a `cutoff` the wait is bounded by it (review #21170): the entry is
+    /// tried without blocking until then, and the idle sweep is left to the
+    /// decision's own step. Without one, the sweep runs and the entry lock is
+    /// awaited, as for `stopped_or_record`. Returns `None` when the cutoff
+    /// passed or `release` said no (nothing recorded), else `Some(stopped)`
+    /// as `stopped_or_record` answers. `release` runs under the map lock: it
+    /// must not touch this tracker.
+    pub fn record_if_released(
+        &self,
+        scope_key: &str,
+        turn_id: Option<&str>,
+        outcome: SessionOutcome,
+        threshold: u32,
+        cutoff: Option<Instant>,
+        release: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let entry = match cutoff {
+            None => {
+                self.collect_idle(Instant::now());
+                self.sessions.entry(scope_key.to_string())
+            }
+            Some(cutoff) => loop {
+                if Instant::now() >= cutoff {
+                    return None;
+                }
+                if let Some(entry) = self.sessions.try_entry(scope_key.to_string()) {
+                    break entry;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            },
+        };
+        match entry {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                if !release() {
+                    return None;
+                }
+                let now = Instant::now();
                 let state = entry.get_mut();
                 state.explicit = true;
                 if state.dropped {
-                    return true;
+                    return Some(true);
                 }
                 match outcome {
                     SessionOutcome::Denied if threshold > 0 => {
@@ -421,108 +294,21 @@ impl SessionDenialTracker {
                     SessionOutcome::Allowed => state.apply_success(turn_id, now),
                     _ => {}
                 }
-                false
+                Some(false)
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
+                if !release() {
+                    return None;
+                }
                 if outcome == SessionOutcome::Denied && threshold > 0 {
+                    let now = Instant::now();
                     let mut state = SessionDenialState::new(now, true);
                     state.apply_denial(turn_id, threshold, now);
                     entry.insert(state);
                 }
-                false
+                Some(false)
             }
         }
-    }
-
-    /// Prepare the exact stopped-check/record transition for a hook session.
-    ///
-    /// Idle collection finishes before acquiring this update's one shard.
-    /// The complete candidate, including turn-id allocation and stop time,
-    /// is computed here rather than inside the caller's publication check.
-    ///
-    /// The hook session is explicit, matching [`Self::stopped_or_record`].
-    /// Missing Allowed/Neutral outcomes and a disabled denial threshold retain
-    /// a vacant guard and never insert an entry, even after commit.
-    pub fn prepare_stopped_or_record(
-        &self,
-        session_id: &str,
-        turn_id: Option<&str>,
-        outcome: SessionOutcome,
-        max_denials: u32,
-    ) -> PreparedSessionUpdate<'_> {
-        let now = Instant::now();
-        self.collect_idle(now);
-        match self.sessions.entry(session_id.to_string()) {
-            Entry::Occupied(entry) => {
-                let mut candidate = entry.get().clone();
-                candidate.explicit = true;
-                let already_stopped = candidate.dropped;
-                if !already_stopped {
-                    match outcome {
-                        SessionOutcome::Denied if max_denials > 0 => {
-                            candidate.apply_denial(turn_id, max_denials, now);
-                        }
-                        SessionOutcome::Allowed => candidate.apply_success(turn_id, now),
-                        _ => {}
-                    }
-                }
-                PreparedSessionUpdate {
-                    prepared: Some(PreparedSessionEntry::Occupied {
-                        candidate,
-                        held: SessionEntryReservation {
-                            entry: Some(entry),
-                            remove_on_drop: false,
-                        },
-                    }),
-                    already_stopped,
-                    committed: false,
-                    #[cfg(any(test, feature = "test-helpers"))]
-                    drop_observer: None,
-                }
-            }
-            Entry::Vacant(entry) if outcome == SessionOutcome::Denied && max_denials > 0 => {
-                let mut candidate = SessionDenialState::new(now, true);
-                candidate.apply_denial(turn_id, max_denials, now);
-                // The reservation is hidden behind this same shard. Complete
-                // candidate preparation precedes insertion; constructing its
-                // cleanup owner afterward performs no fallible user work.
-                let entry = entry.insert_entry(SessionDenialState::new(now, true));
-                PreparedSessionUpdate {
-                    prepared: Some(PreparedSessionEntry::Occupied {
-                        candidate,
-                        held: SessionEntryReservation {
-                            entry: Some(entry),
-                            remove_on_drop: true,
-                        },
-                    }),
-                    already_stopped: false,
-                    committed: false,
-                    #[cfg(any(test, feature = "test-helpers"))]
-                    drop_observer: None,
-                }
-            }
-            Entry::Vacant(entry) => PreparedSessionUpdate {
-                prepared: Some(PreparedSessionEntry::Vacant(entry)),
-                already_stopped: false,
-                committed: false,
-                #[cfg(any(test, feature = "test-helpers"))]
-                drop_observer: None,
-            },
-        }
-    }
-
-    /// Nonblocking test observation of the selected shard's contention.
-    ///
-    /// Call only on the independent observer worker, outside admission and
-    /// outside the destructor callback. This reveals no state, reservation,
-    /// count, lock handle or authority. Returns true when the selected shard
-    /// is locked; otherwise false, whether or not the entry exists.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub fn shard_is_held_for_test(&self, session_id: &str) -> bool {
-        matches!(
-            self.sessions.try_get(session_id),
-            dashmap::try_result::TryResult::Locked
-        )
     }
 
     /// Check whether a session has been dropped.
@@ -557,7 +343,7 @@ impl SessionDenialTracker {
 
     /// Sessions the denial limit has stopped, most recent first. Only explicit
     /// sessions: a request trace is never refused across requests
-    /// ([`Self::is_dropped`]), so a Lift on it would do nothing.
+    /// ([`Self::is_dropped`]), so a Lift on it would do nothing (review #2863).
     pub fn stopped_sessions(&self) -> Vec<StoppedSession> {
         let mut stopped: Vec<StoppedSession> = self
             .sessions
@@ -588,7 +374,7 @@ impl SessionDenialTracker {
 
     /// Garbage collect sessions that have been idle longer than `idle_ttl`,
     /// except an explicit session's stop: waiting never lifts it. A stopped
-    /// request trace goes, since its trace never returns.
+    /// request trace goes, since its trace never returns (review #2861).
     pub fn gc_idle_sessions(&self, now: Instant) {
         self.sessions
             .retain(|_, state| state.outlasts_sweep(now, self.idle_ttl));
@@ -598,6 +384,117 @@ impl SessionDenialTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another thread holds `key`'s entry for `hold`; returns when it took it.
+    fn hold_entry(
+        tracker: &std::sync::Arc<SessionDenialTracker>,
+        key: &'static str,
+        hold: Duration,
+    ) -> std::thread::JoinHandle<Instant> {
+        let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handle = {
+            let tracker = std::sync::Arc::clone(tracker);
+            let held = std::sync::Arc::clone(&held);
+            std::thread::spawn(move || {
+                let entry = tracker.sessions.get_mut(key).unwrap();
+                held.wait();
+                std::thread::sleep(hold);
+                // Stamped before the drop: the waiter may run the moment the
+                // guard is gone (review #21199).
+                let freed = Instant::now();
+                drop(entry);
+                freed
+            })
+        };
+        held.wait();
+        handle
+    }
+
+    #[test]
+    fn a_release_is_decided_after_the_entry_wait() {
+        // review #21152: the release is asked only once the entry is held, so
+        // it sees the time the wait took; in time, the reset applies.
+        let tracker = std::sync::Arc::new(SessionDenialTracker::default());
+        tracker.record_denial("held", Some("t0"), 3, true);
+        let holder = hold_entry(&tracker, "held", Duration::from_millis(150));
+        let cutoff = Instant::now() + Duration::from_secs(5);
+        let asked = std::cell::Cell::new(None);
+        let released = tracker.record_if_released(
+            "held",
+            Some("t1"),
+            SessionOutcome::Allowed,
+            3,
+            Some(cutoff),
+            || {
+                asked.set(Some(Instant::now()));
+                true
+            },
+        );
+        let freed = holder.join().unwrap();
+        assert_eq!(released, Some(false));
+        assert!(
+            asked.get().is_some_and(|at| at >= freed),
+            "asked after the wait"
+        );
+        assert_eq!(tracker.consecutive_denials("held"), 0, "the reset applied");
+    }
+
+    #[test]
+    fn the_entry_wait_ends_at_the_cutoff_and_records_nothing() {
+        // review #21170: contention that outlasts the cutoff is not waited
+        // out: the step gives up at the cutoff, never asks, records nothing.
+        let tracker = std::sync::Arc::new(SessionDenialTracker::default());
+        tracker.record_denial("held", Some("t0"), 3, true);
+        let holder = hold_entry(&tracker, "held", Duration::from_millis(1_500));
+        let started = Instant::now();
+        let asked = std::cell::Cell::new(false);
+        let released = tracker.record_if_released(
+            "held",
+            Some("t1"),
+            SessionOutcome::Allowed,
+            3,
+            Some(started + Duration::from_millis(100)),
+            || {
+                asked.set(true);
+                true
+            },
+        );
+        let waited = started.elapsed();
+        holder.join().unwrap();
+        assert_eq!(released, None);
+        assert!(waited < Duration::from_millis(1_000), "{waited:?}");
+        assert!(!asked.get());
+        assert_eq!(tracker.consecutive_denials("held"), 1, "nothing recorded");
+        // A release said no records nothing either, even for a new session.
+        assert_eq!(
+            tracker
+                .record_if_released("new", Some("t2"), SessionOutcome::Denied, 3, None, || false),
+            None
+        );
+        assert!(tracker.sessions.get("new").is_none());
+    }
+
+    #[test]
+    fn a_stopped_session_is_reported_at_release_and_takes_nothing() {
+        // review #21170: the caller learns of a stop that landed after its
+        // decision, and the stopped session takes no reset.
+        let tracker = SessionDenialTracker::default();
+        for turn in ["t0", "t1", "t2"] {
+            tracker.record_denial("stopped", Some(turn), 3, true);
+        }
+        assert_eq!(
+            tracker.record_if_released(
+                "stopped",
+                Some("t3"),
+                SessionOutcome::Allowed,
+                3,
+                Some(Instant::now() + Duration::from_secs(5)),
+                || true,
+            ),
+            Some(true)
+        );
+        assert_eq!(tracker.consecutive_denials("stopped"), 3);
+    }
 
     #[test]
     fn stopped_or_record_orders_a_final_verdict_against_stops_and_lifts() {
@@ -752,10 +649,10 @@ mod tests {
 
     #[test]
     fn recording_sweeps_idle_running_sessions_but_never_a_stopped_one() {
-        // The sweep never ran outside this file's tests, so idle sessions
-        // stayed forever. A stopped session must still outlast any idle time
-        // (owner requirement 1, plan `session-stop-and-owner-review` C2): only
-        // an operator's lift ends it.
+        // Worker/Settings-All #2828 item 3: the sweep never ran outside this
+        // file's tests, so idle sessions stayed forever. A stopped session must
+        // still outlast any idle time (owner requirement 1, plan
+        // `session-stop-and-owner-review` C2): only an operator's lift ends it.
         let tracker = SessionDenialTracker::new(Duration::from_millis(50));
         for turn in ["t1", "t2", "t3"] {
             tracker.record_denial("stopped", Some(turn), 3, true);
@@ -796,8 +693,8 @@ mod tests {
 
     #[test]
     fn a_stopped_request_trace_is_swept_once_idle() {
-        // A fallback (trace-scoped) stop protects nothing after its request
-        // ends, so it must not grow the map forever.
+        // review #2861: a fallback (trace-scoped) stop protects nothing after
+        // its request ends, so it must not grow the map forever.
         let tracker = SessionDenialTracker::new(Duration::from_millis(10));
         for turn in ["t1", "t2"] {
             tracker.record_denial("trace-1", Some(turn), 2, false);
@@ -813,8 +710,9 @@ mod tests {
 
     #[test]
     fn the_stopped_list_shows_only_sessions_a_lift_can_reach() {
-        // A stopped request trace is never refused across requests, so listing
-        // it on the dashboard would offer a Lift that does nothing.
+        // review #2863: a stopped request trace is never refused across
+        // requests, so listing it on the dashboard would offer a Lift that
+        // does nothing.
         let tracker = SessionDenialTracker::default();
         for turn in ["t1", "t2", "t3"] {
             tracker.record_denial("trace-9", Some(turn), 3, false);
@@ -824,457 +722,5 @@ mod tests {
         let stopped = tracker.stopped_sessions();
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].scope_key, "session-9");
-    }
-}
-
-#[cfg(test)]
-mod prepared_update_tests {
-    use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Arc, Mutex, mpsc};
-
-    type StateSnapshot = (u32, Option<String>, Instant, bool, Option<u64>, bool);
-
-    // Call only after the prepared guard has been dropped.
-    fn snapshot(tracker: &SessionDenialTracker, key: &str) -> Option<StateSnapshot> {
-        tracker.sessions.get(key).map(|state| {
-            (
-                state.consecutive_denials,
-                state.last_denied_turn_id.clone(),
-                state.last_activity,
-                state.dropped,
-                state.stopped_at,
-                state.explicit,
-            )
-        })
-    }
-
-    #[test]
-    fn prepared_denials_commit_once_and_crossing_returns_false() {
-        let tracker = SessionDenialTracker::default();
-
-        let mut first =
-            tracker.prepare_stopped_or_record("s", Some("t1"), SessionOutcome::Denied, 2);
-        assert!(!first.commit());
-        assert!(!first.commit());
-        drop(first);
-        assert_eq!(tracker.consecutive_denials("s"), 1);
-        assert!(!tracker.is_dropped("s", true));
-
-        let mut same_turn =
-            tracker.prepare_stopped_or_record("s", Some("t1"), SessionOutcome::Denied, 2);
-        assert!(!same_turn.commit());
-        assert!(!same_turn.commit());
-        drop(same_turn);
-        assert_eq!(tracker.consecutive_denials("s"), 1);
-
-        let mut crossing =
-            tracker.prepare_stopped_or_record("s", Some("t2"), SessionOutcome::Denied, 2);
-        assert!(
-            !crossing.commit(),
-            "the crossing call was not stopped on entry"
-        );
-        assert!(!crossing.commit());
-        drop(crossing);
-        let state = snapshot(&tracker, "s").unwrap();
-        assert_eq!(state.0, 2);
-        assert_eq!(state.1.as_deref(), Some("t2"));
-        assert!(state.3);
-        assert!(state.4.is_some());
-        assert!(state.5);
-    }
-
-    #[test]
-    fn prepared_allowed_preserves_mixed_turn_and_resets_clean_turn() {
-        let tracker = SessionDenialTracker::default();
-        tracker.record_denial("s", Some("t1"), 8, false);
-
-        let mut same_turn =
-            tracker.prepare_stopped_or_record("s", Some("t1"), SessionOutcome::Allowed, 8);
-        assert!(!same_turn.commit());
-        assert!(!same_turn.commit());
-        drop(same_turn);
-        assert_eq!(tracker.consecutive_denials("s"), 1);
-        assert!(snapshot(&tracker, "s").unwrap().5);
-
-        let mut clean_turn =
-            tracker.prepare_stopped_or_record("s", Some("t2"), SessionOutcome::Allowed, 8);
-        assert!(!clean_turn.commit());
-        assert!(!clean_turn.commit());
-        drop(clean_turn);
-        assert_eq!(tracker.consecutive_denials("s"), 0);
-        assert!(!tracker.is_dropped("s", true));
-    }
-
-    #[test]
-    fn prepared_neutral_only_promotes_an_existing_key() {
-        let tracker = SessionDenialTracker::default();
-        tracker.record_denial("s", Some("t1"), 8, false);
-        let mut expected = snapshot(&tracker, "s").unwrap();
-        expected.5 = true;
-
-        let mut prepared =
-            tracker.prepare_stopped_or_record("s", Some("t2"), SessionOutcome::Neutral, 8);
-        assert!(!prepared.commit());
-        assert!(!prepared.commit());
-        drop(prepared);
-        assert_eq!(snapshot(&tracker, "s"), Some(expected));
-    }
-
-    #[test]
-    fn prepared_threshold_zero_matches_existing_and_vacant_behavior() {
-        let tracker = SessionDenialTracker::default();
-
-        for (outcome, threshold) in [
-            (SessionOutcome::Allowed, 8),
-            (SessionOutcome::Neutral, 8),
-            (SessionOutcome::Denied, 0),
-            (SessionOutcome::Allowed, 0),
-            (SessionOutcome::Neutral, 0),
-        ] {
-            let mut prepared =
-                tracker.prepare_stopped_or_record("vacant", Some("t1"), outcome, threshold);
-            assert!(matches!(
-                prepared.prepared.as_ref(),
-                Some(PreparedSessionEntry::Vacant(_))
-            ));
-            assert!(!prepared.commit());
-            assert!(!prepared.commit());
-            drop(prepared);
-            assert!(snapshot(&tracker, "vacant").is_none());
-        }
-
-        tracker.record_denial("existing", Some("t1"), 8, false);
-        let mut expected = snapshot(&tracker, "existing").unwrap();
-        expected.5 = true;
-        let mut disabled =
-            tracker.prepare_stopped_or_record("existing", Some("t2"), SessionOutcome::Denied, 0);
-        assert!(!disabled.commit());
-        drop(disabled);
-        assert_eq!(snapshot(&tracker, "existing"), Some(expected));
-
-        let mut allowed =
-            tracker.prepare_stopped_or_record("existing", Some("t2"), SessionOutcome::Allowed, 0);
-        assert!(!allowed.commit());
-        drop(allowed);
-        assert_eq!(tracker.consecutive_denials("existing"), 0);
-    }
-
-    #[test]
-    fn prepared_already_stopped_promotes_explicit_without_recording() {
-        let tracker = SessionDenialTracker::default();
-        tracker.record_denial("s", Some("t1"), 1, false);
-        let mut expected = snapshot(&tracker, "s").unwrap();
-        assert!(!expected.5);
-        expected.5 = true;
-
-        for outcome in [
-            SessionOutcome::Denied,
-            SessionOutcome::Allowed,
-            SessionOutcome::Neutral,
-        ] {
-            let mut prepared = tracker.prepare_stopped_or_record("s", Some("later"), outcome, 0);
-            assert!(prepared.commit());
-            assert!(prepared.commit());
-            drop(prepared);
-            assert_eq!(snapshot(&tracker, "s"), Some(expected.clone()));
-        }
-    }
-
-    #[test]
-    fn dropping_existing_preparations_preserves_all_session_state() {
-        for stopped in [false, true] {
-            for outcome in [
-                SessionOutcome::Denied,
-                SessionOutcome::Allowed,
-                SessionOutcome::Neutral,
-            ] {
-                for threshold in [0, 3] {
-                    let tracker = SessionDenialTracker::default();
-                    tracker.record_denial(
-                        "s",
-                        Some("original-turn"),
-                        if stopped { 1 } else { 8 },
-                        false,
-                    );
-                    let before = snapshot(&tracker, "s");
-                    let prepared = tracker.prepare_stopped_or_record(
-                        "s",
-                        Some("new-turn"),
-                        outcome,
-                        threshold,
-                    );
-                    assert_eq!(prepared.already_stopped, stopped);
-                    drop(prepared);
-                    assert_eq!(snapshot(&tracker, "s"), before);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rejected_missing_reservation_is_gone_before_reader_observes_key() {
-        let tracker = Arc::new(SessionDenialTracker::default());
-        let prepared =
-            tracker.prepare_stopped_or_record("missing", Some("t1"), SessionOutcome::Denied, 1);
-        let (locked_tx, locked_rx) = mpsc::channel();
-        let (visible_tx, visible_rx) = mpsc::channel();
-        let reader_tracker = Arc::clone(&tracker);
-        let reader = std::thread::spawn(move || {
-            let locked = matches!(
-                reader_tracker.sessions.try_get("missing"),
-                dashmap::try_result::TryResult::Locked
-            );
-            locked_tx.send(locked).unwrap();
-            // A real reader cannot pass the retained shard until cleanup.
-            let visible = reader_tracker.sessions.contains_key("missing");
-            visible_tx.send(visible).unwrap();
-        });
-
-        assert!(locked_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        drop(prepared);
-        assert!(!visible_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        reader.join().unwrap();
-        assert!(snapshot(&tracker, "missing").is_none());
-    }
-
-    #[test]
-    fn caller_unwind_cleans_missing_and_preserves_existing() {
-        let tracker = SessionDenialTracker::default();
-        tracker.record_denial("existing", Some("t1"), 8, false);
-        let before = snapshot(&tracker, "existing");
-
-        for (key, outcome) in [
-            ("missing", SessionOutcome::Denied),
-            ("existing", SessionOutcome::Denied),
-            ("existing", SessionOutcome::Allowed),
-        ] {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                let prepared = tracker.prepare_stopped_or_record(key, Some("t2"), outcome, 3);
-                assert!(prepared.prepared.is_some());
-                panic!("injected caller unwind after preparation");
-            }));
-            assert!(result.is_err());
-            assert!(snapshot(&tracker, "missing").is_none());
-            assert_eq!(snapshot(&tracker, "existing"), before);
-        }
-    }
-
-    #[test]
-    fn candidate_drop_unwind_still_removes_missing_reservation() {
-        let tracker = SessionDenialTracker::default();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut prepared =
-                tracker.prepare_stopped_or_record("missing", Some("t1"), SessionOutcome::Denied, 3);
-            match prepared.prepared.as_mut() {
-                Some(PreparedSessionEntry::Occupied { candidate, .. }) => {
-                    candidate.drop_probe = Some(Arc::new(SessionStateDropProbe {
-                        action: Some(Box::new(|| {
-                            panic!("injected candidate destructor unwind");
-                        })),
-                    }));
-                }
-                _ => panic!("a missing denial must own a reservation"),
-            }
-            // This is a normal drop that starts unwinding in the candidate.
-            // The separate held-entry RAII owner must still remove the key.
-            drop(prepared);
-        }));
-        assert!(result.is_err());
-        assert!(snapshot(&tracker, "missing").is_none());
-    }
-
-    #[test]
-    fn prepared_state_drops_after_boundary_before_shard_release() {
-        for committed in [false, true] {
-            let tracker = Arc::new(SessionDenialTracker::default());
-            tracker.record_denial("s", Some("t1"), 8, false);
-            let boundary = Arc::new(Mutex::new(()));
-            let (observed_tx, observed_rx) = mpsc::channel();
-
-            let mut prepared =
-                tracker.prepare_stopped_or_record("s", Some("t2"), SessionOutcome::Denied, 8);
-            let probe_tracker = Arc::downgrade(&tracker);
-            let probe_boundary = Arc::clone(&boundary);
-            let probe = Arc::new(SessionStateDropProbe {
-                action: Some(Box::new(move || {
-                    let tracker = probe_tracker.upgrade().unwrap();
-                    let observation = std::thread::spawn(move || {
-                        let boundary_is_free = probe_boundary.try_lock().is_ok();
-                        let shard_is_held = matches!(
-                            tracker.sessions.try_get("s"),
-                            dashmap::try_result::TryResult::Locked
-                        );
-                        (boundary_is_free, shard_is_held)
-                    })
-                    .join()
-                    .unwrap();
-                    observed_tx.send(observation).unwrap();
-                })),
-            });
-
-            // Attach only after preparation. The probe is never cloned into
-            // both the candidate and live state, and carries no authority.
-            match prepared.prepared.as_mut() {
-                Some(PreparedSessionEntry::Occupied { candidate, held }) => {
-                    if committed {
-                        held.entry.as_mut().unwrap().get_mut().drop_probe = Some(probe);
-                    } else {
-                        candidate.drop_probe = Some(probe);
-                    }
-                }
-                _ => panic!("the seeded session must be occupied"),
-            }
-
-            {
-                let publication_boundary = boundary.lock().unwrap();
-                if committed {
-                    assert!(!prepared.commit());
-                    assert!(!prepared.commit());
-                }
-                // The caller, rather than `commit`, releases this boundary.
-                drop(publication_boundary);
-            }
-            drop(prepared);
-            assert_eq!(
-                observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                (true, true),
-                "state destruction must follow boundary unlock and precede shard unlock"
-            );
-            assert_eq!(
-                tracker.consecutive_denials("s"),
-                if committed { 2 } else { 1 }
-            );
-        }
-    }
-
-    #[test]
-    fn preparation_collects_idle_before_retaining_a_shard() {
-        let tracker = SessionDenialTracker::new(Duration::from_secs(1));
-        tracker.record_denial("idle", Some("t1"), 8, false);
-        let stale = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        {
-            let mut state = tracker.sessions.get_mut("idle").unwrap();
-            state.last_activity = stale;
-        }
-        *tracker.last_gc.lock().unwrap() = stale;
-
-        let prepared =
-            tracker.prepare_stopped_or_record("new", Some("t2"), SessionOutcome::Denied, 8);
-        drop(prepared);
-        assert!(snapshot(&tracker, "idle").is_none());
-        assert!(snapshot(&tracker, "new").is_none());
-    }
-}
-
-#[cfg(test)]
-mod lease_bridge_tests {
-    use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
-
-    #[test]
-    fn test_helper_observer_is_one_shot_and_never_published_into_live_state() {
-        for committed in [false, true] {
-            let tracker = SessionDenialTracker::default();
-            tracker.record_denial("s", Some("t1"), 8, false);
-            let observed = Arc::new(AtomicUsize::new(0));
-            let mut prepared =
-                tracker.prepare_stopped_or_record("s", Some("t2"), SessionOutcome::Denied, 8);
-            let first = Arc::clone(&observed);
-            assert!(prepared.observe_state_drop_for_test(move || {
-                first.fetch_add(1, Ordering::SeqCst);
-            }));
-            let duplicate = Arc::clone(&observed);
-            assert!(!prepared.observe_state_drop_for_test(move || {
-                duplicate.fetch_add(100, Ordering::SeqCst);
-            }));
-            assert_eq!(observed.load(Ordering::SeqCst), 0);
-            if committed {
-                assert!(!prepared.commit());
-                assert!(!prepared.commit());
-                assert_eq!(observed.load(Ordering::SeqCst), 0);
-            }
-            drop(prepared);
-            assert_eq!(observed.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                tracker.consecutive_denials("s"),
-                if committed { 2 } else { 1 }
-            );
-
-            // A later preparation clones normal tracker state. It must not
-            // clone/re-arm the prior observer, and live-state removal must
-            // not invoke it again.
-            let later =
-                tracker.prepare_stopped_or_record("s", Some("t3"), SessionOutcome::Neutral, 8);
-            drop(later);
-            tracker.clear("s");
-            assert_eq!(observed.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[test]
-    fn test_helper_observer_survives_unwind_and_refuses_vacant_or_late_attachment() {
-        let tracker = SessionDenialTracker::default();
-        tracker.record_denial("existing", Some("t1"), 8, false);
-        for key in ["missing", "existing"] {
-            let observed = Arc::new(AtomicUsize::new(0));
-            let callback_observed = Arc::clone(&observed);
-            let unwound = catch_unwind(AssertUnwindSafe(|| {
-                let mut prepared =
-                    tracker.prepare_stopped_or_record(key, Some("t2"), SessionOutcome::Denied, 8);
-                assert!(prepared.observe_state_drop_for_test(move || {
-                    callback_observed.fetch_add(1, Ordering::SeqCst);
-                }));
-                panic!("injected owner unwind after observer registration");
-            }));
-            assert!(unwound.is_err());
-            assert_eq!(observed.load(Ordering::SeqCst), 1);
-            assert!(!tracker.sessions.contains_key("missing"));
-            assert_eq!(tracker.consecutive_denials("existing"), 1);
-        }
-
-        let observed = Arc::new(AtomicUsize::new(0));
-        let vacant_observed = Arc::clone(&observed);
-        let mut vacant =
-            tracker.prepare_stopped_or_record("vacant", Some("t1"), SessionOutcome::Allowed, 8);
-        assert!(!vacant.observe_state_drop_for_test(move || {
-            vacant_observed.fetch_add(1, Ordering::SeqCst);
-        }));
-        drop(vacant);
-        assert!(!tracker.sessions.contains_key("vacant"));
-
-        let late_observed = Arc::clone(&observed);
-        let mut committed =
-            tracker.prepare_stopped_or_record("existing", Some("t2"), SessionOutcome::Neutral, 8);
-        assert!(!committed.commit());
-        assert!(!committed.observe_state_drop_for_test(move || {
-            late_observed.fetch_add(1, Ordering::SeqCst);
-        }));
-        drop(committed);
-        assert_eq!(observed.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn test_helper_shard_query_is_nonblocking_on_an_independent_worker() {
-        let tracker = Arc::new(SessionDenialTracker::default());
-        let prepared =
-            tracker.prepare_stopped_or_record("missing", Some("t1"), SessionOutcome::Denied, 8);
-        let worker_tracker = Arc::clone(&tracker);
-        let (observed_tx, observed_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let observed = worker_tracker.shard_is_held_for_test("missing");
-            observed_tx.send(observed)
-        });
-        let observed = observed_rx.recv_timeout(Duration::from_secs(5));
-        drop(prepared);
-        let joined = worker.join();
-        // No assertion/join runs from a destructor callback. Cleanup precedes
-        // assertions even if a regression made the observation time out.
-        assert!(joined.unwrap().is_ok());
-        assert!(observed.unwrap());
-        assert!(!tracker.shard_is_held_for_test("missing"));
-        assert!(!tracker.sessions.contains_key("missing"));
     }
 }

@@ -162,3 +162,26 @@ fn tool_access_config_round_trip_validation_and_typo_rejection() {
         );
     }
 }
+
+#[test]
+fn tool_access_has_a_distinct_exclusion_stage() {
+    let exclusions = mw_core::config::StageExclusionsConfig {
+        tool_access: vec!["/tmp/synthetic/".into()],
+        ..Default::default()
+    };
+    assert!(mw_core::policy_rules::check_stage_exclusion(
+        "/tmp/synthetic/file",
+        "tool_access",
+        &exclusions
+    ));
+    assert!(!mw_core::policy_rules::check_stage_exclusion(
+        "/tmp/synthetic/file",
+        "heuristic",
+        &exclusions
+    ));
+    assert!(!mw_core::policy_rules::check_stage_exclusion(
+        "/tmp/elsewhere",
+        "tool_access",
+        &exclusions
+    ));
+}

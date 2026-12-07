@@ -1,4 +1,4 @@
-//! Gated fake judge over loopback HTTP for state-level tests,
+//! Gated fake judge over loopback HTTP (plan §7.0) for state-level tests,
 //! where the template's pipelines use the real judge client. Every judge
 //! request announces its body on `arrivals` and waits for one `release`
 //! permit; `respond_500` makes it fail (judge unavailable). A request the
@@ -118,6 +118,7 @@ impl GatedHttpJudge {
     pub(crate) fn configure(&self, config: &mut mw_core::config::ModelWardenConfig) {
         config.heuristics_only = false;
         config.judge.provider_chain = vec![self.provider()];
+        config.judge.self_consistency = false;
         config.judge.retry_on_rate_limit = false;
         config.judge.max_retries = 0;
         config.judge.timeout_ms = 60_000;

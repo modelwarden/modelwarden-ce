@@ -541,7 +541,7 @@ async fn fallback_toggle_becomes_available_only_through_protected_owner_and_step
         legacy_admin_bearer: false,
     });
     config.dashboard.step_up_actions = vec![StepUpAction::KillSwitch.id().to_owned()];
-    let prepared = OperatorAuthState::prepare_config(&config).await.unwrap();
+    let prepared = auth.prepare_config(&config).await.unwrap();
     {
         let _writer = state.config_write_lock.lock_owned().await;
         *state.config.write().await = config;

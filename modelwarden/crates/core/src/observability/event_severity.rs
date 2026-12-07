@@ -22,6 +22,31 @@ pub fn audit_severity(risk: &str, action: &str) -> ErrorSeverity {
     }
 }
 
+/// Shared log-level projection for both `audit_index::logs_line_projection`
+/// and `dashboard::log_search`: extends [`audit_severity`] so events whose
+/// `enforced_outcome` overrode a nominal `Allow` (e.g. `BlockedApprovalsOff`,
+/// `RemovedUnparsable`, `ItemNotDelivered`) surface as `Warning` rather than
+/// `Info`, while preserving identical behavior for all events without an
+/// override.
+pub fn audit_severity_with_outcome(
+    risk: &str,
+    action: &str,
+    decision_source: &str,
+    enforced_outcome: Option<crate::types::EnforcedOutcome>,
+) -> ErrorSeverity {
+    use crate::types::AuditOutcomeClassification;
+    let base = audit_severity(risk, action);
+    if matches!(base, ErrorSeverity::Error) || enforced_outcome.is_none() {
+        return base;
+    }
+    match crate::types::classify_audit_outcome(action, decision_source, enforced_outcome) {
+        AuditOutcomeClassification::BlockedByPolicy | AuditOutcomeClassification::Withheld => {
+            ErrorSeverity::Warning
+        }
+        _ => base,
+    }
+}
+
 pub fn failover_severity(record: &Value) -> ErrorSeverity {
     let followed_by = record
         .get("followed_by")
@@ -77,8 +102,7 @@ pub fn component_severity(event: &str, data: &Value) -> ErrorSeverity {
         || event.ends_with(".invalid_response")
     {
         ErrorSeverity::Error
-    } else if event == "config.judge.ignored_on_free"
-        || event == "output_leakage.detected"
+    } else if event == "output_leakage.detected"
         || event == "output_leakage.coverage_incomplete"
         || event == "session_replay.restart_required"
         || event.contains("retry_summary")

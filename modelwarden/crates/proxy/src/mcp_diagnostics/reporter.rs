@@ -27,7 +27,7 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf, persistence_allowed: bool) -> Self {
         let (sender, mut receiver) = mpsc::channel::<Event>(CAPACITY);
         let dropped = Arc::new(AtomicUsize::new(0));
         let worker_dropped = dropped.clone();
@@ -47,7 +47,7 @@ impl Reporter {
                 let Some(event) = event else {
                     break;
                 };
-                let delivery = super::dispatch(&path, event).await;
+                let delivery = super::dispatch(&path, event, persistence_allowed).await;
                 status(&format!(
                     "MCP runtime operation failed ({}). {}",
                     event.kind.label(),
@@ -123,7 +123,7 @@ impl Reporter {
 async fn report_dropped(dropped: &AtomicUsize) {
     let count = dropped.swap(0, Ordering::Relaxed);
     if count > 0 {
-        status(&format!("MCP in-memory diagnostic buffer unavailable or full; {count} failures were not submitted to dashboard Errors.")).await;
+        status(&format!("MCP diagnostic queue unavailable or full; {count} failures were not submitted to dashboard Errors.")).await;
     }
 }
 
@@ -154,6 +154,7 @@ impl FailureKind {
     fn label(self) -> &'static str {
         match self {
             Self::LaunchCredentials => "launch credentials",
+            Self::WrapperCredentials => "wrapper credentials",
             Self::ChildSpawn => "child startup",
             Self::ChildTimeout => "child request timeout",
             Self::ChildClosed => "child output closed",
@@ -162,6 +163,9 @@ impl FailureKind {
             Self::ClientRead => "client input read",
             Self::ClientWrite => "client response write",
             Self::JudgeUnavailable => "required judge unavailable",
+            Self::AuditPersistence => "audit persistence",
+            Self::LogDrainConfiguration => "log drain configuration",
+            Self::LogDrainDelivery => "log drain delivery",
             Self::PipelineFailure => "safety pipeline",
             Self::AllocationEnforcement => "allocation enforcement",
         }
@@ -190,7 +194,7 @@ mod tests {
         let first = receiver.try_recv().unwrap();
         let second = receiver.try_recv().unwrap();
         assert_ne!(first.id, second.id);
-        assert!(first.timestamp_ms <= mw_core::observability::current_unix_ms());
+        assert!(first.timestamp_ms <= mw_core::observability::trace::current_unix_ms());
         assert!(matches!(first.kind, FailureKind::ChildTimeout));
         let task_abort = reporter.task.abort_handle();
         drop(reporter);

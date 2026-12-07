@@ -1,8 +1,8 @@
 # ModelWarden Community Edition — Configuration Reference
 
-ModelWarden Community Edition (`0.2.0`) runs on **Linux and macOS (Apple Silicon & Intel)** from a single owner-protected JSON configuration file (`mw-proxy --config <PATH>`). Edits to the file are validated and hot-reloaded automatically when `config_watch.enabled` is `true` (the default); listener host, port, and `proxy.tls` changes require restarting `mw-proxy`.
+ModelWarden Community Edition runs on **Linux and macOS (Apple Silicon & Intel)** from a single owner-protected JSON configuration file (`mw-proxy --config <PATH>`). Edits to the file are validated and hot-reloaded automatically when `config_watch.enabled` is `true` (the default); listener host, port, and `proxy.tls` changes require restarting `mw-proxy`.
 
-Prebuilt native Windows x64 binaries and commercial editions with the embedded web dashboard, multi-provider failover, interactive approvals, and signed desktop installers are available at [modelwarden.ai](https://modelwarden.ai).
+Official Linux x64 binaries, Docker images with the embedded Web Dashboard (`mwf_` free key), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed Windows & macOS installers in progress) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
 
 ---
 
@@ -18,10 +18,15 @@ mw-proxy
 mw-proxy --config /path/to/config.json
 mw-proxy --init --config /path/to/config.json
 mw-proxy --tui [--config /path/to/config.json]
+mw-proxy mcp -- <command...>
+mw-proxy approvals list
+mw-proxy approve <token>
+mw-proxy deny <token>
 ```
 
 - `--init` creates a valid starter config when the target file does not yet exist.
 - `--tui` runs the interactive terminal wizard for safety, judge, and audit settings.
+- `approvals list`, `approve <token>`, and `deny <token>` inspect and resolve pending local `Ask` holds/queues directly from your terminal.
 
 ---
 
@@ -31,21 +36,51 @@ Default audit log and kill-switch sentinel paths:
 
 | Platform | Audit log directory | Kill-switch sentinel |
 | --- | --- | --- |
-| Linux | `.modelwarden/logs` | `/tmp/modelwarden.kill` |
+| Linux | `${XDG_STATE_HOME:-~/.local/state}/modelwarden/logs` | `$MODELWARDEN_KILL_SWITCH_SENTINEL`, else `$RUNTIME_DIRECTORY/modelwarden.kill`, `$XDG_RUNTIME_DIR/modelwarden/modelwarden.kill`, or `${XDG_STATE_HOME:-~/.local/state}/modelwarden/run/modelwarden.kill` (shared `/tmp` is rejected) |
 | macOS | `~/Library/Logs/ModelWarden` | `$TMPDIR/modelwarden/modelwarden.kill` (validated private temp root) |
 
 An explicit `audit.log_dir` overrides the platform default.
 
 ---
 
-## Minimal Community Edition config
+## Secret References (`api_key_ref`) vs. Inline Keys
+
+ModelWarden resolves credentials at startup and config reload via structured `api_key_ref` objects so secret bytes do not need to sit in `config.json`:
+
+```json
+"api_key_ref": {
+  "kind": "environment",
+  "name": "OPENAI_API_KEY"
+}
+```
+
+You can also reference an owner-only (`0600`) secret file:
+
+```json
+"api_key_ref": {
+  "kind": "file",
+  "path": "/absolute/path/to/openai-api-key"
+}
+```
+
+- Do **not** set both `api_key` and `api_key_ref` on the same client, route provider, or judge slot — validation rejects having both.
+- String values inside `"api_key"` are treated literally (shell `${VAR}` interpolation is **not** performed); always use `api_key_ref` for environment variables.
+
+---
+
+## Starter Configuration (`examples/config.example.json`)
+
+See [`examples/config.example.json`](../examples/config.example.json) for a full starter config covering `api_key_ref`, loopback listener + hybrid PQC TLS settings, route binding, BYO judge, local interactive `approvals`, `mcp_gateway`, basic `dlp`, and redacted `audit` logging:
 
 ```json
 {
-  "version": "1",
+  "version": "0.1.0",
   "enabled": true,
-  "heuristics_only": true,
-  "api_key": "replace-with-a-random-local-token",
+  "heuristics_only": false,
+  "api_key_ref": {
+    "kind": "environment",
+    "name": "MODELWARDEN_CLIENT_API_KEY"
+  },
   "proxy": {
     "host": "127.0.0.1",
     "port": 3758,
@@ -59,58 +94,128 @@ An explicit `audit.log_dir` overrides the platform default.
   "route": {
     "gpt-*": [
       {
-        "name": "primary-openai",
-        "endpoint": "https://api.openai.com/v1",
-        "api_key": "${OPENAI_API_KEY}",
+        "name": "openai-primary",
+        "endpoint": "https://api.example.test/v1",
+        "api_key_ref": {
+          "kind": "environment",
+          "name": "OPENAI_API_KEY"
+        },
         "format": "openai",
         "priority": 1
       }
     ]
   },
   "judge": {
-    "provider_chain": [],
-    "review_policy": "flagged_only"
+    "review_policy": "flagged_only",
+    "timeout_ms": 15000,
+    "provider_chain": [
+      {
+        "model": "gpt-4o-mini",
+        "endpoint": "https://judge.example.test/v1",
+        "api_key_ref": {
+          "kind": "environment",
+          "name": "OPENAI_API_KEY"
+        }
+      }
+    ]
+  },
+  "approvals": {
+    "mode": "hold",
+    "hold_ttl_secs": 240,
+    "expiry_action": "deny",
+    "max_concurrent_holds": 2,
+    "held_call": "end_turn"
+  },
+  "mcp_gateway": {
+    "enabled": true,
+    "on_error": "deny",
+    "request_timeout_secs": 60,
+    "scan_tool_descriptions": true,
+    "on_poisoned_tool": "drop_and_block",
+    "servers": [
+      {
+        "name": "filesystem",
+        "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+        "env": {},
+        "tools_deny": ["delete_*"],
+        "evaluate": "pipeline"
+      }
+    ]
+  },
+  "dlp": {
+    "enabled": true,
+    "actions": {
+      "secrets": "block",
+      "prompt_injection": "flag",
+      "pii": "off"
+    },
+    "redaction_placeholder": "[redacted]"
   },
   "audit": {
     "enabled": true,
-    "persist_enabled": false,
     "log_dir": ".modelwarden/logs",
-    "retention_days": 90,
-    "compress_after_days": 7,
     "log_allowed": false,
     "log_denied": true
   }
 }
 ```
 
-Top-level `"api_key"` is the **client bearer token** authenticating your local coding CLI or HTTP client to `mw-proxy`; each `"route"` entry's `"api_key"` is your upstream provider credential.
+Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with your actual upstream/judge API endpoints (for example `https://api.openai.com/v1` or a local Ollama endpoint).
 
 ---
 
-## TLS & Post-Quantum Key Exchange (`proxy.tls`)
+## Local Approvals (`approvals`)
+
+- `approvals.mode`:
+  - `"hold"` (default): streaming tool calls and MCP `tools/call` frames that trigger an `Ask` verdict wait for an operator decision up to `hold_ttl_secs`.
+  - `"queue"`: queues a pending approval token and completes the turn so the agent can retry after you approve.
+  - `"off"`: folds every `Ask` verdict directly to `Deny` (unattended fail-closed mode).
+- `approvals.hold_ttl_secs` (default `240`): seconds before an unanswered approval request expires.
+- `approvals.expiry_action` (default `"deny"`): fail-closed terminal decision when `hold_ttl_secs` elapses.
+- `approvals.held_call` (default `"end_turn"`): ends the model turn cleanly when a held call waits for human confirmation so coding agents pause visibly instead of spinning silently.
+
+Resolve pending calls locally with:
+
+```sh
+mw-proxy approvals list
+mw-proxy approve <token>
+mw-proxy deny <token>
+```
+
+---
+
+## MCP Stdio Gateway (`mcp_gateway`)
+
+- `mcp_gateway.enabled`: set `true` to enforce `tools_deny`, `tools/list` poisoning scanning (`scan_tool_descriptions: true`, `on_poisoned_tool: "drop_and_block"`), and full `mw-core` + judge + live-hold evaluation on `tools/call`. When `false`, `mw-proxy mcp` acts as an inert framing passthrough.
+- `mcp_gateway.on_error`: `"deny"` (default, fail-closed) or `"allow"` for child process spawn/timeout failures.
+- `mcp_gateway.servers[].env_refs` / `command_refs`: pass environment or CLI secrets to child MCP servers via `SecretReference` (`{"kind": "environment", "name": "..."}` or `{"kind": "file", "path": "..."}`) without embedding secrets in `config.json`.
+
+---
+
+## TLS & Hybrid Post-Quantum Key Exchange (`proxy.tls`)
 
 ModelWarden builds exclusively on pure-Rust `rustls` (`ring` + `fips203`), with **zero OpenSSL** and **zero RSA key exchange**.
 
 - `proxy.tls.enabled` (default `false`): Enable inbound HTTPS on the loopback listener using `cert_path` and `key_path` (PEM-encoded ECDSA P-256 or Ed25519 certificates recommended).
-- `proxy.tls.post_quantum_key_exchange` (default `true`): Prefer **FIPS 203 ML-KEM-768** hybrid `X25519MLKEM768` (`0x11EC`) TLS 1.3 key exchange (with automatic classical `X25519` / `SECP256R1` / `SECP384R1` fallback for peers that do not yet support ML-KEM-768) across both inbound HTTPS and outbound provider/OAuth/catalog HTTPS connections (`reqwest`).
+- `proxy.tls.post_quantum_key_exchange` (default `true`): Prefer **hybrid FIPS 203 ML-KEM-768** (`X25519MLKEM768`, `0x11EC`, per `draft-ietf-tls-ecdhe-mlkem`) TLS 1.3 key exchange (with automatic classical `X25519` / `SECP256R1` / `SECP384R1` fallback for peers that do not yet support hybrid ML-KEM-768) across both inbound HTTPS and outbound provider/OAuth/catalog HTTPS connections.
   - **Security warning:** Setting `proxy.tls.post_quantum_key_exchange` to `false` lowers transport security to classical ECDHE only and removes protection against harvest-now-decrypt-later attacks. Only disable it if a strict corporate network middlebox drops hybrid post-quantum TLS 1.3 ClientHellos. When `false`, `mw-proxy` logs an explicit startup warning (`WARNING: post-quantum TLS key exchange (FIPS 203 ML-KEM-768) is disabled...`).
-  - Changes to `proxy.tls.*` take effect after restarting `mw-proxy` (detected by the config watcher as a `proxy.tls` listener-binding change).
+  - Changes to `proxy.tls.*` take effect after restarting `mw-proxy`.
 
 ---
 
-## Community Edition runtime boundaries (`free_config.rs`)
+## Community Edition Runtime Scope
 
 - **Loopback only:** `proxy.host` (and `--host`) must be `127.0.0.1`, `::1`, or `localhost`.
 - **Single upstream per route:** Only the first upstream binding per route key is active.
 - **Single-slot BYO judge:** Uses the built-in default constitution, fixed default thresholds (`/thresholds` cannot be overridden), and 1 concurrent judge call.
-- **Headless fail-closed:** `Ask` verdicts convert to `Deny`.
-- **Built-in alerts:** Built-in alert rules only (`Email` / `Webhook` delivery channels may be toggled).
+- **Local interactive approvals:** Pending `Ask` decisions are inspected and resolved locally via CLI (`mw-proxy approvals list`, `mw-proxy approve <token>`, `mw-proxy deny <token>`), and fail closed to `Deny` on TTL expiry or when `approvals.mode` is `"off"`. Out-of-band remote approvals via `approval_notifier` extension hooks + signed HMAC-SHA256 decision callbacks (for bridging Slack, Teams, Telegram, Email, or custom channels) and Owner Standing Grants live in Commercial Pro/Enterprise at [modelwarden.ai](https://modelwarden.ai).
+- **Basic DLP, evidence chain & built-in alerts:** Request-side secret/prompt-injection DLP, bounded baseline hash-chained evidence (`audit_chain_evidence.jsonl`) + in-memory live audit events, and built-in alert rules (`Email` / `Webhook` delivery channels may be toggled); egress tool-result scanning, persistent daily JSONL audit history (`audit.persist_enabled`), Session Replay/Traces, and external log drains require Commercial Pro/Enterprise.
 
 ---
 
 ## Stopping traffic & repairing permissions
 
-- **Kill switch:** Create the `kill_switch.sentinel_path` file, set `"kill_switch": { "active": true }`, call `POST /admin/json_api/killswitch`, or on Linux/macOS send `kill -USR1 <pid>` (`kill -USR2 <pid>` clears).
+- **Kill switch:** Create the `kill_switch.sentinel_path` file, set `"kill_switch": { "active": true }`, or on Linux/macOS send `kill -USR1 <pid>` (`kill -USR2 <pid>` clears).
 - **Repair historical permissions:** Stop `mw-proxy`, then run:
 
 ```sh

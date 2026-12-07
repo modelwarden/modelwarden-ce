@@ -6,10 +6,14 @@ use tokio::sync::RwLock;
 
 pub mod alerting;
 pub mod allocations;
+mod anomaly;
+pub mod approvals;
 pub mod computer_use;
 pub mod config_watch;
+pub mod cron_monitor;
 mod defaults;
 pub mod dlp;
+pub mod extensions;
 mod extra;
 pub mod heuristics;
 mod judge;
@@ -17,77 +21,100 @@ pub mod legacy_keys;
 pub mod mcp_gateway;
 mod model_aliases;
 pub mod output_leakage;
+mod pricing;
 mod prompt_caching;
 mod provider;
 mod provider_inventory;
 mod provider_schedules;
 mod proxy;
 mod rate_limit;
-pub mod retired_judge;
+mod read_lists;
 mod retry;
 mod security;
 mod serialization;
+pub mod session_replay;
 pub mod streaming;
 mod tool_access;
 pub mod upstream;
+pub mod uptime;
 
 pub use self::model_aliases::deny_duplicate_keys;
 
 pub use self::alerting::{
-    AlertingConfig, NotificationChannelConfig, validate_alert_rules, validate_alerting_config,
+    AlertingConfig, NotificationChannelConfig, SmtpTlsMode, validate_alert_rules,
+    validate_alerting_config,
 };
 pub use self::allocations::AllocationsConfig;
+pub use self::anomaly::AnomalyDetectionConfig;
+pub use self::approvals::{ApprovalsConfig, ApprovalsMode, ExpiryAction, HeldCall};
 pub use self::computer_use::{ComputerUseConfig, ComputerUseStrictness};
+pub use self::cron_monitor::CronMonitoringConfig;
 use self::defaults::*;
 pub use self::dlp::{DlpAction, DlpActionsConfig, DlpConfig};
-pub use self::extra::{BuiltinOverride, CacheConfig, LoggingConfig};
-pub use self::judge::{
-    ContextSinksConfig, JudgeConfig, JudgeProvider, JudgeReviewPolicy, WrapperMode,
-    WrapperRuntimeConfig,
+pub use self::extensions::{
+    DEFAULT_HOOK_MAX_CONCURRENCY, DEFAULT_POOL_MAX_REQUESTS, ExtensionHookConfig, ExtensionOnError,
+    ExtensionPoint, ExtensionTransport, ExtensionsConfig, MAX_HOOK_CONCURRENCY_LIMIT,
+    StdioWorkerMode, is_blocked_imds_hostname, is_blocked_imds_ip, is_forbidden_child_env_var,
+    is_runtime_hijack_or_mw_env_var, scrub_extension_stdio_args, scrub_extension_url_credentials,
+    validate_extension_http_url,
 };
-pub use self::mcp_gateway::{McpGatewayConfig, McpServerConfig};
+pub use self::extra::{BuiltinOverride, CacheConfig, LogDrainConfig, LogDrainKind, LoggingConfig};
+pub use self::judge::{
+    ContextSinksConfig, JudgeConfig, JudgeInstructionMode, JudgeLicenseProviderRef, JudgeProvider,
+    JudgeReviewPolicy, MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_TRUSTED_PROGRAM_NOTE_CHARS,
+    MAX_TRUSTED_PROGRAMS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram,
+    WrapperMode, WrapperRuntimeConfig, validate_judge_custom_instructions,
+};
+pub use self::mcp_gateway::{McpGatewayConfig, McpPoisonAction, McpServerConfig};
 pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
 };
+pub use self::pricing::PricingConfig;
 pub use self::prompt_caching::PromptCachingConfig;
 pub use self::provider::{
-    CHATGPT_OFFICIAL_ORIGIN, CapabilityDeclaration, ModalitySet, ModelLimitConfig, OffWire,
-    PROVIDER_CONFIG_VERSION, ProviderAccountConfig, ProviderAuthStyle, ProviderConfig,
-    ProviderModelConfig, ProviderSecurityConfig, ProviderTransportConfig, THINKING_OFF_WIRE_KEY,
-    ThinkingOverride,
+    ANTHROPIC_OFFICIAL_ORIGIN, CHATGPT_OFFICIAL_ORIGIN, CapabilityDeclaration, ModalitySet,
+    ModelLimitConfig, ModelParameters, OffWire, PROVIDER_CONFIG_VERSION, ParameterOverrideMode,
+    ProviderAccountConfig, ProviderAuthStyle, ProviderConfig, ProviderModelConfig,
+    ProviderSecurityConfig, ProviderTransportConfig, RouteParameterOverrides,
+    THINKING_OFF_WIRE_KEY, ThinkingOverride, resolve_route_parameters,
 };
 pub use self::provider_inventory::{
     LEGACY_PROVIDER_STORAGE_ROUTE, OPENCODE_GO_ACCOUNT_ID, OPENCODE_GO_BASE_URL,
     OPENCODE_GO_CHAT_MODELS, OPENCODE_GO_INFERENCE_ANTHROPIC_BASE,
     OPENCODE_GO_INFERENCE_MODELS_URL, OPENCODE_GO_INFERENCE_OPENAI_BASE,
     OPENCODE_GO_MESSAGES_MODELS, OPENCODE_GO_MODELS_URL, OPENCODE_GO_RESPONSES_MODELS,
-    OpenCodeGoAddress, ProviderMigrationReport, infer_transport, is_opencode_go_endpoint,
-    opencode_go_address, opencode_go_transport_for_model,
+    OPENCODE_SESSION_HEADER, OpenCodeGoAddress, ProviderMigrationReport, infer_transport,
+    is_opencode_go_endpoint, opencode_go_address, opencode_go_transport_for_model,
+    opencode_session_header_value,
 };
 pub use self::provider_schedules::{
     BindingSchedule, BindingScheduleMode, CompiledBinding, CompiledRule, CompiledSchedules,
-    ScheduleDecision, ScheduleRule, ScheduleRuleKind, ScheduleRuleSet, compile_standard_cron,
-    deny_duplicate_schedule_keys, effective_timezone, evaluate_single, local_timezone,
+    EvaluationOutcome, ScheduleRule, ScheduleRuleKind, ScheduleRuleSet, compile_standard_cron,
+    deny_duplicate_schedule_keys, effective_timezone, evaluate, local_timezone,
     validate_cron_expression,
 };
 pub use self::proxy::{
     DashboardConfig, DashboardOnboardingConfig, MODELS_DEV_REFRESH_HOURS_MAX,
-    MODELS_DEV_REFRESH_HOURS_MIN, ProxyConfig, ProxyTlsConfig,
+    MODELS_DEV_REFRESH_HOURS_MIN, ProxyConfig, ProxyTlsConfig, dashboard_allowed_host_error,
 };
 pub use self::rate_limit::RateLimitSettings;
+pub use self::read_lists::{
+    ClientOs, ClientOsReport, ClientOsSource, PathFamily, ReadList, ReadLists, SelectedReadLists,
+};
 pub use self::retry::UpstreamRetryConfig;
 pub use self::security::{
-    AuditChainConfig, AuditConfig, BehavioralConfig, CommandNormalizerConfig, ExemptionConfig,
-    KillSwitchConfig, LoopPreventionConfig, ThresholdConfig, ToolChainConfig,
+    AuditChainConfig, AuditConfig, BehavioralConfig, CommandNormalizerConfig, DangerTierConfig,
+    EnforcementLevel, ExemptionConfig, KillSwitchConfig, LoopPreventionConfig, PathPolicyConfig,
+    PathPolicyOverride, StageExclusionsConfig, ThresholdConfig, ToolChainConfig,
 };
+pub use self::session_replay::SessionReplayConfig;
 pub use self::streaming::StreamingConfig;
 pub use self::tool_access::{ToolAccessConfig, ToolAccessRule};
 pub use self::upstream::UpstreamTimeoutConfig;
+pub use self::uptime::{UptimeEndpoint, UptimeMonitoringConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ModelWardenConfig {
-    #[serde(default = "default_version")]
     pub version: String,
 
     #[serde(default = "default_enabled")]
@@ -101,6 +128,11 @@ pub struct ModelWardenConfig {
 
     #[serde(default)]
     pub heuristics: heuristics::HeuristicsConfig,
+
+    /// Graduated self-protection auto-hardening policy (Day 0 off -> Day 1
+    /// Judge -> Day 8 Block by default; explicit pins stop escalation).
+    #[serde(default)]
+    pub self_protection: crate::self_protection::SelfProtectionConfig,
 
     #[serde(default, serialize_with = "serialization::serialize_hashmap_sorted")]
     pub route: HashMap<String, Vec<ProviderConfig>>,
@@ -145,11 +177,19 @@ pub struct ModelWardenConfig {
     #[serde(default)]
     pub provider_security: ProviderSecurityConfig,
 
-    #[serde(default)]
     pub judge: JudgeConfig,
 
     #[serde(default = "default_thresholds")]
     pub thresholds: ThresholdConfig,
+
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+
+    /// Tool name hard-deny list (wildcard match). Denylist wins over allowlist,
+    /// safe_commands, and trusted_dirs. Requires professional or enterprise license.
+    /// Empty-string entries from textarea trailing newlines are filtered out.
+    #[serde(default)]
+    pub denylist: Vec<String>,
 
     #[serde(default)]
     pub tool_access: ToolAccessConfig,
@@ -158,12 +198,21 @@ pub struct ModelWardenConfig {
     pub output_leakage: output_leakage::OutputLeakageConfig,
 
     #[serde(default)]
+    pub safe_bash_commands: Vec<String>,
+
+    #[serde(default)]
+    pub trusted_directories: Vec<String>,
+
+    #[serde(default)]
     pub loop_prevention: LoopPreventionConfig,
 
+    /// What a flagged call does when the selected Judge was asked and gave no
+    /// verdict: `deny` (the default since the second update, F1) blocks it;
+    /// `allow` lets it run with a visible Judge-unavailable notice. A config
+    /// that leaves it out gets `deny`.
     #[serde(default = "default_on_error")]
     pub on_error: String,
 
-    #[serde(default)]
     pub audit: AuditConfig,
 
     #[serde(default)]
@@ -204,6 +253,9 @@ pub struct ModelWardenConfig {
     #[serde(default, serialize_with = "serialization::serialize_hashmap_sorted")]
     pub tool_categories: HashMap<String, String>,
 
+    #[serde(default = "default_policy_profile")]
+    pub policy_profile: String,
+
     #[serde(default)]
     pub context_sinks: ContextSinksConfig,
 
@@ -226,7 +278,34 @@ pub struct ModelWardenConfig {
     pub audit_chain: AuditChainConfig,
 
     #[serde(default)]
+    pub enforcement: EnforcementLevel,
+
+    #[serde(default)]
+    pub stage_exclusions: StageExclusionsConfig,
+
+    #[serde(default)]
+    pub path_policy: PathPolicyConfig,
+
+    #[serde(default)]
     pub policy_exemptions: ExemptionConfig,
+
+    #[serde(default)]
+    pub danger_tiers: DangerTierConfig,
+
+    #[serde(default)]
+    pub pricing: PricingConfig,
+
+    #[serde(default)]
+    pub anomaly_detection: AnomalyDetectionConfig,
+
+    #[serde(default)]
+    pub uptime_monitoring: UptimeMonitoringConfig,
+
+    #[serde(default)]
+    pub cron_monitoring: CronMonitoringConfig,
+
+    #[serde(default)]
+    pub session_replay: SessionReplayConfig,
 
     #[serde(default)]
     pub alerting: AlertingConfig,
@@ -250,11 +329,22 @@ pub struct ModelWardenConfig {
     pub mcp_gateway: McpGatewayConfig,
 
     #[serde(default)]
+    pub approvals: ApprovalsConfig,
+
+    #[serde(default)]
     pub allocations: AllocationsConfig,
 
     /// Computer-use action policy (baseline on every tier).
     #[serde(default)]
     pub computer_use: ComputerUseConfig,
+
+    #[serde(default)]
+    pub egress: crate::egress_policy::EgressPolicyConfig,
+
+    /// Out-of-process server-side extension runner (`pre_tool_evaluate`,
+    /// `post_tool_result`, `audit_sink`).
+    #[serde(default)]
+    pub extensions: ExtensionsConfig,
 
     #[serde(default)]
     pub locale: Option<String>,
@@ -270,6 +360,7 @@ impl ModelWardenConfig {
             audit_only: false,
             heuristics_only: false,
             heuristics: heuristics::HeuristicsConfig::default(),
+            self_protection: crate::self_protection::SelfProtectionConfig::default(),
             route: HashMap::new(),
             model_aliases: BTreeMap::new(),
             timezone: None,
@@ -281,15 +372,23 @@ impl ModelWardenConfig {
             provider_security: ProviderSecurityConfig::default(),
             judge: JudgeConfig::default(),
             thresholds: default_thresholds(),
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
             tool_access: ToolAccessConfig::default(),
             output_leakage: output_leakage::OutputLeakageConfig::default(),
+            safe_bash_commands: Vec::new(),
+            trusted_directories: Vec::new(),
             loop_prevention: LoopPreventionConfig::default(),
             on_error: default_on_error(),
             audit: AuditConfig {
                 enabled: true,
+                retention_days: default_retention(),
+                compress_after_days: default_compress_after_days(),
                 log_dir: default_log_dir(),
                 log_allowed: false,
                 log_denied: true,
+                persist_enabled: true,
+                fail_closed: false,
             },
             logging: LoggingConfig::default(),
             cache: CacheConfig::default(),
@@ -303,6 +402,7 @@ impl ModelWardenConfig {
             blocklist_patterns: Vec::new(),
             heuristic_patterns: Vec::new(),
             tool_categories: HashMap::new(),
+            policy_profile: default_policy_profile(),
             context_sinks: ContextSinksConfig::default(),
             wrapper_runtime: WrapperRuntimeConfig::default(),
             rate_limit: RateLimitSettings::default(),
@@ -310,7 +410,16 @@ impl ModelWardenConfig {
             tool_chains: ToolChainConfig::default(),
             command_normalizer: CommandNormalizerConfig::default(),
             audit_chain: AuditChainConfig::default(),
+            enforcement: EnforcementLevel::default(),
+            stage_exclusions: StageExclusionsConfig::default(),
+            path_policy: PathPolicyConfig::default(),
             policy_exemptions: ExemptionConfig::default(),
+            danger_tiers: DangerTierConfig::default(),
+            pricing: PricingConfig::default(),
+            anomaly_detection: AnomalyDetectionConfig::default(),
+            uptime_monitoring: UptimeMonitoringConfig::default(),
+            cron_monitoring: CronMonitoringConfig::default(),
+            session_replay: SessionReplayConfig::default(),
             alerting: AlertingConfig::default(),
             streaming: StreamingConfig::default(),
             upstream_timeouts: UpstreamTimeoutConfig::default(),
@@ -318,8 +427,11 @@ impl ModelWardenConfig {
             prompt_caching: PromptCachingConfig::default(),
             dlp: DlpConfig::default(),
             mcp_gateway: McpGatewayConfig::default(),
+            approvals: ApprovalsConfig::default(),
             allocations: AllocationsConfig::default(),
             computer_use: ComputerUseConfig::default(),
+            egress: crate::egress_policy::EgressPolicyConfig::default(),
+            extensions: ExtensionsConfig::default(),
             locale: None,
         }
     }
@@ -332,12 +444,10 @@ pub struct ConfigManager {
 
 impl ConfigManager {
     pub async fn load(path: &Path) -> Result<Self, ConfigError> {
-        let (manager, _) = Self::load_with_snapshot(path).await?;
+        let (manager, _snapshot) = Self::load_with_snapshot(path).await?;
         Ok(manager)
     }
 
-    /// Return the exact protected observation validated by startup so the
-    /// watcher can reconcile later file changes against that same object.
     pub async fn load_with_snapshot(
         path: &Path,
     ) -> Result<(Self, crate::sensitive_file::SensitiveFileSnapshot), ConfigError> {
@@ -373,25 +483,7 @@ impl ConfigManager {
         let new_config: ModelWardenConfig =
             serde_json::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?;
         validate_config(&new_config)?;
-        let retired_errors = {
-            let current = self.config.read().await;
-            current
-                .judge
-                .compatibility_metadata()
-                .mutation_errors(new_config.judge.compatibility_metadata())
-        };
-        if !retired_errors.is_empty() {
-            return Err(ConfigError::Validation(retired_errors));
-        }
-
         let mut guard = self.config.write().await;
-        let retired_errors = guard
-            .judge
-            .compatibility_metadata()
-            .mutation_errors(new_config.judge.compatibility_metadata());
-        if !retired_errors.is_empty() {
-            return Err(ConfigError::Validation(retired_errors));
-        }
         *guard = new_config;
         Ok(())
     }
@@ -429,17 +521,231 @@ impl ConfigManager {
     }
 
     async fn create_document_if_absent(path: &Path, json: &str) -> Result<Self, ConfigError> {
-        crate::sensitive_file::create_sensitive_file_if_absent_async(path, json.as_bytes())
+        Ok(Self::create_document_with_outcome(path, json).await?.0)
+    }
+
+    async fn create_document_with_outcome(
+        path: &Path,
+        json: &str,
+    ) -> Result<(Self, crate::sensitive_file::ProtectedCreateOutcome), ConfigError> {
+        let outcome =
+            crate::sensitive_file::create_sensitive_file_if_absent_async(path, json.as_bytes())
+                .await
+                .map_err(|e| ConfigError::Io(e.to_string()))?;
+        Ok((Self::load(path).await?, outcome))
+    }
+
+    /// `mw-proxy --init`'s first run (paid F1, release-downloads #20110;
+    /// review #20477 item 4). Like [`Self::create_default_if_absent`], but
+    /// `first_password`, when given, is already `dashboard.password` in the
+    /// one document the atomic create installs. So the password is in the
+    /// file exactly when this call created it
+    /// ([`ProtectedCreateOutcome::Created`](crate::sensitive_file::ProtectedCreateOutcome)).
+    /// On `AlreadyExists` another writer won the name: its file is loaded
+    /// unchanged and this password was never written anywhere, so the caller
+    /// must not show it. The password is never logged or returned here.
+    pub async fn create_default_with_first_password_if_absent(
+        path: &Path,
+        first_password: Option<&str>,
+    ) -> Result<(Self, crate::sensitive_file::ProtectedCreateOutcome), ConfigError> {
+        let json = match first_password {
+            None => Self::default_config_document()?,
+            Some(password) => {
+                if password.trim().is_empty() || password.trim() != password {
+                    return Err(ConfigError::Validation(vec![
+                        "the generated dashboard password is not usable".into(),
+                    ]));
+                }
+                let mut config = Self::default_config();
+                config.dashboard.password = password.to_owned();
+                validate_config(&config)?;
+                serde_json::to_string_pretty(&config).map_err(|e| ConfigError::Io(e.to_string()))?
+            }
+        };
+        Self::create_document_with_outcome(path, &json).await
+    }
+
+    /// The Docker entrypoint's start-time fill of `dashboard.allowed_hosts`
+    /// (release-downloads #20201): a volume written before the list existed
+    /// gets the names the container is started with. Only a configuration
+    /// whose list is empty and whose proxy listens on an unspecified address
+    /// (`0.0.0.0` or `::`, the image's remote mode) changes; a non-empty list
+    /// is never touched, so repeating it changes nothing. Entries the proxy
+    /// would refuse at load are skipped and duplicates dropped (ignoring
+    /// case). Only that one field changes: the document is edited as JSON, so
+    /// every other value, reference and key order stays as it was. Returns
+    /// how many names were stored, 0 when nothing changed.
+    pub async fn fill_empty_dashboard_allowed_hosts(
+        &self,
+        hosts: &[String],
+    ) -> Result<usize, ConfigError> {
+        let mut entries: Vec<String> = Vec::new();
+        for host in hosts {
+            let host = host.trim();
+            if dashboard_allowed_host_error(host).is_none()
+                && !entries.iter().any(|seen| seen.eq_ignore_ascii_case(host))
+            {
+                entries.push(host.to_owned());
+            }
+        }
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.read_saved_bytes().await?;
+        let content = saved_text(&bytes)?;
+        let current: ModelWardenConfig =
+            serde_json::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        if DashboardHostsState::of(&current) != DashboardHostsState::Open {
+            return Ok(0);
+        }
+        let mut document: serde_json::Value =
+            serde_json::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let Some(root) = document.as_object_mut() else {
+            return Err(ConfigError::Parse(
+                "the configuration is not a JSON object".into(),
+            ));
+        };
+        let dashboard = root
+            .entry("dashboard")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(dashboard) = dashboard.as_object_mut() else {
+            return Err(ConfigError::Parse(
+                "`dashboard` is not a JSON object".into(),
+            ));
+        };
+        dashboard.insert(
+            "allowed_hosts".into(),
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        let updated =
+            serde_json::to_string_pretty(&document).map_err(|e| ConfigError::Io(e.to_string()))?;
+        let candidate: ModelWardenConfig =
+            serde_json::from_str(&updated).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        validate_config(&candidate)?;
+        crate::sensitive_file::write_sensitive_file_async(&self.path, updated.as_bytes())
             .await
             .map_err(|e| ConfigError::Io(e.to_string()))?;
-        Self::load(path).await
+        self.reload().await?;
+        Ok(entries.len())
+    }
+
+    /// Whether [`Self::fill_empty_dashboard_allowed_hosts`] would store names
+    /// in the saved file now (review #20477 item 8): the Docker entrypoint asks
+    /// this instead of looking for the field's name in the text, so a list
+    /// written as `[]` counts as empty exactly like a missing one.
+    pub async fn dashboard_allowed_hosts_state(&self) -> Result<DashboardHostsState, ConfigError> {
+        let bytes = self.read_saved_bytes().await?;
+        let current: ModelWardenConfig = serde_json::from_str(saved_text(&bytes)?)
+            .map_err(|e| ConfigError::Parse(e.to_string()))?;
+        Ok(DashboardHostsState::of(&current))
+    }
+
+    /// The saved file, as the start-time edits read it (kept in the sensitive
+    /// buffer; callers borrow its text with [`saved_text`]).
+    async fn read_saved_bytes(
+        &self,
+    ) -> Result<crate::sensitive_file::SensitiveFileBytes, ConfigError> {
+        crate::sensitive_file::read_sensitive_file_async(
+            &self.path,
+            crate::sensitive_file::MAX_TRACKED_CONFIG_BYTES,
+        )
+        .await
+        .map_err(|e| ConfigError::Io(e.to_string()))
+    }
+
+    fn default_config() -> ModelWardenConfig {
+        let mut config = ModelWardenConfig::default_valid();
+        config.dashboard.onboarding.enabled = true;
+        config
     }
 
     fn default_config_document() -> Result<String, ConfigError> {
-        let mut config = ModelWardenConfig::default_valid();
-        config.dashboard.onboarding.enabled = true;
-        serde_json::to_string_pretty(&config).map_err(|e| ConfigError::Io(e.to_string()))
+        serde_json::to_string_pretty(&Self::default_config())
+            .map_err(|e| ConfigError::Io(e.to_string()))
     }
+}
+
+/// The text of a saved configuration read by `read_saved_bytes`.
+fn saved_text(bytes: &crate::sensitive_file::SensitiveFileBytes) -> Result<&str, ConfigError> {
+    std::str::from_utf8(bytes.as_slice()).map_err(|e| ConfigError::Parse(e.to_string()))
+}
+
+/// What the Docker entrypoint's start-time fill of `dashboard.allowed_hosts`
+/// finds in a saved configuration ([`ConfigManager::dashboard_allowed_hosts_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardHostsState {
+    /// The list is empty (missing or `[]`) and the proxy listens on `0.0.0.0`
+    /// or `::`: `/admin` answers on localhost names only, and the fill applies.
+    Open,
+    /// The list has entries; the fill never changes it.
+    Set,
+    /// The proxy listens on a specific address; the fill does not apply.
+    NotWildcard,
+}
+
+impl DashboardHostsState {
+    fn of(config: &ModelWardenConfig) -> Self {
+        let wildcard_bind = config
+            .proxy
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_unspecified());
+        if !config.dashboard.allowed_hosts.is_empty() {
+            DashboardHostsState::Set
+        } else if wildcard_bind {
+            DashboardHostsState::Open
+        } else {
+            DashboardHostsState::NotWildcard
+        }
+    }
+
+    /// The word `mw-proxy --dashboard-hosts-state` prints.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DashboardHostsState::Open => "open",
+            DashboardHostsState::Set => "set",
+            DashboardHostsState::NotWildcard => "not-wildcard",
+        }
+    }
+}
+
+/// The alphabet of a generated dashboard password: letters and digits
+/// without the look-alikes `0 O 1 l I`, so it can be typed from a terminal.
+const GENERATED_PASSWORD_ALPHABET: &[u8] =
+    b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+/// 24 characters of a 56-letter alphabet: about 139 bits.
+const GENERATED_PASSWORD_LENGTH: usize = 24;
+
+/// A fresh dashboard password for `mw-proxy --init` from the operating
+/// system's random source, drawn without modulo bias.
+pub fn generate_dashboard_password() -> Result<String, ConfigError> {
+    // The largest multiple of the alphabet size that fits a byte; bytes at
+    // or above it are drawn again.
+    let limit = 256 - 256 % GENERATED_PASSWORD_ALPHABET.len();
+    let mut password = String::with_capacity(GENERATED_PASSWORD_LENGTH);
+    let mut bytes = [0u8; 64];
+    while password.len() < GENERATED_PASSWORD_LENGTH {
+        getrandom::fill(&mut bytes)
+            .map_err(|_| ConfigError::Io("the system random source failed".into()))?;
+        for byte in bytes {
+            if usize::from(byte) < limit && password.len() < GENERATED_PASSWORD_LENGTH {
+                password.push(char::from(
+                    GENERATED_PASSWORD_ALPHABET
+                        [usize::from(byte) % GENERATED_PASSWORD_ALPHABET.len()],
+                ));
+            }
+        }
+    }
+    Ok(password)
 }
 
 pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
@@ -473,14 +779,34 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     }
     errors.extend(config.allocations.validate());
     errors.extend(config.tool_access.validate());
+    errors.extend(config.extensions.validate());
     if let Err(leakage_errors) = config.output_leakage.validate() {
         errors.extend(leakage_errors);
     }
     if let Err(error) = config.config_watch.validate() {
         errors.push(format!("config_watch: {error}"));
     }
+    // Paid F2: exact names or IP literals only; the message names the
+    // position, never the value.
+    for (index, entry) in config.dashboard.allowed_hosts.iter().enumerate() {
+        if let Some(reason) = dashboard_allowed_host_error(entry) {
+            errors.push(format!("dashboard.allowed_hosts[{index}] {reason}"));
+        }
+    }
     // Config's ordinary JSON form must round-trip this new numeric setting
     // exactly through JavaScript; reject values outside its integer range.
+    if config.session_replay.max_disk_bytes > 9_007_199_254_740_991 {
+        errors.push("session_replay.max_disk_bytes must be at most 9007199254740991".into());
+    }
+    let record = config.session_replay.max_record_bytes;
+    if record != 0
+        && !(session_replay::MIN_MAX_RECORD_BYTES..=9_007_199_254_740_991).contains(&record)
+    {
+        errors.push(format!(
+            "session_replay.max_record_bytes must be 0 (No limit) or between {} and 9007199254740991",
+            session_replay::MIN_MAX_RECORD_BYTES
+        ));
+    }
     if let Some(reference) = &config.api_key_ref {
         if !config.api_key.is_empty() {
             errors.push("api_key and api_key_ref cannot be combined".into());
@@ -522,7 +848,8 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
         }
     }
     errors.extend(config.heuristics.program_list_errors());
-    // Literal `~` is NOT expanded by the proxy's path handling and
+    errors.extend(config.judge.trusted_program_errors());
+    // Literal `~` is NOT expanded by the proxy's path handling (plan T14) and
     // silently defeats workspace containment — reject it with guidance.
     if config.wrapper_runtime.workspace_root.starts_with('~') {
         errors.push(
@@ -530,15 +857,227 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
                 .into(),
         );
     }
-
+    let tls_ca_path = config.wrapper_runtime.tls_ca_path.as_str();
+    if !tls_ca_path.is_empty()
+        && (!std::path::Path::new(tls_ca_path).is_absolute()
+            || tls_ca_path.len() > 4096
+            || tls_ca_path.contains('\0'))
+    {
+        errors.push(
+            "wrapper_runtime.tls_ca_path must be an absolute path to a PEM CA bundle (or empty for the public roots only)"
+                .into(),
+        );
+    }
+    if let Some(reference) = &config.wrapper_runtime.auth_token_ref {
+        if !config.wrapper_runtime.auth_token.is_empty() {
+            errors.push("wrapper_runtime.auth_token and auth_token_ref cannot be combined".into());
+        }
+        if crate::credentials::validate_secret_reference(reference).is_err() {
+            errors.push("wrapper_runtime.auth_token_ref is invalid".into());
+        }
+    }
+    let mut seen_peer_ids = std::collections::HashSet::new();
+    let mut seen_match_hosts = std::collections::HashSet::new();
+    for (idx, peer) in config.wrapper_runtime.peers.iter().enumerate() {
+        let prefix = format!("wrapper_runtime.peers[{idx}]");
+        let valid_id = !peer.wrapper_id.is_empty()
+            && peer.wrapper_id.len() <= 128
+            && peer
+                .wrapper_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !valid_id {
+            errors.push(format!(
+                "{prefix}.wrapper_id must be 1..=128 ASCII [A-Za-z0-9._-] characters"
+            ));
+        } else if !seen_peer_ids.insert(peer.wrapper_id.as_str()) {
+            errors.push(format!(
+                "{prefix}.wrapper_id {:?} is duplicated",
+                peer.wrapper_id
+            ));
+        }
+        let endpoint = peer.endpoint.trim();
+        let (is_plaintext_ws, after_scheme) = if let Some(rest) = endpoint.strip_prefix("wss://") {
+            (false, Some(rest))
+        } else if let Some(rest) = endpoint.strip_prefix("ws://") {
+            (true, Some(rest))
+        } else {
+            (false, None)
+        };
+        match after_scheme {
+            None => errors.push(format!(
+                "{prefix}.endpoint must use wss:// (or loopback ws://)"
+            )),
+            Some(rest) => {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() || authority.contains('@') {
+                    errors.push(format!(
+                        "{prefix}.endpoint must have a valid host and must not embed credentials"
+                    ));
+                } else if is_plaintext_ws {
+                    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+                        bracketed.split(']').next().unwrap_or("")
+                    } else {
+                        authority.split(':').next().unwrap_or("")
+                    };
+                    let is_loopback = host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback());
+                    if !is_loopback {
+                        errors.push(format!(
+                            "{prefix}.endpoint must use wss:// for non-loopback host {host:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(peer_os) = peer.client_os else {
+            errors.push(format!(
+                "{prefix}.client_os is required (\"linux\", \"macos\", or \"windows\") so proxy-side path policy matches the remote peer OS"
+            ));
+            continue;
+        };
+        let root = peer.workspace_root.trim();
+        let valid_root = !root.is_empty()
+            && !root.starts_with('~')
+            && !root.contains('\0')
+            && match peer_os {
+                ClientOs::Linux | ClientOs::Macos => root.starts_with('/'),
+                ClientOs::Windows => {
+                    let bytes = root.as_bytes();
+                    bytes.len() >= 3
+                        && bytes[0].is_ascii_alphabetic()
+                        && bytes[1] == b':'
+                        && matches!(bytes[2], b'\\' | b'/')
+                }
+            };
+        if !valid_root {
+            errors.push(format!(
+                "{prefix}.workspace_root must be an absolute path for {} (Unix: '/...'; Windows: 'X:\\\\...' or 'X:/...')",
+                peer_os.as_str()
+            ));
+        }
+        if !peer.tls_ca_path.is_empty()
+            && (!std::path::Path::new(&peer.tls_ca_path).is_absolute()
+                || peer.tls_ca_path.len() > 4096
+                || peer.tls_ca_path.contains('\0'))
+        {
+            errors.push(format!(
+                "{prefix}.tls_ca_path must be an absolute path to a PEM CA bundle"
+            ));
+        }
+        let mut has_ip = false;
+        for host in &peer.match_hosts {
+            let trimmed = host.trim();
+            if trimmed.is_empty() {
+                errors.push(format!("{prefix}.match_hosts must not contain empty hosts"));
+                continue;
+            }
+            let normalized = match trimmed.parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    has_ip = true;
+                    ip.to_canonical().to_string()
+                }
+                Err(_) => trimmed.to_ascii_lowercase(),
+            };
+            if !seen_match_hosts.insert(normalized.clone()) {
+                errors.push(format!(
+                    "{prefix}.match_hosts entry {normalized:?} is already assigned to another peer"
+                ));
+            }
+        }
+        if !has_ip {
+            errors.push(format!(
+                "{prefix}.match_hosts must include at least one client IP address to authorize non-loopback callers"
+            ));
+        }
+        if let Some(reference) = &peer.auth_token_ref {
+            if !peer.auth_token.is_empty() {
+                errors.push(format!(
+                    "{prefix}.auth_token and auth_token_ref cannot be combined"
+                ));
+            }
+            if crate::credentials::validate_secret_reference(reference).is_err() {
+                errors.push(format!("{prefix}.auth_token_ref is invalid"));
+            }
+        } else if peer.auth_token.trim().is_empty() {
+            errors.push(format!(
+                "{prefix} requires either auth_token or auth_token_ref"
+            ));
+        }
+    }
     if config.enabled && !config.judge.has_configured_providers() && !config.heuristics_only {
         tracing::warn!("no Judge provider is configured while heuristics_only is false");
     }
     if let Some(warning) = every_slot_disabled_warning(config) {
         tracing::warn!("{warning}");
     }
-    if !matches!(config.on_error.as_str(), "allow" | "deny") {
-        errors.push("on_error must be 'allow' or 'deny'".into());
+    for warning in smart_mode_warnings(config) {
+        tracing::warn!(warning = %warning, "judge.smart_mode configuration warning");
+    }
+    // The judge's path lists (review #16323 (5)): an allow entry must be
+    // absolute or start with `~` (a new setting, so an error); a block entry
+    // that isn't only warns, so an existing configuration still loads. An
+    // allow of `/`, `~` or the home folder empties the block list: a warning.
+    // Per OS (owner #20126): each `judge.read_lists` section by its own
+    // OS's spelling; the host-only hints (links, letter case, a broad allow)
+    // for the proxy host's section, the only one matched on this machine.
+    let home = crate::judge_paths::process_home();
+    let read_lists = config.judge.all_read_lists();
+    for os in ClientOs::ALL {
+        let section = read_lists.get(os);
+        let key = os.as_str();
+        let host = os == ClientOs::host();
+        for entry in &section.allowed_prefixes {
+            if let Some(error) = crate::judge_paths::allow_entry_error_for(entry, os) {
+                errors.push(format!(
+                    "judge.read_lists.{key}.allowed_prefixes entry {entry:?}: {error}"
+                ));
+            } else if !host {
+                continue;
+            } else if crate::judge_paths::broad_allow(entry, home.as_deref()) {
+                tracing::warn!(
+                    entry = %entry,
+                    section = key,
+                    "a judge.read_lists allowed_prefixes entry is a root or home entry; it lifts every block entry of its section under it (built-in protections still need an entry that names them)"
+                );
+            } else if crate::judge_paths::allow_through_user_link(entry, home.as_deref()) {
+                tracing::warn!(
+                    entry = %entry,
+                    section = key,
+                    "a judge.read_lists allowed_prefixes entry goes through a link you own; it covers only the path as written, not where the link points: name the real folder"
+                );
+            } else if let Some(real) = crate::judge_paths::allow_case_hint(entry, home.as_deref()) {
+                tracing::warn!(
+                    entry = %entry,
+                    real = %real,
+                    section = key,
+                    "a judge.read_lists allowed_prefixes entry differs from the folder's real name only in the case of a non-ASCII letter, which Windows allows compare exactly: write the real name"
+                );
+            }
+        }
+        for entry in &section.blocked_prefixes {
+            if let Some(error) = crate::judge_paths::block_entry_error_for(entry, os) {
+                tracing::warn!(
+                    entry = %entry,
+                    section = key,
+                    "a judge.read_lists blocked_prefixes entry should be an absolute path or start with ~ ({error}); it is kept, but may not block the paths you mean"
+                );
+            }
+        }
+    }
+    if !matches!(config.on_error.as_str(), "allow" | "ask" | "deny") {
+        errors.push("on_error must be 'allow', 'ask', or 'deny'".into());
+    }
+    if !matches!(
+        config.policy_profile.as_str(),
+        "default" | "strict" | "balanced" | "permissive" | "custom"
+    ) {
+        errors.push(
+            "policy_profile must be 'default', 'strict', 'balanced', 'permissive', or 'custom'"
+                .into(),
+        );
     }
     if config.proxy.tls.enabled {
         if config.proxy.tls.cert_path.trim().is_empty() {
@@ -567,6 +1106,9 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.proxy.model_discovery_interval_secs < 10 {
         errors.push("proxy.model_discovery_interval_secs must be at least 10".into());
     }
+    if config.audit_chain.enabled && config.audit_chain.signing_key_path.is_empty() {
+        errors.push("audit_chain.signing_key_path must be set when audit_chain is enabled".into());
+    }
     if config.loop_prevention.drop_connection_on_denial_limit
         && config.loop_prevention.max_denials_per_session == 1
     {
@@ -583,6 +1125,19 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.loop_prevention.behavioral.window_secs == 0 {
         errors.push("loop_prevention.behavioral.window_secs must be >= 1".into());
     }
+    validate_log_drains(config, &mut errors);
+    if let Err(egress_errors) = config.egress.validate() {
+        errors.extend(egress_errors);
+    }
+    if let Err(pricing_errors) = config.pricing.validate() {
+        errors.extend(pricing_errors);
+    }
+    if let Err(cron_errors) = config.cron_monitoring.validate() {
+        errors.extend(cron_errors);
+    }
+    if let Err(uptime_errors) = config.uptime_monitoring.validate() {
+        errors.extend(uptime_errors);
+    }
     validate_provider_auth(config, &mut errors);
     validate_provider_inventory(config, &mut errors);
     validate_provider_thinking(config, &mut errors);
@@ -594,7 +1149,7 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
 
     // Request-side DLP: regexes/placeholders/budget validated only when the
     // feature is enabled so accidental typos in a disabled section can never
-    // brick config reload.
+    // brick config reload (R3 defused defaults).
     if config.dlp.enabled {
         errors.extend(config.dlp.validate());
     }
@@ -608,6 +1163,9 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     // Human approval flow: TTL/concurrency bounds validated only when the
     // feature is not `off` so a disabled section can never brick config
     // reload (same defused pattern as dlp/mcp_gateway).
+    if config.approvals.mode != ApprovalsMode::Off {
+        errors.extend(config.approvals.validate());
+    }
 
     // Computer-use policy: baseline on every tier, so always validated. An
     // invalid value rejects the candidate (last-known-good stays in force).
@@ -627,9 +1185,14 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.streaming.max_suppressed_stream_events == 0 {
         errors.push("streaming.max_suppressed_stream_events must be > 0".into());
     }
+    if let Some(ref egress_proxy) = config.proxy.egress_proxy
+        && let Err(error) = crate::egress::validate_egress_proxy_url(egress_proxy)
+    {
+        errors.push(format!("proxy.egress_proxy is invalid: {error}"));
+    }
+
     errors.extend(config.upstream_timeouts.validate());
     errors.extend(config.upstream_retry.validate());
-    errors.extend(config.dlp.validate());
 
     if errors.is_empty() {
         Ok(())
@@ -639,14 +1202,14 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
 }
 
 /// The most `tool_categories` entries a save accepts. The map is searched on
-/// every tool call, so it stays small.
+/// every tool call, so it stays small (review #2761).
 const MAX_TOOL_CATEGORIES: usize = 512;
 
 /// `builtin_overrides` does nothing at run time, so a save refuses the two
-/// values that would look as if they did (one switch for "off"). A rule is
-/// switched off by its tier in Judge → Heuristics tuning
-/// (`heuristics.pattern_tiers`); a per-rule folder exemption is being built
-/// there, after which this setting goes.
+/// values that would look as if they did (owner Worker/Settings-All #2681,
+/// review #2774: one switch for "off"). A rule is switched off by its tier in
+/// Judge → Heuristics tuning (`heuristics.pattern_tiers`); a per-rule folder
+/// exemption is being built there, after which this setting goes.
 fn builtin_override_errors(overrides: &HashMap<String, BuiltinOverride>) -> Vec<String> {
     let mut names: Vec<&String> = overrides.keys().collect();
     names.sort();
@@ -673,7 +1236,8 @@ fn builtin_override_errors(overrides: &HashMap<String, BuiltinOverride>) -> Vec<
 /// The longest tool name, in characters, a `tool_categories` entry may have.
 const MAX_TOOL_CATEGORY_NAME_CHARS: usize = 256;
 
-/// `tool_categories`: at most [`MAX_TOOL_CATEGORIES`] entries with names up to
+/// `tool_categories` (owner Worker/Settings-All #2681): at most
+/// [`MAX_TOOL_CATEGORIES`] entries with names up to
 /// [`MAX_TOOL_CATEGORY_NAME_CHARS`] characters, every value names a category,
 /// and no two tool names differ only in case, so the lookup in `tool_chains`
 /// finds at most one entry for a call.
@@ -728,15 +1292,46 @@ pub(crate) fn every_slot_disabled_warning(config: &ModelWardenConfig) -> Option<
     }
     let outcome = if config.on_error == "deny" {
         "every flagged call will be denied (on_error=deny)".to_string()
+    } else if config.on_error == "ask" {
+        "every flagged call will ask for confirmation (on_error=ask)".to_string()
+    } else if config.judge.smart_mode {
+        format!(
+            "every flagged call will resolve to heuristics.unjudged_flag_action={} (judge.smart_mode with on_error={})",
+            serde_json::to_value(config.heuristics.unjudged_flag_action)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            config.on_error
+        )
     } else {
         format!(
-            "every flagged call will be allowed (on_error={})",
+            "every flagged call will ask for confirmation (disabled judge slots; on_error={} fails closed)",
             config.on_error
         )
     };
     Some(format!(
         "every judge.provider_chain slot is disabled: the Judge cannot run, so {outcome}. Enable a slot to judge flagged calls again"
     ))
+}
+
+fn smart_mode_warnings(config: &ModelWardenConfig) -> Vec<&'static str> {
+    if !config.judge.smart_mode {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if config.heuristics.unjudged_flag_action == heuristics::UnjudgedFlagAction::Deny {
+        warnings.push(
+            "judge.smart_mode with heuristics.unjudged_flag_action=deny can lock out a session when the judge is unavailable",
+        );
+    }
+    // This is configuration intent only. The proxy checks entitlement and
+    // resolved credentials before a configured managed slot can be used.
+    if config.heuristics_only || !config.judge.has_configured_providers() {
+        warnings.push(
+            "judge.smart_mode cannot learn while heuristics_only is true or no Judge provider is configured",
+        );
+    }
+    warnings
 }
 
 fn validate_provider_thinking(config: &ModelWardenConfig, errors: &mut Vec<String>) {
@@ -749,7 +1344,7 @@ fn validate_provider_thinking(config: &ModelWardenConfig, errors: &mut Vec<Strin
             if let Err(error) = thinking.to_profile() {
                 errors.push(format!("{prefix}: {error}"));
             }
-            // The operator may pin how the model
+            // Owner decision 2026-10-21: the operator may pin how the model
             // takes a level. A bad value must fail validation, not be ignored.
             if let Err(error) = thinking.thinking_kind() {
                 errors.push(format!("{prefix}: {error}"));
@@ -763,11 +1358,26 @@ fn validate_provider_thinking(config: &ModelWardenConfig, errors: &mut Vec<Strin
 
 fn validate_provider_auth(config: &ModelWardenConfig, errors: &mut Vec<String>) {
     for (route_name, providers) in &config.route {
-        for (index, provider) in providers.iter().enumerate() {
-            let provider = match config.resolve_provider_config(provider) {
+        for (index, raw) in providers.iter().enumerate() {
+            let provider = match config.resolve_provider_config(raw) {
                 Ok(provider) => provider,
                 Err(_) => continue,
             };
+            // An inline client-login provider follows the account rules (a
+            // provider_ref one is checked with its account above).
+            if raw.provider_ref.is_none()
+                && provider.auth_style == Some(ProviderAuthStyle::ClaudeClientLogin)
+            {
+                errors.extend(claude_client_login_errors(
+                    &format!("route.{route_name}[{index}]"),
+                    &provider.format,
+                    &provider.endpoint,
+                    &config.provider_security,
+                    provider.auth.is_some()
+                        || !provider.api_key.trim().is_empty()
+                        || !provider.api_keys.is_empty(),
+                ));
+            }
             let Some(auth) = &provider.auth else {
                 continue;
             };
@@ -818,7 +1428,7 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
                 "provider_accounts.{account_id} cannot combine auth with api_key"
             ));
         }
-        // Multi-key pool. Explicit
+        // Multi-key pool (provider-intelligence-megaplan W1). Explicit
         // whitespace-only entries are rejected BY INDEX with no key material
         // in the message; duplicates are deduplicated by
         // `effective_api_keys` (first occurrence wins) with a load warning.
@@ -893,10 +1503,24 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
                     transport.format.as_wire_format()
                 ));
             }
+            if transport.auth_style == ProviderAuthStyle::ClaudeClientLogin {
+                errors.extend(claude_client_login_errors(
+                    &format!("provider_accounts.{account_id}.transports.{transport_id}"),
+                    &transport.format,
+                    &transport.endpoint,
+                    &config.provider_security,
+                    account_holds_credential(account),
+                ));
+            }
         }
     }
 
     for (provider_id, model) in &config.provider_models {
+        if let Some(params) = &model.default_parameters {
+            errors.extend(
+                params.validate(&format!("provider_models.{provider_id}.default_parameters")),
+            );
+        }
         if !is_safe_config_id(provider_id) {
             errors.push(format!(
                 "provider_models.{provider_id} must use only ASCII letters, digits, '_', '.', or '-'"
@@ -930,6 +1554,11 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
 
     for (route_name, providers) in &config.route {
         for (index, provider) in providers.iter().enumerate() {
+            if let Some(overrides) = &provider.parameter_overrides {
+                errors.extend(
+                    overrides.validate(&format!("route.{route_name}[{index}].parameter_overrides")),
+                );
+            }
             let Some(provider_ref) = provider.provider_ref.as_deref() else {
                 if provider.validate_key_reference().is_err() {
                     errors.push(format!(
@@ -963,12 +1592,35 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
     // entries must be complete. A dangling judge ref fails validation like a
     // dangling route ref so a degrading chain can never be saved silently.
     for (index, provider) in config.judge.provider_chain.iter().enumerate() {
+        if let Some(params) = &provider.parameters {
+            errors.extend(params.validate(&format!("judge.provider_chain[{index}].parameters")));
+        }
+        if let Some(instructions) = &provider.custom_instructions {
+            errors.extend(validate_judge_custom_instructions(
+                instructions,
+                &format!("judge.provider_chain[{index}].custom_instructions"),
+            ));
+        }
         if provider.validate_key_reference().is_err() {
             errors.push(format!(
                 "judge.provider_chain[{index}] has invalid manual credential settings"
             ));
         }
-
+        if let Some(license_provider) = &provider.license_provider {
+            if provider.provider_ref.is_some()
+                || !provider.model.is_empty()
+                || !provider.endpoint.is_empty()
+                || !provider.api_key.is_empty()
+            {
+                errors.push(format!(
+                    "judge.provider_chain[{index}] cannot combine license_provider with provider_ref or inline provider fields"
+                ));
+            }
+            if let Err(error) = license_provider.validate() {
+                errors.push(format!("judge.provider_chain[{index}].{error}"));
+            }
+            continue;
+        }
         match provider.provider_ref.as_deref() {
             Some(provider_ref) => {
                 if !provider.model.is_empty()
@@ -1015,6 +1667,95 @@ fn is_safe_config_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+fn validate_log_drains(config: &ModelWardenConfig, errors: &mut Vec<String>) {
+    let mut names = std::collections::HashSet::new();
+    for (index, drain) in config.logging.drains.iter().enumerate() {
+        if drain.validate_credential_references().is_err() {
+            errors.push(format!("logging.drains[{index}] contains invalid credential references or duplicate HTTP headers"));
+        }
+        if !drain.enabled {
+            continue;
+        }
+        let prefix = format!("logging.drains[{index}]");
+        let name = drain.name.trim();
+        if name.is_empty() {
+            errors.push(format!("{prefix}.name must be set when drain is enabled"));
+        } else if !names.insert(name.to_ascii_lowercase()) {
+            errors.push(format!("logging.drains name '{name}' is duplicated"));
+        }
+        if drain.timeout_ms < 100 || drain.timeout_ms > 30_000 {
+            errors.push(format!("{prefix}.timeout_ms must be between 100 and 30000"));
+        }
+        if drain.max_payload_bytes < 1_024 || drain.max_payload_bytes > 1_048_576 {
+            errors.push(format!(
+                "{prefix}.max_payload_bytes must be between 1024 and 1048576"
+            ));
+        }
+        match drain.kind {
+            LogDrainKind::File => {
+                let raw = drain.path.trim();
+                let parsed_path = std::path::Path::new(raw);
+                if raw.is_empty()
+                    || raw.contains('\0')
+                    || parsed_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    errors.push(format!(
+                        "{prefix}.path must be set to a safe path without '..' traversal for file drains"
+                    ));
+                }
+            }
+            LogDrainKind::Http => {
+                let mut headers = std::collections::HashSet::new();
+                for (name, value) in &drain.headers {
+                    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                        || reqwest::header::HeaderValue::from_str(value).is_err()
+                        || !headers.insert(name.to_ascii_lowercase())
+                    {
+                        errors.push(format!(
+                            "{prefix}.headers must contain valid, unique HTTP headers"
+                        ));
+                        break;
+                    }
+                }
+                let endpoint = drain.endpoint.trim();
+                if drain.credential_refs.endpoint.is_none() {
+                    if let Err(err) =
+                        crate::egress_policy::validate_configured_http_url_syntax(endpoint)
+                    {
+                        errors.push(format!(
+                            "{prefix}.endpoint must be a valid http:// or https:// URL without credentials or blocked targets ({err})"
+                        ));
+                    } else if let Err(error) = crate::egress::validate_http_url(
+                        endpoint,
+                        crate::egress::TrustZone::OperatorEndpoint,
+                        None,
+                    ) {
+                        errors.push(format!(
+                            "{prefix}.endpoint is disallowed for http drains: {error}"
+                        ));
+                    }
+                }
+            }
+            LogDrainKind::Syslog => {
+                let endpoint = drain.endpoint.trim();
+                if let Some((host, _port)) = crate::egress_policy::parse_host_port(endpoint) {
+                    if let Err(err) = crate::egress_policy::validate_host_syntax(&host) {
+                        errors.push(format!(
+                            "{prefix}.endpoint host is blocked or invalid for syslog drains ({err})"
+                        ));
+                    }
+                } else {
+                    errors.push(format!(
+                        "{prefix}.endpoint must be host:port for syslog drains"
+                    ));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("IO error: {0}")]
@@ -1023,6 +1764,49 @@ pub enum ConfigError {
     Parse(String),
     #[error("Validation errors: {0:?}")]
     Validation(Vec<String>),
+}
+
+/// Whether a provider account stores any credential of its own.
+fn account_holds_credential(account: &ProviderAccountConfig) -> bool {
+    account.auth.is_some()
+        || !account.api_key.trim().is_empty()
+        || !account.api_keys.is_empty()
+        || account.api_key_ref.is_some()
+        || !account.api_key_refs.is_empty()
+}
+
+/// `auth_style: claude_client_login` sends the client's own Claude.ai login,
+/// so it needs Anthropic format, a trusted Anthropic origin
+/// (`ProviderSecurityConfig::is_trusted_anthropic_endpoint`) and no stored
+/// credential on the account. Messages name no credential.
+pub fn claude_client_login_errors(
+    path: &str,
+    format: &crate::types::ProviderFormat,
+    endpoint: &str,
+    security: &ProviderSecurityConfig,
+    holds_credential: bool,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if *format != crate::types::ProviderFormat::Anthropic {
+        errors.push(format!(
+            "{path}.auth_style claude_client_login needs format anthropic, not {}",
+            format.as_wire_format()
+        ));
+    }
+    if !security.is_trusted_anthropic_endpoint(endpoint) {
+        errors.push(format!(
+            "{path}.auth_style claude_client_login sends the client's Claude.ai login only to \
+             Anthropic: the endpoint must be https://api.anthropic.com or a listed \
+             provider_security.claude_trusted_proxy_origins entry"
+        ));
+    }
+    if holds_credential {
+        errors.push(format!(
+            "{path}.auth_style claude_client_login uses the client's own login, so the account \
+             must not hold an api_key, api_keys pool, key reference or auth"
+        ));
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -1034,6 +1818,83 @@ mod tests {
         let path = directory.path().join(name);
         crate::sensitive_file::write_sensitive_file_sync(&path, contents).unwrap();
         (directory, path)
+    }
+
+    /// review #21235: a write leaves out only what a saved file left out, so
+    /// a new install's first file still holds every judge limit.
+    #[test]
+    fn a_new_installs_first_file_holds_every_judge_limit() {
+        let document: serde_json::Value =
+            serde_json::from_str(&ConfigManager::default_config_document().unwrap()).unwrap();
+        for key in [
+            "context_messages",
+            "script_inspection_lines",
+            "tool_part_truncation",
+            "context_token_budget",
+        ] {
+            assert!(document["judge"].get(key).is_some(), "{key}");
+        }
+        let reloaded: ModelWardenConfig = serde_json::from_value(document).unwrap();
+        assert!(!reloaded.judge.limit_left_out("context_messages"));
+    }
+
+    #[test]
+    fn smart_mode_validation_reports_lockout_and_missing_judge_warnings() {
+        let mut config = ModelWardenConfig::default_valid();
+        config.judge.smart_mode = true;
+        config.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Deny;
+        let warnings = smart_mode_warnings(&config);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|warning| warning.contains("lock out")));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("cannot learn"))
+        );
+        assert!(
+            validate_config(&config).is_ok(),
+            "warnings must not reject config"
+        );
+
+        config.judge.provider_chain.push(JudgeProvider::default());
+        let warnings = smart_mode_warnings(&config);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("lock out"));
+
+        config.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Allow;
+        config.heuristics_only = true;
+        let warnings = smart_mode_warnings(&config);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("cannot learn"));
+
+        config.judge.smart_mode = false;
+        assert!(smart_mode_warnings(&config).is_empty());
+    }
+
+    #[test]
+    fn smart_mode_configuration_warning_recognizes_managed_intent_without_authorizing_it() {
+        let mut config = ModelWardenConfig::default_valid();
+        config.judge.smart_mode = true;
+        config.heuristics_only = false;
+        config.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Allow;
+        config.judge.managed = Some(ManagedJudgeConfig {
+            enabled: true,
+            model: "managed".into(),
+        });
+        assert!(smart_mode_warnings(&config).is_empty());
+        config.judge.managed.as_mut().unwrap().enabled = false;
+        assert!(
+            smart_mode_warnings(&config)
+                .iter()
+                .any(|warning| warning.contains("cannot learn"))
+        );
+        config.judge.managed.as_mut().unwrap().enabled = true;
+        config.heuristics_only = true;
+        assert!(
+            smart_mode_warnings(&config)
+                .iter()
+                .any(|warning| warning.contains("cannot learn"))
+        );
     }
 
     #[tokio::test]
@@ -1101,6 +1962,104 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    fn client_login_fixture(account: serde_json::Value) -> ModelWardenConfig {
+        serde_json::from_value(serde_json::json!({
+            "version": "claude-client-login-fixture",
+            "route": {
+                "gpt-4o": [{
+                    "name": "openai-direct",
+                    "endpoint": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                    "format": "openai",
+                    "priority": 1
+                }]
+            },
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-client-login", "retention_days": 7},
+            "provider_accounts": {"claude_sub": account},
+            "provider_models": {
+                "opus": {
+                    "account_ref": "claude_sub",
+                    "transport_ref": "messages",
+                    "model": "claude-opus-4-1"
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    /// Design note §5: `auth_style: claude_client_login` needs Anthropic
+    /// format, a trusted Anthropic origin and an account that holds no
+    /// credential; each violation is named, and no message echoes a key.
+    #[test]
+    fn claude_client_login_transport_rules() {
+        let transport = |endpoint: &str, format: &str| {
+            serde_json::json!({"messages": {
+                "endpoint": endpoint,
+                "format": format,
+                "auth_style": "claude_client_login"
+            }})
+        };
+        let ok = client_login_fixture(serde_json::json!({
+            "display_name": "Claude subscription",
+            "transports": transport("https://api.anthropic.com", "anthropic")
+        }));
+        assert!(
+            validate_config(&ok).is_ok(),
+            "{:?}",
+            validate_config(&ok).err()
+        );
+
+        for (account, expected) in [
+            (
+                serde_json::json!({"transports": transport("https://api.anthropic.com", "openai")}),
+                "needs format anthropic",
+            ),
+            (
+                serde_json::json!({"transports": transport("https://gateway.example.test", "anthropic")}),
+                "only to",
+            ),
+            (
+                serde_json::json!({"transports": transport("http://127.0.0.1:9", "anthropic")}),
+                "only to",
+            ),
+            (
+                serde_json::json!({
+                    "api_key": concat!("sk", "-ant-oat01-config-canary"),
+                    "transports": transport("https://api.anthropic.com", "anthropic")
+                }),
+                "must not hold",
+            ),
+            (
+                serde_json::json!({
+                    "api_keys": [concat!("sk", "-ant-api03-config-canary")],
+                    "transports": transport("https://api.anthropic.com", "anthropic")
+                }),
+                "must not hold",
+            ),
+        ] {
+            let error = validate_config(&client_login_fixture(account))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("claude_client_login"), "{error}");
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert!(!error.contains("config-canary"), "{error}");
+        }
+
+        // A listed loopback mirror is trusted (the tests' fake Anthropic).
+        let mut mirror = client_login_fixture(serde_json::json!({
+            "transports": transport("http://127.0.0.1:9", "anthropic")
+        }));
+        mirror.provider_security.claude_trusted_proxy_origins = vec!["http://127.0.0.1:9".into()];
+        assert!(
+            validate_config(&mirror).is_ok(),
+            "{:?}",
+            validate_config(&mirror).err()
+        );
     }
 
     #[test]
@@ -1283,170 +2242,256 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_managed_judge_reload_refuses_whole_document_and_keeps_saved_bytes() {
-        let (directory, path) = protected_config_fixture("managed-retired-lkg.json", b"{}");
-        let mut initial = ModelWardenConfig::default_valid();
-        initial.version = "free-lkg".into();
-        initial.audit.log_dir = directory
-            .path()
-            .join("audit")
-            .to_string_lossy()
-            .into_owned();
-        crate::sensitive_file::write_sensitive_file_sync(
-            &path,
-            &serde_json::to_vec(&initial).unwrap(),
-        )
+    async fn wrapper_runtime_config_defaults_to_loopback_workspace_root() {
+        let json = r#"{
+            "version": "wrapper-runtime-defaults",
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-wrapper-runtime-defaults", "retention_days": 7}
+        }"#;
+        let (_directory, path) = protected_config_fixture("config.json", json.as_bytes());
+
+        let cm = ConfigManager::load(&path).await.unwrap();
+        let config = cm.get().await;
+
+        assert!(matches!(config.wrapper_runtime.mode, WrapperMode::Loopback));
+        assert_eq!(config.wrapper_runtime.endpoint, "");
+        assert_eq!(config.wrapper_runtime.wrapper_id, "");
+        assert_eq!(config.wrapper_runtime.auth_token, "");
+        assert_eq!(config.wrapper_runtime.workspace_root, ".");
+    }
+
+    #[test]
+    fn wrapper_runtime_tls_ca_path_must_be_absolute_when_set() {
+        let mut config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "wrapper-runtime-tls-ca",
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-wrapper-runtime-tls-ca", "retention_days": 7}
+        }))
         .unwrap();
-        let manager = ConfigManager::load(&path).await.unwrap();
-        let before = serde_json::to_value(manager.get().await).unwrap();
-        let mut rejected = before.clone();
-        rejected["judge"]["managed"] =
-            serde_json::json!({"enabled":true,"api_key":"private-managed-lkg-sentinel"});
-        rejected["version"] = serde_json::json!("must-not-publish");
-        let bytes = serde_json::to_vec(&rejected).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &bytes).unwrap();
-        let error = manager
-            .reload()
-            .await
-            .expect_err("managed shape refuses the whole reload");
-        assert!(error.to_string().contains("judge.managed"));
-        assert!(!error.to_string().contains("private-managed-lkg-sentinel"));
-        assert_eq!(serde_json::to_value(manager.get().await).unwrap(), before);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        config.wrapper_runtime.tls_ca_path = "certs/wrapper-ca.pem".into();
+        let error = validate_config(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("wrapper_runtime.tls_ca_path must be an absolute path"),
+            "{error}"
+        );
+        config.wrapper_runtime.tls_ca_path = "/etc/modelwarden/wrapper-ca.pem".into();
+        let text = validate_config(&config)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(!text.contains("tls_ca_path"), "{text}");
+        // Empty (the default) means the public roots only and is not serialized.
+        config.wrapper_runtime.tls_ca_path = String::new();
+        let saved = serde_json::to_value(&config.wrapper_runtime).unwrap();
+        assert!(saved.get("tls_ca_path").is_none(), "{saved}");
+    }
+
+    #[test]
+    fn wrapper_runtime_config_deserializes_remote_mode() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "wrapper-runtime-remote",
+            "wrapper_runtime": {
+                "mode": "remote",
+                "endpoint": "ws://127.0.0.1:4000/wrapper",
+                "wrapper_id": "wrapper-1",
+                "auth_token": "token-1",
+                "workspace_root": "/workspace"
+            },
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-wrapper-runtime-remote", "retention_days": 7}
+        }))
+        .unwrap();
+
+        assert!(matches!(config.wrapper_runtime.mode, WrapperMode::Remote));
+        assert_eq!(
+            config.wrapper_runtime.endpoint,
+            "ws://127.0.0.1:4000/wrapper"
+        );
+        assert_eq!(config.wrapper_runtime.wrapper_id, "wrapper-1");
+        assert_eq!(config.wrapper_runtime.auth_token, "token-1");
+        assert_eq!(config.wrapper_runtime.workspace_root, "/workspace");
+    }
+
+    #[test]
+    fn logging_drains_deserialize_and_validate() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "log-drains-valid",
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-log-drains-valid", "retention_days": 7},
+            "logging": {
+                "drains": [
+                    {"name": "file", "kind": "file", "path": "/tmp/modelwarden-drain.jsonl"},
+                    {"name": "http", "kind": "http", "endpoint": "http://127.0.0.1:8123/drain"},
+                    {"name": "syslog", "kind": "syslog", "endpoint": "127.0.0.1:5514"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        validate_config(&config).unwrap();
+        assert_eq!(config.logging.drains.len(), 3);
+        assert!(matches!(config.logging.drains[0].kind, LogDrainKind::File));
+    }
+
+    #[test]
+    fn logging_drains_validation_rejects_bad_targets_and_duplicates() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "log-drains-invalid",
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-log-drains-invalid", "retention_days": 7},
+            "logging": {
+                "drains": [
+                    {"name": "same", "kind": "file"},
+                    {"name": "same", "kind": "http", "endpoint": "ftp://example.invalid/drain"},
+                    {"name": "hostless", "kind": "http", "endpoint": "http://"},
+                    {"name": "syslog", "kind": "syslog", "endpoint": "missing-port"},
+                    {"name": "tiny", "kind": "file", "path": "/tmp/x", "timeout_ms": 1, "max_payload_bytes": 2}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let error = validate_config(&config).unwrap_err();
+        let ConfigError::Validation(errors) = error else {
+            panic!("expected validation errors");
+        };
+        let joined = errors.join("\n");
+        assert!(joined.contains("path must be set"));
+        assert!(joined.contains("duplicated"));
+        assert!(joined.matches("http:// or https://").count() >= 2);
+        assert!(joined.contains("host:port"));
+        assert!(joined.contains("timeout_ms"));
+        assert!(joined.contains("max_payload_bytes"));
+    }
+
+    fn drain_identity_config(drains: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "version": "drain-terminal-identity",
+            "judge": {
+                "provider_chain": [{"model": "test", "endpoint": "http://localhost", "api_key": "x"}]
+            },
+            "audit": {"log_dir": "/tmp/modelwarden-drain-terminal-identity", "retention_days": 7},
+            "logging": {"drains": drains}
+        })
+    }
+
+    #[test]
+    fn include_terminal_identity_defaults_false_and_is_omitted_from_saved_config() {
+        let config: ModelWardenConfig =
+            serde_json::from_value(drain_identity_config(serde_json::json!([
+                {"name": "default", "kind": "file", "path": "/tmp/mw-drain-identity-default.jsonl"},
+                {"name": "explicit-off", "kind": "http", "endpoint": "http://127.0.0.1:9/off",
+                 "include_terminal_identity": false},
+                {"name": "opted-in", "kind": "syslog", "endpoint": "127.0.0.1:5514",
+                 "include_terminal_identity": true}
+            ])))
+            .unwrap();
+        validate_config(&config).unwrap();
+
+        let saved = serde_json::to_value(&config).unwrap();
+        let drains = saved["logging"]["drains"].as_array().unwrap();
+        // While off, a drain saves exactly the keys it saved before user04.
+        let pre_user04_keys = [
+            "enabled",
+            "name",
+            "kind",
+            "path",
+            "endpoint",
+            "headers",
+            "timeout_ms",
+            "max_payload_bytes",
+        ];
+        for drain in &drains[..2] {
+            let keys: Vec<_> = drain
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, pre_user04_keys, "{drain}");
+        }
+        assert_eq!(
+            drains[2]["include_terminal_identity"],
+            serde_json::json!(true)
+        );
+
+        // Saving and loading again keeps both states.
+        let round_trip: ModelWardenConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&round_trip).unwrap(), saved);
+
+        // Not secret: Debug names the state of each drain.
+        assert!(
+            format!("{:?}", config.logging.drains[0]).contains("include_terminal_identity: false")
+        );
+        assert!(
+            format!("{:?}", config.logging.drains[2]).contains("include_terminal_identity: true")
+        );
     }
 
     #[tokio::test]
-    async fn retired_signed_judge_slot_reload_refuses_whole_document_and_keeps_last_known_good() {
-        let (directory, path) = protected_config_fixture("judge-retired-slot-lkg.json", b"{}");
-        let mut initial = ModelWardenConfig::default_valid();
-        initial.version = "free-last-known-good".into();
-        initial.audit.log_dir = directory
-            .path()
-            .join("audit")
-            .to_string_lossy()
-            .into_owned();
-        let initial_bytes = serde_json::to_vec(&initial).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &initial_bytes).unwrap();
-        let manager = ConfigManager::load(&path).await.unwrap();
-        let before = serde_json::to_value(manager.get().await).unwrap();
-        for local_shape in [
-            serde_json::json!({}),
-            serde_json::json!({"provider_ref":"private-catalog-sentinel"}),
-            serde_json::json!({"model":"manual-model","endpoint":"https://private-manual.example.test/v1","api_key":"private-manual-secret"}),
+    async fn non_boolean_include_terminal_identity_is_refused_and_last_known_good_kept() {
+        let with_value = |value: serde_json::Value| {
+            drain_identity_config(serde_json::json!([
+                {"name": "opted-in", "kind": "file", "path": "/tmp/mw-drain-identity-lkg.jsonl",
+                 "include_terminal_identity": value}
+            ]))
+            .to_string()
+        };
+        let option = |config: &ModelWardenConfig| {
+            serde_json::to_value(&config.logging.drains[0]).unwrap()["include_terminal_identity"]
+                .clone()
+        };
+        let (_directory, path) = protected_config_fixture(
+            "config.json",
+            with_value(serde_json::json!(true)).as_bytes(),
+        );
+        let cm = ConfigManager::load(&path).await.unwrap();
+        assert_eq!(option(&cm.get().await), serde_json::json!(true));
+
+        for bad in [
+            serde_json::json!("yes"),
+            serde_json::json!("false"),
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!(null),
+            serde_json::json!({"enabled": true}),
+            serde_json::json!([true]),
         ] {
-            let mut rejected = local_shape;
-            rejected["license_provider"] = serde_json::json!({"credential_ref":"retired-payload-private-sentinel","model":"signed-model"});
-            let mut candidate = before.clone();
-            candidate["version"] = serde_json::json!("must-not-be-published");
-            candidate["judge"]["provider_chain"] = serde_json::json!([
-                {"model":"new-first","endpoint":"https://first.example.test/v1"},
-                rejected,
-                {"model":"new-last","endpoint":"https://last.example.test/v1"},
-            ]);
-            let rejected_bytes = serde_json::to_vec(&candidate).unwrap();
-            crate::sensitive_file::write_sensitive_file_sync(&path, &rejected_bytes).unwrap();
-            let error = manager
-                .reload()
-                .await
-                .expect_err("invalid retired slot must reject the whole reload");
-            assert!(matches!(error, ConfigError::Parse(_)));
-            let message = error.to_string();
-            assert!(message.contains("judge.provider_chain[].license_provider"));
-            for forbidden in [
-                "retired-payload-private-sentinel",
-                "private-catalog-sentinel",
-                "private-manual-secret",
-                "private-manual.example.test",
-            ] {
-                assert!(!message.contains(forbidden));
-            }
+            crate::sensitive_file::write_sensitive_file_sync(
+                &path,
+                with_value(bad.clone()).as_bytes(),
+            )
+            .unwrap();
+            let error = cm.reload().await.unwrap_err();
+            assert!(matches!(error, ConfigError::Parse(_)), "{bad}: {error:?}");
             assert_eq!(
-                serde_json::to_value(manager.get().await).unwrap(),
-                before,
-                "the complete last-known-good configuration must survive"
-            );
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                rejected_bytes,
-                "refusal must not rewrite or silently repair the saved document"
+                option(&cm.get().await),
+                serde_json::json!(true),
+                "{bad}: the last-known-good config stays in force"
             );
         }
-    }
 
-    #[tokio::test]
-    async fn retired_ignored_reload_accepts_unchanged_and_cleanup_but_keeps_lkg_on_activation() {
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        let mut document = serde_json::to_value(ModelWardenConfig::default_valid()).unwrap();
-        document["judge"]["custom_instructions"] = serde_json::json!("PRIVATE_RELOAD_A");
-        crate::sensitive_file::write_sensitive_file_async(
+        // A boolean change still applies.
+        crate::sensitive_file::write_sensitive_file_sync(
             &path,
-            &serde_json::to_vec(&document).unwrap(),
-        )
-        .await
-        .unwrap();
-        let manager = ConfigManager::load(&path).await.unwrap();
-        document["judge"]["max_tokens"] = serde_json::json!(1234);
-        crate::sensitive_file::write_sensitive_file_async(
-            &path,
-            &serde_json::to_vec(&document).unwrap(),
-        )
-        .await
-        .unwrap();
-        manager.reload().await.unwrap();
-        assert_eq!(manager.get().await.judge.max_tokens, 1234);
-        document["judge"]["custom_instructions"] = serde_json::json!("PRIVATE_RELOAD_B");
-        let rejected = serde_json::to_vec(&document).unwrap();
-        crate::sensitive_file::write_sensitive_file_async(&path, &rejected)
-            .await
-            .unwrap();
-        let error = manager.reload().await.err().unwrap();
-        assert!(!format!("{error:?}").contains("PRIVATE_RELOAD_B"));
-        assert_eq!(std::fs::read(&path).unwrap(), rejected);
-        let current = manager.get().await;
-        let original: ModelWardenConfig = serde_json::from_value(
-            serde_json::json!({"judge":{"custom_instructions":"PRIVATE_RELOAD_A"}}),
+            with_value(serde_json::json!(false)).as_bytes(),
         )
         .unwrap();
+        cm.reload().await.unwrap();
         assert_eq!(
-            current.judge.compatibility_metadata(),
-            original.judge.compatibility_metadata()
-        );
-        document["judge"]["custom_instructions"] = serde_json::Value::Null;
-        crate::sensitive_file::write_sensitive_file_async(
-            &path,
-            &serde_json::to_vec(&document).unwrap(),
-        )
-        .await
-        .unwrap();
-        manager.reload().await.unwrap();
-        assert!(
-            manager
-                .get()
-                .await
-                .judge
-                .compatibility_metadata()
-                .active_fields()
-                .next()
-                .is_none()
-        );
-        document["judge"]["custom_instructions"] = serde_json::json!("PRIVATE_RELOAD_A");
-        crate::sensitive_file::write_sensitive_file_async(
-            &path,
-            &serde_json::to_vec(&document).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(manager.reload().await.is_err());
-        assert!(
-            manager
-                .get()
-                .await
-                .judge
-                .compatibility_metadata()
-                .active_fields()
-                .next()
-                .is_none()
+            option(&cm.get().await),
+            serde_json::Value::Null,
+            "off is omitted"
         );
     }
 
@@ -1595,271 +2640,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rate_limit_settings_keep_flat_defaults_serialization_and_validation() {
-        let mut config = ModelWardenConfig::default_valid();
-        assert_eq!(config.rate_limit.requests_per_minute, 30);
-        assert_eq!(config.rate_limit.judge_calls_per_minute, 10);
-        assert_eq!(
-            config.rate_limit.limits(),
-            crate::rate_limit::RateLimitConfig {
-                requests_per_minute: 30,
-                judge_calls_per_minute: 10,
-            }
-        );
-
-        let serialized = serde_json::to_value(&config).unwrap();
-        assert_eq!(
-            serialized["rate_limit"],
-            serde_json::json!({
-                "requests_per_minute": 30,
-                "judge_calls_per_minute": 10
-            })
-        );
-        let mut without_rate_limit = serialized;
-        without_rate_limit
-            .as_object_mut()
-            .unwrap()
-            .remove("rate_limit");
-        let omitted: ModelWardenConfig = serde_json::from_value(without_rate_limit).unwrap();
-        assert_eq!(omitted.rate_limit.requests_per_minute, 30);
-        assert_eq!(omitted.rate_limit.judge_calls_per_minute, 10);
-
-        let partial: RateLimitSettings =
-            serde_json::from_value(serde_json::json!({"judge_calls_per_minute": 6})).unwrap();
-        assert_eq!(partial.requests_per_minute, 30);
-        assert_eq!(partial.judge_calls_per_minute, 6);
-
-        config.rate_limit.requests_per_minute = 0;
-        config.rate_limit.judge_calls_per_minute = 0;
-        assert!(validate_config(&config).is_ok());
-    }
-
-    #[test]
-    fn removed_license_schema_is_rejected_at_the_config_boundary() {
-        let mut value = serde_json::to_value(ModelWardenConfig::default_valid()).unwrap();
-        value["license"] = serde_json::json!({
-            "license_token_ref": {
-                "kind": "file",
-                "path": "/unopened/license-reference-sentinel"
-            }
-        });
-
-        let error = serde_json::from_value::<ModelWardenConfig>(value)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("unknown field") && error.contains("license"),
-            "{error}"
-        );
-        assert!(!error.contains("license-reference-sentinel"));
-    }
-
-    #[test]
-    fn rate_limit_settings_read_legacy_free_values_and_serialize_flat() {
-        let legacy: RateLimitSettings = serde_json::from_value(serde_json::json!({
-            "default_tier": "FrEe",
-            "free": {
-                "requests_per_minute": 17,
-                "judge_calls_per_minute": 4,
-                "future_free_extension": true
-            },
-            "future_rate_limit_extension": {"enabled": true}
-        }))
-        .unwrap();
-        assert_eq!(legacy.requests_per_minute, 17);
-        assert_eq!(legacy.judge_calls_per_minute, 4);
-
-        let serialized = serde_json::to_value(&legacy).unwrap();
-        assert_eq!(
-            serialized,
-            serde_json::json!({
-                "requests_per_minute": 17,
-                "judge_calls_per_minute": 4
-            })
-        );
-        let round_trip: RateLimitSettings = serde_json::from_value(serialized).unwrap();
-        assert_eq!(round_trip.limits(), legacy.limits());
-    }
-
-    #[test]
-    fn rate_limit_settings_preserve_legacy_partial_zero_and_omitted_defaults() {
-        let partial: RateLimitSettings = serde_json::from_value(serde_json::json!({
-            "free": {"requests_per_minute": 12}
-        }))
-        .unwrap();
-        assert_eq!(partial.requests_per_minute, 12);
-        assert_eq!(partial.judge_calls_per_minute, 0);
-
-        let zero: RateLimitSettings = serde_json::from_value(serde_json::json!({
-            "free": {
-                "requests_per_minute": 0,
-                "judge_calls_per_minute": 0
-            }
-        }))
-        .unwrap();
-        assert_eq!(zero.requests_per_minute, 0);
-        assert_eq!(zero.judge_calls_per_minute, 0);
-
-        let omitted_free: RateLimitSettings =
-            serde_json::from_value(serde_json::json!({"default_tier": "free"})).unwrap();
-        assert_eq!(omitted_free.requests_per_minute, 30);
-        assert_eq!(omitted_free.judge_calls_per_minute, 10);
-
-        let omitted_settings: RateLimitSettings =
-            serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(omitted_settings.requests_per_minute, 30);
-        assert_eq!(omitted_settings.judge_calls_per_minute, 10);
-    }
-
-    #[test]
-    fn rate_limit_settings_reject_mixed_malformed_and_duplicate_inputs() {
-        let mixed = serde_json::from_value::<RateLimitSettings>(serde_json::json!({
-            "requests_per_minute": 2,
-            "free": {
-                "requests_per_minute": 1,
-                "judge_calls_per_minute": 1
-            }
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(mixed.contains("rate_limit cannot combine flat fields with legacy free settings"));
-
-        let non_free = serde_json::from_value::<RateLimitSettings>(serde_json::json!({
-            "default_tier": "professional"
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(non_free.contains("rate_limit.default_tier must be 'free'"));
-        assert!(!non_free.contains("professional"));
-
-        for malformed in [
-            serde_json::json!({"requests_per_minute": null}),
-            serde_json::json!({"judge_calls_per_minute": "10"}),
-            serde_json::json!({"requests_per_minute": -1}),
-            serde_json::json!({"default_tier": null}),
-            serde_json::json!({"free": null}),
-            serde_json::json!({"free": {"requests_per_minute": "10"}}),
-        ] {
-            assert!(serde_json::from_value::<RateLimitSettings>(malformed).is_err());
-        }
-
-        for duplicate in [
-            r#"{"requests_per_minute":1,"requests_per_minute":2}"#,
-            r#"{"default_tier":"free","default_tier":"FREE"}"#,
-            r#"{"free":{},"free":{}}"#,
-            r#"{"free":{"requests_per_minute":1,"requests_per_minute":2}}"#,
-        ] {
-            assert!(serde_json::from_str::<RateLimitSettings>(duplicate).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn config_manager_rejects_mixed_rate_limit_reload_and_preserves_last_good() {
-        let (directory, path) = protected_config_fixture("legacy-rate-limit-lkg.json", b"{}");
-        let mut initial = ModelWardenConfig::default_valid();
-        initial.version = "legacy-rate-limit-lkg".into();
-        initial.audit.log_dir = directory
-            .path()
-            .join("audit")
-            .to_string_lossy()
-            .into_owned();
-        let mut initial_json = serde_json::to_value(&initial).unwrap();
-        initial_json["rate_limit"] = serde_json::json!({
-            "default_tier": "free",
-            "free": {
-                "requests_per_minute": 21,
-                "judge_calls_per_minute": 8
-            }
-        });
-        let initial_bytes = serde_json::to_vec(&initial_json).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &initial_bytes).unwrap();
-
-        let manager = ConfigManager::load(&path).await.unwrap();
-        assert_eq!(manager.get().await.rate_limit.requests_per_minute, 21);
-        assert_eq!(manager.get().await.rate_limit.judge_calls_per_minute, 8);
-        let before = serde_json::to_value(manager.get().await).unwrap();
-
-        let mut rejected = before.clone();
-        rejected["version"] = serde_json::json!("must-not-be-published");
-        rejected["rate_limit"]["free"] = serde_json::json!({
-            "requests_per_minute": 1,
-            "judge_calls_per_minute": 1
-        });
-        let bytes = serde_json::to_vec(&rejected).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &bytes).unwrap();
-
-        let error = manager
-            .reload()
-            .await
-            .expect_err("mixed rate-limit shapes must reject the reload");
-        assert!(
-            error
-                .to_string()
-                .contains("rate_limit cannot combine flat fields with legacy free settings")
-        );
-        assert_eq!(serde_json::to_value(manager.get().await).unwrap(), before);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    }
-
-    #[test]
-    fn legacy_free_rate_limits_reject_sequence_shapes() {
-        for free in [
-            serde_json::json!([]),
-            serde_json::json!([1]),
-            serde_json::json!([1, 2]),
-        ] {
-            assert!(
-                serde_json::from_value::<RateLimitSettings>(serde_json::json!({
-                    "default_tier": "free",
-                    "free": free
-                }))
-                .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn config_manager_rejects_legacy_free_sequence_reload_and_preserves_last_good() {
-        let (directory, path) =
-            protected_config_fixture("legacy-rate-limit-sequence-lkg.json", b"{}");
-        let mut initial = ModelWardenConfig::default_valid();
-        initial.version = "legacy-rate-limit-sequence-lkg".into();
-        initial.audit.log_dir = directory
-            .path()
-            .join("audit")
-            .to_string_lossy()
-            .into_owned();
-        let mut initial_json = serde_json::to_value(&initial).unwrap();
-        initial_json["rate_limit"] = serde_json::json!({
-            "default_tier": "free",
-            "free": {
-                "requests_per_minute": 23,
-                "judge_calls_per_minute": 9
-            }
-        });
-        let initial_bytes = serde_json::to_vec(&initial_json).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &initial_bytes).unwrap();
-
-        let manager = ConfigManager::load(&path).await.unwrap();
-        assert_eq!(manager.get().await.rate_limit.requests_per_minute, 23);
-        assert_eq!(manager.get().await.rate_limit.judge_calls_per_minute, 9);
-        let before = serde_json::to_value(manager.get().await).unwrap();
-
-        let mut rejected = before.clone();
-        rejected["version"] = serde_json::json!("must-not-be-published");
-        rejected["rate_limit"] = serde_json::json!({
-            "default_tier": "free",
-            "free": [1, 2]
-        });
-        let bytes = serde_json::to_vec(&rejected).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &bytes).unwrap();
-
-        assert!(manager.reload().await.is_err());
-        assert_eq!(serde_json::to_value(manager.get().await).unwrap(), before);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    }
-
     #[tokio::test]
     async fn disabled_minimal_config_accepts_empty_judge_and_audit() {
         let json = r#"{
@@ -1889,45 +2669,6 @@ mod tests {
         assert_eq!(cm.get().await.version, "1");
     }
 
-    #[tokio::test]
-    async fn client_credential_reference_reload_rejects_mixed_inline_key_and_preserves_last_good() {
-        let (directory, path) = protected_config_fixture("client-reference-lkg.json", b"{}");
-        let mut initial = ModelWardenConfig::default_valid();
-        initial.version = "client-reference-lkg".into();
-        initial.audit.log_dir = directory
-            .path()
-            .join("audit")
-            .to_string_lossy()
-            .into_owned();
-        initial.api_key_ref = Some(crate::credentials::SecretReference::Environment {
-            name: "MW_CLIENT_KEY_LKG".into(),
-        });
-        crate::sensitive_file::write_sensitive_file_sync(
-            &path,
-            &serde_json::to_vec(&initial).unwrap(),
-        )
-        .unwrap();
-
-        let manager = ConfigManager::load(&path).await.unwrap();
-        let before = serde_json::to_value(manager.get().await).unwrap();
-        let mut rejected = before.clone();
-        rejected["version"] = serde_json::json!("must-not-be-published");
-        rejected["api_key"] = serde_json::json!("private-inline-client-key-sentinel");
-        let bytes = serde_json::to_vec(&rejected).unwrap();
-        crate::sensitive_file::write_sensitive_file_sync(&path, &bytes).unwrap();
-
-        let error = manager
-            .reload()
-            .await
-            .expect_err("mixed client key sources must reject reload");
-        let message = error.to_string();
-        assert!(message.contains("api_key and api_key_ref cannot be combined"));
-        assert!(!message.contains("MW_CLIENT_KEY_LKG"));
-        assert!(!message.contains("private-inline-client-key-sentinel"));
-        assert_eq!(serde_json::to_value(manager.get().await).unwrap(), before);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    }
-
     // --- QA Evidence: Config Schema Additions ---
 
     #[test]
@@ -1940,18 +2681,13 @@ mod tests {
         let config: ModelWardenConfig = serde_json::from_str(json).unwrap();
         assert!(config.kill_switch.enabled, "kill_switch.enabled default");
         assert!(!config.kill_switch.active, "kill_switch.active default");
-        #[cfg(target_os = "linux")]
-        assert_eq!(config.kill_switch.sentinel_path, "/tmp/modelwarden.kill");
-        #[cfg(not(target_os = "linux"))]
-        {
-            let expected = crate::config_paths::runtime_paths()
-                .expect("the current platform runtime paths must resolve")
-                .sentinel_path;
-            assert_eq!(
-                PathBuf::from(config.kill_switch.sentinel_path.as_str()),
-                expected
-            );
-        }
+        let expected = crate::config_paths::runtime_paths()
+            .expect("the current platform runtime paths must resolve")
+            .sentinel_path;
+        assert_eq!(
+            PathBuf::from(config.kill_switch.sentinel_path.as_str()),
+            expected
+        );
         assert_eq!(config.kill_switch.poll_interval_ms, 1000);
 
         assert!(config.tool_chains.enabled, "tool_chains.enabled default");
@@ -1964,6 +2700,7 @@ mod tests {
             "command_normalizer.enabled default"
         );
 
+        assert!(!config.audit_chain.enabled, "audit_chain.enabled default");
         assert_eq!(config.audit_chain.checkpoint_every, 100);
         assert!(config.audit_chain.signing_key_path.is_empty());
 
@@ -2029,6 +2766,7 @@ mod tests {
 
         assert!(!config.command_normalizer.enabled);
 
+        assert!(config.audit_chain.enabled);
         assert_eq!(config.audit_chain.checkpoint_every, 200);
         assert_eq!(config.audit_chain.signing_key_path, "/keys/signing.pem");
 
@@ -2053,17 +2791,28 @@ mod tests {
     }
 
     #[test]
-    fn qa_validation_audit_chain_empty_signing_key_path_is_allowed() {
+    fn qa_validation_audit_chain_no_key() {
         let json = r#"{
             "version": "qa-validation",
             "judge": {},
-            "audit": {"log_dir": "/tmp/qa"},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7},
             "audit_chain": {
+                "enabled": true,
                 "signing_key_path": ""
             }
         }"#;
         let config: ModelWardenConfig = serde_json::from_str(json).unwrap();
-        assert!(validate_config(&config).is_ok());
+        let result = validate_config(&config);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ConfigError::Validation(errors) => {
+                assert!(
+                    errors.iter().any(|e| e.contains("signing_key_path")),
+                    "Expected signing_key_path error, got: {errors:?}"
+                );
+            }
+            e => panic!("Expected Validation, got: {e:?}"),
+        }
     }
 
     #[test]
@@ -2218,7 +2967,7 @@ mod tests {
         }
     }
 
-    /// The operator pins a model's kind and its
+    /// Owner decision 2026-10-21: the operator pins a model's kind and its
     /// `off` form with reserved keys; a bad value fails validation.
     #[test]
     fn thinking_override_accepts_kind_and_off_form_and_rejects_bad_values() {
@@ -2335,28 +3084,16 @@ mod tests {
     }
 
     #[test]
-    fn portable_free_samples_with_omitted_review_policy_default_to_flagged_only() {
-        for (name, judge) in [
-            ("empty-judge", serde_json::json!({})),
-            (
-                "manual-judge",
-                serde_json::json!({"provider_chain":[{"model":"local-judge","endpoint":"http://127.0.0.1:9919/v1"}]}),
-            ),
-            (
-                "reference-judge",
-                serde_json::json!({"provider_chain":[{"provider_ref":"portable-model"}],"max_tokens":128}),
-            ),
-        ] {
-            assert!(judge.get("review_policy").is_none());
-            let config: ModelWardenConfig =
-                serde_json::from_value(serde_json::json!({"version":name,"judge":judge}))
-                    .expect("portable Free sample parses");
-            assert_eq!(
-                config.judge.review_policy,
-                JudgeReviewPolicy::FlaggedOnly,
-                "{name} omits review_policy and must default to flagged-only"
-            );
-        }
+    fn shipped_sample_configs_default_to_flagged_only_review() {
+        let name = "examples/config.example.json";
+        let contents = include_str!("../../../../../examples/config.example.json");
+        let config: ModelWardenConfig = serde_json::from_str(contents)
+            .unwrap_or_else(|error| panic!("{name} should parse: {error}"));
+        assert_eq!(
+            config.judge.review_policy,
+            JudgeReviewPolicy::FlaggedOnly,
+            "{name} should default to flagged-only judge review"
+        );
     }
 
     #[tokio::test]
@@ -2377,20 +3114,142 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
+    // --- Pricing Config Validation ---
+
     #[test]
-    fn free_config_rejects_unavailable_pricing_section() {
+    fn a_config_with_a_malformed_pricing_row_does_not_load_and_names_the_row() {
+        // Row 28: the whole table used to be dropped silently (costs unpriced,
+        // no log line); a config file with this section must now be refused at
+        // startup and on reload with the row named.
         let error = serde_json::from_value::<ModelWardenConfig>(serde_json::json!({
-            "version": "free-schema-test",
+            "version": "pricing-test",
             "heuristics_only": true,
-            "pricing": {"models": []},
-            "judge": {}
+            "pricing": {
+                "models": [
+                    {"provider": "anthropic", "model": "haiku", "input_per_1k_tokens": 0.0005,
+                     "output_per_1k_tokens": 0.0025, "currency": "USD"},
+                    {"provider": "gemini", "model": "flash", "input_per_1k_tokens": 0.00075,
+                     "currency": "USD"}
+                ]
+            },
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
         }))
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("unknown field") && error.contains("pricing"),
+            error.contains("pricing.models[1]") && error.contains("output_per_1k_tokens"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_config_without_a_pricing_section_still_loads_unpriced() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "pricing-test",
+            "heuristics_only": true,
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
+        }))
+        .unwrap();
+        assert!(config.pricing.table.is_none());
+    }
+
+    #[test]
+    fn pricing_validation_rejects_negative_input_price() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "pricing-test",
+            "heuristics_only": true,
+            "pricing": {
+                "models": [{
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "input_per_1k_tokens": -0.01,
+                    "output_per_1k_tokens": 0.01,
+                    "currency": "USD"
+                }]
+            },
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
+        }))
+        .unwrap();
+        let result = validate_config(&config);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn pricing_validation_rejects_empty_currency() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "pricing-test",
+            "heuristics_only": true,
+            "pricing": {
+                "models": [{
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "input_per_1k_tokens": 0.01,
+                    "output_per_1k_tokens": 0.01,
+                    "currency": ""
+                }]
+            },
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
+        }))
+        .unwrap();
+        let result = validate_config(&config);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn pricing_validation_rejects_duplicate_entries() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "pricing-test",
+            "heuristics_only": true,
+            "pricing": {
+                "models": [
+                    {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "input_per_1k_tokens": 0.01,
+                        "output_per_1k_tokens": 0.01,
+                        "currency": "USD"
+                    },
+                    {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "input_per_1k_tokens": 0.02,
+                        "output_per_1k_tokens": 0.02,
+                        "currency": "USD"
+                    }
+                ]
+            },
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
+        }))
+        .unwrap();
+        let result = validate_config(&config);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn pricing_validation_accepts_valid_pricing() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "pricing-test",
+            "heuristics_only": true,
+            "pricing": {
+                "models": [{
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "input_per_1k_tokens": 0.0025,
+                    "output_per_1k_tokens": 0.01,
+                    "currency": "USD"
+                }]
+            },
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
+        }))
+        .unwrap();
+        let result = validate_config(&config);
+        assert!(result.is_ok(), "valid pricing should pass: {result:?}");
     }
 
     // --- Streaming Config Validation ---
@@ -2594,6 +3453,29 @@ mod tests {
         assert!(validate_config(&config).is_ok());
     }
 
+    /// Verify that `create_default` writes valid JSON that can be reloaded
+    /// via `ConfigManager::load`, preserving all default values.
+    #[tokio::test]
+    async fn create_default_json_round_trips_through_reload() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("default_config.json");
+
+        let cm = ConfigManager::create_default(&path).await.unwrap();
+        let config = cm.get().await;
+        assert!(config.enabled);
+        assert!(!config.heuristics_only);
+        assert!(validate_config(&config).is_ok());
+
+        // Reload from disk and verify identical config.
+        let cm2 = ConfigManager::load(&path).await.unwrap();
+        let config2 = cm2.get().await;
+        assert_eq!(config2.version, config.version);
+        assert_eq!(config2.enabled, config.enabled);
+        assert_eq!(config2.on_error, config.on_error);
+        assert_eq!(config2.policy_profile, config.policy_profile);
+        assert!(validate_config(&config2).is_ok());
+    }
+
     /// Verify that `create_default` overwrites an existing file (matching the
     /// current `tokio::fs::write` behavior — no no-overwrite semantics).
     #[tokio::test]
@@ -2604,6 +3486,13 @@ mod tests {
         // Write a pre-existing file with different content. Windows refuses
         // to replace a destination whose DACL is not the private one, so the
         // stale file is written privately there.
+        #[cfg(windows)]
+        crate::sensitive_file::write_protected_file_sync(
+            &path,
+            br#"{"version": "old", "judge": {}, "audit": {}}"#,
+        )
+        .unwrap();
+        #[cfg(not(windows))]
         tokio::fs::write(&path, r#"{"version": "old", "judge": {}, "audit": {}}"#)
             .await
             .unwrap();
@@ -3180,29 +4069,753 @@ mod judge_chain_validation_tests {
 #[cfg(test)]
 mod every_slot_disabled_warning_tests {
     use super::*;
-    fn config(on_error: &str, enabled: bool) -> ModelWardenConfig {
+
+    fn config(on_error: &str, smart_mode: bool, enabled: [bool; 2]) -> ModelWardenConfig {
+        let chain: Vec<_> = enabled
+            .iter()
+            .enumerate()
+            .map(|(index, enabled)| {
+                serde_json::json!({
+                    "model": format!("judge-{index}"),
+                    "endpoint": "https://judge.example.test/v1",
+                    "api_key": "judge-key",
+                    "enabled": enabled
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "version": "slot-warning",
+            "on_error": on_error,
+            "heuristics": {"unjudged_flag_action": "ask"},
+            "judge": {"provider_chain": chain, "smart_mode": smart_mode},
+            "audit": {"log_dir": "/tmp/modelwarden-slot-warning", "retention_days": 7}
+        }))
+        .expect("config")
+    }
+
+    #[test]
+    fn warning_names_the_outcome_for_flagged_calls() {
+        let deny = every_slot_disabled_warning(&config("deny", false, [false, false])).unwrap();
+        assert!(
+            deny.contains("every flagged call will be denied (on_error=deny)"),
+            "{deny}"
+        );
+        let allow = every_slot_disabled_warning(&config("allow", false, [false, false])).unwrap();
+        assert!(
+            allow.contains("every flagged call will ask for confirmation (disabled judge slots; on_error=allow fails closed)"),
+            "{allow}"
+        );
+        let smart = every_slot_disabled_warning(&config("allow", true, [false, false])).unwrap();
+        assert!(
+            smart.contains(
+                "heuristics.unjudged_flag_action=ask (judge.smart_mode with on_error=allow)"
+            ),
+            "{smart}"
+        );
+        // Every slot off is a warning, never a load failure.
+        assert!(validate_config(&config("deny", false, [false, false])).is_ok());
+    }
+
+    #[test]
+    fn no_warning_while_a_slot_runs_or_judging_is_off() {
+        assert!(every_slot_disabled_warning(&config("deny", false, [false, true])).is_none());
+        let mut heuristics_only = config("deny", false, [false, false]);
+        heuristics_only.heuristics_only = true;
+        assert!(every_slot_disabled_warning(&heuristics_only).is_none());
+        let mut proxy_off = config("deny", false, [false, false]);
+        proxy_off.enabled = false;
+        assert!(every_slot_disabled_warning(&proxy_off).is_none());
+        let mut empty = config("deny", false, [true, true]);
+        empty.judge.provider_chain.clear();
+        assert!(every_slot_disabled_warning(&empty).is_none());
+    }
+}
+
+/// `mw-proxy --init`'s first dashboard password (paid F1, #20110).
+#[cfg(test)]
+mod first_dashboard_password_tests {
+    use super::*;
+
+    const FIXTURE_PASSWORD: &str = "fixture-first-dashboard-password";
+
+    use crate::sensitive_file::ProtectedCreateOutcome;
+
+    fn new_path() -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        (directory, path)
+    }
+
+    /// review #20477 item 4: the password is part of the one document the
+    /// atomic create installs, so a created file holds it from its first
+    /// byte, and no later edit is needed.
+    #[tokio::test]
+    async fn a_first_password_is_inside_the_document_the_create_installs() {
+        let (_directory, path) = new_path();
+        let (manager, outcome) = ConfigManager::create_default_with_first_password_if_absent(
+            &path,
+            Some(FIXTURE_PASSWORD),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ProtectedCreateOutcome::Created);
+        let mut expected = ConfigManager::default_config();
+        expected.dashboard.password = FIXTURE_PASSWORD.to_owned();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string_pretty(&expected).unwrap()
+        );
+        assert_eq!(manager.get().await.dashboard.password, FIXTURE_PASSWORD);
+
+        // Without a password it is the ordinary default document.
+        let (_other, plain) = new_path();
+        let (manager, outcome) =
+            ConfigManager::create_default_with_first_password_if_absent(&plain, None)
+                .await
+                .unwrap();
+        assert_eq!(outcome, ProtectedCreateOutcome::Created);
+        assert_eq!(
+            std::fs::read_to_string(&plain).unwrap(),
+            ConfigManager::default_config_document().unwrap()
+        );
+        assert!(manager.get().await.dashboard.password.is_empty());
+    }
+
+    /// An existing file, with or without a password, is loaded as it is:
+    /// never replaced, and never given this run's password.
+    #[tokio::test]
+    async fn an_existing_file_is_never_replaced_and_never_gets_the_password() {
+        for existing in ["", "fixture-existing-password"] {
+            let (_directory, path) = new_path();
+            let mut document = serde_json::to_value(ModelWardenConfig::default_valid()).unwrap();
+            document["api_key"] = serde_json::json!("fixture-client-key");
+            document["dashboard"]["password"] = serde_json::json!(existing);
+            let before = serde_json::to_string_pretty(&document).unwrap();
+            crate::sensitive_file::write_sensitive_file_async(&path, before.as_bytes())
+                .await
+                .unwrap();
+            let (manager, outcome) = ConfigManager::create_default_with_first_password_if_absent(
+                &path,
+                Some(FIXTURE_PASSWORD),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                ProtectedCreateOutcome::AlreadyExists,
+                "{existing:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before,
+                "{existing:?}"
+            );
+            assert_eq!(manager.get().await.dashboard.password, existing);
+            assert_eq!(manager.get().await.api_key, "fixture-client-key");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_password_is_refused_before_any_write() {
+        for password in ["", "   ", " padded "] {
+            let (_directory, path) = new_path();
+            assert!(
+                ConfigManager::create_default_with_first_password_if_absent(&path, Some(password))
+                    .await
+                    .is_err(),
+                "{password:?}"
+            );
+            assert!(!path.exists(), "{password:?}: nothing was created");
+        }
+    }
+
+    /// review #20477 item 4: several first starts race for one path. Exactly
+    /// one creates the file, and the file holds that run's password; every
+    /// other run gets `AlreadyExists`, loads the winner's file, and its own
+    /// password is nowhere in it. (mw-core's tokio has no multi-thread
+    /// runtime; each protected create runs on its own worker thread, so the
+    /// creates still race in parallel.)
+    #[tokio::test]
+    async fn concurrent_first_starts_store_only_the_winners_password() {
+        const RUNS: usize = 6;
+        for round in 0..8 {
+            let (_directory, path) = new_path();
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(RUNS));
+            let tasks: Vec<_> = (0..RUNS)
+                .map(|run| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    tokio::spawn(async move {
+                        let password = format!("fixture-first-start-{round}-{run}");
+                        barrier.wait().await;
+                        let (manager, outcome) =
+                            ConfigManager::create_default_with_first_password_if_absent(
+                                &path,
+                                Some(&password),
+                            )
+                            .await
+                            .unwrap();
+                        let loaded = manager.get().await.dashboard.password.clone();
+                        (password, outcome, loaded)
+                    })
+                })
+                .collect();
+            let mut results = Vec::new();
+            for task in tasks {
+                results.push(task.await.unwrap());
+            }
+            let winners: Vec<&String> = results
+                .iter()
+                .filter(|(_, outcome, _)| *outcome == ProtectedCreateOutcome::Created)
+                .map(|(password, _, _)| password)
+                .collect();
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let winner = winners[0];
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(winner.as_str()), "round {round}");
+            for (password, outcome, loaded) in &results {
+                assert_eq!(
+                    loaded, winner,
+                    "round {round}: every run loads the winner's file"
+                );
+                if password != winner {
+                    assert_eq!(*outcome, ProtectedCreateOutcome::AlreadyExists);
+                    assert!(
+                        !saved.contains(password.as_str()),
+                        "round {round}: a losing run's password was written"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_passwords_are_long_unambiguous_and_distinct() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let password = generate_dashboard_password().unwrap();
+            assert_eq!(password.len(), GENERATED_PASSWORD_LENGTH);
+            assert!(
+                password
+                    .bytes()
+                    .all(|byte| GENERATED_PASSWORD_ALPHABET.contains(&byte))
+            );
+            assert!(!password.contains(['0', 'O', '1', 'l', 'I']));
+            assert!(seen.insert(password));
+        }
+    }
+}
+
+/// `dashboard.allowed_hosts` (paid F2, #20142/#20150): load refuses every
+/// entry that is not an exact name or IP literal, naming the position only.
+#[cfg(test)]
+mod dashboard_allowed_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn exact_names_and_ip_literals_load() {
         let mut config = ModelWardenConfig::default_valid();
-        config.on_error = on_error.into();
-        config.judge.provider_chain = vec![JudgeProvider {
-            enabled,
-            model: "judge".into(),
-            endpoint: "https://judge.example.test/v1".into(),
-            ..Default::default()
-        }];
+        config.dashboard.allowed_hosts = [
+            "nas.example.test",
+            "nas.example.test.",
+            "NAS-2.Example.Test",
+            "192.168.1.10",
+            "fd00::5",
+            "::1",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn wildcard_port_range_bracket_and_unspecified_entries_are_refused_at_load() {
+        for entry in [
+            "*.example.test",
+            "nas*.example.test",
+            "nas.example.test:3758",
+            "192.168.1.10:3758",
+            "10.0.0.0/8",
+            "fd00::/64",
+            "[fd00::5]",
+            "nas.exämple.test",
+            "0.0.0.0",
+            "::",
+            "",
+            "-nas.example.test",
+            "nas..example.test",
+            "nas example.test",
+            "user@nas.example.test",
+        ] {
+            let mut config = ModelWardenConfig::default_valid();
+            config.dashboard.allowed_hosts = vec!["ok.example.test".into(), entry.into()];
+            let Err(ConfigError::Validation(errors)) = validate_config(&config) else {
+                panic!("{entry:?} loaded");
+            };
+            let message = errors
+                .iter()
+                .find(|error| error.starts_with("dashboard.allowed_hosts[1] "))
+                .unwrap_or_else(|| panic!("{entry:?}: {errors:?}"));
+            if !entry.is_empty() {
+                assert!(!message.contains(entry), "{message} echoes the entry");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_list_is_not_written() {
+        let config = ModelWardenConfig::default_valid();
+        let document = serde_json::to_value(&config).unwrap();
+        assert!(document["dashboard"].get("allowed_hosts").is_none());
+    }
+
+    /// The same lists as `deploy/docker/test_docker_entrypoint.py`'s
+    /// `test_dashboard_hosts_accept_exactly_what_the_proxy_accepts`: every
+    /// entry the entrypoint's shell checks accept must load here too, or a
+    /// first start would write a configuration the proxy refuses.
+    #[test]
+    fn the_entrypoint_table_matches_the_load_time_check() {
+        let long_label = format!("{}.example.test", "x".repeat(63));
+        let accepted = [
+            "tower.example.test",
+            "Tower.Example.Test",
+            "tower.example.test.",
+            "a-b.example.test",
+            "localhost",
+            long_label.as_str(),
+            "192.0.2.1",
+            "2001:db8::1",
+            "2001:db8:0:0:0:0:0:1",
+            "::ffff:192.0.2.1",
+            "1::",
+            "::2:3:4:5:6:7:8",
+            "1:2:3:4:5:6:7::",
+            "1:2:3:4:5::192.0.2.1",
+        ];
+        for entry in accepted {
+            assert_eq!(dashboard_allowed_host_error(entry), None, "{entry}");
+        }
+        let too_long_label = format!("{}.example.test", "x".repeat(64));
+        let refused = [
+            "*.example.test",
+            "*",
+            "host:8443",
+            "192.0.2.1:3758",
+            "[::1]",
+            "[2001:db8::1]:3758",
+            "0.0.0.0",
+            "::",
+            "0:0:0:0:0:0:0:0",
+            "::0.0.0.0",
+            "10.0.0.0/8",
+            "bad_name.example",
+            "-a.example.test",
+            "a-.example.test",
+            "a..example.test",
+            ".example.test",
+            "a.example.test..",
+            too_long_label.as_str(),
+            "t\u{f4}wer.example.test",
+            "1:2:3",
+            "12345::1",
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6::192.0.2.1",
+            "1.2::192.0.2.1",
+            "::1%eth0",
+            ":1::",
+            "1::2::3",
+            "1:::2",
+        ];
+        for entry in refused {
+            assert!(dashboard_allowed_host_error(entry).is_some(), "{entry}");
+        }
+    }
+
+    async fn manager_with(document: serde_json::Value) -> (tempfile::TempDir, ConfigManager) {
+        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        crate::sensitive_file::write_sensitive_file_async(
+            &path,
+            serde_json::to_string_pretty(&document).unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
+        let manager = ConfigManager::load(&path).await.unwrap();
+        (directory, manager)
+    }
+
+    fn remote_document() -> serde_json::Value {
+        let mut config = ModelWardenConfig::default_valid();
+        config.proxy.host = "0.0.0.0".into();
+        config.proxy.insecure_allow_remote_http = true;
+        config.dashboard.host = "0.0.0.0".into();
+        serde_json::to_value(config).unwrap()
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_on_a_wildcard_bind_is_filled_once() {
+        let document = remote_document();
+        let (directory, manager) = manager_with(document.clone()).await;
+        let stored = manager
+            .fill_empty_dashboard_allowed_hosts(&names(&[
+                "tower.example.test",
+                "*.wild.example.test",
+                "TOWER.example.test",
+                "192.0.2.7",
+                "host:8443",
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(stored, 2);
+        assert_eq!(
+            manager.get().await.dashboard.allowed_hosts,
+            names(&["tower.example.test", "192.0.2.7"])
+        );
+        let mut expected = document;
+        expected["dashboard"]["allowed_hosts"] =
+            serde_json::json!(["tower.example.test", "192.0.2.7"]);
+        let saved = std::fs::read_to_string(directory.path().join("config.json")).unwrap();
+        assert_eq!(saved, serde_json::to_string_pretty(&expected).unwrap());
+
+        // Idempotent: the list is no longer empty, so a later start with
+        // other names changes nothing.
+        let again = manager
+            .fill_empty_dashboard_allowed_hosts(&names(&["other.example.test"]))
+            .await
+            .unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("config.json")).unwrap(),
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_empty_list_or_a_loopback_bind_is_left_alone() {
+        let mut listed = remote_document();
+        listed["dashboard"]["allowed_hosts"] = serde_json::json!(["kept.example.test"]);
+        let local = serde_json::to_value(ModelWardenConfig::default_valid()).unwrap();
+        for document in [listed, local] {
+            let (directory, manager) = manager_with(document).await;
+            let before = std::fs::read(directory.path().join("config.json")).unwrap();
+            let stored = manager
+                .fill_empty_dashboard_allowed_hosts(&names(&["tower.example.test"]))
+                .await
+                .unwrap();
+            assert_eq!(stored, 0);
+            assert_eq!(
+                std::fs::read(directory.path().join("config.json")).unwrap(),
+                before
+            );
+        }
+    }
+
+    /// review #20477 item 8: the state comes from the parsed file, so a list
+    /// written as `[]` is as open as a missing one, and an entry or a
+    /// specific bind closes it.
+    #[tokio::test]
+    async fn the_hosts_state_reads_a_missing_an_empty_and_a_listed_field() {
+        let missing = remote_document();
+        assert!(missing["dashboard"].get("allowed_hosts").is_none());
+        let mut empty = remote_document();
+        empty["dashboard"]["allowed_hosts"] = serde_json::json!([]);
+        let mut listed = remote_document();
+        listed["dashboard"]["allowed_hosts"] = serde_json::json!(["kept.example.test"]);
+        let mut loopback_empty = serde_json::to_value(ModelWardenConfig::default_valid()).unwrap();
+        loopback_empty["dashboard"]["allowed_hosts"] = serde_json::json!([]);
+        for (document, expected) in [
+            (missing, DashboardHostsState::Open),
+            (empty, DashboardHostsState::Open),
+            (listed, DashboardHostsState::Set),
+            (loopback_empty, DashboardHostsState::NotWildcard),
+        ] {
+            let (_directory, manager) = manager_with(document).await;
+            assert_eq!(
+                manager.dashboard_allowed_hosts_state().await.unwrap(),
+                expected
+            );
+        }
+        assert_eq!(DashboardHostsState::Open.as_str(), "open");
+        assert_eq!(DashboardHostsState::Set.as_str(), "set");
+        assert_eq!(DashboardHostsState::NotWildcard.as_str(), "not-wildcard");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_empty_list_is_filled_like_a_missing_one() {
+        let mut document = remote_document();
+        document["dashboard"]["allowed_hosts"] = serde_json::json!([]);
+        let (directory, manager) = manager_with(document).await;
+        let stored = manager
+            .fill_empty_dashboard_allowed_hosts(&names(&["tower.example.test"]))
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.path().join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved["dashboard"]["allowed_hosts"],
+            serde_json::json!(["tower.example.test"])
+        );
+        assert_eq!(
+            manager.dashboard_allowed_hosts_state().await.unwrap(),
+            DashboardHostsState::Set
+        );
+    }
+
+    #[tokio::test]
+    async fn only_invalid_names_change_nothing() {
+        let (directory, manager) = manager_with(remote_document()).await;
+        let before = std::fs::read(directory.path().join("config.json")).unwrap();
+        let stored = manager
+            .fill_empty_dashboard_allowed_hosts(&names(&["*.wild.example.test", "0.0.0.0", ""]))
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+        assert_eq!(
+            std::fs::read(directory.path().join("config.json")).unwrap(),
+            before
+        );
+    }
+}
+
+/// Second update F1: the shipped `on_error` is `deny`.
+#[cfg(test)]
+mod on_error_default_tests {
+    use super::*;
+
+    /// A config that leaves `on_error` out gets `deny`; one that writes it
+    /// keeps its value across the upgrade; first run writes the whole config,
+    /// so a new install's file names `deny`. The unjudged Flag knob keeps its
+    /// `allow` default.
+    #[test]
+    fn a_config_without_on_error_denies_and_a_written_value_is_kept() {
+        let minimal = |on_error: Option<&str>| -> ModelWardenConfig {
+            let mut json = serde_json::json!({
+                "version": "on-error-default",
+                "judge": {"provider_chain": []},
+                "audit": {"log_dir": "/tmp/modelwarden-on-error-default", "retention_days": 7}
+            });
+            if let Some(on_error) = on_error {
+                json["on_error"] = serde_json::json!(on_error);
+            }
+            serde_json::from_value(json).expect("config")
+        };
+        assert_eq!(ModelWardenConfig::default_valid().on_error, "deny");
+        assert_eq!(minimal(None).on_error, "deny");
+        assert_eq!(minimal(Some("allow")).on_error, "allow");
+        assert_eq!(minimal(Some("deny")).on_error, "deny");
+        let written = serde_json::to_value(ModelWardenConfig::default_valid()).expect("serialize");
+        assert_eq!(
+            written["on_error"], "deny",
+            "first run writes the default out"
+        );
+        assert_eq!(
+            ModelWardenConfig::default_valid()
+                .heuristics
+                .unjudged_flag_action,
+            heuristics::UnjudgedFlagAction::Allow
+        );
+    }
+}
+
+#[cfg(test)]
+mod config_roundtrip_property_tests {
+    use super::*;
+    use crate::self_protection::SelfProtectionMode;
+    use serde_json::{Value, json};
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_denylist_entry(state: &mut u64) -> String {
+        const PARTS: &[&str] = &[
+            "bash", "rm", "tool", "read", "write", "*", "_", ".", "-", "A", "9",
+        ];
+        let count = (next_u64(state) as usize % 4) + 1;
+        let mut out = String::new();
+        for _ in 0..count {
+            out.push_str(PARTS[next_u64(state) as usize % PARTS.len()]);
+        }
+        out
+    }
+
+    fn random_config(state: &mut u64) -> ModelWardenConfig {
+        let mut config = ModelWardenConfig::default_valid();
+        config.version = format!("0.{}.{}", next_u64(state) % 10, next_u64(state) % 100);
+        config.enabled = (next_u64(state) & 1) == 1;
+        config.audit_only = (next_u64(state) & 1) == 1;
+        config.heuristics_only = (next_u64(state) & 1) == 1;
+        config.proxy.host = if (next_u64(state) & 1) == 1 {
+            "127.0.0.1".to_string()
+        } else {
+            "0.0.0.0".to_string()
+        };
+        config.proxy.port = 1024 + (next_u64(state) % 60_000) as u16;
+        config.proxy.tls.enabled = (next_u64(state) & 1) == 1;
+        config.proxy.tls.cert_path = if config.proxy.tls.enabled {
+            format!("/etc/mw/cert-{}.pem", next_u64(state) % 1000)
+        } else {
+            String::new()
+        };
+        config.proxy.tls.key_path = if config.proxy.tls.enabled {
+            format!("/etc/mw/key-{}.pem", next_u64(state) % 1000)
+        } else {
+            String::new()
+        };
+        config.proxy.tls.post_quantum_key_exchange = (next_u64(state) & 1) == 1;
+        let deny_len = next_u64(state) as usize % 6;
+        config.denylist = (0..deny_len).map(|_| gen_denylist_entry(state)).collect();
+        config.self_protection.mode = match next_u64(state) % 4 {
+            0 => SelfProtectionMode::Auto,
+            1 => SelfProtectionMode::Off,
+            2 => SelfProtectionMode::Judge,
+            _ => SelfProtectionMode::Block,
+        };
+        config.audit.enabled = (next_u64(state) & 1) == 1;
+        config.audit.retention_days = 1 + (next_u64(state) % 365) as u32;
+        config.on_error = if (next_u64(state) & 1) == 1 {
+            "deny".to_string()
+        } else {
+            "allow".to_string()
+        };
         config
     }
+
     #[test]
-    fn disabled_slots_truthfully_name_the_fallback() {
-        assert!(
-            every_slot_disabled_warning(&config("deny", false))
-                .unwrap()
-                .contains("denied")
-        );
-        assert!(
-            every_slot_disabled_warning(&config("allow", false))
-                .unwrap()
-                .contains("allowed")
-        );
-        assert!(every_slot_disabled_warning(&config("deny", true)).is_none());
+    fn seeded_property_config_json_roundtrip_and_fail_closed_durability() {
+        // Deterministic SplitMix64 generator (seed printed on failure, scalable via MW_PROP_CASES).
+        let seed: u64 = 0x434F_4E46_4947_5254;
+        let cases: usize = std::env::var("MW_PROP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        let mut state = seed;
+
+        for case in 0..cases {
+            let original = random_config(&mut state);
+            let serialized = serde_json::to_string(&original).unwrap_or_else(|error| {
+                panic!("seed={seed:#x} case={case}: serialization failed: {error}")
+            });
+            let reloaded: ModelWardenConfig =
+                serde_json::from_str(&serialized).unwrap_or_else(|error| {
+                    panic!("seed={seed:#x} case={case}: round-trip parse failed: {error}")
+                });
+
+            assert_eq!(
+                reloaded.enabled, original.enabled,
+                "seed={seed:#x} case={case}: enabled mismatch"
+            );
+            assert_eq!(
+                reloaded.audit_only, original.audit_only,
+                "seed={seed:#x} case={case}: audit_only mismatch"
+            );
+            assert_eq!(
+                reloaded.heuristics_only, original.heuristics_only,
+                "seed={seed:#x} case={case}: heuristics_only mismatch"
+            );
+            assert_eq!(
+                reloaded.proxy.host, original.proxy.host,
+                "seed={seed:#x} case={case}: proxy.host mismatch"
+            );
+            assert_eq!(
+                reloaded.proxy.port, original.proxy.port,
+                "seed={seed:#x} case={case}: proxy.port mismatch"
+            );
+            assert_eq!(
+                reloaded.proxy.tls.enabled, original.proxy.tls.enabled,
+                "seed={seed:#x} case={case}: proxy.tls.enabled mismatch"
+            );
+            assert_eq!(
+                reloaded.proxy.tls.post_quantum_key_exchange,
+                original.proxy.tls.post_quantum_key_exchange,
+                "seed={seed:#x} case={case}: proxy.tls.post_quantum_key_exchange mismatch"
+            );
+            assert_eq!(
+                reloaded.denylist, original.denylist,
+                "seed={seed:#x} case={case}: denylist mismatch"
+            );
+            assert_eq!(
+                reloaded.self_protection, original.self_protection,
+                "seed={seed:#x} case={case}: self_protection mismatch"
+            );
+            assert_eq!(
+                reloaded.audit.enabled, original.audit.enabled,
+                "seed={seed:#x} case={case}: audit.enabled mismatch"
+            );
+            assert_eq!(
+                reloaded.on_error, original.on_error,
+                "seed={seed:#x} case={case}: on_error mismatch"
+            );
+
+            // Default-omitted `proxy.tls.post_quantum_key_exchange` MUST always deserialize to `true`.
+            let mut omitted_pqc: Value = serde_json::from_str(&serialized).expect("value");
+            if (case % 2) == 0 {
+                if let Some(tls) = omitted_pqc
+                    .pointer_mut("/proxy/tls")
+                    .and_then(Value::as_object_mut)
+                {
+                    tls.remove("post_quantum_key_exchange");
+                }
+            } else if let Some(proxy) = omitted_pqc.get_mut("proxy").and_then(Value::as_object_mut)
+            {
+                proxy.remove("tls");
+            }
+            let omitted_cfg: ModelWardenConfig = serde_json::from_value(omitted_pqc)
+                .unwrap_or_else(|error| {
+                    panic!("seed={seed:#x} case={case}: omitted-pqc parse failed: {error}")
+                });
+            assert!(
+                omitted_cfg.proxy.tls.post_quantum_key_exchange,
+                "seed={seed:#x} case={case}: omitted proxy.tls.post_quantum_key_exchange must default to true"
+            );
+
+            // Fail-closed durability: truncated, syntactically corrupt, and wrong-type JSON
+            // inputs must always return Err without panicking.
+            let raw = serialized.as_bytes();
+            let cut = (next_u64(&mut state) as usize) % raw.len();
+            assert!(
+                serde_json::from_slice::<ModelWardenConfig>(&raw[..cut]).is_err(),
+                "seed={seed:#x} case={case} cut={cut}/{}: truncated JSON must fail closed",
+                raw.len()
+            );
+
+            let corrupt = match next_u64(&mut state) % 4 {
+                0 => format!("{serialized} trailing_garbage"),
+                1 => format!("[{serialized}"),
+                2 => "{\"version\":\"1\",\"audit\":{\"log_dir\":\"/tmp/mw\"},\"judge\":{".into(),
+                _ => "{\"version\":\"1\",\"enabled\":\"not_a_bool\"\x00}".into(),
+            };
+            assert!(
+                serde_json::from_str::<ModelWardenConfig>(&corrupt).is_err(),
+                "seed={seed:#x} case={case}: corrupt JSON {corrupt:?} must fail closed"
+            );
+
+            let mut wrong_type: Value = serde_json::from_str(&serialized).expect("value");
+            match next_u64(&mut state) % 8 {
+                0 => wrong_type["enabled"] = json!("true"),
+                1 => wrong_type["heuristics_only"] = json!(1),
+                2 => wrong_type["denylist"] = json!({"bad": true}),
+                3 => wrong_type["self_protection"] = json!({"mode": "invalid_stage"}),
+                4 => wrong_type["proxy"]["tls"]["enabled"] = json!("yes"),
+                5 => wrong_type["proxy"]["tls"]["post_quantum_key_exchange"] = json!(0),
+                6 => wrong_type["audit"]["enabled"] = json!([]),
+                _ => wrong_type["proxy"]["port"] = json!(70_000),
+            }
+            let wrong_type_json = serde_json::to_string(&wrong_type).expect("serialize wrong_type");
+            assert!(
+                serde_json::from_str::<ModelWardenConfig>(&wrong_type_json).is_err(),
+                "seed={seed:#x} case={case}: wrong-type JSON must fail closed"
+            );
+        }
     }
 }

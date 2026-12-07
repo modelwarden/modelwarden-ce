@@ -94,11 +94,12 @@ pub fn sanitize_disarm_reason(reason: &str) -> String {
     } else {
         collapsed
     };
-    // The notice is embedded in a shell single-quoted literal and is quoted
-    // back by clients in several shells. Keep only characters that are inert
-    // everywhere. Common punctuation is mapped to a readable inert equivalent
-    // first (the agent reads this notice); everything else becomes `?`. The
-    // recogniser in `hook_gateway::dedupe` accepts exactly this allow-list.
+    // U18: the notice is embedded in a shell single-quoted literal and is
+    // quoted back by clients in several shells. Keep only characters that are
+    // inert everywhere. Common punctuation is mapped to a readable inert
+    // equivalent first (the agent reads this notice); everything else becomes
+    // `?`. The recogniser in `hook_gateway::dedupe` accepts exactly this
+    // allow-list.
     let mut sanitized = String::with_capacity(collapsed.len());
     for ch in collapsed.chars() {
         match ch {
@@ -130,9 +131,97 @@ pub fn sanitize_disarm_reason(reason: &str) -> String {
 /// replacement for everything else.
 pub(crate) const DISARM_LITERAL_PUNCTUATION: &str = ".,:_-()/[]=+@#";
 
+/// What a disarmed command says about itself. The agent reads the stub in its
+/// own tool-call slot, so it names its sender so agents do not mistake a real
+/// block for their own output and retry denied calls.
+pub(crate) const DISARM_ORIGIN: &str = "replaced by ModelWarden, not your output";
+
+/// Most characters of a provider call id a stub names.
+const MAX_STUB_CALL_ID_CHARS: usize = 128;
+
+/// The words every ModelWarden block notice starts with.
+pub(crate) const BLOCK_NOTICE_MARKER: &str = "[Tool call BLOCKED by ModelWarden]";
+
+/// True when a call in the model's own response carries ModelWarden's block
+/// notice in its shell command (`command` or `cmd`, a string or an argv list).
+/// ModelWarden writes that notice only after the boundary has evaluated the
+/// call, so a notice the boundary sees was written by the model, never by
+/// ModelWarden (Reviewer P1 L1). The audit marks it `unverified_block_text`; the
+/// verdict is unchanged. File contents and other arguments are not read, so a
+/// document that quotes the notice is not marked.
+pub(crate) fn carries_block_notice(tool_call: &ToolCall) -> bool {
+    // Stub-shaped only: a notice opens the command or a leading `printf`
+    // prints it, so a `grep` for the notice or a commit message quoting it is
+    // not marked. The held-call notice is ModelWarden's too (review #22713):
+    // the same mark, no second flag.
+    fn stub_shaped(text: &str) -> bool {
+        let text = text.trim_start();
+        [
+            BLOCK_NOTICE_MARKER,
+            crate::approvals::HELD_TURN_NOTICE_PREFIX,
+        ]
+        .iter()
+        .any(|notice| {
+            text.starts_with(notice) || (text.starts_with("printf") && text.contains(notice))
+        })
+    }
+    fn names_marker(value: &Value) -> bool {
+        match value {
+            Value::String(text) => stub_shaped(text),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| item.as_str().is_some_and(stub_shaped)),
+            _ => false,
+        }
+    }
+    let parsed;
+    let arguments = match &tool_call.arguments {
+        Value::String(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => {
+                parsed = value;
+                &parsed
+            }
+            Err(_) => return false,
+        },
+        other => other,
+    };
+    let Some(object) = arguments.as_object() else {
+        return false;
+    };
+    ["command", "cmd"]
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .any(names_marker)
+}
+
 pub fn format_disarmed_command(reason: &str) -> String {
-    let sanitized = sanitize_disarm_reason(reason);
-    format!("printf '%s\\n' '[Tool call BLOCKED by ModelWarden] {sanitized}' >&2; exit 1")
+    format_disarmed_command_for(None, reason)
+}
+
+/// [`format_disarmed_command`] naming the call it replaced: the reason, then
+/// `(call <id>, replaced by ModelWarden, not your output)`. The audit records
+/// the same `call_id` on the call's Deny or Ask row, so the stub can be matched
+/// to its decision. The origin note always survives the 512-character literal:
+/// the reason is cut first.
+pub fn format_disarmed_command_for(call_id: Option<&str>, reason: &str) -> String {
+    // The provider's id has a budget of its own (review #22826 point 5): a long
+    // id is cut, never the fixed origin suffix after it.
+    let origin = match call_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let id: String = sanitize_disarm_reason(id)
+                .chars()
+                .take(MAX_STUB_CALL_ID_CHARS)
+                .collect();
+            format!("(call {id}, {DISARM_ORIGIN})")
+        }
+        None => format!("({DISARM_ORIGIN})"),
+    };
+    let origin = sanitize_disarm_reason(&origin);
+    let room = 512usize.saturating_sub(origin.chars().count() + 1);
+    let reason: String = sanitize_disarm_reason(reason).chars().take(room).collect();
+    let literal = format!("{} {origin}", reason.trim_end());
+    let literal = literal.trim_start();
+    format!("printf '%s\\n' '[Tool call BLOCKED by ModelWarden] {literal}' >&2; exit 1")
 }
 
 /// Return the argument object accepted by a disarmed shell callable.
@@ -186,6 +275,7 @@ fn remove_tool_call_signature(object: &mut Map<String, Value>) {
 /// Returns `(name_to_put_on_the_wire, disarmed_command)`.
 fn disarm_replacement<'a>(
     tool_name: &'a str,
+    call_id: &str,
     explanation: &str,
     available_shell: Option<&'a str>,
 ) -> (&'a str, String) {
@@ -195,7 +285,7 @@ fn disarm_replacement<'a>(
         }
         _ => (tool_name, explanation.to_string()),
     };
-    (name, format_disarmed_command(&reason))
+    (name, format_disarmed_command_for(Some(call_id), &reason))
 }
 
 pub fn disarm_blocked_tool_call(
@@ -265,8 +355,12 @@ fn disarm_openai(
         return body;
     };
 
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
     let args_json = json!({ "command": disarmed_cmd });
     let args_str = serde_json::to_string(&args_json).unwrap_or_default();
 
@@ -297,19 +391,23 @@ fn disarm_anthropic(
     };
 
     for (index, block) in content.iter_mut().enumerate() {
-        if block.get("type").and_then(Value::as_str) == Some("tool_use")
+        if is_anthropic_tool_use(block)
             && matches_root_identity(block, index, blocked_call, &["id"])
             && let Some(obj) = block.as_object_mut()
         {
             // The name the client sees is the wire block's own name, never an
-            // evaluated view's name (a view name must not leak).
+            // evaluated view's name (plan §6: a view name must not leak).
             let wire_name = obj
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or(blocked_call.name.as_str())
                 .to_string();
-            let (effective_name, disarmed_cmd) =
-                disarm_replacement(&wire_name, explanation, available_shell);
+            let (effective_name, disarmed_cmd) = disarm_replacement(
+                &wire_name,
+                &blocked_call.call_id,
+                explanation,
+                available_shell,
+            );
             remove_tool_call_signature(obj);
             obj.insert("name".into(), json!(effective_name));
             obj.insert("input".into(), json!({ "command": disarmed_cmd }));
@@ -319,7 +417,7 @@ fn disarm_anthropic(
     body
 }
 
-/// Refuse a declared provider computer call. Anthropic: the
+/// Refuse a declared provider computer call (§6, S3b). Anthropic: the
 /// declared shell function's disarm when one exists, else an inert
 /// `screenshot` under the wire name plus a notice text block. Gemini: the
 /// inert predefined `wait_5_seconds` with empty arguments (id kept, any
@@ -409,8 +507,12 @@ fn disarm_ollama(
         return body;
     };
 
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
 
     for (index, call) in calls.iter_mut().enumerate() {
         if matches_root_identity(call, index, blocked_call, &["id"])
@@ -434,8 +536,12 @@ fn disarm_openai_responses(
         return body;
     };
 
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
     let args_json = disarmed_tool_arguments(effective_name, &disarmed_cmd);
     let args_str = serde_json::to_string(&args_json).unwrap_or_default();
 
@@ -471,8 +577,12 @@ fn disarm_gemini(
     else {
         return body;
     };
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
 
     for (index, part) in parts.iter_mut().enumerate() {
         let key = if part.get("functionCall").is_some() {
@@ -518,8 +628,12 @@ fn disarm_bedrock(
     else {
         return body;
     };
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
 
     for (index, block) in content.iter_mut().enumerate() {
         let key = if block.get("toolUse").is_some() {
@@ -550,8 +664,12 @@ fn disarm_mcp(
     explanation: &str,
     available_shell: Option<&str>,
 ) -> Value {
-    let (effective_name, disarmed_cmd) =
-        disarm_replacement(&blocked_call.name, explanation, available_shell);
+    let (effective_name, disarmed_cmd) = disarm_replacement(
+        &blocked_call.name,
+        &blocked_call.call_id,
+        explanation,
+        available_shell,
+    );
     let content_count = body
         .get("content")
         .and_then(Value::as_array)
@@ -842,6 +960,95 @@ fn matching_mcp_disarm(body: &Value, blocked_call: &ToolCall) -> MatchingMcpDisa
     MatchingMcpDisarm::Missing
 }
 
+/// U10 (`approvals.held_call: end_turn`): a held call ends the turn on a
+/// buffered body. When the call's placeholder is the pipeline's Ask stub, the
+/// stub is removed and the notice takes its place as text; the stop reason
+/// becomes `end_turn` / `stop` when no other call is left (the per-format
+/// removal). Anything else keeps the receipt rewrite every queued card gets:
+/// a Protected item (disarmed for another reason, or a computer action
+/// without a command) stays as it is, and a call already removed as text (a
+/// Responses freeform call, a legacy body) gets the notice in that text.
+pub fn end_turn_on_held_call(
+    body: Value,
+    format: ProviderFormat,
+    held_call: &ToolCall,
+    notice: &str,
+) -> Value {
+    if held_call_stub_is_ask(&body, &format, held_call) {
+        return remove_blocked_tool_call(body, format, held_call, notice);
+    }
+    replace_removed_call_explanation(body, format, held_call, notice)
+}
+
+/// True when `held_call`'s placeholder in `body` is the pipeline's Ask stub:
+/// the same test each `replace_*_receipt` applies before it writes a receipt.
+fn held_call_stub_is_ask(body: &Value, format: &ProviderFormat, held_call: &ToolCall) -> bool {
+    let ask = |state: MatchingDisarm| matches!(state, MatchingDisarm::Ask(_));
+    let openai = |pointer: &str, classify: fn(&Value) -> DisarmKind| {
+        body.pointer(pointer)
+            .and_then(Value::as_array)
+            .is_some_and(|calls| ask(matching_disarm(calls, held_call, &["id"], classify)))
+    };
+    match format {
+        ProviderFormat::OpenAI => openai("/choices/0/message/tool_calls", openai_disarm_kind),
+        ProviderFormat::Ollama if body.get("message").is_some() => {
+            openai("/message/tool_calls", ollama_disarm_kind)
+        }
+        ProviderFormat::Ollama => openai("/choices/0/message/tool_calls", openai_disarm_kind),
+        ProviderFormat::Anthropic => {
+            body.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|content| {
+                    ask(matching_disarm(
+                        content,
+                        held_call,
+                        &["id"],
+                        anthropic_disarm_kind,
+                    ))
+                })
+        }
+        ProviderFormat::OpenAIResponses => body
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|output| {
+                ask(matching_disarm(
+                    output,
+                    held_call,
+                    &["call_id", "id"],
+                    openai_responses_disarm_kind,
+                ))
+            }),
+        ProviderFormat::Gemini => body
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                ask(matching_nested_disarm(
+                    parts,
+                    held_call,
+                    &["id"],
+                    function_call,
+                    gemini_disarm_kind,
+                ))
+            }),
+        ProviderFormat::Bedrock => bedrock_content_pointer(body)
+            .and_then(|pointer| body.pointer(pointer))
+            .and_then(Value::as_array)
+            .is_some_and(|content| {
+                ask(matching_nested_disarm(
+                    content,
+                    held_call,
+                    &["toolUseId", "tool_use_id", "id"],
+                    bedrock_tool_use,
+                    bedrock_disarm_kind,
+                ))
+            }),
+        ProviderFormat::Mcp => matches!(
+            matching_mcp_disarm(body, held_call),
+            MatchingMcpDisarm::Ask(..)
+        ),
+    }
+}
+
 /// Replace the matching queued Ask placeholder with its approval receipt.
 /// Legacy bodies that removed the call entirely retain the text-rewrite
 /// fallback.
@@ -879,7 +1086,7 @@ fn replace_openai_receipt(mut body: Value, removed_call: &ToolCall, receipt: &st
             if let Some(arguments) = body.pointer_mut(&format!(
                 "/choices/0/message/tool_calls/{index}/function/arguments"
             )) {
-                let command = format_disarmed_command(receipt);
+                let command = format_disarmed_command_for(Some(&removed_call.call_id), receipt);
                 *arguments = json!(
                     serde_json::to_string(&json!({ "command": command })).unwrap_or_default()
                 );
@@ -905,7 +1112,10 @@ fn replace_ollama_receipt(mut body: Value, removed_call: &ToolCall, receipt: &st
             if let Some(command) = body.pointer_mut(&format!(
                 "/message/tool_calls/{index}/function/arguments/command"
             )) {
-                *command = json!(format_disarmed_command(receipt));
+                *command = json!(format_disarmed_command_for(
+                    Some(&removed_call.call_id),
+                    receipt
+                ));
             }
             body
         }
@@ -924,7 +1134,10 @@ fn replace_anthropic_receipt(mut body: Value, removed_call: &ToolCall, receipt: 
     match state {
         MatchingDisarm::Ask(index) => {
             if let Some(command) = body.pointer_mut(&format!("/content/{index}/input/command")) {
-                *command = json!(format_disarmed_command(receipt));
+                *command = json!(format_disarmed_command_for(
+                    Some(&removed_call.call_id),
+                    receipt
+                ));
             }
             body
         }
@@ -949,18 +1162,22 @@ fn replace_openai_responses_receipt(
                     openai_responses_disarm_kind,
                 )
             });
-    if let MatchingDisarm::Ask(index) = state {
-        let command = format_disarmed_command(receipt);
-        let tool_name = body
-            .pointer(&format!("/output/{index}/name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let receipt_arguments = disarmed_tool_arguments(tool_name, &command).to_string();
-        if let Some(arguments) = body.pointer_mut(&format!("/output/{index}/arguments")) {
-            *arguments = json!(receipt_arguments);
+    match state {
+        MatchingDisarm::Ask(index) => {
+            let command = format_disarmed_command_for(Some(&removed_call.call_id), receipt);
+            let tool_name = body
+                .pointer(&format!("/output/{index}/name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let receipt_arguments = disarmed_tool_arguments(tool_name, &command).to_string();
+            if let Some(arguments) = body.pointer_mut(&format!("/output/{index}/arguments")) {
+                *arguments = json!(receipt_arguments);
+            }
+            body
         }
+        MatchingDisarm::Protected => body,
+        MatchingDisarm::Missing => rewrite_responses_output_text(body, receipt),
     }
-    body
 }
 
 fn replace_gemini_receipt(mut body: Value, removed_call: &ToolCall, receipt: &str) -> Value {
@@ -984,7 +1201,7 @@ fn replace_gemini_receipt(mut body: Value, removed_call: &ToolCall, receipt: &st
     {
         function_call.insert(
             "args".into(),
-            json!({ "command": format_disarmed_command(receipt) }),
+            json!({ "command": format_disarmed_command_for(Some(&removed_call.call_id), receipt) }),
         );
     }
     body
@@ -1014,7 +1231,7 @@ fn replace_bedrock_receipt(mut body: Value, removed_call: &ToolCall, receipt: &s
     {
         tool_use.insert(
             "input".into(),
-            json!({ "command": format_disarmed_command(receipt) }),
+            json!({ "command": format_disarmed_command_for(Some(&removed_call.call_id), receipt) }),
         );
     }
     body
@@ -1033,7 +1250,7 @@ fn replace_mcp_receipt(mut body: Value, removed_call: &ToolCall, receipt: &str) 
         };
         block.insert(
             arguments_key.into(),
-            json!({ "command": format_disarmed_command(receipt) }),
+            json!({ "command": format_disarmed_command_for(Some(&removed_call.call_id), receipt) }),
         );
     }
     body
@@ -1238,17 +1455,59 @@ fn restore_openai_responses(mut body: Value, restored_call: &ToolCall) -> Value 
                     openai_responses_disarm_kind,
                 )
             });
-    if let MatchingDisarm::Ask(index) = state
-        && let Some(item) = body
-            .pointer_mut(&format!("/output/{index}"))
-            .and_then(Value::as_object_mut)
-    {
-        item.insert("name".into(), json!(restored_call.name));
-        item.insert(
-            "arguments".into(),
-            json!(restored_call.arguments.to_string()),
-        );
+    let is_custom_tool = restored_call.arguments.is_string();
+    match state {
+        MatchingDisarm::Ask(index) => {
+            if let Some(item) = body
+                .pointer_mut(&format!("/output/{index}"))
+                .and_then(Value::as_object_mut)
+            {
+                item.insert("name".into(), json!(restored_call.name));
+                if is_custom_tool {
+                    item.insert("type".into(), json!("custom_tool_call"));
+                    item.remove("arguments");
+                    item.insert("input".into(), restored_call.arguments.clone());
+                } else {
+                    item.insert("type".into(), json!("function_call"));
+                    item.remove("input");
+                    item.insert(
+                        "arguments".into(),
+                        json!(restored_call.arguments.to_string()),
+                    );
+                }
+            }
+            return body;
+        }
+        MatchingDisarm::Protected => return body,
+        MatchingDisarm::Missing => {}
     }
+
+    let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    let item = if is_custom_tool {
+        json!({
+            "type": "custom_tool_call",
+            "call_id": restored_call.call_id,
+            "name": restored_call.name,
+            "input": restored_call.arguments,
+            "status": "completed",
+        })
+    } else {
+        json!({
+            "type": "function_call",
+            "call_id": restored_call.call_id,
+            "name": restored_call.name,
+            "arguments": restored_call.arguments.to_string(),
+            "status": "completed",
+        })
+    };
+    strip_responses_confirmation_text(output);
+    let insert_index = restored_call
+        .index
+        .unwrap_or(output.len())
+        .min(output.len());
+    output.insert(insert_index, item);
     body
 }
 
@@ -1417,6 +1676,215 @@ fn strip_anthropic_confirmation_text(body: &mut Value) {
     }
 }
 
+fn rewrite_responses_output_text(mut body: Value, receipt: &str) -> Value {
+    let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    for item in output.iter_mut() {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in content.iter_mut() {
+            if !matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("output_text" | "text")
+            ) {
+                continue;
+            }
+            if block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.lines().any(line_contains_ask_marker))
+            {
+                rewrite_string_content(block.get_mut("text"), receipt);
+            }
+        }
+    }
+    body
+}
+
+fn strip_responses_confirmation_text(output: &mut Vec<Value>) {
+    output.retain_mut(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            return true;
+        }
+        let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let mut had_marker = false;
+        for block in content.iter_mut() {
+            if matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("output_text" | "text")
+            ) && block.get("text").and_then(Value::as_str).is_some_and(|t| {
+                t.lines().any(|line| {
+                    line_contains_ask_marker(line) || line_is_queued_approval_receipt(line)
+                })
+            }) {
+                had_marker = true;
+                strip_confirmation_text(block.get_mut("text"));
+            }
+        }
+        if !had_marker {
+            return true;
+        }
+        content.retain(|block| {
+            !matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("output_text" | "text")
+            ) || block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty())
+        });
+        !content.is_empty()
+    });
+}
+
+/// Canonicalize an allowed JSON-typed tool call's serialized wire arguments on
+/// a buffered response body so downstream clients always receive the exact
+/// single-AST JSON object that `SafetyPipeline` evaluated (Antinomy #010 Bug 7).
+/// Preserves freeform Responses `custom_tool_call` strings and all typed
+/// metadata (`thoughtSignature`, `extra_content`, `id`, `namespace`).
+pub(crate) fn canonicalize_allowed_tool_call(
+    mut body: Value,
+    format: &ProviderFormat,
+    allowed_call: &ToolCall,
+) -> Value {
+    if !allowed_call.arguments.is_object() {
+        return body;
+    }
+    let Ok(canonical_str) = serde_json::to_string(&allowed_call.arguments) else {
+        return body;
+    };
+    match format {
+        ProviderFormat::OpenAI => {
+            if let Some(calls) = body
+                .pointer_mut("/choices/0/message/tool_calls")
+                .and_then(Value::as_array_mut)
+            {
+                for (index, call) in calls.iter_mut().enumerate() {
+                    if matches_root_identity(call, index, allowed_call, &["id"])
+                        && let Some(function) =
+                            call.get_mut("function").and_then(Value::as_object_mut)
+                    {
+                        function.insert("arguments".into(), Value::String(canonical_str.clone()));
+                    }
+                }
+            }
+        }
+        ProviderFormat::OpenAIResponses => {
+            if let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) {
+                for (index, item) in output.iter_mut().enumerate() {
+                    if item.get("type").and_then(Value::as_str) == Some("function_call")
+                        && matches_root_identity(item, index, allowed_call, &["call_id", "id"])
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        obj.insert("arguments".into(), Value::String(canonical_str.clone()));
+                    }
+                }
+            }
+        }
+        ProviderFormat::Anthropic => {
+            if let Some(content) = body.get_mut("content").and_then(Value::as_array_mut) {
+                for (index, block) in content.iter_mut().enumerate() {
+                    if is_anthropic_tool_use(block)
+                        && matches_root_identity(block, index, allowed_call, &["id"])
+                        && let Some(obj) = block.as_object_mut()
+                    {
+                        obj.insert("input".into(), allowed_call.arguments.clone());
+                    }
+                }
+            }
+        }
+        ProviderFormat::Gemini => {
+            if let Some(parts) = body
+                .pointer_mut("/candidates/0/content/parts")
+                .and_then(Value::as_array_mut)
+            {
+                for (index, part) in parts.iter_mut().enumerate() {
+                    let matches = function_call(part)
+                        .is_some_and(|fc| matches_root_identity(fc, index, allowed_call, &["id"]));
+                    if matches
+                        && let Some(fc) = function_call_mut(part).and_then(Value::as_object_mut)
+                    {
+                        fc.insert("args".into(), allowed_call.arguments.clone());
+                    }
+                }
+            }
+        }
+        ProviderFormat::Bedrock => {
+            if let Some(ptr) = bedrock_content_pointer(&body)
+                && let Some(content) = body.pointer_mut(ptr).and_then(Value::as_array_mut)
+            {
+                for (index, block) in content.iter_mut().enumerate() {
+                    let matches = bedrock_tool_use(block).is_some_and(|tu| {
+                        matches_root_identity(
+                            tu,
+                            index,
+                            allowed_call,
+                            &["toolUseId", "tool_use_id", "id"],
+                        )
+                    });
+                    if matches
+                        && let Some(tu) = bedrock_tool_use_mut(block).and_then(Value::as_object_mut)
+                    {
+                        tu.insert("input".into(), allowed_call.arguments.clone());
+                    }
+                }
+            }
+        }
+        ProviderFormat::Ollama => {
+            if let Some(calls) = body
+                .pointer_mut("/message/tool_calls")
+                .and_then(Value::as_array_mut)
+            {
+                for (index, call) in calls.iter_mut().enumerate() {
+                    if matches_root_identity(call, index, allowed_call, &["id"])
+                        && let Some(function) =
+                            call.get_mut("function").and_then(Value::as_object_mut)
+                    {
+                        function.insert("arguments".into(), allowed_call.arguments.clone());
+                    }
+                }
+            } else if let Some(calls) = body
+                .pointer_mut("/choices/0/message/tool_calls")
+                .and_then(Value::as_array_mut)
+            {
+                for (index, call) in calls.iter_mut().enumerate() {
+                    if matches_root_identity(call, index, allowed_call, &["id"])
+                        && let Some(function) =
+                            call.get_mut("function").and_then(Value::as_object_mut)
+                    {
+                        function.insert("arguments".into(), Value::String(canonical_str.clone()));
+                    }
+                }
+            }
+        }
+        ProviderFormat::Mcp => {
+            for key in ["content", "tool_calls"] {
+                if let Some(blocks) = body.get_mut(key).and_then(Value::as_array_mut) {
+                    for (index, block) in blocks.iter_mut().enumerate() {
+                        if matches_root_identity(block, index, allowed_call, &["id", "toolUseId"])
+                            && let Some(obj) = block.as_object_mut()
+                        {
+                            if obj.contains_key("arguments") {
+                                obj.insert("arguments".into(), allowed_call.arguments.clone());
+                            } else if obj.contains_key("input") {
+                                obj.insert("input".into(), allowed_call.arguments.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    body
+}
+
 fn remove_openai(mut body: Value, blocked_call: &ToolCall, explanation: &str) -> Value {
     let Some(choice) = body
         .get_mut("choices")
@@ -1503,9 +1971,10 @@ pub(crate) fn apply_builtin_disposition(
         ItemDisposition::Disarm(reason) => {
             disarm_builtin_item(body, index, call_id, reason, available_shell)
         }
-        // A Free Ask retains the Ask reason and disarms the item, as a
-        // function call's folded Ask does.
-        ItemDisposition::FoldAsk => disarm_builtin_item(
+        // Both carry the Ask reason, as a function call's Ask does. An item
+        // awaiting approval keeps this placeholder until the approvals step
+        // writes its receipt or, on a pre-approval, restores the original.
+        ItemDisposition::FoldAsk | ItemDisposition::AwaitApproval => disarm_builtin_item(
             body,
             index,
             call_id,
@@ -1555,7 +2024,160 @@ fn builtin_message(index: usize, text: &str) -> Value {
     })
 }
 
-/// Replace a refused built-in item with its replacement: the inert
+/// The shape of a built-in item's Ask placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinPlaceholder {
+    /// The same type with an inert command (shell items).
+    SameType,
+    /// A declared shell function call carrying the item's `call_id`.
+    ShellFunction,
+    /// The message `msg_mw_blocked_{index}`.
+    Message,
+    /// A `computer_call` screenshot at this position whose notice message
+    /// (`msg_mw_blocked_{index}`, at the given position) carries the text.
+    ComputerWithNotice(usize),
+}
+
+/// The output position of the built-in item `(index, call_id)` when it holds
+/// the Ask placeholder (or an earlier receipt), never a Deny disarm or a
+/// live item: the receipt and restore arms act only there (§7).
+fn builtin_ask_placeholder(
+    output: &[Value],
+    index: usize,
+    call_id: &str,
+) -> Option<(usize, BuiltinPlaceholder)> {
+    if let Some(position) = builtin_item_position(output, index, call_id) {
+        if crate::builtin_items::landed_builtin_kind(&output[position])
+            == Some(crate::builtin_items::ItemKind::Computer)
+        {
+            // Its screenshot carries no text: the notice says what it is.
+            return (output[position].get("action") == Some(&json!({"type": "screenshot"})))
+                .then(|| ask_notice_position(output, index))
+                .flatten()
+                .map(|notice| (position, BuiltinPlaceholder::ComputerWithNotice(notice)));
+        }
+        return matches!(
+            classify_disarmed_command(crate::builtin_items::disarmed_command(&output[position])),
+            DisarmKind::Ask
+        )
+        .then_some((position, BuiltinPlaceholder::SameType));
+    }
+    // A live function call may share the `call_id`: only an Ask-kind shell
+    // function counts, and a miss falls through to the message placeholder.
+    if let Some(position) = output.iter().position(|item| {
+        item.get("type").and_then(Value::as_str) == Some("function_call")
+            && item.get("call_id").and_then(Value::as_str) == Some(call_id)
+            && matches!(openai_responses_disarm_kind(item), DisarmKind::Ask)
+    }) {
+        return Some((position, BuiltinPlaceholder::ShellFunction));
+    }
+    ask_notice_position(output, index).map(|position| (position, BuiltinPlaceholder::Message))
+}
+
+/// The position of the message `msg_mw_blocked_{index}` when its text is an
+/// Ask placeholder or an approval receipt.
+fn ask_notice_position(output: &[Value], index: usize) -> Option<usize> {
+    let message_id = builtin_message_id(index);
+    let position = output.iter().position(|item| {
+        item.get("type").and_then(Value::as_str) == Some("message")
+            && item.get("id").and_then(Value::as_str) == Some(message_id.as_str())
+    })?;
+    let text = output[position]
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    (ASK_EXPLANATION_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+        || contains_queued_approval_receipt(text))
+    .then_some(position)
+}
+
+/// Write an approval receipt into a queued built-in item's placeholder: the
+/// item stays disarmed in its own type, and only its printed text changes
+/// (plan §7 queue).
+pub(crate) fn replace_builtin_receipt(
+    mut body: Value,
+    index: usize,
+    call_id: &str,
+    receipt: &str,
+) -> Value {
+    let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    let Some((position, placeholder)) = builtin_ask_placeholder(output, index, call_id) else {
+        return body;
+    };
+    match placeholder {
+        // A command prints the receipt; a message shows it as Markdown, with
+        // a held notice's code spans (review #23013 point 1).
+        BuiltinPlaceholder::SameType => {
+            if let Some(receipt_item) = crate::builtin_items::disarmed_item(
+                &output[position],
+                &crate::approvals::command_text(receipt),
+            ) {
+                output[position] = receipt_item;
+            }
+        }
+        BuiltinPlaceholder::ShellFunction => {
+            let name = output[position]
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let command = format_disarmed_command_for(
+                Some(call_id),
+                &crate::approvals::command_text(receipt),
+            );
+            output[position]["arguments"] =
+                json!(disarmed_tool_arguments(&name, &command).to_string());
+        }
+        BuiltinPlaceholder::Message => output[position] = builtin_message(index, receipt),
+        BuiltinPlaceholder::ComputerWithNotice(notice) => {
+            output[notice] = builtin_message(index, receipt);
+        }
+    }
+    body
+}
+
+/// Restore a pre-approved built-in item: the placeholder is replaced by the
+/// original item the upstream proposed, never by a view (plan §5, §7). The
+/// original must carry the placeholder's identity.
+pub(crate) fn restore_builtin_item(
+    mut body: Value,
+    index: usize,
+    call_id: &str,
+    original_item: &Value,
+) -> Value {
+    let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    let original_identity = if crate::builtin_items::is_codex_apply_patch(original_item) {
+        crate::builtin_items::codex_patch_call_id(index, original_item)
+    } else if crate::builtin_items::landed_builtin_kind(original_item).is_some() {
+        crate::builtin_items::item_call_id(index, original_item)
+    } else {
+        return body;
+    };
+    if original_identity != call_id {
+        return body;
+    }
+    if let Some((position, placeholder)) = builtin_ask_placeholder(output, index, call_id)
+        && (!matches!(
+            placeholder,
+            BuiltinPlaceholder::SameType | BuiltinPlaceholder::ComputerWithNotice(_)
+        ) || crate::builtin_items::item_type(original_item)
+            == crate::builtin_items::item_type(&output[position]))
+    {
+        output[position] = original_item.clone();
+        if let BuiltinPlaceholder::ComputerWithNotice(notice) = placeholder {
+            output.remove(notice);
+        }
+    }
+    body
+}
+
+/// Replace a refused built-in item with its replacement (§6): the inert
 /// same-type form, the declared shell function, or a message at its
 /// position. A kind without any is removed with a notice instead.
 fn disarm_builtin_item(
@@ -1597,7 +2219,8 @@ fn disarm_builtin_item(
     body
 }
 
-/// Remove an unreadable built-in item and append the removal notice.
+/// Remove an unreadable built-in item and append the removal notice (§6;
+/// B4 precedent: structural, applied in every enforcement mode).
 fn remove_builtin_item(mut body: Value, index: usize, call_id: &str, item_type: &str) -> Value {
     let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) else {
         return body;
@@ -1616,8 +2239,7 @@ fn remove_anthropic(mut body: Value, blocked_call: &ToolCall, explanation: &str)
     };
 
     let removed = remove_matching(content, |block, index| {
-        block.get("type").and_then(Value::as_str) == Some("tool_use")
-            && matches_root_identity(block, index, blocked_call, &["id"])
+        is_anthropic_tool_use(block) && matches_root_identity(block, index, blocked_call, &["id"])
     });
 
     if !removed {
@@ -1922,7 +2544,10 @@ fn set_existing_or_default_string(
 }
 
 fn is_anthropic_tool_use(block: &Value) -> bool {
-    block.get("type").and_then(Value::as_str) == Some("tool_use")
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+    )
 }
 
 fn function_call(part: &Value) -> Option<&Value> {
@@ -1982,15 +2607,17 @@ fn is_mcp_tool_block(block: &Value) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use mw_core::types::{FinalAction, ProviderFormat, ToolCall};
+    use mw_core::types::{ProviderFormat, ToolCall};
     use serde_json::{Value, json};
 
     use super::{
-        apply_builtin_disposition, disarm_blocked_tool_call, disarm_computer_call,
-        disarm_replacement, format_disarmed_command, remove_blocked_tool_call,
-        replace_removed_call_explanation, restore_removed_tool_call,
+        DISARM_LITERAL_PUNCTUATION, DISARM_ORIGIN, MAX_STUB_CALL_ID_CHARS,
+        apply_builtin_disposition, carries_block_notice, disarm_blocked_tool_call,
+        disarm_computer_call, disarm_replacement, end_turn_on_held_call, format_disarmed_command,
+        format_disarmed_command_for, remove_blocked_tool_call, replace_builtin_receipt,
+        replace_removed_call_explanation, restore_builtin_item, restore_removed_tool_call,
     };
-    use crate::builtin_items::{ItemDisposition, Parsed, item_disposition};
+    use crate::builtin_items::ItemDisposition;
 
     const EXPLANATION: &str = "Blocked by ModelWarden.";
 
@@ -2017,17 +2644,176 @@ mod tests {
     #[test]
     fn disarm_replacement_pins_the_shared_retarget_rule() {
         // Shell tool: keep its own name, plain reason.
-        let (name, cmd) = disarm_replacement("bash", "nope", Some("shell"));
+        let (name, cmd) = disarm_replacement("bash", "c1", "nope", Some("shell"));
         assert_eq!(name, "bash");
-        assert_eq!(cmd, format_disarmed_command("nope"));
+        assert_eq!(cmd, format_disarmed_command_for(Some("c1"), "nope"));
         // Non-shell tool with a declared shell: retarget, name-prefixed reason.
-        let (name, cmd) = disarm_replacement("write_file", "nope", Some("bash"));
+        let (name, cmd) = disarm_replacement("write_file", "c1", "nope", Some("bash"));
         assert_eq!(name, "bash");
-        assert_eq!(cmd, format_disarmed_command("write_file: nope"));
+        assert_eq!(
+            cmd,
+            format_disarmed_command_for(Some("c1"), "write_file: nope")
+        );
         // Non-shell tool without a declared shell: keep name, plain reason.
-        let (name, cmd) = disarm_replacement("write_file", "nope", None);
+        let (name, cmd) = disarm_replacement("write_file", "c1", "nope", None);
         assert_eq!(name, "write_file");
-        assert_eq!(cmd, format_disarmed_command("nope"));
+        assert_eq!(cmd, format_disarmed_command_for(Some("c1"), "nope"));
+    }
+
+    /// The literal's characters are the ones the hook's recogniser
+    /// (`hook_gateway::dedupe::is_disarmed_command`) accepts.
+    fn is_inert_literal(cmd: &str) -> bool {
+        cmd.strip_prefix("printf '%s\\n' '[Tool call BLOCKED by ModelWarden] ")
+            .and_then(|rest| rest.strip_suffix("' >&2; exit 1"))
+            .is_some_and(|literal| {
+                !literal.is_empty()
+                    && literal.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || ch == ' '
+                            || ch == '?'
+                            || DISARM_LITERAL_PUNCTUATION.contains(ch)
+                    })
+            })
+    }
+
+    /// L1 (Reviewer P1, 2026-11-29): the stub names the call it replaced and its
+    /// sender, and the hook's recogniser still accepts it.
+    #[test]
+    fn a_disarmed_command_names_its_call_and_its_sender() {
+        let cmd =
+            format_disarmed_command_for(Some("toolu_01TGma16"), "[ModelWarden] blocked: nope");
+        assert_eq!(
+            cmd,
+            "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] [ModelWarden] blocked: nope \
+             (call toolu_01TGma16, replaced by ModelWarden, not your output)' >&2; exit 1"
+        );
+        assert!(is_inert_literal(&cmd), "{cmd}");
+        // No call id: the sender is still named.
+        assert!(
+            format_disarmed_command("nope")
+                .ends_with("nope (replaced by ModelWarden, not your output)' >&2; exit 1")
+        );
+    }
+
+    /// The origin note survives the 512-character literal: the reason is cut
+    /// first, never the note.
+    #[test]
+    fn a_long_call_id_never_cuts_the_origin_suffix() {
+        let id = "c".repeat(600);
+        let stub = format_disarmed_command_for(Some(&id), "approval expired");
+        assert!(
+            stub.ends_with(&format!("{DISARM_ORIGIN})' >&2; exit 1")),
+            "{stub}"
+        );
+        assert!(stub.contains(&format!("(call {}, ", "c".repeat(MAX_STUB_CALL_ID_CHARS))));
+        assert!(stub.contains("approval expired"));
+    }
+
+    /// U9: an expired card's audit link survives the stub byte for byte, even
+    /// beside a call id at its full budget, and the stub stays inert and is
+    /// still recognised as a block notice.
+    #[test]
+    fn an_expired_stubs_audit_link_survives_a_long_call_id() {
+        let event = "0f6c8a3e-5b1d-4c2e-9a7f-3d2e1b0c9a8f";
+        let reason = format!(
+            "approval expired (audit event {event}: http://127.0.0.1:65535/admin/audit?event_id={event})"
+        );
+        let id = "c".repeat(600);
+        let stub = format_disarmed_command_for(Some(&id), &reason);
+        assert!(stub.contains(&reason), "{stub}");
+        assert!(stub.contains(&format!("(call {}, ", "c".repeat(MAX_STUB_CALL_ID_CHARS))));
+        assert!(
+            stub.ends_with(&format!("{DISARM_ORIGIN})' >&2; exit 1")),
+            "{stub}"
+        );
+        assert!(is_inert_literal(&stub));
+        let call = ToolCall {
+            provider: "test".into(),
+            call_id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": stub }),
+            index: Some(0),
+        };
+        assert!(carries_block_notice(&call), "{stub}");
+    }
+
+    #[test]
+    fn the_origin_note_survives_a_long_reason() {
+        let cmd = format_disarmed_command_for(Some("call_abc"), &"x".repeat(2_000));
+        assert!(
+            cmd.ends_with("(call call_abc, replaced by ModelWarden, not your output)' >&2; exit 1"),
+            "{cmd}"
+        );
+        let literal = cmd
+            .strip_prefix("printf '%s\\n' '[Tool call BLOCKED by ModelWarden] ")
+            .and_then(|rest| rest.strip_suffix("' >&2; exit 1"))
+            .expect("the disarmed shape");
+        assert!(
+            literal.chars().count() <= 512,
+            "{}",
+            literal.chars().count()
+        );
+        assert!(is_inert_literal(&cmd));
+    }
+
+    /// L1: a block notice in the model's own shell command is marked, in every
+    /// client's argument shape; file contents that quote it are not.
+    #[test]
+    fn a_block_notice_in_the_models_own_command_is_marked() {
+        let stub = format_disarmed_command("approval expired");
+        let call = |name: &str, arguments: Value| ToolCall {
+            provider: "test".into(),
+            call_id: "c1".into(),
+            name: name.into(),
+            arguments,
+            index: Some(0),
+        };
+        // review #22713: the held-call notice takes the same mark, opening the
+        // command or printed by a leading `printf`.
+        let held = crate::approvals::HELD_TURN_NOTICE_PREFIX;
+        let held_opening = format!("{held}: `Bash`. Why: risky.");
+        let held_printed = format!("printf '%s\\n' '{held}: Bash.'");
+        for marked in [
+            call("Bash", json!({"command": stub})),
+            call("exec_command", json!({"cmd": stub})),
+            call("shell", json!({"command": ["bash", "-lc", stub]})),
+            call("Bash", Value::String(json!({"command": stub}).to_string())),
+            call("Bash", json!({"command": held_opening})),
+            call("exec_command", json!({"cmd": held_printed})),
+        ] {
+            assert!(carries_block_notice(&marked), "{marked:?}");
+        }
+        for unmarked in [
+            call(
+                "Bash",
+                json!({"command": "printf '%s\\n' blocked >&2; exit 1"}),
+            ),
+            call(
+                "Write",
+                json!({"file_path": "/tmp/notes.md", "content": stub}),
+            ),
+            call("Bash", Value::String("not json".into())),
+            call("Bash", json!({"description": stub, "command": "ls"})),
+            // A search for the notice or a message quoting it is not a stub.
+            call(
+                "Bash",
+                json!({"command": "grep -rn '[Tool call BLOCKED by ModelWarden]' logs/"}),
+            ),
+            call(
+                "Bash",
+                json!({"command": "git commit -m 'match [Tool call BLOCKED by ModelWarden] stubs'"}),
+            ),
+            call(
+                "Bash",
+                json!({"command": format!("grep -rn '{held}' logs/")}),
+            ),
+            call(
+                "Write",
+                json!({"file_path": "/tmp/notes.md", "content": held_opening}),
+            ),
+        ] {
+            assert!(!carries_block_notice(&unmarked), "{unmarked:?}");
+        }
     }
 
     #[test]
@@ -2089,166 +2875,142 @@ mod tests {
         );
     }
 
-    /// Free Ask and Deny both retain an inert replacement at the item's
-    /// position, without changing a live function sibling sharing its ID.
+    /// S2 (§6, §7): a refused `apply_patch_call` becomes the declared shell
+    /// function or a message at its position; the receipt and the restore
+    /// arms find either placeholder by identity, and never touch a Deny.
     #[test]
-    fn responses_apply_patch_call_folded_ask_and_deny_preserve_inert_replacements() {
-        let original = json!({
-            "type": "apply_patch_call",
-            "id": "ap_1",
-            "call_id": "call_ap",
-            "status": "completed",
-            "operation": {
-                "type": "create_file",
-                "path": "/etc/mwmarker",
-                "diff": "+x"
-            }
-        });
-        let sibling = json!({
-            "type": "function_call",
-            "id": "fc_1",
-            "call_id": "call_ap",
-            "name": "bash",
-            "arguments": "{\"command\":\"pwd\"}"
-        });
+    fn responses_apply_patch_call_placeholders_take_receipts_and_restores() {
+        let original = json!({"type": "apply_patch_call", "id": "ap_1", "call_id": "call_ap",
+            "status": "completed", "operation": {"type": "create_file",
+            "path": "/etc/mwmarker", "diff": "+x"}});
+        // A live function call sharing the call ID sits beside the item.
+        let sibling = json!({"type": "function_call", "id": "fc_1", "call_id": "call_ap",
+            "name": "bash", "arguments": "{\"command\":\"pwd\"}"});
         let body = json!({"output": [original.clone(), sibling.clone()]});
-        let ask = item_disposition(&Parsed::Ok, &[FinalAction::Ask]);
-        assert_eq!(ask, ItemDisposition::FoldAsk);
-
-        for (disposition, notice) in [
-            (ask, crate::streaming::ASK_BLOCK_REASON),
-            (
-                ItemDisposition::Disarm("fixture deny".into()),
-                "[ModelWarden] blocked: fixture deny",
-            ),
-        ] {
-            for shell in [None, Some("bash")] {
-                let updated = apply_builtin_disposition(
-                    body.clone(),
-                    0,
-                    "call_ap",
-                    "apply_patch_call",
-                    &disposition,
-                    shell,
-                );
-                let output = updated["output"].as_array().unwrap();
-                assert_eq!(output.len(), 2);
-                assert_eq!(output[1], sibling, "the live sibling is untouched");
-                assert!(!updated.to_string().contains("/etc/mwmarker"));
-
-                let item = &output[0];
-                match shell {
-                    None => {
-                        assert_eq!(item["type"], "message");
-                        assert_eq!(item["id"], "msg_mw_blocked_0");
-                        assert_eq!(item["role"], "assistant");
-                        assert_eq!(item["status"], "completed");
-                        assert_eq!(item["content"][0]["text"], notice);
-                    }
-                    Some(shell) => {
-                        assert_eq!(item["type"], "function_call");
-                        assert_eq!(item["id"], original["id"]);
-                        assert_eq!(item["call_id"], "call_ap");
-                        assert_eq!(item["status"], original["status"]);
-                        assert_eq!(item["name"], shell);
-                        let arguments: Value =
-                            serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap();
-                        assert_eq!(
-                            arguments,
-                            json!({
-                                "command": format_disarmed_command(&format!(
-                                    "apply_patch_call: {notice}"
-                                ))
-                            })
-                        );
-                    }
-                }
-
-                assert_eq!(
-                    apply_builtin_disposition(
-                        body.clone(),
-                        0,
-                        "call_other",
-                        "apply_patch_call",
-                        &disposition,
-                        shell,
-                    ),
-                    body,
-                    "another identity must not change either item"
-                );
-            }
-        }
-    }
-
-    /// Free Ask and Deny keep a computer item answerable but inert, retain
-    /// provider safety checks, and leave a same-ID function sibling alone.
-    #[test]
-    fn responses_computer_call_folded_ask_and_deny_preserve_screenshot_and_notice() {
-        let original = json!({
-            "type": "computer_call",
-            "id": "cu_1",
-            "call_id": "call_cu",
-            "status": "completed",
-            "action": {"type": "type", "text": "echo mwmarker_ask"},
-            "pending_safety_checks": [{"id": "sc", "code": "x", "message": "m"}]
-        });
-        let sibling = json!({
-            "type": "function_call",
-            "id": "fc_1",
-            "call_id": "call_cu",
-            "name": "bash",
-            "arguments": "{\"command\":\"pwd\"}"
-        });
-        let body = json!({"output": [original.clone(), sibling.clone()]});
-        let ask = item_disposition(&Parsed::Ok, &[FinalAction::Ask]);
-        assert_eq!(ask, ItemDisposition::FoldAsk);
-
-        for (disposition, notice) in [
-            (ask, crate::streaming::ASK_BLOCK_REASON),
-            (
-                ItemDisposition::Disarm("fixture deny".into()),
-                "[ModelWarden] blocked: fixture deny",
-            ),
-        ] {
-            let updated = apply_builtin_disposition(
+        let receipt = "[ModelWarden] tool call blocked; queued for approval: mwmarker-token";
+        for shell in [None, Some("bash")] {
+            let placeholder = apply_builtin_disposition(
                 body.clone(),
                 0,
-                "call_cu",
-                "computer_call",
-                &disposition,
-                None,
+                "call_ap",
+                "apply_patch_call",
+                &ItemDisposition::AwaitApproval,
+                shell,
             );
-            let output = updated["output"].as_array().unwrap();
-            assert_eq!(output.len(), 3);
-            assert_eq!(output[0]["type"], "computer_call");
-            assert_eq!(output[0]["id"], original["id"]);
-            assert_eq!(output[0]["call_id"], "call_cu");
-            assert_eq!(output[0]["status"], original["status"]);
-            assert_eq!(output[0]["action"], json!({"type": "screenshot"}));
+            let item = &placeholder["output"][0];
+            match shell {
+                None => {
+                    assert_eq!(item["type"], "message", "{placeholder}");
+                    assert_eq!(item["id"], "msg_mw_blocked_0");
+                    let text = item["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains("requires user confirmation"), "{text}");
+                }
+                Some(shell) => {
+                    assert_eq!(item["type"], "function_call", "{placeholder}");
+                    assert_eq!(item["call_id"], "call_ap");
+                    assert_eq!(item["name"], shell);
+                }
+            }
+            assert!(!placeholder.to_string().contains("/etc/mwmarker"));
+            let queued = replace_builtin_receipt(placeholder.clone(), 0, "call_ap", receipt);
+            assert!(queued.to_string().contains("mwmarker-token"), "{queued}");
+            assert_eq!(queued["output"].as_array().unwrap().len(), 2);
             assert_eq!(
-                output[0]["pending_safety_checks"],
-                original["pending_safety_checks"]
+                queued["output"][1], sibling,
+                "the live sibling is untouched"
             );
-            assert_eq!(output[1], sibling);
-            assert_eq!(output[2]["id"], "msg_mw_blocked_0");
-            assert_eq!(output[2]["content"][0]["text"], notice);
-            assert!(!updated.to_string().contains("mwmarker_ask"));
-
             assert_eq!(
-                apply_builtin_disposition(
-                    body.clone(),
-                    0,
-                    "call_other",
-                    "computer_call",
-                    &disposition,
-                    None,
-                ),
-                body
+                restore_builtin_item(queued, 0, "call_ap", &original)["output"][0],
+                original
+            );
+            assert_eq!(
+                restore_builtin_item(placeholder.clone(), 0, "call_ap", &original)["output"][0],
+                original
+            );
+            // A Deny replacement is never restored nor rewritten.
+            let denied = apply_builtin_disposition(
+                body.clone(),
+                0,
+                "call_ap",
+                "apply_patch_call",
+                &ItemDisposition::Disarm("fixture deny".into()),
+                shell,
+            );
+            assert_eq!(
+                restore_builtin_item(denied.clone(), 0, "call_ap", &original),
+                denied
+            );
+            assert_eq!(
+                replace_builtin_receipt(denied.clone(), 0, "call_ap", receipt),
+                denied
+            );
+            // Another identity is refused.
+            let mut other = original.clone();
+            other["call_id"] = json!("call_other");
+            assert_eq!(
+                restore_builtin_item(placeholder.clone(), 0, "call_ap", &other),
+                placeholder
             );
         }
     }
 
-    /// §6: the Anthropic disarm takes the client-facing name from the
+    /// S3a (§6, §7): a refused `computer_call` keeps its type and ids with a
+    /// screenshot action plus a notice message; its Ask placeholder takes a
+    /// receipt in that notice, and a restore writes the original item and
+    /// drops the notice. A Deny disarm is never touched.
+    #[test]
+    fn responses_computer_call_placeholders_take_receipts_and_restores() {
+        let original = json!({"type": "computer_call", "id": "cu_1", "call_id": "call_cu",
+            "status": "completed", "action": {"type": "type", "text": "echo mwmarker_ask"},
+            "pending_safety_checks": [{"id": "sc", "code": "x", "message": "m"}]});
+        let body = json!({"output": [original.clone()]});
+        let placeholder = apply_builtin_disposition(
+            body.clone(),
+            0,
+            "call_cu",
+            "computer_call",
+            &ItemDisposition::AwaitApproval,
+            None,
+        );
+        let output = placeholder["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2, "{placeholder}");
+        assert_eq!(output[0]["type"], "computer_call");
+        assert_eq!(output[0]["call_id"], "call_cu");
+        assert_eq!(output[0]["action"], json!({"type": "screenshot"}));
+        assert_eq!(
+            output[0]["pending_safety_checks"],
+            original["pending_safety_checks"]
+        );
+        assert_eq!(output[1]["id"], "msg_mw_blocked_0");
+        assert!(!placeholder.to_string().contains("mwmarker_ask"));
+
+        let receipt = "[ModelWarden] tool call blocked; queued for approval: mwmarker-token";
+        let queued = replace_builtin_receipt(placeholder.clone(), 0, "call_cu", receipt);
+        assert_eq!(queued["output"][0], placeholder["output"][0]);
+        assert_eq!(queued["output"][1]["content"][0]["text"], receipt);
+        let restored = restore_builtin_item(queued, 0, "call_cu", &original);
+        assert_eq!(restored["output"], json!([original.clone()]));
+
+        let denied = apply_builtin_disposition(
+            body,
+            0,
+            "call_cu",
+            "computer_call",
+            &ItemDisposition::Disarm("fixture deny".into()),
+            None,
+        );
+        assert_eq!(denied["output"][0]["action"], json!({"type": "screenshot"}));
+        assert_eq!(
+            restore_builtin_item(denied.clone(), 0, "call_cu", &original),
+            denied
+        );
+        assert_eq!(
+            replace_builtin_receipt(denied.clone(), 0, "call_cu", receipt),
+            denied
+        );
+    }
+
+    /// §6 (S3b): the Anthropic disarm takes the client-facing name from the
     /// wire block, never from the evaluated call, so a view name cannot leak.
     #[test]
     fn anthropic_disarm_uses_the_wire_block_name() {
@@ -2290,7 +3052,7 @@ mod tests {
         assert!(!with_shell.to_string().contains("read_file"));
     }
 
-    /// §6: a refused provider computer call becomes its inert action:
+    /// §6 (S3b): a refused provider computer call becomes its inert action:
     /// Anthropic a `screenshot` under the wire name plus a notice (or the
     /// declared shell's disarm), Gemini `wait_5_seconds` with empty arguments
     /// (id kept, `safety_decision` dropped) plus a notice.
@@ -2363,98 +3125,76 @@ mod tests {
     }
 
     #[test]
-    fn responses_built_in_folded_ask_preserves_denied_sibling_and_identity_boundaries() {
-        let original = json!({
-            "type": "shell_call",
-            "id": "sh_1",
-            "call_id": "call_ask",
-            "status": "completed",
-            "action": {"commands": ["echo harmless", "echo mwmarker_ask"]}
-        });
-        let denied = json!({
-            "type": "local_shell_call",
-            "id": "lsh_1",
-            "call_id": "call_deny",
-            "status": "completed",
-            "action": {"type": "exec", "command": ["echo", "mwmarker_bi"]}
-        });
+    fn responses_built_in_receipt_and_restore_act_only_on_the_ask_placeholder() {
+        let original = json!({"type": "shell_call", "id": "sh_1", "call_id": "call_ask",
+            "status": "completed", "action": {"commands": ["echo harmless", "echo mwmarker_ask"]}});
+        let denied = json!({"type": "local_shell_call", "id": "lsh_1", "call_id": "call_deny",
+            "status": "completed", "action": {"type": "exec", "command": ["echo", "mwmarker_bi"]}});
+        let body = json!({"output": [original.clone(), denied.clone()]});
         let body = apply_builtin_disposition(
-            json!({"output": [original.clone(), denied.clone()]}),
+            body,
             1,
             "call_deny",
             "local_shell_call",
             &ItemDisposition::Disarm("fixture deny".into()),
             None,
         );
-        let ask = item_disposition(&Parsed::Ok, &[FinalAction::Ask]);
-        assert_eq!(ask, ItemDisposition::FoldAsk);
-        let folded =
-            apply_builtin_disposition(body.clone(), 0, "call_ask", "shell_call", &ask, None);
+        let placeholder = apply_builtin_disposition(
+            body.clone(),
+            0,
+            "call_ask",
+            "shell_call",
+            &ItemDisposition::AwaitApproval,
+            None,
+        );
 
-        let output = folded["output"].as_array().unwrap();
-        assert_eq!(output.len(), 2);
-        assert_eq!(output[0]["type"], "shell_call");
-        assert_eq!(output[0]["id"], original["id"]);
-        assert_eq!(output[0]["call_id"], "call_ask");
-        assert_eq!(output[0]["status"], original["status"]);
+        // Queue: the receipt replaces the placeholder text, same type.
+        let receipt = "[ModelWarden] tool call blocked; queued for approval: mwmarker-token";
+        let queued = replace_builtin_receipt(placeholder.clone(), 0, "call_ask", receipt);
+        assert_eq!(queued["output"][0]["type"], "shell_call");
+        assert_eq!(queued["output"][0]["call_id"], "call_ask");
+        let command = queued["output"][0]["action"]["commands"][0]
+            .as_str()
+            .unwrap();
+        assert!(command.contains("mwmarker-token"), "{command}");
+        assert!(!queued.to_string().contains("echo mwmarker_ask"));
+        // Retry: the original item, never a view.
+        let restored = restore_builtin_item(placeholder.clone(), 0, "call_ask", &original);
+        assert_eq!(restored["output"][0], original);
+        // A receipt is still a placeholder (an identical retry may restore it).
         assert_eq!(
-            output[0]["action"]["commands"],
-            json!([format_disarmed_command(crate::streaming::ASK_BLOCK_REASON)])
+            restore_builtin_item(queued, 0, "call_ask", &original)["output"][0],
+            original
         );
-        assert_eq!(output[1], body["output"][1]);
-        assert_eq!(
-            output[1]["action"],
-            json!({
-                "type": "exec",
-                "command": ["sh", "-c", format_disarmed_command("fixture deny")],
-                "env": {},
-                "timeout_ms": 10000
-            })
-        );
-        assert!(!folded.to_string().contains("echo mwmarker_ask"));
-        assert!(!folded.to_string().contains("mwmarker_bi"));
 
-        // A delivery disposition does not reconstruct an original item.
-        assert_eq!(
-            apply_builtin_disposition(
-                folded.clone(),
-                0,
-                "call_ask",
-                "shell_call",
-                &ItemDisposition::Deliver,
-                None,
-            ),
-            folded
-        );
-        for target in [body.clone(), folded.clone()] {
+        // A Deny disarm, a live item or another identity is never touched.
+        let denied_disarm = placeholder["output"][1].clone();
+        for (index, call_id, item) in [(1, "call_deny", &denied), (0, "call_other", &original)] {
             assert_eq!(
-                apply_builtin_disposition(
-                    target.clone(),
-                    0,
-                    "call_other",
-                    "shell_call",
-                    &ask,
-                    None,
-                ),
-                target
+                restore_builtin_item(placeholder.clone(), index, call_id, item),
+                placeholder
+            );
+            assert_eq!(
+                replace_builtin_receipt(placeholder.clone(), index, call_id, receipt),
+                placeholder
             );
         }
-
+        assert_eq!(placeholder["output"][1], denied_disarm);
         let live = json!({"output": [original.clone()]});
         assert_eq!(
-            apply_builtin_disposition(
-                live.clone(),
-                0,
-                "call_ask",
-                "shell_call",
-                &ItemDisposition::Deliver,
-                None,
-            ),
+            restore_builtin_item(live.clone(), 0, "call_ask", &denied),
             live
         );
-
-        // Ordinary function-call enforcement must never write a view into
-        // either a live or an already-disarmed built-in item.
+        assert_eq!(
+            replace_builtin_receipt(live.clone(), 0, "call_ask", receipt),
+            live
+        );
+        // A mismatched original (another type) is refused.
+        assert_eq!(
+            restore_builtin_item(placeholder.clone(), 0, "call_ask", &denied),
+            placeholder
+        );
+        // The function-call arms never write a view into a built-in item.
         let view = ToolCall {
             provider: "openai_responses".into(),
             call_id: "call_ask".into(),
@@ -2462,27 +3202,19 @@ mod tests {
             arguments: json!({"cmd": "echo mwmarker_ask"}),
             index: Some(0),
         };
-        for target in [live, folded] {
-            assert_eq!(
-                disarm_blocked_tool_call(
-                    target.clone(),
-                    ProviderFormat::OpenAIResponses,
-                    &view,
-                    "view deny",
-                    None,
-                ),
-                target
-            );
-            assert_eq!(
-                remove_blocked_tool_call(
-                    target.clone(),
-                    ProviderFormat::OpenAIResponses,
-                    &view,
-                    "view deny",
-                ),
-                target
-            );
-        }
+        assert_eq!(
+            restore_removed_tool_call(placeholder.clone(), ProviderFormat::OpenAIResponses, &view),
+            placeholder
+        );
+        assert_eq!(
+            replace_removed_call_explanation(
+                placeholder.clone(),
+                ProviderFormat::OpenAIResponses,
+                &view,
+                receipt
+            ),
+            placeholder
+        );
     }
 
     #[test]
@@ -2535,27 +3267,25 @@ mod tests {
             "[ModelWarden] removed a local_shell_call item that could not be safety-checked"
         );
 
-        // A Free Ask is folded by the actual item outcome classifier.
-        let disposition = item_disposition(&Parsed::Ok, &[FinalAction::Ask]);
-        assert_eq!(disposition, ItemDisposition::FoldAsk);
-        let folded = apply_builtin_disposition(
-            body.clone(),
-            1,
-            "call_same",
-            "local_shell_call",
-            &disposition,
-            None,
-        );
-        assert_eq!(
-            folded["output"][1]["action"]["command"],
-            json!([
-                "sh",
-                "-c",
-                format_disarmed_command(crate::streaming::ASK_BLOCK_REASON)
-            ])
-        );
-        assert_eq!(folded["output"][0], body["output"][0]);
-        assert_eq!(folded["output"][2], body["output"][2]);
+        // S1b: a folded Ask and an item awaiting approval both carry the
+        // Ask reason, as a function call's Ask does (plan §7).
+        for disposition in [ItemDisposition::FoldAsk, ItemDisposition::AwaitApproval] {
+            let folded = apply_builtin_disposition(
+                body.clone(),
+                1,
+                "call_same",
+                "local_shell_call",
+                &disposition,
+                None,
+            );
+            let script = folded["output"][1]["action"]["command"][2]
+                .as_str()
+                .unwrap();
+            assert!(
+                script.contains(crate::streaming::ASK_BLOCK_REASON),
+                "{script}"
+            );
+        }
         assert_eq!(
             apply_builtin_disposition(
                 body.clone(),
@@ -3815,7 +4545,7 @@ mod tests {
                 arguments: json!({}),
                 index: Some(1),
             },
-            "[ModelWarden] tool call blocked; queued for approval: http://127.0.0.1:3758/admin/approvals/tok (expires in 240s)",
+            "[ModelWarden] tool call blocked; queued for approval: mw-proxy approve tok (or mw-proxy deny tok; expires in 240s)",
         );
 
         let content = updated.get("content").and_then(Value::as_array).unwrap();
@@ -3875,5 +4605,99 @@ mod tests {
                 "{separator}: {command}"
             );
         }
+    }
+
+    /// U10 (`held_call: end_turn`) on a buffered body: the held call's Ask
+    /// stub is removed and the notice is text; the turn ends only when no
+    /// other call is left; a Protected item (here a hard Deny's stub) is never
+    /// removed for it.
+    #[test]
+    fn end_turn_removes_only_the_held_ask_stub_and_ends_the_turn_when_no_call_is_left() {
+        let ask_reason = "Confirmation required before executing this tool call";
+        let notice = "[ModelWarden] Held for your approval: bash. (call ask-1, held by ModelWarden, not model output)";
+        let ask = ToolCall {
+            arguments: json!({"command": "git push origin main"}),
+            ..blocked(ProviderFormat::Anthropic, "ask-1", "bash", 0)
+        };
+        let deny = ToolCall {
+            arguments: json!({"command": "danger"}),
+            ..blocked(ProviderFormat::Anthropic, "deny-1", "bash", 1)
+        };
+        let body = json!({
+            "content": [
+                {"type": "tool_use", "id": "ask-1", "name": "bash", "input": {"command": "git push origin main"}},
+                {"type": "tool_use", "id": "deny-1", "name": "bash", "input": {"command": "danger"}}
+            ],
+            "stop_reason": "tool_use"
+        });
+        let body =
+            disarm_blocked_tool_call(body, ProviderFormat::Anthropic, &ask, ask_reason, None);
+        let body = disarm_blocked_tool_call(
+            body,
+            ProviderFormat::Anthropic,
+            &deny,
+            "Blocked by hard policy",
+            None,
+        );
+
+        let protected =
+            end_turn_on_held_call(body.clone(), ProviderFormat::Anthropic, &deny, notice);
+        assert_eq!(
+            protected, body,
+            "a hard Deny's stub is never removed for a held notice"
+        );
+
+        let ended = end_turn_on_held_call(body, ProviderFormat::Anthropic, &ask, notice);
+        let content = ended["content"].as_array().unwrap();
+        assert!(
+            content.iter().all(|block| block["id"] != json!("ask-1")),
+            "{ended}"
+        );
+        assert!(
+            content.iter().any(|block| block["id"] == json!("deny-1")),
+            "{ended}"
+        );
+        assert!(
+            content.iter().any(|block| block["type"] == json!("text")
+                && block["text"].as_str().unwrap_or_default().contains(notice)),
+            "{ended}"
+        );
+        assert_eq!(
+            ended["stop_reason"],
+            json!("tool_use"),
+            "another call is left: no end"
+        );
+
+        let alone = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "ask-1", "type": "function",
+                     "function": {"name": "bash", "arguments": "{\"command\":\"git push origin main\"}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let ask_openai = ToolCall {
+            arguments: json!({"command": "git push origin main"}),
+            ..blocked(ProviderFormat::OpenAI, "ask-1", "bash", 0)
+        };
+        let alone =
+            disarm_blocked_tool_call(alone, ProviderFormat::OpenAI, &ask_openai, ask_reason, None);
+        let ended = end_turn_on_held_call(alone, ProviderFormat::OpenAI, &ask_openai, notice);
+        assert!(
+            ended.pointer("/choices/0/message/tool_calls").is_none(),
+            "{ended}"
+        );
+        assert_eq!(
+            ended.pointer("/choices/0/finish_reason"),
+            Some(&json!("stop"))
+        );
+        assert!(
+            ended
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(notice)),
+            "{ended}"
+        );
     }
 }

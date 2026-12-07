@@ -1,4 +1,6 @@
-//! The assistant tool calls a request already carries in its history.
+//! The assistant tool calls a request already carries in its history
+//! (header-less conversation scope, Reviewer 2026-10-31; contract: review #4308,
+//! Coordinator #4304/#4318).
 //!
 //! A client that sends no `x-modelwarden-session` gets chain and loop
 //! detection scoped to its own conversation: the calls the model made earlier
@@ -16,10 +18,11 @@
 //! parsed by the same provider handler that parses live responses, so a seed
 //! has exactly the name and arguments a live call would have.
 //!
-//! Each call carries the hash of its result when exactly one visible result is
-//! paired with it by id. The circuit breaker uses it: a header-less history has
-//! no times, so a seeded run counts only identical calls whose results are
-//! identical too (a no-progress loop). A result is never a source of calls.
+//! Each call carries the hash of its result when exactly one visible result
+//! is paired with it by id (review #5211, Coordinator #5226). The circuit
+//! breaker uses it: a header-less history has no times, so a seeded run
+//! counts only identical calls whose results are identical too (a
+//! no-progress loop). A result is never a source of calls.
 //!
 //! Bounded: newest first, at most `limit` calls and [`MAX_SCANNED_ITEMS`]
 //! history items per list. A part or result is measured on the borrowed
@@ -30,18 +33,19 @@
 //! - parsed parts and paired results share [`MAX_SEED_BYTES`];
 //! - measuring stops after [`MAX_MEASURED_BYTES`] in all.
 //!
-//! A part that is not parsed still counts: each of its calls becomes a
-//! placeholder with its name, empty arguments and no result, in its place, and
-//! the walk goes on to older parts. Whether a call is parsed depends only on
-//! its own size, so writes between a download and its execution can never push
-//! the download out of the parsed history. To exhaust the shared budget with
-//! parts that each fit, more than `MAX_SEED_BYTES / PART_CAP` (8) calls must
-//! sit in between, which is past the default chain gap tolerance (3). The cap
-//! is large enough that the real parser (JSON escapes, shell quoting) reads
-//! ordinary and padded calls; a placeholder never has the category its
-//! arguments would give it, so a shell tool's placeholder is an uninspected
-//! step that may have been a download (fail closed, never a factual network
-//! request; see [`PriorCall::placeholder`]).
+//! A part that is not parsed still counts (review #5613, review #5630/#5722):
+//! each of its calls becomes a placeholder with its name, empty arguments and
+//! no result, in its place, and the walk goes on to older parts. Whether a
+//! call is parsed depends only on its own size, so writes between a download
+//! and its execution can never push the download out of the parsed history.
+//! To exhaust the shared budget with parts that each fit, more than
+//! `MAX_SEED_BYTES / PART_CAP` (8) calls must sit in between, which is past
+//! the default chain gap tolerance (3). The cap is large enough that the
+//! real parser (JSON escapes, shell quoting) reads ordinary and padded calls;
+//! a placeholder never has the category its arguments would give it, so a
+//! shell tool's placeholder is an uninspected step that may have been a
+//! download (fail closed, never a factual network request; see
+//! [`PriorCall::placeholder`]).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -83,11 +87,14 @@ pub(crate) struct PriorCall {
     /// calls hashes the same.
     pub(crate) result: Option<u64>,
     /// The call's part was not parsed (over [`PART_CAP`], past the shared
-    /// budget or past the measuring allowance): only its name and id are real.
-    /// Seeding marks a shell tool's placeholder as uninspected, a possible
-    /// network step, so padding a download past the cap, or pushing it out of
-    /// the budget, can never hide it from `network_to_shell`.
+    /// budget or past the measuring allowance): only its name and id are
+    /// real. Seeding classifies unreadable/argument-dependent placeholders as
+    /// `Uninspected` (unless extracted short target hints already prove a
+    /// stronger security category such as `CredentialAccess`/`Persistence`).
     pub(crate) placeholder: bool,
+    /// Bounded target hints (`path`, `file_path`, `url`, ...) extracted
+    /// in O(keys) before oversized payload truncation (`BUG-019-14`).
+    pub(crate) placeholder_hints: Option<String>,
 }
 
 /// Whether `name` is a shell tool, the tools whose category the chain
@@ -121,8 +128,8 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
     let results = visible_results(request);
     let mut budget = MAX_SEED_BYTES;
     let mut measure = MAX_MEASURED_BYTES;
-    // Each call, newest first, and whether it is a placeholder.
-    let mut newest_first: Vec<(ToolCall, bool)> = Vec::new();
+    // Each call, newest first, placeholder flag, and bounded target hints.
+    let mut newest_first: Vec<(ToolCall, bool, Option<String>)> = Vec::new();
     for part in assistant_parts_newest_first(request) {
         // Measured on the borrowed values: nothing is cloned or parsed for
         // a part past its cap. The cap depends on the part alone until the
@@ -131,6 +138,11 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
         let size = part.bounded_size(cap);
         measure = measure.saturating_sub(size.unwrap_or(cap));
         let placeholder = size.is_none();
+        let placeholder_hints = if placeholder {
+            part.extract_placeholder_hints()
+        } else {
+            None
+        };
         let (format, owned) = match size {
             Some(size) => {
                 budget -= size;
@@ -146,7 +158,7 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
         calls.reverse();
         for mut call in calls {
             call.index = None;
-            newest_first.push((call, placeholder));
+            newest_first.push((call, placeholder, placeholder_hints.clone()));
             if newest_first.len() >= limit {
                 break;
             }
@@ -158,14 +170,14 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
     // A placeholder's id still counts, so an id shared with it stays
     // ambiguous and pairs nothing.
     let mut id_counts: HashMap<&str, usize> = HashMap::new();
-    for (call, _) in &newest_first {
+    for (call, _, _) in &newest_first {
         *id_counts.entry(call.call_id.as_str()).or_default() += 1;
     }
     // Newest first, so the budget left after the calls goes to the newest
     // results; a result that does not fit is unpaired, never truncated. A
     // placeholder never pairs: its call was never read.
     let mut paired: Vec<Option<u64>> = Vec::with_capacity(newest_first.len());
-    for (call, placeholder) in &newest_first {
+    for (call, placeholder, _) in &newest_first {
         let result = match results.get(call.call_id.as_str()) {
             Some(Some(values))
                 if !placeholder && id_counts.get(call.call_id.as_str()) == Some(&1) =>
@@ -179,11 +191,14 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
     let mut prior: Vec<PriorCall> = newest_first
         .into_iter()
         .zip(paired)
-        .map(|((call, placeholder), result)| PriorCall {
-            call,
-            result,
-            placeholder,
-        })
+        .map(
+            |((call, placeholder, placeholder_hints), result)| PriorCall {
+                call,
+                result,
+                placeholder,
+                placeholder_hints,
+            },
+        )
         .collect();
     prior.reverse();
     prior
@@ -236,10 +251,9 @@ fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
         }
     }
     for item in newest("input") {
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("function_call_output" | "custom_tool_call_output")
-        ) {
+        if let Some(kind) = item.get("type").and_then(Value::as_str)
+            && crate::judge_context::RESPONSES_OUTPUT_ITEMS.contains(&kind)
+        {
             add_result(
                 &mut results,
                 item.get("call_id").and_then(Value::as_str),
@@ -360,14 +374,37 @@ impl Part<'_> {
             ),
             Part::Items(ProviderFormat::OpenAIResponses, items) => {
                 let item = items.first().copied().unwrap_or(&Value::Null);
-                let name = placeholder_name(item.get("name"));
-                let mut skeleton =
-                    if item.get("type").and_then(Value::as_str) == Some("custom_tool_call") {
-                        json!({"type": "custom_tool_call", "name": name, "input": ""})
-                    } else {
-                        json!({"type": "function_call", "name": name, "arguments": "{}"})
-                    };
-                if let Some(id) = short_field(item.get("call_id")) {
+                let item_type = item.get("type").and_then(Value::as_str);
+                let call_id =
+                    short_field(item.get("call_id")).or_else(|| short_field(item.get("id")));
+                let mut skeleton = match item_type {
+                    Some("custom_tool_call") => json!({
+                        "type": "custom_tool_call",
+                        "name": placeholder_name(item.get("name")),
+                        "input": ""
+                    }),
+                    Some("local_shell_call" | "shell_call") => json!({
+                        "type": "function_call",
+                        "name": crate::builtin_items::SHELL_VIEW_NAME,
+                        "arguments": "{}"
+                    }),
+                    Some("apply_patch_call") => json!({
+                        "type": "function_call",
+                        "name": crate::builtin_items::CODEX_PATCH_TOOL,
+                        "arguments": "{}"
+                    }),
+                    Some("computer_call") => json!({
+                        "type": "function_call",
+                        "name": "computer_call",
+                        "arguments": "{}"
+                    }),
+                    _ => json!({
+                        "type": "function_call",
+                        "name": placeholder_name(item.get("name")),
+                        "arguments": "{}"
+                    }),
+                };
+                if let Some(id) = call_id {
                     skeleton["call_id"] = json!(id);
                 }
                 (ProviderFormat::OpenAIResponses, skeleton)
@@ -402,6 +439,102 @@ impl Part<'_> {
                 (format.clone(), Value::Array(blocks))
             }
         }
+    }
+
+    /// Extract short target fields (`path`, `file_path`, `url`, ...) from an
+    /// oversized call before its arguments become empty placeholder `{}` (`BUG-019-14`).
+    fn extract_placeholder_hints(&self) -> Option<String> {
+        const HINT_KEYS: &[&str] = &[
+            "path",
+            "file_path",
+            "filename",
+            "file",
+            "target",
+            "dest",
+            "url",
+            "uri",
+            "endpoint",
+            "host",
+            "command",
+            "cmd",
+        ];
+        const STRING_PREFIX_SCAN: usize = 4096;
+        let mut hints = Vec::new();
+        let mut collect_from_value = |val: &Value| match val {
+            Value::Object(map) => {
+                for key in HINT_KEYS {
+                    if let Some(s) = short_field(map.get(*key))
+                        && !s.trim().is_empty()
+                    {
+                        hints.push(s.to_string());
+                    }
+                }
+                if let Some(op) = map.get("operation").and_then(Value::as_object)
+                    && let Some(s) = short_field(op.get("path"))
+                {
+                    hints.push(s.to_string());
+                }
+            }
+            Value::String(raw) => {
+                let mut end = raw.len().min(STRING_PREFIX_SCAN);
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw[..end]) {
+                    for key in HINT_KEYS {
+                        if let Some(s) = short_field(map.get(*key)) {
+                            hints.push(s.to_string());
+                        }
+                    }
+                } else {
+                    let mut scan_window = |window: &str| {
+                        for key in HINT_KEYS {
+                            let needle = format!("\"{key}\":\"");
+                            if let Some(pos) = window.find(&needle) {
+                                let rest = &window[pos + needle.len()..];
+                                if let Some(close) = rest.find('"')
+                                    && close <= MAX_PLACEHOLDER_FIELD
+                                    && !rest[..close].trim().is_empty()
+                                {
+                                    let val = rest[..close].to_string();
+                                    if !hints.contains(&val) {
+                                        hints.push(val);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    scan_window(&raw[..end]);
+                    if raw.len() > STRING_PREFIX_SCAN {
+                        let mut tail_start = raw.len().saturating_sub(STRING_PREFIX_SCAN);
+                        while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
+                            tail_start += 1;
+                        }
+                        scan_window(&raw[tail_start..]);
+                    }
+                }
+            }
+            _ => {}
+        };
+        for value in self.values() {
+            if let Some(func) = value.get("function") {
+                if let Some(args) = func.get("arguments") {
+                    collect_from_value(args);
+                }
+            } else if let Some(call) = value.get("functionCall") {
+                if let Some(args) = call.get("args") {
+                    collect_from_value(args);
+                }
+            } else {
+                for field in ["arguments", "input", "operation", "action"] {
+                    if let Some(v) = value.get(field) {
+                        collect_from_value(v);
+                    }
+                }
+                collect_from_value(value);
+            }
+        }
+        (!hints.is_empty()).then(|| hints.join(" "))
     }
 
     /// The part copied out, in the shape its handler parses.
@@ -455,10 +588,9 @@ fn assistant_parts_newest_first(request: &Value) -> impl Iterator<Item = Part<'_
         .filter_map(message_part);
     let from_input = newest("input")
         .filter(|item| {
-            matches!(
-                item.get("type").and_then(Value::as_str),
-                Some("function_call" | "custom_tool_call")
-            )
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| crate::judge_context::RESPONSES_CALL_ITEMS.contains(&kind))
         })
         .map(|item| Part::Items(ProviderFormat::OpenAIResponses, vec![item]));
     let from_contents = newest("contents")
@@ -690,9 +822,9 @@ mod tests {
         );
     }
 
-    /// An oversized part becomes a placeholder in its place, with its name and
-    /// empty arguments, and older calls still seed in full. It never stops the
-    /// walk.
+    /// review #5613: an oversized part becomes a placeholder in its place,
+    /// with its name and empty arguments, and older calls still seed in
+    /// full. It never stops the walk.
     #[test]
     fn an_oversized_part_holds_its_place_and_older_calls_still_seed() {
         let huge = "x".repeat(MAX_SEED_BYTES);
@@ -715,10 +847,10 @@ mod tests {
         assert_eq!(bounded_size(&json!("abc"), 5), Some(5));
     }
 
-    /// Whether a call is parsed depends on its own size only. Two ~480 KiB
-    /// writes that each fit the shared budget leave less of it than the ~96 KiB
-    /// download needs; it is still parsed in full, because it fits the part cap
-    /// and the writes never spend the budget.
+    /// review #5630: whether a call is parsed depends on its own size only.
+    /// Two ~480 KiB writes that each fit the shared budget leave less of it
+    /// than the ~96 KiB download needs; it is still parsed in full, because
+    /// it fits the part cap and the writes never spend the budget.
     #[test]
     fn parts_that_fit_the_budget_cannot_push_an_older_call_out() {
         let download = format!(
@@ -749,9 +881,9 @@ mod tests {
         assert_eq!(calls[2].arguments, json!({}));
     }
 
-    /// A padded download under the part cap is read by the real parser, so JSON
-    /// escapes the model wrote into its arguments text and shell quoting are
-    /// resolved, which no byte scan would do.
+    /// review #5722: a padded download under the part cap is read by the real
+    /// parser, so JSON escapes the model wrote into its arguments text and
+    /// shell quoting are resolved, which no byte scan would do.
     #[test]
     fn escaped_and_quoted_padded_downloads_are_read_by_the_real_parser() {
         let pad = "p".repeat(40 * 1024);
@@ -803,10 +935,10 @@ mod tests {
         }
     }
 
-    /// `is_shell_tool` and the chain classifier's dialect gate must agree on
-    /// every name. A shell tool whose chain view the classifier never reads (or
-    /// the reverse) is exactly where an uninspected call could be seeded as a
-    /// plain category instead of `Uninspected`.
+    /// review #5917 (N1): `is_shell_tool` and the chain classifier's dialect
+    /// gate must agree on every name. A shell tool whose chain view the
+    /// classifier never reads (or the reverse) is exactly where an uninspected
+    /// call could be seeded as a plain category instead of `Uninspected`.
     #[test]
     fn is_shell_tool_agrees_with_the_chain_dialect_gate() {
         let mut names: Vec<String> = Vec::new();
@@ -915,10 +1047,10 @@ mod tests {
         assert_eq!(results[1], None, "the placeholder never pairs");
     }
 
-    /// The bound caps the work, not only the result. The budget is spent newest
-    /// first across parts, a part is measured before it is copied, and only the
-    /// newest `MAX_SCANNED_ITEMS` items are looked at, whatever lies behind
-    /// them.
+    /// Coordinator #5210: the bound caps the work, not only the result. The
+    /// budget is spent newest first across parts, a part is measured before
+    /// it is copied, and only the newest `MAX_SCANNED_ITEMS` items are looked
+    /// at, whatever lies behind them.
     #[test]
     fn the_byte_budget_spans_parts_and_the_scan_window_is_bounded() {
         // Nine parts that each fit the part cap: newest first, eight are
@@ -949,9 +1081,9 @@ mod tests {
         assert_eq!(seeded(&json!({"messages": messages}), 16).len(), 1);
     }
 
-    /// A result pairs with its call by id in every format; the hash covers the
-    /// output (and error flag), never the id, so the same output for two calls
-    /// hashes the same.
+    /// review #5211 / Coordinator #5226: a result pairs with its call by id
+    /// in every format; the hash covers the output (and error flag), never
+    /// the id, so the same output for two calls hashes the same.
     #[test]
     fn results_pair_by_id_in_every_format_and_ids_do_not_change_the_hash() {
         let chat = json!({"messages": [
@@ -1027,9 +1159,9 @@ mod tests {
         assert_eq!(results(&quoted), [None]);
     }
 
-    /// The bound comes before parsing. An oversized old message (malformed
-    /// arguments inside) is never handed to the parser; only its placeholder
-    /// is, and older parts still are.
+    /// review #5211 point 3: the bound comes before parsing. An oversized old
+    /// message (malformed arguments inside) is never handed to the parser;
+    /// only its placeholder is (review #5613), and older parts still are.
     #[test]
     fn an_oversized_old_message_is_never_parsed() {
         let huge = "{not json".repeat(MAX_SEED_BYTES / 4);

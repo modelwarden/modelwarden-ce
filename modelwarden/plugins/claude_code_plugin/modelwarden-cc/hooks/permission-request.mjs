@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+// ModelWarden Claude Code plugin: PermissionRequest hook.
+//
+//
+// When ModelWarden's PreToolUse verdict is `ask`, Claude Code shows its
+// confirmation dialog and runs this hook alongside it. For ModelWarden's own
+// asks, the hook lists the same call in the ModelWarden approvals CLI
+// (`mw-proxy approvals`, via POST /v1/hooks/permission-hold) and waits: the
+// first answer wins.
+// - A terminal answer closes the dialog itself ("No" ends this hook).
+// - An operator approval via `mw-proxy approve <token>` answers the dialog with
+//   `allow` for this one call; `mw-proxy deny <token>` or hold expiry answers `deny`.
+// - Nobody answers: denied at the deadline, so an agent never waits forever.
+//
+// Invariants (tests: plugins/claude_code_plugin/tests/):
+// 1. stdout is empty or exactly one JSON object; diagnostics go to stderr.
+// 2. A dialog that is not ModelWarden's (no ask marker for this call) gets no
+//    output at all, at once, whatever the proxy's state: Claude Code's own
+//    permission prompts are untouched.
+// 3. `allow` only when the proxy answers `allow` (an operator approved this
+//    exact call via `mw-proxy approve <token>`). Never `updatedInput` or
+//    `updatedPermissions`.
+// 4. For ModelWarden's ask, every failure (unreachable proxy, HTTP error,
+//    unreadable answer, crash) denies at the latest at the local deadline;
+//    a crash exits 3, which the launcher turns into a deny.
+// 5. Timers nest: the hold's TTL (proxy) <= remaining - 5 s < the HTTP wait
+//    (remaining + 10 s) < the hard timer (deadline + 15 s, at most 555 s),
+//    all below the 600 s hook timeout in hooks.json.
+// 6. Only identifiers and the tool input go to the proxy; never the transcript.
+
+import { readFileSync } from "node:fs";
+import {
+  HOLD_DEADLINE_MARGIN_SECS,
+  HOLD_HARD_TIMER_GRACE_MS,
+  HOLD_HTTP_GRACE_MS,
+  MAX_HOLD_SECS,
+  MIN_HOLD_SECS,
+  boundedReason,
+  claimAskMarker,
+  correlationHeaders,
+  holdDuration,
+  holdSeconds,
+  isCodexHook,
+  log,
+  markerRoot,
+  obtainClientKey,
+  prepareRequest,
+  reportOffline,
+  request,
+  resolveSettings,
+  sanitizeLabel,
+  trustedForAllow,
+  writeJson,
+} from "./common.mjs";
+
+const started = Date.now();
+let marked = false;
+let answered = false;
+
+function respond(behavior, message) {
+  if (answered) return;
+  answered = true;
+  const output = {
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision: behavior === "allow" ? { behavior: "allow" } : { behavior: "deny", message: boundedReason(message), interrupt: false },
+    },
+  };
+  writeJson(output);
+}
+
+const EXPIRED = (seconds) =>
+  `Not answered within ${holdDuration(seconds)}; denied. This call cannot be approved later; do not retry unless the user asks.`;
+const QUEUED =
+  "Queued in the ModelWarden approvals CLI (mw-proxy approvals); if it was approved there while you waited, retry the identical call.";
+const NOT_HELD = "ModelWarden could not hold this confirmation; denied.";
+
+// A crash of a marked call denies (exit 3 -> the launcher prints a deny).
+function crashed(error) {
+  log(`permission hook failed: ${error?.message ?? error}`);
+  process.exit(marked && !answered ? 3 : 0);
+}
+process.on("uncaughtException", crashed);
+process.on("unhandledRejection", crashed);
+
+/** Wait until `deadlineMs` (epoch), then deny with `message`. */
+function denyAt(deadlineMs, message) {
+  const delay = Math.max(0, deadlineMs - Date.now());
+  setTimeout(() => {
+    respond("deny", message);
+    process.exit(0);
+  }, delay);
+}
+
+async function main() {
+  if (isCodexHook(process.env)) return;
+  const input = JSON.parse(readFileSync(0, "utf8"));
+  if (
+    !input ||
+    typeof input !== "object" ||
+    typeof input.session_id !== "string" ||
+    input.session_id === "" ||
+    typeof input.tool_name !== "string" ||
+    input.tool_name === ""
+  ) {
+    return;
+  }
+  // Offline mode: ModelWarden asked nothing, so Claude Code's own dialog stands.
+  // Silent: never emit systemMessage JSON onto PermissionRequest stdout.
+  if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) return;
+  const agentId = sanitizeLabel(input.agent_id, 128);
+  const claim = claimAskMarker(markerRoot(process.env), {
+    sessionId: input.session_id,
+    agentId,
+    toolName: input.tool_name,
+    toolInput: input.tool_input ?? null,
+  });
+  if (claim === undefined) return; // Claude Code's own dialog: silent.
+  marked = true;
+
+  // The hold time the dialog named (from the ask's marker) keeps its promise:
+  // the proxy holds exactly that long (it stops the margin before the
+  // deadline sent), and the local deadline denies just after it even when the
+  // proxy never answers. A shorter MODELWARDEN_HOLD_SECS still wins.
+  const configured = process.env.MODELWARDEN_HOLD_SECS ? holdSeconds(process.env) : undefined;
+  let holdSecs = Number.isInteger(claim.holdTtlSecs)
+    ? Math.min(
+        Math.min(Math.max(claim.holdTtlSecs, MIN_HOLD_SECS), MAX_HOLD_SECS) + HOLD_DEADLINE_MARGIN_SECS,
+        configured ?? Number.MAX_SAFE_INTEGER,
+      )
+    : holdSeconds(process.env);
+  let deadline = started + holdSecs * 1000;
+  // Never later than the hook's own budget, whatever happens below.
+  setTimeout(() => {
+    respond("deny", NOT_HELD);
+    process.exit(0);
+  }, holdSecs * 1000 + HOLD_HARD_TIMER_GRACE_MS).unref();
+
+  if (claim.kind === "unmatched") {
+    // ModelWarden's ask, but its input changed on the way: never approvable.
+    denyAt(deadline, NOT_HELD);
+    return;
+  }
+
+  const settings = resolveSettings(process.env);
+  if (!trustedForAllow(settings.baseUrl)) {
+    // Plain HTTP to another machine could be rewritten into an `allow`: no
+    // hold, the terminal dialog alone decides.
+    log("ModelWarden is reached over plain HTTP on another host; no Approvals hold for this confirmation");
+    denyAt(deadline, NOT_HELD);
+    return;
+  }
+  let answer;
+  try {
+    const target = prepareRequest(settings, "/v1/hooks/permission-hold");
+    const apiKey = await obtainClientKey(settings, { refresh: false, target });
+    if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) { answered = true; return; }
+    const remaining = Math.max(0, deadline - Date.now());
+    const response = await request("POST", target, {
+      body: {
+        client: "claude-code",
+        session_id: input.session_id,
+        agent_id: agentId,
+        tool_name: input.tool_name,
+        tool_input: input.tool_input ?? null,
+        remaining_ms: remaining,
+      },
+      apiKey,
+      timeoutMs: remaining + HOLD_HTTP_GRACE_MS,
+      headers: correlationHeaders(process.env),
+    });
+    if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+    answer = JSON.parse(response.body);
+    if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) { answered = true; return; }
+  } catch (error) {
+    if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) { answered = true; return; }
+    log(`could not hold this confirmation on ModelWarden (${error.message}); denying at the deadline`);
+    denyAt(deadline, NOT_HELD);
+    return;
+  }
+  if (Number.isInteger(answer?.ttl_secs) && answer.ttl_secs > 0) {
+    holdSecs = Math.min(holdSecs, answer.ttl_secs + 5);
+    deadline = started + holdSecs * 1000;
+  }
+  switch (answer?.answer) {
+    case "allow":
+      respond("allow");
+      return;
+    case "deny":
+      respond(
+        "deny",
+        answer.status === "expired"
+          ? EXPIRED(Number.isInteger(answer.ttl_secs) ? answer.ttl_secs : holdSecs)
+          : `Denied by ModelWarden: ${typeof answer.reason === "string" ? answer.reason : "the approval was not granted"}`,
+      );
+      return;
+    case "queued":
+      denyAt(deadline, QUEUED);
+      return;
+    case "wait":
+      if (answer.status === "withdrawn_by_client") {
+        // The terminal answer already decided this call: nothing to answer.
+        answered = true;
+        return;
+      }
+      // No hold (the approval flow is off, operator auth is off, or a reload
+      // swept it): the dialog stays open until the local deadline.
+      denyAt(deadline, EXPIRED(holdSecs));
+      return;
+    default:
+      denyAt(deadline, NOT_HELD);
+  }
+}
+
+main().then(
+  () => {
+    if (!marked) process.exit(0);
+    if (answered) process.exit(0);
+  },
+  crashed,
+);

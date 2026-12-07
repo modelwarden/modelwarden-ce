@@ -1,5 +1,6 @@
-//! The paths a call and the shell scripts shown for it name as literal words,
-//! and the file names they reach through a variable.
+//! Round 3, A (review #15320, #15355; review #15354): the paths a call and the
+//! shell scripts shown for it name as literal words, and the file names they
+//! reach through a variable.
 //!
 //! The literal paths feed the data branch (a file outside the root the judge
 //! asks for) and step 5's "named" test (a file in a shared temporary folder,
@@ -17,8 +18,8 @@ use mw_core::command_facts::syntax::{
     Budget, FactsCommand, FactsList, FactsSimple, FactsWord, parse_tolerant,
 };
 
-/// At most this many literal paths per call, the call's own first, counted as
-/// they are collected (before any file-system call; (4)).
+/// At most this many literal paths per call, the call's own first, counted
+/// as they are collected (before any file-system call; review #15327 (4)).
 pub(super) const NAMES_CAP: usize = 32;
 /// At most this many variable tails per call.
 const TAILS_CAP: usize = 64;
@@ -29,11 +30,11 @@ pub(super) struct DataNames {
     pub(super) call: Vec<PathBuf>,
     pub(super) script: Vec<PathBuf>,
     pub(super) variable_tails: Vec<String>,
-    /// The call's joins under a `cd` on its own line, with that folder and the
-    /// name as written, when the call does not also write the path out. They
-    /// are in `call` too, so the cd reader's own read of the join is granted;
-    /// an absolute request for one takes the name's own answer
-    /// (`cd_base::after_cd_absolute`).
+    /// Round 3 (review #15595, review #15967): the call's joins under a `cd` on
+    /// its own line, with that folder and the name as written, when the call
+    /// does not also write the path out. They are in `call` too, so the cd
+    /// reader's own read of the join is granted; an absolute request for one
+    /// takes the name's own answer (`cd_base::after_cd_absolute`).
     pub(super) after_cd: Vec<(PathBuf, String, String)>,
 }
 
@@ -52,8 +53,12 @@ impl DataNames {
         names
     }
 
-    /// The folder and the name of a call join under a `cd` on its own line, for
-    /// `candidate` spelled as that join.
+    /// Round 3 (review #15967): the folder and the name of a call join under a
+    /// `cd` on its own line, for `candidate` spelled as that join.
+    ///
+    /// Unix-only: reached through `executed`'s `after_cd_join`, whose only
+    /// caller is the unix `cd_base` path.
+    #[cfg(unix)]
     pub(super) fn after_cd_join(&self, candidate: &Path) -> Option<(String, String)> {
         if candidate.to_str().is_none_or(dotted) {
             return None;
@@ -76,10 +81,10 @@ impl DataNames {
         variable_tails(text, &mut self.variable_tails);
     }
 
-    /// Add the literal data names a shown Python file opens for reading. An
-    /// absolute name as written; a relative one only under `base`, the proved
-    /// absolute folder the interpreter starts in. The same component rule and
-    /// cap as a shell script's names.
+    /// Round 3, A (review #15564): add the literal data names a shown Python
+    /// file opens for reading. An absolute name as written; a relative one
+    /// only under `base`, the proved absolute folder the interpreter starts
+    /// in. The same component rule and cap as a shell script's names.
     pub(super) fn add_python(&mut self, names: &[String], base: Option<&str>) {
         let room = NAMES_CAP.saturating_sub(self.call.len());
         for value in names {
@@ -108,7 +113,7 @@ impl DataNames {
 
     /// `call_literal` or `script_literal` when `candidate` is one of the
     /// literal paths. A spelling with a `.` or `..` component never matches
-    /// (step 5's component rule).
+    /// (step 5's component rule, review #13930).
     pub(super) fn literal_origin(&self, candidate: &Path) -> Option<&'static str> {
         if candidate.to_str().is_none_or(dotted) {
             return None;
@@ -141,13 +146,13 @@ impl DataNames {
 /// lexically normal, without a
 /// `.` or `..` component, at most `cap` in `out` in all.
 ///
-/// The gates are discovery's: complete facts and a gap-free parse; an execution
-/// whose words map to its argv, that runs here (not in a function body, on
-/// another host or as a wrapper's argument command), and that is not a wrapper
-/// leading to such a command (`xargs cat f`, `ssh host cat f`), nor
-/// `cd`/`pushd`. Never the program word, a shell's or an interpreter's script
-/// operand, or a file the walker records as run: a file that runs is the
-/// executed side's, with its own gates.
+/// The gates are discovery's (review #15356): complete facts and a gap-free
+/// parse; an execution whose words map to its argv, that runs here (not in a
+/// function body, on another host or as a wrapper's argument command), and
+/// that is not a wrapper leading to such a command (`xargs cat f`,
+/// `ssh host cat f`), nor `cd`/`pushd`. Never the program word, a shell's or an
+/// interpreter's script operand, or a file the walker records as run: a file
+/// that runs is the executed side's, with its own gates.
 fn literal_paths(
     text: &str,
     facts: &CommandFacts,
@@ -196,8 +201,8 @@ fn literal_paths(
             Some((option, rest)) if option.starts_with('-') => rest,
             _ => value,
         };
-        // Step 5's component rule: a `.` or `..` component in the word or its
-        // base may open another file than the lexical join.
+        // Step 5's component rule (review #13930): a `.` or `..` component in
+        // the word or its base may open another file than the lexical join.
         if dotted(value) || base.is_some_and(dotted) {
             return;
         }
@@ -261,11 +266,11 @@ fn literal_paths(
         {
             continue;
         }
-        // A `cd` on its own line into an absolute folder is a base too, for the
-        // call's own words. The join names the file there; whether the
-        // command's relative name reads it is the cd reader's question (and A's
-        // checks for that folder), and an absolute request for the join gets
-        // the same answer.
+        // Round 3 (review #15595): a `cd` on its own line into an absolute
+        // folder is a base too, for the call's own words. The join names the
+        // file there; whether the command's relative name reads it is the cd
+        // reader's question (W-02, and A's checks for that folder), and an
+        // absolute request for the join gets the same answer (review #15967).
         let (base, assumed) = match &execution.cd_base {
             CdBase::Proved(folder) if folder.starts_with('/') => (Some(folder.as_str()), false),
             CdBase::Assumed(folder) | CdBase::AssumedAfterChanges(folder)
@@ -276,8 +281,8 @@ fn literal_paths(
             _ => (None, false),
         };
         let operand = super::nested::script_operand(&execution.program.normalized, &execution.argv);
-        // The call's own words only (a resolved word inside a shown script is a
-        // stated limit).
+        // Round 3, commit 8 (review #15982 D): the call's own words only (a
+        // resolved word inside a shown script is a stated limit).
         let spelled = |word: &FactsWord| {
             if super::executed::literal_path_word(word) {
                 Some(word.value.clone())
@@ -299,8 +304,8 @@ fn literal_paths(
             }
             add(&value, base, assumed);
         }
-        // `<` sources of this same accepted command only ( (5)): the walker
-        // records redirect targets in every context.
+        // `<` sources of this same accepted command only (review #15366 (5)):
+        // the walker records redirect targets in every context.
         if let Some(simple) = simple_at(&parsed.list, span.start) {
             for redirection in simple
                 .redirections
@@ -415,8 +420,8 @@ mod tests {
             .collect()
     }
 
-    /// The gates of: what a call names as data, and what it does not. Each row
-    /// is the call and the paths expected.
+    /// The gates of review #15356: what a call names as data, and what it
+    /// does not. Each row is the call and the paths expected.
     #[test]
     fn the_call_names_data_under_discovery_s_gates() {
         let rows: [(&str, &[&str]); 21] = [
@@ -448,12 +453,12 @@ mod tests {
             ("cat /mw-d/l2.txt; $CMD", &[]),
             // A function body that may never run.
             ("f() { cat /mw-d/m.txt; }", &[]),
-            // `<` sources follow the same gates ( (5)).
+            // `<` sources follow the same gates (review #15366 (5)).
             ("f() { wc -l < /mw-d/m2.txt; }", &[]),
             ("ssh example.test 'wc -l < /mw-d/k2.txt'", &[]),
             ("cd /mw-d && wc -l < in2.txt", &["/mw-d/in2.txt"]),
-            // A home spelled with `~` or `$HOME` is not a written-out path, so
-            // nothing is named (or read ahead).
+            // review #15665: a home spelled with `~` or `$HOME` is not a
+            // written-out path, so nothing is named (or read ahead).
             ("cat ~/.bashrc", &[]),
             ("cat $HOME/.bashrc", &[]),
         ];

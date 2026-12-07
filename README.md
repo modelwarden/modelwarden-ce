@@ -1,110 +1,123 @@
-# ModelWarden Proxy — Community Edition (`0.2.0`)
+# ModelWarden Proxy — Community Edition
 
-Coding agents run shell commands, edit config files, and invoke MCP tools faster than anyone can review them. Relying on the model's system prompt or an in-harness confirmation box puts the safety check inside the same process you are trying to constrain.
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE.md)
+[![Security CI](https://github.com/modelwarden/modelwarden-ce/actions/workflows/security.yml/badge.svg)](https://github.com/modelwarden/modelwarden-ce/actions/workflows/security.yml)
+[![Rust 1.95.0](https://img.shields.io/badge/rust-1.95.0-orange.svg)](modelwarden/Cargo.toml)
+[![Docker Hub](https://img.shields.io/badge/docker-modelwarden%2Fmodelwarden-2496ED.svg)](https://hub.docker.com/r/modelwarden/modelwarden)
+[![GHCR](https://img.shields.io/badge/ghcr-modelwarden%2Fmodelwarden-24292e.svg)](https://ghcr.io/modelwarden/modelwarden)
+[![Portal](https://img.shields.io/badge/portal-modelwarden.ai-0ea5e9.svg)](https://modelwarden.ai)
 
-**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel). It does not matter which coding agent you use, which model backend it talks to, or how many agents you run in parallel — one proxy enforces the same inspection, secret redaction, and fail-closed boundary across all of them.
+Coding agents run shell commands, edit config files, and invoke MCP tools faster than anyone can review them. Relying on a system prompt or an in-harness confirmation box puts the safety check inside the same process you are trying to constrain.
 
-No license key, no telemetry, no web server — just one Rust binary and a local JSON file.
+**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel). It does not matter which coding agent you use, which model backend it talks to, or how many agents you run in parallel — one Rust proxy enforces the same deterministic inspection, secret redaction, local approval holds, and fail-closed boundary across all of them.
 
-## How a tool call is checked
+No license key, no telemetry, no embedded web server — just one Rust binary, your local JSON config, and local CLI approvals.
 
-Traffic reaches `mw-proxy` in whichever way your agent works:
+---
 
-- **Model proxy (HTTP / SSE / WebSocket):** Sits in front of OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Google Gemini, or local runtimes like Ollama. Streamed tool calls are buffered and verified before the client ever sees them.
-- **Hook gateway (`POST /v1/hooks/tool-call`):** For coding CLIs that talk directly to their own backend. Ready-to-use plugins for Antigravity, Claude Code, Codex CLI, OpenCode, Pi, Mistral Vibe, and ZCode live under `modelwarden/plugins/`.
-- **MCP stdio gateway (`mw-proxy mcp -- <cmd>`):** Wraps any local stdio MCP server and inspects `tools/call` frames in flight.
+## Architecture & Safety Pipeline
 
-Everything runs through one pipeline. First, a deterministic shell and Python parser (`mw-core`) unwraps wrappers like `env`, `sudo`, `timeout`, `xargs`, and `nohup`, catches obfuscation and sensitive paths, and emits `Allow`, `Flag`, or `Block` in microseconds. When a call is flagged and you have configured a bring-your-own (BYO) judge model, `mw-proxy` inspects any referenced local scripts read-only through `mw-wrapper`, masks literal secrets before they leave the machine, and asks the judge for a verdict. Because Community Edition is headless, any `Ask` verdict fails closed to `Deny`. Every decision is written to a redacted, hash-chained audit log.
+```text
+  Coding Agent (Claude Code, Codex, OpenCode, Pi, Vibe, ZCode, Antigravity, Gemini, Cursor, ...)
+        │
+        ├── Model API (HTTP / SSE / WebSocket) ──┐
+        ├── Host Hook (POST /v1/hooks/tool-call) ├──▶  mw-proxy (127.0.0.1:3758)
+        └── MCP Stdio (mw-proxy mcp -- <cmd>) ───┘         │
+                                                           ├── 1. Auth, Kill Switch & Basic DLP
+                                                           ├── 2. Shell/Python AST & Heuristics (`mw-core`)
+                                                           ├── 3. Read-Only File Guard (`mw-wrapper`)
+                                                           ├── 4. Single-Slot BYO LLM Judge (secret-masked)
+                                                           ├── 5. Local CLI Approvals (`mw-proxy approvals list|approve|deny`)
+                                                           └── 6. Bounded Hash-Chained Evidence & In-Memory Live Audit Events
+                                                           │
+                                                           ▼
+                                            Upstream LLM / Local Tools & MCP Servers
+```
 
-For crate boundaries and data flow, see [ARCHITECTURE.md](ARCHITECTURE.md).
+1. **Deterministic AST & Heuristic Engine (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `nohup`), heredocs, and inline Python without executing them, catching obfuscation, destructive deletes, and credential exfiltration in microseconds (`Allow`, `Flag`, or `Block`).
+2. **Read-Only File Guard (`mw-wrapper`) & BYO Judge:** When a call is flagged and a bring-your-own (BYO) judge is configured, `mw-proxy` reads referenced local scripts safely inside the workspace root, masks literal secrets before egress, and requests a structured verdict (`Allow`, `Ask`, or `Deny`).
+3. **Local Interactive Approvals & MCP Live Holds:** Both model/hook calls and `mw-proxy mcp` stdio tool calls support live `Ask` holds/queues resolved from your terminal via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds fail closed to `Deny` on TTL expiry (or immediately when `approvals.mode` is `"off"`).
 
-## Post-quantum TLS, zero OpenSSL
+For crate boundaries and detailed data flow, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-All TLS 1.3 connections — both inbound HTTPS (when enabled) and outbound provider requests — run on pure-Rust `rustls` (`ring` + `fips203`) with **FIPS 203 ML-KEM-768** hybrid post-quantum key exchange (`X25519MLKEM768`) enabled by default. There is no `libssl-dev`, CMake, or NASM in the build chain, so it compiles cleanly on Debian/Ubuntu, Fedora, and Apple Silicon out of the box. If a strict corporate middlebox chokes on hybrid handshakes, `proxy.tls.post_quantum_key_exchange` lets you opt out with an explicit reduced-security warning at startup.
+---
 
-## What is in Community Edition
+## Hybrid Post-Quantum TLS, Zero OpenSSL
 
-Community Edition gives you the full local safety engine, all seven host plugins, and the complete source for auditing under Sentry's Functional Source License 1.1 ([FSL-1.1-ALv2](LICENSE.md), which converts to Apache 2.0 after two years).
+All TLS 1.3 connections — both inbound HTTPS (when enabled) and outbound provider requests — run on pure-Rust `rustls` (`ring` + `fips203`) with **hybrid FIPS 203 ML-KEM-768** post-quantum key exchange (`X25519MLKEM768`) enabled by default and zero RSA key exchange.
 
-It is intentionally scoped to single-host local use (`free_config.rs`): loopback listeners only (`127.0.0.1` / `::1` / `localhost`), one upstream provider per route, a single-slot BYO judge using the built-in constitution, headless fail-closed verdicts, built-in alert rules, and redacted hash-chained logs on disk. Prebuilt native **Windows x64** binaries, signed installers, the web dashboard and interactive approval UI, remote `wss://` wrapper peers, multi-provider failover, custom judge prompts, and persistent audit/trace history live in the commercial editions at [modelwarden.ai](https://modelwarden.ai).
+There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build chain, so `mw-proxy` compiles cleanly on Debian/Ubuntu, Fedora/RHEL, and Apple Silicon out of the box. If a strict corporate middlebox drops hybrid post-quantum ClientHellos, `proxy.tls.post_quantum_key_exchange: false` falls back to classical ECDHE with an explicit reduced-security warning at startup.
 
-## Build and run in a minute
+---
 
-You need **Rust 1.95.0** plus a C toolchain (`build-essential` on Debian/Ubuntu, `gcc make` on Fedora/RHEL, or `xcode-select --install` on macOS). No OpenSSL headers or Homebrew packages are required.
+## Editions at a Glance
+
+| Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
+| --- | --- | --- | --- |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) | Official Linux x64 binaries & Docker Hub / GHCR images (`mwf_` key); signed Windows & macOS installers in progress | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway) | Full engine | Full engine + advanced DLP egress & tool-result scanning |
+| **LLM Judge Pipeline** | Single-slot BYO Judge, default constitution | Single-slot BYO Judge, default constitution | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
+| **MCP Stdio Gateway** | `mw-proxy mcp`, tool-poisoning scan, live holds | Included | Included |
+| **All 7 Host Plugins** | Included (`modelwarden/plugins/`) | Included | Included |
+| **Server-Side Extensions** | `pre_tool_evaluate`, `post_tool_result`, `audit_sink` (`stdio`/`unix`/`http` JSON-RPC 2.0) | Included | Included + `approval_notifier` & signed HMAC-SHA256 remote callbacks |
+| **Interactive Approvals** | Local CLI (`mw-proxy approvals list`, `approve`, `deny`) | Embedded Web Dashboard (`/admin/approvals`), desktop cards & local CLI | Out-of-band remote approvals via `approval_notifier` extension hooks (`stdio`/`unix`/`http` JSON-RPC) + signed HMAC-SHA256 decision callbacks (for Slack, Teams, Telegram, Email, or custom bridges) + Web UI + CLI |
+| **Web Dashboard & Audit** | Headless (CLI & JSON config) | Embedded Web Dashboard (live audit events, approvals, config editor, notifications) | Full Web Dashboard, Replay UI, persistent audit logs & log drains (SIEM/webhook) |
+| **Policy, Fleet & Support** | Loopback only (`127.0.0.1`/`::1`/`localhost`), in-process `mw-wrapper` | Loopback only, in-process `mw-wrapper` | Signed Owner Standing Grants, non-loopback bind, remote `wss://` `mw-wrapper`, SSO/managed keys & SLA |
+
+---
+
+## Quick Start
+
+### 1. Build from source
+
+Requires **Rust 1.95.0** and a standard C toolchain (`build-essential` on Debian/Ubuntu, `gcc make` on Fedora/RHEL, or `xcode-select --install` on macOS). No OpenSSL headers are needed.
 
 ```sh
 cd modelwarden
 cargo build --locked --release -p mw-proxy --bin mw-proxy
 ```
 
-The binary lands at `modelwarden/target/release/mw-proxy` (or run `cargo install --locked --path crates/proxy --bin mw-proxy`).
+The binary lands at `modelwarden/target/release/mw-proxy` (or install it with `cargo install --locked --path crates/proxy --bin mw-proxy`).
 
-Create an owner-only config file (`chmod 600` is enforced). Default discovery uses `${XDG_CONFIG_HOME:-~/.config}/modelwarden/config.json` on Linux and `~/Library/Application Support/modelwarden/config.json` on macOS, or pass `--config` explicitly:
+### 2. Configure with `api_key_ref` (no literal secrets in JSON)
+
+Create an owner-only config directory and copy [`examples/config.example.json`](examples/config.example.json). Default config discovery uses `${XDG_CONFIG_HOME:-~/.config}/modelwarden/config.json` on Linux and `~/Library/Application Support/modelwarden/config.json` on macOS (or pass `--config` explicitly):
 
 ```sh
 mkdir -p ~/.config/modelwarden && chmod 700 ~/.config/modelwarden
-cat > ~/.config/modelwarden/config.json <<'EOF'
-{
-  "version": "1",
-  "enabled": true,
-  "heuristics_only": true,
-  "api_key": "replace-with-a-random-local-token",
-  "proxy": {
-    "host": "127.0.0.1",
-    "port": 3758,
-    "tls": {
-      "enabled": false,
-      "cert_path": "",
-      "key_path": "",
-      "post_quantum_key_exchange": true
-    }
-  },
-  "route": {
-    "gpt-*": [
-      {
-        "name": "openai-primary",
-        "endpoint": "https://api.openai.com/v1",
-        "api_key": "${OPENAI_API_KEY}",
-        "format": "openai",
-        "priority": 1
-      }
-    ]
-  },
-  "judge": {
-    "provider_chain": []
-  }
-}
-EOF
+cp examples/config.example.json ~/.config/modelwarden/config.json
 chmod 600 ~/.config/modelwarden/config.json
 ```
 
-The top-level `api_key` authenticates your local client to `mw-proxy`; each route's `api_key` is your upstream provider key, forwarded only to that provider. To turn on the BYO LLM judge, flip `"heuristics_only": false` and add an entry to `judge.provider_chain`:
-
-```json
-"judge": {
-  "provider_chain": [
-    {
-      "model": "gpt-4o-mini",
-      "endpoint": "https://api.openai.com/v1",
-      "api_key": "${OPENAI_API_KEY}",
-      "format": "openai"
-    }
-  ]
-}
-```
-
-Start the proxy and check `/health`:
+[`examples/config.example.json`](examples/config.example.json) uses `api_key_ref` (`"kind": "environment"`) so client and provider keys stay in environment variables rather than on disk, and includes `approvals`, `mcp_gateway`, `dlp`, and a single-slot BYO `judge` chain using `example.test` endpoints. Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with your real provider URLs (or run `mw-proxy --init` / `mw-proxy --tui`), export your keys, and start the proxy:
 
 ```sh
+export MODELWARDEN_CLIENT_API_KEY="replace-with-a-random-local-token"
+export OPENAI_API_KEY="your-upstream-provider-key"
+
 ./modelwarden/target/release/mw-proxy --config ~/.config/modelwarden/config.json
 curl -s http://127.0.0.1:3758/health
 ```
 
-Point any OpenAI-compatible client at `http://127.0.0.1:3758/v1` with your top-level `api_key`. Config edits hot-reload automatically (listener host, port, and TLS changes require a restart). Other useful entry points: `mw-proxy --init`, `mw-proxy --tui`, `mw-proxy mcp -- <cmd>`, and `mw-proxy --check-allocation "<cmd>"`.
+Config edits hot-reload automatically (listener host, port, and `proxy.tls` changes require a restart). Other useful entry points: `mw-proxy --init`, `mw-proxy --tui`, `mw-proxy mcp -- <cmd>`, and `mw-proxy --check-allocation "<cmd>"`.
 
-## Connect any coding agent (or many at once)
+### 3. Resolve local approvals from the CLI
 
-ModelWarden is harness-agnostic: run one CLI or mix several agents at the same time behind the same `127.0.0.1:3758` proxy. Ready-to-use host plugins ship under `modelwarden/plugins/` and fail closed if the proxy is unreachable:
+When a risky tool call or MCP call triggers an `Ask` verdict in local interactive mode (`approvals.mode`: `"hold"` or `"queue"`), review and decide pending holds from another terminal:
+
+```sh
+mw-proxy approvals list
+mw-proxy approve <token>
+mw-proxy deny <token>
+```
+
+If no operator responds before `approvals.hold_ttl_secs` expires, the call fails closed to `Deny`.
+
+---
+
+## Connect Your Coding Agent
+
+ModelWarden is harness-agnostic: run one CLI or mix several agents at the same time behind the same `127.0.0.1:3758` proxy. First-party plugins live under `modelwarden/plugins/` and fail closed if the proxy is unreachable:
 
 | Agent | Directory | Setup |
 | --- | --- | --- |
@@ -116,15 +129,26 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 | Mistral Vibe | `modelwarden/plugins/vibe_plugin/` | [README](modelwarden/plugins/vibe_plugin/README.md) |
 | ZCode | `modelwarden/plugins/zcode_plugin/` | [README](modelwarden/plugins/zcode_plugin/README.md) |
 
-**Using another agent or a custom harness?** You do not need a built-in plugin:
+**Using Gemini, Cursor, or a custom harness?** You do not need a built-in plugin:
 
-- **Model proxy (zero code):** Point any OpenAI-, Anthropic-, Gemini-, or Ollama-compatible agent at `http://127.0.0.1:3758` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) and `mw-proxy` inspects every streamed tool call automatically.
-- **MCP wrapper (zero code):** Prefix any local stdio MCP server with `mw-proxy mcp -- <server-cmd>` to guard every `tools/call` before it executes.
-- **Custom hook plugin (~50 lines):** Send tool calls to `POST /v1/hooks/tool-call` using the [Host Plugin API (`v1`)](docs/plugin-api.md) and the zero-dependency [minimal starter plugin](examples/minimal-host-plugin/).
+- **Model proxy (zero code):** Point any OpenAI-, Anthropic-, Gemini-, or Ollama-compatible client at `http://127.0.0.1:3758` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) with your client key and `mw-proxy` inspects streamed tool calls automatically.
+- **MCP stdio wrapper (zero code):** Prefix any local stdio MCP server with `mw-proxy mcp -- <server-cmd>` to guard `tools/list` and `tools/call` frames with live holds.
+- **Custom hook plugin (~90 lines):** Send tool calls to `POST /v1/hooks/tool-call` using the [Host Plugin API (`v1`)](docs/plugin-api.md) and the zero-dependency [minimal starter plugin](examples/minimal-host-plugin/).
 
-## Verification & deeper docs
+---
 
-To run the full Rust and plugin test suites locally (requires `mkfifo`, `git` with `--ref-format=reftable`, Node.js 22+, and Python 3.10+):
+## Official Binaries, Docker & Portal Links
+
+Looking for official Linux x64 binaries, Docker images with the embedded Web Dashboard, or team/enterprise controls? (Signed Windows and macOS installers are in progress; see [`modelwarden.ai/docs`](https://modelwarden.ai/docs).)
+
+- **Portal & Account Keys (`mwf_` / Pro / Enterprise):** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Pricing](https://modelwarden.ai/pricing)
+- **Official Docker Images:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest`
+
+---
+
+## Verification & Documentation
+
+To run the full Rust test and lint suite locally (requires `mkfifo`, `git` with `--ref-format=reftable`, Node.js 22+, and Python 3.10+):
 
 ```sh
 cd modelwarden
@@ -133,13 +157,17 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=2
 ```
 
-- [Configuration reference](docs/configuration.md) — routing, TLS / PQC opt-out, judge settings, and alerts
-- [Wrapper file inspection & TLS](docs/wrapper-file-access.md) — how read-only script inspection and key exchange work
-- [Host Plugin API (`v1`)](docs/plugin-api.md) & [minimal starter plugin](examples/minimal-host-plugin/) — wire any custom agent to `/v1/hooks/tool-call`
-- [Out-of-process extensions RFC](docs/extending-modelwarden.md) — planned server-side extension seams
+- [Configuration reference](docs/configuration.md) — routing, `api_key_ref`, hybrid FIPS 203 ML-KEM-768 TLS / opt-out, approvals, MCP gateway, and DLP
+- [Example configuration](examples/config.example.json) — validated starter config with local approvals, MCP gateway, and BYO judge
+- [Wrapper file inspection & TLS](docs/wrapper-file-access.md) — read-only script inspection and pure-Rust TLS internals
+- [Host Plugin API (`v1`)](docs/plugin-api.md), [plugin correlation & resilience](docs/plugin-correlation-and-resilience.md), and [minimal starter plugin](examples/minimal-host-plugin/) — wire any custom agent to `/v1/hooks/tool-call`
+- [Out-of-process server-side extensions](docs/extending-modelwarden.md) — `pre_tool_evaluate`, `post_tool_result`, and `audit_sink` hooks (JSON-RPC 2.0 over `stdio`/`unix`/`http`)
 
-## Security & license
+---
 
-- Private security reports: `security@modelwarden.ai` ([SECURITY.md](SECURITY.md))
-- License: [FSL-1.1-ALv2](LICENSE.md) · Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-- Commercial editions & prebuilt Windows x64 binaries: [modelwarden.ai](https://modelwarden.ai)
+## License, Contributions & Commercial Notice
+
+- **Source License:** ModelWarden Community Edition source code in this repository is licensed under Sentry's Functional Source License, Version 1.1, ALv2 Future License ([`LICENSE.md`](LICENSE.md), converting to Apache 2.0 on the second anniversary of each release). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party dependency attributions.
+- **Official Binaries, Docker Images & Commercial Editions:** Official Linux x64 binaries, Docker Hub / GHCR container images, upcoming signed Windows/macOS installers, and Commercial Pro/Enterprise editions are governed by the commercial EULA and terms at [`https://modelwarden.ai/terms`](https://modelwarden.ai/terms).
+- **Contributions:** Pull requests require agreeing to the ModelWarden Contributor License Agreement ([`CLA.md`](CLA.md)); see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- **Security Reports:** Report vulnerabilities privately to `security@modelwarden.ai` — see [`SECURITY.md`](SECURITY.md).

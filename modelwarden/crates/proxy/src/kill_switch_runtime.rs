@@ -65,7 +65,20 @@ impl KillSwitchRuntime {
 }
 
 fn sentinel_active(config: &KillSwitchConfig) -> bool {
-    config.enabled && Path::new(&config.sentinel_path).exists()
+    if !config.enabled || config.sentinel_path.trim().is_empty() {
+        return false;
+    }
+    match mw_core::sensitive_file::is_verified_sentinel_file(Path::new(&config.sentinel_path)) {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::warn!(
+                path = %config.sentinel_path,
+                error = %error,
+                "ignoring untrusted kill-switch sentinel path"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]

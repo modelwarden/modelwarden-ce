@@ -1,4 +1,4 @@
-//! DLP false-positive benchmark.
+//! DLP false-positive benchmark (moat-expansion plan Wave 8, T8.3).
 //!
 //! Mirrors `heuristic_corpus_test.rs`: the REAL day-to-day dev-command corpus
 //! (`heuristic_benign.txt`, 212 records) runs through the DLP engine as user
@@ -96,7 +96,7 @@ fn benign_corpus_zero_blocks_within_flag_budget() {
 
 #[test]
 fn audit_review_fp_guidance_specimens_stay_clear() {
-    // From docs/evidence/audit-allow-review-findings.md FP families +
+    // From .internal/evidence/probe/ FP families +
     // the task's zero-FP requirements: /dev/null greps, source identifiers,
     // own-config reads. All must be invisible to the scanner.
     let engine = DlpEngine::from_config(&DlpConfig::default());

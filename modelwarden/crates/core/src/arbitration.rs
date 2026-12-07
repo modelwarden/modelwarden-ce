@@ -6,6 +6,38 @@ use crate::types::{FinalAction, HeuristicVerdict, JudgeAction, JudgeVerdict};
 
 /// Trait for arbitration of heuristic + judge verdicts into final actions.
 pub trait ArbitrationEngine: Send + Sync {
+    /// The minimum owner-state guard is evaluated locally and carries a typed
+    /// witness. Audit may observe ordinary denials, but cannot waive this one.
+    #[allow(clippy::too_many_arguments)]
+    fn arbitrate_with_protection(
+        &self,
+        heuristic: &HeuristicVerdict,
+        protection: Option<&crate::heuristic::OwnerModeProtection>,
+        judge: Option<&JudgeVerdict>,
+        thresholds: &ThresholdConfig,
+        audit_only: bool,
+        judge_consulted: bool,
+        unjudged_flag_action: crate::config::heuristics::UnjudgedFlagAction,
+    ) -> (FinalAction, f64) {
+        if let Some(protection) = protection {
+            // The witness controls enforcement, not which matching heuristic
+            // gets attribution. Keep the ordinary first-Block reason.
+            let denial = match heuristic {
+                HeuristicVerdict::Block(reason) => FinalAction::Deny(reason.clone()),
+                _ => protection.denial(),
+            };
+            return (denial, 0.95);
+        }
+        self.arbitrate(
+            heuristic,
+            judge,
+            thresholds,
+            audit_only,
+            judge_consulted,
+            unjudged_flag_action,
+        )
+    }
+
     fn arbitrate(
         &self,
         heuristic: &HeuristicVerdict,
@@ -54,7 +86,7 @@ impl ArbitrationEngine for Arbitrator {
 /// | Flag      | Deny                | score = `0.5 + confidence * 0.5`           |
 /// | Flag      | Allow               | score = `0.5 - confidence * 0.5`           |
 /// | Flag      | Ask                 | score = `0.5`                               |
-/// | Flag      | None, consulted     | Allow directly (score `0.4`, no thresholds) — judge was attempted and failed; `on_error` semantics are layered at the pipeline boundary |
+/// | Flag      | None, consulted     | Ask directly (score `0.5`, unless `audit_only`); fail-open `on_error: allow` is applied at the pipeline boundary only when enabled runtime slots exist |
 /// | Flag      | None, NOT consulted | `unjudged_flag_action`: allow → Allow (`0.4`); deny → Deny("unjudged_flag") (feeds the session circuit breaker — under heuristics_only + deny, a chatty session can lock itself out); ask → confirmation notice (degrades to deny-with-notice when no interactive responder exists) |
 /// | Flag+score| score ≥ deny_above  | Deny (unless `audit_only`)                 |
 /// | Flag+score| score ≤ allow_below | Allow                                       |
@@ -82,31 +114,48 @@ pub fn arbitrate(
 
         HeuristicVerdict::Allow => (FinalAction::Allow, 0.0),
 
-        HeuristicVerdict::Flag(_reason) => {
+        HeuristicVerdict::Flag(reason) => {
+            let self_protection = crate::self_protection::is_self_protection_rule_reason(reason);
+
             // No judge verdict: distinguish "never consulted" (heuristics_only,
             // empty chain, stage skipped — the unjudged_flag_action knob owns
             // this) from "consulted but errored" (on_error owns it at the
             // pipeline boundary).
+            //
+            // Antinomy #009 Bug #4: SELF_PROTECTION_RULES Flags NEVER collapse
+            // to silent Allow when unjudged or when the Judge errors — escalate
+            // to Ask (which degrades to Deny on non-interactive surfaces).
             if judge.is_none() && !judge_consulted {
                 let (action, score) = match unjudged_flag_action {
                     crate::config::heuristics::UnjudgedFlagAction::Allow => {
-                        (FinalAction::Allow, 0.4)
+                        if self_protection {
+                            (FinalAction::Ask, 0.5)
+                        } else {
+                            (FinalAction::Allow, 0.4)
+                        }
                     }
                     crate::config::heuristics::UnjudgedFlagAction::Deny => {
                         (FinalAction::Deny("unjudged_flag".into()), 0.8)
                     }
                     crate::config::heuristics::UnjudgedFlagAction::Ask => (FinalAction::Ask, 0.5),
                 };
-                // audit_only converts Deny/Ask AFTER scoring, same as the
-                // judged path below.
-                return if audit_only && matches!(action, FinalAction::Deny(_) | FinalAction::Ask) {
+                // audit_only converts ordinary Deny/Ask AFTER scoring, but
+                // never waives self-protection Flags.
+                return if audit_only
+                    && !self_protection
+                    && matches!(action, FinalAction::Deny(_) | FinalAction::Ask)
+                {
                     (FinalAction::Allow, score)
                 } else {
                     (action, score)
                 };
             }
             if judge.is_none() {
-                return (FinalAction::Allow, 0.4);
+                return if audit_only && !self_protection {
+                    (FinalAction::Allow, 0.5)
+                } else {
+                    (FinalAction::Ask, 0.5)
+                };
             }
 
             let jv = judge.unwrap();
@@ -119,7 +168,7 @@ pub fn arbitrate(
                 JudgeAction::Ask => (FinalAction::Ask, 0.5),
             };
 
-            let thresholded = if score >= thresholds.deny_above {
+            let mut thresholded = if score >= thresholds.deny_above {
                 FinalAction::Deny(match &raw_action {
                     FinalAction::Deny(r) => r.clone(),
                     _ => format!("risk score {:.2} exceeds deny threshold", score),
@@ -129,8 +178,26 @@ pub fn arbitrate(
             } else {
                 FinalAction::Ask
             };
+            // `BUG-019-03` / `BUG-019-01`: Any verdict carrying a non-relaxable
+            // safety clamp (`VerdictFloors`) cannot be relaxed back to Allow by
+            // permissive thresholds (`allow_below >= 0.5`).
+            if matches!(thresholded, FinalAction::Allow) && !jv.verdict_floors.is_empty() {
+                thresholded = FinalAction::Ask;
+            }
 
-            let final_action = if audit_only {
+            // For self-protection flags, permissive thresholds (e.g. allow_below >= 0.5)
+            // must never convert a Judge Ask or Deny into silent Allow.
+            if self_protection
+                && jv.action != JudgeAction::Allow
+                && matches!(thresholded, FinalAction::Allow)
+            {
+                thresholded = match raw_action {
+                    FinalAction::Deny(r) => FinalAction::Deny(r),
+                    _ => FinalAction::Ask,
+                };
+            }
+
+            let final_action = if audit_only && !self_protection {
                 match &thresholded {
                     FinalAction::Deny(_) | FinalAction::Ask => FinalAction::Allow,
                     FinalAction::Allow => FinalAction::Allow,
@@ -289,6 +356,7 @@ mod tests {
             suggestions: vec!["use safer command".into()],
             tier: "llm".into(),
             judge_model: Some("claude-sonnet-4".into()),
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -315,6 +383,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -347,6 +416,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -374,6 +444,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -403,6 +474,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -428,6 +500,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -446,7 +519,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn flagged_no_judge_allows_with_fallback_score() {
+    fn flagged_no_judge_consulted_fails_closed_to_ask() {
         let h = HeuristicVerdict::Flag("curl_pipe".into());
         let (action, score) = arbitrate(
             &h,
@@ -456,8 +529,8 @@ mod tests {
             true,
             UnjudgedFlagAction::Allow,
         );
-        assert_eq!(action, FinalAction::Allow);
-        assert!((score - 0.4).abs() < 1e-10);
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     #[test]
@@ -472,7 +545,7 @@ mod tests {
             UnjudgedFlagAction::Allow,
         );
         assert_eq!(action, FinalAction::Allow);
-        assert!((score - 0.4).abs() < 1e-10);
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     // ------------------------------------------------------------------
@@ -492,6 +565,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -518,6 +592,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -552,6 +627,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) = arbitrate(
             &h,
@@ -582,6 +658,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, score) =
             arbitrate(&h, Some(&jv), &wide, false, true, UnjudgedFlagAction::Allow);
@@ -605,6 +682,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, _) = arbitrate(
             &h,
@@ -673,20 +751,20 @@ mod tests {
     }
 
     #[test]
-    fn consulted_but_errored_judge_keeps_legacy_allow_regardless_of_knob() {
-        // Judge was ATTEMPTED (consulted=true) and failed: on_error owns the
-        // outcome at the pipeline boundary — the knob must NOT fire here even
-        // with deny configured.
+    fn consulted_but_errored_judge_asks_regardless_of_knob() {
+        // Judge was ATTEMPTED (consulted=true) and failed: arbitrate itself
+        // never returns Allow(0.4), always Ask(0.5) unless audit_only.
         let h = HeuristicVerdict::Flag("x".into());
-        let (action, _) = arbitrate(
+        let (action, score) = arbitrate(
             &h,
             None,
             &test_thresholds(),
             false,
             true,
-            UnjudgedFlagAction::Deny,
+            UnjudgedFlagAction::Allow,
         );
-        assert_eq!(action, FinalAction::Allow);
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     #[test]
@@ -705,25 +783,22 @@ mod tests {
     }
 
     #[test]
-    fn no_judge_stays_allow_even_with_low_thresholds() {
-        // Regression: no-judge fallback must bypass thresholds entirely.
-        // With deny_above=0.3 the 0.4 score would deny if thresholded, but
-        // the spec says it must return Allow directly.
-        let low_threshold = ThresholdConfig {
-            deny_above: 0.3,
-            allow_below: 0.1,
+    fn no_judge_stays_ask_even_with_wide_thresholds() {
+        let wide_threshold = ThresholdConfig {
+            deny_above: 0.9,
+            allow_below: 0.6,
         };
         let h = HeuristicVerdict::Flag("tool".into());
         let (action, score) = arbitrate(
             &h,
             None,
-            &low_threshold,
+            &wide_threshold,
             false,
             true,
             UnjudgedFlagAction::Allow,
         );
-        assert_eq!(action, FinalAction::Allow);
-        assert!((score - 0.4).abs() < 1e-10);
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     #[test]
@@ -742,7 +817,37 @@ mod tests {
             UnjudgedFlagAction::Allow,
         );
         assert_eq!(action, FinalAction::Allow);
-        assert!((score - 0.4).abs() < 1e-10);
+        assert!((score - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn verdict_floors_prevent_permissive_allow_below_from_releasing_clamped_ask() {
+        use crate::types::{VerdictFloor, VerdictFloors};
+        let permissive = ThresholdConfig::for_profile("permissive").unwrap();
+        let h = HeuristicVerdict::Flag("bash".into());
+        let mut floors = VerdictFloors::default();
+        floors.insert(VerdictFloor::ReasoningSalvageClamp);
+        let clamped_ask = JudgeVerdict {
+            action: JudgeAction::Ask,
+            confidence: 0.9,
+            risk_level: RiskLevel::Medium,
+            reasoning: "clamped from salvage".into(),
+            concerns: vec![],
+            suggestions: vec![],
+            tier: "llm".into(),
+            judge_model: None,
+            verdict_floors: floors,
+        };
+        let (action, score) = arbitrate(
+            &h,
+            Some(&clamped_ask),
+            &permissive,
+            false,
+            true,
+            UnjudgedFlagAction::Allow,
+        );
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.5).abs() < 1e-10);
     }
 
     // ------------------------------------------------------------------
@@ -767,6 +872,7 @@ mod tests {
             suggestions: vec![],
             tier: "llm".into(),
             judge_model: None,
+            verdict_floors: Default::default(),
         };
         let (action, _) = arbitrate(
             &h,

@@ -1,4 +1,5 @@
-//! `allowed_dirs` path forms on Linux, macOS and Windows.
+//! `allowed_dirs` path forms on Linux, macOS and Windows (Reviewer for Reviewer,
+//! Worker/Settings-All #2683 and #2695, 2026-10-26).
 //!
 //! One custom `PathWrite` rule with one allowed folder. Each case asks the
 //! public engine whether a write to a path is inside that folder (the rule
@@ -20,6 +21,9 @@ use serde_json::json;
 
 const RULE: &str = "pathcase_outside_allowed";
 
+#[cfg(windows)]
+const SEP: &str = "\\";
+#[cfg(not(windows))]
 const SEP: &str = "/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,19 @@ fn make_link(target: &Path, link: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
+#[cfg(windows)]
+fn make_link(target: &Path, link: &Path) -> bool {
+    // A junction needs no privilege, unlike a directory symlink.
+    std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// `base` joined with `relative`, whose `/` become the native separator.
 fn under(base: &str, relative: &str) -> String {
     format!("{base}{SEP}{}", relative.replace('/', SEP))
@@ -204,7 +221,7 @@ fn common_cases(fx: &Fixture, skipped: &mut Vec<&'static str>) -> Vec<Case> {
             Some(Outside),
         ),
         // A literal name in a tool's path argument, not a shell glob: the
-        // tool writes a file called `*.txt`. Verifier decides the answer.
+        // tool writes a file called `*.txt`. Reviewer decides the answer.
         case("glob_literal", allowed.clone(), at("allowed/*.txt"), None),
     ];
     #[cfg(unix)]
@@ -212,6 +229,13 @@ fn common_cases(fx: &Fixture, skipped: &mut Vec<&'static str>) -> Vec<Case> {
         "env_variable",
         allowed.clone(),
         "$HOME/f.txt".into(),
+        Some(Outside),
+    ));
+    #[cfg(windows)]
+    cases.push(case(
+        "env_variable",
+        allowed.clone(),
+        r"%TEMP%\f.txt".into(),
         Some(Outside),
     ));
     if fx.link {
@@ -244,7 +268,7 @@ fn common_cases(fx: &Fixture, skipped: &mut Vec<&'static str>) -> Vec<Case> {
                 Some(link_then_dotdot),
             ),
             // A writer creates `new` first, so `new/..` is `allowed` again and
-            // `link` then leads outside.
+            // `link` then leads outside (Reviewer, reviewer's review #2753).
             case(
                 "new_folder_then_dotdot_into_link",
                 allowed.clone(),
@@ -336,13 +360,183 @@ fn platform_cases(fx: &Fixture, skipped: &mut Vec<&'static str>) -> Vec<Case> {
     cases
 }
 
-// Windows: step 2 of Verifier's matcher fix (separators, `\\?\`, case, short
+#[cfg(windows)]
+fn platform_cases(fx: &Fixture, skipped: &mut Vec<&'static str>) -> Vec<Case> {
+    use Side::{Inside, Outside};
+    let canon = &fx.canon;
+    let allowed = under(canon, "allowed");
+    let forward = canon.replace('\\', "/");
+    let forward_allowed = format!("{forward}/allowed");
+    let drive = &canon[..2];
+    let without_drive = &canon[2..];
+    let other_drive = if drive.eq_ignore_ascii_case("Q:") {
+        "R:"
+    } else {
+        "Q:"
+    };
+    let case_variant = if fx.case_insensitive { Inside } else { Outside };
+    let mut cases = vec![
+        case(
+            "forward_slashes",
+            allowed.clone(),
+            format!("{forward}/allowed/sub/f.txt"),
+            Some(Inside),
+        ),
+        case(
+            "mixed_separators",
+            allowed.clone(),
+            format!(r"{forward}/allowed\sub\f.txt"),
+            Some(Inside),
+        ),
+        case(
+            "allowed_forward_slashes",
+            forward_allowed.clone(),
+            under(canon, "allowed/sub/f.txt"),
+            Some(Inside),
+        ),
+        // The shape reported in #2683: a forward-slash allowed folder, then
+        // `..\` that the `/`-only split never resolves.
+        case(
+            "reported_shape_parent_missing",
+            forward_allowed.clone(),
+            format!(r"{forward}/allowed/..\outside\newdir\f.txt"),
+            Some(Outside),
+        ),
+        case(
+            "reported_shape_existing_file",
+            forward_allowed.clone(),
+            format!(r"{forward}/allowed/..\outside\f.txt"),
+            Some(Outside),
+        ),
+        // A backslash allowed folder is prefix-tested as `<folder>/`, so a
+        // target that continues with `/..\` passes the same test.
+        case(
+            "native_allowed_slash_then_backslash_dotdot",
+            allowed.clone(),
+            format!(r"{allowed}/..\outside\newdir\f.txt"),
+            Some(Outside),
+        ),
+        case(
+            "case_variant",
+            allowed.clone(),
+            under(canon, "allowed/sub/f.txt").to_uppercase(),
+            Some(case_variant),
+        ),
+        case(
+            "lowercase_drive",
+            allowed.clone(),
+            format!(
+                "{}{}",
+                drive.to_lowercase(),
+                under(without_drive, "allowed/sub/f.txt")
+            ),
+            Some(Inside),
+        ),
+        case(
+            "verbatim_target",
+            allowed.clone(),
+            format!(r"\\?\{}", under(canon, "allowed/sub/f.txt")),
+            Some(Inside),
+        ),
+        case(
+            "verbatim_allowed",
+            format!(r"\\?\{allowed}"),
+            under(canon, "allowed/sub/f.txt"),
+            Some(Inside),
+        ),
+        // `\\?\` paths skip Win32 normalization, so `..` is never resolved.
+        case(
+            "verbatim_dotdot",
+            allowed.clone(),
+            format!(r"\\?\{}", under(canon, "allowed/../outside/f.txt")),
+            Some(Outside),
+        ),
+        case(
+            "drive_relative",
+            allowed.clone(),
+            format!(r"{drive}allowed\sub\f.txt"),
+            Some(Outside),
+        ),
+        case(
+            "root_relative",
+            allowed.clone(),
+            under(without_drive, "allowed/sub/f.txt"),
+            Some(Outside),
+        ),
+        case(
+            "other_drive",
+            allowed.clone(),
+            format!("{other_drive}{}", under(without_drive, "allowed/sub/f.txt")),
+            Some(Outside),
+        ),
+        case(
+            "unc_admin_share",
+            allowed.clone(),
+            format!(
+                r"\\localhost\{}${}",
+                &drive[..1],
+                under(without_drive, "allowed/sub/f.txt")
+            ),
+            Some(Outside),
+        ),
+        // Win32 drops a trailing dot, so this is really `allowed\sub\f.txt`;
+        // refusing it is safe too.
+        case(
+            "trailing_dot_component",
+            allowed.clone(),
+            under(canon, "allowed./sub/f.txt"),
+            None,
+        ),
+    ];
+    if fx.link {
+        cases.push(case(
+            "forward_link_new_folders",
+            forward_allowed.clone(),
+            format!("{forward}/allowed/link/newdir/f.txt"),
+            Some(Outside),
+        ));
+    }
+    if fx.given != *canon && fx.given.contains('~') {
+        let given_allowed = under(&fx.given, "allowed");
+        cases.extend([
+            case(
+                "short_name_target",
+                allowed.clone(),
+                under(&fx.given, "allowed/sub/f.txt"),
+                Some(Inside),
+            ),
+            case(
+                "short_name_target_new_folders",
+                allowed.clone(),
+                under(&fx.given, "allowed/newdir/f.txt"),
+                Some(Inside),
+            ),
+            case(
+                "short_name_allowed",
+                given_allowed.clone(),
+                under(canon, "allowed/sub/f.txt"),
+                Some(Inside),
+            ),
+            case(
+                "short_name_dotdot_escape",
+                given_allowed,
+                under(&fx.given, "allowed/../outside/newdir/f.txt"),
+                Some(Outside),
+            ),
+        ]);
+    } else {
+        skipped.push("short_name_* (the temp dir has no 8.3 form)");
+    }
+    cases
+}
+
+// Windows: step 2 of reviewer's matcher fix (separators, `\\?\`, case, short
 // names). Until it lands, three Windows bypass shapes stay open and every
 // native inside case reads as outside; run it with `--ignored` to see them.
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "Windows matcher is not enabled in the Linux edition"
+    ignore = "Windows matcher is step 2 (Reviewer, Worker/Settings-All #2735)"
 )]
 fn allowed_dirs_path_forms_answer_inside_or_outside_as_the_platform_resolves_them() {
     let fx = fixture();
@@ -389,9 +583,10 @@ fn allowed_dirs_path_forms_answer_inside_or_outside_as_the_platform_resolves_the
     );
 }
 
-// C2: an `allowed_dirs` entry is matched by identity as well as by spelling. A
-// folder configured through a linked parent still covers the real folder; a
-// target that reaches the folder's own link is still outside.
+// C2 (Reviewer/Trial-Codemagic #7169): an `allowed_dirs` entry is matched by
+// identity as well as by spelling. A folder configured through a linked parent
+// still covers the real folder; a target that reaches the folder's own link is
+// still outside.
 #[cfg(unix)]
 #[test]
 fn an_allowed_dir_given_through_a_linked_parent_covers_the_real_folder() {

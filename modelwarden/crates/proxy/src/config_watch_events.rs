@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
@@ -113,32 +112,19 @@ impl WatchSet {
         match event.kind {
             EventKind::Access(_) => return EventBatch::default(),
             EventKind::Any | EventKind::Other => {
-                let mut batch = self.classify_paths(event.paths.iter(), true);
+                let mut batch = self.classify_paths(event.paths.iter());
                 if batch.requests_scan() {
                     batch.rescan_required = true;
                 }
                 return batch;
             }
-            // On Linux inotify, modifying or replacing a child inside a watched
-            // directory also emits metadata/data/create events targeting the
-            // directory path itself. Treat those as normal directory change
-            // signals rather than backend degradation; only removals or renames
-            // of the watched directory require a full rescan and rearm.
-            EventKind::Create(_)
-            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)) => {
-                return self.classify_paths(event.paths.iter(), false);
-            }
-            EventKind::Modify(_) | EventKind::Remove(_) => {}
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {}
         }
 
-        self.classify_paths(event.paths.iter(), true)
+        self.classify_paths(event.paths.iter())
     }
 
-    fn classify_paths<'a>(
-        &self,
-        paths: impl Iterator<Item = &'a PathBuf>,
-        directory_is_uncertain: bool,
-    ) -> EventBatch {
+    fn classify_paths<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> EventBatch {
         let mut batch = EventBatch::default();
         let mut saw_path = false;
         for path in paths {
@@ -154,12 +140,7 @@ impl WatchSet {
                 batch.protected_changed |= roles.protected;
             }
             if self.directories.contains(path) {
-                if directory_is_uncertain {
-                    batch.rescan_required = true;
-                } else if let Some(roles) = self.parent_roles.get(path) {
-                    batch.config_changed |= roles.config;
-                    batch.protected_changed |= roles.protected;
-                }
+                batch.rescan_required = true;
             }
         }
         if !saw_path {

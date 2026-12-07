@@ -26,10 +26,10 @@ type TextChannel = (u64, u64);
 /// Derives each session's verification token from a private key, so a session
 /// keeps one token for the detector's lifetime: its system text stays byte
 /// identical across turns and provider prompt caches keep hitting (a fresh
-/// token per request changed the prompt on every turn). Nothing is stored per
-/// session, so nothing grows and no eviction can mint a new token mid-session.
-/// A detector-setting change or restart builds a new detector with a new key,
-/// which is the reset the settings describe.
+/// token per request changed the prompt on every turn, review #4580). Nothing
+/// is stored per session, so nothing grows and no eviction can mint a new
+/// token mid-session. A detector-setting change or restart builds a new
+/// detector with a new key, which is the reset the settings describe.
 pub struct OutputLeakageDetector {
     config: OutputLeakageConfig,
     key: [u8; 32],
@@ -101,6 +101,8 @@ impl OutputLeakageDetector {
             marker,
             token_len,
             tails: BTreeMap::new(),
+            channel_lru: BTreeMap::new(),
+            lru_seq: 0,
             detected: false,
             event_taken: false,
             incomplete: false,
@@ -115,6 +117,8 @@ pub struct OutputLeakageScan {
     marker: Vec<u8>,
     token_len: usize,
     tails: BTreeMap<TextChannel, Vec<u8>>,
+    channel_lru: BTreeMap<TextChannel, u64>,
+    lru_seq: u64,
     detected: bool,
     event_taken: bool,
     incomplete: bool,
@@ -199,11 +203,23 @@ impl OutputLeakageScan {
         if self.contains_known(text.as_bytes()) {
             self.detected = true;
             self.tails.clear();
+            self.channel_lru.clear();
             return true;
         }
+        // BUG-014-06: When exceeding MAX_TEXT_CHANNELS, record `incomplete = true`
+        // AND evict the least-recently-used channel instead of silently dropping
+        // cross-chunk tail tracking on newly active channels.
         if !self.tails.contains_key(&channel) && self.tails.len() >= MAX_TEXT_CHANNELS {
             self.incomplete = true;
-            return false;
+            if let Some(evict) = self
+                .channel_lru
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(ch, _)| *ch)
+            {
+                self.tails.remove(&evict);
+                self.channel_lru.remove(&evict);
+            }
         }
         let bytes = text.as_bytes();
         let mut tail = self.tails.remove(&channel).unwrap_or_default();
@@ -214,6 +230,7 @@ impl OutputLeakageScan {
         if self.contains_known(&boundary) {
             self.detected = true;
             self.tails.clear();
+            self.channel_lru.clear();
             return true;
         }
         let keep = self.token_len - 1;
@@ -226,6 +243,8 @@ impl OutputLeakageScan {
                 tail.drain(..tail.len() - keep);
             }
         }
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        self.channel_lru.insert(channel, self.lru_seq);
         self.tails.insert(channel, tail);
         false
     }
@@ -234,9 +253,11 @@ impl OutputLeakageScan {
     /// with a different choice/block. Byte tails need not begin at UTF-8 boundaries.
     pub fn observe_snapshot(&mut self, channel: TextChannel, text: &str) -> bool {
         self.tails.remove(&channel);
+        self.channel_lru.remove(&channel);
         if !self.detected && self.contains_known(text.as_bytes()) {
             self.detected = true;
             self.tails.clear();
+            self.channel_lru.clear();
             true
         } else {
             false

@@ -13,13 +13,12 @@ use crate::server::AppState;
 use crate::step_up::{OperatorAudit, OperatorAuditRecord};
 
 /// The dashboard's [`OperatorAudit`], backed by the proxy's audit chain.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ProxyOperatorAudit {
     state: AppState,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ProxyOperatorAudit {
+    #[allow(dead_code)]
     pub(crate) fn new(state: AppState) -> Self {
         Self { state }
     }
@@ -31,7 +30,7 @@ impl OperatorAudit for ProxyOperatorAudit {
         record: OperatorAuditRecord<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let config = self.state.config.read().await.clone();
+            let config = crate::free_config::effective_config(&*self.state.config.read().await);
             let mut detail = json!({"step_up_action": record.action.id()});
             if let Some(reason) = record.reason {
                 detail["reason"] = json!(reason);

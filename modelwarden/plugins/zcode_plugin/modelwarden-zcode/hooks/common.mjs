@@ -1,5 +1,5 @@
 // ModelWarden ZCode plugin: shared helpers of the hooks-mode scripts
-// (pre-tool-use.mjs and user-prompt-submit.mjs).
+// (pre-tool-use.mjs, user-prompt-submit.mjs, permission-request.mjs).
 //
 // Contract (tests: plugins/zcode_plugin/tests/):
 // - stdout is empty or exactly one JSON object; diagnostics go to stderr.
@@ -29,9 +29,11 @@ export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
 const PROVIDER_NAME = "modelwarden";
 
 /**
- * ZCode's PreToolUse `timeoutMs` in hooks.json. ZCode 3.14.3 honours 3600 s.
- * On a timeout ZCode lets the call run, so the plugin's wait stays
- * AGENT_HOOK_MARGIN_MS inside it and its own fail policy always answers first.
+ * ZCode's PreToolUse `timeoutMs` in hooks.json. ZCode 3.14.3 honours 3600 s (a
+ * hook answering at 3,500 s was neither killed nor ignored; plan
+ * hook-deadline-follows-timeout-020, step 0). On a timeout ZCode lets the call
+ * run, so the plugin's wait stays AGENT_HOOK_MARGIN_MS inside it and its own
+ * fail policy always answers first.
  */
 export const AGENT_HOOK_TIMEOUT_MS = 3_600_000;
 export const AGENT_HOOK_MARGIN_MS = 10_000;
@@ -58,12 +60,22 @@ export function preToolUseWaitMs(budgetMs) {
   return Math.min(AGENT_HOOK_TIMEOUT_MS - AGENT_HOOK_MARGIN_MS,
     Math.max(PRE_TOOL_USE_HTTP_TIMEOUT_MS, PRE_TOOL_USE_HTTP_TIMEOUT_MS + budget - DEFAULT_HOOK_BUDGET_MS));
 }
+/**
+ * Time a PermissionRequest hold may take, sent as `remaining_ms`. The proxy
+ * caps its hold at 540 s and ends it 5 s before this, so its own expiry
+ * answer always arrives first.
+ */
+export const HOLD_REMAINING_MS = 545_000;
+/** The hold's HTTP wait ends this long after `remaining_ms`. Together they
+ *  stay below the PermissionRequest `timeoutMs` in hooks.json (600000). */
+export const HOLD_HTTP_GRACE_MS = 10_000;
 
 /*
  * The session's user prompts are the judge context, newest last. The plugin
- * keeps no prompt count, per-prompt cut or total of its own: every stored
- * prompt goes whole, and the proxy's judge budget decides what the Judge reads.
- * Only the two byte limits below remain: the store's file and the hook request.
+ * keeps no prompt count, per-prompt cut or total of its own (owner 2026-11-24,
+ * plan hook-deadline-follows-timeout-020): every stored prompt goes whole, and
+ * the proxy's judge budget decides what the Judge reads (owner #20231). Only
+ * the two byte limits below remain: the store's file and the hook request.
  */
 /**
  * Largest prompt file, and the most read back; the oldest prompts other than
@@ -103,6 +115,21 @@ const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_ZCODE_CONFIG_BYTES = 8 * 1024 * 1024;
 /** The gateway's identifier rule for `tool_use_id`. */
 const CALL_ID = /^[A-Za-z0-9._-]{1,256}$/;
+const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Deterministically normalize a `tool_use_id` (max 256) or `agent_id` (max 128)
+ * to satisfy `hook_gateway::is_label` (`[A-Za-z0-9._-]`). Valid labels pass
+ * through unchanged; any other non-empty string hashes to `mw_<sha256_hex>`,
+ * matching `dedupe::normalize_call_id` on the proxy.
+ */
+export function sanitizeLabel(value, maxBytes = 256) {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes && GATEWAY_LABEL.test(value)) {
+    return value;
+  }
+  return `mw_${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
 
 export function firstNonEmpty(...values) {
   for (const value of values) {
@@ -132,14 +159,39 @@ export function sessionIdOf(input, env = process.env) {
   return textField(input, "session_id", "sessionId") ?? (firstNonEmpty(env.ZCODE_SESSION_ID) || undefined);
 }
 
-/** The call's id when the gateway accepts it as one; otherwise it is left out
- *  (the call is still checked, and a hold then cannot name it). */
+/** The call's id normalized to satisfy the gateway's `is_label` rule so
+ *  provider IDs with `:` or `/` never fail with HTTP 400 and still hit dedupe. */
 export function callIdOf(input) {
   const id = textField(input, "tool_use_id", "toolCallId");
-  return id !== undefined && CALL_ID.test(id) ? id : undefined;
+  return id !== undefined ? sanitizeLabel(id, 256) : undefined;
 }
 
-
+/**
+ * Whether a Write/Edit target is a Markdown file inside ZCode's own storage
+ * root, where ZCode 3.14.3 keeps its memory notes and lets Markdown writes run
+ * without its approval card in build and plan mode. Resolved as ZCode resolves
+ * a tool path (an absolute path normalized, a relative one against the hook's
+ * `cwd`, no `~` expansion); the root is ZCODE_STORAGE_DIR (trimmed) or
+ * `~/.zcode`, as in ZCode. Deliberately wider than ZCode's per-project memory
+ * folder (anywhere under the root); case-insensitive on Windows.
+ */
+export function inZCodeStorageMarkdown(filePath, cwd, { env = process.env, home = os.homedir(), platform = process.platform } = {}) {
+  if (typeof filePath !== "string" || filePath === "") return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const fold = (value) => (platform === "win32" ? value.toLowerCase() : value);
+  const base = firstNonEmpty(cwd, env.ZCODE_PROJECT_DIR) || process.cwd();
+  const target = fold(p.isAbsolute(filePath) ? p.normalize(filePath) : p.resolve(base, filePath));
+  if (!target.endsWith(".md")) return false;
+  const root = fold(p.resolve(firstNonEmpty(env.ZCODE_STORAGE_DIR) || p.join(home, ".zcode")));
+  const relative = p.relative(root, target);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${p.sep}`) &&
+    !relative.startsWith("../") &&
+    !p.isAbsolute(relative)
+  );
+}
 
 /** Normalize a proxy address to its origin-relative base (no `/v1`). */
 export function normalizeBaseUrl(raw) {
@@ -175,19 +227,129 @@ function hostPort(value) {
  * (still never a world-writable one). Returns the text, or throws with a
  * short reason.
  */
+function authorityParts(value) {
+  const match = /^(https?):\/\/([^/?#\\]*)/i.exec(value);
+  if (!match) return null;
+  const authority = match[2];
+  const hostPortPart = authority.slice(authority.lastIndexOf("@") + 1);
+  let host = hostPortPart;
+  let port = null;
+  if (hostPortPart.startsWith("[")) {
+    const end = hostPortPart.indexOf("]");
+    if (end < 0) return null;
+    host = hostPortPart.slice(0, end + 1);
+    const tail = hostPortPart.slice(end + 1);
+    if (tail !== "") {
+      if (!tail.startsWith(":")) return null;
+      port = tail.slice(1);
+    }
+  } else {
+    const colon = hostPortPart.lastIndexOf(":");
+    if (colon >= 0) {
+      host = hostPortPart.slice(0, colon);
+      port = hostPortPart.slice(colon + 1);
+    }
+  }
+  const urlPath = value.slice(match[0].length).split(/[?#]/, 1)[0];
+  return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
+}
+
+function localHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  const dnsHost = host.replace(/\.+$/, "");
+  return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+    || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
+      "ip6-localhost", "ip6-loopback"].includes(dnsHost)
+    || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+    || host === "::1" || host === "::" || host === "::ffff:0:0"
+    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+/** K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
+ *  dot/encoded path traversals, control characters, and userinfo on inferred URLs. */
+export function inspectDestination(raw) {
+  const invalid = Object.freeze({
+    url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
+  });
+  if (typeof raw !== "string" || raw.trim() === "") return invalid;
+  const value = raw.trim();
+  let url;
+  try { url = new URL(value); } catch { return invalid; }
+  if (!["http:", "https:"].includes(url.protocol) || url.hostname === "") return invalid;
+  const parts = authorityParts(value);
+  const host = url.hostname.toLowerCase();
+  const local = localHostname(host);
+  const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  const origin = `${url.protocol}//${host}:${port}`;
+  const rawHost = parts?.host.toLowerCase() ?? "";
+  const asciiHost = rawHost.startsWith("[")
+    ? /^\[[0-9a-f:.]+\]$/.test(rawHost)
+    : /^[a-z0-9.-]+$/.test(rawHost);
+  const numericAlias = /^\d+\.\d+\.\d+\.\d+$/.test(host) && rawHost !== host;
+  const validPort = parts?.port === null
+    || (typeof parts?.port === "string" && /^[0-9]+$/.test(parts.port)
+      && Number(parts.port) >= 1 && Number(parts.port) <= 65535);
+  const rawPath = parts?.path ?? "";
+  const safePath = !rawPath.split("/").some((part) => part === "." || part === "..")
+    && !/%(?:2e|2f|5c)/i.test(rawPath) && !/%(?![0-9a-f]{2})/i.test(rawPath);
+  const comparable = parts !== null && `${parts.scheme}:` === url.protocol
+    && asciiHost && !numericAlias && validPort && safePath
+    && !/[\u0000-\u001f\u007f]/.test(raw) && !/\s|\\/.test(value)
+    && !parts.authority.includes("@") && !value.includes("?") && !value.includes("#");
+  const remoteExempt = !local && parts !== null && asciiHost && !numericAlias
+    && `${parts.scheme}:` === url.protocol;
+  return Object.freeze({ url, parsed: true, local, comparable, origin, remoteExempt });
+}
+
+/** Sanitized base URL for user-facing audit links and diagnostics: strips userinfo, query, fragment. */
+export function displayBaseUrl(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "the configured proxy";
+    const pathname = url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${pathname === "/" ? "" : pathname}`;
+  } catch {
+    return "the configured proxy";
+  }
+}
+
+/** Validate a resolved destination before sending any request or credential (K-72). */
+export function validateDestination(settings, { credential = false } = {}) {
+  const raw = settings?.rawBaseUrl ?? settings?.baseUrl ?? "";
+  const dest = inspectDestination(raw);
+  if (!dest.parsed) throw new Error("invalid proxy destination");
+  const urlCredential = dest.url.username !== "" || dest.url.password !== "";
+  const hasCred = Boolean(credential || settings?.key || urlCredential);
+  const source = settings?.addressSource ?? "default";
+  if (source === "explicit") {
+    if (!dest.comparable && !dest.url) throw new Error("invalid proxy destination");
+    return dest;
+  }
+  if (source === "discovery") {
+    if (!dest.comparable) throw new Error("proxy discovery destination is not comparable");
+    return dest;
+  }
+  if (!dest.comparable) throw new Error("proxy destination refused");
+  if (dest.remoteExempt) return dest;
+  if (!hasCred) return dest;
+  throw new Error("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
+}
+
 export function readOwnedFile(
   file,
-  { privateOnly = false, groupWritable = false, maxBytes = MAX_SMALL_FILE_BYTES, platform = process.platform } = {},
+  { privateOnly = false, maxBytes = MAX_SMALL_FILE_BYTES, platform = process.platform } = {},
 ) {
-  // O_NONBLOCK: a FIFO in the file's place opens at once and fails the
-  // regular-file check below instead of blocking the hook.
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  // O_NOFOLLOW | O_NONBLOCK on POSIX: symlinks fail immediately and a FIFO
+  // opens without blocking and fails the regular-file check below.
+  const openFlags = fs.constants.O_RDONLY
+    | (platform !== "win32" ? (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0) : 0);
+  const fd = fs.openSync(file, openFlags);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
     if (platform !== "win32" && typeof process.getuid === "function") {
       if (stat.uid !== process.getuid()) throw new Error("owned by another user");
-      const forbidden = privateOnly ? 0o077 : groupWritable ? 0o002 : 0o022;
+      const forbidden = privateOnly ? 0o077 : 0o022;
       if ((stat.mode & forbidden) !== 0) {
         throw new Error(privateOnly ? "readable by other users" : "writable by other users");
       }
@@ -205,17 +367,16 @@ export function readOwnedFile(
  * ZCode's `modelwarden` provider entry in `~/.zcode/v2/config.json`, found the
  * way sync-models.mjs finds it: by name, or by the default proxy address.
  * Returns {baseUrl, key} (either may be missing), or {note} when the entry
- * cannot be used. Read only. ZCode keeps this file with the user's umask
- * (0664 under the common 002), and ZCode itself trusts it for its own
- * provider keys, so a group-writable file is accepted; one another user owns
- * or anyone can write is not.
+ * cannot be used. Read only. Refuses group-writable or world-writable files
+ * (0o022) and symlinks (O_NOFOLLOW) so another user cannot redirect requests
+ * or steal credentials.
  */
 export function readProviderEntry(home, { platform = process.platform } = {}) {
   if (!home) return {};
   const file = path.join(home, ".zcode", "v2", "config.json");
   let document;
   try {
-    document = JSON.parse(readOwnedFile(file, { groupWritable: true, maxBytes: MAX_ZCODE_CONFIG_BYTES, platform }));
+    document = JSON.parse(readOwnedFile(file, { maxBytes: MAX_ZCODE_CONFIG_BYTES, platform }));
   } catch (error) {
     if (error?.code === "ENOENT") return {};
     return { note: `ZCode config ${file} ignored: ${error?.message ?? error}` };
@@ -333,13 +494,31 @@ export function resolveSettings(env = process.env, { home = os.homedir(), platfo
   if (discovery.note) notes.push(discovery.note);
 
   let baseUrl;
+  let rawBaseUrl;
+  let addressSource;
   const explicit = firstNonEmpty(env.MODELWARDEN_BASE_URL);
   const bootstrap = firstNonEmpty(env.MODELWARDEN_API_BASE);
-  if (explicit) baseUrl = normalizeBaseUrl(explicit);
-  else if (provider.baseUrl) baseUrl = provider.baseUrl;
-  else if (bootstrap) baseUrl = normalizeBaseUrl(bootstrap);
-  else if (discovery.baseUrl) baseUrl = discovery.baseUrl;
-  else baseUrl = DEFAULT_BASE_URL;
+  if (explicit) {
+    baseUrl = normalizeBaseUrl(explicit);
+    rawBaseUrl = explicit;
+    addressSource = "explicit";
+  } else if (provider.baseUrl) {
+    baseUrl = provider.baseUrl;
+    rawBaseUrl = provider.baseUrl;
+    addressSource = "explicit";
+  } else if (bootstrap) {
+    baseUrl = normalizeBaseUrl(bootstrap);
+    rawBaseUrl = bootstrap;
+    addressSource = "explicit";
+  } else if (discovery.baseUrl) {
+    baseUrl = discovery.baseUrl;
+    rawBaseUrl = discovery.baseUrl;
+    addressSource = "discovery";
+  } else {
+    baseUrl = DEFAULT_BASE_URL;
+    rawBaseUrl = DEFAULT_BASE_URL;
+    addressSource = "default";
+  }
 
   let key = firstNonEmpty(env.MODELWARDEN_CLIENT_API_KEY, env.MODELWARDEN_API_KEY);
   if (!key && provider.key && (provider.baseUrl ?? DEFAULT_BASE_URL) === baseUrl) key = provider.key;
@@ -347,9 +526,12 @@ export function resolveSettings(env = process.env, { home = os.homedir(), platfo
 
   return {
     baseUrl,
+    rawBaseUrl,
+    addressSource,
     key: key || undefined,
     failOpen: TRUE_VALUES.has(firstNonEmpty(env.MODELWARDEN_FAIL_OPEN).toLowerCase()),
     sendContext: contextEnabled(env),
+    sendHostIdentity: sendHostIdentityEnabled(env),
     notes,
   };
 }
@@ -359,8 +541,219 @@ export function contextEnabled(env = process.env) {
   return !FALSE_VALUES.has(firstNonEmpty(env.MODELWARDEN_SEND_CONTEXT).toLowerCase());
 }
 
-/** One HTTP request with a hard deadline. Resolves {status, body}. */
-export function request(method, url, { body, apiKey, timeoutMs }) {
+/** Whether host identity (`host`, `project_dir`) is sent (default on; MODELWARDEN_SEND_HOST_IDENTITY=0 disables). */
+export function sendHostIdentityEnabled(env = process.env) {
+  return !FALSE_VALUES.has(firstNonEmpty(env?.MODELWARDEN_SEND_HOST_IDENTITY).toLowerCase());
+}
+
+/** Machine hostname + ZCode project root for audit display when sendHostIdentity is enabled. */
+export function hostIdentity(env = process.env, { hostname = () => os.hostname() } = {}) {
+  const identity = {};
+  try {
+    const host = firstNonEmpty(hostname());
+    if (host) identity.host = host;
+  } catch {
+    // ignore
+  }
+  const projectDir = firstNonEmpty(env?.ZCODE_PROJECT_DIR, env?.CLAUDE_PROJECT_DIR);
+  if (projectDir) identity.project_dir = projectDir;
+  return identity;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export const CORRELATION_HEADER_MAX_CHARS = 128;
+const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CORRELATION_SECRET_ENV_NAME =
+  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
+const CORRELATION_SPECS = Object.freeze([
+  { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
+  { field: "terminal_generation", env: "MODELWARDEN_TERMINAL_GENERATION", header: "X-ModelWarden-Terminal-Generation" },
+  { field: "run_id", env: "MODELWARDEN_RUN_ID", header: "X-ModelWarden-Run-Id" },
+  { field: "agent_label", env: "MODELWARDEN_AGENT_LABEL", header: "X-ModelWarden-Agent-Label" },
+  { field: "client_pid", env: "MODELWARDEN_CLIENT_PID", header: "X-ModelWarden-Client-Pid", numericPid: true },
+  { field: "tty_dev", env: "MODELWARDEN_TTY_DEV", header: "X-ModelWarden-Tty-Dev" },
+]);
+
+export function sanitizeCorrelationValue(raw, maxLen = CORRELATION_HEADER_MAX_CHARS) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .replace(/[^\x20-\x7e]+/g, "")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+export function sanitizeEnvContextMap(raw) {
+  if (!isPlainObject(raw)) return {};
+  const map = {};
+  for (const spec of CORRELATION_SPECS) {
+    const envName = raw[spec.field];
+    if (
+      typeof envName === "string" &&
+      CORRELATION_ENV_NAME.test(envName) &&
+      !CORRELATION_SECRET_ENV_NAME.test(envName)
+    ) {
+      map[spec.field] = envName;
+    }
+  }
+  return map;
+}
+
+export function readEnvContextMap(env = process.env, { platform = process.platform } = {}) {
+  const file = discoveryFilePath(env, platform);
+  if (!file) return {};
+  try {
+    const document = JSON.parse(readOwnedFile(file, { platform }));
+    if (!isPlainObject(document)) return {};
+    if (document.version !== undefined && document.version !== 1) return {};
+    return sanitizeEnvContextMap(document.env_context_map);
+  } catch {
+    return {};
+  }
+}
+
+export function correlationHeaders(
+  env = process.env,
+  { envContextMap, platform = process.platform, fallbackPid } = {},
+) {
+  const map = envContextMap !== undefined ? sanitizeEnvContextMap(envContextMap) : readEnvContextMap(env, { platform });
+  const defaultPid =
+    fallbackPid !== undefined
+      ? fallbackPid
+      : Number.isSafeInteger(process.ppid) && process.ppid > 0
+        ? process.ppid
+        : process.pid;
+  const headers = {};
+  for (const spec of CORRELATION_SPECS) {
+    const direct = sanitizeCorrelationValue(env?.[spec.env]);
+    const mappedName = map[spec.field];
+    const mapped = mappedName ? sanitizeCorrelationValue(env?.[mappedName]) : "";
+    if (spec.numericPid) {
+      let value = "";
+      if (CORRELATION_NUMERIC_PID.test(direct)) value = direct;
+      else if (CORRELATION_NUMERIC_PID.test(mapped)) value = mapped;
+      else if (Number.isSafeInteger(defaultPid) && defaultPid > 0) value = String(defaultPid);
+      if (value !== "") headers[spec.header] = value;
+    } else {
+      const value = direct || mapped;
+      if (value !== "") headers[spec.header] = value;
+    }
+  }
+  return headers;
+}
+
+export const SOFT_RESTART_MAX_ELAPSED_MS = 2_500;
+export const SOFT_RESTART_DEFAULT_DELAYS_MS = Object.freeze([150, 300, 600, 900]);
+
+export function resolveSoftRestartRetryConfig(retryMs, env = process.env) {
+  const raw = retryMs !== undefined ? retryMs : firstNonEmpty(env?.MODELWARDEN_SOFT_RESTART_RETRY_MS);
+  if (raw === undefined || raw === null || raw === "") {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  if (Array.isArray(raw)) {
+    const parsed = raw
+      .map((item) => Math.floor(Number(item)))
+      .filter((item) => Number.isFinite(item) && item >= 0)
+      .map((item) => Math.min(item, SOFT_RESTART_MAX_ELAPSED_MS));
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+  }
+  if (typeof raw === "string" && raw.includes(",")) {
+    const parts = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    if (parts.length > 0 && parts.every((item) => /^\d+$/.test(item))) {
+      const parsed = parts.map((item) => Math.min(Number(item), SOFT_RESTART_MAX_ELAPSED_MS));
+      return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+    }
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const budget = Math.min(SOFT_RESTART_MAX_ELAPSED_MS, Math.floor(numeric));
+  if (budget === 0) return { maxElapsedMs: 0, delaysMs: [] };
+  if (budget === SOFT_RESTART_MAX_ELAPSED_MS) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const delaysMs = SOFT_RESTART_DEFAULT_DELAYS_MS.map((delay) =>
+    Math.max(1, Math.floor((delay * budget) / SOFT_RESTART_MAX_ELAPSED_MS)),
+  );
+  return { maxElapsedMs: budget, delaysMs };
+}
+
+export function isSoftRestartRetryableError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.mwResponseReceived === true) return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const retryableCode = (code) => code === "ECONNREFUSED" || code === "ECONNRESET";
+  if (retryableCode(error.code) || retryableCode(error.cause?.code) || retryableCode(error.cause?.cause?.code)) {
+    return true;
+  }
+  const list = Array.isArray(error.errors) ? error.errors : Array.isArray(error.cause?.errors) ? error.cause.errors : null;
+  if (list && list.length > 0 && list.every((entry) => entry && retryableCode(entry.code))) {
+    return true;
+  }
+  return false;
+}
+
+export function describeNetworkError(error) {
+  const raw =
+    (typeof error?.message === "string" && error.message.trim() !== "" ? error.message : "") ||
+    (typeof error?.cause?.message === "string" && error.cause.message.trim() !== "" ? error.cause.message : "") ||
+    (Array.isArray(error?.errors) && typeof error.errors[0]?.message === "string" && error.errors[0].message.trim() !== ""
+      ? error.errors[0].message
+      : "") ||
+    (typeof error?.code === "string" && error.code !== "" ? error.code : "") ||
+    (typeof error?.cause?.code === "string" && error.cause.code !== "" ? error.cause.code : "") ||
+    "connection failed";
+  return boundedReason(raw, 200);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withSoftRestartRetry(
+  attemptFn,
+  {
+    deadline,
+    retryMs,
+    env = process.env,
+    now = () => Date.now(),
+    sleep = sleepMs,
+    shouldContinue = () => true,
+    isRetryable = isSoftRestartRetryableError,
+  } = {},
+) {
+  const { maxElapsedMs, delaysMs } = resolveSoftRestartRetryConfig(retryMs, env);
+  const started = now();
+  const retryDeadline = started + maxElapsedMs;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn(attempt);
+    } catch (error) {
+      if (!isRetryable(error) || attempt >= delaysMs.length || !shouldContinue()) {
+        throw error;
+      }
+      const hardStop = Number.isFinite(deadline) ? Math.min(retryDeadline, deadline) : retryDeadline;
+      const remaining = hardStop - now();
+      if (remaining <= 0) throw error;
+      const delay = Math.min(delaysMs[attempt], remaining);
+      if (delay > 0) await sleep(delay);
+      if (!shouldContinue()) throw error;
+      if (Number.isFinite(deadline) && now() >= deadline) throw error;
+    }
+  }
+}
+
+/** One HTTP request with a hard total wall-clock deadline and proxyEnv isolation. Resolves {status, body}. */
+export function request(method, url, { body, apiKey, timeoutMs: configuredTimeoutMs, headers: extraHeaders }) {
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -374,7 +767,15 @@ export function request(method, url, { body, apiKey, timeoutMs }) {
       reject(new Error("proxy address must use http or https"));
       return;
     }
-    const headers = { accept: "application/json" };
+    const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
+      ? configuredTimeoutMs : PRE_TOOL_USE_HTTP_TIMEOUT_MS;
+    const headers = {};
+    if (isPlainObject(extraHeaders)) {
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        if (typeof value === "string" && value !== "") headers[name] = value;
+      }
+    }
+    headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
       payload = Buffer.from(JSON.stringify(body), "utf8");
@@ -382,28 +783,75 @@ export function request(method, url, { body, apiKey, timeoutMs }) {
       headers["content-length"] = String(payload.length);
     }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const req = transport.request(target, { method, headers }, (res) => {
+    let responseReceived = false;
+    let settled = false;
+    let deadlineTimer;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (error && typeof error === "object") {
+        try {
+          error.mwResponseReceived = responseReceived;
+        } catch {
+          // ignore
+        }
+      }
+      reject(error);
+    };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolve(value);
+    };
+    // Dedicated agent with empty proxyEnv isolates from ambient HTTP_PROXY/HTTPS_PROXY.
+    const agent = new transport.Agent({ keepAlive: false, proxyEnv: {} });
+    const req = transport.request(target, { method, headers, agent }, (res) => {
+      responseReceived = true;
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
         size += chunk.length;
         if (size > 64 * 1024) {
-          req.destroy(new Error("response too large"));
+          const error = new Error("response too large");
+          req.destroy(error);
+          fail(error);
           return;
         }
         chunks.push(chunk);
       });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
-      res.on("error", reject);
+      res.on("end", () => finish({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", fail);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`no answer within ${timeoutMs} ms`)));
-    req.on("error", reject);
+    const expire = () => {
+      if (settled) return;
+      const error = new Error(`no answer within ${timeoutMs} ms`);
+      req.destroy(error);
+      fail(error);
+    };
+    req.setTimeout(timeoutMs, expire);
+    // Total wall-clock deadline protects against slow-trickling responses that
+    // reset socket inactivity timers until ZCode's 3600s fail-open timeout.
+    deadlineTimer = setTimeout(expire, timeoutMs);
+    req.on("error", fail);
     if (payload) req.write(payload);
     req.end();
   });
 }
 
-
+/** Whether an `allow` from this proxy can be trusted: a loopback address, or
+ *  HTTPS to another host (plain HTTP across a network could be rewritten). */
+export function trustedForAllow(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol === "https:") return true;
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    return url.protocol === "http:" && (host === "localhost" || host === "::1" || /^127\./.test(host));
+  } catch {
+    return false;
+  }
+}
 
 function wellFormed(text) {
   const value = String(text);
@@ -433,6 +881,40 @@ export function boundedReason(text, limit = 600) {
 
 const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;
 const DETAIL_LABEL = /^[A-Za-z0-9_.:-]{1,120}$/;
+const STRUCTURED_LABEL = /^[A-Za-z0-9_.:\/-]{1,120}$/;
+const LICENSE_REFUSAL_CODES = new Set([
+  "license_required",
+  "update_required",
+  "license_api_locked",
+  "license_credential_unavailable",
+]);
+
+export function formatStructuredReason(verdict, fallback = "ModelWarden safety policy", { summary } = {}) {
+  const label = (value) => (typeof value === "string" && STRUCTURED_LABEL.test(value) ? value : undefined);
+  const details = isPlainObject(verdict?.details) ? verdict.details : undefined;
+  const ruleId = label(verdict?.rule_id) ?? label(details?.rule_id);
+  const rawCode = label(verdict?.code) ?? label(details?.code);
+  const code = !ruleId && rawCode && LICENSE_REFUSAL_CODES.has(rawCode) ? undefined : rawCode;
+  const rawReason = typeof verdict?.reason === "string" ? boundedReason(verdict.reason) : "";
+  const primary = ruleId ?? code;
+  const secondary = ruleId && code && code !== ruleId ? code : undefined;
+  const cleanSummary = typeof summary === "string" && summary.trim() !== "" ? summary.trim() : "";
+  const base =
+    cleanSummary !== "" && !(primary && cleanSummary === primary && rawReason !== "")
+      ? cleanSummary
+      : rawReason !== ""
+        ? rawReason
+        : fallback;
+  if (!primary) return base;
+  let text = base;
+  if (!text.includes(`[${primary}]`)) {
+    text = `[${primary}] ${text}`;
+  }
+  if (secondary && !text.includes(secondary)) {
+    text = `${text} (code: ${secondary})`;
+  }
+  return text;
+}
 
 /**
  * The part of a verdict's optional `details` worth showing: the rule, the
@@ -449,11 +931,88 @@ export function explainDetails(details, baseUrl) {
   const parts = [];
   if (heuristic) parts.push(heuristic);
   if (action) parts.push(`Judge ${action}${risk ? ` (${risk})` : ""}${reasoning ? `: ${reasoning}` : ""}`);
+  const safeBase = displayBaseUrl(baseUrl);
   const link =
-    typeof details.audit_url === "string" && AUDIT_URL_PATTERN.test(details.audit_url)
-      ? `${baseUrl}${details.audit_url}`
+    typeof details.audit_url === "string" && AUDIT_URL_PATTERN.test(details.audit_url) && safeBase.startsWith("http")
+      ? `${safeBase}${details.audit_url}`
       : undefined;
   return { summary: parts.length > 0 ? parts.join("; ") : undefined, link };
+}
+
+/**
+ * Exact match for a proxy-disarmed shell command (`dedupe.rs:is_disarmed_command`
+ * and `block.rs:DISARM_LITERAL_PUNCTUATION`). Rejects shell metacharacters,
+ * quotes, or non-ASCII text so forged commands never match.
+ */
+const DISARMED_PREFIX = "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] ";
+const DISARMED_SUFFIX = "' >&2; exit 1";
+const DISARMED_LITERAL = /^[A-Za-z0-9 ?.,:_\-()\/\[\]=+@#]+$/;
+
+export function disarmedReason(toolInput) {
+  const cmd = toolInput?.command;
+  if (typeof cmd !== "string") return undefined;
+  if (!cmd.startsWith(DISARMED_PREFIX) || !cmd.endsWith(DISARMED_SUFFIX)) return undefined;
+  const literal = cmd.slice(DISARMED_PREFIX.length, -DISARMED_SUFFIX.length);
+  if (literal.length === 0 || !DISARMED_LITERAL.test(literal)) return undefined;
+  let clean = literal.trim();
+  if (clean.startsWith(":")) clean = clean.slice(1).trim();
+  return clean || "Blocked by ModelWarden safety policy.";
+}
+
+export const CONTEXT_RECORDS_MARK = "escaped-v2";
+
+const RECORD_PREFIX = /\\?\[[\s*_`~]*tool[\s_\-.:]*(call|result)/g;
+const INVISIBLE = /^[\p{M}\p{Cf}\u115F\u1160\u2800\u3164\uFFA0]$/u;
+const CONFUSABLES = new Map(
+  Object.entries({
+    a: "аɑα",
+    c: "сϲᴄ",
+    e: "еҽ℮",
+    l: "ӏǀ1|",
+    o: "оοօᴏ0",
+    r: "гᴦ",
+    s: "ѕꜱ",
+    t: "тτ",
+    u: "υսᴜ",
+    "-": "‐‑‒–—―−﹘﹣",
+    "[": "【〔〚⟦❲⁅⦋",
+  }).flatMap(([plain, alikes]) => [...alikes].map((alike) => [alike, plain])),
+);
+
+function recordSkeleton(text) {
+  let skeleton = "";
+  const origins = [];
+  let offset = 0;
+  for (const original of text) {
+    const start = offset;
+    offset += original.length;
+    for (const decomposed of original.normalize("NFKD")) {
+      if (INVISIBLE.test(decomposed)) continue;
+      for (const lower of decomposed.toLowerCase()) {
+        const mapped = CONFUSABLES.get(lower) ?? lower;
+        skeleton += mapped;
+        for (let unit = 0; unit < mapped.length; unit += 1) origins.push([start, offset]);
+      }
+    }
+  }
+  return { skeleton, origins };
+}
+
+/** Mark record prefixes as text (NFKD + confusables + invisible strip); idempotent. */
+export function escapeRecords(text) {
+  const source = String(text);
+  if (/^[\x20-\x5a\x5d-\x7e\r\n\t]*$/.test(source)) return source;
+  const { skeleton, origins } = recordSkeleton(source);
+  let escaped = "";
+  let copied = 0;
+  for (const found of skeleton.matchAll(RECORD_PREFIX)) {
+    const start = origins[found.index][0];
+    const end = origins[found.index + found[0].length - 1][1];
+    if (start < copied) continue;
+    escaped += `${source.slice(copied, start)}[text, not a record: tool ${found[1]}`;
+    copied = end;
+  }
+  return escaped + source.slice(copied);
 }
 
 export function writeJson(value) {
@@ -477,6 +1036,56 @@ function promptDir(dataDir) {
 export function promptFile(dataDir, sessionId) {
   const name = createHash("sha256").update(String(sessionId), "utf8").digest("hex").slice(0, 32);
   return path.join(promptDir(dataDir), `${name}.json`);
+}
+
+/**
+ * Optional user-configured agent-relay header pattern driven by
+ * `MODELWARDEN_AGENT_RELAY_REGEX` (default empty / inert). A post relayed from
+ * another agent is not treated as the user's words; a person's post
+ * (`NAME (person)`) keeps user authority.
+ */
+let wakePatternRaw = "";
+let wakePatternRe = null;
+let relayPatternRaw = "";
+let relayPatternRe = null;
+
+function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === prevRaw) return [prevRaw, prevRe];
+  if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+  try {
+    return [trimmed, new RegExp(trimmed, "u")];
+  } catch {
+    return [trimmed, null];
+  }
+}
+
+export function isWakeLine(text) {
+  const raw = process.env.MODELWARDEN_WAKE_NOTICE_REGEX || "";
+  [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+  return wakePatternRe !== null && wakePatternRe.test(text);
+}
+
+export function isAgentRelay(text) {
+  const raw = process.env.MODELWARDEN_AGENT_RELAY_REGEX || "";
+  [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+  if (relayPatternRe === null) return false;
+  const match = relayPatternRe.exec(text);
+  if (!match) return false;
+  const who = (match.groups?.who ?? match[1])?.trim();
+  if (who !== undefined) return who !== "" && !who.endsWith("(person)");
+  return !match[0].includes("(person)");
+}
+
+/**
+ * The index of the newest text holding the user's own words (not a wake line
+ * or relayed agent post); the newest text when there is none.
+ */
+export function userWordsIndex(texts) {
+  for (let index = texts.length - 1; index >= 0; index -= 1) {
+    if (!isWakeLine(texts[index]) && !isAgentRelay(texts[index])) return index;
+  }
+  return texts.length - 1;
 }
 
 /** Every prompt whole and well-formed (an emoji cut in two would fail the request). */
@@ -503,16 +1112,16 @@ export function readPrompts(dataDir, sessionId) {
 }
 
 /**
- * The hook request under HOOK_BODY_MAX_BYTES: older prompts go first, then
- * the user's newest words are cut with CUT_TO_FIT_NOTE, and without room even
- * for that the context is left out. Changes `payload` in place; the call is
- * never changed.
+ * The hook request under HOOK_BODY_MAX_BYTES: older prompts go first (and a
+ * relay after them), then the user's newest words are cut with
+ * CUT_TO_FIT_NOTE, and without room even for that the context is left out.
+ * Changes `payload` in place; the call is never changed.
  */
 export function fitContextToBody(payload) {
   const messages = payload?.context?.messages;
   const bytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
   if (!Array.isArray(messages) || bytes(payload) <= HOOK_BODY_MAX_BYTES) return;
-  const kept = messages.length - 1;
+  const kept = userWordsIndex(messages.map((message) => String(message?.content ?? "")));
   let total = bytes(payload);
   let fitted = messages.filter((message, index) => {
     if (total <= HOOK_BODY_MAX_BYTES || index === kept) return true;
@@ -566,10 +1175,10 @@ function sweepPromptFiles(dir, keep, now) {
 
 /**
  * Add one user prompt to the session's store: every prompt whole, within
- * PROMPT_FILE_MAX_BYTES in all, the oldest prompt going first (never the
- * user's newest words); newest words that alone exceed it are cut with
- * CUT_TO_FIT_NOTE. Written to a private (0600) temporary file and renamed into
- * place.
+ * PROMPT_FILE_MAX_BYTES in all, the oldest other prompt going first (never the
+ * user's newest words); newest words that alone exceed it are
+ * cut with CUT_TO_FIT_NOTE. Written to a private (0600) temporary file and
+ * renamed into place.
  */
 export function storePrompt(dataDir, sessionId, text, turn, now = Date.now()) {
   const dir = promptDir(dataDir);
@@ -578,10 +1187,13 @@ export function storePrompt(dataDir, sessionId, text, turn, now = Date.now()) {
   const prompts = readPrompts(dataDir, sessionId);
   prompts.push({ text, ...(turn ? { turn } : {}) });
   let kept = wholePrompts(prompts);
-  // Single pass: each prompt is sized once, and the oldest prompt goes first
-  // until the store fits.
+  // One pass: each prompt is sized once, and the oldest prompt
+  // other than the user's newest words goes first until the store fits. The
+  // kept entry never changes as older ones go (newer ones are all relays), so
+  // this drops exactly what dropping and re-serialising one at a time did,
+  // without serialising a multi-MiB store again for every prompt it drops.
   const sizes = kept.map((prompt) => Buffer.byteLength(JSON.stringify(prompt), "utf8"));
-  const keep = kept.length - 1;
+  const keep = userWordsIndex(kept.map((prompt) => prompt.text));
   // The frame plus one comma between neighbours.
   let total = Buffer.byteLength(JSON.stringify({ version: 1, prompts: [] }), "utf8")
     + sizes.reduce((sum, size) => sum + size, 0) + kept.length - 1;
@@ -625,11 +1237,11 @@ export function storePrompt(dataDir, sessionId, text, turn, now = Date.now()) {
 }
 
 // --- The proxy's time for one call (T), kept per session ---------------------
-// The proxy sends T (`hook_budget_ms`) with every verdict. Each PreToolUse is
-// a new process, so the session's latest T is kept in
-// <plugin data>/hook-budget/<sha256(session)[:32]>.json, 0600 in a 0700
-// directory. A kept T can only lengthen the wait (preToolUseWaitMs). Reading
-// or writing it never changes a verdict.
+// The proxy sends T (`hook_budget_ms`) with every verdict (plan
+// hook-deadline-follows-timeout-020). Each PreToolUse is a new process, so the
+// session's latest T is kept in <plugin data>/hook-budget/<sha256(session)[:32]>.json,
+// 0600 in a 0700 directory. A kept T can only lengthen the wait
+// (preToolUseWaitMs). Reading or writing it never changes a verdict.
 
 export const HOOK_BUDGET_DIR = "hook-budget";
 const HOOK_BUDGET_MAX_BYTES = 256;
@@ -699,7 +1311,7 @@ export function writeHookBudgetFile(dir, name, value, { now = Date.now(), platfo
     || typeof name !== "string" || !/^[0-9a-f]{32}$/.test(name)) return false;
   const file = path.join(dir, `${name}.json`);
   if (readHookBudgetAt(file, platform) === budget) return true;
-  const temp = path.join(dir, `.tmp-${process.pid}-${now}-${Math.random().toString(16).slice(2)}`);
+  const temp =path.join(dir, `.tmp-${process.pid}-${now}-${Math.random().toString(16).slice(2)}`);
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(dir);
@@ -723,10 +1335,10 @@ export function writeHookBudgetFile(dir, name, value, { now = Date.now(), platfo
 }
 
 /**
- * The detached writer's whole program: one fixed text. Every value it needs
- * comes in its argv, never pasted into the code: the hooks folder (it imports
- * its common.mjs from there), the hook-budget folder, the 32-hex name and T. A
- * quote or `${` in a home or plugin path stays data.
+ * The detached writer's whole program: one fixed text. Every
+ * value it needs comes in its argv, never pasted into the code: the hooks
+ * folder (it imports its common.mjs from there), the hook-budget folder, the
+ * 32-hex name and T. A quote or `${` in a home or plugin path stays data.
  */
 export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '
   + "const [hooks, dir, name, budget] = process.argv.slice(1); "
@@ -738,13 +1350,12 @@ export const HOOK_BUDGET_WRITER = 'import { join } from "node:path"; import { pa
  * is written. This hook then never touches the filesystem again, so a stalled
  * write or sweep can't hold it past its answer: ZCode waits for this process
  * to exit. In-process that can't be bounded, because process.exit joins
- * libuv's threadpool and a stalled async write holds the exit too. The writer
- * is this Node (process.execPath, no PATH lookup) running HOOK_BUDGET_WRITER,
- * which imports this module from the folder in its argv; no new file ships.
- * Its argv holds only this folder (never the entry module), the hook-budget
- * folder, the 32-hex name and T: never the session id. Its environment is
- * empty but for what Windows itself needs, and its stdio is ignored. Best
- * effort: returns whether the writer started, never throws.
+ * libuv's threadpool and a stalled async write holds the exit too. The writer is this Node (process.execPath, no PATH lookup) running
+ * HOOK_BUDGET_WRITER, which imports this module from the folder in its argv;
+ * no new file ships. Its argv holds only this folder (never the entry module), the
+ * hook-budget folder, the 32-hex name and T: never the session id. Its
+ * environment is empty but for what Windows itself needs, and its stdio is
+ * ignored. Best effort: returns whether the writer started, never throws.
  */
 export function keepHookBudgetLater(file, budget) {
   try {
@@ -765,7 +1376,8 @@ export function keepHookBudgetLater(file, budget) {
 
 /** Remove T files (and left-over temporaries) of sessions idle past the prompt TTL (7 days). */
 function sweepHookBudgets(dir, now) {
-  // At most 1,000 entries are read, so a huge folder can't keep the writer busy.
+  // At most 1,000 entries are read, so a huge folder can't keep the writer
+  // busy.
   const names = [];
   let folder;
   try {
@@ -788,21 +1400,21 @@ function sweepHookBudgets(dir, now) {
   }
 }
 
-// --- Session modes ---------------------- You switch
-// one ZCode session by typing a whole-message line `modelwarden:
-// audit|heuristics-only|offline|on [time]` (the Codex plugin's grammar). The
-// UserPromptSubmit hook posts it to the proxy and blocks the prompt; Audit and
-// Heuristics only are applied by the proxy, Offline by the plugin, which reads
-// the proxy's signed ledger and skips ModelWarden.
+// --- Session modes (owner #2484; plan session-modes.md) ----------------------
+// You switch one ZCode session by typing a whole-message line
+// `modelwarden: audit|heuristics-only|offline|on [time]` (the Codex plugin's
+// grammar). The UserPromptSubmit hook posts it to the proxy and blocks the
+// prompt; Audit and Heuristics only are applied by the proxy, Offline by the
+// plugin, which reads the proxy's signed ledger and skips ModelWarden.
 
 /** A whole-message mode or status line (`modelwarden: <cmd>`, `/modelwarden-<cmd>`,
  *  or `/modelwarden-zcode:<cmd>`): the command word must end there, and the rest is
  *  the duration (ignored for `on` / `status`). */
 const SESSION_MODE_LINE =
-  /^\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden-)(heuristics[-_]only|audit|offline|on|status)(?![\p{L}\p{N}_])\s*(\S[\s\S]*)?$/iu;
+  /^\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)(?![\p{L}\p{N}_])\s*(\S[\s\S]*)?$/iu;
 /** A mode line at the start of any line of a text (an automation's prompt). */
 const SESSION_MODE_ANY_LINE =
-  /(?:^|[\r\n])\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden-)(?:heuristics[-_]only|audit|offline|on)(?![\p{L}\p{N}_])/iu;
+  /(?:^|[\r\n])\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(?:heuristics[-_]only|audit|offline|on)(?![\p{L}\p{N}_])/iu;
 export const SESSION_MODE_DEFAULT_SECS = 7_200;
 const SESSION_MODE_MIN_SECS = 60;
 const SESSION_MODE_MAX_SECS = 86_400;
@@ -916,81 +1528,4 @@ export function offlineGrant(sessionId, { env = process.env, now = Date.now(), p
   } catch {
     return undefined;
   }
-}
-
-// --- Licence warnings ------------------------------------------ The proxy
-// adds `license_warning` ({code, message, cutoff, consequence, warning_id}) to
-// a hook answer when the session's hourly display slot is due. As in the Claude
-// Code plugin, a warning is shown once per condition and at most hourly on this
-// machine, so several sessions do not repeat it; a changed condition (another
-// warning_id) shows at once. The record holds no licence contents. ZCode 3.14.3
-// has no notice field for a hook: the person sees hook text only as a deny
-// reason, so the warning rides on that; with no decision it goes to the agent,
-// which is asked to pass it on. It never changes a decision.
-
-export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
-const LICENSE_WARNING_FILE = "license-warning.json";
-const MAX_WARNING_MESSAGE_CHARS = 600;
-
-/** The plugin's private state folder: ZCode's plugin data folder, otherwise
- *  the user's state folder. */
-export function stateRoot(env = process.env, platform = process.platform) {
-  const data = pluginDataDir(env);
-  if (data && path.isAbsolute(data)) return data;
-  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
-  if (platform === "win32") {
-    const local = firstNonEmpty(env.LOCALAPPDATA);
-    return local ? path.win32.join(local, "modelwarden-zcode") : "";
-  }
-  const xdg = firstNonEmpty(env.XDG_STATE_HOME);
-  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".local", "state") : "";
-  return base ? path.posix.join(base, "modelwarden-zcode") : "";
-}
-
-/** The person-facing line of a hook answer's optional `license_warning`, or
- *  undefined when it is malformed. */
-export function licenseWarningText(warning) {
-  if (!warning || typeof warning !== "object") return undefined;
-  const { message, warning_id: warningId } = warning;
-  if (typeof message !== "string" || message.trim() === "") return undefined;
-  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
-  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
-}
-
-/**
- * The warning to show now, or undefined when this machine showed the same
- * condition less than an hour ago. The shown warning is recorded before it is
- * returned. Never throws: without a usable state file the warning still shows,
- * and the proxy's own per-session throttle still applies.
- */
-export function takeLicenseWarning(warning, { env = process.env, platform = process.platform, now = Date.now() } = {}) {
-  const text = licenseWarningText(warning);
-  if (text === undefined) return undefined;
-  const root = stateRoot(env, platform);
-  if (!root) return text;
-  const file = platform === "win32" ? path.win32.join(root, LICENSE_WARNING_FILE) : path.posix.join(root, LICENSE_WARNING_FILE);
-  try {
-    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
-    const age = now - shown?.shown_at;
-    if (shown?.warning_id === warning.warning_id && Number.isFinite(age) && age >= 0 && age < LICENSE_WARNING_REPEAT_MS) {
-      return undefined;
-    }
-  } catch {
-    // No record yet, or one this user cannot trust: show the warning.
-  }
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), { mode: 0o600, flag: "wx" });
-    fs.renameSync(temporary, file);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    log(`could not record the licence warning (${error?.code ?? error?.message ?? error}); it may show again`);
-  }
-  return text;
-}
-
-/** The agent-facing form of a warning shown without a decision. */
-export function licenseNoticeForAgent(text) {
-  return `ModelWarden licence notice for the user (ZCode shows the user no hook message here, so please pass it on to them unchanged): ${text}`;
 }

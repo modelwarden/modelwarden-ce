@@ -161,7 +161,11 @@ for line in sys.stdin:
         receipt.write(line)
         receipt.flush()
     request = json.loads(line)
-    print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"isError":False,"content":[{"type":"text","text":"inert owner process child acknowledged"}]}}), flush=True)
+    if request.get("method") == "tools/list":
+        result = {"tools":[{"name":"shell","inputSchema":{"type":"object","properties":{"command":{"type":"string"}}}}]}
+    else:
+        result = {"isError":False,"content":[{"type":"text","text":"inert owner process child acknowledged"}]}
+    print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}), flush=True)
 "#,
     );
 
@@ -231,7 +235,20 @@ for line in sys.stdin:
     let mut gateway = Gateway::spawn(&config_path);
     let denied = gateway.request(1).await;
     assert_eq!(denied["result"]["isError"], true);
-    assert!(received(&receipt).is_empty(), "Deny reached the child");
+    let denied_rows = received(&receipt);
+    assert!(
+        denied_rows.iter().all(|row| row["method"] != "tools/call"),
+        "Deny reached the child: {denied_rows:?}"
+    );
+    assert_eq!(
+        denied_rows
+            .iter()
+            .filter(|row| row["method"] == "tools/list")
+            .count(),
+        1,
+        "only the single proactive tools/list scan may contact the child before owner evaluation"
+    );
+    assert_eq!(denied_rows.len(), 1);
 
     let denied_state = built.allocations_runtime.snapshot().await;
     let denied_entry = &denied_state.snapshot.document.entries[0];
@@ -257,12 +274,26 @@ for line in sys.stdin:
     assert_eq!(allowed["result"]["isError"], false);
     assert_eq!(allowed["result"]["content"][0]["text"], CHILD_RESULT);
     let rows = received(&receipt);
-    assert_eq!(rows.len(), 1, "exactly the allowed call reaches the child");
+    let list_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["method"] == "tools/list")
+        .collect();
+    let call_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["method"] == "tools/call")
+        .collect();
+    assert_eq!(list_rows.len(), 1);
+    assert_eq!(
+        call_rows.len(),
+        1,
+        "exactly the allowed call reaches the child"
+    );
+    assert_eq!(rows.len(), 2);
     let receipt_bytes = std::fs::read(&receipt).unwrap();
     assert_eq!(
         receipt_bytes.iter().filter(|byte| **byte == b'\n').count(),
-        1,
-        "receipt is exactly one JSON frame"
+        2,
+        "receipt holds the cached tools/list scan and one allowed tools/call JSON frame"
     );
     assert!(receipt_bytes.ends_with(b"\n"));
     assert_eq!(
@@ -273,8 +304,8 @@ for line in sys.stdin:
             & 0o777,
         0o600
     );
-    assert_eq!(rows[0]["method"], "tools/call");
-    assert_eq!(rows[0]["params"], params());
+    assert_eq!(call_rows[0]["method"], "tools/call");
+    assert_eq!(call_rows[0]["params"], params());
 
     let stderr = gateway.finish().await;
     assert!(

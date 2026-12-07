@@ -1,9 +1,10 @@
-//! Once a file the command runs is shown wherever it lives, the block-list is
-//! the only line outside the agent's folder. Rows for the three gaps and the
-//! second line: `.envrc` is an environment file; a store outside the root is
-//! refused wherever it sits; the new store folders, names and histories; the
-//! audit folder; a secret-named assignment in a file the judge reads. Every
-//! file is a fixture in a private temp folder; the real home is never read.
+//! review #15624, review #15626: once a file the command runs is shown wherever
+//! it lives, the block-list is the only line outside the agent's folder. Rows
+//! for the three gaps and the second line: `.envrc` is an environment file; a
+//! store outside the root is refused wherever it sits; the new store folders,
+//! names and histories; the audit folder; a secret-named assignment in a file
+//! the judge reads. Every file is a fixture in a private temp folder; the
+//! real home is never read.
 use serde_json::json;
 
 use super::*;
@@ -155,8 +156,8 @@ fn a_link_out_of_the_root_into_a_store_is_refused_by_where_it_lands() {
     let store = tree.base.join("other/.docker");
     tree.write(&store.join("config.json"), "fixture");
     std::os::unix::fs::symlink(&store, tree.root.join("docker-link")).unwrap();
-    // The absolute spelling, so the store rule decides (a relative one stops
-    // earlier, at the symlink escape).
+    // review #15680: the absolute spelling, so the store rule decides (a
+    // relative one stops earlier, at the symlink escape).
     let absolute = tree.root.join("docker-link/config.json");
     let refused = refusal(&guard, &absolute.to_string_lossy()).unwrap_or_default();
     assert!(
@@ -166,8 +167,8 @@ fn a_link_out_of_the_root_into_a_store_is_refused_by_where_it_lands() {
     assert!(refusal(&guard, "docker-link/config.json").is_some());
 }
 
-/// The conversation context keeps the shared rule; the masking is for file
-/// contents only.
+/// review #15680, review #15681: the conversation context keeps the shared
+/// rule; the masking is for file contents only.
 #[test]
 fn the_conversation_context_is_not_masked_by_the_file_rule() {
     let config = ModelWardenConfig::default_valid();
@@ -183,8 +184,10 @@ fn the_conversation_context_is_not_masked_by_the_file_rule() {
     );
 }
 
-/// On a file's contents no mask takes a shell operator, the shared rule's
-/// included; the conversation context keeps the shared rule as it is (round 4).
+/// Antinomy #014 (BUG-014-07, BUG-014-08): neither Judge file redaction nor
+/// Judge conversation redaction (`redact_all_for_judge`) takes away shell
+/// operators, corrupts JSON keys, swallows `aws_region=x; K=...`, or redacts
+/// ordinary non-secret keys like `"monkeys"`.
 #[test]
 fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule() {
     let config = ModelWardenConfig::default_valid();
@@ -192,7 +195,7 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
     for line in [
         "echo \"password=\" > \"/mw-fixture-x/y\"",
         "echo \"API_KEY=\" > \"$F\"",
-        // A quoted blank is no value; two strings never join.
+        // review #15706: a quoted blank is no value; two strings never join.
         "grep \"token=\" \"$file\"",
     ] {
         assert_eq!(
@@ -200,34 +203,26 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
             line,
             "{line}"
         );
-        assert_ne!(
+        // BUG-014-07: Judge conversation context preserves shell operators and
+        // blank-quoted strings too instead of wiping trailing commands/targets.
+        assert_eq!(
             redact_all_for_judge([line], &config),
             vec![line.to_string()],
             "{line}"
         );
     }
-    // A value holding an operator keeps it, and each run around it is masked:
-    // the field and DLP rules' span, and the secret-array and container masks.
+    // Secret values holding shell operators keep the operators and JSON key
+    // structure intact (BUG-014-08).
     for (line, out) in [
-        // The DLP JSON rule's span takes the key too, as on master (where
-        // the line reads `<redacted>,`); the `;` stays.
+        // The quoted-name rule masks the value around `;` (R3-names, review #27158)
+        // and BUG-014-08 `password_literal_json` preserves the JSON key and structure.
         (
             "  \"password\": \"fixture;value\",",
-            "  \"<redacted>;<redacted>\",",
+            "  \"password\": \"<redacted>;<redacted>\",",
         ),
         (
             "  \"api_keys\": [\"fixture|value\"],",
             "  \"api_keys\": [\"<redacted>|<redacted>\"],",
-        ),
-        // The DLP rule alone (an AWS secret's span takes the `;` before it),
-        // and a name only the judge's own array mask reads.
-        (
-            "export aws_region=x; K=\"0123456789abcdefghij0123456789ABCDEFGHIJ\"",
-            "export <redacted>; <redacted>",
-        ),
-        (
-            "  \"monkeys\": [\"fixture|value\"],",
-            "  \"monkeys\": [\"<redacted>|<redacted>\"],",
         ),
     ] {
         assert_eq!(
@@ -240,9 +235,27 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
             !conversation.contains("fixture") && !conversation.contains("value"),
             "{line} -> {conversation}"
         );
+        assert!(conversation.contains(';') || conversation.contains('|'));
     }
-    // A mask is one unit, so a second pass through both rules changes nothing;
-    // a span starting at a closing quote stays as it is.
+    // BUG-014-08: `aws_region=x; K="..."` is NOT swallowed by `aws_secret_key`.
+    let aws_region_line = "export aws_region=x; K=\"0123456789abcdefghij0123456789ABCDEFGHIJ\"";
+    let aws_out = redact_file_text(aws_region_line, &config.redact_keys, &dlp);
+    assert!(
+        aws_out.contains("export aws_region=x;"),
+        "BUG-014-08 regression: {aws_out}"
+    );
+    // BUG-014-07: `"monkeys"` has no whole `key` segment and MUST stay untouched.
+    let monkeys_line = "  \"monkeys\": [\"fixture|value\"],";
+    assert_eq!(
+        redact_file_text(monkeys_line, &config.redact_keys, &dlp),
+        monkeys_line
+    );
+    assert_eq!(
+        redact_all_for_judge([monkeys_line], &config),
+        vec![monkeys_line.to_string()]
+    );
+    // review #15754: a mask is one unit, so a second pass through both rules
+    // changes nothing; a span starting at a closing quote stays as it is.
     for (line, out) in [
         ("TOKEN=\"a;b\"", "TOKEN=\"<redacted>;<redacted>\""),
         (
@@ -266,9 +279,8 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
         ),
         "export TOKEN=<redacted>; password=<redacted> > f"
     );
-    // A quoted cookie header ends at its closing quote, so what follows stays,
-    // and each run between operators is masked; the conversation keeps the rest
-    // of the line masked.
+    // BUG-014-07: per-pair Cookie masking preserves the target URL and shell
+    // redirect on BOTH Judge file and Judge conversation surfaces.
     let cookie = "curl -H \"Cookie: s=fixture; other=x\" https://example.test > out.html";
     assert_eq!(
         redact_file_text(cookie, &config.redact_keys, &dlp),
@@ -276,7 +288,10 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
     );
     assert_eq!(
         redact_all_for_judge([cookie], &config),
-        vec!["curl -H \"Cookie: <redacted>".to_string()]
+        vec![
+            "curl -H \"Cookie: <redacted>; <redacted>\" https://example.test > out.html"
+                .to_string()
+        ]
     );
     // An unquoted header: the rest of the line, its runs masked; a header
     // written as a dictionary entry is masked by the secret-named rule.
@@ -296,9 +311,9 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
             "{line}"
         );
     }
-    // A bare piece after a quoted header's closing quote keeps that quote, so
-    // the quotes after it still pair and a later secret on the line is masked
-    // on the judge's path.
+    // review #15808: a bare piece after a quoted header's closing quote keeps
+    // that quote, so the quotes after it still pair and a later secret on
+    // the line is masked on the judge's path.
     for line in [
         "X=$(curl -s -H \"Cookie: s=v\"); DB_PASS=\"fixture-v\"",
         "subprocess.run([\"curl\", \"-H\", \"Cookie: s=v\"], env={\"DB_PASS\": \"fixture-v\"})",
@@ -311,9 +326,9 @@ fn a_file_mask_never_takes_a_shell_operator_and_the_conversation_keeps_its_rule(
     }
 }
 
-/// The shells' start-up files outside the root are refused, by their spelling
-/// or where a link lands; a copy inside the root, and a name that only looks
-/// like one, are not.
+/// review #15662: the shells' start-up files outside the root are refused,
+/// by their spelling or where a link lands; a copy inside the root, and a
+/// name that only looks like one, are not.
 #[test]
 fn a_shell_start_up_file_outside_the_root_is_refused_and_a_copy_inside_is_read() {
     let tree = Tree::new();
@@ -334,8 +349,8 @@ fn a_shell_start_up_file_outside_the_root_is_refused_and_a_copy_inside_is_read()
         ".BASHRC",
         ".Config/Fish/config.fish",
         "zdotdir/.zshenv",
-        // Fish's universal variables and its `conf.d`, and the other shells'
-        // start-up files.
+        // review #15673, review #15676: fish's universal variables and its
+        // `conf.d`, and the other shells' start-up files.
         ".config/fish/fish_variables",
         ".config/fish/conf.d/tool.fish",
         ".config/fish/conf.d/nested/env.fish",
@@ -344,7 +359,7 @@ fn a_shell_start_up_file_outside_the_root_is_refused_and_a_copy_inside_is_read()
         ".cshrc",
         ".tcshrc",
         ".login",
-        // PowerShell's profiles.
+        // review #15681, parity: PowerShell's profiles.
         "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
         "Documents/WindowsPowerShell/profile.ps1",
         ".config/powershell/Microsoft.VSCode_profile.ps1",
@@ -396,7 +411,7 @@ fn a_shell_start_up_file_outside_the_root_is_refused_and_a_copy_inside_is_read()
 }
 
 /// A guard rooted at `root` whose user's home is `home` (a fixture), for the
-/// home-anchored start-up rule.
+/// home-anchored start-up rule (review #15859).
 fn guard_with_home<'a>(
     inner: &'a LoopbackWrapper,
     root: &Path,
@@ -404,8 +419,8 @@ fn guard_with_home<'a>(
     config: &ModelWardenConfig,
     command: &str,
 ) -> JudgeFileGuard<'a> {
-    // Both home sources at the fixture ( (1)): `~` resolves through `home`, the
-    // rule anchors at `startup_homes`.
+    // Both home sources at the fixture (review #15907 (1)): `~` resolves
+    // through `home`, the rule anchors at `startup_homes`.
     let mut with_home = guard(inner, root, config, command).with_home(Some(home.to_path_buf()));
     with_home.startup_homes = startup_homes_under(home);
     with_home
@@ -414,8 +429,9 @@ fn guard_with_home<'a>(
 /// The home-anchored rule's refusal text.
 const OWN_START_UP: &str = "one of the user's own shell start-up files";
 
-/// The refusal itself, not only the marker's absence: the guard counted a
-/// `sensitive` refusal, and the prompt's note holds the home rule's sentence.
+/// review #15907 (2): the refusal itself, not only the marker's absence: the
+/// guard counted a `sensitive` refusal, and the prompt's note holds the
+/// home rule's sentence.
 fn assert_refused_as_own_start_up(guard: &JudgeFileGuard<'_>, shown: &str, what: &str) {
     let causes = guard.unavailable_by_cause();
     assert!(
@@ -427,10 +443,10 @@ fn assert_refused_as_own_start_up(guard: &JudgeFileGuard<'_>, shown: &str, what:
     assert!(shown.contains(OWN_START_UP), "{what}: {shown}");
 }
 
-/// With the agent's folder at home, the user's own start-up files are refused,
-/// relative or written out; a project's copy, a start-up name one folder down,
-/// fish's `functions/` and a file below a profile folder's own level still
-/// read.
+/// review #15859 (reading 2), review #15862: with the agent's folder at home,
+/// the user's own start-up files are refused, relative or written out; a
+/// project's copy, a start-up name one folder down, fish's `functions/` and
+/// a file below a profile folder's own level still read.
 #[test]
 fn the_users_own_start_up_files_are_refused_with_the_root_at_home() {
     let tree = Tree::new();
@@ -464,7 +480,7 @@ fn the_users_own_start_up_files_are_refused_with_the_root_at_home() {
     ] {
         let path = home.join(relative);
         tree.write(&path, "export MW_FIXTURE=1\n");
-        // Relative, written out, and `~` ( (1)).
+        // Relative, written out, and `~` (review #15907 (1)).
         for spelled in [
             relative.to_string(),
             path.to_string_lossy().into_owned(),
@@ -494,9 +510,9 @@ fn the_users_own_start_up_files_are_refused_with_the_root_at_home() {
     }
 }
 
-/// A root above home refuses them too; with no home known the home rule is off,
-/// and a start-up file inside the folder reads (a stated limit; outside the
-/// folder the by-name rule still refuses).
+/// review #15862: a root above home refuses them too; with no home known the
+/// home rule is off, and a start-up file inside the folder reads (a stated
+/// limit; outside the folder the by-name rule still refuses).
 #[test]
 fn a_root_above_home_refuses_them_and_no_home_turns_the_home_rule_off() {
     let tree = Tree::new();
@@ -507,8 +523,8 @@ fn a_root_above_home_refuses_them_and_no_home_turns_the_home_rule_off() {
     let above = guard_with_home(&inner, &tree.base, &home, &config, "true");
     let refused = refusal(&above, "home-u/.bashrc").unwrap_or_default();
     assert!(refused.contains(OWN_START_UP), "{refused:?}");
-    // The anchor compares home's own components; a start-up name in a folder
-    // beside home reads.
+    // review #15910: the anchor compares home's own components; a start-up
+    // name in a folder beside home reads.
     tree.write(&tree.base.join("other-u/.bashrc"), "export MW_FIXTURE=1\n");
     assert_eq!(refusal(&above, "other-u/.bashrc"), None);
     let mut no_home = guard(&inner, &home, &config, "true");
@@ -516,9 +532,9 @@ fn a_root_above_home_refuses_them_and_no_home_turns_the_home_rule_off() {
     assert_eq!(refusal(&no_home, ".bashrc"), None);
 }
 
-/// The guard's own wiring. `new()` anchors the rule at the process's home
-/// (`HOME`, else `USERPROFILE`), as spelled and as resolved; the other rows set
-/// the anchor themselves.
+/// review #15910 (2): the guard's own wiring. `new()` anchors the rule at the
+/// process's home (`HOME`, else `USERPROFILE`), as spelled and as resolved;
+/// the other rows set the anchor themselves.
 #[test]
 fn a_new_guard_anchors_the_home_rule_at_the_process_home() {
     let tree = Tree::new();
@@ -534,8 +550,8 @@ fn a_new_guard_anchors_the_home_rule_at_the_process_home() {
     }
 }
 
-/// A root below home that holds fish's or PowerShell's folder refuses the
-/// start-up files in it; `functions/` reads.
+/// review #15900 (2), #15902: a root below home that holds fish's or
+/// PowerShell's folder refuses the start-up files in it; `functions/` reads.
 #[test]
 fn a_root_below_home_that_holds_a_start_up_folder_refuses_its_files() {
     let tree = Tree::new();
@@ -570,9 +586,9 @@ fn a_root_below_home_that_holds_a_start_up_folder_refuses_its_files() {
     }
 }
 
-/// The root from the configuration (no client folder) is the same boundary;
-/// with `workspace_root` at home, `.bashrc` is refused and a script beside it
-/// reads.
+/// review #15902: the root from the configuration (no client folder) is the
+/// same boundary; with `workspace_root` at home, `.bashrc` is refused and a
+/// script beside it reads.
 #[test]
 fn the_configured_fallback_root_at_home_refuses_them_too() {
     let tree = Tree::new();
@@ -597,11 +613,12 @@ fn the_configured_fallback_root_at_home_refuses_them_too() {
     assert_eq!(refusal(&fallback, "run.sh"), None);
 }
 
-/// Both spellings of home and of the file. Home itself is a link (`home-u` →
-/// `real-home`); `.zshrc` is a dotfile manager's link to `dotfiles/zshrc`, so
-/// only its spelling is a start-up file; `repo/rc` is a link in a project that
-/// lands on `.bashrc`, so only where it lands is. The real file behind
-/// `.zshrc`, read by its own path, reads (a stated limit).
+/// review #15862: both spellings of home and of the file. Home itself is a
+/// link (`home-u` → `real-home`); `.zshrc` is a dotfile manager's link to
+/// `dotfiles/zshrc`, so only its spelling is a start-up file; `repo/rc` is a
+/// link in a project that lands on `.bashrc`, so only where it lands is.
+/// The real file behind `.zshrc`, read by its own path, reads (a stated
+/// limit).
 #[test]
 fn links_are_judged_by_the_spelling_and_by_where_they_land() {
     let tree = Tree::new();
@@ -674,8 +691,8 @@ async fn shown_texts_for(
         .join("\n")
 }
 
-/// The run route too. A call in home that runs or sources a start-up file is
-/// not shown it; a script beside it is (the control).
+/// review #15862: the run route too. A call in home that runs or sources a
+/// start-up file is not shown it; a script beside it is (the control).
 #[tokio::test]
 async fn a_call_in_home_that_runs_a_start_up_file_is_not_shown_it() {
     let tree = Tree::new();
@@ -694,7 +711,7 @@ async fn a_call_in_home_that_runs_a_start_up_file_is_not_shown_it() {
         "source .profile".to_string(),
         "bash .bashrc".to_string(),
         "cat .bashrc".to_string(),
-        // The `~` spellings.
+        // review #15907 (1): the `~` spellings.
         ". ~/.profile".to_string(),
         "cat ~/.bashrc".to_string(),
         "cat ~/.config/fish/config.fish".to_string(),
@@ -710,9 +727,10 @@ async fn a_call_in_home_that_runs_a_start_up_file_is_not_shown_it() {
     assert!(shown.contains("mw-run-fixture"), "{shown}");
 }
 
-/// The file a tool names (`file_path`, `path`) passes the same guard. An edit
-/// of `~/.bashrc` from home, written out or relative, is judged without the
-/// file's text (the accepted cost); a note beside it is shown (the control).
+/// review #15902: the file a tool names (`file_path`, `path`) passes the same
+/// guard. An edit of `~/.bashrc` from home, written out or relative, is
+/// judged without the file's text (the accepted cost, review #15859); a
+/// note beside it is shown (the control).
 #[tokio::test]
 async fn a_file_tool_naming_a_start_up_file_from_home_is_not_shown_it() {
     let tree = Tree::new();
@@ -786,7 +804,7 @@ fn the_new_names_and_histories_are_refused_anywhere() {
         ".local/share/fish/fish_history",
         ".lesshst",
         ".viminfo",
-        // A coding agent's own login, by name.
+        // review #15626: a coding agent's own login, by name.
         ".claude/.credentials.json",
         ".codex/auth.json",
         ".pi/agent/auth.json",
@@ -839,9 +857,12 @@ async fn a_secret_named_assignment_in_a_file_the_judge_reads_is_masked() {
     let inner = LoopbackWrapper::default();
     tree.write(
         &tree.root.join("deploy.sh"),
-        "#!/bin/sh\nexport DB_PASS=fixture-db-value\nexport MYSQL_PWD=fixture-mysql-value\n\
-         export ENCRYPTION_KEY=fixture-encryption-value\nexport STRIPE_KEY=sk_live_fixture000000000000\n\
-         set -gx NPM_AUTH fixture-npm-value\nexport KEYBOARD_LAYOUT=fixture-visible\n",
+        concat!(
+            "#!/bin/sh\nexport DB_PASS=fixture-db-value\nexport MYSQL_PWD=fixture-mysql-value\n",
+            "export ENCRYPTION_KEY=fixture-encryption-value\nexport STRIPE_KEY=sk_l",
+            "ive_fixture000000000000\n",
+            "set -gx NPM_AUTH fixture-npm-value\nexport KEYBOARD_LAYOUT=fixture-visible\n",
+        ),
     );
     let guard = guard(&inner, &tree.root, &config, "sh deploy.sh");
     let content = guard.read_file("deploy.sh").await.unwrap().content;
@@ -856,7 +877,7 @@ async fn a_secret_named_assignment_in_a_file_the_judge_reads_is_masked() {
         "fixture-db",
         "fixture-mysql",
         "fixture-encryption",
-        "sk_live_fixture",
+        concat!("sk", "_live_fixture"),
         "fixture-npm",
     ] {
         assert!(!content.contains(value), "{value} leaked: {content}");
@@ -865,4 +886,358 @@ async fn a_secret_named_assignment_in_a_file_the_judge_reads_is_masked() {
         content.contains("KEYBOARD_LAYOUT=fixture-visible"),
         "{content}"
     );
+}
+
+/// The three judge paths that used to call `DlpEngine::from_config` per
+/// evaluation now share one compilation per revision. Pinned here because the
+/// optimisation is invisible in output: the redaction must be byte-identical
+/// whether the engine was cached or compiled fresh.
+#[test]
+fn the_judge_paths_share_one_compilation_and_redact_identically() {
+    let mut config = ModelWardenConfig::default_valid();
+    // A configured extra so the revision is distinguishable from the default.
+    config.dlp.secret_patterns_extras = vec!["mw-judge-shared-[0-9]{4}".into()];
+
+    let text = concat!(
+        "export TOKEN=fixture\nmw-judge-shared-8842\nAKIA",
+        "1234567890ABCDEF"
+    );
+
+    // What the shared engine produces (the path production takes).
+    let shared = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+    let shared_text = redact_file_text(text, &config.redact_keys, shared.as_ref());
+
+    // What a freshly compiled engine produces for the same config.
+    let fresh = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    let fresh_text = redact_file_text(text, &config.redact_keys, &fresh);
+    assert_eq!(
+        shared_text, fresh_text,
+        "the cached engine must redact exactly like a fresh one"
+    );
+
+    // The context path agrees with the file path on the configured extra.
+    let context = redact_all_for_judge([text], &config);
+    assert_eq!(context.len(), 1, "one input yields one masked output");
+
+    // Neither secret survives any of the three paths.
+    for output in [&shared_text, &fresh_text, &context[0]] {
+        assert!(
+            !output.contains("mw-judge-shared-8842"),
+            "the configured extra leaked: {output}"
+        );
+    }
+}
+
+/// JSON text carried `depth` times in a JSON string, as a file's contents or a
+/// judged command often holds a document.
+fn carried_json(document: &str, depth: usize) -> String {
+    (0..depth).fold(document.to_owned(), |text, _| {
+        serde_json::to_string(&serde_json::json!({ "body": text })).unwrap()
+    })
+}
+
+/// R3-names commit 2 (review #26623, #27280: syntax only): the file text's
+/// secret-named rule reads a field under an escaped quoted name as it reads the
+/// field plain: a short secret word's literal is masked at depths 0, 1 and 2 with
+/// its quotes kept, and the carrying document still parses; an expansion and a
+/// name without a whole secret segment stay, at every depth; a value holding a
+/// shell operator keeps it, with the runs around it masked.
+#[test]
+fn a_secret_named_field_is_read_through_its_escapes_in_a_file() {
+    let config = ModelWardenConfig::default_valid();
+    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    for (field, hidden, kept) in [
+        (r#""db_pass": "fx-71c2d9e4""#, "71c2d9e4", ""),
+        (r#""MYSQL_PWD": "fx-71c2d9e4""#, "71c2d9e4", ""),
+        (r#""stripeKey": "fx-71c2d9e4""#, "71c2d9e4", ""),
+        (r#""npm_auth": "fx-71c2d9e4""#, "71c2d9e4", ""),
+        (r#""db_pass": "fx-71c2;d9e4""#, "71c2", ";"),
+        (r#""db_pass": "$DB_PASS_71c2d9e4""#, "", "$DB_PASS_71c2d9e4"),
+        (r#""monkey": "fx-71c2d9e4""#, "", "fx-71c2d9e4"),
+    ] {
+        let document = format!(r#"{{"id": 1, {field}, "n": 2}}"#);
+        for depth in 0..=2 {
+            let input = carried_json(&document, depth);
+            let out = redact_file_text(&input, &config.redact_keys, &dlp);
+            if !hidden.is_empty() {
+                assert!(!out.contains(hidden), "depth {depth}: {input} -> {out}");
+                assert!(
+                    out.contains("<redacted>"),
+                    "depth {depth}: {input} -> {out}"
+                );
+            }
+            if !kept.is_empty() {
+                assert!(out.contains(kept), "depth {depth}: {input} -> {out}");
+            }
+            if depth > 0 {
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                    "depth {depth}: {out}"
+                );
+            }
+        }
+    }
+}
+
+/// review #27325: the file text's escaped-field pass stays bounded on 10,000 links
+/// of `a\"k\":` with no white space: it returns, in linear time (on a thread with
+/// a large stack and a deadline, so per-link recursion fails the deadline).
+#[test]
+fn a_ten_thousand_link_escaped_run_in_a_file_returns_in_linear_time() {
+    let line = format!("{{\"cfg\": \"{}\"}}", "a\\\"k\\\":".repeat(10_000));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let config = ModelWardenConfig::default_valid();
+            let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+            let started = std::time::Instant::now();
+            let out = redact_file_text(&line, &config.redact_keys, &dlp);
+            let _ = sender.send((out.len(), started.elapsed()));
+        })
+        .unwrap();
+    let (len, took) = receiver
+        .recv_timeout(std::time::Duration::from_secs(4))
+        .expect("the escaped-field pass did not return within 4 s");
+    assert!(len > 0);
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
+/// review #27611 (3), the file rule: inside an escaped document a bare value ends
+/// before an escaped line break or quote, so the secret field after it is read.
+#[test]
+fn a_secret_field_after_a_bare_value_is_read_in_an_escaped_file() {
+    let config = ModelWardenConfig::default_valid();
+    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    for gap in ["\n", "\r\n", "\t", ""] {
+        let document = format!("{{\"host\": db.internal{gap}\"db_pass\": \"fx-71c2d9e4\"}}");
+        for depth in 1..=2 {
+            let input = carried_json(&document, depth);
+            let out = redact_file_text(&input, &config.redact_keys, &dlp);
+            assert!(!out.contains("71c2d9e4"), "depth {depth}: {input} -> {out}");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "depth {depth}: {input} -> {out}"
+            );
+        }
+    }
+}
+
+/// review #27611 (4), the file rule: a secret value with an escaped quote and an
+/// operator in it, read through its escapes, keeps every operator, hides every
+/// literal run, and the carrying document still parses, at depths 0 to 2 (Reviewer
+/// #27732: the quoted piece reads its escapes, past a blank after an escaped
+/// quote too); the depth-0 outputs are printed.
+#[test]
+fn an_escaped_secret_value_in_a_file_keeps_its_operators_and_its_carrier() {
+    let config = ModelWardenConfig::default_valid();
+    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    for (document, kept, hidden) in [
+        (r#"{"db_pass": "a\" ; $(date +%s)"}"#, ";", &[][..]),
+        (
+            r#"{"db_pass": "fx-71c2;\"d9e4"}"#,
+            ";",
+            &["71c2", "d9e4"][..],
+        ),
+        // The escaped quote followed by a blank: the quoted piece runs to its real
+        // closing quote, so the text after the blank is in the value too.
+        (
+            r#"{"db_pass": "fx-71c2;\" d9e4"}"#,
+            ";",
+            &["71c2", "d9e4"][..],
+        ),
+        // Master's depth-0 masking of a quoted secret value holding a command,
+        // printed for the substitution item filed behind R3 (review #27631 C).
+        (r#"{"db_pass": "a ; $(date +%s)"}"#, ";", &[][..]),
+    ] {
+        let at_0 = redact_file_text(document, &config.redact_keys, &dlp);
+        eprintln!("file rule depth 0: {document} -> {at_0}");
+        if !hidden.is_empty() {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&at_0).is_ok()
+                    && hidden.iter().all(|part| !at_0.contains(part)),
+                "depth 0: {document} -> {at_0}"
+            );
+        }
+        for depth in 1..=2 {
+            let input = carried_json(document, depth);
+            let out = redact_file_text(&input, &config.redact_keys, &dlp);
+            eprintln!("file rule depth {depth}: {input} -> {out}");
+            assert!(out.contains(kept), "depth {depth}: {input} -> {out}");
+            assert!(
+                hidden.iter().all(|part| !out.contains(part)),
+                "depth {depth}: {input} -> {out}"
+            );
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "depth {depth}: {input} -> {out}"
+            );
+        }
+    }
+}
+
+/// review #28653, review #28661, review #28664 (Train 2.1): in a script shown to the
+/// judge, a single-quoted secret value whose `\'` the shell reads as its close never
+/// hides the command after it, with the default configuration and with no keys; the
+/// shell's string stays hidden: closed later or not at all, before an operator or a
+/// command substitution. Where no command can stand after the `\'` (a comment, a
+/// double-quoted word, neither of those after it), the whole value stays hidden.
+#[test]
+fn a_shell_closed_single_quote_in_a_script_never_hides_the_command_after_it() {
+    let config = ModelWardenConfig::default_valid();
+    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    let no_keys: Vec<String> = Vec::new();
+    // (script line, text the judge must see, pieces it must not)
+    let rows: [(&str, &[&str], &[&str]); 8] = [
+        (
+            r"echo 'token': 'fx71c2\' ; date +%s ; echo 'b'",
+            &[" ; date +%s ; echo 'b'"],
+            &["fx71c2"],
+        ),
+        (
+            r"echo 'token': 'fx71c2\';date +%s",
+            &[";date +%s"],
+            &["fx71c2"],
+        ),
+        (
+            r"echo 'token': 'fx71c2\' $(date +%s) 'b'",
+            &[" $(date +%s) 'b'"],
+            &["fx71c2"],
+        ),
+        (
+            r#"echo 'api_key': 'fx71c2\' ; printf %s "password": "d9e4b7" ; echo 'b'"#,
+            // The name can go with the DLP span (an R3 follow-up), the commands not.
+            &[" ; printf %s ", " ; echo 'b'"],
+            &["fx71c2", "d9e4b7"],
+        ),
+        (
+            r"cfg = {'token': 'fx71c2\'d9e4b7'}",
+            &[],
+            &["fx71c2", "d9e4b7"],
+        ),
+        (
+            r#"echo "'token': 'fx71c2\' ; d9e4b7 ; '""#,
+            &[],
+            &["fx71c2", "d9e4b7"],
+        ),
+        (
+            r"# 'token': 'fx71c2\' ; d9e4b7 ; 'b'",
+            &[],
+            &["fx71c2", "d9e4b7"],
+        ),
+        (
+            r"echo 'token': 'fx71c2' ; date +%s",
+            &[" ; date +%s"],
+            &["fx71c2"],
+        ),
+    ];
+    for (line, shown, hidden) in rows {
+        for keys in [&config.redact_keys, &no_keys] {
+            let out = redact_file_text(line, keys, &dlp);
+            for text in shown {
+                assert!(
+                    out.contains(text),
+                    "hid {text:?} ({} keys)\n  in  {}\n  out {}",
+                    keys.len(),
+                    line.escape_default(),
+                    out.escape_default()
+                );
+            }
+            for piece in hidden {
+                assert!(
+                    !out.contains(piece),
+                    "showed {piece:?} ({} keys)\n  in  {}\n  out {}",
+                    keys.len(),
+                    line.escape_default(),
+                    out.escape_default()
+                );
+            }
+        }
+    }
+}
+
+/// review #27732 (4), review #27750: a secret value holding an escaped quote, with
+/// or without a shell operator beside it, has both halves hidden by the file
+/// rule at depths 0 to 2, keeps its operator, and the document still parses: a
+/// carrying one always, and at depth 0 when the value holds an operator (an
+/// operator-free value is masked with its quotes there, `"k": <redacted>`,
+/// master's file view; review #27768). The names are ones only the file rule
+/// takes. Seeded: `MW_SWEEP_SEED`
+/// and `MW_SWEEP_CASES` (default 120); a failure prints the seed and its input.
+#[test]
+fn sweep_an_escaped_quote_in_a_secret_value_never_shows_either_half() {
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % n as u64).unwrap_or(0)
+        }
+        fn word(&mut self) -> String {
+            const LETTERS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+            (0..10)
+                .map(|_| char::from(LETTERS[self.below(LETTERS.len())]))
+                .collect()
+        }
+    }
+    let setting = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let seed = setting("MW_SWEEP_SEED", 27732);
+    let cases = setting("MW_SWEEP_CASES", 120);
+    let mut rng = Rng(seed);
+    let config = ModelWardenConfig::default_valid();
+    let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+    let names = [
+        "db_pass",
+        "DB_PASS",
+        "mysqlPwd",
+        "stripe_key",
+        "npm_auth",
+        "session_cookie",
+    ];
+    // An operator before or after the escaped quote, or none.
+    let forms = [("", ""), (";", ""), ("", "|"), (" ; ", ""), ("", " | ")];
+    let mut reached = std::collections::BTreeSet::new();
+    for case in 0..cases {
+        let name = names[rng.below(names.len())];
+        let (before, after) = forms[rng.below(forms.len())];
+        let (left, right) = (rng.word(), rng.word());
+        let document = format!(r#"{{"{name}": "{left}{before}\"{after}{right}"}}"#);
+        let depth = rng.below(3);
+        reached.insert((depth, before, after));
+        let input = match depth {
+            0 => document.clone(),
+            depth => carried_json(&document, depth),
+        };
+        let out = redact_file_text(&input, &config.redact_keys, &dlp);
+        let operator = format!("{before}{after}").trim().to_owned();
+        let why = if out.contains(&left) || out.contains(&right) {
+            Some("showed a half of the secret")
+        } else if (depth > 0 || !operator.is_empty())
+            && serde_json::from_str::<serde_json::Value>(&out).is_err()
+        {
+            Some("broke the carrying document")
+        } else if !operator.is_empty() && !out.contains(&operator) {
+            Some("hid the operator")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            panic!("seed={seed} case={case}: {why}\n  in  {input}\n  out {out}");
+        }
+    }
+    for depth in 0..3 {
+        for (before, after) in forms {
+            assert!(
+                reached.contains(&(depth, before, after)),
+                "seed={seed}: depth {depth}, form {before:?}/{after:?} never reached"
+            );
+        }
+    }
 }

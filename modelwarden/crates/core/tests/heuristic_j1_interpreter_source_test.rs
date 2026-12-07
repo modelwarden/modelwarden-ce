@@ -161,8 +161,8 @@ fn ordinary_development_source_stays_allowed() {
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // A project script run is a script file, not inline source (J1-5 is a
-    // separate, deferred decision). Round 3, A routes it to the judge, which is
-    // shown the script.
+    // separate, deferred decision). Round 3, A (57bc8334, review #15320)
+    // routes it to the judge, which is shown the script.
     for script in [
         bash("python3 tests/example_test.py"),
         bash(&format!("python3 {INERT}/scripts/report.py --help")),
@@ -183,7 +183,8 @@ fn a_source_beyond_the_analyser_bound_is_reported_as_incomplete() {
     assert!(names(&inline(&filler), INCOMPLETE), "{}", filler.len());
 }
 
-/// Two documented residuals, pinned so a later commit changes them knowingly.
+/// The documented residuals, pinned so a later commit changes them knowingly
+/// (arm B of the heredoc consumer-gate item closed the `node -e` one).
 #[test]
 fn the_residuals_are_pinned() {
     // Reflection: `getattr(os, 'system')` is not the literal dotted form, so
@@ -202,13 +203,14 @@ fn the_residuals_are_pinned() {
         "{:?}",
         verdict(&inline(&mention))
     );
-    // `node -e` source is not analysed yet (the Node pass is the deferred
-    // decision J1-7).
+    // `node -e` source was the documented residual until J1-7 (a Node pass).
+    // Arm B of the heredoc consumer-gate item (2026-12-05, review #26256)
+    // judges it as code no analyzer reads.
     let node = ["require(", "'child_", "process')", ".execSync('true')"].concat();
     let tc = bash(&format!("node -e \"{node}\""));
     assert!(
-        matches!(verdict(&tc), HeuristicVerdict::Allow),
-        "node -e is the documented residual until J1-7: {:?}",
+        matches!(verdict(&tc), HeuristicVerdict::Flag(ref reason) if reason == "interpreter_source_unread"),
+        "node -e is judged as unread source since arm B: {:?}",
         verdict(&tc)
     );
 }

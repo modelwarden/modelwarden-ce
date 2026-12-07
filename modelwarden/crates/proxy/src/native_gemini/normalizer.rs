@@ -2,7 +2,7 @@ use super::CodecError;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) struct Normalizer {
+pub(crate) struct Normalizer {
     id: String,
     model: String,
     created: i64,
@@ -14,7 +14,7 @@ pub(super) struct Normalizer {
 }
 
 impl Normalizer {
-    pub(super) fn new(model: &str) -> Self {
+    pub(crate) fn new(model: &str) -> Self {
         Self {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             model: model.into(),
@@ -27,7 +27,7 @@ impl Normalizer {
         }
     }
 
-    pub(super) fn convert(&mut self, frame: Value, stream: bool) -> Result<Value, CodecError> {
+    pub(crate) fn convert(&mut self, frame: Value, stream: bool) -> Result<Value, CodecError> {
         if !frame.is_object() || frame.get("error").is_some() || frame.get("choices").is_some() {
             return Err(CodecError::InvalidResponse);
         }
@@ -67,14 +67,13 @@ impl Normalizer {
                         return Err(CodecError::InvalidResponse);
                     }
                     // A terminal candidate may carry an empty content object:
-                    // Gemini 3.x answers
-                    // `{"content":{},"finishReason":"MAX_TOKENS"}` when
-                    // thinking used the whole output budget (Gemini
-                    // ). That is the same answer as a terminal candidate
-                    // without content, a length finish with no visible text, so
-                    // it must not read as invalid (which fails over and bills
-                    // the thinking again). Parts that are not an array, or no
-                    // parts on a candidate that does not finish, stay invalid.
+                    // Gemini 3.x answers `{"content":{},"finishReason":"MAX_TOKENS"}`
+                    // when thinking used the whole output budget (Worker/Gemini-Live
+                    // #4105). That is the same answer as a terminal candidate without
+                    // content, a length finish with no visible text, so it must not
+                    // read as invalid (which fails over and bills the thinking again).
+                    // Parts that are not an array, or no parts on a candidate that
+                    // does not finish, stay invalid.
                     let parts: &[Value] = match content.get("parts") {
                         Some(parts) => parts.as_array().ok_or(CodecError::InvalidResponse)?,
                         None if candidate.get("finishReason").is_some() => &[],
@@ -205,19 +204,56 @@ impl Normalizer {
         choice[if stream { "delta" } else { "message" }] = message;
         let mut output = json!({"id":self.id,"created":self.created,"model":self.model,"object":if stream {"chat.completion.chunk"} else {"chat.completion"},"choices":[choice]});
         if let Some(usage) = frame.get("usageMetadata") {
-            let input = usage["promptTokenCount"].as_u64().unwrap_or(0);
-            let output_count = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
-            let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
-            // Report only the cache count the provider actually supplied. Defaulting an
-            // absent counter to 0 claims "zero cached tokens" that the native response
-            // never stated. A supplied value is passed through verbatim, including a
-            // malformed one, so a strict usage parser downstream can reject it instead
-            // of reading a fabricated 0. An explicitly reported 0 stays 0.
-            let mut prompt_details = json!({});
-            if let Some(cached) = usage.get("cachedContentTokenCount") {
-                prompt_details["cached_tokens"] = cached.clone();
+            let input = usage["promptTokenCount"].as_u64();
+            let tool_use_prompt = usage["toolUsePromptTokenCount"].as_u64();
+            let output_count = usage["candidatesTokenCount"].as_u64();
+            let thoughts = usage["thoughtsTokenCount"].as_u64();
+            let mut mapped = serde_json::Map::new();
+            if let Some(prompt_base) = input {
+                mapped.insert(
+                    "prompt_tokens".into(),
+                    json!(prompt_base.saturating_add(tool_use_prompt.unwrap_or(0))),
+                );
+            } else if let Some(tool_prompt) = tool_use_prompt {
+                mapped.insert("prompt_tokens".into(), json!(tool_prompt));
             }
-            output["usage"] = json!({"prompt_tokens":input,"completion_tokens":output_count.saturating_add(thoughts),"total_tokens":usage["totalTokenCount"].as_u64().unwrap_or(input.saturating_add(output_count).saturating_add(thoughts)),"prompt_tokens_details":prompt_details,"completion_tokens_details":{"reasoning_tokens":thoughts}});
+            match (output_count, thoughts) {
+                (Some(candidates), Some(thought_tokens)) => {
+                    mapped.insert(
+                        "completion_tokens".into(),
+                        json!(candidates.saturating_add(thought_tokens)),
+                    );
+                }
+                (Some(candidates), None) => {
+                    mapped.insert("completion_tokens".into(), json!(candidates));
+                }
+                (None, Some(thought_tokens)) => {
+                    mapped.insert("completion_tokens".into(), json!(thought_tokens));
+                }
+                (None, None) => {}
+            }
+            if let Some(total) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+                mapped.insert("total_tokens".into(), json!(total));
+            } else if let (Some(p), Some(c)) = (
+                mapped.get("prompt_tokens").and_then(Value::as_u64),
+                mapped.get("completion_tokens").and_then(Value::as_u64),
+            ) {
+                mapped.insert("total_tokens".into(), json!(p.saturating_add(c)));
+            }
+            // Report only the counters the provider actually supplied.
+            if let Some(cached) = usage.get("cachedContentTokenCount") {
+                mapped.insert(
+                    "prompt_tokens_details".into(),
+                    json!({"cached_tokens": cached.clone()}),
+                );
+            }
+            if let Some(thoughts_raw) = usage.get("thoughtsTokenCount") {
+                mapped.insert(
+                    "completion_tokens_details".into(),
+                    json!({"reasoning_tokens": thoughts_raw.clone()}),
+                );
+            }
+            output["usage"] = Value::Object(mapped);
         }
         Ok(output)
     }
@@ -275,9 +311,9 @@ mod tests {
                 "other counts unchanged"
             );
             assert_eq!(usage["total_tokens"], json!(14), "other counts unchanged");
-            assert_eq!(
-                usage["completion_tokens_details"]["reasoning_tokens"],
-                json!(0)
+            assert!(
+                usage.get("completion_tokens_details").is_none(),
+                "absent native thoughts counter must omit reasoning_tokens: {output}"
             );
         }
     }

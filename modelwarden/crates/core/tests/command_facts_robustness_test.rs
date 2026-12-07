@@ -1,8 +1,8 @@
-//! Robustness and resource bounds of command facts.
-//! Inputs are generated from a fixed-seed xorshift over shell metacharacters,
-//! keywords and the harmless marker, plus a crafted set of extremes. `analyze`
-//! must never panic, every span must stay in bounds, and the work must stay
-//! within `k·len + c`.
+//! Robustness and resource bounds of command facts (shared-command-parser
+//! T3.6). Inputs are generated from a fixed-seed xorshift over shell
+//! metacharacters, keywords and the harmless marker, plus a crafted set of
+//! extremes. `analyze` must never panic, every span must stay in bounds, and
+//! the work must stay within `k·len + c`.
 //!
 //! The bound: one analysis shares one budget of `WORK_BASE + WORK_PER_BYTE ·
 //! min(len, MAX_INPUT_BYTES)` units, and the charge that crosses it is at
@@ -113,7 +113,7 @@ const PIECES: &[&str] = &[
     "\r\n",
     "\t",
     "\u{0}",
-    // ANSI-C quoting and multi-byte characters.
+    // ANSI-C quoting and multi-byte characters (Wave F F2 B1).
     "$'",
     "\\c",
     "\u{e9}",
@@ -213,15 +213,16 @@ fn crafted() -> Vec<Crafted> {
     let unclosed = format!("cat <<EOF\n{}\nEOF", "${ ".repeat(MAX_INPUT_BYTES / 4));
     vec![
         (
-            // Every failed `${` close search is charged, so a body of unclosed
-            // openers exhausts the budget instead of costing quadratic time.
+            // Wave F (final blind review): every failed `${` close search is
+            // charged, so a body of unclosed openers exhausts the budget
+            // instead of costing quadratic time.
             "a heredoc body of unclosed parameter openers",
             unclosed,
             |facts| has_gap(facts, GapKind::Budget),
         ),
         (
-            // A long wrapper chain is capped, so the reported hops and their
-            // argv stay linear in the input.
+            // Wave F (F2 re-check): a long wrapper chain is capped, so the
+            // reported hops and their argv stay linear in the input.
             "a 64 KiB wrapper chain",
             wrapper_chain,
             |facts| {
@@ -250,8 +251,8 @@ fn crafted() -> Vec<Crafted> {
             },
         ),
         (
-            // `\c` before the closing quote or a backslash is literal; the
-            // quote ends the word.
+            // Wave F (F2 re-check): `\c` before the closing quote or a
+            // backslash is literal; the quote ends the word.
             "ansi-c control escape before the closing quote",
             "echo $'\\c' ; mwmarkercmd --go # '".to_string(),
             |facts| has_marker(facts, &[ExecContext::TopLevel]),
@@ -262,7 +263,7 @@ fn crafted() -> Vec<Crafted> {
             |facts| has_marker(facts, &[ExecContext::TopLevel]),
         ),
         (
-            // `\c` before a multi-byte character.
+            // Wave F F2 B1: `\c` before a multi-byte character.
             "ansi-c control escape before a multi-byte character",
             "echo $'\\c\u{e9}\\c\u{2603}'; mwmarkercmd --go".to_string(),
             |facts| has_marker(facts, &[ExecContext::TopLevel]),
@@ -378,8 +379,8 @@ fn the_work_bound_is_linear_in_the_input() {
     );
 }
 
-/// The executions of one pipeline share its text and the gaps of one text share
-/// it, so retained text stays linear in the input.
+/// Wave F (F2 B2): the executions of one pipeline share its text and the
+/// gaps of one text share it, so retained text stays linear in the input.
 #[test]
 fn retained_text_is_linear_in_the_input() {
     let pipeline = format!("{}mwtool", "mwtool --mw-a | ".repeat(1_500));

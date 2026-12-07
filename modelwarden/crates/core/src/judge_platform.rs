@@ -1,5 +1,5 @@
-//! Platform file forms a judge read must refuse, or that make it local (judge
-//! expanded evidence, slice 3).
+//! Platform file forms a judge read must refuse, or that make it local
+//! (review #7820 items 1, 4-7 and 9; judge expanded evidence, slice 3).
 //!
 //! These are pure classifiers: they take a spelling, an attribute word or an
 //! error and answer a question. Nothing here touches the file system, the
@@ -292,7 +292,7 @@ pub fn classify_read_error(error: &std::io::Error) -> ReadErrorClass {
 }
 
 /// Credential locations to deny a judge read on macOS, as home- or
-/// root-relative forward-slash patterns.
+/// root-relative forward-slash patterns (#7820 item 8).
 pub fn added_deny_entries_macos() -> &'static [&'static str] {
     &[
         "Library/Keychains",
@@ -315,7 +315,7 @@ pub fn added_deny_entries_macos() -> &'static [&'static str] {
 }
 
 /// Credential locations to deny a judge read on Windows, as home- or
-/// root-relative forward-slash patterns.
+/// root-relative forward-slash patterns (#7820 item 8).
 pub fn added_deny_entries_windows() -> &'static [&'static str] {
     &[
         "AppData/Local/Google/Chrome/User Data",

@@ -8,7 +8,7 @@
 //!
 //! Everything in this module downstream of the HTTP fetch is **UNTRUSTED
 //! third-party community data**. The catalog is advisory, advertisement-only
-//! metadata (thinking levels, context/output limits and capability hints) for the
+//! metadata (thinking levels, context/output limits, cost hints) for the
 //! `/v1/models` advertisement path. It must **never** be used for security
 //! decisions, never reaches forward-time wire mapping, and never bypasses
 //! [`validate_catalog`]: both the import path and the startup hydration path
@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime};
 pub const SCHEMA_VERSION: u64 = 1;
 
 /// Which bindings may take their thinking levels from the models.dev catalog
-/// .
+/// (owner decision, S5/Q5, 2026-10-20).
 ///
 /// The catalog is the default source for levels, context limits and
 /// capabilities; a provider's own report and the operator's declaration
@@ -147,9 +147,9 @@ const IMPORT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// # TRUST BOUNDARY
 ///
 /// Contents originate from UNTRUSTED third-party community data. Advisory,
-/// display-only metadata (limit advertisement for discovered
+/// display-only metadata (limit advertisement and cost estimates for unpriced
 /// models) and, only when the operator turns it on, a bound on client
-/// reasoning efforts; never for security decisions; every hydration path must re-run
+/// reasoning efforts (I042.4); never for security decisions; every hydration path must re-run
 /// [`validate_catalog`] (never bypass it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -194,6 +194,10 @@ pub struct ModelEntry {
     pub context: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
+    /// Per-million USD pricing. Fills usage costs the pricing table leaves
+    /// unpriced (display only, see [`usable_cost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostEntry>,
     /// Validated capability hints (point 5, C8): the last fallback for the
     /// advertisement when neither the operator's declaration nor the
     /// provider's discovery says anything.
@@ -265,12 +269,85 @@ fn modalities_json(modalities: &BTreeMap<String, bool>) -> serde_json::Value {
     serde_json::Value::Object(object)
 }
 
+/// Per-million USD pricing hints (display only).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CostEntry {
+    pub input: f64,
+    pub output: f64,
+    /// Prompt-cache read and (default-lifetime) write prices, when listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+    /// Long-prompt price tiers, ascending, when the catalog lists a usable
+    /// set (models.dev `cost.tiers` of type `context`, and the older
+    /// `cost.context_over_200k`).
+    #[serde(default, skip_serializing_if = "CostTiers::is_empty")]
+    pub tiers: CostTiers,
+    /// The catalog listed long-prompt tiers that could not be used (a bad
+    /// price or size, a duplicate, too many): the smallest threshold it
+    /// named, or 0 when none was readable. A request above it has no known
+    /// long-prompt price, so its cost is an estimate, never exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiers_unusable_above: Option<u64>,
+}
+
+/// The most long-prompt tiers kept for one model; a longer list is unusable.
+pub const MAX_COST_TIERS: usize = 4;
+
+/// One long-prompt price tier: per-million USD prices for a request whose
+/// prompt is strictly longer than `above_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CostTier {
+    pub above_tokens: u64,
+    pub input: f64,
+    pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+/// Up to [`MAX_COST_TIERS`] tiers in ascending `above_tokens`, kept `Copy`
+/// like the rest of [`CostEntry`]; serialized as a plain list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Vec<CostTier>", into = "Vec<CostTier>")]
+pub struct CostTiers([Option<CostTier>; MAX_COST_TIERS]);
+
+impl CostTiers {
+    pub fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CostTier> {
+        self.0.iter().map_while(Option::as_ref)
+    }
+}
+
+impl From<Vec<CostTier>> for CostTiers {
+    /// Only for already validated lists (the persisted catalog): extra
+    /// entries beyond [`MAX_COST_TIERS`] are not kept.
+    fn from(tiers: Vec<CostTier>) -> Self {
+        let mut set = [None; MAX_COST_TIERS];
+        for (slot, tier) in set.iter_mut().zip(tiers) {
+            *slot = Some(tier);
+        }
+        Self(set)
+    }
+}
+
+impl From<CostTiers> for Vec<CostTier> {
+    fn from(tiers: CostTiers) -> Self {
+        tiers.iter().copied().collect()
+    }
+}
+
 /// Drop/duplicate counters accumulated by [`validate_catalog`].
 ///
 /// `dropped_entries` (entry-level removals) is the numerator of the >5%
 /// abort rule; `total_entries` (all model entries examined, plus providers
 /// dropped at provider level) is the denominator. Field-level drops
-/// (limits, effort strings, capability hints) are counted separately and never remove
+/// (limits, effort strings, cost) are counted separately and never remove
 /// their entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DropStats {
@@ -315,9 +392,9 @@ pub enum PersistError {
 ///
 /// Input: a JSON object keyed by provider id, whose values contain a
 /// `models` object. Model objects may be raw upstream shape (`name`,
-/// `reasoning`, `reasoning_options`, `limit`) or the distilled
+/// `reasoning`, `reasoning_options`, `limit`, `cost`) or the distilled
 /// persisted shape (`efforts`, `canonical_levels`, `reasoning_capable`,
-/// direct `context`/`output`); a persisted `efforts` field selects
+/// direct `context`/`output`, `cost`); a persisted `efforts` field selects
 /// distilled mode. Model identity is the map key; the redundant inner `id`
 /// field is ignored, as is everything else not consumed here.
 ///
@@ -428,19 +505,22 @@ pub fn validate_catalog(
 /// limit (never enable `unbounded_depth`). The distilled result is then run
 /// through the identical [`validate_catalog`] gates.
 pub async fn import() -> Result<Catalog, ImportError> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(IMPORT_CONNECT_TIMEOUT)
-        .timeout(IMPORT_TOTAL_TIMEOUT)
-        .build()
+    let (url, client) = crate::egress::global_client_factory()
+        .client_for_url(
+            MODELS_DEV_URL,
+            crate::egress::ClientSpec::new(crate::egress::TrustZone::PublicStrict)
+                .with_connect_timeout(IMPORT_CONNECT_TIMEOUT)
+                .with_total_timeout(IMPORT_TOTAL_TIMEOUT),
+        )
         .map_err(|error| ImportError::Http(error.to_string()))?;
     let response = client
-        .get(MODELS_DEV_URL)
+        .get(url)
         .send()
         .await
-        .map_err(|error| ImportError::Http(error.to_string()))?;
+        .map_err(|error| ImportError::Http(crate::egress::format_reqwest_error(error)))?;
     let response = response
         .error_for_status()
-        .map_err(|error| ImportError::Http(error.to_string()))?;
+        .map_err(|error| ImportError::Http(crate::egress::format_reqwest_error(error)))?;
     if let Some(len) = response.content_length()
         && len > MAX_CONTENT_LENGTH_BYTES
     {
@@ -454,7 +534,7 @@ pub async fn import() -> Result<Catalog, ImportError> {
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| ImportError::Http(error.to_string()))?
+        .map_err(|error| ImportError::Http(crate::egress::format_reqwest_error(error)))?
     {
         accumulate_chunk(&mut body, &chunk, MAX_BODY_BYTES)?;
     }
@@ -552,16 +632,46 @@ impl Catalog {
 
 static GLOBAL_CATALOG: OnceLock<RwLock<Catalog>> = OnceLock::new();
 
-/// Process-global catalog consumed by the advertisement path.
+/// Process-global catalog consumed by the advertisement path (Wave 3.2).
 ///
 /// Follows the `thinking_learned`/`judge_learning` process-global precedent.
 /// Startup hydration and the dashboard import swap the value in place;
 /// this accessor performs no persistence of its own (callers persist via
 /// [`persist`] before swapping). The catalog is UNTRUSTED third-party data
 /// and feeds only display-only advertisement and the bounded client effort
-/// mapping, never security decisions.
+/// mapping (I042.4), never security decisions.
 pub fn global_models_dev_catalog() -> &'static RwLock<Catalog> {
     GLOBAL_CATALOG.get_or_init(|| RwLock::new(Catalog::empty()))
+}
+
+/// The highest per-million price a catalog entry may carry before it is
+/// ignored: catalog data is untrusted, so an absurd value never reaches a cost.
+pub const MAX_CATALOG_PRICE_PER_MILLION: f64 = 10_000.0;
+
+/// The catalog's per-million USD prices for one model, when it lists usable
+/// ones: both finite, not negative and at most
+/// [`MAX_CATALOG_PRICE_PER_MILLION`]. A cache price outside that bound is
+/// dropped on its own.
+///
+/// Display only (review #4873): these prices fill the dashboard's Costs for
+/// models without a configured price and are reported as catalog estimates.
+/// No enforcement reads them. A cost-based cap, if one is ever added, must let
+/// a configured price win, name a catalog price as estimated in its reason,
+/// and never count an unknown price as 0.
+pub fn usable_cost(catalog: &Catalog, provider_id: &str, model: &str) -> Option<CostEntry> {
+    let cost = catalog
+        .providers
+        .get(provider_id)?
+        .models
+        .get(&catalog_model_key(model))?
+        .cost?;
+    let usable =
+        |value: f64| value.is_finite() && (0.0..=MAX_CATALOG_PRICE_PER_MILLION).contains(&value);
+    (usable(cost.input) && usable(cost.output)).then_some(CostEntry {
+        cache_read: cost.cache_read.filter(|value| usable(*value)),
+        cache_write: cost.cache_write.filter(|value| usable(*value)),
+        ..cost
+    })
 }
 
 /// The models.dev provider id for a binding: its `models_dev_provider`
@@ -577,14 +687,14 @@ pub fn provider_id_for(provider: &crate::config::ProviderConfig) -> Option<Strin
 }
 
 /// The catalog's context window for one binding's model, when the loaded
-/// catalog lists a usable one.
+/// catalog lists a usable one (S11).
 ///
 /// The catalog is community data, so this is the LAST source for a context
 /// window: the operator's declaration, the provider's own report and
-/// ModelWarden's own discovery all outrank it. It affects availability, not
-/// safety: a wrong value refuses or compacts a request early, or passes one the
-/// upstream then refuses. A dated import is required, and the value must be a
-/// positive integer within the import's validated bounds.
+/// ModelWarden's own discovery all outrank it.
+/// It affects availability, not safety (review #4873): a wrong value refuses or
+/// compacts a request early, or passes one the upstream then refuses. A dated import is required, and
+/// the value must be a positive integer within the import's validated bounds.
 pub fn context_window_for(
     catalog: &Catalog,
     provider: &crate::config::ProviderConfig,
@@ -630,8 +740,8 @@ pub fn provider_for_endpoint(endpoint: &str) -> Option<&'static str> {
         "api.anthropic.com" => Some("anthropic"),
         "api.synthetic.new" => Some("synthetic"),
         "ollama.com" => Some("ollama-cloud"),
-        // Command Code's own API and Google AI Studio's Gemini API
-        // (capabilities filled automatically).
+        // Command Code's own API and Google AI Studio's Gemini API (owner
+        // 2026-10-31, route `mini`: capabilities filled automatically).
         "api.commandcode.ai" => Some("commandcode"),
         "generativelanguage.googleapis.com" => Some("google"),
         "opencode.ai" => {
@@ -774,6 +884,7 @@ fn distill_model(raw: &Value, stats: &mut DropStats) -> Option<ModelEntry> {
     };
     let context = extract_limit_field(raw, "context", stats);
     let output = extract_limit_field(raw, "output", stats);
+    let cost = extract_cost(raw, stats);
     let capabilities = extract_capability_hints(raw, stats);
     Some(ModelEntry {
         efforts,
@@ -781,6 +892,7 @@ fn distill_model(raw: &Value, stats: &mut DropStats) -> Option<ModelEntry> {
         reasoning_capable,
         context,
         output,
+        cost,
         capabilities,
     })
 }
@@ -799,6 +911,150 @@ fn extract_limit_field(raw: &Value, field: &str, stats: &mut DropStats) -> Optio
             stats.dropped_limit_fields += 1;
             None
         }
+    }
+}
+
+fn extract_cost(raw: &Value, stats: &mut DropStats) -> Option<CostEntry> {
+    let cost = raw.get("cost")?;
+    let input = cost.get("input").and_then(Value::as_f64);
+    let output = cost.get("output").and_then(Value::as_f64);
+    // A cache price that is not a finite number is dropped on its own; the
+    // input and output prices still stand.
+    let mut optional = |key: &str| {
+        let value = cost.get(key)?;
+        let price = value.as_f64().filter(|price| price.is_finite());
+        if price.is_none() {
+            stats.malformed_fields += 1;
+        }
+        price
+    };
+    let cache_read = optional("cache_read");
+    let cache_write = optional("cache_write");
+    // The distilled catalog stores an unusable list as its threshold; a
+    // reload keeps it unusable rather than reading "no tiers".
+    let persisted_unusable = cost
+        .get("tiers_unusable_above")
+        .and_then(Value::as_u64)
+        .filter(|above| *above <= MAX_LIMIT_VALUE);
+    let (tiers, tiers_unusable_above) = match (persisted_unusable, extract_cost_tiers(cost)) {
+        (Some(unusable_above), _) => (CostTiers::default(), Some(unusable_above)),
+        (None, Ok(tiers)) => (tiers, None),
+        (None, Err(unusable_above)) => {
+            stats.malformed_fields += 1;
+            (CostTiers::default(), Some(unusable_above))
+        }
+    };
+    match (input, output) {
+        (Some(input), Some(output)) if input.is_finite() && output.is_finite() => Some(CostEntry {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            tiers,
+            tiers_unusable_above,
+        }),
+        _ => {
+            stats.malformed_fields += 1;
+            None
+        }
+    }
+}
+
+/// The long-prompt tiers of one `cost` object: models.dev's `tiers` (only
+/// entries of type `context`, whose `tier.size` is the threshold), the older
+/// `context_over_200k` (threshold 200000), and the distilled shape this
+/// module persists (`above_tokens`). A list is used whole or not at all:
+/// every price finite and within [`MAX_CATALOG_PRICE_PER_MILLION`], every
+/// threshold above 0 and at most [`MAX_LIMIT_VALUE`], no two at one
+/// threshold unless identical, at most [`MAX_COST_TIERS`]. An unusable list
+/// gives `Err` with the smallest threshold it named (0 if none was readable).
+fn extract_cost_tiers(cost: &Value) -> Result<CostTiers, u64> {
+    let mut named: Vec<u64> = Vec::new();
+    let mut tiers: Vec<CostTier> = Vec::new();
+    let mut usable = true;
+    let mut take = |result: Result<CostTier, Option<u64>>| match result {
+        Ok(tier) => {
+            named.push(tier.above_tokens);
+            tiers.push(tier);
+        }
+        Err(above) => {
+            named.extend(above);
+            usable = false;
+        }
+    };
+    match cost.get("tiers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(list)) => {
+            for raw in list {
+                if let Some(above) = raw.get("above_tokens") {
+                    take(read_cost_tier(raw, above.as_u64()));
+                    continue;
+                }
+                let tier = raw.get("tier");
+                match tier
+                    .and_then(|tier| tier.get("type"))
+                    .and_then(Value::as_str)
+                {
+                    // Another kind of tier is not a long-prompt price.
+                    Some(kind) if kind != "context" => {}
+                    _ => take(read_cost_tier(
+                        raw,
+                        tier.and_then(|tier| tier.get("size"))
+                            .and_then(Value::as_u64),
+                    )),
+                }
+            }
+        }
+        Some(_) => take(Err(None)),
+    }
+    match cost.get("context_over_200k") {
+        None | Some(Value::Null) => {}
+        Some(raw @ Value::Object(_)) => take(read_cost_tier(raw, Some(200_000))),
+        Some(_) => take(Err(Some(200_000))),
+    }
+    tiers.sort_by_key(|tier| tier.above_tokens);
+    tiers.dedup_by(|later, earlier| later == earlier);
+    let distinct = tiers
+        .windows(2)
+        .all(|pair| pair[0].above_tokens < pair[1].above_tokens);
+    if usable && distinct && tiers.len() <= MAX_COST_TIERS {
+        Ok(CostTiers::from(tiers))
+    } else {
+        Err(named.into_iter().min().unwrap_or(0))
+    }
+}
+
+/// One long-prompt tier above `above` tokens, or `Err` with the threshold
+/// when it was readable. Every price must be finite and within
+/// [`MAX_CATALOG_PRICE_PER_MILLION`]; a cache price may be absent but not bad.
+fn read_cost_tier(raw: &Value, above: Option<u64>) -> Result<CostTier, Option<u64>> {
+    let above = above.filter(|above| (1..=MAX_LIMIT_VALUE).contains(above));
+    let price = |value: Option<&Value>| {
+        value.and_then(Value::as_f64).filter(|price| {
+            price.is_finite() && (0.0..=MAX_CATALOG_PRICE_PER_MILLION).contains(price)
+        })
+    };
+    let optional = |key: &str| match raw.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        value => price(value).map(Some).ok_or(()),
+    };
+    match (
+        above,
+        price(raw.get("input")),
+        price(raw.get("output")),
+        optional("cache_read"),
+        optional("cache_write"),
+    ) {
+        (Some(above_tokens), Some(input), Some(output), Ok(cache_read), Ok(cache_write)) => {
+            Ok(CostTier {
+                above_tokens,
+                input,
+                output,
+                cache_read,
+                cache_write,
+            })
+        }
+        _ => Err(above),
     }
 }
 
@@ -1159,8 +1415,18 @@ mod tests {
         assert!(entry.reasoning_capable);
         assert_eq!(entry.context, Some(200_000));
         assert_eq!(entry.output, Some(8_192));
-        // Vendor price metadata is not part of the Free capability catalog.
-        assert!(serde_json::to_value(entry).unwrap().get("cost").is_none());
+        // Extra upstream limit keys ignored; cost stored, with its cache read.
+        assert_eq!(
+            entry.cost,
+            Some(CostEntry {
+                input: 0.55,
+                output: 2.19,
+                cache_read: Some(0.1),
+                cache_write: None,
+                tiers: CostTiers::default(),
+                tiers_unusable_above: None,
+            })
+        );
     }
 
     /// Point 5 (C8): the capability hints survive the import as VALIDATED
@@ -1268,6 +1534,7 @@ mod tests {
         assert!(entry.efforts.is_empty(), "capable-no-levels");
         assert!(entry.canonical_levels.is_empty());
         assert_eq!(entry.context, Some(262_144));
+        assert_eq!(entry.cost, None);
     }
 
     #[test]
@@ -1541,6 +1808,14 @@ mod tests {
                     reasoning_capable: true,
                     context: Some(1000),
                     output: Some(2000),
+                    cost: Some(CostEntry {
+                        input: 1.0,
+                        output: 2.0,
+                        cache_read: None,
+                        cache_write: None,
+                        tiers: CostTiers::default(),
+                        tiers_unusable_above: None,
+                    }),
                     capabilities: None,
                 },
             );
@@ -1593,6 +1868,147 @@ mod tests {
         assert_eq!(glm.canonical_levels, ["low", "max"]);
         let kimi = &hydrated.providers["zen"].models["kimi-k2.7-code"];
         assert!(kimi.reasoning_capable && kimi.efforts.is_empty());
+    }
+
+    /// Long-prompt tiers: models.dev's `tiers` (type `context`) and the older
+    /// `context_over_200k` both become ascending tiers; another tier type is
+    /// not a long-prompt price and is ignored.
+    #[test]
+    fn catalog_long_prompt_tiers_parse_from_both_formats() {
+        let fixture = json!({
+            "anthropic": {"models": {
+                "claude-haiku-5-5": {"cost": {
+                    "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125,
+                    "tiers": [
+                        {"input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625,
+                         "tier": {"type": "context", "size": 100000}},
+                        {"input": 9.0, "output": 9.0, "tier": {"type": "batch", "size": 1}}
+                    ]
+                }},
+                "older-model": {"cost": {
+                    "input": 1.0, "output": 2.0,
+                    "context_over_200k": {"input": 2.0, "output": 4.0}
+                }}
+            }}
+        });
+        let (providers, stats) = validate_json(&fixture).expect("valid fixture");
+        assert_eq!(stats.malformed_fields, 0);
+        let haiku = providers["anthropic"].models["claude-haiku-5-5"]
+            .cost
+            .unwrap();
+        assert_eq!(haiku.tiers_unusable_above, None);
+        assert_eq!(
+            haiku.tiers.iter().copied().collect::<Vec<_>>(),
+            [CostTier {
+                above_tokens: 100_000,
+                input: 0.5,
+                output: 2.5,
+                cache_read: Some(0.05),
+                cache_write: Some(0.625),
+            }]
+        );
+        let older = providers["anthropic"].models["older-model"].cost.unwrap();
+        assert_eq!(
+            older.tiers.iter().copied().collect::<Vec<_>>(),
+            [CostTier {
+                above_tokens: 200_000,
+                input: 2.0,
+                output: 4.0,
+                cache_read: None,
+                cache_write: None,
+            }]
+        );
+    }
+
+    /// A tier list is used whole or not at all. An unusable one keeps the base
+    /// prices, is counted, and remembers the smallest threshold it named, so a
+    /// request above it can never be priced as exact flat pricing.
+    #[test]
+    fn an_unusable_tier_list_is_dropped_whole_and_its_threshold_kept() {
+        let good =
+            json!({"input": 0.5, "output": 2.5, "tier": {"type": "context", "size": 100000}});
+        let cases = [
+            ("bad-price", json!([good, {"input": -1.0, "output": 2.5, "tier": {"type": "context", "size": 300000}}]), Some(100_000)),
+            ("bad-cache", json!([{"input": 0.5, "output": 2.5, "cache_read": "x", "tier": {"type": "context", "size": 150000}}]), Some(150_000)),
+            ("no-size", json!([{"input": 0.5, "output": 2.5, "tier": {"type": "context"}}]), Some(0)),
+            ("zero-size", json!([{"input": 0.5, "output": 2.5, "tier": {"type": "context", "size": 0}}]), Some(0)),
+            ("not-a-list", json!({"input": 0.5}), Some(0)),
+            ("same-threshold", json!([good, {"input": 0.6, "output": 2.5, "tier": {"type": "context", "size": 100000}}]), Some(100_000)),
+            ("too-many", json!((1..=5).map(|step| json!({"input": 0.5, "output": 2.5, "tier": {"type": "context", "size": step * 100_000}})).collect::<Vec<_>>()), Some(100_000)),
+        ];
+        for (name, tiers, expected) in cases {
+            let fixture = json!({"p": {"models": {"m": {"cost": {"input": 0.1, "output": 0.5, "tiers": tiers}}}}});
+            let (providers, stats) = validate_json(&fixture).expect("valid fixture");
+            let cost = providers["p"].models["m"]
+                .cost
+                .unwrap_or_else(|| panic!("{name}: base kept"));
+            assert_eq!(
+                (cost.input, cost.output),
+                (0.1, 0.5),
+                "{name}: base prices stand"
+            );
+            assert!(cost.tiers.is_empty(), "{name}: no partial list");
+            assert_eq!(cost.tiers_unusable_above, expected, "{name}");
+            assert_eq!(stats.malformed_fields, 1, "{name}: counted once");
+        }
+        // An exact duplicate is one tier, not a conflict.
+        let fixture = json!({"p": {"models": {"m": {"cost": {"input": 0.1, "output": 0.5, "tiers": [good, good]}}}}});
+        let (providers, _) = validate_json(&fixture).expect("valid fixture");
+        let cost = providers["p"].models["m"].cost.unwrap();
+        assert_eq!(
+            (cost.tiers.iter().count(), cost.tiers_unusable_above),
+            (1, None)
+        );
+        // A bad `context_over_200k` names its fixed threshold.
+        let fixture = json!({"p": {"models": {"m": {"cost": {"input": 0.1, "output": 0.5, "context_over_200k": 3}}}}});
+        let (providers, _) = validate_json(&fixture).expect("valid fixture");
+        assert_eq!(
+            providers["p"].models["m"]
+                .cost
+                .unwrap()
+                .tiers_unusable_above,
+            Some(200_000)
+        );
+    }
+
+    /// Both the tiers and an unusable list's threshold survive persist and the
+    /// revalidating reload.
+    #[test]
+    fn long_prompt_tiers_survive_persist_and_reload() {
+        let dir = temp_dir("tiers-round-trip");
+        let path = dir.join(FILE_NAME);
+        let fixture = json!({"anthropic": {"models": {
+            "claude-haiku-5-5": {"cost": {"input": 0.1, "output": 0.5, "tiers": [
+                {"input": 0.5, "output": 2.5, "cache_read": 0.05, "tier": {"type": "context", "size": 100000}}
+            ]}},
+            "broken": {"cost": {"input": 0.1, "output": 0.5, "tiers": [
+                {"input": "x", "output": 2.5, "tier": {"type": "context", "size": 120000}}
+            ]}}
+        }}});
+        let (providers, _) = validate_json(&fixture).expect("valid");
+        let original = Catalog {
+            schema_version: SCHEMA_VERSION,
+            source: MODELS_DEV_URL.to_string(),
+            fetched_at: "2026-01-01T00:00:00Z".to_string(),
+            providers,
+        };
+        persist(&original, &path).expect("persist");
+        let hydrated = load_from_path(&path);
+        assert_eq!(hydrated, original, "round-trip must be lossless");
+        let models = &hydrated.providers["anthropic"].models;
+        assert_eq!(
+            models["claude-haiku-5-5"]
+                .cost
+                .unwrap()
+                .tiers
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(
+            models["broken"].cost.unwrap().tiers_unusable_above,
+            Some(120_000)
+        );
     }
 
     #[test]

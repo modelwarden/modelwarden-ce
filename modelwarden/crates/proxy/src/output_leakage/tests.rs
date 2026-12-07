@@ -149,9 +149,9 @@ fn output_leakage_injection_preserves_system_blocks_and_exact_retry_dedup() {
     }
 }
 
-/// A fresh token per request changed the system text on every turn, so no
-/// provider prompt cache after it could hit. A session now keeps one token: its
-/// injected request is byte identical from turn to turn.
+/// review #4580: a fresh token per request changed the system text on every
+/// turn, so no provider prompt cache after it could hit. A session now keeps
+/// one token: its injected request is byte identical from turn to turn.
 #[test]
 fn output_leakage_a_session_keeps_one_token_so_its_prompt_stays_cacheable() {
     let mut detector = detector();
@@ -209,10 +209,10 @@ fn output_leakage_a_session_keeps_one_token_so_its_prompt_stays_cacheable() {
     assert_eq!(components[2].len(), 4);
 }
 
-/// With a stable token, a client that once saw it could copy the exact marker
-/// into its system text. Placement then adds nothing, but the upstream still
-/// sees the token, so the reply must still be scanned (it was switched off
-/// before). String and text-block forms, every ingress protocol.
+/// review #4627: with a stable token, a client that once saw it could copy the
+/// exact marker into its system text. Placement then adds nothing, but the
+/// upstream still sees the token, so the reply must still be scanned (it was
+/// switched off before). String and text-block forms, every ingress protocol.
 #[test]
 fn output_leakage_an_exact_marker_already_present_keeps_the_scan_on() {
     let mut detector = detector();
@@ -486,34 +486,91 @@ fn output_leakage_audit_identity_uses_effective_upstream_model_and_raw_route() {
 }
 
 #[test]
-fn output_leakage_tool_arguments_reasoning_and_metadata_are_not_visible_text() {
+fn output_leakage_observes_tool_arguments_reasoning_refusal_and_developer_but_not_metadata() {
     let mut detector = detector();
     let (token, _) = issue(&mut detector, "s");
-    for (format, value) in [
+    // BUG-014-06: Canaries in tool arguments, reasoning/thinking blocks, and
+    // refusals MUST be detected so models cannot exfiltrate via those channels.
+    for (label, format, value) in [
         (
+            "openai_reasoning",
             ProviderFormat::OpenAI,
-            json!({"choices":[{"delta":{"reasoning_content":token,"tool_calls":[{"function":{"arguments":token}}]}}],"metadata":{"text":token}}),
+            json!({"choices":[{"delta":{"reasoning_content":token}}]}),
         ),
         (
+            "openai_tool_args",
+            ProviderFormat::OpenAI,
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":token}}]}}]}),
+        ),
+        (
+            "openai_refusal",
+            ProviderFormat::OpenAI,
+            json!({"choices":[{"delta":{"refusal":token}}]}),
+        ),
+        (
+            "responses_tool_args",
             ProviderFormat::OpenAIResponses,
             json!({"type":"response.function_call_arguments.delta","delta":token}),
         ),
         (
+            "anthropic_thinking",
             ProviderFormat::Anthropic,
-            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":token,"text":token}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":token}}),
         ),
         (
+            "anthropic_tool_args",
+            ProviderFormat::Anthropic,
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":token}}),
+        ),
+        (
+            "gemini_thought",
             ProviderFormat::Gemini,
-            json!({"candidates":[{"content":{"parts":[{"thought":true,"text":token},{"functionCall":{"args":{"text":token}}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"thought":true,"text":token}]}}]}),
         ),
         (
+            "gemini_function_call",
+            ProviderFormat::Gemini,
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"args":{"cmd":token}}}]}}]}),
+        ),
+        (
+            "mcp_tool_use",
             ProviderFormat::Mcp,
-            json!({"content":[{"type":"tool_use","name":"read_file","text":token,"arguments":{"text":token}}]}),
+            json!({"content":[{"type":"tool_use","name":"read_file","arguments":{"text":token}}]}),
         ),
     ] {
         assert!(
-            !snapshot(&detector, "s").observe_json(&format, &value, true),
-            "{format:?}"
+            snapshot(&detector, "s").observe_json(&format, &value, true),
+            "{label} ({format:?}) must detect canary"
         );
     }
+
+    // Non-model transport metadata must remain ignored.
+    assert!(
+        !snapshot(&detector, "s").observe_json(
+            &ProviderFormat::OpenAI,
+            &json!({"choices":[{"delta":{"content":"clean"}}],"metadata":{"text":token}}),
+            true,
+        ),
+        "metadata must not trigger leakage detection"
+    );
+
+    // OpenAI `developer` role accepts verification token placement in-place.
+    let mut body = json!({
+        "model": "gpt-x",
+        "messages": [
+            {"role": "developer", "content": "Be careful."},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    assert_eq!(
+        place_verification_token(&ProviderFormat::OpenAI, &mut body, &token),
+        Injection::Added
+    );
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&token)
+    );
 }

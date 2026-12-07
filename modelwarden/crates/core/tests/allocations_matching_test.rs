@@ -6,6 +6,9 @@ use mw_core::allocations::{
 };
 use mw_core::command_ast::{MAX_AST_RECURSION_DEPTH, MAX_AST_TOKENS};
 
+#[cfg(windows)]
+const WORKSPACE: &str = "C:/ModelWardenTest/workspace";
+#[cfg(not(windows))]
 const WORKSPACE: &str = "/srv/modelwarden/workspace";
 
 fn workspace_root() -> &'static Path {

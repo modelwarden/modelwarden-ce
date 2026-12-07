@@ -1,14 +1,14 @@
-//! Truth table for command facts (command-facts parser, asserted in full
-//! from).
+//! Truth table for command facts (shared-command-parser T2.4, asserted in
+//! full from T3.4).
 //!
-//! `tests/fixtures/command_facts_truth.json` records, for the 42 shell probes,
-//! the 33 marker forms and the negative, partial and positive cases, the
-//! expected executions (program, context stack, via, local), the gap kinds with
-//! a substring of their location, and the dialect. This file checks the
-//! fixture's schema and asserts every case against `command_facts::analyze`:
-//! executions as a multiset, gaps by kind and location. Output names cases by
-//! id and never prints command text. `MW_TRUTH_FIXTURE=<path>` selects a
-//! scratch copy.
+//! `tests/fixtures/command_facts_truth.json` records, for the 42 shell
+//! probes, the 33 marker forms and the negative, partial and positive cases,
+//! the expected executions (program, context stack, via, local), the gap
+//! kinds with a substring of their location, and the dialect. This file
+//! checks the fixture's schema and (T3.4) asserts every case against
+//! `command_facts::analyze`: executions as a multiset, gaps by kind and
+//! location. Output names cases by id and never prints command text.
+//! `MW_TRUTH_FIXTURE=<path>` selects a scratch copy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -219,9 +219,9 @@ fn case_problems(case: &Value, probe_count: usize, marker_count: usize) -> Vec<S
     if dialect != "PosixShell" && !executions.is_empty() {
         problem("only PosixShell text yields executions".to_string());
     }
-    // An unparsed shell's text is never Complete; it has exactly one
-    // UnparsedDialect gap. No other dialect has gaps, and POSIX text never has
-    // that kind.
+    // review #16294: an unparsed shell's text is never Complete; it has
+    // exactly one UnparsedDialect gap. No other dialect has gaps, and POSIX
+    // text never has that kind.
     let unparsed_shell =
         matches!(dialect, "PowerShell" | "WindowsCmd") || dialect.starts_with("UnsupportedShell:");
     let unparsed_gaps = gaps

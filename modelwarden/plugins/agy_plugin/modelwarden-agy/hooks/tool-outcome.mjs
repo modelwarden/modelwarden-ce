@@ -13,6 +13,7 @@ import {
   HOOK_CLIENT,
   OUTCOME_HTTP_TIMEOUT_MS,
   canonicalizeToolCall,
+  correlationHeaders,
   effectiveOfflineMode,
   isHarnessOnlyTool,
   obtainClientKey,
@@ -20,7 +21,8 @@ import {
   request,
   resolveAttribution,
   resolveSettings,
-  validCallId,
+  sanitizeLabel,
+  validSessionId,
   writeJson,
 } from "./common.mjs";
 
@@ -41,16 +43,17 @@ async function main() {
   const input = JSON.parse(readFileSync(0, "utf8"));
   const toolCall = input && typeof input === "object" ? input.toolCall : undefined;
   const rawName = typeof toolCall?.name === "string" ? toolCall.name : "";
+  const ownSessionId = validSessionId(input?.conversationId);
   const attribution = resolveAttribution(input?.conversationId, process.env);
   if (!rawName || !attribution) return;
-  if (effectiveOfflineMode(HOOK_CLIENT, attribution.sessionId)) return;
+  if (ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)) return;
   if (isHarnessOnlyTool(rawName)) return;
 
   const settings = resolveSettings(process.env);
   const target = prepareRequest(settings, "/v1/hooks/tool-outcome");
   const apiKey = await obtainClientKey(settings, { refresh: false, cacheOnly: true, target });
   if (apiKey === null) return;
-  if (effectiveOfflineMode(HOOK_CLIENT, attribution.sessionId)) return;
+  if (ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)) return;
 
   const canonical = canonicalizeToolCall(toolCall);
   const failed = typeof input.error === "string" && input.error.trim() !== "";
@@ -58,12 +61,13 @@ async function main() {
     body: {
       client: HOOK_CLIENT,
       session_id: attribution.sessionId,
-      tool_use_id: validCallId(toolCall?.id),
+      tool_use_id: sanitizeLabel(toolCall?.id, 256),
       tool_name: canonical.name || undefined,
       outcome: failed ? "failed" : "ran",
     },
     apiKey,
     timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+    headers: correlationHeaders(process.env),
   });
 }
 

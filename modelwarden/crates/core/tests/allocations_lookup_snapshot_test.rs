@@ -57,8 +57,10 @@ fn store_lookup(
         command,
         tool_name: "bash",
         route_scope: None,
+        context_scope: None,
         workspace_root: Path::new(WORKSPACE),
         now: at,
+        allow_live_judge: false,
     })
 }
 
@@ -71,8 +73,10 @@ fn snapshot_lookup(
         command,
         tool_name: "bash",
         route_scope: None,
+        context_scope: None,
         workspace_root: Path::new(WORKSPACE),
         now: at,
+        allow_live_judge: false,
     })
 }
 

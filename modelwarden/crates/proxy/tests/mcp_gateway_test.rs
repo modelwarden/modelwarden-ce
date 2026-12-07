@@ -1,4 +1,4 @@
-//! MCP stdio gateway end-to-end tests.
+//! MCP stdio gateway end-to-end tests (moat-expansion Wave 10, T10.4).
 //!
 //! Drives the REAL `mw-proxy mcp` binary over stdio against a deterministic
 //! Rust fake MCP server. The fake server is a helper test inside this same
@@ -578,9 +578,9 @@ fn huge_response_is_forwarded() {
 
 #[cfg(unix)]
 #[test]
-fn community_edition_cli_starts_child_without_license() {
-    // Community Edition requires no license key: the standalone MCP gateway
-    // starts its child cleanly and keeps protocol stdout unpolluted.
+fn ce_cli_runs_without_commercial_license() {
+    // Community Edition enables `mw-proxy mcp` locally without a commercial
+    // license key: the child starts cleanly and protocol stdout stays clean.
     let dir = mw_core::sensitive_file::private_test_tempdir().expect("temp dir");
     let audit_dir = dir.path().join("audit");
     mw_core::sensitive_file::create_private_directory(&audit_dir).unwrap();
@@ -615,7 +615,7 @@ fn community_edition_cli_starts_child_without_license() {
     );
     assert!(
         marker.exists(),
-        "child process must start without a license"
+        "CE MCP gateway must start child without commercial license"
     );
 }
 

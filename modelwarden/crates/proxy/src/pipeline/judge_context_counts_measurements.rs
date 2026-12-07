@@ -1,7 +1,7 @@
-//! Every audit row the pipeline records carries one judge POST measurement per
-//! recorded POST, joined by sequence, in the top-level
-//! `judge_request_measurements`, or none when no POST was made. The nested
-//! request records keep their closed shape.
+//! Judge PLAN r4.7 §0a step 11 / U26 T4 (Coordinator #12856): every audit row
+//! the pipeline records carries one judge POST measurement per recorded POST,
+//! joined by sequence, in the top-level `judge_request_measurements`, or none
+//! when no POST was made. The nested request records keep their closed shape.
 use super::*;
 
 fn sequences(event: &AuditEvent) -> (Vec<u32>, Vec<u32>) {

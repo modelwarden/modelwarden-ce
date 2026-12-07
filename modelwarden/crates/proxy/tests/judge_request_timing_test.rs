@@ -173,6 +173,7 @@ fn context() -> JudgeContext {
             role: "user".into(),
             content: "Inspect this synthetic command safely.".into(),
             user_request: true,
+            user_words: true,
         }],
         mark_newest_request: true,
         referenced_files: Vec::new(),
@@ -182,6 +183,7 @@ fn context() -> JudgeContext {
         working_directory_note: None,
         session_file_notes: Vec::new(),
         not_shown: Vec::new(),
+        ..JudgeContext::empty(&mw_core::config::ModelWardenConfig::default_valid())
     }
 }
 

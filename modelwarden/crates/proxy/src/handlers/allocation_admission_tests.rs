@@ -293,6 +293,7 @@ async fn fixture_with_receiver(
     config.allocations.enabled = allocations_enabled;
     config.heuristics_only = true;
     config.api_key = KEY.into();
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
@@ -423,11 +424,15 @@ fn assert_disarmed_tool(wire: Wire, tools: &[DeliveredTool], call_id: &str, reas
     // Buffered conversion includes a display prefix; native streaming uses
     // the raw reason. Both permitted results have the same exact inert shell
     // structure. Never accept a substring match on the blocked marker alone.
+    // The disarmed command ends with its origin tail, naming the call it
+    // replaced (P1, block.rs DISARM_ORIGIN). Kept as a literal so the pin does
+    // not check the formatter against itself.
     let expected = ["", "[ModelWarden] blocked: "].map(|prefix| DeliveredTool {
         call_id: call_id.into(),
         name: "bash".into(),
         arguments: serde_json::json!({"command":format!(
-            "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] {prefix}{reason}' >&2; exit 1"
+            "printf '%s\\n' '[Tool call BLOCKED by ModelWarden] {prefix}{reason} \
+             (call {call_id}, replaced by ModelWarden, not your output)' >&2; exit 1"
         )}),
     });
     assert!(
@@ -658,7 +663,7 @@ async fn saved_ask_without_approvals_preserves_responses_replacement_through_com
         true,
         true,
         streaming::tool_reply(wire, CALL, COMMAND),
-        |_| {},
+        |config| config.approvals.mode = mw_core::config::ApprovalsMode::Off,
     )
     .await;
     let allocation_id = add_allocation(&fixture, COMMAND, AllocationVerdict::Ask).await;

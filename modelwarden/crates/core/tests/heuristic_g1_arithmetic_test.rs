@@ -92,9 +92,12 @@ case!(
     Expect::NewReview,
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; echo "$((x))""#
 );
+// Until reviewer's W5M `((` fix (2026-12-04) W5M flagged every `(( … ))` and
+// covered this row as `macos_process_sweep`; baseline mode at 2bb8bc34 still
+// reads it that way, the one NewReview row that is not Allow there.
 case!(
     quoted_binding_reaches_arithmetic_command,
-    Expect::CoveredFlag("macos_process_sweep"),
+    Expect::NewReview,
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; (( x ))"#
 );
 case!(
@@ -163,9 +166,11 @@ case!(
     Expect::Allow,
     r#"echo "$((i+1))""#
 );
+// Until reviewer's W5M `((` fix (2026-12-04) this kept W5M's over-match
+// (`macos_process_sweep`), as baseline mode at 2bb8bc34 still does.
 case!(
-    ordinary_arithmetic_comparison_preserves_existing_review,
-    Expect::Flag("macos_process_sweep"),
+    ordinary_arithmetic_comparison_stays_allowed,
+    Expect::Allow,
     r#"(( n > 3 ))"#
 );
 case!(

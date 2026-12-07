@@ -1,11 +1,11 @@
 """Test-only, never shipped: a test puts this folder on PYTHONPATH in a hook's environment, and the
 kept T's write then never returns. An os.replace into a hook-budget folder records the process, and
 whether it runs on the main thread, in MW_TEST_STALL_MARKER, then sleeps for good, like a stalled
-filesystem.
+filesystem (review #21141).
 
 With MW_TEST_STALL_STDERR=1 the stalled write first starts a stderr write that never returns, so
 its thread holds stderr's buffer lock, as a diagnostic written to a pipe nobody reads would: an
-exit that flushes stderr then waits for good."""
+exit that flushes stderr then waits for good (review #21177)."""
 
 import io
 import json

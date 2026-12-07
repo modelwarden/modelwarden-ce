@@ -1,12 +1,13 @@
-//! A note appended with `printf` that quoted a command sketch naming `chmod
-//! 700` beside `curl -s` and the port 3758 was hard-blocked as a SUID chmod
-//! although nothing in the command ran a `chmod`. When every execution of a
-//! complete shell text is a local, literal program that never runs another
-//! program or text as code (`echo`, `printf`, `cat`, `tee`, `grep`, `head`,
-//! `tail`, `cut`, …), no `chmod` can run and the built-in chmod rows' match can
-//! only be data. Shells, interpreters, argument-command runners, wrappers,
-//! arithmetic expansion and command substitutions in unquoted heredoc bodies
-//! keep the old match.
+//! R6 (2026-10-13, reviewer's own e2d053bd): a note appended with `printf` that
+//! quoted a command sketch naming `chmod 700` beside `curl -s` and the port
+//! 3758 was hard-blocked as a SUID chmod although nothing in the command
+//! ran a `chmod`. When every execution of a complete shell text is a local,
+//! literal program that never runs another program or text as code
+//! (`echo`, `printf`, `cat`, `tee`, `grep`, `head`, `tail`, `cut`, …), no
+//! `chmod` can run and the built-in chmod rows' match can only be data.
+//! Shells, interpreters, argument-command runners, wrappers, arithmetic
+//! expansion and command substitutions in unquoted heredoc bodies keep the
+//! old match.
 //!
 //! Every command is inert data with marker paths; nothing is executed.
 use mw_core::heuristic::HeuristicEngine;

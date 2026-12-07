@@ -101,11 +101,11 @@ impl CircuitBreaker {
 
     /// Seed `session_id` with calls that already happened, oldest first,
     /// without checking them: a header-less conversation scope's prior
-    /// assistant tool calls (contract). They count toward the next check
-    /// exactly like calls this breaker saw, so only identical calls with no
-    /// other call between them form a run. A request's history carries no
-    /// times, so seeds are stamped now: unlike a session's own calls, they do
-    /// not age out of the 30 s window.
+    /// assistant tool calls (Reviewer 2026-10-31, contract #4308/#4318). They
+    /// count toward the next check exactly like calls this breaker saw, so
+    /// only identical calls with no other call between them form a run.
+    /// A request's history carries no times, so seeds are stamped now: unlike
+    /// a session's own calls, they do not age out of the 30 s window.
     pub fn seed(&mut self, session_id: &str, calls: &[(String, u64)]) {
         let now = Instant::now();
         self.gc_idle_sessions(now);

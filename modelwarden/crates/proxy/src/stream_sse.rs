@@ -9,11 +9,15 @@ pub(crate) struct SseEvent {
     pub(crate) data: String,
 }
 
-/// Parse a single raw SSE byte slice into an `SseEvent`.
+/// Parse a single raw SSE byte slice into an `SseEvent`, distinguishing
+/// invalid UTF-8 bytes (`Err`) from a valid-UTF-8 frame with no `data:` line
+/// (`Ok(None)`, e.g. comment/keepalive frames).
 ///
-/// Returns `None` when there is no data line, which makes the event a no-op.
-pub(crate) fn parse_sse(raw_event: &[u8]) -> Option<SseEvent> {
-    let text = std::str::from_utf8(raw_event).ok()?;
+/// Security invariant (Antinomy #010 Bug 1): streaming safety pipelines MUST
+/// check `Err` and fail closed rather than falling back to raw-byte
+/// `Passthrough`.
+pub(crate) fn parse_sse_strict(raw_event: &[u8]) -> Result<Option<SseEvent>, std::str::Utf8Error> {
+    let text = std::str::from_utf8(raw_event)?;
     let mut event = None;
     let mut data_lines = Vec::new();
 
@@ -26,13 +30,22 @@ pub(crate) fn parse_sse(raw_event: &[u8]) -> Option<SseEvent> {
     }
 
     if data_lines.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some(SseEvent {
+    Ok(Some(SseEvent {
         event,
         data: data_lines.join("\n"),
-    })
+    }))
+}
+
+/// Parse a single raw SSE byte slice into an `SseEvent`.
+///
+/// Returns `None` when there is no data line or when `raw_event` is not valid
+/// UTF-8. Security-sensitive callers should call [`parse_sse_strict`] instead
+/// so invalid UTF-8 fails closed.
+pub(crate) fn parse_sse(raw_event: &[u8]) -> Option<SseEvent> {
+    parse_sse_strict(raw_event).ok().flatten()
 }
 
 fn strip_one_space(value: &str) -> &str {
@@ -42,7 +55,7 @@ fn strip_one_space(value: &str) -> &str {
 /// The lines of SSE text: CRLF, LF and a lone CR each end a line (SSE
 /// specification), as `str::lines` does for the first two only. Every reader of
 /// an event's lines goes through this: a reader that misses the lone CR reads a
-/// whole event as one line and passes its `data:` on unread.
+/// whole event as one line and passes its `data:` on unread (Reviewer, Batch A).
 /// Like `str::lines`, a final terminator yields no empty last line.
 pub(crate) fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
@@ -98,9 +111,65 @@ pub(crate) fn next_complete_sse_event_bounds(
 /// out by the framer, or a body whose end is the stream's end. A CR as the last
 /// byte ends its line there, because no byte can follow it; on live input it
 /// waits, so re-framing an already cut `\r\r`, `\n\r` or `\r\n\r` event with
-/// the live form finds no event at all.
+/// the live form finds no event at all (Reviewer, Batch A).
 pub(crate) fn next_closed_sse_event_bounds(buffer: &[u8], start: usize) -> Option<(usize, usize)> {
     event_bounds(buffer, start, Input::Closed)
+}
+
+/// The one reader every framer calls for its stream's events: the next complete
+/// event at or after `start`, with `buffer` read as live input while more bytes
+/// may come and as closed input once the stream has `ended`. CRLF, LF and a lone
+/// CR each end a line; a CR as the last byte waits for the next one, which
+/// decides between CR and CRLF, and at the stream's end it ends its line
+/// (review #27036). A framer that cuts live input with this and never calls it
+/// with `ended` at its end leaves a last event that ends in a lone CR unread.
+pub(crate) fn next_sse_event_bounds(
+    buffer: &[u8],
+    start: usize,
+    ended: bool,
+) -> Option<(usize, usize)> {
+    event_bounds(
+        buffer,
+        start,
+        if ended { Input::Closed } else { Input::Live },
+    )
+}
+
+/// [`next_sse_event_bounds`] from the front of `buffer`, drained out of it.
+pub(crate) fn drain_next_sse_event(buffer: &mut Vec<u8>, ended: bool) -> Option<Vec<u8>> {
+    let (_, end) = next_sse_event_bounds(buffer, 0, ended)?;
+    Some(buffer.drain(..end).collect())
+}
+
+/// `raw_event` (an event already cut out, so closed input) as the client gets
+/// it. An event holding a lone CR (a CR not followed by LF) has every line end
+/// written as LF; any other event is returned unchanged, byte for byte.
+///
+/// The proxy reads an event by the SSE specification's lines, where a lone CR
+/// ends a line. A client that splits lines on LF only reads a lone CR as part
+/// of its line, so `data: {"a":` CR `1}` is one JSON line to it and a fragment
+/// to the proxy: forwarded as it came, a call the proxy never read as one could
+/// reach such a client. Written with LF, every reader sees the proxy's lines.
+/// CRLF already reads the same both ways (review #27062).
+pub(crate) fn reframe_lone_cr(raw_event: Vec<u8>) -> Vec<u8> {
+    let lone_cr = |at: usize| raw_event[at] == b'\r' && raw_event.get(at + 1) != Some(&b'\n');
+    if !(0..raw_event.len()).any(lone_cr) {
+        return raw_event;
+    }
+    let mut out = Vec::with_capacity(raw_event.len());
+    let mut at = 0;
+    while at < raw_event.len() {
+        if raw_event[at] == b'\r' {
+            out.push(b'\n');
+            if raw_event.get(at + 1) == Some(&b'\n') {
+                at += 1;
+            }
+        } else {
+            out.push(raw_event[at]);
+        }
+        at += 1;
+    }
+    out
 }
 
 /// Whether `raw_event` is exactly one complete event, read as closed input.
@@ -111,6 +180,7 @@ pub(crate) fn is_one_complete_sse_event(raw_event: &[u8]) -> bool {
 
 /// Every complete event of a closed input, in order; a final unterminated
 /// fragment is left out.
+#[cfg(test)]
 pub(crate) fn closed_sse_events(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut offset = 0;
     std::iter::from_fn(move || {
@@ -169,12 +239,12 @@ fn line_terminator_len(buffer: &[u8], at: usize, input: Input) -> Option<usize> 
 /// lone CR, as the SSE specification defines them) is followed by another.
 /// Returns the first terminator's index and the length of both. Clients parse
 /// every one of these forms, so a form missed here would let a tool call reach
-/// the client inside a frame read as unparsed passthrough.
+/// the client inside a frame read as unparsed passthrough (Batch A sweep).
 ///
-/// A CR as the last byte of live input waits for the next one, so an event's
-/// end never depends on where the transport split the stream. One pass over the
-/// bytes: separate searches per delimiter form would rescan the whole tail for
-/// every event in a burst.
+/// A CR as the last byte waits for the next one, so an event's end never
+/// depends on where the transport split the stream. One pass over the bytes:
+/// separate searches per delimiter form would rescan the whole tail for every
+/// event in a burst.
 fn next_sse_delimiter(buffer: &[u8], input: Input) -> Option<(usize, usize)> {
     let mut index = 0;
     while index < buffer.len() {
@@ -338,13 +408,13 @@ mod tests {
         (frames, buffer)
     }
 
-    /// Seeded (`MW_SWEEP_SEED`, `MW_SWEEP_CASES`): where the transport splits a
-    /// stream never moves an event's end. Streams of lines with every
-    /// terminator, blank lines of every form, bytes of multi-byte UTF-8 and
-    /// stray separators, cut into random chunks (one byte included), give the
-    /// frames the whole stream gives; the frames and the remainder are the
-    /// input; every frame but the remainder ends in a blank line, and none holds
-    /// one before its end.
+    /// Seeded (`MW_SWEEP_SEED`, `MW_SWEEP_CASES`; the standing rule, #26227):
+    /// where the transport splits a stream never moves an event's end. Streams of
+    /// lines with every terminator, blank lines of every form, bytes of multi-byte
+    /// UTF-8 and stray separators, cut into random chunks (one byte included), give
+    /// the frames the whole stream gives; the frames and the remainder are the
+    /// input; every frame but the remainder ends in a blank line, and none holds one
+    /// before its end.
     #[test]
     fn sweep_frames_do_not_depend_on_where_the_transport_splits() {
         const PIECES: [&[u8]; 14] = [
@@ -438,7 +508,7 @@ mod tests {
                 expected.push(whole_rest.clone());
             }
             assert_eq!(closed, expected, "{shown}: closed input frames differ");
-            // A consumer framing one byte at a time (pass-through stream monitor)
+            // A consumer framing one byte at a time (token usage's pass-through capture)
             // cuts the same frames and keeps the same remainder.
             let mut by_bytes = Vec::new();
             let mut pending = Vec::new();
@@ -464,6 +534,235 @@ mod tests {
         assert!(
             split_framed > cases / 4,
             "seed={seed}: only {split_framed} cases framed several events across chunks"
+        );
+    }
+}
+
+/// Seeded inputs for every framer's line-end sweep (review #27036). Each site
+/// writes its fixture streams with LF line ends; [`mixed`](line_end_sweep::mixed)
+/// rewrites every line end at random as LF, CRLF or a lone CR, the stream's last
+/// one a lone CR in half the cases, and [`chunks`](line_end_sweep::chunks) cuts
+/// the bytes at random, between a CR and its LF too. The invariant at each site:
+/// it reads the events of the LF form, never fails a complete stream, and adds
+/// no event. The rows: `bridge_streaming`, `bridge_responses_encoder`,
+/// `native_ollama::client_stream`, `native_gemini::transport` and
+/// `judge_subscription`. A new framer adds its own.
+#[cfg(test)]
+pub(crate) mod line_end_sweep {
+    use serde_json::Value;
+
+    /// SplitMix64.
+    pub(crate) struct Rng(u64);
+
+    impl Rng {
+        pub(crate) fn below(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % bound as u64) as usize
+        }
+    }
+
+    fn setting(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// The seed (`MW_SWEEP_SEED`, default 27036), its generator, and the number
+    /// of cases (`MW_SWEEP_CASES`, else `default_cases`).
+    pub(crate) fn sweep(default_cases: u64) -> (u64, Rng, u64) {
+        let seed = setting("MW_SWEEP_SEED", 27036);
+        (seed, Rng(seed), setting("MW_SWEEP_CASES", default_cases))
+    }
+
+    /// `lf`, written with LF line ends only, with each line end replaced at
+    /// random by LF, CRLF or a lone CR. A lone CR is never followed by the LF of
+    /// an empty next line: the two would read as one CRLF, which is another
+    /// stream. With `final_cr`, the last line end is a lone CR, so the stream
+    /// ends in one.
+    pub(crate) fn mixed(lf: &[u8], rng: &mut Rng, final_cr: bool) -> Vec<u8> {
+        assert!(!lf.contains(&b'\r'), "fixtures are written with LF only");
+        let last = lf.iter().rposition(|byte| *byte == b'\n');
+        let mut out = Vec::with_capacity(lf.len() + lf.len() / 8);
+        let mut after_lone_cr = false;
+        for (index, byte) in lf.iter().enumerate() {
+            if *byte != b'\n' {
+                out.push(*byte);
+                after_lone_cr = false;
+                continue;
+            }
+            let form = if final_cr && Some(index) == last {
+                2
+            } else if after_lone_cr {
+                1 + rng.below(2)
+            } else {
+                rng.below(3)
+            };
+            match form {
+                0 => out.push(b'\n'),
+                1 => out.extend_from_slice(b"\r\n"),
+                _ => out.push(b'\r'),
+            }
+            after_lone_cr = form == 2;
+        }
+        out
+    }
+
+    /// `stream` cut at random sizes, and between the CR and the LF of a CRLF in
+    /// about half of them.
+    pub(crate) fn chunks(stream: &[u8], rng: &mut Rng) -> Vec<Vec<u8>> {
+        let mut cuts = Vec::new();
+        let mut at = 0;
+        while at < stream.len() {
+            at += match rng.below(4) {
+                0 => 1,
+                1 => 2,
+                2 => 1 + rng.below(16),
+                _ => 1 + rng.below(200),
+            };
+            if at < stream.len() {
+                cuts.push(at);
+            }
+        }
+        for index in 1..stream.len() {
+            if stream[index - 1] == b'\r' && stream[index] == b'\n' && rng.below(2) == 0 {
+                cuts.push(index);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out = Vec::with_capacity(cuts.len() + 1);
+        let mut from = 0;
+        for cut in cuts {
+            out.push(stream[from..cut].to_vec());
+            from = cut;
+        }
+        out.push(stream[from..].to_vec());
+        out
+    }
+
+    /// A site's output read back for comparing two runs: each event's name and
+    /// data (JSON where it parses), with what differs between runs blanked
+    /// (UUIDs, `created` times), then any bytes after the last event.
+    pub(crate) fn events(output: &[u8]) -> Vec<(Option<String>, Value)> {
+        let mut events = Vec::new();
+        let mut end = 0;
+        while let Some((start, stop)) = super::next_closed_sse_event_bounds(output, end) {
+            end = stop;
+            let Some(sse) = super::parse_sse(&output[start..stop]) else {
+                continue;
+            };
+            let mut data = serde_json::from_str(&sse.data).unwrap_or(Value::String(sse.data));
+            scrub(&mut data);
+            events.push((sse.event, data));
+        }
+        if end < output.len() {
+            events.push((
+                Some("<bytes after the last event>".into()),
+                Value::String(String::from_utf8_lossy(&output[end..]).into_owned()),
+            ));
+        }
+        events
+    }
+
+    /// Bytes shown with their line ends visible, for a failure message.
+    pub(crate) fn shown(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).escape_debug().to_string()
+    }
+
+    fn scrub(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    if matches!(key.as_str(), "created" | "created_at") && item.is_number() {
+                        *item = Value::from(0);
+                    } else {
+                        scrub(item);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(scrub),
+            Value::String(text) => *text = without_uuids(text),
+            _ => {}
+        }
+    }
+
+    fn without_uuids(text: &str) -> String {
+        const SHAPE: &[u8; 36] = b"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            let uuid = bytes.len() - index >= SHAPE.len()
+                && SHAPE
+                    .iter()
+                    .zip(&bytes[index..index + SHAPE.len()])
+                    .all(|(shape, byte)| {
+                        if *shape == b'-' {
+                            *byte == b'-'
+                        } else {
+                            byte.is_ascii_hexdigit()
+                        }
+                    });
+            if uuid {
+                out.push_str("<uuid>");
+                index += SHAPE.len();
+            } else {
+                let ch = text[index..]
+                    .chars()
+                    .next()
+                    .expect("index is on a char boundary");
+                out.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mixed_line_ends_keep_the_stream_and_end_in_a_lone_cr_when_asked() {
+        let lf = b"event: a\ndata: 1\n\ndata: 2\n\n";
+        let (seed, mut rng, cases) = sweep(200);
+        let mut forms = [0usize; 3];
+        for case in 0..cases {
+            let final_cr = case % 2 == 0;
+            let stream = mixed(lf, &mut rng, final_cr);
+            for (index, byte) in stream.iter().enumerate() {
+                let before = index.checked_sub(1).map(|at| stream[at]);
+                let after = stream.get(index + 1);
+                match (byte, before, after) {
+                    (b'\n', Some(b'\r'), _) => forms[1] += 1,
+                    (b'\n', _, _) => forms[0] += 1,
+                    (b'\r', _, Some(b'\n')) => {}
+                    (b'\r', _, _) => forms[2] += 1,
+                    _ => {}
+                }
+            }
+            let read: Vec<_> = super::closed_sse_events(&stream)
+                .filter_map(super::parse_sse)
+                .map(|sse| (sse.event, sse.data))
+                .collect();
+            assert_eq!(
+                read,
+                vec![
+                    (Some("a".to_owned()), "1".to_owned()),
+                    (None, "2".to_owned())
+                ],
+                "seed={seed} case={case}: {}",
+                shown(&stream)
+            );
+            if final_cr {
+                assert_eq!(stream.last(), Some(&b'\r'), "seed={seed} case={case}");
+            }
+            let pieces = chunks(&stream, &mut rng);
+            assert_eq!(pieces.concat(), stream, "seed={seed} case={case}");
+        }
+        assert!(
+            forms.iter().all(|count| *count > 0),
+            "seed={seed}: a line-end form never came up: {forms:?}"
         );
     }
 }

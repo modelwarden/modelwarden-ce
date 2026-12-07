@@ -1,5 +1,5 @@
 {
-  "note": "Shared OpenCode Go endpoint vectors (Reviewer 2026-10-17, Verifier design condition c). Read by the core matcher test and the admin.js matcher test; address is zen, inference_openai, inference_anthropic or null.",
+  "note": "Shared OpenCode Go endpoint vectors (Worker 2026-10-17, Reviewer design condition c). Read by the core matcher test and the admin.js matcher test; address is zen, inference_openai, inference_anthropic or null.",
   "vectors": [
     {"endpoint": "https://opencode.ai/zen/go/v1", "address": "zen"},
     {"endpoint": "https://opencode.ai/zen/go/v1/", "address": "zen"},

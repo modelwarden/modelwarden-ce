@@ -33,7 +33,7 @@ pub struct LegacyKey {
 /// rewrites.
 pub const LEGACY_KEYS: &[LegacyKey] = &[
     // `proxy.models_dev_effort_mapping` (a boolean) became
-    // `proxy.models_dev_levels` (an enum).
+    // `proxy.models_dev_levels` (an enum) on 2026-10-20.
     LegacyKey {
         pointer: "/proxy/models_dev_levels",
         legacy: &["models_dev_effort_mapping"],

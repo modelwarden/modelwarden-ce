@@ -4,9 +4,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use mw_core::{
     allocations::{
         ALLOCATION_SCHEMA_VERSION, AllocationCounts, AllocationDocument, AllocationDualGate,
-        AllocationEntry, AllocationError, AllocationKind, AllocationMutation,
-        AllocationObservationResult, AllocationProvenance, AllocationQuery, AllocationSource,
-        AllocationStatus, AllocationStore, AllocationVerdict,
+        AllocationEntry, AllocationKind, AllocationObservationResult, AllocationProvenance,
+        AllocationQuery, AllocationSource, AllocationStatus, AllocationStore, AllocationVerdict,
     },
     config::AllocationsConfig,
 };
@@ -27,19 +26,14 @@ fn session_ids() -> Vec<String> {
     (0..5).map(|value| format!("{value:064x}")).collect()
 }
 
-fn live_entry(
-    pattern: &str,
-    verdict: AllocationVerdict,
-    last_seen_at: DateTime<Utc>,
-    pinned: bool,
-) -> AllocationEntry {
+fn live_entry(pattern: &str, last_seen_at: DateTime<Utc>, pinned: bool) -> AllocationEntry {
     let sessions = session_ids();
     AllocationEntry {
         id: String::new(),
         tool_name: "bash".into(),
         kind: AllocationKind::Exact,
         pattern: pattern.into(),
-        verdict,
+        verdict: AllocationVerdict::Allow,
         status: AllocationStatus::Approved,
         confidence: 99,
         risk_tier: 1,
@@ -57,6 +51,7 @@ fn live_entry(
         last_seen_at,
         lineage: Vec::new(),
         route_scope: None,
+        context_scope: None,
         hard_safety_floor: false,
         flag_hits: 0,
     }
@@ -85,8 +80,10 @@ fn observation(
             command,
             tool_name: "bash",
             route_scope: None,
+            context_scope: None,
             workspace_root: Path::new("/workspace"),
             now,
+            allow_live_judge: true,
         })
         .unwrap()
         .unwrap()
@@ -102,8 +99,10 @@ fn matches(
             command,
             tool_name: "bash",
             route_scope: None,
+            context_scope: None,
             workspace_root: Path::new("/workspace"),
             now,
+            allow_live_judge: true,
         })
         .unwrap()
         .is_some()
@@ -118,9 +117,9 @@ fn sweep_clears_only_expired_unpinned_streaks_and_retires_old_tickets() {
     load(
         &store,
         vec![
-            live_entry("echo expired", AllocationVerdict::Ask, started, false),
-            live_entry("echo current", AllocationVerdict::Ask, loaded_at, false),
-            live_entry("echo pinned", AllocationVerdict::Allow, started, true),
+            live_entry("echo expired", started, false),
+            live_entry("echo current", loaded_at, false),
+            live_entry("echo pinned", started, true),
         ],
         loaded_at,
     );
@@ -130,13 +129,9 @@ fn sweep_clears_only_expired_unpinned_streaks_and_retires_old_tickets() {
     let before = store.snapshot();
     let semantic_before = old_view.semantic_version();
 
-    let sweep = store
-        .apply(before.version, AllocationMutation::Expire, swept_at)
-        .unwrap();
-    assert!(sweep.changed);
+    assert_eq!(store.expire_learning_streaks(swept_at).unwrap(), 1);
     let after = store.snapshot();
     assert_eq!(after.version, before.version + 1);
-    assert_eq!(sweep.version, after.version);
     assert_eq!(
         store.lookup_snapshot().semantic_version(),
         semantic_before + 1
@@ -176,25 +171,19 @@ fn sweep_clears_only_expired_unpinned_streaks_and_retires_old_tickets() {
             version: after.version
         }
     );
-    let repeat = store
-        .apply(after.version, AllocationMutation::Expire, swept_at)
-        .unwrap();
-    assert!(!repeat.changed);
-    assert_eq!(repeat.version, after.version);
+    assert_eq!(store.expire_learning_streaks(swept_at).unwrap(), 0);
     assert_eq!(store.snapshot().version, after.version);
 }
 
 #[test]
-fn disabled_expiry_is_refused_without_changing_the_revision() {
+fn disabled_sweep_is_a_revision_preserving_noop() {
     let store = AllocationStore::new(config(false)).unwrap();
     let before = store.snapshot();
     assert_eq!(
-        store.apply(
-            before.version,
-            AllocationMutation::Expire,
-            at("2099-01-01T00:00:00Z"),
-        ),
-        Err(AllocationError::Disabled)
+        store
+            .expire_learning_streaks(at("2099-01-01T00:00:00Z"))
+            .unwrap(),
+        0
     );
     assert_eq!(store.snapshot(), before);
 }

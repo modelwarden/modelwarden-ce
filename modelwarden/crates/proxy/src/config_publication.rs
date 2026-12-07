@@ -91,6 +91,7 @@ impl PreparedConfigApply {
 pub struct PreparedConfigSources {
     pub client_key: mw_core::client_credentials::PreparedClientKey,
     pub provider_credentials: Arc<mw_core::provider_credentials::PreparedProviderCredentials>,
+    pub wrapper_credentials: Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>,
     pub notification_credentials:
         Arc<mw_core::notification_credentials::PreparedNotificationCredentials>,
     pub logging: Arc<mw_core::logging_runtime::PreparedLogging>,
@@ -101,6 +102,7 @@ pub struct PreparedConfigSources {
 pub struct ConfigPrepareOptions {
     pub reload_provider_account: Option<String>,
     pub reload_inline_provider: Option<mw_core::credentials::SecretReference>,
+    pub reload_wrapper: bool,
     pub reload_notification_channel: Option<String>,
     pub notification_reload_reference: Option<mw_core::credentials::SecretReference>,
 }

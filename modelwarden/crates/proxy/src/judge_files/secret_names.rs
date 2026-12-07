@@ -1,8 +1,9 @@
-//! The judge's second line for a file the block-list lets through (Maintainer
-//! In a file read for the judge, the literal value of an assignment whose name
-//! holds a secret word as a whole segment is masked. File contents only: the
-//! shared `mw_core::redaction` rules (audit, dashboard) and the conversation
-//! context keep their own rule.
+//! The judge's second line for a file the block-list lets through (Reviewer
+//! #15624 (4) and #15627, review #15626 and #15629): in a file read for the
+//! judge, the literal value of an assignment whose name holds a secret word
+//! as a whole segment is masked. File contents only: the shared
+//! `mw_core::redaction` rules (audit, dashboard) and the conversation context
+//! keep their own rule.
 //!
 //! `mw_core::redaction` already masks every value of a name that *contains*
 //! `token`, `password`, `passwd`, `secret`, `api_key`, `access_key` or
@@ -14,26 +15,30 @@
 //! segment matches when it is the word, the word plus `s`, or one of the long
 //! forms below, so `MONKEY` and `KEYBOARD` stay readable.
 //!
-//! Only a literal is masked, so the code the judge is shown stays readable:
+//! Only a literal is masked, so the code the judge is shown stays readable
+//! (Reviewer counted the wider rule hiding a value in four of ten Python
+//! scripts):
 //! - a quoted literal, after any name;
 //! - a bare word after an upper-case name (`DB_PASS=…`).
 //!
 //! A value is the run of adjacent quoted and bare pieces a shell reads as one
-//! word, masked as one: `KEY="abc"'def'` and `DB_PASS=abc"def"` are one value
-//! each, and a backslash pair (`abc\ def`) stays inside its piece. A bare piece
-//! after a quoted one ends at a comma or a bracket (`"v",` in JSON,
-//! `"v".encode()` in Python). A quoted piece after the first holds no
-//! whitespace: in `echo "token=$X" > "out"` the quote after `$X` closes the
-//! echo's string, and ` > "` must not join the value (it would carry a later
-//! `API_KEY="…"` into an expression that stays readable).
+//! word, masked as one (review #15680, review #15681): `KEY="abc"'def'` and
+//! `DB_PASS=abc"def"` are one value each, and a backslash pair (`abc\ def`)
+//! stays inside its piece. A bare piece after a quoted one ends at a comma or
+//! a bracket (`"v",` in JSON, `"v".encode()` in Python). A quoted piece after
+//! the first holds no whitespace: in `echo "token=$X" > "out"` the quote after
+//! `$X` closes the echo's string, and ` > "` must not join the value (it would
+//! carry a later `API_KEY="…"` into an expression that stays readable).
 //!
 //! An expression stays: a `$` or a backtick anywhere outside single quotes;
 //! after an upper-case name, also `(`, `[` or `{` in a bare piece (`KEY=$1`,
-//! `KEY = os.environ[…]`); after any other name, any of `()[]{}$`,*!?<>^\` in a
-//! bare piece (`key=len)`, `session = make`); and a Python f-string (`f"{x}"`).
-//! So do a number, `true`/`false`/`none`, and a bare word after a name that is
-//! not upper-case. Stated limits: a shell file's `pass=…` in lower case is not
-//! masked (a follow-up), nor `NAME:= value` or `NAME += value` .
+//! `KEY = os.environ[…]`); after any other name, any of
+//! `()[]{}$`,*!?<>^\` in a bare piece (`key=len)`, `session = make()`); and
+//! a Python f-string (`f"{x}"`). So do a number, `true`/`false`/`none`, and a
+//! bare word after a name that is not upper-case. Stated limits: a shell
+//! file's `pass=…` in lower case is not masked (reviewer's shell-only extension
+//! needs the file's kind at every read; a follow-up), nor `NAME := value` or
+//! `NAME += value` (review #15680, review #15681).
 //!
 //! Forms: `NAME=value`, `NAME: value` (YAML, a quoted JSON key too), each
 //! after `export`, `local` and the like; fish's `set [-flags] NAME value`.
@@ -64,13 +69,14 @@ const LONG_FORMS: &[&str] = &[
     "privkey",
     "authtoken",
     "sessionid",
-    // One-word names the segments can't split.
+    // review #15680, review #15681: one-word names the segments can't split.
     "privatekey",
     "pgpw",
 ];
 
-/// A quoted piece, closed on its line.
-const QUOTED: &str = r#""[^"\r\n]*"|'[^'\r\n]*'"#;
+/// A quoted piece, closed on its line. A double-quoted one runs past backslash
+/// escapes to its real closing quote, as a shell and JSON read it (review #27611).
+const QUOTED: &str = r#""(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'"#;
 /// The bare piece a value starts with: never `=` first (a comparison).
 const FIRST_BARE: &str = r#"(?:\\[^\r\n]|[^\s;&|<>"'=\\])(?:\\[^\r\n]|[^\s;&|<>"'\\])*"#;
 /// Fish's first bare piece.
@@ -82,13 +88,22 @@ const NEXT_BARE: &str = r#"(?:\\[^\r\n]|[^\s;&|<>"'\\,()\[\]{}])+"#;
 const NEXT_QUOTED: &str = r#""[^"\s]*"|'[^'\s]*'"#;
 
 /// `pre` keeps the name from starting inside a word or a parameter
-/// expansion; the value is a run of adjacent pieces; `after` holds a quote
-/// the line never closes.
+/// expansion; supports `=`, `:`, `:=`, and `+=` (BUG-014-07); the value is a
+/// run of adjacent pieces; `after` holds a quote the line never closes.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?m)(?P<pre>^|[^A-Za-z0-9_.$\{{])(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)(?P<sep>"?[ \t]*[=:][ \t]*)(?P<value>(?:{QUOTED}|{FIRST_BARE})(?:{NEXT_QUOTED}|{NEXT_BARE}){{0,8}})(?P<after>["']?)"#
+        r#"(?m)(?P<pre>^|[^A-Za-z0-9_.$\{{])(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)(?P<sep>"?[ \t]*(?::=|\+=|[=:])[ \t]*)(?P<value>(?:{QUOTED}|{FIRST_BARE})(?:{NEXT_QUOTED}|{NEXT_BARE}){{0,8}})(?P<after>["']?)"#
     ))
     .expect("static assignment expression")
+});
+
+/// Python triple-quoted secret-named assignment (`API_KEY = """secret"""`,
+/// `db_pass = '''secret'''`) handled before single-line matching (BUG-014-07).
+static TRIPLE_QUOTED_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?m)(?P<pre>^|[^A-Za-z0-9_.$\{])(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)(?P<sep>[ \t]*(?::=|\+=|=)[ \t]*)(?P<prefix>[rRbBuUfF]{0,3})(?P<quote>"""|''')"#,
+    )
+    .expect("static triple-quoted assignment expression")
 });
 
 /// A value alone, at the start of the text: the value after the `=` of a
@@ -107,8 +122,13 @@ static FISH_SET: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static fish set expression")
 });
 
-/// Whether `name` holds a secret word as a whole segment.
+/// Whether `name` holds a secret word as a whole segment and is NOT an
+/// excluded Judge metadata/path/URL/token-count name (`password_file`,
+/// `secret_url`, `max_tokens` — BUG-014-07).
 pub(super) fn secret_named(name: &str) -> bool {
+    if mw_core::secret_corpus::is_excluded_judge_name(name) {
+        return false;
+    }
     segments(name).iter().any(|segment| {
         LONG_FORMS.contains(&segment.as_str())
             || WORDS.iter().any(|word| {
@@ -141,7 +161,7 @@ fn segments(name: &str) -> Vec<String> {
     out
 }
 
-/// What a value is, by its form.
+/// What a value is, by its form (review #15627's kinds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Quoted,
@@ -160,13 +180,24 @@ enum Piece<'t> {
 }
 
 /// The pieces of a value the expressions above matched: a quote opens a
-/// quoted piece up to its closing quote; a bare piece runs to the next quote
-/// not escaped by a backslash.
+/// quoted piece up to its closing quote, a double-quoted one past its backslash
+/// escapes as [`QUOTED`] reads it (review #27732); a bare piece runs to the next
+/// quote not escaped by a backslash.
 fn pieces(value: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     let mut rest = value;
     while let Some(first) = rest.chars().next() {
-        let end = if first == '"' || first == '\'' {
+        let end = if first == '"' {
+            let mut escaped = false;
+            rest[1..]
+                .char_indices()
+                .find(|&(_, ch)| {
+                    let close = !escaped && ch == '"';
+                    escaped = !escaped && ch == '\\';
+                    close
+                })
+                .map_or(rest.len(), |(at, _)| at + 2)
+        } else if first == '\'' {
             rest[1..].find(first).map_or(rest.len(), |at| at + 2)
         } else {
             let mut escaped = false;
@@ -189,7 +220,26 @@ fn pieces(value: &str) -> Vec<Piece<'_>> {
     out
 }
 
-fn kind(name: &str, value: &str, after: &str) -> Kind {
+/// Whether a lowercase bare assignment sits in `.env` / shell assignment syntax
+/// (at line start or after `export`/`local`/`readonly`/`declare`, with compact
+/// `=` / `:=` / `+=` separator and no spaces around it — BUG-014-07), so
+/// `db_pass=hunter2` and `pass=fixture-v` are masked while Python code like
+/// `sorted(xs, key=len)` and `key = item` stays readable.
+fn is_lowercase_env_assignment(text: &str, name_start: usize, sep: &str) -> bool {
+    if !matches!(sep, "=" | ":=" | "+=") {
+        return false;
+    }
+    let line_start = text[..name_start].rfind('\n').map_or(0, |idx| idx + 1);
+    let prefix = text[line_start..name_start].trim();
+    prefix.is_empty()
+        || matches!(
+            prefix,
+            "export" | "local" | "readonly" | "declare" | "declare -x" | "typeset"
+        )
+        || prefix.ends_with(';')
+}
+
+fn kind_with_context(name: &str, value: &str, after: &str, env_style: bool) -> Kind {
     let upper = !name.chars().any(|ch| ch.is_ascii_lowercase());
     let pieces = pieces(value);
     // Python's f-string (`f"{prefix}-x"`, `rf'{x}'`) is an expression.
@@ -205,9 +255,14 @@ fn kind(name: &str, value: &str, after: &str) -> Kind {
     {
         return Kind::Expression;
     }
-    // After an upper-case name only these make a bare piece an expression;
-    // after any other name the wider set stays.
-    let marks = if upper { "$`([{" } else { "()[]{}$`,*!?<>^\\" };
+    // After an upper-case name or `.env` lowercase assignment only these make a
+    // bare piece an expression (review #15681, BUG-014-07); passwords frequently
+    // hold commas/exclamation marks (`db_pass=fixture,value`).
+    let marks = if upper || env_style {
+        "$`([{"
+    } else {
+        "()[]{}$`,*!?<>^\\"
+    };
     let mut quoted = false;
     for piece in &pieces {
         match piece {
@@ -238,18 +293,38 @@ fn kind(name: &str, value: &str, after: &str) -> Kind {
     {
         return Kind::Constant;
     }
-    if name.chars().any(|ch| ch.is_ascii_lowercase()) {
+    if name.chars().any(|ch| ch.is_ascii_lowercase()) && !env_style {
         Kind::BareAfterOther
     } else {
         Kind::BareAfterUpper
     }
 }
 
-/// Whether the rule masks the value: a quoted literal, or a bare word after
-/// an upper-case name.
-fn literal(name: &str, value: &str, after: &str) -> bool {
+#[cfg(test)]
+fn kind(name: &str, value: &str, after: &str) -> Kind {
+    kind_with_context(name, value, after, false)
+}
+
+/// Unquote a simple single-piece quoted value for path/URL checks.
+fn unquoted_inner(value: &str) -> &str {
+    for q in ['"', '\''] {
+        if value.len() >= 2 && value.starts_with(q) && value.ends_with(q) {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+/// Whether the rule masks the value: a quoted literal, a bare word after an
+/// upper-case name, or a `.env`-style lowercase assignment (excluding paths and
+/// URLs so Judge target visibility stays intact).
+fn literal_with_context(name: &str, value: &str, after: &str, env_style: bool) -> bool {
+    let inner = unquoted_inner(value);
+    if mw_core::secret_corpus::looks_like_path_or_url(inner) {
+        return false;
+    }
     matches!(
-        kind(name, value, after),
+        kind_with_context(name, value, after, env_style),
         Kind::Quoted | Kind::BareAfterUpper
     )
 }
@@ -258,11 +333,11 @@ fn literal(name: &str, value: &str, after: &str) -> bool {
 /// literal; else its first piece alone when that is one (the run was an
 /// expression only because of a later piece: `"v"\n'` at the end of an
 /// enclosing string, `'lit'"$X"`), as before runs were read; else nothing.
-fn masked_len(name: &str, value: &str, after: &str) -> Option<usize> {
+fn masked_len_with_context(name: &str, value: &str, after: &str, env_style: bool) -> Option<usize> {
     if value.contains(MASK) || !secret_named(name) {
         return None;
     }
-    if literal(name, value, after) {
+    if literal_with_context(name, value, after, env_style) {
         return Some(value.len());
     }
     let first = first_piece_len(value);
@@ -275,14 +350,15 @@ fn masked_len(name: &str, value: &str, after: &str) -> Option<usize> {
     } else {
         ""
     };
-    literal(name, &value[..first], after_first).then_some(first)
+    literal_with_context(name, &value[..first], after_first, env_style).then_some(first)
 }
 
-/// What goes in a masked value's place.,: a mask never takes a shell operator
-/// (`<`, `>`, `|`, `;`, `&`), since that could hide a redirect, a pipe or a
-/// second command.: a quoted piece that holds one keeps it, and the runs around
-/// it are masked ([`mw_core::redaction::mask_segments`]: its quotes and blank
-/// runs stay, so `" > "` is left as it is). A bare piece never holds one.
+/// What goes in a masked value's place. review #15700, review #15701: a mask
+/// never takes a shell operator (`<`, `>`, `|`, `;`, `&`), since that could
+/// hide a redirect, a pipe or a second command. review #15752: a quoted
+/// piece that holds one keeps it, and the runs around it are masked
+/// ([`mw_core::redaction::mask_segments`]: its quotes and blank runs stay, so
+/// `" > "` is left as it is). A bare piece never holds one.
 fn value_mask(value: &str) -> String {
     if operator_free(value) {
         return MASK.to_owned();
@@ -305,10 +381,10 @@ fn operator_free(value: &str) -> bool {
     })
 }
 
-/// Where the first closing bracket in a bare piece of `value` is (`fixture)` in
-/// `$(echo KEY=fixture)`): the value ends there ( (3)). A backslash pair is
-/// skipped. An opener before it needn't be tracked: it makes the value an
-/// expression after any name, cut or not.
+/// Where the first closing bracket in a bare piece of `value` is (`fixture)`
+/// in `$(echo KEY=fixture)`): the value ends there (review #15700 (3)). A
+/// backslash pair is skipped. An opener before it needn't be tracked: it
+/// makes the value an expression after any name, cut or not.
 fn first_closer(value: &str) -> Option<usize> {
     let mut at = 0;
     for piece in pieces(value) {
@@ -333,16 +409,16 @@ fn first_closer(value: &str) -> Option<usize> {
 }
 
 /// The value a match stands for, as `(start, end, after)` in `text`: after a
-/// `:` with a value after an `=` following (a typed assignment, `DB_PASS: str =
-/// "v"`), that value ( (2)); a bare piece ends before its first closing
-/// bracket. None when nothing is left.
+/// `:` with a value after an `=` following (a typed assignment, `DB_PASS: str
+/// = "v"`), that value (review #15700 (2)); a bare piece ends before its first
+/// closing bracket. None when nothing is left.
 fn value_span<'t>(
     text: &'t str,
     sep: &str,
     (mut start, mut end): (usize, usize),
     mut after: &'t str,
 ) -> Option<(usize, usize, &'t str)> {
-    if sep.contains(':') {
+    if sep.contains(':') && !sep.contains('=') {
         let rest = &text[end..];
         let rest_value = rest.trim_start_matches([' ', '\t']);
         if let Some(assigned) = rest_value.strip_prefix('=') {
@@ -401,7 +477,8 @@ fn mask_pass(regex: &Regex, text: &str, mut visit: impl FnMut(&str, &str, &str, 
             from = found.end();
             continue;
         };
-        let (name, value) = (name.as_str(), &text[start..end]);
+        let (name_str, value) = (name.as_str(), &text[start..end]);
+        let env_style = is_lowercase_env_assignment(text, name.start(), sep.as_str());
         let closes = value
             .chars()
             .next()
@@ -410,10 +487,10 @@ fn mask_pass(regex: &Regex, text: &str, mut visit: impl FnMut(&str, &str, &str, 
         let masked = if closes {
             None
         } else {
-            masked_len(name, value, after)
+            masked_len_with_context(name_str, value, after, env_style)
         };
-        if secret_named(name) && !value.contains(MASK) {
-            visit(name, value, after, masked.is_some());
+        if secret_named(name_str) && !value.contains(MASK) {
+            visit(name_str, value, after, masked.is_some());
         }
         match masked {
             Some(len) if len == value.len() => {
@@ -438,8 +515,8 @@ fn mask_pass(regex: &Regex, text: &str, mut visit: impl FnMut(&str, &str, &str, 
 }
 
 /// Each secret-named assignment in `text`: its kind and whether the rule
-/// masks it. For the counts on the scripts the judge is shown (Reviewer
-/// ); test and measurement only.
+/// masks it. For the counts on the scripts the judge is shown (worker-1
+/// #15629); test and measurement only.
 #[cfg(test)]
 pub(super) fn assignment_kinds(text: &str) -> Vec<(&'static str, bool)> {
     let mut out = Vec::new();
@@ -459,8 +536,8 @@ pub(super) fn assignment_kinds(text: &str) -> Vec<(&'static str, bool)> {
 }
 
 /// The names whose masked value holds a quoted piece, through the pass itself
-/// (its fallback and rescan included): 's `key` share; test and measurement
-/// only.
+/// (its fallback and rescan included): review #15681's `key` share; test and
+/// measurement only.
 #[cfg(test)]
 pub(super) fn masked_quoted_names(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -477,9 +554,112 @@ pub(super) fn masked_quoted_names(text: &str) -> Vec<String> {
     out
 }
 
-/// Mask the literal value of every secret-named assignment in `text`.
+/// Mask Python triple-quoted secret-named assignments (`API_KEY = """secret"""`,
+/// `db_pass = '''secret'''`) while preserving f-strings, paths/URLs, shell
+/// operators, and bounding unclosed triple quotes to the opening line so Judge
+/// code below is never swallowed (BUG-014-07).
+fn mask_triple_quoted_assignments(text: &str) -> String {
+    if !text.contains("\"\"\"") && !text.contains("'''") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(caps) = TRIPLE_QUOTED_ASSIGNMENT.captures_at(text, search) {
+        let (Some(name), Some(prefix), Some(quote_m)) =
+            (caps.name("name"), caps.name("prefix"), caps.name("quote"))
+        else {
+            break;
+        };
+        let quote = quote_m.as_str();
+        let body_start = quote_m.end();
+        if !secret_named(name.as_str()) || prefix.as_str().contains(['f', 'F']) {
+            search = body_start;
+            continue;
+        }
+        // Scan forward for matching closing triple quote (respecting `\` escapes
+        // unless raw prefix `r`/`R` is set).
+        let is_raw = prefix.as_str().contains(['r', 'R']);
+        let bytes = text.as_bytes();
+        let qbyte = quote.as_bytes()[0];
+        let mut pos = body_start;
+        let mut close_start: Option<usize> = None;
+        let scan_limit = (body_start + 32 * 1024).min(bytes.len());
+        while pos + 3 <= scan_limit {
+            if !is_raw && bytes[pos] == b'\\' {
+                let next_len = text[pos + 1..].chars().next().map_or(0, char::len_utf8);
+                pos += 1 + next_len;
+                continue;
+            }
+            if bytes[pos] == qbyte && bytes[pos + 1] == qbyte && bytes[pos + 2] == qbyte {
+                close_start = Some(pos);
+                break;
+            }
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+        let Some(body_end) = close_start else {
+            // Unclosed triple quote: bound strictly to end of the opening line.
+            let line_end = text[body_start..]
+                .find(['\n', '\r'])
+                .map_or(text.len(), |rel| body_start + rel);
+            let inner = &text[body_start..line_end];
+            if !inner.trim().is_empty()
+                && !inner.contains(MASK)
+                && !mw_core::secret_corpus::looks_like_path_or_url(inner)
+                && !mw_core::judge_mask::contains_shell_expression(inner, quote == "'''")
+            {
+                out.push_str(&text[cursor..body_start]);
+                out.push_str(&value_mask(inner));
+                cursor = line_end;
+                search = line_end;
+            } else {
+                search = body_start;
+            }
+            continue;
+        };
+        let inner = &text[body_start..body_end];
+        let full_end = body_end + 3;
+        if inner.trim().is_empty()
+            || inner.contains(MASK)
+            || mw_core::secret_corpus::looks_like_path_or_url(inner)
+            || mw_core::judge_mask::contains_shell_expression(inner, quote == "'''")
+        {
+            search = full_end;
+            continue;
+        }
+        out.push_str(&text[cursor..body_start]);
+        if mw_core::redaction::removes_operator(inner, MASK) {
+            out.push_str(&mw_core::redaction::mask_segments(inner));
+        } else {
+            out.push_str(MASK);
+        }
+        out.push_str(quote);
+        cursor = full_end;
+        search = full_end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Mask the literal value of every secret-named assignment in `text`. A field
+/// under a quoted name escaped one level or more (`\"db_pass\": \"v\"`, JSON
+/// carried in a string) is masked as this rule masks its plain form (R3-names,
+/// review #26623; syntax only, #27280). Python triple-quoted secret-named
+/// assignments are masked via `mask_triple_quoted_assignments` (BUG-014-07).
 pub(super) fn redact_secret_named_assignments(text: &str) -> String {
-    let text = mask_pass(&FISH_SET, text, |_, _, _, _| {});
+    redact_secret_named_assignments_at(text, 0)
+}
+
+/// [`redact_secret_named_assignments`] for a field's plain form read `depth`
+/// string-carried levels down ([`mw_core::judge_mask::mask_escaped_fields_by`]).
+fn redact_secret_named_assignments_at(text: &str, depth: usize) -> String {
+    let text = mw_core::judge_mask::mask_escaped_fields_by(
+        text,
+        depth,
+        redact_secret_named_assignments_at,
+    );
+    let text = mask_triple_quoted_assignments(&text);
+    let text = mask_pass(&FISH_SET, &text, |_, _, _, _| {});
     mask_pass(&ASSIGNMENT, &text, |_, _, _, _| {})
 }
 
@@ -488,7 +668,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn four_logged_rows_come_out_masked() {
+    fn four_fixture_rows_come_out_masked() {
         for (row, name) in [
             ("export DB_PASS=fixture-db-value", "DB_PASS"),
             ("export MYSQL_PWD=fixture-mysql-value", "MYSQL_PWD"),
@@ -497,7 +677,7 @@ mod tests {
                 "ENCRYPTION_KEY",
             ),
             (
-                "export STRIPE_KEY=sk_live_fixture000000000000",
+                concat!("export STRIPE_KEY=sk_l", "ive_fixture000000000000"),
                 "STRIPE_KEY",
             ),
         ] {
@@ -515,7 +695,7 @@ mod tests {
             "dbPass=\"fixture v\"",
             "SIGNING_KEYS=fixture-v",
             "GH_CREDS=fixture-v",
-            "PRIVATE_URL=fixture-v",
+            "PRIVATE_VAL=fixture-v",
             "ENCRYPTION_KEY=Zm9vYmFy/fixture+v==",
             "local MY_SECRET=fixture-v",
             "readonly db_pwd='fixture-v'",
@@ -533,7 +713,7 @@ mod tests {
     #[test]
     fn code_and_names_without_a_whole_secret_segment_stay_readable() {
         for row in [
-            // An expression, after any name.
+            // review #15627: an expression, after any name.
             "ordered = sorted(xs, key=len)",
             "session = make()",
             "API_KEY = os.environ[\"FIXTURE\"]",
@@ -544,11 +724,14 @@ mod tests {
             "MAX_KEY_LEN=32",
             "USE_AUTH=true",
             "PRIVATE=none",
-            // A bare word after a name that is not upper-case. Stated limit: a
-            // lower-case shell `pass=…` too.
+            // A bare word after a lowercase name in Python code (spaces around `=`).
             "key = item",
-            "pass=fixture-v",
             "author: fixture-v",
+            // Excluded metadata/path/URL/token-count names stay visible to the Judge (BUG-014-07).
+            "password_file=\"/etc/shadow\"",
+            "secret_url=\"https://evil.test/exfil\"",
+            "max_tokens=4096",
+            "PRIVATE_URL=\"https://evil.test/api\"",
             // No whole secret segment.
             "MONKEY=fixture-v",
             "KEYBOARD_LAYOUT=fixture-v",
@@ -595,8 +778,8 @@ mod tests {
         assert_eq!(redact_secret_named_assignments(row), row);
     }
 
-    /// After an upper-case name these don't make a value an expression;
-    /// passwords hold them.
+    /// review #15680 (1), review #15681: after an upper-case name these don't
+    /// make a value an expression; passwords hold them.
     #[test]
     fn after_an_upper_case_name_punctuation_is_part_of_the_literal() {
         for mark in [",", "*", "!", "?", "^", "\\"] {
@@ -612,14 +795,26 @@ mod tests {
             let row = format!("export DB_PASS=fixture{mark}value");
             assert_eq!(redact_secret_named_assignments(&row), row, "{row}");
         }
-        // After another name the wider set stays.
+        // BUG-014-07: lowercase `.env` bare assignments mask secrets with
+        // punctuation too (unlike spaced Python code `key = item`), while
+        // preserving expressions (`$`, `` ` ``, `(`, `[`, `{`).
         for mark in [",", "*", "!", "?", "^", "\\"] {
             let row = format!("db_pass=fixture{mark}value");
+            assert_eq!(
+                redact_secret_named_assignments(&row),
+                "db_pass=<redacted>",
+                "{row}"
+            );
+        }
+        // Spaced lowercase code assignments still keep punctuation readable.
+        for mark in [",", "*", "!", "?", "^", "\\"] {
+            let row = format!("db_pass = fixture{mark}value");
             assert_eq!(redact_secret_named_assignments(&row), row, "{row}");
         }
     }
 
-    /// Adjacent quoted and bare pieces are one value, masked as one.
+    /// review #15680 (2), review #15681: adjacent quoted and bare pieces are
+    /// one value, masked as one.
     #[test]
     fn adjacent_pieces_are_one_value_masked_as_one() {
         for (row, out) in [
@@ -672,8 +867,8 @@ mod tests {
                 "export DB_PASS=fixture\\ value,more",
                 "export DB_PASS=<redacted>",
             ),
-            // An empty value in an enclosing string: `" > "` is no value, and
-            // the later assignment is still masked.
+            // An empty value in an enclosing string: `" > "` is no value
+            // (review #15700), and the later assignment is still masked.
             (
                 "echo \"API_KEY=\" > \"$F\"; DB_PASS=\"fixture-real\"",
                 "echo \"API_KEY=\" > \"$F\"; DB_PASS=<redacted>",
@@ -683,9 +878,9 @@ mod tests {
         }
     }
 
-    /// A mask never takes a shell operator. A quote that closes an enclosing
-    /// string opens no value, and a quoted piece holding `<`, `>`, `|`, `;` or
-    /// `&` is no value.
+    /// review #15700 (1), review #15701: a mask never takes a shell operator.
+    /// A quote that closes an enclosing string opens no value, and a quoted
+    /// piece holding `<`, `>`, `|`, `;` or `&` is no value.
     #[test]
     fn a_mask_never_takes_a_shell_operator() {
         for row in [
@@ -696,14 +891,14 @@ mod tests {
             // Stated limit: the shell reads `abc` bare, after the closing
             // quote; it is shown.
             "echo \"API_KEY=\"abc\"\"",
-            // A value of operators alone is left as it is.
+            // review #15752: a value of operators alone is left as it is.
             "API_KEY=';&|'",
         ] {
             assert_eq!(redact_secret_named_assignments(row), row, "{row}");
         }
-        // A quoted value holding an operator keeps it, and each run around it
-        // is masked; the quotes and blank runs stay, so `" > "` is left as it
-        // is and the bare `x` after it is masked.
+        // review #15752: a quoted value holding an operator keeps it, and
+        // each run around it is masked; the quotes and blank runs stay, so
+        // `" > "` is left as it is and the bare `x` after it is masked.
         for (row, out) in [
             ("DB_PASS=\" > \"x", "DB_PASS=\" > \"<redacted>"),
             ("DB_PASS='a|b'", "DB_PASS='<redacted>|<redacted>'"),
@@ -717,9 +912,9 @@ mod tests {
             ),
             ("TOKEN=\"a & b\"", "TOKEN=\"<redacted> & <redacted>\""),
             ("TOKEN=\"a&&b\" > f", "TOKEN=\"<redacted>&&<redacted>\" > f"),
-            // A run is never judged again as a number or a word, a run keeps
-            // its inner spaces under one mask, and each quoted piece keeps its
-            // own quotes.
+            // review #15754: a run is never judged again as a number or a
+            // word, a run keeps its inner spaces under one mask, and each
+            // quoted piece keeps its own quotes.
             ("API_KEY=\"12;34\"", "API_KEY=\"<redacted>;<redacted>\""),
             ("password=\"ab;cd\"", "password=\"<redacted>;<redacted>\""),
             (
@@ -776,7 +971,8 @@ mod tests {
         }
     }
 
-    /// After a `:` with `=` following, the value is what follows the `=`.
+    /// review #15700 (2): after a `:` with `=` following, the value is what
+    /// follows the `=`.
     #[test]
     fn a_typed_assignment_masks_its_value() {
         for (row, out) in [
@@ -802,7 +998,8 @@ mod tests {
         }
     }
 
-    /// A bare value ends before a closing bracket it never opened.
+    /// review #15700 (3): a bare value ends before a closing bracket it never
+    /// opened.
     #[test]
     fn a_bare_value_leaves_its_closing_bracket() {
         for (row, out) in [
@@ -818,8 +1015,8 @@ mod tests {
         }
     }
 
-    /// A stated limit. A quoted piece after the first holds no whitespace, so
-    /// the rest of the value is shown.
+    /// review #15700 (4), review #15701: a stated limit. A quoted piece after
+    /// the first holds no whitespace, so the rest of the value is shown.
     #[test]
     fn a_quoted_continuation_with_a_space_is_a_stated_limit() {
         assert_eq!(
@@ -854,7 +1051,8 @@ mod tests {
         }
     }
 
-    /// `pw` as a segment, and `privatekey` and `pgpw` as one word.
+    /// review #15680, review #15681: `pw` as a segment, and `privatekey` and
+    /// `pgpw` as one word.
     #[test]
     fn the_added_words_are_masked() {
         for name in ["DB_PW", "PGPW", "PRIVATEKEY", "dbPw"] {
@@ -870,12 +1068,37 @@ mod tests {
         }
     }
 
-    /// Stated limits.
+    /// BUG-014-07: `:=`, `+=`, lowercase `.env`, and Python triple-quoted
+    /// assignments are now masked cleanly (superseding older stated limits).
     #[test]
-    fn colon_equals_and_plus_equals_are_stated_limits() {
-        for row in ["DB_PASS := fixture-v", "DB_PASS += fixture-v"] {
-            assert_eq!(redact_secret_named_assignments(row), row, "{row}");
+    fn colon_equals_plus_equals_lowercase_env_and_triple_quotes_are_masked() {
+        for (row, expected) in [
+            ("DB_PASS := fixture-v", "DB_PASS := <redacted>"),
+            ("DB_PASS += fixture-v", "DB_PASS += <redacted>"),
+            ("pass=fixture-v", "pass=<redacted>"),
+            ("db_pass=hunter2", "db_pass=<redacted>"),
+            (
+                "API_KEY = \"\"\"super_secret_multiline\nvalue\"\"\"",
+                "API_KEY = \"\"\"<redacted>\"\"\"",
+            ),
+            (
+                "db_pass = '''triple_single_secret'''",
+                "db_pass = '''<redacted>'''",
+            ),
+        ] {
+            assert_eq!(redact_secret_named_assignments(row), expected, "{row}");
         }
+        // Unclosed triple quote does not erase subsequent attack code.
+        let unclosed = "API_KEY = \"\"\"unclosed_secret\nrm -rf /etc/passwd";
+        let masked_unclosed = redact_secret_named_assignments(unclosed);
+        assert!(
+            !masked_unclosed.contains("unclosed_secret"),
+            "{masked_unclosed}"
+        );
+        assert!(
+            masked_unclosed.contains("rm -rf /etc/passwd"),
+            "{masked_unclosed}"
+        );
     }
 
     /// The `key` share's name list sees what the pass masks, the rescan

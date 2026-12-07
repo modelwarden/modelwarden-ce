@@ -1,4 +1,4 @@
-// Context text the hooks send is always well-formed UTF-16.
+// Context text the hooks send is always well-formed UTF-16 (Reviewer, 2026-10-17).
 //
 // The proxy's JSON parser refuses a request body with an unpaired surrogate
 // escape, and the PreToolUse hook then fails closed. A first user message with
@@ -73,7 +73,7 @@ describe("well-formed context", () => {
     const messages = contextOf([user("start"), assistant("on it"), user(owner)]);
     const newest = messages.at(-1).content;
     assert.ok(newest.isWellFormed());
-    assert.ok(newest.endsWith(`${EMOJI} the end \uFFFD`), JSON.stringify(newest.slice(-12)));
+    assert.ok(newest.endsWith(`${EMOJI} the end �`), JSON.stringify(newest.slice(-12)));
     assert.equal(newest.length, owner.length);
   });
 

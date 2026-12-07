@@ -1,13 +1,14 @@
-//! `vibe_execution_surface`: Mistral Vibe's own execution tools in the shapes a
-//! command rule cannot fully see. Judge tier: never a Block, never a heuristic
-//! Allow.
+//! `vibe_execution_surface` (DV1): Mistral Vibe's own execution tools in the
+//! shapes a command rule cannot fully see. Judge tier: never a Block, never a
+//! heuristic Allow.
 //!
 //! Vibe 3.0.4 exposes `run_typescript` (`code`) to the model and reaches its
 //! `process_*` tools from inside that code through the `tools.*` bridge, where
-//! each inner call fires its own `pre_tool` hook (from Vibe's own models).
-//! `process_start`'s `command` and each line of `process_write`'s `text` are
-//! shell text and go through every shell rule (`command_facts::dialect`,
-//! `wrapper_tools`). This row adds what those rules cannot see:
+//! each inner call fires its own `pre_tool` hook (Ledger #5008, from Vibe's own
+//! models). `process_start`'s `command` and each line of `process_write`'s
+//! `text` are shell text and go through every shell rule
+//! (`command_facts::dialect`, `wrapper_tools`). This row adds what those rules
+//! cannot see (review #4975, #5143, #5294; Coordinator #5299, #5303):
 //!
 //! - `run_typescript`: always. Only Vibe's `tools.*` calls are re-hooked; plain
 //!   Deno/Node APIs (`Deno.Command`, `child_process`, `fetch`, `fs`) inside the
@@ -46,7 +47,7 @@
 //! `nu`).
 //!
 //! `process_output`, `process_list` and `process_stop` take Vibe's own process
-//! handle, not an OS pid, and are left to the other rules.
+//! handle, not an OS pid (Ledger #5008), and are left to the other rules.
 //!
 //! Residuals (gap table): no per-handle tracking, so after a REPL started
 //! indirectly only lines that read as code are judged; shell state that
@@ -341,7 +342,7 @@ fn operands<'a>(program: &str, argv: &'a [String]) -> Vec<&'a str> {
 ///
 /// `-l` and `-0` take only a number, not the rest of the word, so the cluster
 /// continues after it: `perl -l0d -e 0` and `perl -0d -e 0` start the debugger
-/// just as `perl -ld -e 0` does.
+/// just as `perl -ld -e 0` does (review #5693).
 fn perl_debugger(arg: &str) -> bool {
     let Some(flags) = arg.strip_prefix('-') else {
         return false;
@@ -503,13 +504,13 @@ fn line_reads_as_code(line: &str) -> bool {
     })
 }
 
-/// A line the interactive shell rewrites after the rules read it: Vibe runs
-/// `process_start` as `[shell, "-c", command]` on a PTY, so a started `bash` is
-/// interactive and expands history. `^old^new` and any `!` followed by
-/// something other than whitespace, `=`, `(` or the line end (`!!`,
+/// A line the interactive shell rewrites after the rules read it (review #5404):
+/// Vibe runs `process_start` as `[shell, "-c", command]` on a PTY, so a started
+/// `bash` is interactive and expands history. `^old^new` and any `!` followed
+/// by something other than whitespace, `=`, `(` or the line end (`!!`,
 /// `!-1:s/a/b/`, `!rm`, also inside double quotes) re-run an earlier line
-/// edited. `[ a != b ]`, `test ! -f x` and `ls !(*.rs)` never expand.
-/// Quote-blind on purpose: `echo 'done!x'` costs one judge call.
+/// edited. `[ a != b ]`, `test ! -f x` and `ls !(*.rs)` never expand. Quote-blind
+/// on purpose: `echo 'done!x'` costs one judge call.
 fn line_expands_history(line: &str) -> bool {
     if line.trim_start().starts_with('^') {
         return true;
@@ -679,7 +680,7 @@ mod tests {
             "pwsh -NoExit -Command Get-Date",
             "xonsh",
             "nu",
-            // A flag's value is not a script operand.
+            // A flag's value is not a script operand (review #5404 B).
             "python3 -W ignore",
             "python3 -X dev",
             "node -r ./x.js",
@@ -693,7 +694,7 @@ mod tests {
             "perl -d -e 0",
             "perl -de 0",
             // `-l` and `-0` take only digits, so the cluster continues past
-            // them to the debugger.
+            // them to the debugger (review #5693).
             "perl -ld -e 0",
             "perl -0d -e 0",
             "perl -l0d -e 0",
@@ -704,7 +705,7 @@ mod tests {
             "gdb ./prog",
             "lldb ./prog",
             "erl -s m f",
-            // Starts that were missing.
+            // Starts that were missing (review #5404 C).
             "py -3",
             "pythonw",
             "tclsh",
@@ -741,7 +742,7 @@ mod tests {
             "node -r ./x.js server.js",
             "perl -d:NYTProf x.pl",
             // `-l`/`-0` swallow a digit cluster, and `-0xd`/`-0x0ad` are hex
-            // separators, so no debugger letter follows.
+            // separators, so no debugger letter follows (review #5693).
             "perl -l -e 0",
             "perl -0777 -ne 1 x",
             "perl -0xd -e 0",
@@ -822,8 +823,8 @@ mod tests {
 
     #[test]
     fn lines_the_interactive_shell_rewrites_are_routed_to_the_judge() {
-        // History expansion and `fc` re-run an earlier line edited (Maintainer
-        // A).
+        // History expansion and `fc` re-run an earlier line edited (Reviewer
+        // #5404 A).
         for text in [
             "^mw-a^mw-b\n",
             "!!:s/mw-a/mw-b/\n",
@@ -833,7 +834,7 @@ mod tests {
             "fc -s mw-a=mw-b\n",
             "true; fc -s mw-a=mw-b\n",
             // zsh's `r` is `fc -e -`: `r a=b` re-runs and edits the previous
-            // line, and `builtin`/`command` do not hide it.
+            // line, and `builtin`/`command` do not hide it (review #5693).
             "r a=b\n",
             "r\n",
             "true; r a=b\n",

@@ -1,0 +1,64 @@
+# cargo-deny policy for ModelWarden Community Edition (FSL-1.1-ALv2)
+# Enforces zero OpenSSL / zero RSA cryptography, RustSec advisories, and
+# permissive / weak-copyleft third-party dependency licenses.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "openssl", use-instead = "rustls", reason = "ModelWarden requires pure-Rust rustls (ring + fips203) with zero OpenSSL" },
+    { crate = "openssl-sys", use-instead = "rustls", reason = "ModelWarden requires pure-Rust rustls (ring + fips203) with zero OpenSSL" },
+    { crate = "native-tls", use-instead = "rustls", reason = "ModelWarden requires pure-Rust rustls (ring + fips203) with zero native-tls/OpenSSL" },
+    { crate = "rsa", reason = "ModelWarden enforces zero-RSA cryptography (use Ed25519 / ECDSA P-256 / hybrid FIPS 203 ML-KEM-768)" },
+    { crate = "aws-lc-sys", use-instead = "ring", reason = "ModelWarden uses pure-Rust ring + fips203 without C/CMake/NASM aws-lc builds" },
+    { crate = "aws-lc-rs", use-instead = "ring", reason = "ModelWarden uses pure-Rust ring + fips203 without C/CMake/NASM aws-lc builds" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+version = 2
+unused-allowed-license = "allow"
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+]
+exceptions = [
+    { allow = ["FSL-1.1-ALv2"], crate = "mw-core" },
+    { allow = ["FSL-1.1-ALv2"], crate = "mw-proxy" },
+    { allow = ["FSL-1.1-ALv2"], crate = "mw-wrapper" },
+]
+
+[licenses.private]
+ignore = true

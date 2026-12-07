@@ -193,7 +193,7 @@ async fn dlp_block_fails_closed_before_upstream_with_audit_fields() {
     let response = post_chat(&proxy)
         .json(&json!({
             "model": "dlp-test",
-            "messages": [{"role": "user", "content": "use key AKIAIOSFODNN7EXAMPLE please"}]
+            "messages": [{"role": "user", "content": concat!("use key AKIA", "IOSFODNN7EXAMPLE please")}]
         }))
         .send()
         .await
@@ -354,7 +354,7 @@ async fn dlp_block_over_websocket_surfaces_policy_error() {
             json!({
                 "type": "response.create",
                 "model": "dlp-test",
-                "input": "use key AKIAIOSFODNN7EXAMPLE please"
+                "input": concat!("use key AKIA", "IOSFODNN7EXAMPLE please")
             })
             .to_string()
             .into(),

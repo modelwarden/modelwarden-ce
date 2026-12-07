@@ -1,5 +1,5 @@
 //! Windows network-share and device paths, for every file read made on the
-//! judge's behalf.
+//! judge's behalf (Reviewer/Judge #3830).
 //!
 //! On Windows, opening `\\server\share\…` (or `//server/share/…`,
 //! `\\?\UNC\server\share\…`, `\??\UNC\server\share\…`) makes the system
@@ -46,8 +46,9 @@ const fn is_separator(byte: u8) -> bool {
 ///
 /// Targets: every spelling that starts with two separators of either kind
 /// (`\\h\s`, `//h/s`, `\\?\…`, `\\.\…`), and the NT object-manager prefix
-/// `\??\`, which Win32 and the standard library pass through unchanged (–).
-/// Either separator is accepted around `??`; that only refuses more.
+/// `\??\`, which Win32 and the standard library pass through unchanged
+/// (Reviewer, Reviewer and Reviewer, #4023–#4028). Either separator is accepted around
+/// `??`; that only refuses more.
 pub fn network_target(text: &str, windows: bool) -> Option<NetworkTarget> {
     if !windows {
         return None;
@@ -286,6 +287,57 @@ mod tests {
             assert!(off_root("//host.example.test/x/y.sh", root, true));
             assert!(off_root(r"\??\UNC\host.example.test\x\y.sh", root, true));
             assert!(!off_root(r"\\?\C:\Users\x\repo\y.sh", root, true));
+        }
+    }
+
+    /// The classifier agrees with the standard library's own prefix parse
+    /// for every spelling the standard library recognises (W3 probe row).
+    /// `std::path::Prefix` has no NT variant: `\??\UNC\h\s` parses as a root
+    /// directory followed by `??`, so its rows are expected separately.
+    #[cfg(windows)]
+    #[test]
+    fn the_classifier_agrees_with_std_path_prefixes() {
+        use std::path::{Component, Prefix};
+        for text in [
+            r"\\host.example.test\x\y",
+            r"\\?\UNC\host.example.test\x\y",
+            r"\\?\C:\x",
+            r"\\.\pipe\name",
+            r"\\?\GLOBALROOT\x",
+            r"C:\x",
+        ] {
+            let Some(Component::Prefix(prefix)) = Path::new(text).components().next() else {
+                panic!("{text}: no prefix");
+            };
+            let expected = match prefix.kind() {
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    Some(NetworkTarget::Share {
+                        server: server.to_string_lossy().into_owned(),
+                        share: share.to_string_lossy().into_owned(),
+                        steps: false,
+                    })
+                }
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) => Some(NetworkTarget::Device),
+            };
+            assert_eq!(network_target(text, true), expected, "{text}");
+        }
+        for (text, expected) in [
+            (
+                r"\??\UNC\host.example.test\x\y",
+                target("host.example.test", "x"),
+            ),
+            (r"\??\GLOBALROOT\x", Some(NetworkTarget::Device)),
+            (r"\??\C:\x", None),
+        ] {
+            assert!(
+                !matches!(
+                    Path::new(text).components().next(),
+                    Some(Component::Prefix(_))
+                ),
+                "{text}: std now parses an NT prefix; extend the agreement table"
+            );
+            assert_eq!(network_target(text, true), expected, "{text}");
         }
     }
 }

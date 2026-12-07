@@ -1,8 +1,5 @@
 // ModelWarden Antigravity plugin: shared hook helpers.
 //
-// standalone copy under modelwarden/plugins/agy_plugin/ is byte-synced
-// and enforced by the plugin tests. Edit the canonical tree first.
-//
 // Zero dependencies. Hook stdout follows Antigravity's native hook contract
 // (PreToolUse: empty stdout for no opinion, or one {"decision":"deny","reason":...}
 // object; PostToolUse / SessionStart / PreInvocation: one JSON object).
@@ -40,7 +37,7 @@ const DISCOVERY_RAW = new WeakMap();
 const SNAPSHOT_DETAILS = new WeakMap();
 const SETTINGS_META = new WeakMap();
 const REQUEST_PLANS = new WeakMap();
-const DESTINATION_GUARD_ACTIVE = process.platform !== "win32";
+const DESTINATION_GUARD_ACTIVE = true;
 
 export const HOOK_CLIENT = "antigravity";
 export const PLUGIN_VERSION = "0.1.1";
@@ -56,7 +53,7 @@ export const AGENT_HOOK_MARGIN_MS = 10_000;
 export const DEFAULT_HOOK_BUDGET_MS = 240_000;
 /**
  * Built-in wait for one PreToolUse verdict at T = 240 s, counted from the start
- * of the hook: proxy evaluation budget (240 s) + gateway hold budget (300 s)
+ * of the hook: proxy evaluation budget (240 s) + proxy-held Approvals (300 s)
  * + grace (20 s), matching wire contract v1.1 for proxy-held clients.
  */
 export const PRE_TOOL_USE_HTTP_TIMEOUT_MS = 560_000;
@@ -147,6 +144,20 @@ export function validSessionId(value) {
 
 export function validCallId(value) {
   return typeof value === "string" && CALL_ID.test(value) ? value : undefined;
+}
+
+const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Deterministically normalize a `tool_use_id` (max 256) or `agent_id` (max 128)
+ * to satisfy `hook_gateway::is_label` (`[A-Za-z0-9._-]`).
+ */
+export function sanitizeLabel(value, maxBytes = 256) {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (Buffer.byteLength(value, "utf8") <= maxBytes && GATEWAY_LABEL.test(value)) {
+    return value;
+  }
+  return `mw_${createHash("sha256").update(value, "utf8").digest("hex")}`;
 }
 
 /**
@@ -377,7 +388,9 @@ export function canonicalizeToolCall(toolCall) {
  * refuses files that others can read. Opens with O_NONBLOCK to avoid FIFO hangs.
  */
 export function readOwnedFile(file, { privateOnly = false, platform = process.platform } = {}) {
-  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  const openFlags = fsConstants.O_RDONLY
+    | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+  const fd = openSync(file, openFlags);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -1236,6 +1249,195 @@ export async function obtainClientKey(
   }
 }
 
+export const CORRELATION_HEADER_MAX_CHARS = 128;
+const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CORRELATION_SECRET_ENV_NAME =
+  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
+const CORRELATION_SPECS = Object.freeze([
+  { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
+  { field: "terminal_generation", env: "MODELWARDEN_TERMINAL_GENERATION", header: "X-ModelWarden-Terminal-Generation" },
+  { field: "run_id", env: "MODELWARDEN_RUN_ID", header: "X-ModelWarden-Run-Id" },
+  { field: "agent_label", env: "MODELWARDEN_AGENT_LABEL", header: "X-ModelWarden-Agent-Label" },
+  { field: "client_pid", env: "MODELWARDEN_CLIENT_PID", header: "X-ModelWarden-Client-Pid", numericPid: true },
+  { field: "tty_dev", env: "MODELWARDEN_TTY_DEV", header: "X-ModelWarden-Tty-Dev" },
+]);
+
+export function sanitizeCorrelationValue(raw, maxLen = CORRELATION_HEADER_MAX_CHARS) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .replace(/[^\x20-\x7e]+/g, "")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+export function sanitizeEnvContextMap(raw) {
+  if (!isPlainObject(raw)) return {};
+  const map = {};
+  for (const spec of CORRELATION_SPECS) {
+    const envName = raw[spec.field];
+    if (
+      typeof envName === "string" &&
+      CORRELATION_ENV_NAME.test(envName) &&
+      !CORRELATION_SECRET_ENV_NAME.test(envName)
+    ) {
+      map[spec.field] = envName;
+    }
+  }
+  return map;
+}
+
+export function readEnvContextMap(env = process.env, { platform = process.platform } = {}) {
+  const file = discoveryFilePath(env, platform);
+  if (!file) return {};
+  try {
+    const document = JSON.parse(readOwnedFile(file, { platform }));
+    if (!isPlainObject(document)) return {};
+    if (document.version !== undefined && document.version !== 1) return {};
+    return sanitizeEnvContextMap(document.env_context_map);
+  } catch {
+    return {};
+  }
+}
+
+export function correlationHeaders(
+  env = process.env,
+  { envContextMap, platform = process.platform, fallbackPid } = {},
+) {
+  const map = envContextMap !== undefined ? sanitizeEnvContextMap(envContextMap) : readEnvContextMap(env, { platform });
+  const defaultPid =
+    fallbackPid !== undefined
+      ? fallbackPid
+      : Number.isSafeInteger(process.ppid) && process.ppid > 0
+        ? process.ppid
+        : process.pid;
+  const headers = {};
+  for (const spec of CORRELATION_SPECS) {
+    const direct = sanitizeCorrelationValue(env?.[spec.env]);
+    const mappedName = map[spec.field];
+    const mapped = mappedName ? sanitizeCorrelationValue(env?.[mappedName]) : "";
+    if (spec.numericPid) {
+      let value = "";
+      if (CORRELATION_NUMERIC_PID.test(direct)) value = direct;
+      else if (CORRELATION_NUMERIC_PID.test(mapped)) value = mapped;
+      else if (Number.isSafeInteger(defaultPid) && defaultPid > 0) value = String(defaultPid);
+      if (value !== "") headers[spec.header] = value;
+    } else {
+      const value = direct || mapped;
+      if (value !== "") headers[spec.header] = value;
+    }
+  }
+  return headers;
+}
+
+export const SOFT_RESTART_MAX_ELAPSED_MS = 2_500;
+export const SOFT_RESTART_DEFAULT_DELAYS_MS = Object.freeze([150, 300, 600, 900]);
+
+export function resolveSoftRestartRetryConfig(retryMs, env = process.env) {
+  const raw = retryMs !== undefined ? retryMs : firstNonEmpty(env?.MODELWARDEN_SOFT_RESTART_RETRY_MS);
+  if (raw === undefined || raw === null || raw === "") {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  if (Array.isArray(raw)) {
+    const parsed = raw
+      .map((item) => Math.floor(Number(item)))
+      .filter((item) => Number.isFinite(item) && item >= 0)
+      .map((item) => Math.min(item, SOFT_RESTART_MAX_ELAPSED_MS));
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+  }
+  if (typeof raw === "string" && raw.includes(",")) {
+    const parts = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    if (parts.length > 0 && parts.every((item) => /^\d+$/.test(item))) {
+      const parsed = parts.map((item) => Math.min(Number(item), SOFT_RESTART_MAX_ELAPSED_MS));
+      return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+    }
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const budget = Math.min(SOFT_RESTART_MAX_ELAPSED_MS, Math.floor(numeric));
+  if (budget === 0) return { maxElapsedMs: 0, delaysMs: [] };
+  if (budget === SOFT_RESTART_MAX_ELAPSED_MS) {
+    return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+  }
+  const delaysMs = SOFT_RESTART_DEFAULT_DELAYS_MS.map((delay) =>
+    Math.max(1, Math.floor((delay * budget) / SOFT_RESTART_MAX_ELAPSED_MS)),
+  );
+  return { maxElapsedMs: budget, delaysMs };
+}
+
+export function isSoftRestartRetryableError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.mwResponseReceived === true) return false;
+  if (error.code === "MW_DESTINATION_REFUSED") return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const retryableCode = (code) => code === "ECONNREFUSED" || code === "ECONNRESET";
+  if (retryableCode(error.code) || retryableCode(error.cause?.code) || retryableCode(error.cause?.cause?.code)) {
+    return true;
+  }
+  const list = Array.isArray(error.errors) ? error.errors : Array.isArray(error.cause?.errors) ? error.cause.errors : null;
+  if (list && list.length > 0 && list.every((entry) => entry && retryableCode(entry.code))) {
+    return true;
+  }
+  return false;
+}
+
+export function describeNetworkError(error) {
+  const raw =
+    (typeof error?.message === "string" && error.message.trim() !== "" ? error.message : "") ||
+    (typeof error?.cause?.message === "string" && error.cause.message.trim() !== "" ? error.cause.message : "") ||
+    (Array.isArray(error?.errors) && typeof error.errors[0]?.message === "string" && error.errors[0].message.trim() !== ""
+      ? error.errors[0].message
+      : "") ||
+    (typeof error?.code === "string" && error.code !== "" ? error.code : "") ||
+    (typeof error?.cause?.code === "string" && error.cause.code !== "" ? error.cause.code : "") ||
+    "connection failed";
+  return boundedReason(raw, 200);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withSoftRestartRetry(
+  attemptFn,
+  {
+    deadline,
+    retryMs,
+    env = process.env,
+    now = () => Date.now(),
+    sleep = sleepMs,
+    shouldContinue = () => true,
+    isRetryable = isSoftRestartRetryableError,
+  } = {},
+) {
+  const { maxElapsedMs, delaysMs } = resolveSoftRestartRetryConfig(retryMs, env);
+  const started = now();
+  const retryDeadline = started + maxElapsedMs;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn(attempt);
+    } catch (error) {
+      if (!isRetryable(error) || attempt >= delaysMs.length || !shouldContinue()) {
+        throw error;
+      }
+      const hardStop = Number.isFinite(deadline) ? Math.min(retryDeadline, deadline) : retryDeadline;
+      const remaining = hardStop - now();
+      if (remaining <= 0) throw error;
+      const delay = Math.min(delaysMs[attempt], remaining);
+      if (delay > 0) await sleep(delay);
+      if (!shouldContinue()) throw error;
+      if (Number.isFinite(deadline) && now() >= deadline) throw error;
+    }
+  }
+}
+
 export function unreachableKind(error) {
   if (!error || typeof error !== "object") return undefined;
   if (error.code === "ECONNREFUSED") return "refused";
@@ -1253,7 +1455,7 @@ export function request(method, admitted, options = {}) {
       return;
     }
     const target = plan.url;
-    const { body, apiKey, timeoutMs: configuredTimeoutMs, lookup } = options;
+    const { body, apiKey, timeoutMs: configuredTimeoutMs, lookup, headers: extraHeaders } = options;
     const timeoutMs =
       Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
         ? configuredTimeoutMs
@@ -1263,7 +1465,13 @@ export function request(method, admitted, options = {}) {
       reject(new Error("proxy address must use http or https"));
       return;
     }
-    const headers = { accept: "application/json" };
+    const headers = {};
+    if (isPlainObject(extraHeaders)) {
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        if (typeof value === "string" && value !== "") headers[name] = value;
+      }
+    }
+    headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
       payload = Buffer.from(JSON.stringify(body), "utf8");
@@ -1272,6 +1480,7 @@ export function request(method, admitted, options = {}) {
     }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
     let connected = false;
+    let responseReceived = false;
     let addressed = isIP(target.hostname.replace(/^\[(.*)\]$/, "$1")) !== 0;
     let settled = false;
     let deadlineTimer;
@@ -1282,6 +1491,7 @@ export function request(method, admitted, options = {}) {
       if (error && typeof error === "object") {
         try {
           error.mwConnected = connected;
+          error.mwResponseReceived = responseReceived;
         } catch {
           // ignore
         }
@@ -1301,6 +1511,7 @@ export function request(method, admitted, options = {}) {
     }
     const req = transport.request(target, transportOptions, (res) => {
       connected = true;
+      responseReceived = true;
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
@@ -1347,6 +1558,39 @@ export function request(method, admitted, options = {}) {
 
 const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;
 const DETAIL_LABEL = /^[A-Za-z0-9_.:-]{1,120}$/;
+const STRUCTURED_LABEL = /^[A-Za-z0-9_.:\/-]{1,120}$/;
+const LICENSE_REFUSAL_CODES = new Set([
+  "license_required",
+  "update_required",
+  "license_api_locked",
+  "license_credential_unavailable",
+]);
+
+export function formatStructuredReason(verdict, fallback = "ModelWarden safety policy", { summary } = {}) {
+  const label = (value) => (typeof value === "string" && STRUCTURED_LABEL.test(value) ? value : undefined);
+  const ruleId = label(verdict?.rule_id) ?? label(verdict?.details?.rule_id);
+  const rawCode = label(verdict?.code) ?? label(verdict?.details?.code);
+  const code = !ruleId && rawCode && LICENSE_REFUSAL_CODES.has(rawCode) ? undefined : rawCode;
+  const rawReason = typeof verdict?.reason === "string" ? boundedReason(verdict.reason) : "";
+  const primary = ruleId ?? code;
+  const secondary = ruleId && code && code !== ruleId ? code : undefined;
+  const cleanSummary = typeof summary === "string" && summary.trim() !== "" ? summary.trim() : "";
+  const base =
+    cleanSummary !== "" && !(primary && cleanSummary === primary && rawReason !== "")
+      ? cleanSummary
+      : rawReason !== ""
+        ? rawReason
+        : fallback;
+  if (!primary) return base;
+  let text = base;
+  if (!text.includes(`[${primary}]`)) {
+    text = `[${primary}] ${text}`;
+  }
+  if (secondary && !text.includes(secondary)) {
+    text = `${text} (code: ${secondary})`;
+  }
+  return text;
+}
 
 export function explainDetails(details, baseUrl) {
   if (!details || typeof details !== "object") return { summary: undefined, link: undefined };
@@ -1487,12 +1731,31 @@ function fileSource(fd) {
       readSync(fd, buffer, 0, length, size - length);
       return buffer;
     },
+    range(start, end) {
+      const from = Math.max(0, Math.min(size, start));
+      const to = Math.max(from, Math.min(size, end));
+      const buffer = Buffer.alloc(to - from);
+      if (to > from) readSync(fd, buffer, 0, to - from, from);
+      return buffer;
+    },
   };
 }
 
-function tailLines(source, bytes) {
-  const lines = source.tail(bytes).toString("utf8").split("\n");
-  if (bytes < source.size) lines.shift(); // first line is partial
+function bufferTailLines(buffer, truncated) {
+  const lines = buffer.toString("utf8").split("\n");
+  if (truncated) lines.shift(); // first line is partial
+  return lines;
+}
+
+function olderLinesBeforeTail(source, tailBytes, scanBytes, tailBuf) {
+  if (source.size <= tailBytes || scanBytes <= tailBytes) return [];
+  const tailStart = source.size - tailBytes;
+  const nl = tailBuf.indexOf(0x0a);
+  const olderEnd = nl >= 0 ? tailStart + nl : source.size;
+  const scanStart = Math.max(0, source.size - scanBytes);
+  if (olderEnd <= scanStart) return [];
+  const lines = source.range(scanStart, olderEnd).toString("utf8").split("\n");
+  if (scanStart > 0) lines.shift(); // first line is partial
   return lines;
 }
 
@@ -1512,16 +1775,38 @@ export function unwrapUserRequest(raw) {
   return stripped;
 }
 
-// Terminal-workspace wake and relay notices (inert outside such workspaces).
-const WAKE_LINE =
-  /^\s*(?:\[Workspace Notice(?: · [0-9]{2}:[0-9]{2})?\] (?:New for [\p{L}\p{N}_ .\/:#()@-]{1,40}: (?:latest in [A-Za-z0-9._\/-]{1,100}(?: from [\p{L}\p{N}_ .\/:#()@-]{1,40})?|[\p{L}\p{N}_ .\/:#()@-]{1,40} in [A-Za-z0-9._\/-]{1,100}(?: and [\p{L}\p{N}_ .\/:#()@-]{1,40} in [A-Za-z0-9._\/-]{1,100}|, [\p{L}\p{N}_ .\/:#()@-]{1,40} in [A-Za-z0-9._\/-]{1,100} and [0-9]{1,6} more))\. Read them with workspace_messages forMe=true\.|#[0-9]{1,12} from [\p{L}\p{N}_ .\/:#()-]{0,40} is still waiting on you \((?:[0-9]{1,3} min|[0-9]{1,7} h [0-9]{1,2} min)\) in [A-Za-z0-9._\/-]{1,100}|#[0-9]{1,12} from [\p{L}\p{N}_ .\/:#()-]{0,40} was moved to [\p{L}\p{N}_ .\/:#()-]{1,40} after (?:[0-9]{1,3} min|[0-9]{1,7} h [0-9]{1,2} min): you (?:passed|did not answer)\. No need to answer it now\.|This pane's agent has no name yet\. If you have the Workspace MCP, join once with workspace_common_join and your name, so other agents can reach you\. No reply needed\.)|\[Workspace(?: · [0-9]{2}:[0-9]{2})?\] Your message [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} (?:to (?:[\p{L}\p{N}_ .-]{1,40} \(pane [0-9a-f]{8}\)|pane [0-9a-f]{8})(?: was typed but not sent \([\p{L}\p{N}_ .-]{0,40}\)\. Its text may still be in their input box: look with workspace_screen and tell the person\. Do not send it again\.| has waited [0-9]{1,6} min \(input_box:[a-z_]{1,40}\): nothing was typed yet\. It stays queued until it can be typed or expires\. Do not send it again\.)|had stayed unsent; after [0-9]{1,6} min Workspace pressed Enter on it, unchanged in the box\. Do not send it again\.))\s*$/u;
+// Optional user-configured workspace wake and relay patterns (default empty / inert).
+let wakePatternRaw = "";
+let wakePatternRe = null;
+let relayPatternRaw = "";
+let relayPatternRe = null;
 
-const AGENT_RELAY =
-  /^\s*\[Workspace Notice · from ([^\]\n·]{1,120}) · [^\]\n]{1,260}\]/u;
+function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed === prevRaw) return [prevRaw, prevRe];
+  if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+  try {
+    return [trimmed, new RegExp(trimmed, "u")];
+  } catch {
+    return [trimmed, null];
+  }
+}
+
+export function isWakeLine(text) {
+  const raw = process.env.MODELWARDEN_WAKE_NOTICE_REGEX || "";
+  [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+  return wakePatternRe !== null && wakePatternRe.test(text);
+}
 
 export function isAgentRelay(text) {
-  const who = AGENT_RELAY.exec(text)?.[1]?.trim();
-  return who !== undefined && who !== "" && !who.endsWith("(person)");
+  const raw = process.env.MODELWARDEN_AGENT_RELAY_REGEX || "";
+  [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+  if (relayPatternRe === null) return false;
+  const match = relayPatternRe.exec(text);
+  if (!match) return false;
+  const who = (match.groups?.who ?? match[1])?.trim();
+  if (who !== undefined) return who !== "" && !who.endsWith("(person)");
+  return !match[0].includes("(person)");
 }
 
 function isSlashCommand(text) {
@@ -1529,7 +1814,7 @@ function isSlashCommand(text) {
 }
 
 function isUserWords(message) {
-  return message.role === "user" && !WAKE_LINE.test(message.content) && !isAgentRelay(message.content);
+  return message.role === "user" && !isWakeLine(message.content) && !isAgentRelay(message.content);
 }
 
 /**
@@ -1585,36 +1870,57 @@ export function parseAgyTranscriptLines(lines) {
 }
 
 function recentContext(source, { tailBytes, scanBytes, maxMessages = Infinity, earlierUsers = 0 }) {
-  const tailMessages = parseAgyTranscriptLines(tailLines(source, tailBytes));
+  const tailBuf = source.tail(tailBytes);
+  const tailMessages = parseAgyTranscriptLines(bufferTailLines(tailBuf, tailBytes < source.size));
   const recent = maxMessages < 1 ? [] : tailMessages.slice(-maxMessages);
+  const readOlderMessages = () => {
+    if (source.size <= tailBytes || scanBytes <= tailBytes) return undefined;
+    const olderLines = olderLinesBeforeTail(source, tailBytes, scanBytes, tailBuf).filter((line) =>
+      line.includes("USER_INPUT"),
+    );
+    return parseAgyTranscriptLines(olderLines);
+  };
   if (recent.some(isUserWords)) {
-    const earlier =
-      earlierUsers < 1
-        ? []
-        : tailMessages
-            .slice(0, Math.max(0, tailMessages.length - recent.length))
-            .filter(isUserWords)
-            .slice(-earlierUsers);
+    const before = tailMessages.slice(0, Math.max(0, tailMessages.length - recent.length));
+    let earlier = earlierUsers < 1 ? [] : before.filter(isUserWords).slice(-earlierUsers);
+    const recentUserCount = recent.filter(isUserWords).length;
+    if (earlierUsers > 0 && earlier.length < earlierUsers && recentUserCount + earlier.length < 1 + earlierUsers) {
+      const olderMessages = readOlderMessages();
+      if (olderMessages !== undefined) {
+        const need = Math.min(earlierUsers - earlier.length, 1 + earlierUsers - recentUserCount - earlier.length);
+        earlier = [...olderMessages.filter(isUserWords).slice(-need), ...earlier];
+      }
+    }
     return [...earlier, ...recent];
   }
-  const newestUser = (list, accept = isUserWords) => list.findLast(accept)?.content;
-  let userReq = newestUser(tailMessages);
-  let wideMessages;
-  if (userReq === undefined && source.size > tailBytes && scanBytes > tailBytes) {
-    wideMessages = parseAgyTranscriptLines(tailLines(source, scanBytes));
-    userReq = newestUser(wideMessages);
+  if (maxMessages < 1) return recent;
+  const wantUsers = 1 + Math.max(0, earlierUsers);
+  let users = tailMessages.filter(isUserWords).slice(-wantUsers);
+  let olderMessages;
+  if (users.length < wantUsers) {
+    olderMessages = readOlderMessages();
+    if (olderMessages !== undefined) {
+      const olderUsers = olderMessages.filter(isUserWords).slice(-(wantUsers - users.length));
+      users = [...olderUsers, ...users];
+    }
   }
-  if (userReq === undefined && !recent.some((message) => message.role === "user")) {
-    userReq = newestUser(wideMessages ?? tailMessages, (message) => message.role === "user");
+  if (users.length === 0 && !recent.some((message) => message.role === "user")) {
+    const notice =
+      tailMessages.findLast((message) => message.role === "user") ??
+      olderMessages?.findLast((message) => message.role === "user");
+    if (notice !== undefined) users = [notice];
   }
-  if (userReq === undefined || maxMessages < 1) return recent;
-  return [{ role: "user", content: userReq }, ...tailMessages.slice(-(maxMessages - 1))];
+  if (users.length === 0) return recent;
+  const tailWindow = maxMessages <= 1 ? [] : tailMessages.slice(-(maxMessages - 1));
+  return [...users, ...tailWindow];
 }
 
 function withRegularFileSource(file, use) {
   let fd;
   try {
-    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+    const openFlags = fsConstants.O_RDONLY
+      | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, openFlags);
     const stat = fstatSync(fd);
     if (!stat.isFile()) return [];
     return use(fileSource(fd));
@@ -1703,12 +2009,8 @@ export function fitContextToBody(payload, maxBytes = HOOK_BODY_MAX_BYTES) {
 }
 
 // ---------------------------------------------------------------------------
-// State directory, hourly licence warnings, and per-session hook_budget_ms (T)
+// State directory and per-session hook_budget_ms (T)
 // ---------------------------------------------------------------------------
-
-export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
-const LICENSE_WARNING_FILE = "license-warning.json";
-const MAX_WARNING_MESSAGE_CHARS = 600;
 
 export function stateRoot(env = process.env, platform = process.platform) {
   const data = firstNonEmpty(env.PLUGIN_DATA);
@@ -1725,52 +2027,6 @@ export function stateRoot(env = process.env, platform = process.platform) {
 
 function stateFile(root, name, platform) {
   return platform === "win32" ? path.win32.join(root, name) : path.posix.join(root, name);
-}
-
-export function licenseWarningText(warning) {
-  if (!warning || typeof warning !== "object") return undefined;
-  const { message, warning_id: warningId } = warning;
-  if (typeof message !== "string" || message.trim() === "") return undefined;
-  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
-  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
-}
-
-export function takeLicenseWarning(
-  warning,
-  { env = process.env, platform = process.platform, now = Date.now() } = {},
-) {
-  const text = licenseWarningText(warning);
-  if (text === undefined) return undefined;
-  const root = stateRoot(env, platform);
-  if (!root) return text;
-  const file = stateFile(root, LICENSE_WARNING_FILE, platform);
-  try {
-    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
-    const age = now - shown?.shown_at;
-    if (
-      shown?.warning_id === warning.warning_id &&
-      Number.isFinite(age) &&
-      age >= 0 &&
-      age < LICENSE_WARNING_REPEAT_MS
-    ) {
-      return undefined;
-    }
-  } catch {
-    // No record yet, or one this user cannot trust: show the warning.
-  }
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    mkdirSync(root, { recursive: true, mode: 0o700 });
-    writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), {
-      mode: 0o600,
-      flag: "wx",
-    });
-    renameSync(temporary, file);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    log(`could not record the licence warning (${error.code ?? error.message}); it may show again`);
-  }
-  return text;
 }
 
 export const HOOK_BUDGET_DIR = "hook-budget";

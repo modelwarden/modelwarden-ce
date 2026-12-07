@@ -10,8 +10,8 @@ pub use matching::{
     matches_pattern,
 };
 pub use store::{
-    AllocationLookupSnapshot, AllocationObservation, AllocationObservationResult, AllocationStore,
-    PreparedAllocationUpdate, global_allocation_store,
+    AllocationLookupSnapshot, AllocationObservation, AllocationObservationResult,
+    AllocationRejudgeTarget, AllocationStore, PreparedAllocationUpdate, global_allocation_store,
 };
 
 use chrono::{DateTime, Utc};
@@ -81,6 +81,27 @@ pub struct AllocationDualGate {
     pub first_seen: DateTime<Utc>,
 }
 
+/// A persisted, exact-command Allow streak that has not crossed the distinct
+/// explicit-session gate. Candidates are never allocation grants and are never
+/// returned by lookup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AllocationLearningCandidate {
+    pub id: String,
+    pub tool_name: String,
+    pub pattern: String,
+    pub confidence: u8,
+    pub risk_tier: u8,
+    pub seen: u64,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub dual_gate: AllocationDualGate,
+    pub route_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_scope: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AllocationEntry {
@@ -102,6 +123,8 @@ pub struct AllocationEntry {
     pub last_seen_at: DateTime<Utc>,
     pub lineage: Vec<String>,
     pub route_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_scope: Option<String>,
     pub hard_safety_floor: bool,
     pub flag_hits: u64,
 }
@@ -129,6 +152,8 @@ pub struct AllocationDocument {
     pub schema_version: u32,
     pub normalizer_version: u32,
     pub entries: Vec<AllocationEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learning_candidates: Vec<AllocationLearningCandidate>,
     #[serde(default)]
     pub quarantine: Vec<QuarantinedAllocation>,
 }
@@ -139,6 +164,7 @@ impl Default for AllocationDocument {
             schema_version: ALLOCATION_SCHEMA_VERSION,
             normalizer_version: ALLOCATION_NORMALIZER_VERSION,
             entries: Vec::new(),
+            learning_candidates: Vec::new(),
             quarantine: Vec::new(),
         }
     }
@@ -217,6 +243,45 @@ pub enum AllocationMutation {
     },
     /// Expiry makes entries inert without deleting them; clear expired streaks.
     Expire,
+}
+
+/// One real judge result eligible for the smart-learning transition. The raw
+/// explicit session id is borrowed only long enough to hash it and is never
+/// retained in the store or its result.
+pub struct AllocationLearningInput<'a> {
+    pub command: &'a str,
+    pub tool_name: &'a str,
+    pub route_scope: Option<&'a str>,
+    pub context_scope: Option<&'a str>,
+    pub verdict: AllocationVerdict,
+    pub confidence: u8,
+    pub risk_tier: u8,
+    pub header_session_id: Option<&'a str>,
+    pub rejudge: Option<AllocationRejudgeTarget>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocationLearningOutcome {
+    Ignored,
+    CandidateUpdated,
+    CandidateDropped,
+    Promoted,
+    AskStored,
+    ExistingSeen,
+    FloorBlocked,
+    RejudgedDeleted,
+    RejudgedAsk,
+    RejudgedAllow,
+    Retired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AllocationLearningResult {
+    pub version: u64,
+    pub changed: bool,
+    pub outcome: AllocationLearningOutcome,
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,6 +426,8 @@ pub struct AllocationQuery<'a> {
     pub command: &'a str,
     pub tool_name: &'a str,
     pub route_scope: Option<&'a str>,
+    pub context_scope: Option<&'a str>,
     pub workspace_root: &'a std::path::Path,
     pub now: DateTime<Utc>,
+    pub allow_live_judge: bool,
 }

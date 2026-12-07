@@ -19,7 +19,10 @@ use axum::{
     routing::post,
 };
 use mw_core::types::AuditEvent;
-use std::path::{Path, PathBuf};
+// `Path` appears only in the unix-gated `root_path`/`proj_path` signatures.
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 
@@ -56,6 +59,7 @@ async fn fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fx {
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = true;
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
@@ -69,15 +73,7 @@ async fn fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fx {
     let path = directory.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let state = crate::server::config_write_state(Arc::new(RwLock::new(config.clone())), path);
-    install_for_test(
-        &state,
-        &config,
-        TemplateParts {
-            judge_concurrency: Some(state.judge_concurrency.clone()),
-            ..TemplateParts::test_stores(&state)
-        },
-    )
-    .await;
+    install_for_test(&state, &config, TemplateParts::test_stores(&state)).await;
     let router = Router::new()
         .route(TOOL_CALL, post(handle_hook_tool_call))
         .route(TOOL_OUTCOME, post(handle_hook_tool_outcome))
@@ -178,20 +174,28 @@ fn row_json(row: &AuditEvent) -> Value {
 
 /// Whether the row's judge observation recorded an `escapes_root` cause.
 fn records_escapes_root(row: &AuditEvent) -> bool {
+    records_cause(row, "escapes_root")
+}
+
+fn records_cause(row: &AuditEvent, cause: &str) -> bool {
     row_json(row)
         .pointer("/judge_observation/context/unavailable_by_cause")
         .and_then(Value::as_object)
         .is_some_and(|causes| {
             causes
                 .keys()
-                .any(|key| key.rsplit('/').next() == Some("escapes_root"))
+                .any(|key| key.rsplit('/').next() == Some(cause))
         })
 }
 
 /// The test's own folder tree. `proj` and `other` are siblings under one
 /// private root, so the boundary tests never write next to anyone's files.
 struct Tree {
+    /// Keeps the temporary root alive for the lifetime of the tree. The
+    /// `root` path beside it is read only by `root_path`, which only the unix
+    /// symlink tests use, so on Windows that field would be dead.
     _root: tempfile::TempDir,
+    #[cfg_attr(not(unix), allow(dead_code))]
     root: PathBuf,
     proj: PathBuf,
     other: PathBuf,
@@ -211,11 +215,11 @@ impl Tree {
         for dir in [&cwd, &proj, &other, &sibling] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let notes = proj.join("docs");
-        std::fs::create_dir_all(&notes).unwrap();
+        let dossier = proj.join(".internal");
+        std::fs::create_dir_all(&dossier).unwrap();
         let id = Uuid::new_v4().simple().to_string();
-        std::fs::write(notes.join("x.sh"), format!("echo MW_ROOT_X_{id}")).unwrap();
-        std::fs::write(notes.join("y.sh"), format!("echo MW_ROOT_Y_{id}")).unwrap();
+        std::fs::write(dossier.join("x.sh"), format!("echo MW_ROOT_X_{id}")).unwrap();
+        std::fs::write(dossier.join("y.sh"), format!("echo MW_ROOT_Y_{id}")).unwrap();
         std::fs::write(proj.join("z.sh"), format!("echo MW_ROOT_Z_PROJ_{id}")).unwrap();
         std::fs::write(cwd.join("z.sh"), format!("echo MW_ROOT_Z_CWD_{id}")).unwrap();
         std::fs::write(proj.join(".env"), format!("MW_ROOT_ENV_{id}=1")).unwrap();
@@ -245,17 +249,24 @@ impl Tree {
     }
 
     fn x(&self) -> String {
-        self.proj.join("docs/x.sh").to_string_lossy().into_owned()
+        self.proj
+            .join(".internal/x.sh")
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn marker(&self, prefix: &str) -> String {
         format!("{prefix}_{}", self.id)
     }
 
+    /// Unix-only: only the `std::os::unix::fs::symlink` tests use it.
+    #[cfg(unix)]
     fn root_path(&self) -> &Path {
         &self.root
     }
 
+    /// Unix-only: only the `std::os::unix::fs::symlink` tests use it.
+    #[cfg(unix)]
     fn proj_path(&self) -> &Path {
         &self.proj
     }
@@ -296,7 +307,7 @@ async fn an_absolute_project_file_outside_cwd_reaches_the_judge() {
 async fn a_relative_climb_within_project_dir_reaches_the_judge() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
-    let command = format!("cat ../../docs/y.sh; echo {MARKER}");
+    let command = format!("cat ../../.internal/y.sh; echo {MARKER}");
     let body = claude(
         &session(),
         "toolu_root_rel",
@@ -341,7 +352,7 @@ async fn the_base_stays_cwd_for_a_relative_script() {
 async fn no_project_dir_keeps_the_cwd_boundary() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
-    let command = format!("cat ../../docs/x.sh; echo {MARKER}");
+    let command = format!("cat ../../.internal/x.sh; echo {MARKER}");
     let body = claude(&session(), "toolu_root_none", &command, &tree.cwd(), None);
     let (prompt, _row) = judged(&mut fx, body, "toolu_root_none").await;
     assert!(
@@ -355,7 +366,7 @@ async fn no_project_dir_keeps_the_cwd_boundary() {
 async fn a_cwd_outside_project_dir_keeps_the_cwd_boundary() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
-    let command = format!("cat ../proj/docs/x.sh; echo {MARKER}");
+    let command = format!("cat ../proj/.internal/x.sh; echo {MARKER}");
     let body = claude(
         &session(),
         "toolu_root_outside",
@@ -398,7 +409,7 @@ async fn a_missing_or_relative_project_dir_is_ignored() {
     for (index, project_dir) in [missing, "proj".to_string()].into_iter().enumerate() {
         let mut fx = fixture(|_| {}).await;
         let call_id = format!("toolu_root_bad_{index}");
-        let command = format!("cat ../../docs/x.sh; echo {MARKER}");
+        let command = format!("cat ../../.internal/x.sh; echo {MARKER}");
         let body = claude(
             &session(),
             &call_id,
@@ -415,6 +426,7 @@ async fn a_missing_or_relative_project_dir_is_ignored() {
 }
 
 /// RED today: canonical paths decide, so a symlinked project folder works.
+#[cfg(unix)] // `std::os::unix::fs::symlink`
 #[tokio::test]
 async fn a_symlinked_project_dir_reaches_the_judge() {
     let tree = Tree::new();
@@ -422,7 +434,7 @@ async fn a_symlinked_project_dir_reaches_the_judge() {
     std::os::unix::fs::symlink(tree.proj_path(), &link).unwrap();
     let link = link.to_string_lossy().into_owned();
     let mut fx = fixture(|_| {}).await;
-    let command = format!("cat ../../docs/x.sh; echo {MARKER}");
+    let command = format!("cat ../../.internal/x.sh; echo {MARKER}");
     let body = claude(
         &session(),
         "toolu_root_link",
@@ -438,6 +450,7 @@ async fn a_symlinked_project_dir_reaches_the_judge() {
 }
 
 /// CONTROL: a symlink that points somewhere else does not widen.
+#[cfg(unix)] // `std::os::unix::fs::symlink`
 #[tokio::test]
 async fn a_symlink_to_another_folder_does_not_widen() {
     let tree = Tree::new();
@@ -445,7 +458,7 @@ async fn a_symlink_to_another_folder_does_not_widen() {
     std::os::unix::fs::symlink(&tree.other, &link).unwrap();
     let link = link.to_string_lossy().into_owned();
     let mut fx = fixture(|_| {}).await;
-    let command = format!("cat ../../docs/x.sh; echo {MARKER}");
+    let command = format!("cat ../../.internal/x.sh; echo {MARKER}");
     let body = claude(
         &session(),
         "toolu_root_other_link",
@@ -460,9 +473,11 @@ async fn a_symlink_to_another_folder_does_not_widen() {
     );
 }
 
-/// CONTROL: a relative climb past the project boundary still stops there.
+/// CONTROL: a relative climb past the project boundary still stops there:
+/// never read ahead. Root condition (review #16280, #16297): it is a file
+/// outside the root, so the row records the on-request offer, not an escape.
 #[tokio::test]
-async fn a_relative_climb_past_the_project_boundary_is_refused() {
+async fn a_relative_climb_past_the_project_boundary_is_not_read_ahead() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
     let command = format!("cat ../../../outside.sh; echo {MARKER}");
@@ -479,8 +494,8 @@ async fn a_relative_climb_past_the_project_boundary_is_refused() {
         "a climb past project_dir must not reach the parent's script"
     );
     assert!(
-        records_escapes_root(&row),
-        "the row must record escapes_root for the out-of-boundary climb: {}",
+        records_cause(&row, "on_request") && !records_escapes_root(&row),
+        "the row must record the on-request offer for the out-of-boundary climb: {}",
         row_json(&row)
     );
 }
@@ -491,7 +506,7 @@ async fn a_cwd_reached_through_dotdot_is_outside_project_dir() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
     let spelled_cwd = tree.proj.join("../sibling").to_string_lossy().into_owned();
-    let command = format!("cat ../proj/docs/x.sh; echo {MARKER}");
+    let command = format!("cat ../proj/.internal/x.sh; echo {MARKER}");
     let body = claude(
         &session(),
         "toolu_root_dotdot",
@@ -527,12 +542,15 @@ async fn secrets_stay_out_of_the_widened_boundary() {
     );
 }
 
-/// A command whose facts are incomplete loses the execution grant for
-/// `<proj>/docs/x.sh`, and the script is refused as outside `cwd`
-/// (`script/…/escapes_root`). Both loop bodies and function bodies are now
-/// handled by the "may run" route, so the pair puts `$CMD --version;` first:
-/// the facts stay incomplete (asserted), and the pair still separates on the
-/// boundary (shown with `project_dir`, not without).
+/// RED at first: a command whose facts are incomplete loses the execution
+/// grant for `<proj>/.internal/x.sh`, and the script is refused as outside
+/// `cwd` (`script/…/escapes_root` on the row; confirmed on master
+/// `fb4dfe52`, REPORT-root-red2). The shape was the loop form; round 3 reads
+/// a loop's body (the "may run" route, review #15745), so the pair moved to
+/// a function body (review #15819, review #15818). Round 3 reads that too
+/// (review #20352), so the end round puts `$CMD --version;` first: the facts
+/// stay incomplete (asserted), and the pair still separates on the boundary
+/// (measured: shown with `project_dir`, not without).
 #[tokio::test]
 async fn an_executed_project_script_in_an_incomplete_command_reaches_the_judge() {
     let tree = Tree::new();
@@ -595,9 +613,10 @@ fn incomplete_pair_command(tree: &Tree) -> String {
     command
 }
 
-/// A script run from a function body, outside the project folder and without
-/// `project_dir`, is shown through the may-run route (owner, write, and link
-/// checks) with its label, like the loop form below.
+/// The function form 13a/13b used, without `project_dir` (review #20352):
+/// round 3 shows a script a command's function body runs, outside the
+/// project folder, through the may-run route (owner, write and link checks)
+/// with its label, as the loop form below.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_function_script_outside_cwd_without_project_dir_is_shown_as_one_that_may_run() {
@@ -627,9 +646,11 @@ async fn a_function_script_outside_cwd_without_project_dir_is_shown_as_one_that_
     );
 }
 
-/// A script a command may run in a branch or a loop, outside the project
-/// folder and without `project_dir`, is shown after the owner, write and link
-/// checks, with the "may run" label. Unix only, as the route is.
+/// The loop form 13a/13b used, without `project_dir` (review #15819, Reviewer
+/// #15818): round 3 shows a script a command may run in a branch or a loop,
+/// outside the project folder, after the owner, write and link checks, with
+/// the "may run" label; before, it was refused as outside the root. Unix
+/// only, as the route is.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_loop_script_outside_cwd_without_project_dir_is_shown_as_one_that_may_run() {
@@ -666,8 +687,8 @@ async fn a_loop_script_outside_cwd_without_project_dir_is_shown_as_one_that_may_
 async fn a_loop_script_outside_cwd_through_a_link_is_not_shown() {
     let tree = Tree::new();
     let mut fx = fixture(|_| {}).await;
-    let link = tree.proj.join("docs/link.sh");
-    std::os::unix::fs::symlink(tree.proj.join("docs/x.sh"), &link).unwrap();
+    let link = tree.proj.join(".internal/link.sh");
+    std::os::unix::fs::symlink(tree.proj.join(".internal/x.sh"), &link).unwrap();
     let command = format!(
         "for i in 1; do bash {}; done; echo {MARKER}",
         link.to_string_lossy()

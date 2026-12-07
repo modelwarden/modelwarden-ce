@@ -17,11 +17,19 @@ use std::path::{Component, Path, PathBuf};
 const MAX_INVENTORY_ITEMS: usize = 1_024;
 const MAX_CONFIGURED_PATH_BYTES: usize = 32_768;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageMigrationAction {
     Plan,
     Apply,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StorageMigrationOptions {
+    pub skip_unexpected: bool,
+    pub host_override: Option<String>,
+    pub port_override: Option<u16>,
+    pub active_instance_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -56,6 +64,8 @@ struct StorageMigrationReport {
     roots: Vec<String>,
     entries: Vec<EntryReport>,
     unexpected_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_unexpected_entries: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -74,12 +84,38 @@ struct Plan {
 /// the configured endpoint socket from before preflight until after all
 /// permission operations have completed.
 pub fn migrate(config: &ModelWardenConfig, action: StorageMigrationAction) -> String {
-    let endpoint = configured_endpoint(config);
+    migrate_with_options(config, action, &StorageMigrationOptions::default())
+}
+
+pub fn migrate_with_options(
+    config: &ModelWardenConfig,
+    action: StorageMigrationAction,
+    options: &StorageMigrationOptions,
+) -> String {
+    let mut effective_config = config.clone();
+    if let Some(host) = &options.host_override {
+        effective_config.proxy.host = host.clone();
+    }
+    if let Some(port) = options.port_override {
+        effective_config.proxy.port = port;
+    }
+    let endpoint = configured_endpoint(&effective_config);
+    if matches!(action, StorageMigrationAction::Apply)
+        && let Some(active_error) = &options.active_instance_error
+    {
+        let mut plan = build_plan(&effective_config, action, endpoint, options);
+        plan.report.listener_acquired = Some(false);
+        plan.report.errors.push(active_error.clone());
+        plan.report.errors.sort();
+        plan.report.errors.dedup();
+        plan.report.refused = true;
+        return encode_report(&plan.report);
+    }
     let listener = if matches!(action, StorageMigrationAction::Apply) {
-        match bind_endpoint(config) {
+        match bind_endpoint(&effective_config) {
             Ok(listener) => Some(listener),
             Err(error) => {
-                let mut plan = build_plan(config, action, endpoint.clone());
+                let mut plan = build_plan(&effective_config, action, endpoint.clone(), options);
                 plan.report.listener_acquired = Some(false);
                 plan.report
                     .errors
@@ -93,7 +129,7 @@ pub fn migrate(config: &ModelWardenConfig, action: StorageMigrationAction) -> St
         None
     };
 
-    let mut plan = build_plan(config, action, endpoint);
+    let mut plan = build_plan(&effective_config, action, endpoint, options);
     if matches!(action, StorageMigrationAction::Apply) {
         plan.report.listener_acquired = Some(listener.is_some());
     }
@@ -141,6 +177,7 @@ fn build_plan(
     config: &ModelWardenConfig,
     action: StorageMigrationAction,
     endpoint: String,
+    options: &StorageMigrationOptions,
 ) -> Plan {
     let mut plan = Plan {
         report: StorageMigrationReport {
@@ -153,6 +190,7 @@ fn build_plan(
             roots: Vec::new(),
             entries: Vec::new(),
             unexpected_entries: Vec::new(),
+            skipped_unexpected_entries: Vec::new(),
             errors: Vec::new(),
         },
         entries: BTreeMap::new(),
@@ -191,7 +229,7 @@ fn build_plan(
         plan_directory_ancestors(&root, &mut plan);
         match open_legacy_storage_path(&root, LegacyStorageKind::Directory) {
             Ok(handle) => {
-                scan_log_directory(&handle, &mut plan);
+                scan_log_directory(&handle, &mut plan, options.skip_unexpected);
                 add_handle(handle, &mut plan);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -205,6 +243,7 @@ fn build_plan(
     plan.report.errors.sort();
     plan.report.errors.dedup();
     plan.report.unexpected_entries.sort();
+    plan.report.skipped_unexpected_entries.sort();
     plan.report.entries = plan
         .entries
         .values()
@@ -238,7 +277,7 @@ fn plan_directory_ancestors(root: &Path, plan: &mut Plan) {
     }
 }
 
-fn scan_log_directory(directory: &LegacyStorageHandle, plan: &mut Plan) {
+fn scan_log_directory(directory: &LegacyStorageHandle, plan: &mut Plan, skip_unexpected: bool) {
     let names = match bounded_directory_entries(directory, plan) {
         Ok(names) => names,
         Err(()) => return,
@@ -246,11 +285,65 @@ fn scan_log_directory(directory: &LegacyStorageHandle, plan: &mut Plan) {
     for name in names {
         if recognized_log_file(&name) {
             inspect_child(directory, &name, LegacyStorageKind::RegularFile, plan);
+        } else if recognized_child_directory(&name) {
+            let child_path = directory.path().join(&name);
+            match open_legacy_storage_child(directory, &name, LegacyStorageKind::Directory) {
+                Ok(child) => {
+                    scan_recognized_subdirectory(&child, &name, plan, skip_unexpected);
+                    add_handle(child, plan);
+                }
+                Err(error) => plan
+                    .report
+                    .errors
+                    .push(format!("{}: {error}", child_path.display())),
+            }
         } else {
-            plan.report
-                .unexpected_entries
-                .push(directory.path().join(name).to_string_lossy().into_owned());
+            record_unexpected_entry(directory.path(), &name, plan, skip_unexpected);
         }
+    }
+}
+
+fn scan_recognized_subdirectory(
+    directory: &LegacyStorageHandle,
+    name: &OsStr,
+    plan: &mut Plan,
+    skip_unexpected: bool,
+) {
+    let allowed: fn(&OsStr) -> bool = match name.to_str() {
+        Some("diagnostics") => diagnostics_file,
+        Some("session-replay") => session_replay_file,
+        Some("replay") => replay_file,
+        _ => return,
+    };
+    let names = match bounded_directory_entries(directory, plan) {
+        Ok(names) => names,
+        Err(()) => return,
+    };
+    for child in names {
+        if allowed(&child) {
+            inspect_child(directory, &child, LegacyStorageKind::RegularFile, plan);
+        } else {
+            record_unexpected_entry(directory.path(), &child, plan, skip_unexpected);
+        }
+    }
+}
+
+fn is_benign_unexpected_entry(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    matches!(
+        text,
+        ".DS_Store" | "Thumbs.db" | "desktop.ini" | "Desktop.ini" | ".localized"
+    ) || text.starts_with("._")
+}
+
+fn record_unexpected_entry(parent: &Path, name: &OsStr, plan: &mut Plan, skip_unexpected: bool) {
+    let rendered = parent.join(name).to_string_lossy().into_owned();
+    if skip_unexpected && is_benign_unexpected_entry(name) {
+        plan.report.skipped_unexpected_entries.push(rendered);
+    } else {
+        plan.report.unexpected_entries.push(rendered);
     }
 }
 
@@ -333,9 +426,59 @@ fn entry_report(status: LegacyStorageStatus, mutation_occurred: bool) -> EntryRe
 fn recognized_log_file(name: &OsStr) -> bool {
     matches!(
         name.to_str(),
-        Some("audit_chain_evidence.jsonl" | ".audit-chain-signing-key")
-    ) || mw_file(name)
+        Some("audit_chain.jsonl" | "audit_chain_evidence.jsonl" | ".audit-chain-signing-key")
+    ) || audit_file(name)
+        || audit_index_file(name)
+        || mw_file(name)
         || failover_file(name)
+        || usage_journal_file(name)
+}
+
+fn audit_index_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if matches!(
+        name,
+        "audit-index.sqlite3"
+            | "audit-index.sqlite3-wal"
+            | "audit-index.sqlite3-shm"
+            | "audit-index.sqlite3-journal"
+    ) {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(".audit-index-") else {
+        return false;
+    };
+    let Some(uuid_part) = rest
+        .strip_suffix(".sqlite3")
+        .or_else(|| rest.strip_suffix(".sqlite3-wal"))
+        .or_else(|| rest.strip_suffix(".sqlite3-shm"))
+        .or_else(|| rest.strip_suffix(".sqlite3-journal"))
+    else {
+        return false;
+    };
+    uuid::Uuid::parse_str(uuid_part).is_ok()
+}
+
+fn recognized_child_directory(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some("diagnostics" | "session-replay" | "replay")
+    )
+}
+
+fn audit_file(name: &OsStr) -> bool {
+    numbered_jsonl(name, "audit-") || compressed_audit_file(name)
+}
+
+/// A compressed audit day (`audit-YYYY-MM-DD.jsonl.gz`) or a temporary the
+/// daily compression or a day restore left behind. Both are written owner-only.
+fn compressed_audit_file(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        mw_core::audit_day_file::compressed_logical_name(name).is_some()
+            || mw_core::audit_day_file::temporary_day(name).is_some()
+    })
 }
 
 fn mw_file(name: &OsStr) -> bool {
@@ -346,11 +489,37 @@ fn failover_file(name: &OsStr) -> bool {
     numbered_jsonl(name, "failovers-")
 }
 
+fn usage_journal_file(name: &OsStr) -> bool {
+    numbered_jsonl(name, "usage-")
+}
+
 fn numbered_jsonl(name: &OsStr, prefix: &str) -> bool {
     name.to_str().is_some_and(|name| {
         name.strip_prefix(prefix)
             .is_some_and(|tail| tail.len() > ".jsonl".len() && tail.ends_with(".jsonl"))
     })
+}
+
+fn diagnostics_file(name: &OsStr) -> bool {
+    matches!(name.to_str(), Some("errors.jsonl" | "traces.jsonl"))
+}
+
+fn session_replay_file(name: &OsStr) -> bool {
+    numbered_jsonl(name, "session-replay-")
+}
+
+fn replay_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if let Some(job_id) = name
+        .strip_prefix("replay-")
+        .and_then(|tail| tail.strip_suffix(".checkpoint.json"))
+    {
+        return uuid::Uuid::parse_str(job_id)
+            .is_ok_and(|parsed| parsed.hyphenated().to_string() == job_id);
+    }
+    numbered_jsonl(OsStr::new(name), "replay-")
 }
 
 fn absolute_log_path(path: &Path, cwd: &Path) -> io::Result<PathBuf> {
@@ -436,21 +605,55 @@ mod tests {
     #[test]
     fn filename_allowlist_is_narrow_and_deterministic() {
         for name in [
+            "audit-2026-09-24.jsonl",
             "mw-events.jsonl",
             "failovers-2026-09-24.jsonl",
+            "audit_chain.jsonl",
             "audit_chain_evidence.jsonl",
             ".audit-chain-signing-key",
         ] {
             assert!(recognized_log_file(OsStr::new(name)), "{name}");
         }
         for name in [
-            "audit-2026-09-24.jsonl",
-            "audit_chain.jsonl",
-            "usage-2026-09-24.jsonl",
             "audit-.jsonl",
+            "audit-not-json",
             "other.jsonl",
-            "errors.jsonl",
-            "traces.jsonl",
+            "diagnostics.jsonl",
+        ] {
+            assert!(!recognized_log_file(OsStr::new(name)), "{name}");
+        }
+        assert!(diagnostics_file(OsStr::new("errors.jsonl")));
+        assert!(!diagnostics_file(OsStr::new("extra.jsonl")));
+        assert!(session_replay_file(OsStr::new("session-replay-001.jsonl")));
+        assert!(replay_file(OsStr::new("replay-001.jsonl")));
+        assert!(replay_file(OsStr::new(
+            "replay-00000000-0000-0000-0000-000000000001.checkpoint.json"
+        )));
+        assert!(!replay_file(OsStr::new(
+            "replay-not-a-uuid.checkpoint.json"
+        )));
+        assert!(!replay_file(OsStr::new(
+            "replay-00000000-0000-0000-0000-000000000001.checkpoint.json.tmp"
+        )));
+    }
+
+    #[test]
+    fn compressed_audit_days_and_their_temporaries_are_recognized() {
+        for name in [
+            "audit-2026-09-24.jsonl.gz",
+            ".audit-2026-09-24.jsonl.gz.0123456789abcdef0123456789abcdef.tmp",
+            ".audit-2026-09-24.jsonl.0123456789abcdef0123456789abcdef.tmp",
+        ] {
+            assert!(recognized_log_file(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "audit-2026-13-01.jsonl.gz",
+            "audit-events.jsonl.gz",
+            "audit-2026-09-24.jsonl.gz.bak",
+            ".audit-2026-09-24.jsonl.gz.short.tmp",
+            ".audit-2026-09-24.jsonl.gz.0123456789ABCDEF0123456789ABCDEF.tmp",
+            ".other.jsonl.0123456789abcdef0123456789abcdef.tmp",
+            "mw-2026-09-24.jsonl.gz",
         ] {
             assert!(!recognized_log_file(OsStr::new(name)), "{name}");
         }
@@ -476,6 +679,7 @@ mod tests {
                 acl_durability_note: None,
             }],
             unexpected_entries: Vec::new(),
+            skipped_unexpected_entries: Vec::new(),
             errors: Vec::new(),
         };
         assert_eq!(encode_report(&report), encode_report(&report));
@@ -509,15 +713,25 @@ mod tests {
         let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let modelwarden = temp.path().join(".modelwarden");
         let logs = modelwarden.join("logs");
-        for directory in [&modelwarden, &logs] {
+        let diagnostics = logs.join("diagnostics");
+        let session_replay = logs.join("session-replay");
+        let replay = logs.join("replay");
+        for directory in [&modelwarden, &logs, &diagnostics, &session_replay, &replay] {
             std::fs::create_dir(directory).unwrap();
             set_mode(directory, 0o775);
         }
         let files = [
+            logs.join("audit-2026-09-24.jsonl"),
             logs.join("mw-events.jsonl"),
             logs.join("failovers-2026-09-24.jsonl"),
+            logs.join("audit_chain.jsonl"),
             logs.join("audit_chain_evidence.jsonl"),
             logs.join(".audit-chain-signing-key"),
+            diagnostics.join("errors.jsonl"),
+            diagnostics.join("traces.jsonl"),
+            session_replay.join("session-replay-001.jsonl"),
+            replay.join("replay-001.jsonl"),
+            replay.join("replay-00000000-0000-0000-0000-000000000001.checkpoint.json"),
         ];
         let payload = b"opaque existing log bytes\n";
         for file in &files {
@@ -536,7 +750,18 @@ mod tests {
             .iter()
             .map(|entry| entry["path"].as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>();
-        for path in [&modelwarden, &logs].into_iter().chain(files.iter()) {
+        for path in [
+            &modelwarden,
+            &logs,
+            &diagnostics,
+            &session_replay,
+            &replay,
+            &files[0],
+            &files[6],
+            &files[8],
+            &files[9],
+            &files[10],
+        ] {
             assert!(planned_paths.contains(&path.to_string_lossy().into_owned()));
         }
         assert_eq!(
@@ -551,7 +776,7 @@ mod tests {
         assert_eq!(applied["refused"], false);
         assert_eq!(applied["applied"], true);
         assert_eq!(applied["listener_acquired"], true);
-        for directory in [&modelwarden, &logs] {
+        for directory in [&modelwarden, &logs, &diagnostics, &session_replay, &replay] {
             assert_eq!(std::fs::metadata(directory).unwrap().mode() & 0o777, 0o700);
         }
         for file in &files {
@@ -617,7 +842,7 @@ mod tests {
         std::fs::create_dir(&logs).unwrap();
         set_mode(&modelwarden, 0o775);
         set_mode(&logs, 0o775);
-        let recognized = logs.join("audit_chain_evidence.jsonl");
+        let recognized = logs.join("audit-2026-09-24.jsonl");
         let unexpected = logs.join("operator-notes.txt");
         std::fs::write(&recognized, b"keep me\n").unwrap();
         std::fs::write(&unexpected, b"also keep me\n").unwrap();
@@ -666,7 +891,7 @@ mod tests {
             std::fs::create_dir(&logs).unwrap();
             set_mode(&modelwarden, 0o775);
             set_mode(&logs, 0o775);
-            let recognized = logs.join("audit_chain_evidence.jsonl");
+            let recognized = logs.join("audit-2026-09-24.jsonl");
             let payload = b"unsafe leaf payload must remain unchanged\n";
             let outside = temp.path().join("outside-log");
             match unsafe_leaf {
@@ -720,12 +945,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_usage_journal_file_is_repaired_not_refused() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        set_mode(&logs, 0o775);
+        let audit = logs.join("audit-2026-11-01.jsonl");
+        let usage = logs.join("usage-2026-11-01.jsonl");
+        for file in [&audit, &usage] {
+            std::fs::write(file, b"opaque existing log bytes\n").unwrap();
+            set_mode(file, 0o664);
+        }
+        let config = migration_config(&logs);
+
+        let plan: serde_json::Value =
+            serde_json::from_str(&migrate(&config, StorageMigrationAction::Plan)).unwrap();
+        assert_eq!(plan["refused"], false, "{plan}");
+        assert!(plan["unexpected_entries"].as_array().unwrap().is_empty());
+        let entries = plan["entries"].as_array().unwrap();
+        let find = |path: &Path| {
+            entries
+                .iter()
+                .find(|entry| entry["path"].as_str() == Some(&path.to_string_lossy()))
+                .unwrap_or_else(|| panic!("no planned entry for {}", path.display()))
+        };
+        let audit_entry = find(&audit);
+        let usage_entry = find(&usage);
+        assert_eq!(audit_entry["target_mode"], "0600", "{plan}");
+        assert_eq!(usage_entry["target_mode"], "0600", "{plan}");
+        assert_eq!(audit_entry["target_mode"], usage_entry["target_mode"]);
+
+        let applied: serde_json::Value =
+            serde_json::from_str(&migrate(&config, StorageMigrationAction::Apply)).unwrap();
+        assert_eq!(applied["refused"], false, "{applied}");
+        assert_eq!(applied["applied"], true, "{applied}");
+        for file in [&audit, &usage] {
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::read(file).unwrap(), b"opaque existing log bytes\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_non_journal_usage_name_is_still_unexpected() {
         let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let logs = temp.path().join("logs");
         std::fs::create_dir(&logs).unwrap();
         set_mode(&logs, 0o775);
-        let audit = logs.join("audit_chain_evidence.jsonl");
+        let audit = logs.join("audit-2026-11-01.jsonl");
         let unexpected = logs.join("usage-notes.txt");
         std::fs::write(&audit, b"keep me\n").unwrap();
         std::fs::write(&unexpected, b"also keep me\n").unwrap();
@@ -747,5 +1014,130 @@ mod tests {
                 .iter()
                 .any(|entry| { entry["path"].as_str() == Some(&unexpected.to_string_lossy()) })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_index_sqlite_files_are_recognized_and_repaired() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        set_mode(&logs, 0o775);
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let files = [
+            logs.join("audit-2026-11-01.jsonl"),
+            logs.join("audit-index.sqlite3"),
+            logs.join("audit-index.sqlite3-wal"),
+            logs.join("audit-index.sqlite3-shm"),
+            logs.join("audit-index.sqlite3-journal"),
+            logs.join(format!(".audit-index-{uuid}.sqlite3")),
+            logs.join(format!(".audit-index-{uuid}.sqlite3-wal")),
+            logs.join(format!(".audit-index-{uuid}.sqlite3-shm")),
+        ];
+        for file in &files {
+            std::fs::write(file, b"sqlite bytes\n").unwrap();
+            set_mode(file, 0o664);
+        }
+        let config = migration_config(&logs);
+
+        let plan: serde_json::Value =
+            serde_json::from_str(&migrate(&config, StorageMigrationAction::Plan)).unwrap();
+        assert_eq!(plan["refused"], false, "{plan}");
+        assert!(plan["unexpected_entries"].as_array().unwrap().is_empty());
+
+        let applied: serde_json::Value =
+            serde_json::from_str(&migrate(&config, StorageMigrationAction::Apply)).unwrap();
+        assert_eq!(applied["refused"], false, "{applied}");
+        assert_eq!(applied["applied"], true, "{applied}");
+        for file in &files {
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_unexpected_leaves_ds_store_untouched_while_repairing_recognized_entries() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        set_mode(&logs, 0o775);
+        let audit = logs.join("audit-2026-11-01.jsonl");
+        let ds_store = logs.join(".DS_Store");
+        std::fs::write(&audit, b"keep me\n").unwrap();
+        std::fs::write(&ds_store, b"finder\n").unwrap();
+        set_mode(&audit, 0o664);
+        set_mode(&ds_store, 0o644);
+        let config = migration_config(&logs);
+
+        let opts = StorageMigrationOptions {
+            skip_unexpected: true,
+            ..Default::default()
+        };
+        let applied: serde_json::Value = serde_json::from_str(&migrate_with_options(
+            &config,
+            StorageMigrationAction::Apply,
+            &opts,
+        ))
+        .unwrap();
+        assert_eq!(applied["refused"], false, "{applied}");
+        assert_eq!(applied["applied"], true, "{applied}");
+        assert!(applied["unexpected_entries"].as_array().unwrap().is_empty());
+        assert_eq!(
+            applied["skipped_unexpected_entries"],
+            serde_json::json!([ds_store.to_string_lossy().into_owned()])
+        );
+        assert_eq!(std::fs::metadata(&audit).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&ds_store).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::read(&ds_store).unwrap(), b"finder\n");
+
+        // Non-benign unexpected files must still refuse even with --skip-unexpected.
+        let non_benign = logs.join("unexpected-custom.bin");
+        std::fs::write(&non_benign, b"keep\n").unwrap();
+        let refused_non_benign: serde_json::Value = serde_json::from_str(&migrate_with_options(
+            &config,
+            StorageMigrationAction::Plan,
+            &opts,
+        ))
+        .unwrap();
+        assert_eq!(refused_non_benign["refused"], true, "{refused_non_benign}");
+        assert_eq!(
+            refused_non_benign["unexpected_entries"],
+            serde_json::json!([non_benign.to_string_lossy().into_owned()])
+        );
+    }
+
+    #[test]
+    fn host_port_override_and_active_instance_refusal_take_effect_before_apply() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        mw_core::sensitive_file::create_private_directory(&logs).unwrap();
+        let mut config = migration_config(&logs);
+        config.proxy.port = 0;
+
+        let overridden = StorageMigrationOptions {
+            host_override: Some("127.0.0.1".into()),
+            port_override: Some(unused_loopback_port()),
+            ..Default::default()
+        };
+        let plan: serde_json::Value = serde_json::from_str(&migrate_with_options(
+            &config,
+            StorageMigrationAction::Plan,
+            &overridden,
+        ))
+        .unwrap();
+        assert_eq!(plan["refused"], false, "{plan}");
+
+        let blocked = StorageMigrationOptions {
+            active_instance_error: Some("instance still running".into()),
+            ..overridden
+        };
+        let refused: serde_json::Value = serde_json::from_str(&migrate_with_options(
+            &config,
+            StorageMigrationAction::Apply,
+            &blocked,
+        ))
+        .unwrap();
+        assert_eq!(refused["refused"], true, "{refused}");
+        assert_eq!(refused["applied"], false, "{refused}");
     }
 }

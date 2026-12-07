@@ -16,6 +16,58 @@ use std::{sync::Mutex, time::Duration};
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+pub(crate) fn prepare_native_request(
+    protocol: WireProtocol,
+    entry: &ProviderEntry,
+    body: Value,
+) -> Result<(Value, Value), BridgeError> {
+    validate_original_controls(protocol, &body)
+        .map_err(|error| BridgeError::InvalidRequest(error.to_string()))?;
+    let client_supplied = crate::protocol_bridge::snapshot_client_parameters(&body);
+    let mut body = body;
+    crate::protocol_bridge::apply_pre_gemini_reasoning_override(entry, client_supplied, &mut body);
+    // C7 and Gemini defect 4 (review #4934): read the client's level from any
+    // wire before the conversion, resolve it, and emit it as
+    // `generationConfig.thinkingConfig` after the native body exists. The
+    // client's own reasoning fields have no Gemini form, so they are stripped
+    // either way: a request without a usable level is answered, never refused.
+    let native_thinking = crate::thinking_wire::gemini_native_thinking(entry, &body);
+    let stripped = strip_reasoning_controls(&mut body);
+    if native_thinking.is_none() && !stripped.is_empty() {
+        tracing::debug!(
+            provider = %entry.name,
+            dropped = ?stripped,
+            "dropped reasoning controls the native Gemini adapter has no level for"
+        );
+    }
+    let mut chat = crate::protocol_bridge::convert_request_for_native_codec(protocol, body)?;
+    // Gemini defect 1 (Worker/Gemini-Live, 2026-11-01): a dialect-neutral
+    // request still carries the OpenAI SDK's defaults (`store:false`,
+    // `stream_options.include_usage`, `max_completion_tokens`, a
+    // `tools[].function.strict` flag). Only the inert shapes go; the
+    // allow-list in `from_chat_request` stays the loud backstop for the rest.
+    let dropped = strip_non_openai_controls(&mut chat);
+    if !dropped.is_empty() {
+        tracing::debug!(
+            provider = %entry.name,
+            dropped = ?dropped,
+            "dropped Chat controls the native Gemini adapter cannot express"
+        );
+    }
+    crate::protocol_bridge::apply_native_chat_parameter_overrides(
+        &mut chat,
+        entry,
+        client_supplied,
+        crate::protocol_bridge::NativeChatTarget::Gemini,
+    );
+    let mut native =
+        super::from_chat_request(&chat).map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+    if let Some(plan) = &native_thinking {
+        crate::thinking_wire::emit_gemini_native(plan, &mut native);
+    }
+    Ok((chat, native))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward(
     client: &reqwest::Client,
@@ -54,46 +106,12 @@ pub(crate) async fn forward(
             protocol,
             bridged: false,
             // A native binding's own request is never fitted by the bridge.
+            context_fit: None,
             thinking_strip_retry: None,
             transport_flip: None,
         });
     }
-    validate_original_controls(protocol, &body)
-        .map_err(|error| BridgeError::InvalidRequest(error.to_string()))?;
-    // C7 and Gemini defect 4: read the client's level from any wire before the
-    // conversion, resolve it, and emit it as `generationConfig.thinkingConfig`
-    // after the native body exists. The client's own reasoning fields have no
-    // Gemini form, so they are stripped either way: a request without a usable
-    // level is answered, never refused.
-    let native_thinking = crate::thinking_wire::gemini_native_thinking(entry, &body);
-    let mut body = body;
-    let stripped = strip_reasoning_controls(&mut body);
-    if native_thinking.is_none() && !stripped.is_empty() {
-        tracing::debug!(
-            provider = %entry.name,
-            dropped = ?stripped,
-            "dropped reasoning controls the native Gemini adapter has no level for"
-        );
-    }
-    let mut chat =
-        crate::protocol_bridge::convert_request(protocol, WireProtocol::ChatCompletions, body)?;
-    // A dialect-neutral request still carries the OpenAI SDK's defaults
-    // (`store:false`, `stream_options.include_usage`, `max_completion_tokens`,
-    // a `tools[].function.strict` flag). Only the inert shapes go; the
-    // allow-list in `from_chat_request` stays the loud backstop for the rest.
-    let dropped = strip_non_openai_controls(&mut chat);
-    if !dropped.is_empty() {
-        tracing::debug!(
-            provider = %entry.name,
-            dropped = ?dropped,
-            "dropped Chat controls the native Gemini adapter cannot express"
-        );
-    }
-    let mut native =
-        super::from_chat_request(&chat).map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
-    if let Some(plan) = &native_thinking {
-        crate::thinking_wire::emit_gemini_native(plan, &mut native);
-    }
+    let (chat, native) = prepare_native_request(protocol, entry, body)?;
     let mut target = entry.clone();
     target.endpoint = super::request_url(entry, chat["stream"] == true)
         .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
@@ -129,6 +147,7 @@ pub(crate) async fn forward(
         protocol: WireProtocol::ChatCompletions,
         bridged: protocol != WireProtocol::ChatCompletions,
         // A native binding's own request is never fitted by the bridge.
+        context_fit: None,
         thinking_strip_retry: None,
         transport_flip: None,
     })
@@ -174,11 +193,11 @@ fn strip_reasoning_controls(body: &mut Value) -> Vec<String> {
     removed
 }
 
-/// Drop the Chat fields no non-OpenAI dialect can express before
-/// [`super::from_chat_request`] sees them, so an OpenAI SDK client's defaults
-/// (`store: false`, `stream_options: {include_usage: true}`,
-/// `tools[].function.strict: false`) no longer buy a 400 from a native Gemini
-/// binding.
+/// Gemini defect 1 (Worker/Gemini-Live, 2026-11-01): drop the Chat fields no
+/// non-OpenAI dialect can express before [`super::from_chat_request`] sees
+/// them, so an OpenAI SDK client's defaults (`store: false`,
+/// `stream_options: {include_usage: true}`, `tools[].function.strict: false`)
+/// no longer buy a 400 from a native Gemini binding.
 ///
 /// The names and their value conditions are the shared
 /// [`crate::protocol_bridge::NON_OPENAI_CHAT_FIELDS`] table, not a copy, so the
@@ -231,7 +250,7 @@ fn validate_original_controls(protocol: WireProtocol, body: &Value) -> Result<()
         WireProtocol::Messages => {
             // Claude Code sends `adaptive` (or `enabled` with a budget) on
             // every turn; those are stripped before the conversion and never
-            // refused. Only an unknown shape is.
+            // refused (review #4934). Only an unknown shape is.
             if body.get("thinking").is_some_and(|thinking| {
                 !thinking
                     .get("type")
@@ -256,6 +275,7 @@ async fn normalize(
         mut headers,
         body,
         prefix_bytes,
+        ..
     } = response;
     for name in [
         header::CONTENT_LENGTH,
@@ -281,6 +301,7 @@ async fn normalize(
                 buffer: Vec::new(),
                 chunk: Bytes::from(prefix_bytes.unwrap_or_default()),
                 cursor: 0,
+                upstream_ended: false,
                 eof: false,
             };
             let first =
@@ -312,6 +333,8 @@ async fn normalize(
         headers,
         body,
         prefix_bytes: prefix,
+        opening_error: None,
+        precollected_bridged_sse: None,
     })
 }
 
@@ -321,6 +344,9 @@ struct NativeStream {
     buffer: Vec<u8>,
     chunk: Bytes,
     cursor: usize,
+    /// The upstream body has ended: never read again, and the buffer is
+    /// closed input from the moment the last chunk is in it.
+    upstream_ended: bool,
     eof: bool,
 }
 
@@ -330,8 +356,10 @@ impl NativeStream {
             return Ok(None);
         }
         loop {
-            if let Some(frame) = crate::stream_sse::drain_next_complete_sse_event(&mut self.buffer)
-            {
+            // At the stream's end a last event whose blank line ends in a lone
+            // CR is complete (review #27036).
+            let ended = self.upstream_ended && self.cursor >= self.chunk.len();
+            if let Some(frame) = crate::stream_sse::drain_next_sse_event(&mut self.buffer, ended) {
                 let Some(event) = crate::stream_sse::parse_sse(&frame) else {
                     if std::str::from_utf8(&frame).is_err() {
                         return Err(CodecError::InvalidResponse);
@@ -356,6 +384,14 @@ impl NativeStream {
                 self.cursor += length;
                 continue;
             }
+            if self.upstream_ended {
+                self.eof = true;
+                if self.buffer.iter().any(|b| !b.is_ascii_whitespace()) || !self.normalizer.terminal
+                {
+                    return Err(CodecError::MissingTerminal);
+                }
+                return Ok(Some(Bytes::from_static(b"data: [DONE]\n\n")));
+            }
             match self
                 .upstream
                 .chunk()
@@ -366,15 +402,85 @@ impl NativeStream {
                     self.chunk = bytes;
                     self.cursor = 0;
                 }
-                None => {
-                    self.eof = true;
-                    if self.buffer.iter().any(|b| !b.is_ascii_whitespace())
-                        || !self.normalizer.terminal
-                    {
-                        return Err(CodecError::MissingTerminal);
-                    }
-                    return Ok(Some(Bytes::from_static(b"data: [DONE]\n\n")));
-                }
+                None => self.upstream_ended = true,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream_sse::line_end_sweep::{chunks, events, mixed, shown, sweep};
+    use serde_json::json;
+
+    /// What the native stream yields for an upstream body sent as `chunks`,
+    /// and the error it ended with, if any.
+    async fn read(chunks: Vec<Vec<u8>>) -> (Vec<u8>, Option<CodecError>) {
+        let body = reqwest::Body::wrap_stream(futures::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        ));
+        let mut stream = NativeStream {
+            upstream: reqwest::Response::from(axum::http::Response::new(body)),
+            normalizer: Normalizer::new("fixture"),
+            buffer: Vec::new(),
+            chunk: Bytes::new(),
+            cursor: 0,
+            upstream_ended: false,
+            eof: false,
+        };
+        let mut out = Vec::new();
+        loop {
+            match stream.next().await {
+                Ok(Some(frame)) => out.extend_from_slice(&frame),
+                Ok(None) => return (out, None),
+                Err(error) => return (out, Some(error)),
+            }
+        }
+    }
+
+    fn frames(values: &[serde_json::Value]) -> String {
+        values
+            .iter()
+            .map(|value| format!("data: {value}\n\n"))
+            .collect()
+    }
+
+    /// review #27036, native Gemini's row of the line-end sweep: whatever the
+    /// upstream's line ends and chunking, and when its last event ends in a lone
+    /// CR at the end of the body too, the client gets the LF stream's frames and
+    /// the stream never fails.
+    #[tokio::test]
+    async fn every_line_end_gives_the_client_the_lf_streams_frames() {
+        let text = frames(&[
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hello "}]}}]}),
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"world"}]},
+                "finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}),
+        ]);
+        let call = frames(&[
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Checking."}]}}]}),
+            json!({"candidates":[{"index":0,"content":{"role":"model","parts":[
+                {"functionCall":{"name":"bash","args":{"command":"echo safe"}},"thoughtSignature":"sig-A"}]},
+                "finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":6,"totalTokenCount":10}}),
+        ]);
+        let (seed, mut rng, cases) = sweep(30);
+        for lf in [text, call] {
+            let (baseline, error) = read(vec![lf.clone().into_bytes()]).await;
+            assert_eq!(error, None, "the LF stream completes");
+            let expected = events(&baseline);
+            for case in 0..cases {
+                let stream = mixed(lf.as_bytes(), &mut rng, case % 2 == 0);
+                let pieces = chunks(&stream, &mut rng);
+                let sizes: Vec<usize> = pieces.iter().map(Vec::len).collect();
+                let (output, error) = read(pieces).await;
+                assert_eq!(
+                    (events(&output), error),
+                    (expected.clone(), None),
+                    "seed={seed} case={case}: {} cut {sizes:?}",
+                    shown(&stream)
+                );
             }
         }
     }

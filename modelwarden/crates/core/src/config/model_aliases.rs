@@ -304,7 +304,7 @@ mod tests {
                 "dangling": "missing"
             },
             "judge": {},
-            "audit": {"log_dir": "/tmp/qa"}
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
         }))
         .unwrap();
         let errors = validate_model_aliases(&config);
@@ -375,7 +375,7 @@ mod tests {
                 "surveyor": [{"name": "anthropic-direct", "endpoint": "https://api.anthropic.com/v1", "api_key": "sk-test", "format": "anthropic", "priority": 1}]
             },
             "judge": {},
-            "audit": {"log_dir": "/tmp/qa"}
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
         }))
         .unwrap();
         assert!(config.model_aliases.is_empty());
@@ -393,7 +393,7 @@ mod tests {
                 "explore": "surveyor"
             },
             "judge": {},
-            "audit": {"log_dir": "/tmp/qa"}
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7}
         }"#;
         let err = serde_json::from_str::<ModelWardenConfig>(raw)
             .expect_err("duplicate alias key must fail full config parse");

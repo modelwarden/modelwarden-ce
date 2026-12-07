@@ -61,10 +61,11 @@ Every tool call — whether intercepted in-band from an LLM response stream, sub
                                           │
                                           ▼
                     ┌──────────────────────────────────────────┐
-                    │  Arbitration, Headless Enforcement &     │
+                    │  Arbitration, Local Approvals &          │
                     │  Redacted Hash-Chained Audit Logging     │
                     │ • Default constitution & fixed thresholds│
-                    │ • Headless `Ask` -> `Deny` fail-closed   │
+                    │ • Local CLI approvals (`mw-proxy approve`)│
+                    │ • Expiry/`off` `Ask` -> `Deny` fail-closed│
                     │ • Post-judge kill-switch veto            │
                     │ • Redacted Ed25519/SHA-256 audit chain   │
                     └──────────────────────────────────────────┘
@@ -89,7 +90,7 @@ Host plugins for tools whose model traffic stays direct (Claude Code, Codex, Ant
 - Session mode overrides (such as time-bounded audit/offline controls stored in an owner-only ledger) are validated in `hook_gateway/session_modes.rs` and `mw_core::session_modes`.
 
 ### MCP Stdio Gateway (`crates/proxy/src/mcp_gateway/`)
-Running `mw-proxy mcp [--config <PATH>] -- <command...>` launches a child MCP server over stdio, frames JSON-RPC messages (`mcp_gateway/framing.rs`), strips configured wrapper prefixes, evaluates every `tools/call` invocation through the same `SafetyPipeline`, and blocks denied calls before they reach the child server.
+Running `mw-proxy mcp [--config <PATH>] -- <command...>` launches a child MCP server over stdio, frames JSON-RPC messages (`mcp_gateway/framing.rs`), scans `tools/list` for poisoned tool descriptions, evaluates every `tools/call` invocation through the same `SafetyPipeline` (including live `Ask` holds wired to `approvals_registry`), and blocks denied calls before they reach the child server.
 
 ---
 
@@ -133,12 +134,12 @@ When heuristics flag a call and a BYO judge provider is configured:
 
 ---
 
-## 5. Headless Enforcement, Kill Switch, and Audit Logging
+## 5. Local Approvals, Fail-Closed Enforcement, Kill Switch, and Audit Logging
 
 - **Arbitration (`crates/core/src/arbitration.rs`, `crates/proxy/src/pipeline.rs`)**: Combines heuristic findings, judge verdicts, behavioral/loop detectors (`behavioral.rs`), circuit breaker state (`circuit_breaker.rs`), and manual allocations (`allocations/`) under fixed default thresholds.
-- **Fail-Closed Headless Mode**: Because Community Edition has no interactive Approvals web UI, every `Ask` verdict folds to **`Deny`**, and judge errors/timeouts fail closed (`on_error: deny`) by default.
-- **Pre- and Post-Judge Kill Switch (`crates/core/src/kill_switch.rs`, `crates/proxy/src/pipeline.rs`)**: The kill switch can be engaged via the sentinel file, JSON API (`POST /admin/json_api/killswitch`), or config reload. It is checked both before evaluation and immediately after judge completion so an activation while a judge call is in flight still vetoes the call.
-- **Redacted Hash-Chained Audit Logs (`crates/core/src/audit.rs`, `audit_chain.rs`, `redaction.rs`)**: Every decision passes through credential redaction (`redaction.rs`) and writes a tamper-evident hash-chained (and optionally Ed25519-signed) evidence record alongside bounded in-memory live events.
+- **Local Interactive Approvals & Fail-Closed Defaults**: Pending `Ask` decisions (including live `mw-proxy mcp` holds) enter the local `DecisionRegistry` and can be inspected or resolved via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds expire fail-closed to `Deny`, `approvals.mode = "off"` folds `Ask` directly to `Deny`, and judge errors/timeouts fail closed (`on_error: deny`) by default.
+- **Pre- and Post-Judge Kill Switch (`crates/core/src/kill_switch.rs`, `crates/proxy/src/pipeline.rs`)**: The kill switch can be engaged via the sentinel file, signal (`SIGUSR1`), or config reload. It is checked both before evaluation and immediately after judge completion so an activation while a judge call is in flight still vetoes the call.
+- **Redacted Evidence Chain & In-Memory Live Audit Events (`crates/core/src/audit.rs`, `audit_chain.rs`, `redaction.rs`)**: Every decision passes through credential redaction (`redaction.rs`) and records a bounded in-memory live audit event alongside a tamper-evident hash-chained (and optionally Ed25519-signed) baseline evidence record (`audit_chain_evidence.jsonl`). Persistent daily JSONL audit history (`audit.persist_enabled`) and Session Replay are Commercial Pro/Enterprise features.
 - **Hot Config Reload (`crates/proxy/src/config_watcher.rs`, `config_application.rs`, `free_config.rs`)**: Watches the protected JSON config file, validates schema + Community Edition constraints (loopback host, immutable `/thresholds`, single-binding routes, built-in alert delivery only) before atomically publishing the new snapshot.
 
 ---

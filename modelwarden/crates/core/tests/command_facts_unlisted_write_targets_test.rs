@@ -1,4 +1,4 @@
-//! judge-glob-redirect-state: write redirect targets that
+//! judge-glob-redirect-state (review #24645): write redirect targets that
 //! `literal_target_path` refuses are kept apart in
 //! `derived.unlisted_write_targets`, never in `redirect_targets`, so
 //! `file_effects` and its other readers see nothing new. Text only.
@@ -10,7 +10,7 @@ use mw_core::file_effects::file_effects;
 fn glob_and_quoted_write_targets_are_kept_apart_from_file_effects() {
     let facts = analyze(
         Dialect::PosixShell,
-        "printf x > /var/tmp/sample-g/out?.txt; echo y > 'q*.txt'; echo z >> \"/var/tmp/mw-[x]/a\"",
+        "printf x > /var/tmp/worker-g/out?.txt; echo y > 'q*.txt'; echo z >> \"/var/tmp/mw-[x]/a\"",
     );
     assert!(
         file_effects(&facts).is_empty(),
@@ -32,8 +32,8 @@ fn glob_and_quoted_write_targets_are_kept_apart_from_file_effects() {
         found,
         [
             (
-                "/var/tmp/sample-g/out?.txt",
-                Some("/var/tmp/sample-g/out?.txt")
+                "/var/tmp/worker-g/out?.txt",
+                Some("/var/tmp/worker-g/out?.txt")
             ),
             ("q*.txt", None),
             ("/var/tmp/mw-[x]/a", None),
@@ -41,7 +41,7 @@ fn glob_and_quoted_write_targets_are_kept_apart_from_file_effects() {
     );
 }
 
-/// a glob character keeps its own quoting in the
+/// review #24796 item 1: a glob character keeps its own quoting in the
 /// pattern. A quoted or escaped `*`, `?` or `[` is a one-character class; an
 /// unquoted one stays active; a word whose glob characters are all quoted is
 /// a name only.
@@ -64,8 +64,8 @@ fn a_mixed_quoted_glob_target_keeps_each_characters_quoting() {
             Some("/var/tmp/a[?]b*.txt"),
         ),
         ("printf x > /var/tmp/x/'a?'b", "/var/tmp/x/a?b", None),
-        // a quoted `$` is an ordinary character beside an
-        // a class holding a quoted member (a
+        // review #24815 item 2: a quoted `$` is an ordinary character beside an
+        // active glob. #24832 item 1: a class holding a quoted member (a
         // quoted `!` is a member, not a negation) becomes one `?`, so the rest
         // of the name stays; a `[` with no closing `]` is literal.
         (
@@ -125,7 +125,7 @@ fn write_targets_that_expand_or_only_read_stay_out() {
     }
 }
 
-/// a quoted `~` input still reads a file, under a folder
+/// review #24832 item 2: a quoted `~` input still reads a file, under a folder
 /// named `~`, so it stays a read fact and an input redirect, named from the
 /// working folder (`./~/…`) where no reader expands it to the home folder.
 #[test]

@@ -51,9 +51,9 @@ fn the_tail_alone_blocks_beside_an_unprovable_chmod() {
     assert_blocked(&format!("chmod 700 \"$(pwd)\"/x{TAIL}"));
 }
 
-/// Event c45ca1c5: the scope for showing files reads an `if`, a `while` and an
-/// `until`; the clearances keep today's scope, so a `chmod` beside one, before
-/// or after, still blocks as before.
+/// Event c45ca1c5 (review #15712, review #15711): the scope for showing files
+/// reads an `if`, a `while` and an `until`; the clearances keep today's
+/// scope, so a `chmod` beside one, before or after, still blocks as before.
 #[test]
 fn an_if_or_a_loop_beside_a_chmod_still_ends_the_clearance_scope() {
     assert_cleared(&format!("S=/var/tmp/mwdir; chmod 700 $S/run.sh{TAIL}"));
@@ -71,9 +71,9 @@ fn an_if_or_a_loop_beside_a_chmod_still_ends_the_clearance_scope() {
     }
 }
 
-/// Commit 7: a sourced file read for showing files never reaches the `chmod`
-/// rows. A `.` or `source` beside a `chmod`, before or after it, still ends the
-/// clearance scope, as before.
+/// Commit 7 (review #15976, point 2): a sourced file read for showing files
+/// never reaches the `chmod` rows. A `.` or `source` beside a `chmod`,
+/// before or after it, still ends the clearance scope, as before.
 #[test]
 fn a_sourced_file_beside_a_chmod_still_ends_the_clearance_scope() {
     for source in [". /var/tmp/mwdir/env.sh", "source /var/tmp/mwdir/env.sh"] {
@@ -182,7 +182,8 @@ fn a_real_setuid_mode_still_blocks() {
 
 #[test]
 fn chmod_words_in_a_data_only_body_are_not_executions() {
-    // A commit message that names chmod modes, beside one real, plain chmod.
+    // A commit message that names chmod modes, beside one real, plain
+    // chmod (reviewer's own blocked commit, 0b178b0e).
     assert_cleared(&format!(
         "git commit -q -F - <<'EOF'\nfix: chmod 4755 and u+s stay blocked; chmod 700 does not\nEOF\nchmod 700 /var/tmp/mwdir/gate.sh{TAIL}"
     ));

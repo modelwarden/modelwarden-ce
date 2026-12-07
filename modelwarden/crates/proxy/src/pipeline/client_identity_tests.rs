@@ -62,9 +62,7 @@ fn call(call_id: &str, command: &str) -> ToolCall {
 }
 
 fn pipeline(config: &ModelWardenConfig, audit: &Arc<InMemoryAuditStore>) -> SafetyPipeline {
-    SafetyPipeline::with_config(8, config)
-        .with_audit_store(audit.clone())
-        .with_judge_concurrency(crate::judge_concurrency::JudgeConcurrencyLimiter::new())
+    SafetyPipeline::with_config(8, config).with_audit_store(audit.clone())
 }
 
 async fn row(audit: &InMemoryAuditStore, call_id: &str) -> AuditEvent {
@@ -107,16 +105,12 @@ async fn client_identity_is_stamped_on_the_evaluation_audit_row() {
     let row = row(&audit, "call_alpha").await;
     assert_eq!(stamped(&row), Some(identity("alpha").as_ref()));
 
-    // Community Edition writes digest-only evidence on disk (never plaintext bodies).
-    let evidence = std::fs::read_to_string(
-        audit_dir
-            .path()
-            .join(mw_core::audit_chain::AuditChainName::Evidence.file_name()),
-    )
-    .unwrap();
-    let local: Value = serde_json::from_str(evidence.lines().next().unwrap()).unwrap();
-    assert!(local["event_hash"].is_string());
-    assert!(!evidence.contains("/var/tmp/mw-u04/alpha"));
+    // The local daily audit file carries it too.
+    let date = chrono::Local::now().date_naive();
+    let daily =
+        std::fs::read_to_string(audit_dir.path().join(format!("audit-{date}.jsonl"))).unwrap();
+    let local: Value = serde_json::from_str(daily.lines().next().unwrap()).unwrap();
+    assert_eq!(local["client_identity"]["cwd"], "/var/tmp/mw-u04/alpha");
 
     // A pipeline told nothing records nothing.
     let audit = Arc::new(InMemoryAuditStore::new(32));
@@ -142,7 +136,7 @@ async fn credential_scope_restores_identity_on_the_global_pipeline() {
     let audit = Arc::new(InMemoryAuditStore::new(32));
     let mut shared = pipeline(&config, &audit);
     {
-        let mut scope = shared.scope_credentials(None, None);
+        let mut scope = shared.scope_credentials(None, None, None);
         scope.set_client_identity(Some(identity("alpha")));
         scope
             .evaluate(
@@ -158,7 +152,7 @@ async fn credential_scope_restores_identity_on_the_global_pipeline() {
         "scope A's identity leaked"
     );
     {
-        let mut scope = shared.scope_credentials(None, None);
+        let mut scope = shared.scope_credentials(None, None, None);
         scope
             .evaluate(
                 TRACE_ID,
@@ -177,7 +171,7 @@ async fn credential_scope_restores_identity_on_the_global_pipeline() {
     // A pipeline-level identity is hidden inside a scope and restored after.
     shared.set_client_identity(Some(identity("outer")));
     {
-        let scope = shared.scope_credentials(None, None);
+        let scope = shared.scope_credentials(None, None, None);
         assert!(scope.client_identity.is_none());
     }
     assert_eq!(shared.client_identity, Some(identity("outer")));
@@ -195,7 +189,11 @@ async fn request_pipeline_starts_without_identity() {
             ..TemplateParts::default()
         },
     );
-    let mut first = template.request_pipeline(None, CapacityPolicy::fail_fast());
+    let mut first = template.request_pipeline(
+        None,
+        CapacityPolicy::fail_fast(),
+        crate::pipeline::EndpointCeiling::Unknown,
+    );
     first.set_client_identity(Some(identity("alpha")));
     first
         .evaluate(
@@ -205,7 +203,11 @@ async fn request_pipeline_starts_without_identity() {
             &config,
         )
         .await;
-    let mut second = template.request_pipeline(None, CapacityPolicy::fail_fast());
+    let mut second = template.request_pipeline(
+        None,
+        CapacityPolicy::fail_fast(),
+        crate::pipeline::EndpointCeiling::Unknown,
+    );
     assert!(second.client_identity.is_none());
     second
         .evaluate(

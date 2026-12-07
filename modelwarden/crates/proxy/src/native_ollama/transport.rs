@@ -39,6 +39,24 @@ pub(crate) fn response_format(entry: &ProviderEntry) -> ProviderFormat {
     }
 }
 
+pub(crate) fn prepare_native_request(
+    client_protocol: WireProtocol,
+    entry: &ProviderEntry,
+    body: Value,
+) -> Result<(Value, Value), BridgeError> {
+    let client_supplied = crate::protocol_bridge::snapshot_client_parameters(&body);
+    let mut chat = crate::protocol_bridge::convert_request_for_native_codec(client_protocol, body)?;
+    crate::protocol_bridge::apply_native_chat_parameter_overrides(
+        &mut chat,
+        entry,
+        client_supplied,
+        crate::protocol_bridge::NativeChatTarget::Ollama,
+    );
+    let native = super::from_chat_request(&chat)
+        .map_err(|error| BridgeError::InvalidRequest(error.to_string()))?;
+    Ok((chat, native))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward(
     client: &reqwest::Client,
@@ -73,17 +91,12 @@ pub(crate) async fn forward(
             protocol: client_protocol,
             bridged: false,
             // A native binding's own request is never fitted by the bridge.
+            context_fit: None,
             thinking_strip_retry: None,
             transport_flip: None,
         });
     }
-    let chat = crate::protocol_bridge::convert_request(
-        client_protocol,
-        WireProtocol::ChatCompletions,
-        body,
-    )?;
-    let native = super::from_chat_request(&chat)
-        .map_err(|error| BridgeError::InvalidRequest(error.to_string()))?;
+    let (chat, native) = prepare_native_request(client_protocol, entry, body)?;
     let encoded = serde_json::to_vec(&native)
         .map_err(|_| BridgeError::InvalidRequest(CodecError::InvalidRequest.to_string()))?;
     let first_frame_wait_secs =
@@ -112,6 +125,7 @@ pub(crate) async fn forward(
         protocol: WireProtocol::ChatCompletions,
         bridged: client_protocol != WireProtocol::ChatCompletions,
         // A native binding's own request is never fitted by the bridge.
+        context_fit: None,
         thinking_strip_retry: None,
         transport_flip: None,
     })
@@ -195,6 +209,8 @@ async fn normalize(
         headers,
         body,
         prefix_bytes,
+        opening_error: None,
+        precollected_bridged_sse: None,
     })
 }
 
@@ -306,14 +322,35 @@ impl Normalizer {
         }
     }
 
-    fn usage(frame: &Value) -> Value {
-        let input = frame["prompt_eval_count"].as_u64().unwrap_or(0);
-        let output = frame["eval_count"].as_u64().unwrap_or(0);
-        let mut usage = json!({"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output)});
-        if let Some(cached) = frame["prompt_eval_cached_count"].as_u64() {
-            usage["prompt_tokens_details"] = json!({"cached_tokens":cached});
+    fn usage(frame: &Value) -> Option<Value> {
+        let input = frame.get("prompt_eval_count").and_then(Value::as_u64);
+        let output = frame.get("eval_count").and_then(Value::as_u64);
+        let cached = frame
+            .get("prompt_eval_cached_count")
+            .and_then(Value::as_u64);
+        if input.is_none() && output.is_none() && cached.is_none() {
+            return None;
         }
-        usage
+        let mut usage = serde_json::Map::new();
+        if let Some(prompt_tokens) = input {
+            usage.insert("prompt_tokens".into(), json!(prompt_tokens));
+        }
+        if let Some(completion_tokens) = output {
+            usage.insert("completion_tokens".into(), json!(completion_tokens));
+        }
+        if let (Some(prompt_tokens), Some(completion_tokens)) = (input, output) {
+            usage.insert(
+                "total_tokens".into(),
+                json!(prompt_tokens.saturating_add(completion_tokens)),
+            );
+        }
+        if let Some(cached) = cached {
+            usage.insert(
+                "prompt_tokens_details".into(),
+                json!({"cached_tokens": cached}),
+            );
+        }
+        Some(Value::Object(usage))
     }
 
     fn buffered(mut self, frame: Value) -> Result<Value, CodecError> {
@@ -322,7 +359,10 @@ impl Normalizer {
         }
         let message = self.message(&frame)?;
         let mut value = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,
-            "choices":[{"index":0,"message":message,"finish_reason":self.finish_reason(&frame)}],"usage":Self::usage(&frame)});
+            "choices":[{"index":0,"message":message,"finish_reason":self.finish_reason(&frame)}]});
+        if let Some(usage) = Self::usage(&frame) {
+            value["usage"] = usage;
+        }
         Self::logprobs(&frame, &mut value);
         Ok(value)
     }
@@ -333,7 +373,9 @@ impl Normalizer {
             "choices":[{"index":0,"delta":message,"finish_reason":null}]});
         if frame["done"] == true {
             value["choices"][0]["finish_reason"] = json!(self.finish_reason(&frame));
-            value["usage"] = Self::usage(&frame);
+            if let Some(usage) = Self::usage(&frame) {
+                value["usage"] = usage;
+            }
         }
         Self::logprobs(&frame, &mut value);
         let mut wire = String::new();

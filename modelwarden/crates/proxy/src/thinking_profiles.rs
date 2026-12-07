@@ -9,7 +9,7 @@
 //! 4. The models.dev catalog, when `proxy.models_dev_levels` allows it and
 //!    `proxy.catalog_over_guess` is on (S5/S6: a real catalog beats a guess)
 //! 5. Built-in known-model table (this file)
-//! 6. Stale learned profiles
+//! 6. Stale learned profiles (I042.2)
 //! 7. The models.dev catalog again, as the lowest source, when
 //!    `proxy.catalog_over_guess` is off
 //!
@@ -92,7 +92,8 @@ pub fn known_thinking_profile(model: &str, chatgpt_subscription: bool) -> Option
             ("max", "max"),
         ]));
     }
-    match model.trim().to_ascii_lowercase().as_str() {
+    let normalized = model.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         // These models expose max but not xhigh. The ordered resolver maps an
         // xhigh request up to the distinct max slot.
         "glm-5.2" | "deepseek-v4-pro" => Some(profile_with_levels(&[
@@ -216,7 +217,7 @@ pub struct ResolvedThinking {
 /// it came from the private catalog, live discovery or remembered facts.
 ///
 /// `catalog` is the models.dev catalog, consulted BETWEEN the
-/// provider-sourced levels and the guess tier: with `catalog_over_guess`
+/// provider-sourced levels and the guess tier (S6): with `catalog_over_guess`
 /// a real catalog beats the curated seed table and the inferred levels; with
 /// the switch off it stays the lowest source, as it was before 2026-10-20.
 fn resolve_profile_with_source(
@@ -241,7 +242,7 @@ fn resolve_profile_with_source(
     }
     // Learned profiles (persisted from provider error enumerations) outrank
     // discovery + seed table while fresh: they come from THIS provider
-    // rejecting THIS exact model id at runtime. A stale one yields to
+    // rejecting THIS exact model id at runtime. A stale one (I042.2) yields to
     // discovery and the seed, so a vendor that changed its levels is tried
     // again, and still beats nothing.
     let learned = learned_profile(model, learned_max_age_days);
@@ -257,7 +258,7 @@ fn resolve_profile_with_source(
             source,
         });
     }
-    // The models.dev catalog, above the guess tier.
+    // The models.dev catalog, above the guess tier (S6).
     let catalog_profile = models_dev_catalog();
     if catalog_over_guess && let Some(profile) = catalog_profile.clone() {
         return Some(ResolvedThinking {
@@ -392,7 +393,7 @@ fn catalog_applies(
         && matches!(provider.format, mw_core::types::ProviderFormat::Anthropic)
 }
 
-/// Build the catalog profile for one model. Only the catalog's
+/// Build the catalog profile for one model (I042.4). Only the catalog's
 /// canonical level names count, never its raw vendor strings, and each maps to
 /// a fixed wire token. `off` is left out: its wire form differs by provider, so
 /// the catalog never turns reasoning off (an `off` request rounds onto the
@@ -460,10 +461,10 @@ pub fn catalog_levels_for_binding(
 
 /// The catalog's output limit for one binding (C7 budget sizing input).
 ///
-/// Availability, not safety: this limit only ever lowers a request's output
-/// budget (the clamp), as the last source after discovery and persisted facts;
-/// a wrong catalog value can make a request fail or end early, never let one
-/// past a check.
+/// Availability, not safety (review #4873): this limit only ever lowers a
+/// request's output budget (the clamp), as the last source after discovery and
+/// persisted facts; a wrong catalog value can make a request fail or end
+/// early, never let one past a check.
 pub fn catalog_output_for_binding(
     config: &mw_core::config::ModelWardenConfig,
     provider: &mw_core::config::ProviderConfig,
@@ -523,25 +524,125 @@ fn catalog_mapping_is_bad(mapping: &mw_core::thinking::CatalogMapping, model: &s
         ))
 }
 
+/// Bounded structured view of a JSON error response so the matcher and
+/// supported-value parser read decoded error text (unescaping `\"effort\"`,
+/// respecting `error.param`) and ignore unrelated echoed request payloads.
+struct ParsedErrorSurface {
+    param: Option<String>,
+    /// Error message, code, type, and validation detail text used for matcher
+    /// cues and fallback token checks.
+    text: String,
+    /// Primary decoded message text used for supported-value enumeration.
+    message_text: String,
+}
+
+fn parse_error_surface(window: &[u8]) -> Option<ParsedErrorSurface> {
+    use serde_json::Value;
+
+    let value: Value = serde_json::from_slice(window).ok()?;
+    let error_obj = value
+        .get("error")
+        .filter(|error| error.is_object())
+        .unwrap_or(&value);
+    let mut param = error_obj
+        .get("param")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|param| !param.is_empty())
+        .map(str::to_owned);
+
+    let mut message_parts = Vec::new();
+    let mut text_parts = Vec::new();
+    if let Some(message) = error_obj.get("message").and_then(Value::as_str) {
+        message_parts.push(message.to_owned());
+        text_parts.push(message.to_owned());
+    } else if let Some(error_str) = value.get("error").and_then(Value::as_str) {
+        message_parts.push(error_str.to_owned());
+        text_parts.push(error_str.to_owned());
+    }
+    for key in ["code", "type"] {
+        if let Some(field) = error_obj.get(key).and_then(Value::as_str) {
+            text_parts.push(field.to_owned());
+        }
+    }
+    if let Some(details) = value.get("detail").and_then(Value::as_array) {
+        let mut detail_locs = Vec::new();
+        for detail in details {
+            if let Some(msg) = detail.get("msg").and_then(Value::as_str) {
+                message_parts.push(msg.to_owned());
+                text_parts.push(msg.to_owned());
+            }
+            if let Some(kind) = detail.get("type").and_then(Value::as_str) {
+                text_parts.push(kind.to_owned());
+            }
+            if let Some(loc) = detail.get("loc").and_then(Value::as_array) {
+                let segments: Vec<&str> = loc
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .skip_while(|segment| *segment == "body")
+                    .collect();
+                if !segments.is_empty() {
+                    detail_locs.push(segments.join("."));
+                }
+            }
+        }
+        if param.is_none() && detail_locs.len() == 1 {
+            param = detail_locs.pop();
+        }
+    }
+
+    if param.is_none() && text_parts.is_empty() {
+        return None;
+    }
+    Some(ParsedErrorSurface {
+        param,
+        text: text_parts.join(" "),
+        message_text: message_parts.join(" "),
+    })
+}
+
+fn is_effort_param(param: &str) -> bool {
+    matches!(
+        param.trim().to_ascii_lowercase().as_str(),
+        "reasoning_effort" | "reasoning.effort" | "reasoningeffort" | "effort"
+    )
+}
+
+fn contains_effort_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    EFFORT_FIELD_TOKENS.iter().any(|token| {
+        bytes
+            .windows(token.len())
+            .any(|candidate| candidate.eq_ignore_ascii_case(token))
+    })
+}
+
 /// Parse a provider error body for an enumerated supported-values list and
 /// resolve it to a canonical [`ThinkingProfile`] (wire = token as given).
 ///
 /// Matches cue phrases (`must be`, `please use`, `supported values`,
-/// `valid values`) followed by a comma/`or`-separated list of level tokens.
-/// Returns `None` when no enumeration is present or fewer than two tokens
-/// parse as canonical levels.
+/// `valid values`, `allowed values`, `accepted values`) followed by a
+/// comma/`or`-separated list of level tokens. Returns `None` when no
+/// enumeration is present or fewer than two tokens parse as canonical levels.
 pub fn parse_supported_levels(body: &[u8]) -> Option<ThinkingProfile> {
     use regex::Regex;
     use std::sync::OnceLock;
 
     static CUE: OnceLock<Regex> = OnceLock::new();
     let cue = CUE.get_or_init(|| {
-        Regex::new(r"(?i)(?:must be|please use|supported values(?:\s+are)?|valid values(?:\s+are)?)[:\s]+([^\.]{2,200})")
-            .expect("static regex")
+        Regex::new(
+            r#"(?i)(?:must be|please use|(?:supported|valid|allowed|accepted)\s+values(?:\s+for\s+['"`]?[a-zA-Z0-9_.-]+['"`]?)?(?:\s+are)?)[:\s]+([^\.\n]{2,200})"#,
+        )
+        .expect("static regex")
     });
-    let text = String::from_utf8_lossy(&body[..body.len().min(64 * 1024)]);
-    let captured = cue.captures(&text)?.get(1)?;
-    let list = captured.as_str();
+    let window = &body[..body.len().min(64 * 1024)];
+    let surface = parse_error_surface(window);
+    let text: std::borrow::Cow<'_, str> = match surface.as_ref() {
+        Some(surface) if !surface.message_text.is_empty() => {
+            std::borrow::Cow::Borrowed(&surface.message_text)
+        }
+        _ => String::from_utf8_lossy(window),
+    };
 
     // Also treat "always engages in thinking" / "cannot be disabled" cues:
     // the model has NO off slot even if the list omitted saying so.
@@ -554,29 +655,33 @@ pub fn parse_supported_levels(body: &[u8]) -> Option<ThinkingProfile> {
     }
     .is_match(&text);
 
-    let mut pairs = Vec::new();
     static WORD: OnceLock<Regex> = OnceLock::new();
     let word_re = WORD.get_or_init(|| Regex::new(r"[a-zA-Z][a-zA-Z0-9_-]*").expect("static regex"));
-    // Word-run extraction is immune to JSON-escape sequences and trailing
-    // punctuation (braces/quotes/backslashes around tokens).
-    for matched in word_re.find_iter(list) {
-        let token = matched.as_str();
-        if ThinkingLevel::parse(token).is_some() {
-            // Every enumerated token maps to itself as its own wire value.
-            // `ThinkingProfile::from_pairs` preserves distinct xhigh/max and
-            // prefers exact canonical names over aliases such as ultra.
-            let wire = token.to_ascii_lowercase();
-            pairs.push((token.to_ascii_lowercase(), WireLevel::Str(wire)));
+    for captures in cue.captures_iter(&text) {
+        let Some(list) = captures.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let mut pairs = Vec::new();
+        // Word-run extraction is immune to surrounding quotes/brackets/commas.
+        for matched in word_re.find_iter(list) {
+            let token = matched.as_str();
+            if ThinkingLevel::parse(token).is_some() {
+                // Every enumerated token maps to itself as its own wire value.
+                // `ThinkingProfile::from_pairs` preserves distinct xhigh/max and
+                // prefers exact canonical names over aliases such as ultra.
+                let wire = token.to_ascii_lowercase();
+                pairs.push((token.to_ascii_lowercase(), WireLevel::Str(wire)));
+            }
+        }
+        let mut supported = ThinkingProfile::from_pairs(pairs).supported;
+        if always_thinking {
+            supported.remove(&ThinkingLevel::Off);
+        }
+        if supported.len() >= 2 {
+            return Some(ThinkingProfile::new(supported));
         }
     }
-    let mut supported = ThinkingProfile::from_pairs(pairs).supported;
-    if always_thinking {
-        supported.remove(&ThinkingLevel::Off);
-    }
-    if supported.len() < 2 {
-        return None;
-    }
-    Some(ThinkingProfile::new(supported))
+    None
 }
 
 /// Evidence that an unsupported thinking field was stripped and the request
@@ -595,9 +700,10 @@ pub struct StripRetryInfo {
 
 /// Effort-field spellings recognized across the engine (pre-peek, matcher,
 /// stripping). Single source of truth — extend here only.
-pub(crate) const EFFORT_FIELD_TOKENS: [&[u8]; 5] = [
+pub(crate) const EFFORT_FIELD_TOKENS: [&[u8]; 6] = [
     b"reasoning_effort",
     b"reasoningEffort",
+    b"reasoning.effort",
     b"\"effort\"",
     b"reasoning value",
     b"reasoning level",
@@ -608,40 +714,65 @@ pub(crate) const EFFORT_FIELD_TOKENS: [&[u8]; 5] = [
 ///
 /// Requires ALL of:
 /// - HTTP 400
-/// - the body names one of our effort spellings (`reasoning_effort`,
-///   `reasoningEffort`, `"effort"` as a JSON key)
-/// - the body carries at least one rejection cue (`unknown`, `unrecognized`,
-///   `unsupported`, `unexpected`, `not supported`, `invalid value`,
-///   `additional propert`)
+/// - either structured `error.param` names an effort field (`reasoning_effort`,
+///   `reasoning.effort`, `reasoningEffort`, `effort`), OR no unrelated
+///   `error.param` is present and the error text names one of our effort
+///   spellings (matched case-insensitively)
+/// - the error text carries at least one rejection cue (`unknown`,
+///   `unrecognized`, `unsupported`, `unexpected`, `not supported`,
+///   `does not support`, `invalid value`, `invalid_value`, `not a valid`,
+///   `must be`, `supported values`, `valid values`, `additional propert`,
+///   `extra_forbidden`)
 ///
 /// Both "field unsupported" and "value invalid" bodies qualify. Anything
-/// else returns false so unrelated failures pass through untouched.
+/// else — including non-400 statuses and errors whose `error.param` names an
+/// unrelated parameter — returns false so unrelated failures pass through
+/// untouched.
 pub fn should_strip_retry_thinking_field(status: u16, body: &[u8]) -> bool {
     if status != 400 {
         return false;
     }
-    const CUES: [&str; 8] = [
+    const CUES: [&str; 15] = [
         "unknown",
         "unrecognized",
         "unsupported",
         "unexpected",
         "not supported",
+        "does not support",
         "invalid value",
+        "invalid_value",
         "invalid reasoning value",
+        "not a valid",
+        "must be",
+        "supported values",
+        "valid values",
         "additional propert",
+        "extra_forbidden",
     ];
     // Bound the scan window: rejection bodies are small.
     let window = &body[..body.len().min(64 * 1024)];
-    let lowered: Vec<u8> = window.to_ascii_lowercase();
-    let names_field = EFFORT_FIELD_TOKENS.iter().any(|token| {
-        lowered
-            .windows(token.len())
-            .any(|candidate| candidate == *token)
-    });
+    let surface = parse_error_surface(window);
+    let (names_field, text_to_scan): (bool, std::borrow::Cow<'_, str>) = match surface.as_ref() {
+        Some(surface) => {
+            let names_field = match surface.param.as_deref() {
+                Some(param) if is_effort_param(param) => true,
+                Some(param) if param.trim().eq_ignore_ascii_case("reasoning") => {
+                    contains_effort_token(&surface.text)
+                }
+                Some(_) => return false,
+                None => contains_effort_token(&surface.text),
+            };
+            (names_field, std::borrow::Cow::Borrowed(&surface.text))
+        }
+        None => {
+            let raw = String::from_utf8_lossy(window);
+            (contains_effort_token(&raw), raw)
+        }
+    };
     if !names_field {
         return false;
     }
-    let haystack = String::from_utf8_lossy(&lowered);
+    let haystack = text_to_scan.to_ascii_lowercase();
     CUES.iter().any(|cue| haystack.contains(cue))
 }
 
@@ -1047,7 +1178,7 @@ pub(crate) mod tests {
         assert!(object.get("reasoning").is_none(), "empty parent must go");
     }
 
-    // ---- I042.4: catalog effort mapping ----
+    // ---- I042.4: catalog effort mapping (Reviewer design GO conditions a–g) ----
 
     /// Shared by every test that marks a mapping bad: a mark drops marks from
     /// other imports, so concurrent tests must agree on the import stamp.
@@ -1104,8 +1235,8 @@ pub(crate) mod tests {
         assert!(catalog_profile(&catalog, "other-provider", "gap-model").is_none());
     }
 
-    /// A Gemini binding saved with Google's `models/` prefix finds the
-    /// catalog's bare id, case and surrounding space aside (route `mini`).
+    /// A Gemini binding saved with Google's `models/` prefix finds the catalog's
+    /// bare id, case and surrounding space aside (owner 2026-10-31, route `mini`).
     #[test]
     fn catalog_profile_finds_a_gemini_model_saved_with_the_listing_prefix() {
         let catalog = catalog_with(
@@ -1189,7 +1320,7 @@ pub(crate) mod tests {
         assert!(catalog_profile(&next, "example", "rejected-model").is_some());
     }
 
-    /// Precedence with `catalog_over_guess` on: override > fresh learned
+    /// Precedence with `catalog_over_guess` on (S6): override > fresh learned
     /// > discovered > catalog > seed > stale learned > pass-through.
     ///
     /// The catalog outranks the curated seed table and the inferred levels
@@ -1675,5 +1806,343 @@ pub(crate) mod tests {
             "the provider's own report outranks the catalog"
         );
         assert!(chosen.profile.supports(ThinkingLevel::XHigh));
+    }
+
+    #[test]
+    fn matcher_and_parser_handle_live_chat_and_responses_effort_400s() {
+        // Exact live Chat Completions 400 error shape.
+        let chat_400 = br#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'off' with this model. Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}"#;
+        assert!(should_strip_retry_thinking_field(400, chat_400));
+        assert!(!should_strip_retry_thinking_field(429, chat_400));
+        assert!(!should_strip_retry_thinking_field(500, chat_400));
+        let chat_profile = parse_supported_levels(chat_400).expect("chat levels parse");
+        assert_eq!(
+            resolve_level(ThinkingLevel::Off, &chat_profile),
+            Some((ThinkingLevel::Off, WireLevel::Str("none".into())))
+        );
+        assert_eq!(
+            resolve_level(ThinkingLevel::Max, &chat_profile),
+            Some((ThinkingLevel::XHigh, WireLevel::Str("xhigh".into())))
+        );
+
+        // Exact OpenAI Responses 400 error shape (`error.param = "reasoning.effort"`).
+        let responses_400 = br#"{"error":{"message":"Invalid value: 'off'. Supported values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.","type":"invalid_request_error","param":"reasoning.effort","code":"invalid_value"}}"#;
+        assert!(should_strip_retry_thinking_field(400, responses_400));
+        assert!(!should_strip_retry_thinking_field(429, responses_400));
+        assert!(!should_strip_retry_thinking_field(500, responses_400));
+        let responses_profile =
+            parse_supported_levels(responses_400).expect("responses levels parse");
+        assert_eq!(
+            resolve_level(ThinkingLevel::Off, &responses_profile),
+            Some((ThinkingLevel::Off, WireLevel::Str("none".into())))
+        );
+        assert_eq!(
+            resolve_level(ThinkingLevel::Low, &responses_profile),
+            Some((ThinkingLevel::Low, WireLevel::Str("low".into())))
+        );
+        assert_eq!(
+            resolve_level(ThinkingLevel::Max, &responses_profile),
+            Some((ThinkingLevel::Max, WireLevel::Str("max".into())))
+        );
+
+        // CamelCase `reasoningEffort` and escaped `"effort"` in JSON message.
+        let camel_400 = br#"{"error":{"message":"Unsupported value: 'reasoningEffort' does not support 'off'. Supported values for 'reasoning.effort' are: 'none', 'low', 'high'."}}"#;
+        assert!(should_strip_retry_thinking_field(400, camel_400));
+        let camel_profile = parse_supported_levels(camel_400).expect("dotted param does not cut");
+        assert_eq!(
+            resolve_level(ThinkingLevel::Off, &camel_profile),
+            Some((ThinkingLevel::Off, WireLevel::Str("none".into())))
+        );
+        let escaped_effort = br#"{"error":{"message":"Unknown field \"effort\" in reasoning"}}"#;
+        assert!(should_strip_retry_thinking_field(400, escaped_effort));
+
+        // Sibling JSON fields after an unpunctuated message must not leak into
+        // parsed supported levels, and unrelated `error.param` must never match.
+        let no_period = br#"{"error":{"message":"Supported values are: 'low', 'high'","param":"reasoning.effort"},"detail":"none"}"#;
+        let parsed = parse_supported_levels(no_period).expect("parses message only");
+        assert!(
+            !parsed.supports(ThinkingLevel::Off),
+            "sibling JSON field 'none' must not leak into supported levels"
+        );
+        let unrelated_param = br#"{"error":{"message":"Unsupported value: 'temperature' cannot be used with reasoning_effort","param":"temperature","code":"unsupported_value"}}"#;
+        assert!(!should_strip_retry_thinking_field(400, unrelated_param));
+        let echoed_only = br#"{"error":{"message":"Unsupported value for messages"},"echo":{"reasoning_effort":"off"}}"#;
+        assert!(!should_strip_retry_thinking_field(400, echoed_only));
+    }
+
+    /// Deterministic seeded property test sweeping effort rejection attribution,
+    /// supported-value parsing, and learner resolution across param spellings,
+    /// HTTP statuses, rejection cues, and supported-level subsets.
+    #[test]
+    fn seeded_property_effort_matcher_parser_and_learner_invariants() {
+        use std::collections::BTreeSet;
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                let idx = (self.next_u64() as usize) % items.len();
+                &items[idx]
+            }
+            fn gen_bool(&mut self) -> bool {
+                (self.next_u64() & 1) == 1
+            }
+        }
+
+        const SEED: u64 = 0x5445_5252_415f_3031;
+        let mut rng = SplitMix64(SEED);
+
+        const EFFORT_PARAMS: &[&str] = &[
+            "reasoning_effort",
+            "reasoning.effort",
+            "reasoningEffort",
+            "effort",
+            "REASONING_EFFORT",
+            "Reasoning.Effort",
+        ];
+        const UNRELATED_PARAMS: &[&str] = &[
+            "max_tokens",
+            "max_completion_tokens",
+            "temperature",
+            "messages",
+            "model",
+            "tools",
+            "top_p",
+            "reasoning.summary",
+        ];
+        const EFFORT_TOKENS_IN_MSG: &[&str] = &[
+            "reasoning_effort",
+            "reasoning.effort",
+            "reasoningEffort",
+            "\"effort\"",
+            "reasoning value",
+            "reasoning level",
+        ];
+        const VALID_CUES: &[(&str, Option<&str>)] = &[
+            ("Unsupported value", Some("unsupported_value")),
+            ("Unsupported parameter", Some("unsupported_parameter")),
+            ("does not support 'off'", Some("unsupported_value")),
+            ("Invalid value: 'off'", Some("invalid_value")),
+            ("Unrecognized request argument", None),
+            ("Unknown field", None),
+            ("not supported with this model", None),
+            ("must be one of", None),
+            ("Additional properties are not allowed", None),
+        ];
+        const NON_REJECTION_PROSE: &[&str] = &[
+            "temporarily busy, retry shortly",
+            "quota exceeded for organization",
+            "upstream gateway timeout",
+            "rate limit reached",
+        ];
+        const NON_400_STATUSES: &[u16] = &[200, 401, 403, 404, 429, 500, 502, 503];
+        const LEVEL_VOCAB: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        const LIST_CUES: &[&str] = &[
+            "Supported values are:",
+            "Supported values for 'reasoning.effort' are:",
+            "Supported values for reasoning_effort are:",
+            "Valid values are:",
+            "must be",
+        ];
+        const QUOTES: &[(&str, &str)] = &[("'", "'"), ("\"", "\""), ("", "")];
+        const CONJUNCTIONS: &[&str] = &[", and ", ", or ", ", "];
+
+        for case in 0..512u32 {
+            // 1. Sample a subset of LEVEL_VOCAB (bitmask over 7 levels).
+            let mask = (rng.next_u64() as usize) % (1usize << LEVEL_VOCAB.len());
+            let mut subset: Vec<&str> = LEVEL_VOCAB
+                .iter()
+                .enumerate()
+                .filter_map(|(bit, &lvl)| ((mask >> bit) & 1 == 1).then_some(lvl))
+                .collect();
+            // Shuffle order deterministically so parser/from_pairs order-independence is swept.
+            for i in (1..subset.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                subset.swap(i, j);
+            }
+
+            let &(q_open, q_close) = rng.pick(QUOTES);
+            let conj = *rng.pick(CONJUNCTIONS);
+            let rendered_list = match subset.as_slice() {
+                [] => String::new(),
+                [only] => format!("{q_open}{only}{q_close}"),
+                many => {
+                    let (last, rest) = many.split_last().expect("non-empty");
+                    let head: Vec<String> = rest
+                        .iter()
+                        .map(|tok| format!("{q_open}{tok}{q_close}"))
+                        .collect();
+                    format!("{}{conj}{q_open}{last}{q_close}", head.join(", "))
+                }
+            };
+            let list_cue = *rng.pick(LIST_CUES);
+            let &(reject_cue, code) = rng.pick(VALID_CUES);
+            let trailing_period = if rng.gen_bool() { "." } else { "" };
+
+            // Build positive effort rejection body via either structured `error.param`
+            // or inline token in `error.message` (or both).
+            let use_structured_param = rng.gen_bool();
+            let param_val = if use_structured_param {
+                Some(*rng.pick(EFFORT_PARAMS))
+            } else {
+                None
+            };
+            let inline_token = if !use_structured_param || rng.gen_bool() {
+                Some(*rng.pick(EFFORT_TOKENS_IN_MSG))
+            } else {
+                None
+            };
+            let msg = match (inline_token, subset.is_empty()) {
+                (Some(tok), false) => {
+                    format!("{reject_cue}: {tok}. {list_cue} {rendered_list}{trailing_period}")
+                }
+                (Some(tok), true) => format!("{reject_cue}: {tok}{trailing_period}"),
+                (None, false) => {
+                    format!("{reject_cue}. {list_cue} {rendered_list}{trailing_period}")
+                }
+                (None, true) => format!("{reject_cue}{trailing_period}"),
+            };
+            let mut err_obj = serde_json::Map::new();
+            err_obj.insert("message".into(), json!(msg));
+            err_obj.insert("type".into(), json!("invalid_request_error"));
+            if let Some(p) = param_val {
+                err_obj.insert("param".into(), json!(p));
+            }
+            if let Some(c) = code {
+                err_obj.insert("code".into(), json!(c));
+            }
+            // Add a poisoning sibling field to verify isolation.
+            let body_json = json!({
+                "error": err_obj,
+                "detail": "none",
+                "echo": {"reasoning_effort": "off", "other": "max"}
+            });
+            let body_bytes = body_json.to_string().into_bytes();
+
+            // Invariant A: HTTP 400 positive effort rejection always matches.
+            assert!(
+                should_strip_retry_thinking_field(400, &body_bytes),
+                "seed={SEED} case={case}: expected matcher=true for 400 body={}",
+                String::from_utf8_lossy(&body_bytes)
+            );
+
+            // Invariant B: non-400 statuses NEVER match.
+            let bad_status = *rng.pick(NON_400_STATUSES);
+            assert!(
+                !should_strip_retry_thinking_field(bad_status, &body_bytes),
+                "seed={SEED} case={case}: expected matcher=false for status={bad_status} body={}",
+                String::from_utf8_lossy(&body_bytes)
+            );
+
+            // Invariant C: unrelated `error.param` NEVER matches even with cue + effort token.
+            let unrelated_param = *rng.pick(UNRELATED_PARAMS);
+            let unrelated_body = json!({
+                "error": {
+                    "message": format!("{reject_cue}: '{unrelated_param}' conflicts with reasoning_effort"),
+                    "param": unrelated_param,
+                    "code": "unsupported_value"
+                },
+                "echo": {"reasoning_effort": "off"}
+            })
+            .to_string()
+            .into_bytes();
+            assert!(
+                !should_strip_retry_thinking_field(400, &unrelated_body),
+                "seed={SEED} case={case}: unrelated param={unrelated_param} must not match: {}",
+                String::from_utf8_lossy(&unrelated_body)
+            );
+
+            // Invariant D: non-rejection prose without rejection cues NEVER matches.
+            let non_reject = *rng.pick(NON_REJECTION_PROSE);
+            let non_reject_body = json!({
+                "error": {
+                    "message": format!("reasoning_effort request failed: {non_reject}"),
+                    "param": "reasoning.effort",
+                    "type": "service_error"
+                }
+            })
+            .to_string()
+            .into_bytes();
+            assert!(
+                !should_strip_retry_thinking_field(400, &non_reject_body),
+                "seed={SEED} case={case}: non-rejection prose must not match: {}",
+                String::from_utf8_lossy(&non_reject_body)
+            );
+
+            // Invariant E: supported-value parser + learner resolution invariants.
+            let expected_canonical: BTreeSet<ThinkingLevel> = subset
+                .iter()
+                .filter_map(|tok| ThinkingLevel::parse(tok))
+                .collect();
+            let parsed = parse_supported_levels(&body_bytes);
+            if expected_canonical.len() < 2 {
+                assert!(
+                    parsed.is_none(),
+                    "seed={SEED} case={case}: expected None for subset={subset:?}, got {parsed:?}, body={}",
+                    String::from_utf8_lossy(&body_bytes)
+                );
+            } else {
+                let profile = parsed.unwrap_or_else(|| {
+                    panic!(
+                        "seed={SEED} case={case}: expected Some for subset={subset:?}, body={}",
+                        String::from_utf8_lossy(&body_bytes)
+                    )
+                });
+                let actual_canonical: BTreeSet<ThinkingLevel> =
+                    profile.supported.keys().copied().collect();
+                assert_eq!(
+                    actual_canonical,
+                    expected_canonical,
+                    "seed={SEED} case={case}: canonical set mismatch for subset={subset:?} body={}",
+                    String::from_utf8_lossy(&body_bytes)
+                );
+                // Canonical `"low"` wins over alias `"minimal"` when both appear;
+                // `"minimal"` survives when `"low"` is absent; `"none"` maps `Off`.
+                if subset.contains(&"none") {
+                    assert_eq!(
+                        profile.supported.get(&ThinkingLevel::Off),
+                        Some(&WireLevel::Str("none".into())),
+                        "seed={SEED} case={case}: Off must map to 'none' for subset={subset:?}"
+                    );
+                }
+                if subset.contains(&"low") {
+                    assert_eq!(
+                        profile.supported.get(&ThinkingLevel::Low),
+                        Some(&WireLevel::Str("low".into())),
+                        "seed={SEED} case={case}: canonical 'low' must win over alias for subset={subset:?}"
+                    );
+                } else if subset.contains(&"minimal") {
+                    assert_eq!(
+                        profile.supported.get(&ThinkingLevel::Low),
+                        Some(&WireLevel::Str("minimal".into())),
+                        "seed={SEED} case={case}: 'minimal' must be preserved when 'low' absent: subset={subset:?}"
+                    );
+                }
+                // Every canonical ThinkingLevel resolves to a wire token that is
+                // actually in the host's enumerated vocabulary (never re-emitting 'off').
+                for desired in ThinkingLevel::ALL {
+                    let (_, wire) = resolve_level(desired, &profile).unwrap_or_else(|| {
+                        panic!(
+                            "seed={SEED} case={case}: resolve({desired:?}) returned None for subset={subset:?}"
+                        )
+                    });
+                    let WireLevel::Str(wire_str) = wire else {
+                        panic!(
+                            "seed={SEED} case={case}: unexpected RemoveField for subset={subset:?}"
+                        );
+                    };
+                    assert!(
+                        subset.contains(&wire_str.as_str()),
+                        "seed={SEED} case={case}: resolve({desired:?}) emitted '{wire_str}' outside host vocabulary {subset:?}"
+                    );
+                }
+            }
+        }
     }
 }

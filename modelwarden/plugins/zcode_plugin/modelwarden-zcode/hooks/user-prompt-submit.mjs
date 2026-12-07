@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden ZCode plugin: UserPromptSubmit hook (hooks mode).
 //
-// 1. Session modes: a prompt that is exactly one line
+// 1. Session modes (owner #2484): a prompt that is exactly one line
 //    `modelwarden: audit|heuristics-only|offline|on [time]` (default 2 h, 1 min
 //    to 24 h) switches this ZCode session. The hook posts the switch to the
 //    proxy (POST /v1/hooks/session-mode, client `zcode`, origin
@@ -30,6 +30,11 @@ import {
   SESSION_MODE_HTTP_TIMEOUT_MS,
   boundedReason,
   contextEnabled,
+  correlationHeaders,
+  describeNetworkError,
+  displayBaseUrl,
+  escapeRecords,
+  isWakeLine,
   log,
   notYourPrompt,
   offlineGrant,
@@ -41,6 +46,7 @@ import {
   sessionIdOf,
   storePrompt,
   textField,
+  validateDestination,
   writeJson,
 } from "./common.mjs";
 
@@ -53,20 +59,22 @@ function block(reason) {
 
 async function reportStatus(input) {
   const settings = resolveSettings(process.env);
+  const safeBase = displayBaseUrl(settings.baseUrl);
   let reach = "does not answer";
   try {
+    validateDestination(settings, { credential: false });
     const res = await request("GET", `${settings.baseUrl}/health`, {
       timeoutMs: STATUS_HEALTH_TIMEOUT_MS,
     });
     reach = res.status === 200 ? "answers" : `answers with HTTP ${res.status}`;
   } catch {
-    // unreachable
+    // unreachable or refused destination
   }
   const sessionId = sessionIdOf(input);
   let sessionMode = "active (checks enabled)";
   if (sessionId !== undefined) {
     try {
-      const offline = offlineGrant(sessionId, process.env);
+      const offline = offlineGrant(sessionId, { env: process.env });
       if (offline) {
         const until = Number.isSafeInteger(offline.expiresAt)
           ? new Date(offline.expiresAt * 1000).toISOString()
@@ -81,12 +89,12 @@ async function reportStatus(input) {
     [
       "ModelWarden status",
       `plugin: modelwarden-zcode ${PLUGIN_VERSION}`,
-      `proxy: ${reach} (${settings.baseUrl})`,
+      `proxy: ${reach} (${safeBase})`,
       `client key: ${settings.key ? "found" : "missing (no client key discovered)"}`,
       `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
       `session mode: ${sessionMode}`,
       "commands: /modelwarden-zcode:on | /modelwarden-zcode:audit [2h] | /modelwarden-zcode:heuristics-only [2h] | /modelwarden-zcode:offline [2h] | /modelwarden-zcode:status",
-      "config: local config.json (ModelWarden Community Edition has no web dashboard)",
+      "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
     ].join("\n"),
   );
 }
@@ -129,15 +137,18 @@ async function switchMode(input, line) {
   }
   const settings = resolveSettings(process.env);
   for (const note of settings.notes) log(note);
+  const safeBase = displayBaseUrl(settings.baseUrl);
   let response;
   try {
+    validateDestination(settings, { credential: Boolean(settings.key) });
     response = await request("POST", `${settings.baseUrl}/v1/hooks/session-mode`, {
       body,
       apiKey: settings.key,
       timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
+      headers: correlationHeaders(process.env),
     });
   } catch (error) {
-    block(`ModelWarden at ${settings.baseUrl} could not be reached (${error.message}), so the mode was not changed.`);
+    block(`ModelWarden at ${safeBase} could not be reached (${describeNetworkError(error)}), so the mode was not changed.`);
     return;
   }
   let answer;
@@ -159,8 +170,11 @@ function keepAsContext(input, prompt) {
   const dataDir = pluginDataDir(process.env);
   const sessionId = sessionIdOf(input);
   if (!dataDir || sessionId === undefined || prompt.trim() === "") return;
+  // Never store workflow/subagent prompts or automated workspace wake notices as human requests.
+  if (notYourPrompt(input, sessionId) !== undefined) return;
+  if (isWakeLine(prompt)) return;
   try {
-    storePrompt(dataDir, sessionId, prompt, textField(input, "turn_id", "turnId"));
+    storePrompt(dataDir, sessionId, escapeRecords(prompt), textField(input, "turn_id", "turnId"));
   } catch (error) {
     log(`could not keep this prompt as judge context (${error?.code ?? error?.message ?? error})`);
   }

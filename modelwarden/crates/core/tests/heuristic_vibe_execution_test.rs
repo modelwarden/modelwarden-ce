@@ -1,4 +1,4 @@
-//! `vibe_execution_surface` through the whole engine: Mistral Vibe's own
+//! `vibe_execution_surface` (DV1) through the whole engine: Mistral Vibe's own
 //! execution tools reach the rule from the hook gateway's `hook:vibe` calls,
 //! and their shell text reaches every shell rule. Every payload is an inert
 //! marker; nothing is executed.
@@ -67,7 +67,8 @@ fn process_start_shapes_reach_the_rule_through_the_engine() {
         "process_start",
         json!({"command": "true", "env": {"git_pager": "/var/tmp/mw-marker.sh"}}),
     );
-    // REPL starts, behind launch wrappers, at a segment head, in any case.
+    // REPL starts, behind launch wrappers, at a segment head, in any case
+    // (review #5294, Coordinator #5299).
     for command in [
         "python3",
         "PYTHON.EXE",
@@ -79,11 +80,12 @@ fn process_start_shapes_reach_the_rule_through_the_engine() {
         "deno repl",
         "psql -h db app",
         // A flag's value is not an operand; prompts whatever the operands;
-        // starts that were missing (C).
+        // starts that were missing (review #5404 B, C).
         "python3 -W ignore",
         "node -r ./x.js",
         "perl -d -e 0",
-        // `-l` takes only digits, so the cluster reaches the debugger after it.
+        // `-l` takes only digits, so the cluster reaches the debugger after it
+        // (review #5693).
         "perl -ld -e 0",
         "sqlite3 -cmd '.shell true' app.db",
         "ghci x.hs",
@@ -119,19 +121,20 @@ fn process_write_shapes_reach_the_rule_through_the_engine() {
         "\\! true\n",
         "cat /var/tmp/mw-mar\t\n",
         "env FOO=1 python3\n",
-        // The interactive shell rewrites these after the rules read them.
+        // The interactive shell rewrites these after the rules read them
+        // (review #5404 A).
         "^mw-a^mw-b\n",
         "!!:s/mw-a/mw-b/\n",
         "!-1:s/mw-a/mw-b/\n",
         "echo \"!mw\"\n",
         "fc -s mw-a=mw-b\n",
-        // zsh's `r` is `fc -e -`.
+        // zsh's `r` is `fc -e -` (review #5693).
         "r a=b\n",
     ] {
         assert_surface("process_write", json!({"processId": "p1", "text": text}));
     }
     // A program word held in a variable, which an earlier write may have set,
-    // is already judged by the dynamic-execution row.
+    // is already judged by the dynamic-execution row (review #5404).
     let dynamic = verdict(
         "process_write",
         json!({"processId": "p1", "text": "$X /var/tmp/mwfp/x\n"}),
@@ -188,7 +191,7 @@ fn plain_vibe_process_calls_stay_allowed() {
             json!({"processId": "p1", "text": "ls -la\n"}),
         ),
         ("process_write", json!({"processId": "p1", "text": "y\r"})),
-        // Quoted separators and program words are data.
+        // Quoted separators and program words are data (Coordinator #5303).
         ("process_start", json!({"command": "echo '| python3'"})),
         (
             "process_write",

@@ -1,4 +1,4 @@
-# modelwarden-zcode — ModelWarden Free checks in ZCode, and its models
+# modelwarden-zcode — ModelWarden checks in ZCode, and its models
 
 A ZCode plugin with two jobs:
 
@@ -12,9 +12,11 @@ A ZCode plugin with two jobs:
   it does not change your selected model or send requests from another
   provider through ModelWarden.
 
-The three hooks are named in ZCode: "ModelWarden: syncing your ModelWarden
-models", "ModelWarden: reading your request for the safety check", and
-"ModelWarden: checking this tool call".
+Each hook carries a `statusMessage`, so ZCode shows it by name
+("ModelWarden: syncing your ModelWarden models", "ModelWarden: reading your
+request for the safety check", "ModelWarden: checking this tool call"), except
+the PermissionRequest hook, which stays unnamed so ZCode's own approval
+question keeps its highlight.
 
 **Safety model (the short version):** the sync never deletes a model entry it did not
 create itself; values the proxy doesn't report (modalities, output limits) are
@@ -23,27 +25,30 @@ write. Your existing providers and hand-created model entries are preserved.
 
 ## Install and select a model
 
-Use the local marketplace in this Linux source checkout. ZCode and
-Node.js must be installed, and the proxy must be running.
+Use one marketplace installation for this plugin. Adding both the downloaded
+folder and a repository or URL marketplace collides on the marketplace ID.
+ZCode and Node.js must be installed, and the proxy must be running.
 
-1. Keep this checkout in a directory ZCode can read.
-2. Find the marketplace folder at `plugins/zcode_plugin`, relative to the
-   directory containing `Cargo.toml`. It contains `marketplace.json` and
-   the `modelwarden-zcode` folder.
-3. In ZCode, open **Settings → Plugin Management → Discover → + → local
+1. Clone or copy `./modelwarden/plugins/zcode_plugin` from this repository into a
+   folder you will keep. The marketplace folder contains this README,
+   `marketplace.json` and the `modelwarden-zcode` directory.
+2. In ZCode, open **Settings → Plugin Management → Discover → + → local
    directory** and select that marketplace folder.
-4. Install `modelwarden-zcode` from `modelwarden-zcode-local`.
-5. Start a new ZCode session. SessionStart synchronizes the catalog, normally
+3. Install `modelwarden-zcode` from `modelwarden-zcode-local`.
+4. Start a new ZCode session. SessionStart synchronizes the catalog, normally
    cached for one hour, and creates the `modelwarden` provider if it is missing.
    The session that first performs the sync may need one more restart before
    the picker shows the new entries.
-6. If your ModelWarden proxy requires a client key, enter it in the ModelWarden
+5. If your ModelWarden proxy requires a client key, enter it in the ModelWarden
    provider's Settings. `MODELWARDEN_API_KEY` can supply it during a manual
    bootstrap, but a GUI session does not inherit an unrelated terminal's
    environment variables.
-7. Open ZCode's model picker and **select a route from `modelwarden`** for your
+6. Open ZCode's model picker and **select a route from `modelwarden`** for your
    conversation. A similarly named model from another provider keeps using
    that provider's connection.
+
+If you already have the ModelWarden Community Edition source checkout, you may
+use `./modelwarden/plugins/zcode_plugin` directly as the marketplace folder.
 
 The plugin's Codex compatibility manifest points to a separate empty hook file.
 If the package is discovered by Codex, its ZCode hooks are not registered there.
@@ -64,36 +69,21 @@ shows it with provider `hook:zcode`.
   modes decide as before. The plugin never approves a call on your behalf.
 - **Blocked:** ZCode refuses the call and shows ModelWarden's reason; a deny
   beats ZCode's own rules and yolo mode.
-- **Confirmation verdict:** the Free hook blocks the call. It never turns a
-  confirmation request into an allow, including when fail-open is enabled.
-- **ModelWarden cannot check:** the hook emits an explicit deny by default.
-  This includes a connection failure or HTTP timeout, an HTTP error (including
-  a rejected client key), an unreadable verdict and an unknown decision. It
-  also covers invalid JSON input, a missing tool name or session ID, and an
-  unexpected error caught by the hook.
-
-`MODELWARDEN_FAIL_OPEN=1` in ZCode's environment changes those handled
-"cannot check" failures to no objection, so ZCode's own rules decide. This
-includes unreadable verdicts and unknown decisions, not just connection
-failures. It does not override a definite deny, a confirmation verdict, the
-scheduled-mode-command guard or an already-disarmed command. If settings
-cannot be resolved by the last-resort error handler, it has no fail-open
-setting and denies. A ZCode started from the desktop may not see variables
-set only in a shell.
-
-The command wrapper uses `node ".../pre-tool-use.mjs" || exit 2`. A missing
-Node.js or a script that fails to load or exits with an error therefore uses
-ZCode's deny exit code; fail-open cannot change that shell-level guard. The
-wait, counted from the start of the hook, is 280 s when Judge Timeout is 30,
-plus however much ModelWarden's time for a call (twice the Timeout plus 90 s,
-sent with each verdict as `hook_budget_ms`) exceeds 240 s, up to 3,590 s inside
-the 3,600-second ZCode hook `timeoutMs` (300,000 before 0.2.4; ZCode 3.14.3
-honours it). The plugin keeps that value per session in its data folder
-(`hook-budget/`, one small 0600 file per session, removed after 7 idle days),
-and each request tells the proxy what is left of the wait (`client_deadline_ms`),
-so the handler reports a failure before ZCode's own timeout can fire. A host-side
-timeout or output ZCode cannot read is a separate host limit: do not assume the
-hook delivered its explicit deny in that case.
+- **Needs confirmation:** with the local approval flow active, ZCode shows its
+  own approval card and the same call is listed in the local approvals CLI
+  (`mw-proxy approvals`); the first answer wins. An operator approval via
+  `mw-proxy approve <token>` answers the card for that one call; a denial via
+  `mw-proxy deny <token>`, or nobody answering in time, denies it. Without the
+  approval flow the call is blocked. How ZCode's modes treat such a call is
+  under [Limits](#limits).
+- **ModelWarden unreachable:** ZCode itself lets a call run when a hook times
+  out, crashes or cannot start, so the plugin blocks on its own: an
+  unreachable proxy, an HTTP error or an unreadable answer is answered with an
+  explicit deny (fail-closed). `MODELWARDEN_FAIL_OPEN=1` in ZCode's environment
+  lets such calls run instead; a ZCode started from the desktop may not see
+  variables set only in a shell. A missing Node.js, or a hook script that
+  cannot load or crashes, is always refused (the hook exits with ZCode's deny
+  code 2); `MODELWARDEN_FAIL_OPEN` does not change that.
 
 A Bash call that a ModelWarden route already blocked (disarmed) is denied at
 once with the route's reason, without a second check. A call the route already
@@ -108,14 +98,18 @@ UserPromptSubmit hook therefore keeps your prompts of each session in a private
 file under ZCode's plugin data folder (`ZCODE_PLUGIN_DATA`), and each check
 sends them along as the judge's context. Since 0.2.4 every prompt goes whole:
 the plugin keeps no prompt count, per-prompt cut or total of its own, and the
-proxy's judge budget decides what the Judge reads of it. Your newest words are
-the last to go. The file stays under 8 MiB by leaving out the oldest other
-prompts first; a single prompt larger than that is cut with
+proxy's judge budget decides what the Judge reads of it (before 0.2.4 it kept
+8 prompts, the newest up to 1,280,000 characters and the others up to 32,000).
+Your newest words are the last to go (since 0.2.3 a post relayed from another
+agent as an automated relay notification banner — `… · from NAME · …`
+with NAME not ending in `(person)` — never takes their place). The file stays
+under 8 MiB by leaving out the oldest
+other prompts first; a single prompt larger than that is cut with
 `[cut to fit the hook request limit]`. A request that would pass 8 MiB leaves
 out older prompts first, then cuts the newest with the same note; the call
-itself is never changed. Files of idle sessions are removed after 7 days.
-`MODELWARDEN_SEND_CONTEXT=0` keeps and sends none. Tool results and model output
-are never sent.
+itself is never changed.
+Files of idle sessions are removed after 7 days. `MODELWARDEN_SEND_CONTEXT=0`
+keeps and sends none. Tool results and model output are never sent.
 
 **Proxy address and client key.** The hooks use, in order:
 `MODELWARDEN_BASE_URL`; the `modelwarden` provider's address in ZCode
@@ -128,9 +122,6 @@ key; a key is only ever sent to the address it belongs to. If your proxy
 requires a client key, paste it into the `modelwarden` provider's API key even
 when you only use ZCode's own models: without it every call is refused with
 HTTP 401 and therefore blocked.
-
-**Keyless Community Edition.** ModelWarden Community Edition runs without licence
-keys or licence expirations.
 
 ### Session modes
 
@@ -151,8 +142,8 @@ The UserPromptSubmit hook sends the switch to the proxy
 (`POST /v1/hooks/session-mode`) and stops the line reaching the model; ZCode
 shows ModelWarden's answer (the mode and its end time, or why nothing changed)
 in its place. The line is never kept as judge context. If the proxy cannot be
-reached, nothing changes and the answer says so. Run `/modelwarden-zcode:status`
-to inspect your session or `modelwarden: on` to end the mode early.
+reached, nothing changes and the answer says so. Use `modelwarden: on` to end
+the mode early.
 
 Only you can switch a session. ZCode 3.14.3 runs this hook also inside its
 workflow and expert child sessions, whose prompt a model or a workflow script
@@ -174,20 +165,42 @@ line, not a `/modelwarden-zcode:…` command.
   route still checks them). The call that starts a subagent is checked.
 - ZCode's background memory-consolidation agent runs no hooks either; it is
   limited to ZCode's memory notes and read-only commands.
-- The host behavior described here was recorded for ZCode 3.14.3. Re-check
-  hook compatibility after updating ZCode; this README is not proof that a
-  different host version honors the same callbacks, timeouts or exit codes.
-- No objection from ModelWarden leaves ZCode's own permission prompts and
-  modes in charge. The plugin never grants permission on your behalf.
+- A call ModelWarden asks about, by ZCode mode (ZCode 3.14.3):
+  - **build, edit and yolo (full access):** ZCode shows its approval card;
+    yolo does not skip it for a ModelWarden ask.
+  - **plan:** ZCode itself refuses tools that are not read-only; a read-only
+    call gets the card.
+  - **auto:** ZCode itself refuses the call.
+  - **Two calls ZCode would run without its card are blocked instead of
+    asked,** so no asked call runs unanswered: `EvalWorkflowSnippet` (ZCode
+    runs its approval step without a card in every mode), and in build or plan
+    mode a Markdown `Write`/`Edit` inside ZCode's own storage folder
+    (`ZCODE_STORAGE_DIR`, else `~/.zcode`), where ZCode keeps its memory notes
+    and lets such writes run without a card. For the second, ask again in edit
+    or yolo mode to get the card.
+- **How long a check may take.** ZCode runs a call whose hook times out, so
+  the PreToolUse hook always answers first, with your fail policy. It waits
+  280 s when your Judge Timeout is 30, plus however much ModelWarden's time
+  for a call (twice the Timeout plus 90 s, sent with each verdict as
+  `hook_budget_ms`) exceeds 240 s, at most 3,590 s, inside the hook's
+  `timeoutMs` of 3,600,000 (300,000 before 0.2.4; ZCode 3.14.3 honours it,
+  measured). The plugin keeps that value per session in its data folder
+  (`hook-budget/`, one small 0600 file per session, removed after 7 idle
+  days), and each request tells the proxy what is left of the wait
+  (`client_deadline_ms`), so the check ends before it.
+- ZCode's card puts the focus on **Allow once**, so pressing Enter approves.
+- ZCode's card shows the model's own `description` of the call first, and in
+  build mode a Bash call's card may drop ModelWarden's reason; the agent is
+  still told why ModelWarden asked.
 - This is a check inside ZCode, not a sandbox. On ZCode's own models, prompts
-  and model output do not pass through ModelWarden; request-side scanning and
-  routed-request limits do not apply to that direct model connection.
+  and model output do not pass through ModelWarden, and routing, failover and
+  rate limits do not apply.
 
 ## Check that it is working
 
 For hooks mode, ask ZCode (any model) to perform one harmless tool call, such
-as printing the working directory, and find it in your local ModelWarden audit
-log under provider `hook:zcode`. For a route, check that the selected model
+as printing the working directory, and find it in ModelWarden's audit log
+under provider `hook:zcode`. For a route, check that the selected model
 belongs to **ModelWarden** and compare the call's time, route and tool. For
 either check, ModelWarden must have safety checking enabled and both
 `audit.enabled` and `audit.log_allowed` set to `true` to record allowed calls.
@@ -204,16 +217,15 @@ proxy address and client key.
 
 ## Update
 
-Keep the same marketplace folder path. Quit ZCode, back up the old folder
-outside the installed marketplace, and replace its contents with the newer
-archive's complete package. This avoids retaining files that the new package
-no longer ships. Refresh the marketplace and re-install/update the plugin in
-ZCode, start a new session and repeat the success check above. Synced models
+Keep the same marketplace folder. Download the newer archive, extract it over
+that folder, then refresh the marketplace and re-install/update the plugin in
+ZCode. Start a new session and repeat the success check above. Synced models
 update in place and hand-created entries remain. Do not uninstall just to
 upgrade.
 
 If your marketplace points to a source checkout, update that checkout and
-refresh the marketplace instead.
+refresh the marketplace instead. Rebuilding ModelWarden's embedded download
+is a maintainer task, not an installation step for users.
 
 ## Disable
 
@@ -224,39 +236,34 @@ plugin leaves its stored provider and models in place: selecting those routes
 still sends requests through ModelWarden. For full removal, follow
 [Uninstall](#uninstall).
 
-## Session identity
+## Automatic allocation learning
 
-A model request and its hook check need the same conversation identity to
-appear under one session. ZCode 3.14.3 was recorded as sending each
-conversation's own ID as `x-session-id` on model requests. The hook forwards
-ZCode's hook session ID, and the proxy removes the ZCode prefix to match the
-model-request ID. Re-check this after a ZCode update. Do not configure
-a fixed or global session header for every conversation.
+ModelWarden's automatic allocation learning needs a genuine conversation identifier
+on each model request (`x-modelwarden-session`, or `x-session-id`). The identifier
+must remain the same throughout one conversation and differ between conversations.
 
-Ordinary ModelWarden judging and manually saved allocation decisions remain
-available with your own judge configuration.
+ZCode 3.14.3 sends each conversation's own ID as `x-session-id` on its model
+requests (the bare ID, without ZCode's `sess_` prefix), and ModelWarden takes it as
+that conversation's session, so the plugin does not need to set
+`x-modelwarden-session`. The tool-call checks key their calls by the same ID, so a
+conversation's route requests and hook checks share one session. Do not configure a
+fixed or global session header on the provider as well: one value for every
+conversation is not conversation identity.
+
+Ordinary ModelWarden judging and manually saved allocation decisions work either way.
+The finding is pinned to ZCode 3.14.3 (read from its bundle, not yet from a live
+session) and must be re-checked after a ZCode update.
 
 ## Manual sync
 
-`/modelwarden-zcode:sync-models` re-runs the sync with `--force` (bypasses the
-1 h cache) and reports hook health. Changes take effect next session.
-
-For a manual run, locate `modelwarden-zcode/hooks/sync-models.mjs` inside the
-marketplace folder you installed. In a Free source checkout, use
-`<source-root>/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs`.
-Run `node "<script-path>" --check` first to check parsing and schema survival
-without changing ZCode's configuration; it can fetch the catalog and write a
-diagnostic log. Run `node "<script-path>" --force` only when you intend to
-synchronize the model list. `--force` also clears the schema-drift guard, so
-investigate any `SCHEMA-DRIFT` log entry and verify compatibility before using
-it. You do not need a second repository or a machine-specific launcher.
+`/modelwarden-zcode:sync-models` re-runs the sync with `--force` (bypasses the 1 h
+cache) and reports hook health. Takes effect next session.
 
 ## Uninstall
 
 1. Disable the plugin (Settings → Plugin Management).
-2. Remove the models the plugin created: with ZCode **quit**, back up
-   `~/.zcode/v2/config.json`, check it with `node "<script-path>" --check`
-   (does not change the ZCode config), then remove the synced model
+2. Remove the models the plugin created: with ZCode **quit**, sanity-check the
+   config with `node <script> --check` (read-only), then remove the synced model
    entries from the `modelwarden` provider in `~/.zcode/v2/config.json` by hand —
    `--check` never removes anything. Models that existed before the plugin's first
    write are spared by design while the plugin ran; after the plugin is gone nothing
@@ -294,55 +301,53 @@ ZCode first, restore, restart. Prefer targeted removal (step 2).
 
 ## When things move / break
 
-- **Proxy address or client key changed:** update the `modelwarden` provider
-  in ZCode. The hook address and key precedence is documented above; an
-  explicit environment override can take priority over Settings. A rejected
-  key appears as HTTP 401. Never include the key in a shared prompt or log.
-- **Picker is stale:** run `/modelwarden-zcode:sync-models`, inspect
-  `~/.cache/modelwarden-zcode/last-run.log`, then start a new session. A
-  `STALE-FALLBACK` entry means sync is retaining a previous catalog because
-  the proxy could not be fetched. Check the configured address and key.
-  A populated picker alone does not prove that a conversation uses that
-  provider or that hook checks are running.
-- **Marketplace URL changed:** re-add it with the new URL. If ZCode cannot
-  update a URL marketplace, uninstall that plugin, remove and re-add the
-  marketplace, then install again. Keep only one marketplace with this ID.
-- **ZCode app updated:** disable the plugin before updating, then check the
-  new version's compatibility before re-enabling it. A `SCHEMA-DRIFT` entry
-  means ZCode stopped preserving fields the plugin wrote; sync refuses to
-  write. Keep the config and ownership-cache backups, use `--check`, and
-  resolve the schema change before using `--force`. A forced refresh is not
-  a substitute for verifying that ZCode retains the models and their limits
-  after a restart.
-- **Ambiguous provider:** an `AMBIGUOUS` log entry means more than one provider
-  matches. The sync refuses to choose between them. Inspect the provider
-  entries and back up the config before correcting the duplicate.
-- **Hook not firing:** check that the plugin is enabled and Node.js is visible
-  to the ZCode app, then start a new session. An old `last-run.log` timestamp
-  can indicate disabled SessionStart sync or a broken installation; the
-  harmless tool-call Audit check above separately verifies PreToolUse.
-- **Unexpected blocks:** inspect the reason before changing settings. An
-  unreachable proxy, an HTTP error, an unreadable answer and an unknown
-  decision block by default. Fail-open changes those handled failures and
-  allows unchecked calls; use it only if that is the behavior you intend.
-- **Missing benign-call Audit entry:** check safety checking, `audit.enabled`
-  and `audit.log_allowed` first. Allowed-call logging can be off. Repeat the
-  check with a new harmless call and compare its time and session.
-- **Config paths and platform limits:** the sync uses
-  `~/.zcode/v2/config.json`. `~` means your home directory on that machine.
-  Cache and log paths use `$XDG_CACHE_HOME/modelwarden-zcode` when set, or
-  `~/.cache/modelwarden-zcode` otherwise. ZCode beta channels may use a
-  different config store. Network-mounted or cross-machine synchronized
-  ZCode config directories are unsupported by this sync.
+- **Proxy address changed:** update the provider entry's `baseURL` in ZCode — the
+  sync self-heals on the next session start (it matches by name or baseURL). If
+  the plugin checkout moved, re-add the local marketplace path and reinstall the
+  plugin — the next SessionStart re-syncs the models. If the model list silently
+  freezes on a stale catalog, check `last-run.log` for the "is the proxy address
+  still correct?" hint.
+- **ZCode app updated:** disable the plugin (Settings → Plugin Management), update
+  ZCode, run `node <script> --check`, and re-enable the plugin. If
+  `last-run.log` shows `SCHEMA-DRIFT`, the app stopped preserving plugin-written
+  entries — writes are latched off; re-verify the ZCode config schema, then
+  `--force` to clear.
+  Post-upgrade schema probes (sandbox: set `HOME`/`XDG_CACHE_HOME` to a scratch dir
+  with a `.zcode/v2/config.json` containing a `modelwarden` provider entry, quit
+  ZCode first for anything touching the real config):
+  1. run the script once in the sandbox — exit 0, zero stdout, config gains the
+     proxy catalog's models with `zcode.modalitiesConfigured` set;
+  2. run it again — config byte-identical (freshness cache-hit);
+  3. restart ZCode with the real config and confirm the provider entry still shows
+     `limit`, `modalities` and `zcode.modalitiesConfigured` (the app's zod
+     normalizer strips unknown sub-objects — that is what SCHEMA-DRIFT guards).
+  4. with ZCode running, live-check the synced state:
+     `jq '.provider | to_entries | map(select(.value.name == "modelwarden")) | .[0].value.models | keys | length' ~/.zcode/v2/config.json`
+     should equal the proxy's catalog count, and the cache ownership record
+     should be sane:
+     `jq -c '{own: (.ownership|length), pre: (.preexisting|length)}' ~/.cache/modelwarden-zcode/models.json`
+     (own ≥ pre always — plugin-created ids are own − pre).
+  If the picker doesn't reflect new models after a restart, inspect
+  `~/.zcode/v2/bots-model-cache.v2.json`.
+- **Hook not firing:** `last-run.log` mtime older than ~7 days ⇒ disabled plugin,
+  hook-schema breakage, or dead install. `/modelwarden-zcode:sync-models` reports it.
+- **Caveats:** ZCode beta channels may resolve a different config store (the plugin
+  syncs the stable path only). Dotfiles-synced `~/.zcode` across machines and
+  NFS/network mounts are unsupported.
 
-## If ZCode adds native model discovery
+## End of life
 
-Native discovery may replace the catalog-sync job, but this plugin also
-provides tool-call checks. Disabling or uninstalling it stops those checks as
-well. Review both jobs before removing it; hand-created provider entries are
-preserved while the sync runs.
+When ZCode ships native model discovery for custom providers, this plugin's job is
+done — uninstall it; your hand-created entries survive by design.
 
-## Source package
+## Maintainer reference and experimental installation
 
-The local marketplace uses the checked-in manifest and plugin members.
-Keep those files together when moving the marketplace to another directory.
+If you edit any file under `modelwarden/plugins/zcode_plugin/`, re-run the plugin tests (`node --test plugins/zcode_plugin/tests/*.test.mjs`) to verify hook and catalog sync behavior. Customers do not need the source checkout, smoke fixtures, or a binary rebuild to install the plugin.
+
+The experimental URL marketplace is
+`http://127.0.0.1:3758/routing/zcode-plugin-marketplace.json` on the default
+listener. It relies on ZCode's loopback-HTTP archive-install support and must
+not be the only installation path. Use it instead of a local marketplace,
+never alongside one with the same ID. URL installations use the plugin
+version as the update key. The downloaded-folder workflow above is the
+ordinary customer path.

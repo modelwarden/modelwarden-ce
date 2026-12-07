@@ -1,11 +1,16 @@
-//! Carried shell scripts: a shell given a script file inside an argument
-//! command (`echo x | xargs bash b.sh`, `find . -exec bash b.sh ';'`,
-//! `watch -x`, `trap`) was a heuristic Allow, never judged, while `bash b.sh`
-//! alone is `unresolved_script_execution`. The command facts place this one,
-//! so the `script_file_execution` vote now counts it. Commands are inert
-//! tool-call strings, never executed.
+//! Orchestrator #26391 item 7 (Reviewer; reviewer's note; probes
+//! `.internal/evidence/probe/`). Commands are inert tool-call
+//! strings, never executed; the proxy's names are composed from parts.
+//!
+//! Item 7: a shell given a script file inside an argument command
+//! (`echo x | xargs bash b.sh`, `find . -exec bash b.sh ';'`, `watch -x`,
+//! `trap`) was a heuristic Allow, never judged, while `bash b.sh` alone is
+//! `unresolved_script_execution`. W5M's text pass reads a shell's script only
+//! at command position; the command facts place this one, so the
+//! `script_file_execution` vote now counts it (`x79-p1`: 18 rows).
+//!
 
-use mw_core::command_facts::{Dialect, ExecContext, analyze};
+use mw_core::command_facts::{Dialect, analyze};
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};
 use serde_json::{Value, json};
@@ -15,7 +20,7 @@ const SCRIPT_FILE: &str = "script_file_execution";
 fn call(provider: &str, name: &str, arguments: Value) -> ToolCall {
     ToolCall {
         provider: provider.into(),
-        call_id: "carried-shell-script".into(),
+        call_id: "x79".into(),
         name: name.into(),
         arguments,
         index: None,
@@ -53,8 +58,11 @@ fn flag(reason: &str) -> HeuristicVerdict {
     HeuristicVerdict::Flag(reason.into())
 }
 
-/// A shell's literal script operand behind `xargs`, `find -exec`/`-execdir`/
-/// `-ok`, a direct wrapper inside them, `watch` and `trap`.
+// ------------------------------------------------------------------ item 7
+
+/// `x79-p1`'s Allow rows: a shell's literal script operand behind `xargs`,
+/// `find -exec`/`-execdir`/`-ok`, a direct wrapper inside them, `watch` and
+/// `trap`.
 const SHELL_SCRIPT_CARRIED: &[&str] = &[
     "echo x | xargs bash b.sh",
     "xargs -0 sh b.sh < list.txt",
@@ -89,6 +97,8 @@ fn a_shell_script_inside_an_argument_command_is_judged() {
             }
         }
     }
+    // Already flagged by another reason in the Bash form; the Codex forms
+    // were Allow (`x79-p1`, X04).
     let piped = "printf 'a' | xargs -0 sh b.sh";
     for (form, verdict) in verdicts(&engine, piped) {
         assert_ne!(verdict, HeuristicVerdict::Allow, "{form} {piped:?}");
@@ -109,6 +119,7 @@ fn shells_that_run_no_script_file_keep_their_reading() {
         "find . -type f -exec wc -l {} ';'",
         "git ls-files '*.sh' | xargs shellcheck",
         "find . -name '*.sh' -exec shellcheck {} +",
+        "bash -n b.sh",
     ] {
         assert_eq!(
             engine.evaluate(&bash(command)),
@@ -116,10 +127,6 @@ fn shells_that_run_no_script_file_keep_their_reading() {
             "bash {command:?}"
         );
     }
-    assert_eq!(
-        engine.evaluate(&bash("bash -n b.sh")),
-        HeuristicVerdict::Flag("unresolved_script_execution".to_string()),
-    );
     assert_eq!(
         engine.evaluate(&bash("bash b.sh")),
         flag("unresolved_script_execution")
@@ -130,38 +137,31 @@ fn shells_that_run_no_script_file_keep_their_reading() {
     );
 }
 
-/// Carried scripts are placed under `ExecContext::ArgumentCommand` and routed
-/// through `script_file_execution`, including when options like `-o pipefail`
-/// precede the script operand.
+/// The Judge is told which file and which shell: the script is listed as not
+/// read in advance, by its interpreter, and only named (an argument
+/// command's file is never shown up front, review #13137 (i)).
 #[test]
-fn the_carried_script_is_placed_and_routed_with_its_shell() {
-    let engine = HeuristicEngine::new();
-    for command in [
+fn the_carried_script_is_named_with_its_shell() {
+    let runs = mw_core::heuristic::unrecorded_local_script_runs(&analyze(
+        Dialect::PosixShell,
         "echo x | xargs bash scripts/b.sh",
+    ));
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].path, "scripts/b.sh");
+    assert_eq!(runs[0].interpreter.as_deref(), Some("bash"));
+    assert!(!runs[0].placed_by_spelling);
+    // `-o` takes a value: the script is the word after it.
+    let runs = mw_core::heuristic::unrecorded_local_script_runs(&analyze(
+        Dialect::PosixShell,
         "echo x | xargs bash -o pipefail scripts/b.sh",
-    ] {
-        let facts = analyze(Dialect::PosixShell, command);
-        assert!(
-            facts.executions.iter().any(|execution| {
-                execution.program.normalized == "bash"
-                    && execution
-                        .context
-                        .contains(&ExecContext::ArgumentCommand("xargs".into()))
-                    && execution.argv.iter().any(|arg| arg == "scripts/b.sh")
-            }),
-            "expected carried bash execution in {command:?}: {facts:?}"
-        );
-        assert_eq!(
-            engine.evaluate(&bash(command)),
-            flag(SCRIPT_FILE),
-            "{command:?}"
-        );
-    }
+    ));
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].path, "scripts/b.sh");
 }
 
-/// Scope: a shell at command position stays W5M's. With W5M's row switched
-/// off, `bash scripts/b.sh` never becomes a script-file run here, while the
-/// same shell inside `xargs` still is.
+/// Item 7's scope: a shell at command position stays W5M's. With W5M's row
+/// switched off, `bash scripts/b.sh` never becomes a script-file run here,
+/// while the same shell inside `xargs` still is.
 #[test]
 fn a_shell_at_command_position_stays_w5ms() {
     let w5m_off = HeuristicEngine::with_patterns(
@@ -225,8 +225,8 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh"];
 const OPTIONS: &[&str] = &["", "-x ", "-e ", "-u ", "-o pipefail ", "-eu "];
 const SCRIPTS: &[&str] = &["b.sh", "./scripts/b.sh", "tools/run.bash", "deploy"];
 
-/// Invariant: a shell given a literal script file inside an argument command
-/// is never a heuristic Allow; the same shell given inline code or a
+/// Invariant (item 7): a shell given a literal script file inside an argument
+/// command is never a heuristic Allow; the same shell given inline code or a
 /// parse-only check never raises `script_file_execution`.
 #[test]
 fn seeded_sweep_carried_shell_scripts() {

@@ -1,6 +1,6 @@
 //! Real SMTP AUTH acceptance with a disposable CA trusted only by a child test.
 //! The release sender retains its normal certificate and hostname verification.
-use super::{config, credential_directory};
+use super::{config, credential_directory, send_test_loopback};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mw_core::{
     config::ModelWardenConfig, credentials::SecretReference,
@@ -8,7 +8,6 @@ use mw_core::{
     sensitive_file::write_sensitive_file_async,
 };
 use mw_proxy::notifications::NotificationTestSendError;
-use mw_proxy::notifications::send_test_notification;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_rustls::{
@@ -299,11 +298,11 @@ async fn child(root: &Path) {
     );
     let ch = &cfg.alerting.notification_channels[0];
     for prepared in [admitted, retained, reloaded.clone()] {
-        send_test_notification(prepared.resolve(ch).unwrap())
+        send_test_loopback(prepared.resolve(ch).unwrap())
             .await
             .unwrap();
     }
-    let error = send_test_notification(reloaded.resolve(ch).unwrap())
+    let error = send_test_loopback(reloaded.resolve(ch).unwrap())
         .await
         .unwrap_err();
     assert_eq!(error, NotificationTestSendError::Smtp);

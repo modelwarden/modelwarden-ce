@@ -29,12 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const FILE_NAME: &str = "model-facts.json";
-pub const ORDINARY_PROVIDER_API_SOURCE: &str = "ordinary_provider_api_v1";
 const SCHEMA_VERSION: u32 = 1;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BINDINGS: usize = 512;
@@ -263,17 +261,9 @@ pub struct BindingFacts {
 }
 
 impl ModelFact {
-    /// Only explicitly ordinary provider observations may serve from disk.
-    pub fn is_eligible(&self) -> bool {
-        self.source == ORDINARY_PROVIDER_API_SOURCE
-    }
-
-    /// An eligible ordinary fact as a discovery limit. Quarantined legacy
-    /// reports return None and cannot seed advertisement/context stores.
-    pub fn limit(&self) -> Option<crate::config::ModelLimitConfig> {
-        if !self.is_eligible() {
-            return None;
-        }
+    /// The discovery-limit projection of this fact. Used to seed the
+    /// advertisement/context stores after a restart.
+    pub fn limit(&self) -> crate::config::ModelLimitConfig {
         let mut variants = serde_json::Map::new();
         for level in &self.levels {
             let wire = level.wire.clone().unwrap_or_else(|| level.level.clone());
@@ -282,14 +272,14 @@ impl ModelFact {
                 serde_json::json!({"reasoningEffort": wire, "reasoning_effort": wire}),
             );
         }
-        Some(crate::config::ModelLimitConfig {
+        crate::config::ModelLimitConfig {
             context: self.context.unwrap_or(0),
             output: self.output.unwrap_or(0),
             reasoning: (!self.levels.is_empty()).then_some(true),
             variants: (!variants.is_empty()).then(|| Value::Object(variants)),
             capabilities: self.capabilities.clone(),
             ..Default::default()
-        })
+        }
     }
 }
 
@@ -462,7 +452,8 @@ fn validate_capabilities(value: &Value) -> Result<(), String> {
     let Some(object) = value.as_object() else {
         return Err("capabilities must be an object".into());
     };
-    if !json_within_limit(value, MAX_CAPABILITIES_BYTES, false) {
+    let serialized = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if serialized.len() > MAX_CAPABILITIES_BYTES {
         return Err("capabilities too large".into());
     }
     for (key, value) in object {
@@ -487,7 +478,7 @@ fn validate_fact(model: &str, fact: &ModelFact) -> Result<(), String> {
     if !bounded_text(model) {
         return Err("invalid model id".into());
     }
-    if fact.source != "provider_api" && !fact.is_eligible() {
+    if fact.source != "provider_api" {
         return Err("unsupported source".into());
     }
     if observed_at_epoch(&fact.observed_at).is_none() {
@@ -541,258 +532,6 @@ fn parse_file(content: &str) -> Result<BTreeMap<String, BindingFacts>, String> {
     Ok(accepted)
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct FactIdentityRef<'a> {
-    provider_ref: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    scheme: &'a str,
-    endpoint_host: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    port: Option<u16>,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    path_digest: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    models_dev_provider: Option<&'a str>,
-}
-
-impl<'a> FactIdentityRef<'a> {
-    fn from_identity(identity: &'a BindingIdentity) -> Self {
-        Self {
-            provider_ref: &identity.provider_ref,
-            scheme: &identity.scheme,
-            endpoint_host: &identity.endpoint_host,
-            port: identity.port,
-            path_digest: &identity.path_digest,
-            models_dev_provider: identity.models_dev_provider.as_deref(),
-        }
-    }
-
-    fn from_binding(binding: &'a BindingFacts) -> Self {
-        Self {
-            provider_ref: &binding.provider_ref,
-            scheme: &binding.scheme,
-            endpoint_host: &binding.endpoint_host,
-            port: binding.port,
-            path_digest: &binding.path_digest,
-            models_dev_provider: binding.models_dev_provider.as_deref(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ProspectiveBinding<'a> {
-    #[serde(flatten)]
-    identity: FactIdentityRef<'a>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    models: BTreeMap<&'a str, &'a ModelFact>,
-}
-
-type ProspectiveFacts<'a> = BTreeMap<String, ProspectiveBinding<'a>>;
-
-#[derive(Serialize)]
-struct FactsEnvelope<'a, T> {
-    schema_version: u32,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    facts: &'a BTreeMap<String, T>,
-}
-
-struct CappedWriter<W> {
-    inner: W,
-    remaining: usize,
-}
-
-impl<W: Write> Write for CappedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "model facts byte limit",
-            ));
-        }
-        self.inner.write_all(bytes)?;
-        self.remaining -= bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-fn json_within_limit<T: Serialize>(value: &T, limit: usize, pretty: bool) -> bool {
-    let mut writer = CappedWriter {
-        inner: io::sink(),
-        remaining: limit,
-    };
-    (if pretty {
-        serde_json::to_writer_pretty(&mut writer, value)
-    } else {
-        serde_json::to_writer(&mut writer, value)
-    })
-    .is_ok()
-}
-
-fn prospective_fits(facts: &ProspectiveFacts<'_>) -> bool {
-    facts.len() <= MAX_BINDINGS
-        && json_within_limit(
-            &FactsEnvelope {
-                schema_version: SCHEMA_VERSION,
-                facts,
-            },
-            MAX_FILE_BYTES,
-            true,
-        )
-}
-
-struct QuarantinedRow<'a> {
-    fingerprint: String,
-    identity: FactIdentityRef<'a>,
-    model: &'a str,
-    fact: &'a ModelFact,
-    observed_at: i64,
-}
-
-fn set_quarantine_prefix<'a>(
-    facts: &mut ProspectiveFacts<'a>,
-    rows: &[QuarantinedRow<'a>],
-    current: &mut usize,
-    target: usize,
-) {
-    if target > *current {
-        for row in &rows[*current..target] {
-            let empty = facts.get_mut(&row.fingerprint).is_some_and(|binding| {
-                binding.models.remove(row.model);
-                binding.models.is_empty()
-            });
-            if empty {
-                facts.remove(&row.fingerprint);
-            }
-        }
-    } else {
-        for row in &rows[target..*current] {
-            facts
-                .entry(row.fingerprint.clone())
-                .or_insert_with(|| ProspectiveBinding {
-                    identity: row.identity,
-                    models: BTreeMap::new(),
-                })
-                .models
-                .insert(row.model, row.fact);
-        }
-    }
-    *current = target;
-}
-
-fn fit_prospective(facts: &mut ProspectiveFacts<'_>) -> bool {
-    // Model pressure cannot be hidden by a later whole-binding eviction.
-    for binding in facts.values_mut() {
-        let excess = binding.models.len().saturating_sub(MAX_MODELS_PER_BINDING);
-        if excess == 0 {
-            continue;
-        }
-        let mut quarantine = binding
-            .models
-            .iter()
-            .filter(|(_, fact)| !fact.is_eligible())
-            .map(|(&model, fact)| {
-                (
-                    observed_at_epoch(&fact.observed_at).unwrap_or(i64::MIN),
-                    model,
-                )
-            })
-            .collect::<Vec<_>>();
-        if quarantine.len() < excess {
-            return false;
-        }
-        quarantine.sort_unstable();
-        for (_, model) in quarantine.into_iter().take(excess) {
-            binding.models.remove(model);
-        }
-    }
-    if prospective_fits(facts) {
-        return true;
-    }
-
-    let mut quarantine = Vec::new();
-    for (fingerprint, binding) in facts.iter() {
-        for (&model, &fact) in &binding.models {
-            if !fact.is_eligible() {
-                quarantine.push(QuarantinedRow {
-                    fingerprint: fingerprint.clone(),
-                    identity: binding.identity,
-                    model,
-                    fact,
-                    observed_at: observed_at_epoch(&fact.observed_at).unwrap_or(i64::MIN),
-                });
-            }
-        }
-    }
-    quarantine.sort_unstable_by(|left, right| {
-        (left.observed_at, &left.fingerprint, left.model).cmp(&(
-            right.observed_at,
-            &right.fingerprint,
-            right.model,
-        ))
-    });
-    let mut prefix = 0;
-    set_quarantine_prefix(facts, &quarantine, &mut prefix, quarantine.len());
-    if facts.len() > MAX_BINDINGS {
-        // Preserve the existing binding-age policy after quarantine is gone.
-        let mut ages = facts
-            .iter()
-            .map(|(fingerprint, binding)| {
-                let age = binding
-                    .models
-                    .values()
-                    .filter_map(|fact| observed_at_epoch(&fact.observed_at))
-                    .max()
-                    .unwrap_or(i64::MIN);
-                (age, fingerprint.clone())
-            })
-            .collect::<Vec<_>>();
-        ages.sort_unstable();
-        let excess = facts.len() - MAX_BINDINGS;
-        for (_, fingerprint) in ages.into_iter().take(excess) {
-            facts.remove(&fingerprint);
-        }
-        return prospective_fits(facts);
-    }
-    // Byte pressure alone must never evict ordinary rows.
-    if !prospective_fits(facts) {
-        return false;
-    }
-
-    // Find only the quarantine prefix needed for the final encoded bounds.
-    let (mut low, mut high) = (0, quarantine.len());
-    while low < high {
-        let middle = low + (high - low) / 2;
-        set_quarantine_prefix(facts, &quarantine, &mut prefix, middle);
-        if prospective_fits(facts) {
-            high = middle;
-        } else {
-            low = middle + 1;
-        }
-    }
-    set_quarantine_prefix(facts, &quarantine, &mut prefix, low);
-    true
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FactWriteOutcome {
-    Committed,
-    NotReplaced,
-    Replaced,
-}
-
-// The outcome depends only on was_replaced(), never on a token or fingerprint.
-fn replacement_error_outcome(was_replaced: bool) -> FactWriteOutcome {
-    if was_replaced {
-        FactWriteOutcome::Replaced
-    } else {
-        FactWriteOutcome::NotReplaced
-    }
-}
-
 impl ModelFactsStore {
     /// Attach the state-file path. First call wins (startup contract).
     pub fn set_path(&self, path: &Path) {
@@ -835,130 +574,82 @@ impl ModelFactsStore {
         }
     }
 
-    /// Record structurally valid ordinary observations transactionally.
-    /// Counts retain the existing per-input semantics, including updates.
+    /// Record live observations; one atomic write for the batch. Returns the
+    /// number of facts accepted.
     pub fn record_many(&self, facts: &[LoadedFact]) -> usize {
-        self.record_many_with_writer(facts, |path, bytes| {
-            match write_protected_file_sync(path, bytes) {
-                Ok(()) => FactWriteOutcome::Committed,
-                Err(error) => replacement_error_outcome(error.was_replaced()),
-            }
-        })
-    }
-
-    fn record_many_with_writer(
-        &self,
-        facts: &[LoadedFact],
-        writer: impl FnOnce(&Path, &[u8]) -> FactWriteOutcome,
-    ) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut proposed: ProspectiveFacts<'_> = inner
-            .facts
-            .iter()
-            .map(|(key, binding)| {
-                (
-                    key.clone(),
-                    ProspectiveBinding {
-                        identity: FactIdentityRef::from_binding(binding),
-                        models: binding
-                            .models
-                            .iter()
-                            .map(|(model, fact)| (model.as_str(), fact))
-                            .collect(),
-                    },
-                )
-            })
-            .collect();
         let mut recorded = 0;
         for loaded in facts {
-            if !loaded.fact.is_eligible()
-                || validate_identity(&loaded.identity).is_err()
+            if validate_identity(&loaded.identity).is_err()
                 || validate_fact(&loaded.model, &loaded.fact).is_err()
             {
                 continue;
             }
-            let binding = proposed
-                .entry(loaded.identity.fingerprint())
-                .or_insert_with(|| ProspectiveBinding {
-                    identity: FactIdentityRef::from_identity(&loaded.identity),
+            let fingerprint = loaded.identity.fingerprint();
+            let binding = inner
+                .facts
+                .entry(fingerprint)
+                .or_insert_with(|| BindingFacts {
+                    provider_ref: loaded.identity.provider_ref.clone(),
+                    scheme: loaded.identity.scheme.clone(),
+                    endpoint_host: loaded.identity.endpoint_host.clone(),
+                    port: loaded.identity.port,
+                    path_digest: loaded.identity.path_digest.clone(),
+                    models_dev_provider: loaded.identity.models_dev_provider.clone(),
                     models: BTreeMap::new(),
                 });
-            let previous = binding.models.insert(loaded.model.as_str(), &loaded.fact);
-            // Eligible input cannot reduce the distinct ordinary model count.
-            if previous.is_none_or(|fact| !fact.is_eligible())
-                && binding
-                    .models
-                    .values()
-                    .filter(|fact| fact.is_eligible())
-                    .take(MAX_MODELS_PER_BINDING + 1)
-                    .count()
-                    > MAX_MODELS_PER_BINDING
-            {
-                return 0;
-            }
+            binding
+                .models
+                .insert(loaded.model.clone(), loaded.fact.clone());
             recorded += 1;
         }
-        if recorded == 0 || !fit_prospective(&mut proposed) {
-            return 0;
-        }
-        // Only the final bounded state gets an owned payload clone.
-        let next: BTreeMap<String, BindingFacts> = proposed
-            .into_iter()
-            .map(|(key, binding)| {
-                let identity = binding.identity;
-                (
-                    key,
-                    BindingFacts {
-                        provider_ref: identity.provider_ref.to_owned(),
-                        scheme: identity.scheme.to_owned(),
-                        endpoint_host: identity.endpoint_host.to_owned(),
-                        port: identity.port,
-                        path_digest: identity.path_digest.to_owned(),
-                        models_dev_provider: identity.models_dev_provider.map(str::to_owned),
-                        models: binding
-                            .models
-                            .into_iter()
-                            .map(|(model, fact)| (model.to_owned(), (*fact).clone()))
-                            .collect(),
-                    },
-                )
-            })
-            .collect();
-        let mut bytes = CappedWriter {
-            inner: Vec::new(),
-            remaining: MAX_FILE_BYTES,
-        };
-        if serde_json::to_writer_pretty(
-            &mut bytes,
-            &FactsEnvelope {
-                schema_version: SCHEMA_VERSION,
-                facts: &next,
-            },
-        )
-        .is_err()
-        {
-            return 0;
-        }
-        let outcome = inner
-            .path
-            .as_deref()
-            .map_or(FactWriteOutcome::Committed, |path| {
-                writer(path, &bytes.inner)
-            });
-        match outcome {
-            FactWriteOutcome::NotReplaced => {
-                tracing::warn!("model facts write was not replaced; retaining prior state");
-                0
-            }
-            FactWriteOutcome::Committed | FactWriteOutcome::Replaced => {
-                if outcome == FactWriteOutcome::Replaced {
-                    tracing::warn!(
-                        "model facts were replaced, but durability or security confirmation was incomplete"
-                    );
+        while inner.facts.len() > MAX_BINDINGS {
+            let oldest = inner
+                .facts
+                .iter()
+                .min_by_key(|(_, binding)| {
+                    binding
+                        .models
+                        .values()
+                        .filter_map(|fact| observed_at_epoch(&fact.observed_at))
+                        .max()
+                        .unwrap_or(i64::MIN)
+                })
+                .map(|(fingerprint, _)| fingerprint.clone());
+            match oldest {
+                Some(fingerprint) => {
+                    inner.facts.remove(&fingerprint);
                 }
-                inner.facts = next;
-                recorded
+                None => break,
             }
+        }
+        if recorded > 0 {
+            Self::persist_locked(&inner);
+        }
+        recorded
+    }
+
+    fn persist_locked(inner: &Inner) {
+        let Some(path) = &inner.path else {
+            return;
+        };
+        let file = FactsFile {
+            schema_version: SCHEMA_VERSION,
+            facts: inner.facts.clone(),
+        };
+        let serialized = match serde_json::to_string_pretty(&file) {
+            Ok(serialized) => serialized,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed serializing model facts");
+                return;
+            }
+        };
+        if let Err(error) = write_protected_file_sync(path, serialized.as_bytes()) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error.into_parts().1,
+                "failed persisting model facts"
+            );
         }
     }
 
@@ -971,7 +662,6 @@ impl ModelFactsStore {
             .facts
             .get(&identity.fingerprint())
             .and_then(|binding| binding.models.get(model))
-            .filter(|fact| fact.is_eligible())
     }
 
     /// The fresh fact for one binding and model.
@@ -1005,7 +695,7 @@ impl ModelFactsStore {
                 continue;
             }
             for (model, fact) in &binding.models {
-                if fact.is_eligible() && is_fresh(fact, max_age_days, now) {
+                if is_fresh(fact, max_age_days, now) {
                     out.push(LoadedFact {
                         identity: identity.clone(),
                         model: model.clone(),
@@ -1052,7 +742,7 @@ impl ModelFactsStore {
         now: i64,
     ) -> Option<crate::config::ModelLimitConfig> {
         self.fact_for(identity, model, max_age_days, now)
-            .and_then(|fact| fact.limit())
+            .map(|fact| fact.limit())
     }
 
     /// Admin listing, deterministic and fresh-marked.
@@ -1061,16 +751,13 @@ impl ModelFactsStore {
         let mut rows = Vec::new();
         for binding in inner.facts.values() {
             for (model, fact) in &binding.models {
-                if !fact.is_eligible() {
-                    continue;
-                }
                 rows.push(ModelFactView {
                     provider_ref: binding.provider_ref.clone(),
                     endpoint_host: binding.endpoint_host.clone(),
                     models_dev_provider: binding.models_dev_provider.clone(),
                     model: model.clone(),
                     observed_at: fact.observed_at.clone(),
-                    source: "provider_api".into(),
+                    source: fact.source.clone(),
                     fresh: is_fresh(fact, max_age_days, now),
                     levels: fact.levels.clone(),
                     context: fact.context,
@@ -1089,13 +776,7 @@ impl ModelFactsStore {
         let cleared = inner
             .facts
             .values()
-            .map(|binding| {
-                binding
-                    .models
-                    .values()
-                    .filter(|fact| fact.is_eligible())
-                    .count()
-            })
+            .map(|binding| binding.models.len())
             .sum();
         inner.facts.clear();
         if let Some(path) = &inner.path
@@ -1112,26 +793,29 @@ impl ModelFactsStore {
             .unwrap_or_else(|e| e.into_inner())
             .facts
             .values()
-            .map(|binding| {
-                binding
-                    .models
-                    .values()
-                    .filter(|fact| fact.is_eligible())
-                    .count()
-            })
+            .map(|binding| binding.models.len())
             .sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Return all known discovered model names recorded in the store.
+    pub fn all_model_names(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .facts
+            .values()
+            .flat_map(|binding| binding.models.keys().cloned())
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    include!("model_facts_provenance_tests.rs");
 
     struct TempPath {
         file: PathBuf,
@@ -1201,7 +885,7 @@ mod tests {
     fn fact(level: &str, wire: &str, context: u64) -> ModelFact {
         ModelFact {
             observed_at: "2026-10-20T12:00:00Z".into(),
-            source: ORDINARY_PROVIDER_API_SOURCE.into(),
+            source: "provider_api".into(),
             levels: vec![PersistedLevel {
                 level: level.into(),
                 wire: Some(wire.into()),
@@ -1509,7 +1193,7 @@ mod tests {
                 legacy_key: {
                     "provider_ref": "primary",
                     "endpoint_host": "one.example",
-                    "models": { "legacy-model": legacy_fact("low", "low", 111_000) }
+                    "models": { "legacy-model": fact("low", "low", 111_000) }
                 },
                 current.fingerprint(): {
                     "provider_ref": "primary",
@@ -1625,7 +1309,7 @@ mod tests {
         assert!(store.fact_for(&second, "m", 0, 0).is_none());
     }
 
-    /// A fact can only narrow. An unknown field is never dropped
+    /// review #9394: a fact can only narrow. An unknown field is never dropped
     /// field-by-field; the whole file is refused and the store starts empty.
     ///
     /// Each half carries a positive control: the same document WITHOUT the

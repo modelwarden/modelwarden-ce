@@ -68,8 +68,10 @@ fn lookup(
             command,
             tool_name: "bash",
             route_scope: route,
+            context_scope: None,
             workspace_root: Path::new("/work/project"),
             now: at,
+            allow_live_judge: false,
         })
         .unwrap()
 }
@@ -115,8 +117,10 @@ fn defaults_are_off_config_roundtrips_and_invalid_limits_are_rejected_even_off()
             command: "pwd",
             tool_name: "bash",
             route_scope: None,
+            context_scope: None,
             workspace_root: Path::new("/work"),
             now: now(),
+            allow_live_judge: false
         }),
         Err(AllocationError::Disabled)
     );
@@ -680,12 +684,13 @@ fn persisted_dual_gate_is_bounded_and_expiry_clears_streak_without_reviving_entr
                 command: "git status",
                 tool_name: "bash",
                 route_scope: None,
+                context_scope: None,
                 workspace_root: Path::new("/work"),
                 now: now(),
+                allow_live_judge: true
             })
             .unwrap()
-            .is_none(),
-        "unpinned live-judge allocations are inactive in Community Edition"
+            .is_some()
     );
     let at = now() + TimeDelta::days(31);
     store

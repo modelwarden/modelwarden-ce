@@ -1,4 +1,4 @@
-//! Gated fake judge: every evaluation announces itself on
+//! Gated fake judge (plan §7.0): every evaluation announces itself on
 //! `arrivals` and waits for one `release` permit, so a test controls exactly
 //! how many judge calls are in flight. `respond_500` makes the judge fail
 //! (no verdict), like a provider error.
@@ -110,6 +110,7 @@ impl JudgeEvaluator for GatedJudge {
             suggestions: Vec::new(),
             tier: "test".into(),
             judge_model: Some("gated-judge".into()),
+            verdict_floors: Default::default(),
         });
         JudgeEngineOutcome {
             verdict,

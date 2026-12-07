@@ -44,7 +44,7 @@ impl Fixture {
         .unwrap();
         let mut config = ModelWardenConfig::default_valid();
         config.judge.share_file_contents = true;
-        config.judge.blocked_prefixes.clear();
+        config.judge.read_lists.host_mut().blocked_prefixes.clear();
         Self {
             _directory: directory,
             top,
@@ -86,23 +86,31 @@ impl Fixture {
             root: Ok(self.root.clone()),
             private_dirs: vec![self.private.clone()],
             private_config_files: Vec::new(),
+            root_unknown_config: Default::default(),
             boundary: None,
             home: None,
             install_files: Vec::new(),
             config_secret_files: Vec::new(),
             secret_dirs: Vec::new(),
             startup_homes: Vec::new(),
+            #[cfg(not(windows))]
             mount_root: PathBuf::from("/mnt"),
             share: self.config.judge.share_file_contents,
+            show_arguments: self.config.judge.include_tool_args,
             redact_keys: self.config.redact_keys.clone(),
             dlp: Arc::new(mw_core::dlp::DlpEngine::from_config(&self.config.dlp)),
             refusals: RefusalTally::default(),
             refusal_roots: RefusalPathRoots::from_env(),
-            blocked_prefixes: self.config.judge.blocked_prefixes.clone(),
+            lists: super::path_lists::PathLists::from_config(
+                &self.config,
+                mw_core::config::ClientOs::host(),
+            ),
+            client_os: mw_core::config::ClientOs::host(),
             visible_runners: self.config.heuristics.visible_command_programs.clone(),
+            trusted_programs: self.config.judge.trusted_programs.clone(),
             command_scope: None,
             relative_caveat: None,
-            executed_max_bytes: super::executed::executed_file_max_bytes(&self.config),
+            executed_max_bytes: super::executed::EXECUTED_FILE_MAX_BYTES,
             scoped_bounds: super::executed::scoped_file_read_bounds(&self.config),
             windows_paths: cfg!(windows),
             role: std::sync::atomic::AtomicU8::new(role_index(JudgeUnavailableKind::Tool)),
@@ -147,11 +155,20 @@ fn call(command: &str) -> ToolCall {
     }
 }
 
-/// Whether the scope holds an executed (whole-read) grant for `path`, as
-/// opposed to the data branch's read of a literal it names.
+/// Round 3, A: whether the scope holds an executed (whole-read) grant for
+/// `path`, as opposed to the data branch's read of a literal it names.
 fn executed_grant(guard: &JudgeFileGuard<'_>, path: &str) -> bool {
     let canonical = Path::new(path).canonicalize().unwrap();
     guard.command_scope.as_ref().unwrap().admits(&canonical)
+}
+
+/// Root condition (review #16280, #16297; the owner's ruling: file access
+/// is a block-list, never a fence): the judge's own read of a file outside
+/// the root that no grant covers is a data read now. What these rows pin
+/// stays: nothing grants it as a file the call runs (no whole read, never
+/// searched for children).
+async fn data_read_only(guard: &JudgeFileGuard<'_>, path: &str) -> bool {
+    !executed_grant(guard, path) && guard.read_file(path).await.is_ok()
 }
 
 fn snippet<'a>(context: &'a JudgeContext, path: &str) -> Option<&'a ReferencedScriptSnippet> {
@@ -184,9 +201,10 @@ async fn files_a_script_runs_or_passes_on_are_shown_with_their_origin() {
     );
     assert_eq!(counts.scripts_hydrated, 3);
 
-    // The judge's own read tool now admits exactly those files.
+    // The judge's own read tool now admits exactly those files as run.
     assert!(guard.read_file(&f.tool("inner.sh")).await.is_ok());
-    assert!(guard.read_file(&f.tool("unreferenced.sh")).await.is_err());
+    assert!(executed_grant(&guard, &f.tool("inner.sh")));
+    assert!(data_read_only(&guard, &f.tool("unreferenced.sh")).await);
 }
 
 #[tokio::test]
@@ -203,7 +221,7 @@ async fn depth_is_two_and_unresolved_words_read_nothing() {
             .iter()
             .all(|script| !script.content.contains("deeper-mark"))
     );
-    assert!(guard.read_file(&f.tool("deeper.sh")).await.is_err());
+    assert!(data_read_only(&guard, &f.tool("deeper.sh")).await);
 }
 
 #[tokio::test]
@@ -268,10 +286,10 @@ async fn share_off_reads_no_nested_file() {
     );
 }
 
-/// §0a step 9b: a script the command runs by a relative name after a proved
-/// `cd` is a parent like any other, so the files it runs are shown. Its shown
-/// name was matched against the starting folder and never found, so nothing it
-/// ran was searched.
+/// §0a step 9b (review #14066, review #14166): a script the command runs by a
+/// relative name after a proved `cd` is a parent like any other, so the files
+/// it runs are shown. Its shown name was matched against the starting folder
+/// and never found, so nothing it ran was searched.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_script_run_after_a_proved_cd_is_searched_for_the_files_it_runs() {
@@ -295,8 +313,8 @@ async fn a_script_run_after_a_proved_cd_is_searched_for_the_files_it_runs() {
         );
     }
 
-    // A decoy of the same name in the starting folder runs another script. What
-    // is searched is the text of the file that runs.
+    // review #14187: a decoy of the same name in the starting folder runs
+    // another script. What is searched is the text of the file that runs.
     std::fs::write(
         f.root.join("tool.sh"),
         format!("#!/bin/bash\nbash {}\n", f.tool("deeper.sh")),
@@ -335,7 +353,7 @@ async fn a_script_run_after_a_proved_cd_is_searched_for_the_files_it_runs() {
         assert_eq!(counts.scripts_hydrated, 2);
         assert_eq!(counts.scripts_unavailable, 0);
         // Nothing else in that folder becomes readable.
-        assert!(guard.read_file(&f.tool("unreferenced.sh")).await.is_err());
+        assert!(data_read_only(&guard, &f.tool("unreferenced.sh")).await);
     }
 
     // An assumed `cd` with both files present: the reader refuses the name as
@@ -404,7 +422,7 @@ async fn literal_cd_launch_hydrates_direct_quoted_and_double_dash_scripts() {
             .count(),
         4
     );
-    assert!(guard.read_file(&f.tool("unreferenced.sh")).await.is_err());
+    assert!(data_read_only(&guard, &f.tool("unreferenced.sh")).await);
     assert!(guard.list_directory(tools.to_str().unwrap()).await.is_err());
     assert!(guard.list_directory(&f.tool("rel")).await.is_err());
 }
@@ -425,7 +443,7 @@ async fn literal_cd_candidates_retain_private_credential_symlink_and_prefix_guar
         ),
     )
     .unwrap();
-    f.config.judge.blocked_prefixes = vec![f.tool("blocked.py")];
+    f.config.judge.read_lists.host_mut().blocked_prefixes = vec![f.tool("blocked.py")];
 
     let guard = f.guard();
     let (context, counts) = f.hydrate(&guard).await;
@@ -472,8 +490,8 @@ async fn literal_cd_hydration_keeps_the_per_parent_cap_and_shows_children_whole(
         body.push_str(&format!("python3 {name}\n"));
     }
     std::fs::write(f.tool("run-live.sh"), body).unwrap();
-    // An executed child is shown whole, past the configured line bound; a
-    // parent names at most eight children.
+    // Round 3, A (review #15328): an executed child is shown whole, past
+    // the configured line bound; a parent names at most eight children.
     f.config.judge.script_inspection_lines = 12;
     let guard = f.guard();
     let (context, counts) = f.hydrate(&guard).await;
@@ -492,12 +510,12 @@ async fn literal_cd_hydration_keeps_the_per_parent_cap_and_shows_children_whole(
     for index in super::nested::MAX_PER_PARENT..10 {
         let path = f.tool(&format!("child-{index}.py"));
         assert!(snippet(&context, &path).is_none());
-        assert!(guard.read_file(&path).await.is_err());
+        assert!(data_read_only(&guard, &path).await);
     }
 }
 
 #[tokio::test]
-async fn passed_reviewer_launch_reuses_or_repairs_its_existing_context_slot() {
+async fn passed_launcher_reuses_or_repairs_its_existing_context_slot() {
     for initially_readable in [false, true] {
         let mut f = Fixture::passed_script("launch.sh", "#!/bin/bash\necho launch-mark\n");
         let tools = f.top.join("tools");
@@ -532,9 +550,9 @@ async fn passed_reviewer_launch_reuses_or_repairs_its_existing_context_slot() {
         let (mut context, mut counts) = f.initial_context(&guard).await;
         let launch = f.tool("launch.sh");
         let initial = snippet(&context, &launch).expect("legacy hydration has a launch slot");
-        // Candidate B: the token scan's slot for the passed file outside the
-        // root says the judge may read it on request; the passed loop then
-        // repairs that slot.
+        // Candidate B (review #15995): the token scan's slot for the passed
+        // file outside the root says the judge may read it on request; the
+        // passed loop then repairs that slot.
         assert_eq!(
             initial
                 .content
@@ -612,8 +630,8 @@ async fn passed_reviewer_launch_reuses_or_repairs_its_existing_context_slot() {
                 .all(|s| !s.content.contains("control-depth-three-mark"))
         );
         if !initially_readable {
-            assert!(guard.read_file(&f.tool("unreferenced.sh")).await.is_err());
-            assert!(guard.read_file(&control).await.is_err());
+            assert!(data_read_only(&guard, &f.tool("unreferenced.sh")).await);
+            assert!(data_read_only(&guard, &control).await);
         }
     }
 }
@@ -692,18 +710,18 @@ async fn passed_parent_requires_a_single_literal_absolute_shell_argument() {
         let guard = f.guard();
         let (context, _) = f.hydrate(&guard).await;
         assert!(snippet(&context, &child).is_none(), "{case}");
-        assert!(guard.read_file(&child).await.is_err(), "{case}");
+        assert!(data_read_only(&guard, &child).await, "{case}");
         assert!(
             !executed_grant(&guard, &launch),
             "{case}: no lasting candidate grant"
         );
-        // The judge's own read of a launcher the call names as a literal
-        // absolute word is a data read; the others name it through a climb, a
-        // variable, a longer word or an expansion.
-        assert_eq!(
+        // Round 3, A (review #15357): the judge's own read of a launcher is a
+        // data read. Root condition (review #16297): whether the call names it
+        // as a literal word, or through a climb, a variable, a longer word or
+        // an expansion, no longer matters.
+        assert!(
             guard.read_file(&launch).await.is_ok(),
-            case.starts_with("non-shell"),
-            "{case}: a data read only when the call names it"
+            "{case}: a data read"
         );
         assert!(
             context
@@ -731,10 +749,10 @@ async fn passed_parent_requires_an_executed_shell_receiver() {
         let (context, _) = f.hydrate(&guard).await;
         assert!(snippet(&context, &child).is_none());
         assert!(!executed_grant(&guard, &launch), "{data_only}");
-        // The call names the launcher literally, so the judge's own read of it
-        // is a data read; its child stays refused.
+        // Round 3, A: the call names the launcher literally, so the judge's
+        // own read of it is a data read; its child stays refused.
         assert!(guard.read_file(&launch).await.is_ok(), "{data_only}");
-        assert!(guard.read_file(&child).await.is_err());
+        assert!(data_read_only(&guard, &child).await);
     }
 }
 
@@ -752,7 +770,7 @@ async fn passed_parent_children_never_become_another_parent_generation() {
         Some("run by launch.sh, itself only passed on, not shown to run")
     );
     assert!(snippet(&context, &deeper).is_none());
-    assert!(guard.read_file(&deeper).await.is_err());
+    assert!(data_read_only(&guard, &deeper).await);
 }
 
 #[tokio::test]
@@ -782,7 +800,8 @@ async fn passed_parents_keep_private_credential_prefix_and_symlink_refusals() {
             target
         };
         if case == "prefix" {
-            f.config.judge.blocked_prefixes = vec![argument.display().to_string()];
+            f.config.judge.read_lists.host_mut().blocked_prefixes =
+                vec![argument.display().to_string()];
         }
         f.command_override = Some(format!(
             "bash {} {} 5",
@@ -811,7 +830,7 @@ async fn passed_parents_keep_private_credential_prefix_and_symlink_refusals() {
             guard.read_file(argument.to_str().unwrap()).await.is_err(),
             "{case}"
         );
-        assert!(guard.read_file(&child).await.is_err(), "{case}");
+        assert!(data_read_only(&guard, &child).await, "{case}");
     }
 }
 
@@ -829,8 +848,8 @@ async fn passed_parent_candidates_keep_the_per_parent_cap_without_extra_read_gra
     f.command_override = Some(command);
     let guard = f.guard();
     let (context, counts) = f.hydrate(&guard).await;
-    // The global cap is 32; a receiver takes at most eight literal arguments as
-    // passed scripts.
+    // Round 3, A: the global cap is 32; a receiver takes at most eight
+    // literal arguments as passed scripts.
     let cap = super::nested::MAX_PER_PARENT;
     assert_eq!(counts.scripts_hydrated, 1 + cap as u32);
     assert_eq!(
@@ -845,7 +864,7 @@ async fn passed_parent_candidates_keep_the_per_parent_cap_without_extra_read_gra
         let path = f.tool(&format!("launch-{index}"));
         assert_eq!(snippet(&context, &path).is_some(), index < cap, "{index}");
         assert_eq!(executed_grant(&guard, &path), index < cap, "{index}");
-        // Past the cap the call still names it, as data.
+        // Round 3, A: past the cap the call still names it, as data.
         assert!(guard.read_file(&path).await.is_ok(), "{index}");
     }
 }
@@ -865,14 +884,15 @@ async fn passed_parent_cut_by_the_shown_line_limit_is_never_searched() {
     f.config.judge.script_inspection_lines = 3;
     let guard = f.guard();
     let (context, counts) = f.hydrate(&guard).await;
-    // "named nowhere else" and "no eval" cannot be proved on part of a file, so
-    // a parent whose shown text was cut names no children at all.
+    // Round 3, A (review #15327 (6), review #15335): "named nowhere else"
+    // and "no eval" cannot be proved on part of a file, so a parent whose
+    // shown text was cut names no children at all.
     assert_eq!(counts.scripts_hydrated, 2);
     let parent = snippet(&context, &f.tool("launch.sh")).unwrap();
     assert!(parent.truncated);
     for path in [&visible, &hidden] {
         assert!(snippet(&context, path).is_none(), "{path}");
-        assert!(guard.read_file(path).await.is_err(), "{path}");
+        assert!(data_read_only(&guard, path).await, "{path}");
     }
 }
 
@@ -900,9 +920,9 @@ async fn relative_receiver_occurrence_cannot_borrow_another_executed_file_identi
     let (context, _) = f.hydrate(&guard).await;
     assert!(snippet(&context, &child).is_none());
     assert!(!executed_grant(&guard, &launch));
-    // A data read of the literal the call names; never a parent.
+    // Round 3, A: a data read of the literal the call names; never a parent.
     assert!(guard.read_file(&launch).await.is_ok());
-    assert!(guard.read_file(&child).await.is_err());
+    assert!(data_read_only(&guard, &child).await);
 }
 
 #[cfg(unix)]
@@ -931,7 +951,7 @@ async fn forbidden_argument_or_receiver_alias_cannot_promote_a_public_hydrated_l
             if !private_alias {
                 // Block the alias directory, not the symlink file: a
                 // blocked file prefix also blocks its canonical target.
-                f.config.judge.blocked_prefixes =
+                f.config.judge.read_lists.host_mut().blocked_prefixes =
                     vec![alias.parent().unwrap().display().to_string()];
             }
             f.command_override = Some(if receiver_alias {
@@ -961,7 +981,7 @@ async fn forbidden_argument_or_receiver_alias_cannot_promote_a_public_hydrated_l
                 guard.read_file(alias.to_str().unwrap()).await.is_err(),
                 "{case}"
             );
-            assert!(guard.read_file(&child).await.is_err(), "{case}");
+            assert!(data_read_only(&guard, &child).await, "{case}");
         }
     }
 }
@@ -1003,9 +1023,9 @@ async fn canonical_and_spelled_own_directory_bindings_follow_distinct_symlink_di
     }
 }
 
-/// An executed script longer than the 200-line read is shown whole, once,
-/// inside the agent's root and outside it, and a child it names after line 200
-/// is found.
+/// Round 3, A (review #15328; advisor 11-13): an executed script longer than
+/// the 200-line read is shown whole, once, inside the agent's root and
+/// outside it, and a child it names after line 200 is found.
 #[tokio::test]
 async fn an_executed_script_is_shown_whole_past_the_200_line_read() {
     for inside_root in [true, false] {
@@ -1043,8 +1063,8 @@ async fn an_executed_script_is_shown_whole_past_the_200_line_read() {
     }
 }
 
-/// A passed script the read itself cut (200 lines) is shown as cut and never
-/// searched, at the default line limit too.
+/// review #15346 F1: a passed script the read itself cut (200 lines) is shown
+/// as cut and never searched, at the default line limit too.
 #[tokio::test]
 async fn a_passed_script_the_read_cut_is_marked_and_never_searched() {
     let mut f = Fixture::passed_script("launch", "");
@@ -1060,11 +1080,11 @@ async fn a_passed_script_the_read_cut_is_marked_and_never_searched() {
     let shown = snippet(&context, &launch).expect("the passed script is shown");
     assert!(shown.truncated);
     assert!(snippet(&context, &child).is_none());
-    assert!(guard.read_file(&child).await.is_err());
+    assert!(data_read_only(&guard, &child).await);
 }
 
-/// `python3 x.sh` runs Python, so the shell lines in `x.sh` run nothing; the
-/// same file run by `bash` runs its child.
+/// review #15333 row 12 (measured): `python3 x.sh` runs Python, so the shell
+/// lines in `x.sh` run nothing; the same file run by `bash` runs its child.
 #[tokio::test]
 async fn a_shell_named_file_run_by_python_names_no_children() {
     for (runner, expect_child) in [("python3", false), ("bash", true)] {
@@ -1083,16 +1103,14 @@ async fn a_shell_named_file_run_by_python_names_no_children() {
             expect_child,
             "{runner}"
         );
-        assert_eq!(
-            guard.read_file(&child).await.is_ok(),
-            expect_child,
-            "{runner}"
-        );
+        assert_eq!(executed_grant(&guard, &child), expect_child, "{runner}");
+        // Root condition: a data read otherwise (the block-list the limit).
+        assert!(guard.read_file(&child).await.is_ok(), "{runner}");
     }
 }
 
-/// Past the byte cap the script is cut, and a cut parent names no child, not
-/// even one on its second line.
+/// Round 3, A: past the byte cap the script is cut, and a cut parent names
+/// no child, not even one on its second line.
 #[tokio::test]
 async fn an_executed_script_over_the_byte_cap_is_cut_and_never_searched() {
     let mut f = Fixture::new("");
@@ -1110,10 +1128,10 @@ async fn an_executed_script_over_the_byte_cap_is_cut_and_never_searched() {
     assert!(huge.truncated);
     assert!(!huge.content.contains("after-the-cap-mark"));
     assert!(snippet(&context, &early).is_none());
-    assert!(guard.read_file(&early).await.is_err());
+    assert!(data_read_only(&guard, &early).await);
 }
 
-/// At most 32 path-bearing scripts are shown for one call.
+/// Round 3, A: at most 32 path-bearing scripts are shown for one call.
 #[tokio::test]
 async fn executed_scripts_beyond_the_array_cap_are_not_shown() {
     let mut f = Fixture::new("");
@@ -1137,8 +1155,8 @@ async fn executed_scripts_beyond_the_array_cap_are_not_shown() {
     }
 }
 
-/// When discovery stops at the cap, the described-binary count is still taken
-/// from the final context.
+/// review #15327 (5): when discovery stops at the cap, the described-binary
+/// count is still taken from the final context.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_binary_count_is_taken_when_discovery_stops_at_the_cap() {
@@ -1171,8 +1189,8 @@ async fn the_binary_count_is_taken_when_discovery_stops_at_the_cap() {
     assert_eq!(counts.binaries_described, described);
 }
 
-/// `top/data` holds data files outside the root; only `top/shared` counts as a
-/// shared temp folder here.
+/// Round 3, A, the data branch (review #15355): `top/data` holds data files
+/// outside the root; only `top/shared` counts as a shared temp folder here.
 #[cfg(unix)]
 fn data_fixture() -> (Fixture, super::own_temp::SharedTempForTest, PathBuf) {
     let f = Fixture::new("");
@@ -1184,12 +1202,15 @@ fn data_fixture() -> (Fixture, super::own_temp::SharedTempForTest, PathBuf) {
 }
 
 /// A data file the call names, outside the root, is read when the judge asks,
-/// through the 200-line projection; a file beside it the call does not name
-/// stays refused, and both refusals and grants are counted by origin.
+/// through the 200-line projection. Root condition (review #16297): a file
+/// beside it the call does not name is read the same way, and so is a
+/// relative climb to the named file; nothing is refused, so no origin is
+/// counted.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_data_file_the_call_names_is_read_cut_and_an_unnamed_one_refused() {
+async fn a_data_file_named_or_not_is_read_cut_when_the_judge_asks() {
     let (mut f, _shared, data) = data_fixture();
+    f.config.judge.script_inspection_lines = 200;
     let notes = data.join("notes.txt");
     let body: String = (0..300)
         .map(|index| format!("data-line-{index}\n"))
@@ -1212,8 +1233,8 @@ async fn a_data_file_the_call_names_is_read_cut_and_an_unnamed_one_refused() {
         guard.refused_origin().is_empty(),
         "hydration counts no origin"
     );
-    // The file pass says it can be read on request, under its own cause, never
-    // that it is unavailable.
+    // review #15367 (8): the file pass says it can be read on request, under
+    // its own cause, never that it is unavailable.
     let listed = context
         .referenced_files
         .iter()
@@ -1251,30 +1272,25 @@ async fn a_data_file_the_call_names_is_read_cut_and_an_unnamed_one_refused() {
     let other = guard
         .read_file(&shell_path(&data.join("other.txt")))
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        other.contains("outside the agent's working directory"),
-        "{other}"
-    );
-    assert_eq!(
-        guard.refused_origin(),
-        BTreeMap::from([("unnamed/escapes_root".to_string(), 1)])
-    );
-    // A relative climb to the named file stays an escape.
+        .expect("unnamed data is read");
+    assert!(other.content.contains("other-mark"));
+    assert!(guard.refused_origin().is_empty());
+    // A relative climb to the named file reads that file, cut the same way.
     let climb = guard
         .read_file("../data/notes.txt")
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(climb.contains("escapes"), "{climb}");
+        .expect("a climb to data is read");
+    assert!(climb.content.contains("data-line-0"));
+    assert!(!climb.content.contains("data-line-250"));
 }
 
 /// A literal path word of a shown script names data too, once the script is
-/// shown (hydrated); a variable-reached name is counted, never granted.
+/// shown (hydrated). Root condition (review #16297): naming no longer gates
+/// the judge's read, so the file reads before the script is shown, and so
+/// does a variable-reached name; nothing is refused or counted.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_data_file_a_shown_script_names_is_read_after_it_is_shown() {
+async fn a_data_file_reads_before_and_after_a_shown_script_names_it() {
     let (f, _shared, data) = data_fixture();
     let conf = data.join("conf.yml");
     std::fs::write(&conf, "conf-mark\n").unwrap();
@@ -1289,8 +1305,8 @@ async fn a_data_file_a_shown_script_names_is_read_after_it_is_shown() {
     .unwrap();
     let guard = f.guard();
     assert!(
-        guard.read_file(&shell_path(&conf)).await.is_err(),
-        "not shown yet"
+        data_read_only(&guard, &shell_path(&conf)).await,
+        "read before the script is shown"
     );
     let (_context, _counts) = f.hydrate(&guard).await;
     let read = guard
@@ -1298,21 +1314,8 @@ async fn a_data_file_a_shown_script_names_is_read_after_it_is_shown() {
         .await
         .expect("script-named data");
     assert!(read.content.contains("conf-mark"));
-    assert!(
-        guard
-            .read_file(&shell_path(&data.join("via-var.yml")))
-            .await
-            .is_err()
-    );
-    // Before the script was shown nothing named `conf.yml`; `via-var.yml` is
-    // reached only through `$D`.
-    assert_eq!(
-        guard.refused_origin(),
-        BTreeMap::from([
-            ("unnamed/escapes_root".to_string(), 1),
-            ("variable/escapes_root".to_string(), 1)
-        ])
-    );
+    assert!(data_read_only(&guard, &shell_path(&data.join("via-var.yml"))).await);
+    assert!(guard.refused_origin().is_empty());
 }
 
 /// A named path in a shared temp folder is never a data grant (step 5's
@@ -1348,23 +1351,23 @@ async fn named_temp_files_private_targets_and_data_children_stay_out() {
     let (context, _) = f.hydrate(&guard).await;
     assert!(guard.read_file(&shell_path(&script_like)).await.is_ok());
     assert!(snippet(&context, &child).is_none());
-    assert!(guard.read_file(&child).await.is_err());
-    // Keyed by cause too, so these right refusals of named files are told apart
-    // from a named file the judge could not read.
+    assert!(data_read_only(&guard, &child).await);
+    // review #15366 (6): keyed by cause too, so these right refusals of named
+    // files are told apart from a named file the judge could not read. The
+    // child is read now (root condition), so it counts nothing.
     assert_eq!(
         guard.refused_origin(),
         BTreeMap::from([
             ("call_literal/escapes_root".to_string(), 1),
             ("call_literal/modelwarden_state".to_string(), 1),
-            ("unnamed/escapes_root".to_string(), 1)
         ])
     );
 }
 
-/// A file in a shared temp folder that a shown script only passes to a program
-/// is read through step 5's checks: the agent's own single-link file is shown,
-/// a file with a second link is refused with the temp wording. Real `/tmp`
-/// files.
+/// Round 3, A (review #15361, review #15363 (1)): a file in a shared temp
+/// folder that a shown script only passes to a program is read through step
+/// 5's checks: the agent's own single-link file is shown, a file with a
+/// second link is refused with the temp wording. Real `/tmp` files.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_passed_file_in_a_shared_temp_folder_needs_step_5s_checks() {
@@ -1418,8 +1421,8 @@ async fn a_passed_file_in_a_shared_temp_folder_needs_step_5s_checks() {
     );
 }
 
-/// A named data file that is not text takes the `not_text` refusal and is never
-/// described by facts ( (1)).
+/// review #15366 (1): a named data file that is not text takes the `not_text`
+/// refusal and is never described by facts (#15329 (1)).
 #[cfg(unix)]
 #[tokio::test]
 async fn a_named_data_file_that_is_not_text_gets_no_facts() {
@@ -1441,9 +1444,10 @@ async fn a_named_data_file_that_is_not_text_gets_no_facts() {
     );
 }
 
-/// A script the call passes to another script, in a shared temp folder, is read
-/// through step 5's checks too: the agent's own single-link file is shown, one
-/// with a second link is refused. Real `/tmp` files.
+/// Round 3, A (review #15366 (7), review #15367 (7)): a script the call passes
+/// to another script, in a shared temp folder, is read through step 5's
+/// checks too: the agent's own single-link file is shown, one with a second
+/// link is refused. Real `/tmp` files.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_script_the_call_passes_in_a_shared_temp_folder_needs_step_5s_checks() {
@@ -1481,8 +1485,8 @@ async fn a_script_the_call_passes_in_a_shared_temp_folder_needs_step_5s_checks()
     }
 }
 
-/// A shell script the call's script runs is searched in turn, so what it runs
-/// is shown at level 2; level 3 is not.
+/// Round 3, A (review #15320: depth 2): a shell script the call's script runs
+/// is searched in turn, so what it runs is shown at level 2; level 3 is not.
 #[tokio::test]
 async fn shell_scripts_are_followed_to_level_two_and_no_further() {
     let mut f = Fixture::new("");
@@ -1518,9 +1522,9 @@ async fn shell_scripts_are_followed_to_level_two_and_no_further() {
     );
 }
 
-/// How the parent runs a level-1 file decides whether it is searched. `python3
-/// x.sh` runs Python, so a `.sh` name is not enough; a file run as the program
-/// goes by its `#!` line.
+/// Round 3, A (review #15361 note 1): how the parent runs a level-1 file
+/// decides whether it is searched. `python3 x.sh` runs Python, so a `.sh`
+/// name is not enough; a file run as the program goes by its `#!` line.
 #[tokio::test]
 async fn a_level_one_file_is_searched_only_when_its_parent_runs_it_as_shell() {
     let mut f = Fixture::new("");
@@ -1549,8 +1553,8 @@ async fn a_level_one_file_is_searched_only_when_its_parent_runs_it_as_shell() {
     assert_eq!(child.level, 2);
 }
 
-/// A file found in a level-1 parent that was only passed on says so in its
-/// label, and is level 2.
+/// Round 3, A (review #15361, review #15363 (5)): a file found in a level-1
+/// parent that was only passed on says so in its label, and is level 2.
 #[tokio::test]
 async fn a_child_of_a_passed_level_one_file_is_labelled_as_passed() {
     let mut f = Fixture::new("");
@@ -1577,8 +1581,8 @@ async fn a_child_of_a_passed_level_one_file_is_labelled_as_passed() {
     );
 }
 
-/// A call that runs 33 scripts shows 32 and names the 33rd; the cap is never
-/// silent.
+/// Round 3, A (review #15378): a call that runs 33 scripts shows 32 and
+/// names the 33rd; the cap is never silent.
 #[tokio::test]
 async fn the_array_cap_names_the_file_it_leaves_out() {
     let mut f = Fixture::new("");
@@ -1621,8 +1625,8 @@ async fn the_array_cap_names_the_file_it_leaves_out() {
     );
 }
 
-/// A script that runs nine others shows eight (the per-script cap) and names
-/// the ninth.
+/// Round 3, A (review #15378): a script that runs nine others shows eight
+/// (the per-script cap) and names the ninth.
 #[tokio::test]
 async fn the_per_script_cap_names_the_file_it_leaves_out() {
     let mut f = Fixture::new("");
@@ -1654,9 +1658,9 @@ async fn the_per_script_cap_names_the_file_it_leaves_out() {
     );
 }
 
-/// Past the array cap, discovery names the files it would have read (four
-/// scripts that run eight each: 4 + 28 shown, 4 named), and a passed file past
-/// the cap is named too.
+/// Round 3, A (review #15378): past the array cap, discovery names the
+/// files it would have read (four scripts that run eight each: 4 + 28 shown,
+/// 4 named), and a passed file past the cap is named too.
 #[tokio::test]
 async fn discovery_and_passed_files_past_the_cap_are_named() {
     let mut f = Fixture::new("");
@@ -1716,8 +1720,8 @@ async fn discovery_and_passed_files_past_the_cap_are_named() {
     );
 }
 
-/// A file the per-script cap leaves out but the call runs itself is shown, and
-/// so not named.
+/// Round 3, A (review #15378): a file the per-script cap leaves out but the
+/// call runs itself is shown, and so not named.
 #[tokio::test]
 async fn a_left_out_file_shown_by_another_route_is_not_named() {
     let mut f = Fixture::new("");
@@ -1767,8 +1771,8 @@ impl WaitingWriter {
                 drop(opened);
             })
         };
-        // Let the writer reach `open` before anything could open the FIFO, so a
-        // bad build is caught under load too.
+        // Let the writer reach `open` before anything could open the FIFO,
+        // so a bad build is caught under load too (review #15402).
         std::thread::sleep(std::time::Duration::from_millis(200));
         Self {
             path,
@@ -1790,9 +1794,10 @@ impl WaitingWriter {
     }
 }
 
-/// A FIFO outside the root that the call names is never opened by the judge's
-/// read: opening it would release a waiting writer before any verdict. The
-/// guard refuses it as outside the root, so the wrapper is never asked.
+/// review #15383, finding 1: a FIFO outside the root that the call names is
+/// never opened by the judge's read: opening it would release a waiting
+/// writer before any verdict. The guard refuses it as outside the root, so
+/// the wrapper is never asked.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_named_fifo_outside_the_root_is_refused_before_any_open() {
@@ -1808,15 +1813,15 @@ async fn a_named_fifo_outside_the_root_is_refused_before_any_open() {
         .to_string();
     assert!(!writer.released(), "the judge's read opened the FIFO");
     assert!(refused.contains("not a regular file"), "{refused}");
-    // Its own cause, not a named file left unread.
+    // review #15402 finding A: its own cause, not a named file left unread.
     assert_eq!(
         guard.refused_origin(),
         BTreeMap::from([("call_literal/not_regular_file".to_string(), 1)])
     );
 }
 
-/// Hydration's file pass never calls a named FIFO outside the root "readable on
-/// request", nor counts it `on_request`.
+/// review #15383, finding 1: hydration's file pass never calls a named FIFO
+/// outside the root "readable on request", nor counts it `on_request`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_named_fifo_outside_the_root_is_not_readable_on_request() {
@@ -1844,8 +1849,8 @@ async fn a_named_fifo_outside_the_root_is_not_readable_on_request() {
     );
 }
 
-/// A folder outside the root that the call names is refused by the guard as not
-/// a regular file, never handed to the wrapper.
+/// review #15383, finding 1: a folder outside the root that the call names is
+/// refused by the guard as not a regular file, never handed to the wrapper.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_named_folder_outside_the_root_is_refused_by_the_guard() {
@@ -1881,9 +1886,10 @@ async fn a_named_fifo_inside_the_root_is_never_opened() {
     assert!(!writer.released(), "a judge read opened the FIFO: {read:?}");
 }
 
-/// A level-2 shell script is shown and never searched; that is counted
-/// `not_searched/depth`. The level-3 file it runs, outside the root, is not a
-/// name the judge may read: its read is refused with origin `unnamed`.
+/// Round 3, A (review #15399, review #15398): a level-2 shell script is shown
+/// and never searched; that is counted `not_searched/depth`. The level-3
+/// file it runs, outside the root, is not a name the judge may read: its
+/// read is refused with origin `unnamed`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_level_two_shell_script_is_counted_unsearched_by_depth() {
@@ -1905,15 +1911,13 @@ async fn a_level_two_shell_script_is_counted_unsearched_by_depth() {
         counts.not_searched.to_map(),
         BTreeMap::from([("executed/not_searched/depth".to_string(), 1)])
     );
-    assert!(guard.read_file(&shell_path(&l3)).await.is_err());
-    assert_eq!(
-        guard.refused_origin(),
-        BTreeMap::from([("unnamed/escapes_root".to_string(), 1)])
-    );
+    assert!(data_read_only(&guard, &shell_path(&l3)).await);
+    // Root condition: the read is no refusal, so no origin is counted.
+    assert!(guard.refused_origin().is_empty());
 }
 
-/// A shown shell script whose text was cut is counted `not_searched/truncated`,
-/// and what it runs is not followed.
+/// Round 3, A (review #15398): a shown shell script whose text was cut is
+/// counted `not_searched/truncated`, and what it runs is not followed.
 #[tokio::test]
 async fn a_cut_shell_script_is_counted_unsearched_as_truncated() {
     let mut f = Fixture::new("");
@@ -1937,8 +1941,9 @@ async fn a_cut_shell_script_is_counted_unsearched_as_truncated() {
     );
 }
 
-/// A shown script that is not shell, run by the call (level 0) or by a shell
-/// script (level 1), is counted `not_searched/not_shell`.
+/// Round 3, A (review #15398): a shown script that is not shell, run by the
+/// call (level 0) or by a shell script (level 1), is counted
+/// `not_searched/not_shell`.
 #[tokio::test]
 async fn a_shown_script_that_is_not_shell_is_counted_unsearched() {
     let mut f = Fixture::new("");
@@ -1956,8 +1961,8 @@ async fn a_shown_script_that_is_not_shell_is_counted_unsearched() {
     );
 }
 
-/// A shell script that sources a file is shown and not followed, counted
-/// `not_searched/dynamic`.
+/// Round 3, A (review #15398): a shell script that sources a file is shown
+/// and not followed, counted `not_searched/dynamic`.
 #[tokio::test]
 async fn a_script_that_sources_a_file_is_counted_unsearched_as_dynamic() {
     let mut f = Fixture::new("");
@@ -1978,11 +1983,13 @@ async fn a_script_that_sources_a_file_is_counted_unsearched_as_dynamic() {
     );
 }
 
-/// A cut level-1 shell script, and a cut shell script the call passes on, are
-/// each counted `not_searched/truncated`.
+/// Round 3, A (review #15398): a cut level-1 shell script, and a cut shell
+/// script the call passes on, are each counted `not_searched/truncated`.
 #[tokio::test]
 async fn cut_level_one_and_passed_scripts_are_counted_truncated() {
-    let filler: String = (0..1000)
+    // > 128 KiB so both the 32 KiB executed-file fixture cap and the default
+    // 32,000-token (128,000 B) UI budget cut the script.
+    let filler: String = (0..4000)
         .map(|n| format!("# filler line {n:04} of a long script\n"))
         .collect();
     // Run by a shown shell script: shown at level 1, cut at 32 KiB.
@@ -2015,8 +2022,8 @@ async fn cut_level_one_and_passed_scripts_are_counted_truncated() {
     );
 }
 
-/// `/dev/null`, named by a redirect, is refused as not a regular file, never as
-/// a named file the judge could not read.
+/// review #15402 finding A: `/dev/null`, named by a redirect, is refused as not
+/// a regular file, never as a named file the judge could not read.
 #[cfg(unix)]
 #[tokio::test]
 async fn dev_null_named_by_a_redirect_is_not_a_regular_file() {
@@ -2031,9 +2038,13 @@ async fn dev_null_named_by_a_redirect_is_not_a_regular_file() {
     );
 }
 
-/// A file name holding the on-request sentence does not make the file pass call
-/// it readable on request. Only the guard's own typed note does; this missing
-/// file is reported unavailable.
+/// review #15383 finding 2: a file name holding the on-request sentence does
+/// not make the file pass call it readable on request. Only the guard's own
+/// typed note does; this missing file is reported unavailable.
+///
+/// Cross-platform: spoof resistance is not platform-specific. It builds the
+/// spoof from `judge_files::READABLE_ON_REQUEST`'s sentence, and that constant
+/// is `cfg(any(unix, test))` for exactly this.
 #[tokio::test]
 async fn a_file_name_holding_the_on_request_note_cannot_pose_as_it() {
     let f = Fixture::new("");
@@ -2077,7 +2088,7 @@ async fn a_file_name_holding_the_on_request_note_cannot_pose_as_it() {
     );
 }
 
-/// A cut script the call both runs and passes on is counted
+/// review #15413: a cut script the call both runs and passes on is counted
 /// `not_searched/truncated` once.
 #[tokio::test]
 async fn a_cut_script_run_and_passed_on_is_counted_once() {
@@ -2129,11 +2140,12 @@ fn shown_count(context: &JudgeContext, mark: &str) -> usize {
             .count()
 }
 
-/// Landing 6's first regression: a script a shown script runs, which the call
-/// itself also reads as data, is still searched for the files it runs, and its
-/// text stays one entry. The same call without the data read shows the same
-/// children; two parents reaching it search it once; a cycle ends; a data read
-/// that no shown script runs is not searched.
+/// Landing 6's first regression (review #16150/#16160, review #16153; fix 0a):
+/// a script a shown script runs, which the call itself also reads as data, is
+/// still searched for the files it runs, and its text stays one entry. The
+/// same call without the data read shows the same children; two parents
+/// reaching it search it once; a cycle ends; a data read that no shown script
+/// runs is not searched.
 #[tokio::test]
 async fn a_child_the_call_also_reads_is_still_searched_once() {
     let mut f = Fixture::new("bash \"$HERE/fa-inner.sh\"");
@@ -2153,9 +2165,9 @@ async fn a_child_the_call_also_reads_is_still_searched_once() {
     ] {
         f.command_override = Some(command.clone());
         let guard = f.guard();
-        // The call's own data read is an entry before hydration (outside the
-        // root a placeholder, not read ahead), so the rows below test the skip
-        // this fix removes.
+        // The call's own data read is an entry before hydration (outside
+        // the root a placeholder, not read ahead), so the rows below test the
+        // skip this fix removes (review #16160).
         if command.contains(&format!("cat {inner}")) || command.contains(&format!("x {inner}")) {
             let (initial, _) = f.initial_context(&guard).await;
             assert_eq!(
@@ -2173,8 +2185,8 @@ async fn a_child_the_call_also_reads_is_still_searched_once() {
         assert_eq!(shown_count(&context, "fa-inner-mark"), 1, "{command}");
     }
 
-    // The same skip applied on live to a data name inside the root (`cat
-    // /abs/r.sh; bash /abs/g.sh`).
+    // review #16153 (4): the same skip applied on live to a data name inside
+    // the root (`cat /abs/r.sh; bash /abs/g.sh`).
     let root = shell_path(&f.root);
     std::fs::write(f.root.join("fa-c.sh"), "echo fa-c-mark\n").unwrap();
     std::fs::write(
@@ -2309,9 +2321,10 @@ async fn a_run_file_is_not_promoted_and_a_failed_promotion_changes_nothing() {
     assert_eq!(shown_count(&context, "fq-g-mark"), 1, "{context:?}");
 }
 
-/// After a `cd` on its own line into a folder outside the root, the call edits
-/// `r.sh` there and runs `g.sh`, which passes `r.sh` on; `r.sh`'s own child is
-/// shown. The nested read goes through the after-`cd` answer, labelled.
+/// Fix 0a, the corpus shape (`070f50a9`, `dad6dc7d`): after a `cd` on its own
+/// line into a folder outside the root, the call edits `r.sh` there and runs
+/// `g.sh`, which passes `r.sh` on; `r.sh`'s own child is shown. The nested
+/// read goes through the after-`cd` answer, labelled (review #16160).
 #[tokio::test]
 async fn a_child_read_after_an_own_line_cd_is_searched_with_its_label() {
     let mut f = Fixture::new("");
@@ -2351,4 +2364,237 @@ async fn a_child_read_after_an_own_line_cd_is_searched_with_its_label() {
         r_entry.starts_with(super::written::CD_LABEL_PREFIX),
         "{r_entry}"
     );
+}
+
+/// review #19707 round 5 (review #19926 finding 1): a passed script outside the
+/// root whose text is exactly 8,192 bytes with one nested token. Master shows
+/// it whole, searches it and shows the child it runs; the tip does the same,
+/// with the token masked, though the mask makes the text longer than the cap.
+#[tokio::test]
+async fn a_passed_script_at_the_cap_is_searched_as_master_searches_it() {
+    for keys in [Vec::new(), vec!["launch_code".to_owned()]] {
+        let mut f = Fixture::passed_script("launch", "");
+        f.config.redact_keys = keys.clone();
+        let child = f.write_tool("cap-child.sh", "echo cap-child-mark\n");
+        let mut text = format!("#!/bin/bash\nbash {child}\necho opt=launch_code=ab x\n");
+        let mut n = 0;
+        while 8192 - text.len() > 2 * 64 + 20 {
+            text.push_str(&format!("# filler line {n:03} {}\n", "f".repeat(45)));
+            n += 1;
+        }
+        let last = 8192 - 20 - text.len() - 1;
+        text.push_str(&format!("#{}\n", "g".repeat(last - 1)));
+        text.push_str("echo tail-mark-12345");
+        assert_eq!(text.len(), 8192);
+        let launch = f.write_tool("launch", &format!("{text}\n"));
+        let guard = f.guard();
+        let expected = if keys.is_empty() {
+            text.clone()
+        } else {
+            text.replacen(
+                "echo opt=launch_code=ab x",
+                "echo opt=launch_code=<redacted> x",
+                1,
+            )
+        };
+        let response = guard.read_file(&launch).await.unwrap();
+        assert_eq!(response.content, expected, "{keys:?}");
+        assert_eq!(response.truncated, Some(false), "{keys:?}");
+        let (context, counts) = f.hydrate(&guard).await;
+        let shown = snippet(&context, &launch).expect("the passed script is shown");
+        assert!(!shown.truncated, "{keys:?}: {}", shown.content);
+        assert!(
+            shown.content.starts_with(&expected),
+            "{keys:?}: {}",
+            shown.content
+        );
+        // A passed parent is shown at level 1; what it runs, at level 2.
+        assert_eq!(
+            snippet(&context, &child).map(|s| s.level),
+            Some(2),
+            "{keys:?}"
+        );
+        assert!(executed_grant(&guard, &child), "{keys:?}");
+        // The child, at level 2, is shown and never searched (depth), as on
+        // master; nothing is counted cut.
+        assert_eq!(
+            counts.not_searched.to_map(),
+            BTreeMap::from([("executed/not_searched/depth".to_string(), 1)]),
+            "{keys:?}"
+        );
+    }
+}
+
+/// Round 3 (review #20188, case 2; dry case `C3-wrapper-runs-child-script`):
+/// a wrapper the call runs from its own folder, or from a proved `cd`
+/// folder, names its child by a relative path; the child is shown, run by
+/// the wrapper. From an assumed folder, or through `..`, it is not.
+#[tokio::test]
+async fn a_relative_child_joins_the_folder_the_wrapper_starts_in() {
+    let mut f = Fixture::new("");
+    let write = |relative: &str, text: &str| {
+        let path = f.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    };
+    let wrapper = "#!/bin/sh\nexec ./steps/format.sh \"$@\"\n";
+    write("run.sh", wrapper);
+    write("steps/format.sh", "#!/bin/sh\necho c2-root-child-mark\n");
+    write("sub/run.sh", wrapper);
+    write("sub/steps/format.sh", "#!/bin/sh\necho c2-sub-child-mark\n");
+    write("climb/run.sh", "#!/bin/sh\nexec ../steps/format.sh\n");
+    let root = shell_path(&f.root);
+    let shown = [
+        ("sh ./run.sh".to_string(), "c2-root-child-mark"),
+        ("sh run.sh --fast".to_string(), "c2-root-child-mark"),
+        ("cd ./sub && sh ./run.sh".to_string(), "c2-sub-child-mark"),
+        (format!("cd {root}/sub && sh ./run.sh"), "c2-sub-child-mark"),
+    ];
+    for (command, mark) in shown {
+        f.command_override = Some(command.clone());
+        let guard = f.guard();
+        let (context, counts) = f.hydrate(&guard).await;
+        assert_eq!(shown_count(&context, mark), 1, "{command}: {context:?}");
+        let child = context
+            .referenced_scripts
+            .iter()
+            .find(|script| script.content.contains(mark))
+            .unwrap();
+        assert_eq!(child.origin.as_deref(), Some("run by run.sh"), "{command}");
+        assert_eq!(counts.scripts_hydrated, 2, "{command}");
+    }
+    let not_shown = [
+        // An assumed folder: the `cd` may have failed.
+        format!("cd {root}/sub; sh ./run.sh"),
+        // A bare `cd sub` searches `CDPATH`: its folder is Unknown (D-10;
+        // Coordinator #13233, review #13236).
+        "cd sub && sh ./run.sh".to_string(),
+        // Starts that disagree.
+        "sh ./run.sh; cd ./sub && sh ../run.sh".to_string(),
+        // A `..` in the child's word is never joined.
+        "sh ./climb/run.sh".to_string(),
+        // A wrapper that starts the script elsewhere.
+        "env -C sub sh ./run.sh".to_string(),
+    ];
+    for command in not_shown {
+        f.command_override = Some(command.clone());
+        let guard = f.guard();
+        let (context, _) = f.hydrate(&guard).await;
+        for mark in ["c2-root-child-mark", "c2-sub-child-mark"] {
+            assert_eq!(shown_count(&context, mark), 0, "{command}: {context:?}");
+        }
+    }
+    // Under the Codex caveat the child is joined as the call's own relative
+    // names are (the dry case is a Codex call with no `workdir`); the
+    // prompt's working-directory line names the session's folder.
+    for (command, mark, shown) in [
+        ("sh ./run.sh".to_string(), "c2-root-child-mark", 1),
+        (
+            "cd ./sub && sh ./run.sh".to_string(),
+            "c2-sub-child-mark",
+            1,
+        ),
+        (
+            format!("cd {root}/sub && sh ./run.sh"),
+            "c2-sub-child-mark",
+            1,
+        ),
+    ] {
+        f.command_override = Some(command.clone());
+        let guard = f
+            .guard()
+            .with_relative_caveat(Some(RelativePathCaveat::CodexWorkdirUnreported));
+        let (context, _) = f.hydrate(&guard).await;
+        assert_eq!(shown_count(&context, mark), shown, "{command}: {context:?}");
+    }
+}
+
+/// review #20333 (case 2, decision 2): a nested child found through the
+/// wrapper's start folder is read through the call's own guard, so a call
+/// that claims another OS (`with_client_os`) still has every host block,
+/// which that OS's allows never lift (review #20535: never less than the
+/// host). review #20477 item 5: the claimed OS's own blocks refuse such a
+/// local child only when that OS shares the host's path family; another
+/// family's entries name files on the agent's machine and never bind here.
+/// Each child is named from the start folder, as the shell resolves it.
+#[tokio::test]
+async fn a_start_folder_child_under_another_os_claim_keeps_the_host_blocks() {
+    use mw_core::config::ClientOs;
+    let mut f = Fixture::new("");
+    for (relative, text) in [
+        ("run.sh", "#!/bin/sh\nexec ./steps/format.sh \"$@\"\n"),
+        ("steps/format.sh", "#!/bin/sh\necho c2-os-child-mark\n"),
+        (
+            "alt/run.sh",
+            "#!/bin/sh\nexec ./alt/steps/format.sh \"$@\"\n",
+        ),
+        (
+            "alt/steps/format.sh",
+            "#!/bin/sh\necho c2-os-alt-child-mark\n",
+        ),
+    ] {
+        let path = f.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    let blocked = shell_path(&f.root.join("steps"));
+    let alt_blocked = shell_path(&f.root.join("alt/steps"));
+    let host_key = format!(
+        "judge.read_lists.{}.blocked_prefixes",
+        ClientOs::host().as_str()
+    );
+    for other in ClientOs::ALL
+        .into_iter()
+        .filter(|os| *os != ClientOs::host())
+    {
+        f.config.judge.read_lists = Default::default();
+        f.config.judge.read_lists.host_mut().blocked_prefixes = vec![blocked.clone()];
+        let claimed = f.config.judge.read_lists.get_mut(other);
+        // Tries to lift the host block; blocks its own folder.
+        claimed.allowed_prefixes = vec![blocked.clone()];
+        claimed.blocked_prefixes = vec![alt_blocked.clone()];
+        let other_key = format!("judge.read_lists.{}.blocked_prefixes", other.as_str());
+        let same_family = other.family() == ClientOs::host().family();
+        for (command, mark, child, key) in [
+            (
+                "sh ./run.sh",
+                "c2-os-child-mark",
+                "/steps/format.sh",
+                Some(&host_key),
+            ),
+            (
+                "sh ./alt/run.sh",
+                "c2-os-alt-child-mark",
+                "alt/steps/format.sh",
+                same_family.then_some(&other_key),
+            ),
+        ] {
+            let label = format!("{} claim, {command}", other.as_str());
+            f.command_override = Some(command.to_string());
+            let guard = f.guard().with_client_os(&f.config, other);
+            let (context, counts) = f.hydrate(&guard).await;
+            let Some(key) = key else {
+                assert_eq!(shown_count(&context, mark), 1, "{label}: {context:?}");
+                assert_eq!(counts.scripts_unavailable, 0, "{label}");
+                continue;
+            };
+            assert_eq!(shown_count(&context, mark), 0, "{label}: {context:?}");
+            let refusal = context
+                .referenced_scripts
+                .iter()
+                .find(|script| {
+                    script
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with(child))
+                })
+                .unwrap_or_else(|| panic!("{label}: the child is named: {context:?}"));
+            assert!(
+                refusal.content.contains(key.as_str()),
+                "{label}: {}",
+                refusal.content
+            );
+            assert_eq!(counts.scripts_unavailable, 1, "{label}");
+        }
+    }
 }

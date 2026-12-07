@@ -1,5 +1,5 @@
 {
-  "description": "ModelWarden checks each tool call with your local proxy, sends bounded terminal metadata reports, and switches this session's modes.",
+  "description": "ModelWarden checks each tool call with your local ModelWarden proxy before it runs, records its result, and switches this session's modes.",
   "hooks": {
     "PreToolUse": [
       {
@@ -11,6 +11,18 @@
             "statusMessage": "ModelWarden: checking this tool call",
             "timeout": 3600,
             "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" permission-request",
+            "timeout": 600
           }
         ]
       }
@@ -68,7 +80,7 @@
     ],
     "UserPromptExpansion": [
       {
-        "matcher": "^(modelwarden-cc:)?(audit|heuristics-only|offline|on|status)$",
+        "matcher": "^(modelwarden-cc:)?(audit|heuristics-only|offline|on|status|modelwarden)$",
         "hooks": [
           {
             "type": "command",

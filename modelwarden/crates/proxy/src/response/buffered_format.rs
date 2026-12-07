@@ -62,6 +62,9 @@ pub(super) fn prepare(
         Err(()) => {
             let message =
                 "Upstream response contains conflicting native and compatibility envelopes";
+            if let Some(tracker) = &context.health_outcome {
+                tracker.cool_stream_error(502, message, false);
+            }
             record_bridge_report(
                 &context.error_store,
                 ErrorSeverity::Error,

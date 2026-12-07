@@ -1,7 +1,8 @@
-//! A hand parser for a git config file that keeps only the keys that run a
+//! Round 3, the configured-files table (review #15580/#15585, review #15582): a
+//! hand parser for a git config file that keeps only the keys that run a
 //! program. The shown text is built from the parsed keys, never by filtering
-//! the file's lines, and anything the parser cannot classify fails closed: the
-//! file is then "present, not parsed" and none of it is shown.
+//! the file's lines, and anything the parser cannot classify fails closed:
+//! the file is then "present, not parsed" and none of it is shown.
 
 /// What a git config file holds, as far as the table shows it.
 #[derive(Debug, Default, PartialEq, Eq)]

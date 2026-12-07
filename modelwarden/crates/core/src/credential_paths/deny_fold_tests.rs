@@ -326,13 +326,44 @@ fn non_utf8_components_fall_back_to_exact_equality() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn non_unicode_components_fall_back_to_exact_equality() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let upper = OsString::from_wide(&[0x2e, 0x53, 0x53, 0x48, 0xd800]);
+    let lower = OsString::from_wide(&[0x2e, 0x73, 0x73, 0x68, 0xd800]);
+    for fold in ALL_FOLDS {
+        assert!(
+            deny_component_eq_with(&upper, &upper, fold),
+            "row {upper:?} vs itself under {fold:?}"
+        );
+        assert!(
+            !deny_component_eq_with(&upper, &lower, fold),
+            "row {upper:?} vs {lower:?} under {fold:?}"
+        );
+        assert!(
+            !deny_component_eq_with(&upper, OsStr::new(".SSH\u{fffd}"), fold),
+            "row {upper:?} vs {:?} under {fold:?}",
+            ".SSH\u{fffd}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn host_deny_fold_is_ntfs_upcase_on_windows() {
+    assert_eq!(HOST_DENY_FOLD, DenyFold::NtfsUpcase);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn host_deny_fold_is_unicode_caseless_on_macos() {
     assert_eq!(HOST_DENY_FOLD, DenyFold::UnicodeCaseless);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn host_deny_fold_is_exact_elsewhere() {
     assert_eq!(HOST_DENY_FOLD, DenyFold::Exact);

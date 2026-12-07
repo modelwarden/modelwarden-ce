@@ -9,14 +9,7 @@ use mw_core::{
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    },
-    server::TlsStream,
-};
+use tokio_rustls::TlsAcceptor;
 
 /// jemalloc global allocator: unix
 /// only — MSVC has no jemalloc port, other targets keep the system allocator.
@@ -27,8 +20,35 @@ use tokio_rustls::{
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[tokio::main]
-async fn main() {
+/// Worker stack size for the main runtime thread so deep debug futures never
+/// hit 1 MiB main-thread limits on Windows or constrained environments.
+const MAIN_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() {
+    let worker = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(MAIN_THREAD_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("Failed building the Runtime")
+                .block_on(async_main())
+        });
+    match worker {
+        Ok(worker) => {
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(error) => {
+            eprintln!("mw-proxy: cannot start the main thread: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn async_main() {
     // Release inspection reads these sentinels from the final binary; an
     // opaque use keeps every linker from discarding them.
     std::hint::black_box(mw_core::release_sentinels::FORBIDDEN_FEATURE_SENTINELS);
@@ -357,6 +377,24 @@ async fn run() -> Result<(), String> {
         return run_mcp_gateway(mcp, args.config).await;
     }
 
+    if let Command::Approvals(approvals) = args.command.clone() {
+        let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
+            Some(path) => path,
+            None => default_config_path()?,
+        };
+        return mw_proxy::approvals_cli::run_cli_command(
+            &path,
+            approvals.action,
+            approvals.json,
+            approvals.operator_token_stdin,
+        )
+        .await;
+    }
+
+    if let Command::ValidateConfig(path) = args.command.clone() {
+        return run_validate_config(&path).await;
+    }
+
     if args.command == Command::ModelsDevImport {
         return run_models_dev_import(args.config).await;
     }
@@ -413,7 +451,7 @@ async fn run() -> Result<(), String> {
     apply_jemalloc_tuning()?;
 
     let config_path = if args.tui {
-        let (_, path) = mw_proxy::tui_config::run_tui_wizard()
+        let (_, path) = mw_proxy::tui_config::run_tui_wizard(args.config.as_deref())
             .map_err(|e| format!("TUI wizard failed: {e}"))?;
         path
     } else if let Some(path) = args.config.clone() {
@@ -428,6 +466,7 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("IO error checking config: {e}"))?
     {
+        mw_proxy::migrate_before_load(&config_path)?;
         ConfigManager::load_with_snapshot(&config_path)
             .await
             .map_err(|e| format!("failed to load config {}: {e}", config_path.display()))?
@@ -490,7 +529,6 @@ async fn run() -> Result<(), String> {
     let config = manager.get().await;
     mw_proxy::console_log::apply(&config.logging);
     install_configured_tls_provider(config.proxy.tls.post_quantum_key_exchange);
-    mw_proxy::prompt_caching::publish(&config.prompt_caching);
     // Hydrate learned thinking profiles (state file lives next to config).
     mw_core::thinking_learned::global_learned_thinking_store()
         .load_from_path(&config_path.with_file_name("learned-thinking-profiles.json"));
@@ -545,6 +583,45 @@ async fn run() -> Result<(), String> {
     }
     if !router_build.operator_auth_ready {
         return Err("Operator authentication could not be initialized; check the configured credential source.".into());
+    }
+    if !router_build.wrapper_credentials_ready {
+        return Err(
+            "Wrapper credentials could not be initialized; check the configured credential source."
+                .into(),
+        );
+    }
+
+    // Hydrate persisted judge learning & field-facts sidecars (next to config).
+    {
+        let creds = router_build.provider_credentials.snapshot();
+        let chain_keys = mw_proxy::judge_learning_runtime::effective_chain_keys_with_credentials(
+            &config, &creds,
+        );
+        let learning_store = mw_core::judge_learning::global_learned_store();
+        let sidecar = mw_proxy::judge_learning_runtime::sidecar_path(&config_path);
+        let now = chrono::Utc::now().timestamp();
+        mw_proxy::judge_learning_runtime::load_learning_from_sidecar(
+            learning_store,
+            Some(sidecar.as_path()),
+            &chain_keys,
+            now,
+            Some(router_build.error_store.as_ref()),
+        )
+        .await;
+        let facts_sidecar =
+            mw_proxy::judge_learning_runtime::field_facts_sidecar_path(&config_path);
+        mw_proxy::judge_learning_runtime::load_field_facts_from_sidecar(
+            mw_core::request_fields::FieldFacts::global(),
+            Some(facts_sidecar.as_path()),
+            Some(router_build.error_store.as_ref()),
+        )
+        .await;
+        let writer_errors = router_build.error_store.clone();
+        tokio::spawn(mw_proxy::judge_learning_runtime::run_persistence_writer(
+            learning_store,
+            Some(sidecar),
+            writer_errors,
+        ));
     }
 
     error_capture.install_panic_hook(router_build.total_panics.clone());
@@ -616,10 +693,21 @@ async fn run() -> Result<(), String> {
     let mut allocations_writer = router_build.allocations_runtime.start_persistence_writer();
 
     let serve_result = if let Some(acceptor) = acceptor {
+        let dynamic_acceptor = mw_proxy::tls_listener::DynamicTlsAcceptor::new(acceptor);
+        router_build
+            .state
+            .attach_tls_acceptor(dynamic_acceptor.clone());
         tracing::info!(%addr, "mw-proxy listening with TLS");
         let (shutdown_started, shutdown_observer) = oneshot::channel();
         let shutdown = shutdown_signal(shutdown_started);
-        let server = axum::serve(TlsListener { listener, acceptor }, app)
+        let tls_listener = mw_proxy::tls_listener::TlsListener::new(
+            listener,
+            dynamic_acceptor,
+            mw_proxy::tls_listener::TLS_HANDSHAKE_TIMEOUT,
+            mw_proxy::tls_listener::MAX_CONCURRENT_TLS_HANDSHAKES,
+        )
+        .map_err(|error| format!("failed to initialize TLS listener: {error}"))?;
+        let server = axum::serve(tls_listener, app)
             .with_graceful_shutdown(shutdown)
             .into_future();
         await_bounded_server_drain(server, shutdown_observer, SERVER_DRAIN_TIMEOUT).await
@@ -670,10 +758,27 @@ async fn run() -> Result<(), String> {
         }
     }
 
+    let shutdown_sidecar = mw_proxy::judge_learning_runtime::sidecar_path(&config_path);
+    let shutdown_facts_sidecar =
+        mw_proxy::judge_learning_runtime::field_facts_sidecar_path(&config_path);
+    let shutdown_errors = router_build.error_store.clone();
     let diagnostics_flushed = run_blocking_with_deadline(
         "local diagnostic capture checkpoint",
         FINAL_BLOCKING_CHECKPOINT_TIMEOUT,
         move || {
+            let learning_store = mw_core::judge_learning::global_learned_store();
+            let empty_keep = std::collections::BTreeSet::new();
+            mw_proxy::judge_learning_runtime::flush_learning_sidecar(
+                learning_store,
+                Some(shutdown_sidecar.as_path()),
+                &empty_keep,
+                Some(shutdown_errors.as_ref()),
+            );
+            mw_proxy::judge_learning_runtime::flush_field_facts_sidecar(
+                mw_core::request_fields::FieldFacts::global(),
+                Some(shutdown_facts_sidecar.as_path()),
+                Some(shutdown_errors.as_ref()),
+            );
             if let Err(error) = error_capture.flush() {
                 eprintln!("mw-proxy: diagnostic capture checkpoint failed: {error}");
             }
@@ -839,85 +944,8 @@ fn serving_session_cookie_policy(
     }
 }
 
-struct TlsListener {
-    listener: tokio::net::TcpListener,
-    acceptor: TlsAcceptor,
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<tokio::net::TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, addr) = match self.listener.accept().await {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(%error, "TCP accept failed");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-
-            match self.acceptor.accept(stream).await {
-                Ok(tls_stream) => return (tls_stream, addr),
-                Err(error) => {
-                    tracing::warn!(%addr, %error, "TLS handshake failed");
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()
-    }
-}
-
 async fn tls_acceptor(tls: &ProxyTlsConfig) -> Result<TlsAcceptor, String> {
-    let cert_bytes = tokio::fs::read(&tls.cert_path).await.map_err(|error| {
-        format!(
-            "failed to read proxy.tls.cert_path {}: {error}",
-            tls.cert_path
-        )
-    })?;
-    let key_bytes = tokio::fs::read(&tls.key_path).await.map_err(|error| {
-        format!(
-            "failed to read proxy.tls.key_path {}: {error}",
-            tls.key_path
-        )
-    })?;
-
-    let certs = CertificateDer::pem_slice_iter(&cert_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            format!(
-                "failed to parse proxy.tls.cert_path {}: {error}",
-                tls.cert_path
-            )
-        })?;
-    if certs.is_empty() {
-        return Err(format!(
-            "proxy.tls.cert_path {} did not contain any PEM certificates",
-            tls.cert_path
-        ));
-    }
-
-    let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|error| {
-        format!(
-            "failed to parse proxy.tls.key_path {}: {error}",
-            tls.key_path
-        )
-    })?;
-    let server_config = ServerConfig::builder_with_provider(mw_wrapper::tls::crypto_provider(
-        tls.post_quantum_key_exchange,
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| format!("failed to choose TLS protocol versions: {error}"))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|error| format!("failed to build TLS server config: {error}"))?;
-
-    Ok(TlsAcceptor::from(Arc::new(server_config)))
+    mw_proxy::tls_listener::build_tls_acceptor(tls).await
 }
 
 #[cfg(target_os = "macos")]
@@ -1064,6 +1092,15 @@ enum Command {
     ModelsDevImport,
     Storage(StorageAction),
     Mcp(McpArgs),
+    Approvals(ApprovalsCliArgs),
+    ValidateConfig(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalsCliArgs {
+    action: mw_proxy::approvals_cli::CliAction,
+    json: bool,
+    operator_token_stdin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1089,6 +1126,7 @@ enum BackgroundAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct McpArgs {
+    server: Option<String>,
     child: Vec<String>,
 }
 
@@ -1168,6 +1206,16 @@ impl Args {
         if args.first().is_some_and(|arg| arg == "mcp") {
             return parse_mcp_command(args.into_iter().skip(1));
         }
+        if args
+            .get(storage_index)
+            .is_some_and(|arg| matches!(arg.as_str(), "approvals" | "approve" | "deny"))
+        {
+            return parse_approvals_cli_command(
+                &args[..storage_index],
+                args[storage_index].as_str(),
+                args[storage_index + 1..].iter().cloned(),
+            );
+        }
         let mut config = None;
         let mut host = None;
         let mut port = None;
@@ -1178,12 +1226,20 @@ impl Args {
         let mut check_allocation = None;
         let mut allocation_route = None;
         let mut allocation_tool = None;
+        let mut validate_config: Option<PathBuf> = None;
         let mut iter = args.into_iter();
 
         while let Some(arg) = iter.next() {
+            if let Some(raw) = parse_equals_flag(&arg, &["--validate-config="])? {
+                validate_config = Some(PathBuf::from(raw));
+                continue;
+            }
             match arg.as_str() {
                 "--config" | "-c" => {
                     config = Some(PathBuf::from(next_value(&mut iter, &arg)?));
+                }
+                "--validate-config" => {
+                    validate_config = Some(PathBuf::from(next_value(&mut iter, &arg)?));
                 }
                 "--host" => {
                     host = Some(next_value(&mut iter, &arg)?);
@@ -1204,6 +1260,19 @@ impl Args {
                 "--version" => version = true,
                 other => return Err(format!("unknown argument: {other}")),
             }
+        }
+
+        if let Some(path) = validate_config {
+            return Ok(Self {
+                command: Command::ValidateConfig(path),
+                config,
+                host,
+                port,
+                help,
+                version,
+                init,
+                tui,
+            });
         }
 
         if check_allocation.is_none() && (allocation_route.is_some() || allocation_tool.is_some()) {
@@ -1487,14 +1556,14 @@ where
     })
 }
 
-/// `mcp` subcommand — `mw-proxy mcp [--config <PATH>] -- <child...>`.
-/// Everything after `--` is the child argv (required).
+/// `mcp` subcommand — `mw-proxy mcp [--config <PATH>] [--server <NAME>] -- <child...>`.
 fn parse_mcp_command<I>(args: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = String>,
 {
     let mut iter = args.into_iter();
     let mut config = None;
+    let mut server = None;
     let mut child = Vec::new();
     let mut after_dashdash = false;
     while let Some(arg) = iter.next() {
@@ -1505,17 +1574,24 @@ where
         match arg.as_str() {
             "--" => after_dashdash = true,
             "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+            "--server" | "-s" => {
+                let value = next_value(&mut iter, &arg)?;
+                if value.trim().is_empty() {
+                    return Err("--server requires a non-empty server name".to_string());
+                }
+                server = Some(value);
+            }
             other => return Err(format!("unknown mcp argument: {other}")),
         }
     }
     if after_dashdash && child.is_empty() {
         return Err(
-            "mcp gateway requires a child command after `--`: mw-proxy mcp [--config <PATH>] -- <command...>"
+            "mcp gateway requires a child command after `--`: mw-proxy mcp [--config <PATH>] [--server <NAME>] -- <command...>"
                 .to_string(),
         );
     }
     Ok(Args {
-        command: Command::Mcp(McpArgs { child }),
+        command: Command::Mcp(McpArgs { server, child }),
         config,
         host: None,
         port: None,
@@ -1524,6 +1600,234 @@ where
         init: false,
         tui: false,
     })
+}
+
+fn parse_approvals_cli_command<I>(leading: &[String], verb: &str, rest: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut config: Option<PathBuf> = None;
+    let mut leading_iter = leading.iter().cloned();
+    while let Some(arg) = leading_iter.next() {
+        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
+            if config.is_some() {
+                return Err(format!("{verb} accepts --config only once"));
+            }
+            config = Some(PathBuf::from(raw));
+            continue;
+        }
+        match arg.as_str() {
+            "--config" | "-c" => {
+                if config.is_some() {
+                    return Err(format!("{verb} accepts --config only once"));
+                }
+                config = Some(PathBuf::from(next_value(&mut leading_iter, &arg)?));
+            }
+            other => {
+                return Err(format!("{verb} does not accept leading option {other}"));
+            }
+        }
+    }
+
+    let mut json = false;
+    let mut operator_token_stdin = false;
+    let mut help = false;
+    let mut reason: Option<String> = None;
+    let mut once = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
+            if config.is_some() {
+                return Err(format!("{verb} accepts --config only once"));
+            }
+            config = Some(PathBuf::from(raw));
+            continue;
+        }
+        if let Some(raw) = parse_equals_flag(&arg, &["--reason="])? {
+            if verb == "approvals" {
+                return Err("--reason is valid only with approve or deny".to_string());
+            }
+            if reason.is_some() {
+                return Err(format!("{verb} accepts --reason only once"));
+            }
+            reason = Some(raw);
+            continue;
+        }
+        match arg.as_str() {
+            "--config" | "-c" => {
+                if config.is_some() {
+                    return Err(format!("{verb} accepts --config only once"));
+                }
+                config = Some(PathBuf::from(next_value(&mut iter, &arg)?));
+            }
+            "--reason" => {
+                if verb == "approvals" {
+                    return Err("--reason is valid only with approve or deny".to_string());
+                }
+                if reason.is_some() {
+                    return Err(format!("{verb} accepts --reason only once"));
+                }
+                reason = Some(next_value(&mut iter, &arg)?);
+            }
+            "--once" => {
+                if verb != "approve" {
+                    return Err("--once is valid only with `approve`".to_string());
+                }
+                once = true;
+            }
+            "--json" => json = true,
+            "--operator-token-stdin" => operator_token_stdin = true,
+            "--help" | "-h" => help = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown {verb} argument: {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+
+    let action = match verb {
+        "approvals" => {
+            match positional.as_slice() {
+                [] => {}
+                [sub] if sub == "list" => {}
+                [other] => return Err(format!("unsupported approvals subcommand: {other}")),
+                _ => return Err("approvals accepts at most one subcommand (`list`)".to_string()),
+            }
+            mw_proxy::approvals_cli::CliAction::List
+        }
+        "approve" => {
+            let target = match positional.as_slice() {
+                [target] => target.clone(),
+                [] if help => String::new(),
+                [] => {
+                    return Err(
+                        "approve requires an approval id prefix or token: mw-proxy approve <ID_OR_TOKEN> [--reason <TEXT>] [--once]"
+                            .to_string(),
+                    );
+                }
+                _ => return Err("approve accepts a single <ID_OR_TOKEN> argument".to_string()),
+            };
+            mw_proxy::approvals_cli::CliAction::Approve {
+                target,
+                reason,
+                once,
+            }
+        }
+        "deny" => {
+            let target = match positional.as_slice() {
+                [target] => target.clone(),
+                [] if help => String::new(),
+                [] => {
+                    return Err(
+                        "deny requires an approval id prefix or token: mw-proxy deny <ID_OR_TOKEN> [--reason <TEXT>]"
+                            .to_string(),
+                    );
+                }
+                _ => return Err("deny accepts a single <ID_OR_TOKEN> argument".to_string()),
+            };
+            mw_proxy::approvals_cli::CliAction::Deny { target, reason }
+        }
+        _ => return Err(format!("unknown approvals verb: {verb}")),
+    };
+
+    Ok(Args {
+        command: Command::Approvals(ApprovalsCliArgs {
+            action,
+            json,
+            operator_token_stdin,
+        }),
+        config,
+        host: None,
+        port: None,
+        help,
+        version: false,
+        init: false,
+        tui: false,
+    })
+}
+
+async fn run_validate_config(path: &Path) -> Result<(), String> {
+    let raw = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| format!("failed to read config {}: {error}", path.display()))?;
+    let config: mw_core::config::ModelWardenConfig = serde_json::from_str(&raw)
+        .map_err(|error| format!("failed to parse config {}: {error}", path.display()))?;
+    mw_core::config::validate_config(&config)
+        .map_err(|error| format!("config validation failed: {error}"))?;
+    mw_proxy::free_config::validate_startup(&config, &config.proxy.host)
+        .map_err(|errors| errors.join("\n"))?;
+    println!("Configuration valid: {}", path.display());
+    Ok(())
+}
+
+fn resolve_mcp_server(
+    mcp: &McpArgs,
+    servers: &[mw_core::config::McpServerConfig],
+) -> Result<mw_core::config::McpServerConfig, String> {
+    if let Some(requested_name) = mcp.server.as_deref() {
+        if requested_name.trim().is_empty() {
+            return Err("--server requires a non-empty server name".to_string());
+        }
+        if let Some(found) = servers.iter().find(|s| s.name == requested_name) {
+            if mcp.child.is_empty() {
+                return Ok(found.clone());
+            }
+            return Ok(mw_core::config::McpServerConfig {
+                command: mcp.child.clone(),
+                command_refs: Default::default(),
+                ..found.clone()
+            });
+        }
+        if !mcp.child.is_empty() {
+            return Ok(mw_core::config::McpServerConfig {
+                name: requested_name.to_string(),
+                command: mcp.child.clone(),
+                ..Default::default()
+            });
+        }
+        let available: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+        return if available.is_empty() {
+            Err(format!(
+                "MCP server '{requested_name}' not found (no mcp_gateway.servers configured); configure it or pass `-- <command...>`"
+            ))
+        } else {
+            Err(format!(
+                "MCP server '{requested_name}' not found in mcp_gateway.servers (configured: {})",
+                available.join(", ")
+            ))
+        };
+    }
+
+    if !mcp.child.is_empty() {
+        let base = servers
+            .iter()
+            .find(|server| server.name == "default")
+            .cloned()
+            .unwrap_or_default();
+        return Ok(mw_core::config::McpServerConfig {
+            name: "default".to_string(),
+            command: mcp.child.clone(),
+            command_refs: Default::default(),
+            ..base
+        });
+    }
+
+    match servers {
+        [single] => Ok(single.clone()),
+        [] => Err(
+            "no MCP servers configured: add mcp_gateway.servers entries or run `mw-proxy mcp [--server <NAME>] -- <command>`"
+                .to_string(),
+        ),
+        many => {
+            let names: Vec<&str> = many.iter().map(|s| s.name.as_str()).collect();
+            Err(format!(
+                "{} MCP servers configured ({}); stdio serves one per process — select one with `mw-proxy mcp --server <NAME>` or `mw-proxy mcp -- <command>`",
+                many.len(),
+                names.join(", ")
+            ))
+        }
+    }
 }
 
 /// Serve one configured MCP child over stdio. Tracing stays on stderr.
@@ -1556,44 +1860,20 @@ async fn run_mcp_gateway(mcp: McpArgs, config_path: Option<PathBuf>) -> Result<(
         .map_err(|e| format!("failed to load config {}: {e}", config_path.display()))?;
     let config = mw_proxy::free_config::effective_config(&manager.get().await);
     install_configured_tls_provider(config.proxy.tls.post_quantum_key_exchange);
+    mw_core::egress::reconfigure_global(
+        config.proxy.tls.post_quantum_key_exchange,
+        config.proxy.egress_proxy.clone(),
+    );
+    let sp_bootstrap = mw_proxy::init_self_protection_and_protected_files(&config, &config_path);
+    if let Some(detail) = sp_bootstrap.anchor_outcome.error_message() {
+        tracing::error!(
+            status = ?sp_bootstrap.anchor_outcome.record.status,
+            %detail,
+            "Self-protection anchor integrity fault in standalone MCP gateway; failing closed"
+        );
+    }
 
-    let server = if !mcp.child.is_empty() {
-        // Ephemeral server entry from argv. tools_deny/env are inherited
-        // from a config server named "default" when the operator declared
-        // one, so the `--` form stays configurable without a dedicated CLI
-        // flag surface.
-        let base = config
-            .mcp_gateway
-            .servers
-            .iter()
-            .find(|server| server.name == "default")
-            .cloned()
-            .unwrap_or_default();
-        mw_core::config::McpServerConfig {
-            name: "default".to_string(),
-            command: mcp.child,
-            // Explicit CLI arguments replace the whole configured argv.
-            // Inherited indices must never override the operator's command.
-            command_refs: Default::default(),
-            ..base
-        }
-    } else {
-        match config.mcp_gateway.servers.as_slice() {
-            [single] => single.clone(),
-            [] => {
-                return Err(
-                    "no MCP servers configured: add mcp_gateway.servers entries or run `mw-proxy mcp -- <command>`"
-                        .to_string(),
-                );
-            }
-            many => {
-                return Err(format!(
-                    "{} MCP servers configured; stdio serves one per process — pick one with `mw-proxy mcp -- <command>`",
-                    many.len()
-                ));
-            }
-        }
-    };
+    let server = resolve_mcp_server(&mcp, &config.mcp_gateway.servers)?;
 
     tracing::info!(server = %server.name, "starting MCP stdio gateway");
     let gateway_config = config.mcp_gateway.clone();
@@ -1708,6 +1988,19 @@ where
     })
 }
 
+fn parse_equals_flag(arg: &str, prefixes: &[&str]) -> Result<Option<String>, String> {
+    for prefix in prefixes {
+        if let Some(value) = arg.strip_prefix(prefix) {
+            let flag = prefix.trim_end_matches('=');
+            if value.is_empty() {
+                return Err(format!("missing value for {flag}"));
+            }
+            return Ok(Some(value.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 fn next_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -1718,26 +2011,36 @@ where
 
 fn print_help() {
     println!(
-        r#"ModelWarden Free (mw-proxy)
+        r#"ModelWarden Community Edition (mw-proxy)
 USAGE:
     mw-proxy [--config <PATH>] [--host <HOST>] [--port <PORT>] [--init] [--tui]
+    mw-proxy --validate-config <PATH>
+    mw-proxy [--config <PATH>] approvals [list] [--json] [--operator-token-stdin]
+    mw-proxy [--config <PATH>] approve <ID_OR_TOKEN> [--reason <TEXT>] [--once] [--json] [--operator-token-stdin]
+    mw-proxy [--config <PATH>] deny <ID_OR_TOKEN> [--reason <TEXT>] [--json] [--operator-token-stdin]
     mw-proxy [--config <PATH>] storage migrate --plan|--apply
     mw-proxy auth openai login --credential-ref <REF> --client-id <ID> --authorize-url <URL> --token-url <URL> [--scope <SCOPE>] [--callback-port <PORT>] [--timeout-secs <SECONDS>]
     mw-proxy background <install|start|stop|status|uninstall> --config <ABSOLUTE_PATH>
     mw-proxy models-dev import [--config <PATH>]
-    mw-proxy mcp [--config <PATH>] -- <command...>
+    mw-proxy mcp [--config <PATH>] [--server <NAME>] [-- <command...>]
     mw-proxy --check-allocation <COMMAND> [--config <PATH>] [--route <CANONICAL>] [--tool <NAME>]
 OPTIONS:
-    -c, --config <PATH>    JSON configuration path [default: platform config dir]
-        --host <HOST>      Listen host override [default: config.proxy.host]
-        --port <PORT>      Listen port override [default: config.proxy.port]
-        --init             Create a default config if one does not exist
-        --tui              Launch interactive configuration wizard
-    -h, --help             Print help
-        --version          Print version and exit
-        --check-allocation Inspect saved exact, per-part and template matches without writes or execution
-        --route <KEY>      Include allocations scoped to this canonical route
-        --tool <NAME>      Tool identity for allocation inspection [default: bash]
+    -c, --config <PATH>       JSON configuration path [default: platform config dir]
+        --validate-config <P> Validate a configuration JSON file and exit
+        --host <HOST>         Listen host override [default: config.proxy.host]
+        --port <PORT>         Listen port override [default: config.proxy.port]
+        --init                Create a default config if one does not exist
+        --tui                 Launch interactive configuration wizard
+    -h, --help                Print help
+        --version             Print version and exit
+        --check-allocation    Inspect saved exact, per-part and template matches without writes or execution
+        --route <KEY>         Include allocations scoped to this canonical route
+        --tool <NAME>         Tool identity for allocation inspection [default: bash]
+
+APPROVALS:
+    approvals [list]       List pending held or queued local tool approvals on the running proxy.
+    approve <id-or-token>  Approve a pending held or queued approval on the running proxy.
+    deny <id-or-token>     Deny a pending held or queued approval on the running proxy.
 
 STORAGE:
     storage migrate --plan   Read-only report for recognized legacy log storage.
@@ -1766,7 +2069,8 @@ BACKGROUND:
                            Every action requires an explicit absolute --config path.
 
 MCP:
-    mcp -- <command...>    Run the MCP stdio safety gateway: spawn <command...> as an
+    mcp [--server <NAME>] [-- <command...>]
+                           Run the MCP stdio safety gateway: spawn <command...> as an
                            MCP server child and gate its tool calls through the
                            ModelWarden pipeline (heuristics, judge, tool authorization, audit).
                            Connect MCP clients to this process's stdio. Tools_deny
@@ -1927,7 +2231,14 @@ mod tests {
             );
             let serving = tokio::spawn(async move {
                 if let Some(acceptor) = acceptor {
-                    axum::serve(super::TlsListener { listener, acceptor }, app).await
+                    let tls_listener = mw_proxy::tls_listener::TlsListener::new(
+                        listener,
+                        mw_proxy::tls_listener::DynamicTlsAcceptor::new(acceptor),
+                        mw_proxy::tls_listener::TLS_HANDSHAKE_TIMEOUT,
+                        mw_proxy::tls_listener::MAX_CONCURRENT_TLS_HANDSHAKES,
+                    )
+                    .unwrap();
+                    axum::serve(tls_listener, app).await
                 } else {
                     axum::serve(listener, app).await
                 }
@@ -2238,9 +2549,17 @@ mod tests {
         let config_path = temp.path().join(format!("{PATH_MARKER}.json"));
         let mut config = mw_core::config::ModelWardenConfig::default_valid();
         config
-            .dlp
-            .secret_patterns_extras
-            .push(format!("({VALUE_MARKER}"));
+            .uptime_monitoring
+            .endpoints
+            .push(mw_core::config::UptimeEndpoint {
+                name: "redaction-probe".into(),
+                url: VALUE_MARKER.into(),
+                method: "GET".into(),
+                expected_status_min: 200,
+                expected_status_max: 299,
+                timeout_secs: 10,
+                interval_seconds: 30,
+            });
         mw_core::sensitive_file::write_protected_file_sync(
             &config_path,
             &serde_json::to_vec_pretty(&config).unwrap(),
@@ -2490,6 +2809,7 @@ mod tests {
         assert_eq!(
             args.command,
             Command::Mcp(McpArgs {
+                server: None,
                 child: vec!["npx".into(), "-y".into(), "server-fs".into()],
             })
         );
@@ -2510,6 +2830,7 @@ mod tests {
         assert_eq!(
             args.command,
             Command::Mcp(McpArgs {
+                server: None,
                 child: vec!["python".into(), "--config".into(), "child.json".into()],
             })
         );
@@ -2517,7 +2838,29 @@ mod tests {
         // Omitting `--` entirely is valid: falls back to the configured
         // server (single-server configs).
         let args = Args::parse(["mcp".into(), "--config".into(), "c.json".into()]).unwrap();
-        assert_eq!(args.command, Command::Mcp(McpArgs { child: Vec::new() }));
+        assert_eq!(
+            args.command,
+            Command::Mcp(McpArgs {
+                server: None,
+                child: Vec::new(),
+            })
+        );
+
+        let args = Args::parse([
+            "mcp".into(),
+            "--server".into(),
+            "fs".into(),
+            "--".into(),
+            "npx".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.command,
+            Command::Mcp(McpArgs {
+                server: Some("fs".into()),
+                child: vec!["npx".into()],
+            })
+        );
 
         let error = Args::parse(["mcp".into(), "--".into()]).unwrap_err();
         assert!(error.contains("requires a child command"), "{error}");
@@ -2532,6 +2875,83 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.contains("unknown mcp argument"), "{error}");
+    }
+
+    #[test]
+    fn approvals_approve_and_deny_commands_parse_cleanly() {
+        let list = Args::parse(["approvals".into(), "--json".into()]).unwrap();
+        assert_eq!(
+            list.command,
+            Command::Approvals(super::ApprovalsCliArgs {
+                action: mw_proxy::approvals_cli::CliAction::List,
+                json: true,
+                operator_token_stdin: false,
+            })
+        );
+
+        let approve = Args::parse([
+            "--config".into(),
+            "/tmp/alt.json".into(),
+            "approve".into(),
+            "tok123".into(),
+            "--once".into(),
+            "--reason".into(),
+            "verified".into(),
+            "--operator-token-stdin".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            approve.config.as_deref(),
+            Some(std::path::Path::new("/tmp/alt.json"))
+        );
+        assert_eq!(
+            approve.command,
+            Command::Approvals(super::ApprovalsCliArgs {
+                action: mw_proxy::approvals_cli::CliAction::Approve {
+                    target: "tok123".into(),
+                    reason: Some("verified".into()),
+                    once: true,
+                },
+                json: false,
+                operator_token_stdin: true,
+            })
+        );
+
+        let deny = Args::parse([
+            "deny".into(),
+            "tok999".into(),
+            "--config=/tmp/deny.json".into(),
+            "--reason=nope".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            deny.config.as_deref(),
+            Some(std::path::Path::new("/tmp/deny.json"))
+        );
+        assert_eq!(
+            deny.command,
+            Command::Approvals(super::ApprovalsCliArgs {
+                action: mw_proxy::approvals_cli::CliAction::Deny {
+                    target: "tok999".into(),
+                    reason: Some("nope".into()),
+                },
+                json: false,
+                operator_token_stdin: false,
+            })
+        );
+
+        for invalid in [
+            vec!["approve"],
+            vec!["deny"],
+            vec!["approve", "a", "b"],
+            vec!["deny", "a", "--once"],
+            vec!["approvals", "approve"],
+        ] {
+            assert!(
+                Args::parse(invalid.iter().map(|s| (*s).to_string())).is_err(),
+                "expected invalid approvals CLI args to fail: {invalid:?}"
+            );
+        }
     }
 
     /// Labeled smoke — this validates the raw API path and key names, not decay

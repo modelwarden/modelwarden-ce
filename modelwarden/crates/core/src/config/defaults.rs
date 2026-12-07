@@ -2,9 +2,6 @@ use crate::types::ProviderFormat;
 
 use super::security::ThresholdConfig;
 
-pub(crate) fn default_version() -> String {
-    "0.1.0".into()
-}
 pub(crate) fn default_enabled() -> bool {
     true
 }
@@ -20,21 +17,27 @@ pub(crate) fn default_timeout() -> u64 {
 pub(crate) fn default_retries() -> u32 {
     3
 }
+// Owner 2026-11-17: `judge.context_token_budget` is the total the judge is
+// given; the other context knobs default to no limit of their own (0), so what
+// fits the budget is shown. A user may still set a limit.
 pub(crate) fn default_context_messages() -> u32 {
-    3
+    0
 }
 pub(crate) fn default_token_budget() -> u32 {
-    4000
+    32_000
 }
 pub(crate) fn default_script_lines() -> u32 {
-    200
+    0
 }
 pub(crate) fn default_truncation() -> u32 {
-    300
+    0
 }
 
 pub(crate) fn default_max_tokens() -> u32 {
     2048
+}
+pub(crate) fn default_confidence_rethreshold() -> f64 {
+    0.85
 }
 pub(crate) fn default_deny_above() -> f64 {
     0.8
@@ -57,19 +60,14 @@ pub(crate) fn default_max_denials_per_session() -> u32 {
 pub(crate) fn default_retention() -> u32 {
     90
 }
-#[cfg(target_os = "linux")]
-pub(crate) fn default_log_dir() -> String {
-    // Preserve the established relative Linux default byte-for-byte.
-    ".modelwarden/logs".into()
+pub(crate) fn default_compress_after_days() -> u32 {
+    7
 }
-
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn default_log_dir() -> String {
-    // A missing platform base is surfaced by the resolver and intentionally
-    // does not fall back to a shared directory.
-    crate::config_paths::runtime_paths()
-        .ok()
-        .and_then(|paths| paths.log_dir.into_os_string().into_string().ok())
+    // A missing platform base is surfaced by the resolver/validator and
+    // intentionally does not fall back to a CWD-relative or world-writable dir.
+    crate::config_paths::log_dir()
+        .and_then(|path| path.into_os_string().into_string().ok())
         .unwrap_or_default()
 }
 pub(crate) fn default_log_level() -> String {
@@ -90,8 +88,15 @@ pub(crate) fn default_proxy_host() -> String {
 pub(crate) fn default_proxy_port() -> u16 {
     3758
 }
+/// Second update F1: a flagged call whose selected Judge was asked and gave
+/// no verdict fails closed by default. A config that writes `on_error` keeps
+/// its value; first run and every dashboard save write the whole config, so
+/// an existing install keeps the value it was created with.
 pub(crate) fn default_on_error() -> String {
     "deny".into()
+}
+pub(crate) fn default_policy_profile() -> String {
+    "default".into()
 }
 pub(crate) fn default_env_var_redact_keys() -> Vec<String> {
     ["TOKEN", "SECRET", "PASSWORD", "KEY", "AUTH"]
@@ -101,8 +106,32 @@ pub(crate) fn default_env_var_redact_keys() -> Vec<String> {
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn default_kill_switch_sentinel_path() -> String {
-    // Preserve the established Linux sentinel default byte-for-byte.
-    "/tmp/modelwarden.kill".into()
+    // Under systemd (where PrivateTmp=true isolates /tmp), honor an explicit
+    // MODELWARDEN_KILL_SWITCH_SENTINEL override or systemd's RuntimeDirectory
+    // (/run/modelwarden/modelwarden.kill) so host-side emergency triggers work.
+    if let Ok(path) = std::env::var("MODELWARDEN_KILL_SWITCH_SENTINEL") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_absolute() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(runtime_dir) = std::env::var("RUNTIME_DIRECTORY")
+        && let Some(first) = runtime_dir.split(':').next().map(str::trim)
+        && !first.is_empty()
+        && std::path::Path::new(first).is_absolute()
+    {
+        return std::path::Path::new(first)
+            .join("modelwarden.kill")
+            .to_string_lossy()
+            .into_owned();
+    }
+    // Fall back to the owner-only platform runtime path ($RUNTIME_DIRECTORY,
+    // $XDG_RUNTIME_DIR/modelwarden, or $XDG_STATE_HOME/modelwarden/run) — never
+    // world-writable /tmp.
+    crate::config_paths::runtime_paths()
+        .ok()
+        .and_then(|paths| paths.sentinel_path.into_os_string().into_string().ok())
+        .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "linux"))]

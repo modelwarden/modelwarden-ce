@@ -174,10 +174,7 @@ async fn post_hook(router: &Router, body: Value) -> (StatusCode, Value) {
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, crate::hook_gateway::test_body(&bytes))
 }
 
 fn spawn_hook(fx: &Fx, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
@@ -567,10 +564,13 @@ async fn a_saved_decisions_wait_ends_with_the_hook_budget() {
     assert_eq!(body["decision"], "deny", "{body}");
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("[Judge deadline]"), "{reason}");
-    assert!(
-        hook_row(&fx.state, "toolu_alloc_wait").is_none(),
-        "a saved-decisions wait denial is not evaluated and writes no audit row"
+    let row = hook_row(&fx.state, "toolu_alloc_wait")
+        .expect("a saved-decisions wait denial writes its own audit row");
+    assert_eq!(
+        row.decision_source,
+        crate::hook_gateway::ADMISSION_REFUSED_SOURCE
     );
+    assert_eq!(row.final_action, format!("Deny ({reason})"));
     {
         let errors = fx.state.error_store.lock().unwrap();
         assert!(errors.all(0, 50).iter().any(|error| {
@@ -634,7 +634,16 @@ async fn a_permit_wait_behind_a_disabling_publication_ends_with_the_hook_budget(
     assert_eq!(body["decision"], "deny", "{body}");
     let reason = body["reason"].as_str().unwrap();
     assert!(reason.starts_with("[Judge deadline]"), "{reason}");
-    assert!(hook_row(&fx.state, "toolu_disable_wait").is_none());
+    let row = hook_row(&fx.state, "toolu_disable_wait")
+        .expect("a permit wait denial writes its own audit row");
+    assert_eq!(
+        row.decision_source,
+        crate::hook_gateway::ADMISSION_REFUSED_SOURCE
+    );
+    assert_eq!(
+        row.judge_skip_reason.as_deref(),
+        Some(mw_core::types::HOOK_DEADLINE_EXCEEDED)
+    );
     {
         let errors = fx.state.error_store.lock().unwrap();
         assert!(errors.all(0, 50).iter().any(|error| {
@@ -878,13 +887,21 @@ async fn hook_gate_wait_is_bounded_by_the_budget() {
     );
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["decision"], "deny", "{body}");
-    assert_eq!(
-        body["reason"],
-        crate::pipeline::capacity::session_wait_reason(budget.budget)
-    );
+    let reason = body["reason"].as_str().unwrap_or_default();
     assert!(
-        hook_row(&fx.state, "toolu_gate_wait").is_none(),
-        "a session-wait denial is not evaluated and writes no audit row"
+        reason.starts_with("[Judge deadline] Not evaluated: waited ")
+            && reason.contains("for an earlier call of this session"),
+        "unexpected session wait reason: {body}"
+    );
+    let row = hook_row(&fx.state, "toolu_gate_wait")
+        .expect("an admission refusal writes its own audit row");
+    assert_eq!(
+        row.decision_source,
+        crate::hook_gateway::ADMISSION_REFUSED_SOURCE
+    );
+    assert_eq!(
+        row.judge_skip_reason.as_deref(),
+        Some(mw_core::types::HOOK_DEADLINE_EXCEEDED)
     );
     let errors = fx.state.error_store.lock().unwrap();
     assert!(
@@ -1299,9 +1316,11 @@ async fn session_gate_wait_does_not_false_deny_at_zero_when_budget_below_reserve
     drop(stall_holder);
     assert_eq!(stall_status, StatusCode::OK, "{stall_body}");
     assert_eq!(stall_body["decision"], "deny", "{stall_body}");
-    assert_eq!(
-        stall_body["reason"],
-        crate::pipeline::capacity::session_wait_reason(budget.budget)
+    let stall_reason = stall_body["reason"].as_str().unwrap_or_default();
+    assert!(
+        stall_reason.starts_with("[Judge deadline] Not evaluated: waited ")
+            && stall_reason.contains("for an earlier call of this session"),
+        "unexpected session wait reason: {stall_body}"
     );
     assert!(
         stall_elapsed < Duration::from_millis(1_000),

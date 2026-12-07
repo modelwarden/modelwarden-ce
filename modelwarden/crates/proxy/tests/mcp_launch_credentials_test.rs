@@ -567,27 +567,25 @@ async fn standalone_runtime_failures_reach_errors_without_changing_child_respons
             } else {
                 "MCP server closed its output"
             };
-            let expected = if on_error == "allow" {
-                mw_proxy::mcp_gateway::framing::error_response(Some(&json!(2)), -32603, message)
-            } else {
-                mw_proxy::mcp_gateway::framing::with_id(
-                    json!({"result":mw_proxy::mcp_gateway::framing::blocked_tool_result(message)}),
-                    &json!(2),
-                )
-            };
+            // Protocol methods (`tools/list`, `initialize`) always return a
+            // JSON-RPC error (-32603) regardless of `on_error`.
+            let expected =
+                mw_proxy::mcp_gateway::framing::error_response(Some(&json!(2)), -32603, message);
             assert_eq!(failed, expected);
             if behavior == "timeout_once" {
                 let recovered = gateway.request(3, "tools/list", json!({})).await;
                 assert_eq!(recovered["result"]["tools"][0]["name"], "echo");
             } else {
-                // Once closed, a later request independently fails delivery.
+                // Once closed, `tools/call` still honors `on_error` (`allow` ->
+                // JSON-RPC -32603 error; `deny` -> `{result: {isError: true}}`).
                 let failed_again = gateway
                     .request(3, "tools/call", json!({"name":"echo"}))
                     .await;
-                assert!(
-                    failed_again.get("error").is_some()
-                        || failed_again["result"]["isError"] == true
-                );
+                if on_error == "allow" {
+                    assert_eq!(failed_again["error"]["code"], json!(-32603));
+                } else {
+                    assert_eq!(failed_again["result"]["isError"], true);
+                }
                 gateway
                     .child
                     .stdin
@@ -674,7 +672,15 @@ async fn recovered_initialize_invalid_input_and_application_results_are_not_erro
             .write_all(b"\xff\nnot json\n")
             .await
             .unwrap();
-        assert!(gateway.request(1, "initialize", json!({})).await["result"].is_object());
+        let init_resp = gateway.request(1, "initialize", json!({})).await;
+        if behavior == "initialize_timeout" {
+            // `initialize` transport timeouts surface a real JSON-RPC -32603
+            // error while the session still recovers afterwards.
+            assert_eq!(init_resp["error"]["code"], json!(-32603));
+            assert!(init_resp.get("result").is_none());
+        } else {
+            assert!(init_resp["result"].is_object());
+        }
         assert!(gateway.request(2, "tools/list", json!({})).await["result"]["tools"].is_array());
         let result = gateway
             .request(
@@ -687,10 +693,12 @@ async fn recovered_initialize_invalid_input_and_application_results_are_not_erro
             result["result"]["isError"],
             behavior == "application_error" || policy_block
         );
-        assert_eq!(
-            gateway.request(4, "unsupported", json!({})).await["error"]["code"],
-            -32601
-        );
+        let unsupported_resp = gateway.request(4, "unsupported", json!({})).await;
+        if policy_block {
+            assert_eq!(unsupported_resp["error"]["code"], -32601);
+        } else {
+            assert!(unsupported_resp["result"].is_object(), "{unsupported_resp}");
+        }
         let stderr = gateway.finish().await;
         if policy_block {
             assert!(
@@ -700,19 +708,26 @@ async fn recovered_initialize_invalid_input_and_application_results_are_not_erro
                     .all(|row| row["request"]["method"] != "tools/call")
             );
         }
-        assert!(!stderr.contains("MCP failure recorded"));
-        assert!(
-            built
-                .error_store
-                .lock()
-                .unwrap()
-                .all(0, 100)
-                .iter()
-                .all(|r| !r
-                    .fingerprint
+        let runtime_fingerprints: Vec<String> = built
+            .error_store
+            .lock()
+            .unwrap()
+            .all(0, 100)
+            .into_iter()
+            .filter_map(|r| {
+                r.fingerprint
                     .as_deref()
-                    .is_some_and(|f| f.starts_with("mcp.runtime.")))
-        );
+                    .filter(|f| f.starts_with("mcp.runtime."))
+                    .map(str::to_owned)
+            })
+            .collect();
+        if behavior == "initialize_timeout" {
+            assert!(stderr.contains("recorded in dashboard Errors"));
+            assert_eq!(runtime_fingerprints, vec!["mcp.runtime.child_timeout"]);
+        } else {
+            assert!(!stderr.contains("MCP failure recorded"));
+            assert!(runtime_fingerprints.is_empty());
+        }
     }
 }
 
@@ -731,7 +746,7 @@ async fn absent_owner_runtime_failure_is_unconfirmed_without_replay_or_config_mu
         let saved = std::fs::read(&world.path).unwrap();
         let mut gateway = Gateway::spawn(&world, false);
         let response = gateway.request(1, "tools/list", json!({})).await;
-        assert!(response["result"]["isError"] == true);
+        assert_eq!(response["error"]["code"], json!(-32603));
         let stderr = gateway.finish().await;
         assert!(stderr.contains("delivery was not confirmed"));
         assert!(!stderr.contains("queued for an eligible dashboard"));

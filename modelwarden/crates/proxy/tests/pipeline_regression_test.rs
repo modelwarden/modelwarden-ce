@@ -110,10 +110,10 @@ async fn replay_job_circuit_breaker_state_is_isolated_from_live_sessions() {
 }
 
 // ============================================================
-// Test 2 & 3: Retired list fields are rejected in Community Edition
+// Test 2 & 3: Pro/Enterprise list fields stay inert in Community Edition
 // ============================================================
 #[test]
-fn retired_denylist_and_allowlist_fields_are_rejected() {
+fn retired_denylist_and_allowlist_fields_stay_inert_in_ce() {
     for (field, value) in [
         ("denylist", json!(["dangerous_tool"])),
         ("allowlist", json!(["safe_tool"])),
@@ -132,11 +132,18 @@ fn retired_denylist_and_allowlist_fields_are_rejected() {
             }
         });
         base.as_object_mut().unwrap().insert(field.into(), value);
-        let err = serde_json::from_value::<ModelWardenConfig>(base)
-            .expect_err("retired field must be rejected");
+        let raw =
+            serde_json::from_value::<ModelWardenConfig>(base).expect("portable config parses");
+        let effective = mw_proxy::free_config::effective_config(&raw);
+        assert!(effective.denylist.is_empty(), "{field} must stay inert");
+        assert!(effective.allowlist.is_empty(), "{field} must stay inert");
         assert!(
-            err.to_string().contains("unknown field"),
-            "expected unknown field for {field}: {err}"
+            effective.safe_bash_commands.is_empty(),
+            "{field} must stay inert"
+        );
+        assert!(
+            effective.trusted_directories.is_empty(),
+            "{field} must stay inert"
         );
     }
 }

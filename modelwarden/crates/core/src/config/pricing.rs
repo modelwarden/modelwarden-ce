@@ -1,0 +1,354 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+use crate::observability::pricing::{ModelPrice, ModelPriceEntry, PricingTable};
+
+// PricingConfig serializes ALWAYS as the materialized default-table shape
+// (`{"models": []}` style), whether the in-memory table is None or
+// Some-empty. Rationale: `#[serde(flatten)] Option` serializes None as
+// flattened `null` fields but parses that output back into
+// Some(PricingTable::default()) — an asymmetry that made `config_revision`
+// fingerprints unstable across persist/parse round-trips (found by the
+// heuristics-tuning endpoint's If-Match contract). Pinning the serialize
+// shape makes to_value(config) stable for both provenances.
+//
+// Parsing is strict (row 28, Reviewer 2026-10-31). The former
+// `#[serde(flatten)] Option<PricingTable>` turned any error inside the section
+// into `None`: one malformed row silently unpriced every model, valid rows
+// included, with no log line. The section now parses through PricingTable's
+// own derive (the single source of truth for its fields) and an error names
+// the first failing row or field. `None` means the section is absent (the
+// config field's `#[serde(default)]`); a present section, `{}` included, is
+// `Some`.
+#[derive(Debug, Clone, Default)]
+pub struct PricingConfig {
+    pub table: Option<PricingTable>,
+}
+
+impl<'de> Deserialize<'de> for PricingConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let section = serde_json::Value::deserialize(deserializer)?;
+        PricingTable::deserialize(&section)
+            .map(|table| Self { table: Some(table) })
+            .map_err(|error| serde::de::Error::custom(describe_pricing_error(&section, &error)))
+    }
+}
+
+/// The first row or field that fails on its own, so the error names what to
+/// fix, e.g. `pricing.models[1]: missing field `output_per_1k_tokens``.
+fn describe_pricing_error(section: &serde_json::Value, error: &serde_json::Error) -> String {
+    if let Some(price) = section
+        .get("default_unknown_model_price")
+        .filter(|price| !price.is_null())
+        && let Err(field_error) = ModelPrice::deserialize(price)
+    {
+        return format!("pricing.default_unknown_model_price: {field_error}");
+    }
+    if let Some(serde_json::Value::Array(rows)) = section.get("models") {
+        for (index, row) in rows.iter().enumerate() {
+            if let Err(row_error) = ModelPriceEntry::deserialize(row) {
+                return format!("pricing.models[{index}]: {row_error}");
+            }
+        }
+    }
+    format!("pricing: {error}")
+}
+
+impl Serialize for PricingConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(
+            "default_unknown_model_price",
+            &self
+                .table
+                .as_ref()
+                .and_then(|table| table.default_unknown_model_price.clone()),
+        )?;
+        map.serialize_entry(
+            "models",
+            &self
+                .table
+                .as_ref()
+                .map(|table| table.models.as_slice())
+                .unwrap_or(&[]),
+        )?;
+        map.end()
+    }
+}
+
+impl PricingConfig {
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        let Some(ref table) = self.table else {
+            return Ok(());
+        };
+
+        for entry in &table.models {
+            if entry.price.input_per_1k_tokens < 0.0 {
+                errors.push(format!(
+                    "pricing.models[{}].input_per_1k_tokens is negative: {}",
+                    entry.provider, entry.price.input_per_1k_tokens
+                ));
+            }
+            if entry.price.output_per_1k_tokens < 0.0 {
+                errors.push(format!(
+                    "pricing.models[{}].output_per_1k_tokens is negative: {}",
+                    entry.provider, entry.price.output_per_1k_tokens
+                ));
+            }
+            if entry.price.currency.trim().is_empty() {
+                errors.push(format!(
+                    "pricing.models[{}].currency is empty",
+                    entry.provider
+                ));
+            }
+            for error in entry.price.tier_errors() {
+                errors.push(format!("pricing.models[{}].{error}", entry.provider));
+            }
+        }
+
+        if let Some(ref default) = table.default_unknown_model_price {
+            if default.input_per_1k_tokens < 0.0 {
+                errors.push(
+                    "pricing.default_unknown_model_price.input_per_1k_tokens is negative".into(),
+                );
+            }
+            if default.output_per_1k_tokens < 0.0 {
+                errors.push(
+                    "pricing.default_unknown_model_price.output_per_1k_tokens is negative".into(),
+                );
+            }
+            if default.currency.trim().is_empty() {
+                errors.push("pricing.default_unknown_model_price.currency is empty".into());
+            }
+            for error in default.tier_errors() {
+                errors.push(format!("pricing.default_unknown_model_price.{error}"));
+            }
+        }
+
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for entry in &table.models {
+            let key = (entry.provider.clone(), entry.model.clone());
+            if !seen.insert(key) {
+                errors.push(format!(
+                    "Duplicate pricing entry for ({}, {})",
+                    entry.provider, entry.model
+                ));
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(section: serde_json::Value) -> Result<PricingConfig, String> {
+        serde_json::from_value::<PricingConfig>(section).map_err(|error| error.to_string())
+    }
+
+    fn row(provider: &str) -> serde_json::Value {
+        json!({
+            "provider": provider,
+            "model": "m",
+            "input_per_1k_tokens": 0.001,
+            "output_per_1k_tokens": 0.002,
+            "currency": "USD"
+        })
+    }
+
+    #[test]
+    fn a_malformed_row_is_an_error_naming_it_not_a_silently_empty_table() {
+        let mut bad = row("gemini");
+        bad.as_object_mut().unwrap().remove("output_per_1k_tokens");
+        let error = parse(json!({"models": [row("haiku"), bad]})).unwrap_err();
+        assert!(
+            error.starts_with("pricing.models[1]:") && error.contains("output_per_1k_tokens"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_type_in_a_row_names_the_row() {
+        let mut bad = row("haiku");
+        bad["input_per_1k_tokens"] = json!("0.001");
+        let error = parse(json!({"models": [bad]})).unwrap_err();
+        assert!(error.starts_with("pricing.models[0]:"), "{error}");
+    }
+
+    #[test]
+    fn models_that_are_not_an_array_are_an_error() {
+        for models in [json!(null), json!({}), json!("rows")] {
+            let error = parse(json!({"models": models})).unwrap_err();
+            assert!(error.starts_with("pricing:"), "{models}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_default_price_names_the_field_and_null_disables_it() {
+        let error = parse(json!({
+            "default_unknown_model_price": {"input_per_1k_tokens": 0.001, "currency": "USD"}
+        }))
+        .unwrap_err();
+        assert!(
+            error.starts_with("pricing.default_unknown_model_price:")
+                && error.contains("output_per_1k_tokens"),
+            "{error}"
+        );
+        let table = parse(json!({"default_unknown_model_price": null, "models": []}))
+            .unwrap()
+            .table
+            .unwrap();
+        assert!(table.default_unknown_model_price.is_none());
+    }
+
+    #[test]
+    fn a_null_section_is_still_an_error() {
+        assert!(parse(json!(null)).is_err());
+    }
+
+    #[test]
+    fn present_sections_are_some_and_unknown_keys_are_still_accepted() {
+        for section in [
+            json!({}),
+            json!({"default_unknown_model_price": null, "models": []}),
+        ] {
+            let table = parse(section.clone()).unwrap().table.unwrap();
+            assert!(
+                table.models.is_empty() && table.default_unknown_model_price.is_none(),
+                "{section}"
+            );
+        }
+        let mut annotated = row("haiku");
+        annotated["note"] = json!("operator comment");
+        let table = parse(json!({"models": [annotated], "comment": "kept compatible"}))
+            .unwrap()
+            .table
+            .unwrap();
+        assert_eq!(table.models.len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_cache_price_is_refused_naming_its_row() {
+        let mut cached = row("anthropic");
+        cached["cache"] = json!({"read_per_1k_tokens": "cheap"});
+        let error = parse(json!({"models": [row("haiku"), cached]})).unwrap_err();
+        assert!(error.starts_with("pricing.models[1]: "), "{error}");
+        let error = parse(json!({"default_unknown_model_price": {
+            "input_per_1k_tokens": 0.003, "output_per_1k_tokens": 0.004, "currency": "USD",
+            "cache": ["not", "a", "map"]
+        }}))
+        .unwrap_err();
+        assert!(
+            error.starts_with("pricing.default_unknown_model_price: "),
+            "{error}"
+        );
+    }
+
+    /// Long-prompt tiers (#4379) go through the strict parser like the cache
+    /// prices: a row with tiers round-trips byte-stable, a row without writes
+    /// no `tiers` key, a malformed tier is refused naming its row, and an
+    /// unusable list parses but fails validation by name.
+    #[test]
+    fn long_prompt_tiers_pass_the_strict_parser_and_validation_names_them() {
+        let mut tiered = row("haiku");
+        tiered["tiers"] = json!([{
+            "above_prompt_tokens": 100_000,
+            "input_per_1k_tokens": 0.0005,
+            "output_per_1k_tokens": 0.0025,
+            "cache": {"read_per_1k_tokens": 0.00005}
+        }]);
+        let parsed = parse(json!({"models": [tiered, row("gemini")]})).unwrap();
+        assert!(parsed.validate().is_ok());
+        let table = parsed.table.as_ref().unwrap();
+        assert_eq!(table.models[0].price.tiers[0].above_prompt_tokens, 100_000);
+        let first = serde_json::to_string(&parsed).unwrap();
+        let second =
+            serde_json::to_string(&serde_json::from_str::<PricingConfig>(&first).unwrap()).unwrap();
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(value["models"][1].get("tiers").is_none(), "{first}");
+
+        let mut malformed = row("haiku");
+        malformed["tiers"] = json!([{"above_prompt_tokens": "lots"}]);
+        let error = parse(json!({"models": [row("gemini"), malformed]})).unwrap_err();
+        assert!(error.starts_with("pricing.models[1]: "), "{error}");
+
+        let mut descending = row("haiku");
+        descending["tiers"] = json!([
+            {"above_prompt_tokens": 200_000, "input_per_1k_tokens": 0.001, "output_per_1k_tokens": 0.002},
+            {"above_prompt_tokens": 100_000, "input_per_1k_tokens": 0.001, "output_per_1k_tokens": 0.002}
+        ]);
+        let errors = parse(json!({"models": [descending]}))
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.starts_with("pricing.models[haiku].tiers")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_valid_table_round_trips_byte_stable_and_absent_matches_empty() {
+        // reviewer's optional cache prices (#4432): a row with all three, a
+        // default with only a read price, and a row without any.
+        let mut cached = row("anthropic");
+        cached["cache"] = json!({
+            "read_per_1k_tokens": 0.0001,
+            "write_per_1k_tokens": 0.00125,
+            "write_1h_per_1k_tokens": 0.002
+        });
+        let section = json!({
+            "default_unknown_model_price": {
+                "input_per_1k_tokens": 0.003,
+                "output_per_1k_tokens": 0.004,
+                "currency": "USD",
+                "cache": {"read_per_1k_tokens": 0.0003}
+            },
+            "models": [row("haiku"), cached, row("gemini")]
+        });
+        let parsed = parse(section).unwrap();
+        let table = parsed.table.as_ref().unwrap();
+        assert_eq!(
+            table.models[1].price.cache.unwrap().write_1h_per_1k_tokens,
+            Some(0.002)
+        );
+        assert!(table.models[0].price.cache.is_none());
+        let first = serde_json::to_string(&parsed).unwrap();
+        let second =
+            serde_json::to_string(&serde_json::from_str::<PricingConfig>(&first).unwrap()).unwrap();
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(value["models"][0].get("cache").is_none(), "{first}");
+        assert_eq!(
+            value["models"][1]["cache"]["write_per_1k_tokens"],
+            json!(0.00125)
+        );
+        assert_eq!(
+            value["default_unknown_model_price"]["cache"],
+            json!({"read_per_1k_tokens": 0.0003})
+        );
+        // Revision fingerprints: an absent section and `{}` serialize alike.
+        assert_eq!(
+            serde_json::to_string(&PricingConfig::default()).unwrap(),
+            serde_json::to_string(&parse(json!({})).unwrap()).unwrap()
+        );
+    }
+}

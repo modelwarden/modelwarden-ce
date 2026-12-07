@@ -3,8 +3,11 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+#[cfg(windows)]
+mod windows;
+
 #[cfg(unix)]
-pub(super) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
+pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
     use std::path::Component;
 
@@ -29,15 +32,13 @@ pub(super) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
             ));
         };
         if components.peek().is_none() {
-            // A FIFO, device or socket is never opened. Opening a FIFO for
-            // reading releases a writer waiting on it, and opening a device has
-            // effects of its own, before any verdict; checking the opened
-            // handle afterwards is too late. The type is read through the held
-            // parent without following a link and without opening the file. A
-            // link still fails the no-follow open below, and folders keep their
-            // callers' handling. Only a swap of this one name between the two
-            // calls is left, and the callers' checks on the opened handle
-            // remain.
+            // review #15383, finding 1: a FIFO, device or socket is never
+            // opened. Opening a FIFO for reading releases a writer waiting on
+            // it, and opening a device has effects of its own, before any
+            // verdict; checking the opened handle afterwards is too late. The
+            // type is read through the held parent without following a link
+            // and without opening the file. A link still fails the no-follow
+            // open below, and folders keep their callers' handling.
             let kind =
                 FileType::from_raw_mode(statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
             if !matches!(
@@ -57,7 +58,24 @@ pub(super) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
             if directory {
                 flags |= OFlags::DIRECTORY;
             }
-            return Ok(openat(&parent, name, flags, Mode::empty())?.into());
+            let file: File = openat(&parent, name, flags, Mode::empty())?.into();
+            // Bug 5: mandatory post-open `fstat` closes any narrow swap window
+            // between `statat` and `openat` (e.g., regular file -> FIFO/device).
+            let meta = file.metadata()?;
+            if directory {
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "opened path is not a directory",
+                    ));
+                }
+            } else if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "opened path is not a regular file",
+                ));
+            }
+            return Ok(file);
         }
         parent = openat(
             &parent,
@@ -67,6 +85,12 @@ pub(super) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
         )?;
     }
     // Listing the filesystem root also consumes an owned descriptor.
+    if !directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened path is not a regular file",
+        ));
+    }
     Ok(openat(
         &parent,
         ".",
@@ -99,7 +123,7 @@ fn directory_search_flags() -> rustix::fs::OFlags {
 }
 
 #[cfg(unix)]
-pub(super) fn directory_names(
+pub(crate) fn directory_names(
     file: File,
     _canonical: &Path,
     limit: usize,
@@ -119,14 +143,43 @@ pub(super) fn directory_names(
     Ok(entries.into_iter().collect())
 }
 
-// Other platform targets still require an opened-object implementation.
-#[cfg(not(unix))]
-pub(super) fn open(canonical: &Path, _directory: bool) -> io::Result<File> {
-    File::open(canonical)
+#[cfg(windows)]
+pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
+    windows::open(canonical, directory)
 }
 
-#[cfg(not(unix))]
-pub(super) fn directory_names(
+#[cfg(windows)]
+pub(crate) fn directory_names(
+    file: File,
+    canonical: &Path,
+    limit: usize,
+) -> io::Result<Vec<String>> {
+    windows::directory_names(file, canonical, limit)
+}
+
+// Other platform targets still require an opened-object implementation.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
+    let file = File::open(canonical)?;
+    let meta = file.metadata()?;
+    if directory {
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "opened path is not a directory",
+            ));
+        }
+    } else if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn directory_names(
     _file: File,
     canonical: &Path,
     limit: usize,
@@ -146,8 +199,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A FIFO is never opened, so a writer waiting on it is not released; a
-    /// regular file and a folder still open.
+    /// review #15383, finding 1: a FIFO is never opened, so a writer waiting
+    /// on it is not released; a regular file and a folder still open.
     #[test]
     fn a_fifo_is_refused_before_it_is_opened() {
         let directory = tempfile::tempdir().unwrap();

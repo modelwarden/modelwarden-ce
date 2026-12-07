@@ -1,9 +1,3 @@
-//! Deterministic safety heuristic engine for tool calls and shell commands.
-//!
-//! Evaluates parsed command facts, normalized shell syntax, Python AST hazards,
-//! credential-access patterns, plugin-tampering guards, and operator blocklists
-//! to produce an immediate `Allow`, `Flag` (send to judge), or `Block` verdict.
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -22,12 +16,17 @@ use crate::wrapper_tools::{
     wrapper_match_name,
 };
 
+mod config_writer_launch;
 mod continuations;
 mod credential_read;
+mod interpreter_process_control;
 mod interpreter_source;
+pub mod mcp_argument_injection;
+mod owner_mode_state;
 mod plugin_install_copy;
 mod plugin_switch_off;
 mod protected_file;
+pub mod python_local_module;
 mod read_only_mention;
 mod transcript_write;
 mod vibe_execution;
@@ -35,6 +34,30 @@ mod vibe_execution;
 /// Trait for heuristic evaluation of tool calls.
 pub trait HeuristicEvaluator: Send + Sync {
     fn evaluate(&self, tool_call: &ToolCall) -> HeuristicVerdict;
+
+    /// A typed witness from the minimum owner-state guard. Ordinary evaluators
+    /// cannot create one by returning a reason string. `cwd` must come from a
+    /// validated entry-point root, never from a tool's arguments or display data.
+    fn owner_mode_protection(
+        &self,
+        _tool_call: &ToolCall,
+        _facts: &crate::command_facts::FactsCache,
+        _cwd: Option<&std::path::Path>,
+    ) -> Option<OwnerModeProtection> {
+        None
+    }
+
+    /// Evaluate self-protection rules (`modelwarden_protected_file`,
+    /// `modelwarden_config_writer_launch`, `agent_plugin_switch_off`) even when
+    /// the ordinary `"heuristic"` stage is excluded by `stage_exclusions` or
+    /// `policy_exemptions`.
+    fn self_protection_evaluation(
+        &self,
+        _tool_call: &ToolCall,
+        _facts: &crate::command_facts::FactsCache,
+    ) -> Option<HeuristicVerdict> {
+        None
+    }
 
     fn evaluate_text(&self, text: &str) -> HeuristicVerdict {
         let synthetic = ToolCall {
@@ -48,13 +71,30 @@ pub trait HeuristicEvaluator: Send + Sync {
     }
 
     /// Like [`Self::evaluate`], with the command facts computed once for the
-    /// whole evaluation. The default ignores them.
+    /// whole evaluation (shared-command-parser D9). The default ignores them.
     fn evaluate_with_facts(
         &self,
         tool_call: &ToolCall,
         _facts: &crate::command_facts::FactsCache,
     ) -> HeuristicVerdict {
         self.evaluate(tool_call)
+    }
+}
+
+/// Evaluation-local proof that the enabled minimum guard matched. It is not
+/// serialized or accepted from a client, judge, saved audit row or reason text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerModeProtection {
+    reason: String,
+}
+
+impl OwnerModeProtection {
+    pub fn verdict(&self) -> HeuristicVerdict {
+        HeuristicVerdict::Block(self.reason.clone())
+    }
+
+    pub fn denial(&self) -> crate::types::FinalAction {
+        crate::types::FinalAction::Deny(self.reason.clone())
     }
 }
 
@@ -91,12 +131,12 @@ const RM_RF_ROOT_REGEX: &str = r#"(?ix)
 
 /// The escaped-rm row without the root deletion it is named for: a hidden
 /// program word next to unrelated flags and escapes in code that may run.
-/// The judge decides (Worker 9c8e660b, 88e131f0).
+/// The judge decides (worker-2 9c8e660b, 88e131f0).
 const ESCAPED_RM_UNPROVED_REASON: &str = "rm_rf_root [obfuscated: escaped, unproved]";
 
-/// The rm-root whole-text match came only from a python stdin heredoc whose
-/// code cannot spawn a process; the hard Block becomes this judge ask (where a
-/// judge can decide and cannot silently Allow on error).
+/// R37: the rm-root whole-text match came only from a python stdin heredoc
+/// whose code cannot spawn a process; the hard Block becomes this judge ask
+/// (where a judge can decide and cannot silently Allow on error).
 const RM_INTERPRETER_HEREDOC_REASON: &str = "rm_rf_root [interpreter heredoc, unproved]";
 
 /// Defer the R37 demote Flag, replacing the generic Python-source Flags that
@@ -106,7 +146,8 @@ fn defer_rm_interpreter_heredoc(deferred: &mut Option<HeuristicVerdict>) {
     defer_interpreter_heredoc(deferred, RM_INTERPRETER_HEREDOC_REASON);
 }
 
-/// `chmod_suid` 1b: R37's demote for a built-in `chmod` row.
+/// `chmod_suid` 1b (Reviewer 2026-11-15; review #16125 §2): R37's demote for a
+/// built-in `chmod` row.
 const CHMOD_INTERPRETER_HEREDOC_REASON: &str = "chmod_suid [interpreter heredoc, unproved]";
 
 /// See [`defer_rm_interpreter_heredoc`].
@@ -194,25 +235,36 @@ pub enum PatternType {
     /// files, or a read of the session-mode signing key (`protected_file`).
     /// The paths come from the proxy's registration at start.
     ModelWardenProtectedFile,
+    /// A run of this product's executable with `--init` or `--tui`, the modes
+    /// that write the config (`config_writer_launch`).
+    ModelWardenConfigWriterLaunch,
+    /// The minimum session-state/credential boundary, including in Audit.
+    OwnerModeStateTamper,
     /// A command reads a private key or a credential store, whatever program
     /// does the reading (`credential_read`, J3-2). Facts-based and judge tier.
     CredentialRead,
     /// Mistral Vibe's own execution tools in a shape the shell rules cannot
-    /// fully judge (`vibe_execution`): `run_typescript` code, a `process_start`
-    /// with a non-benign `env` or a bare interpreter, a `process_write` that is
-    /// not plain complete shell lines. Read once on the raw call; judge tier.
+    /// fully judge (`vibe_execution`, DV1): `run_typescript` code, a
+    /// `process_start` with a non-benign `env` or a bare interpreter, a
+    /// `process_write` that is not plain complete shell lines. Read once on the
+    /// raw call; judge tier.
     VibeExecutionSurface,
     /// A shell wrapper's command argument is there but is not text the shell
-    /// rules can read in full (`wrapper_command_unreadable`): an empty argv, a
-    /// non-string or NUL argv element, a NUL in the command, or a
-    /// `command`/`cmd` that is neither text nor an argv. Read once on the raw
-    /// call; judge tier, so none of these is a silent Allow.
+    /// rules can read in full (`wrapper_command_unreadable`, #23841/#23844):
+    /// an empty argv, a non-string or NUL argv element, a NUL in the command,
+    /// or a `command`/`cmd` that is neither text nor an argv. Read once on the
+    /// raw call; judge tier, so none of these is a silent Allow.
     WrapperCommandUnreadable,
-    /// Outbound non-shell tool (`WebFetch`, `WebSearch`, `mcp__*`) carrying
-    /// recognizable credential/secret token shapes in its arguments. Evaluated
-    /// once on the raw call; judge tier so secrets are masked and reviewed
-    /// rather than silently allowed.
+    /// Outbound non-shell tool (`WebFetch`, `mcp__*`) carrying recognizable
+    /// credential/secret token shapes in its arguments. Evaluated once on the
+    /// raw call; judge tier so secrets are masked and reviewed rather than
+    /// silently allowed.
     OutboundToolSecretEgress,
+    /// Arbitrary MCP tool (`mcp:*` provider or `mcp__*` tool name) carrying
+    /// cloud-metadata SSRF targets, `file://`/`../` sensitive-path traversal,
+    /// or prompt-injection / Unicode-smuggling payloads in its arguments.
+    /// Evaluated once on the raw call; judge tier.
+    McpArgumentInjection,
     /// A bounded lexical Python analysis found one or more review hazards in a
     /// shell-provided Python stdin heredoc, an inline `-c` operand or an
     /// interpreter tool's own source. Evaluated once per tool call by the
@@ -225,6 +277,16 @@ pub enum PatternType {
     /// A candidate Python stdin heredoc could not be analyzed completely due
     /// to shell ambiguity or a parser/resource bound.
     PythonSourceAnalysisIncomplete,
+    /// Source that Python, Perl, Node, Deno, Bun, Ruby or PHP reads as its
+    /// program (its own heredoc or here-string, a literal piped stage, or an
+    /// inline `-c`/`-e`/`-r` operand) names a process-kill program or a kill
+    /// API. Evaluated once per tool call from the command facts
+    /// (`heuristic::interpreter_process_control`).
+    InterpreterProcessControl,
+    /// Source that Perl, Node, Deno, Bun, Ruby or PHP reads as its program
+    /// from a heredoc, a pipe or an inline operand: no analyzer reads these
+    /// languages (arm B of the heredoc consumer-gate item).
+    InterpreterSourceUnread,
     /// A shell command whose facts show a destructive file mutation that is
     /// not an `rm`: deletion by `find -delete`/`unlink`/`rmdir`, truncation,
     /// in-place editing, or a copy/move/redirect onto a file, aimed at a
@@ -1341,8 +1403,8 @@ mod shell_arithmetic {
     }
 }
 
-/// The ten places in `evaluate_inner` where a match is found and its configured
-/// tier applies.
+/// The ten places in `evaluate_inner` where a match is found and its
+/// configured tier applies (shared-command-parser R7a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TierSite {
     RawMatch,
@@ -1417,6 +1479,7 @@ pub struct HeuristicEngine {
     /// Protected files set on this engine (tests); otherwise the process's
     /// registration ([`crate::protected_files::registered`]).
     protected_files: Option<Arc<crate::protected_files::ProtectedFiles>>,
+    owner_mode_files: Option<Arc<crate::protected_files::ProtectedFiles>>,
     /// Exact built-in regexes for the W5M raw rows. A same-name replacement
     /// must retain its own raw semantics, so semantic zero-signal vetoes only
     /// apply when the configured row is byte-for-byte the built-in row.
@@ -1434,12 +1497,12 @@ pub struct HeuristicEngine {
     /// Same-name replacements retain their configured raw-text semantics.
     dd_destructive_default_signature: Option<String>,
     /// Only the unchanged built-in `rm_rf_root` row is scoped to each `rm`'s
-    /// own words.
+    /// own words (R9).
     rm_rf_root_default_signature: Option<String>,
     /// Only the unchanged built-in SSH row may exempt quoted documentation.
     ssh_key_read_default_signature: Option<String>,
     /// Only the unchanged built-in `windows_modelwarden_tamper` row reads the
-    /// command facts for named proxy stops.
+    /// command facts for its stop half ([`tamper_stop`]).
     tamper_default_signature: Option<String>,
     /// Only the unchanged built-in fork-bomb row gets the self-spawning check
     /// ([`fork_bomb_shape_is_self_spawning`]); a replacement keeps its regex.
@@ -1453,7 +1516,7 @@ pub struct HeuristicEngine {
     /// row keeps the generic `allowed_dirs` semantics.
     rm_rf_system_default_signature: Option<String>,
     /// Per-pattern tier overrides keyed by BASE pattern name, applied to each
-    /// match where it is found. Pattern order and
+    /// match where it is found (shared-command-parser R7a). Pattern order and
     /// keep-first Flag deferral are untouched.
     tier_overrides: std::collections::BTreeMap<String, crate::config::heuristics::PatternTier>,
     /// Whether facts-only executions extend the pattern loops (D8). Always
@@ -1462,31 +1525,45 @@ pub struct HeuristicEngine {
     /// Whether a block-tiered `command_analysis_incomplete` vote replaces
     /// another rule's Flag (D7 option (b), the default). `false` keeps the
     /// Flag, so the vote decides only an otherwise allowed call
-    /// (`heuristics.incomplete_block_overrides_flag`, plan rev 3.0).
+    /// (`heuristics.incomplete_block_overrides_flag`, plan rev 3.0, T8.2).
     incomplete_block_overrides_flag: bool,
-    /// Demote the interpreter-heredoc rm-root false positive to a judge ask.
-    /// Enabled only where the pipeline cannot turn the Flag into a silent
-    /// Allow: a judge is configured, the call is not heuristics-only, and judge
-    /// errors deny (`config.on_error == "deny"`). `new()` and `with_patterns()`
-    /// enable it for direct heuristic tests. The escaped-rm row's unproved Flag
-    /// (Worker 9c8e660b/88e131f0) uses the same guard.
+    /// R37: demote the interpreter-heredoc rm-root false positive to a judge
+    /// ask. Enabled only where the pipeline cannot turn the Flag into a
+    /// silent Allow: a judge is configured, the call is not heuristics-only,
+    /// and judge errors deny (`config.on_error == "deny"`). `new()` and
+    /// `with_patterns()` enable it for direct heuristic tests. The escaped-rm
+    /// row's unproved Flag (worker-2 9c8e660b/88e131f0) uses the same guard.
     r37_interpreter_heredoc_demote: bool,
     /// Lower-case programs that a `CommandMatch` row with non-empty
     /// `allowed_dirs` lists: the facts executions T8.1's own-argv check
-    /// reads. Derived from the installed rows.
+    /// reads (plan rev 3.0c). Derived from the installed rows.
     allowed_dirs_programs: Vec<String>,
     /// Lower-case programs that a `CloudCliDestructive` row lists: the
     /// facts executions whose own argv the cloud rows read (agent02).
     /// Derived from the installed rows.
     cloud_cli_programs: Vec<String>,
     /// `heuristics.non_runner_programs`, lower-case: programs that never run
-    /// their arguments, so `unknown_command_runner` stays quiet for them.
+    /// their arguments, so `unknown_command_runner` stays quiet for them
+    /// (owner #2070).
     non_runner_programs: Vec<String>,
     /// `heuristics.visible_command_programs`, program names lower-case:
-    /// programs, or one subcommand of a program (`withlock acquire`), that run
-    /// the command after `--`, which is evaluated as a command of its own
-    /// (visible_inner_command`], [`visible_entry_runs`]).
+    /// programs, or one subcommand of a program (`withlock acquire`), that
+    /// run the command after `--`, which is evaluated as a command of its
+    /// own (owner #2514; [`Self::visible_inner_command`],
+    /// [`visible_entry_runs`]).
     visible_command_programs: Vec<String>,
+    /// Graduated self-protection mode (`config.self_protection.mode`).
+    self_protection_mode: crate::self_protection::SelfProtectionMode,
+    /// Whether `heuristic_patterns` explicitly replaced the built-in
+    /// `[modelwarden_protected_file, modelwarden_config_writer_launch]` rows
+    /// (acting as a backward-compatible pin that suppresses `Auto` escalation).
+    self_protection_explicit_rows: [bool; 2],
+    /// Optional deterministic `(first_started_at, now_secs)` clock override
+    /// used by unit and integration tests.
+    self_protection_clock_override: Option<(u64, u64)>,
+    /// Optional deterministic `(AnchorRecord, now_secs)` override for
+    /// testing corrupt/symlink/unwritable/backward-jump anchor states.
+    self_protection_anchor_override: Option<(crate::self_protection::AnchorRecord, u64)>,
 }
 
 impl HeuristicEngine {
@@ -1509,6 +1586,14 @@ impl HeuristicEngine {
     /// Extra patterns that share a name with a built-in pattern replace it
     /// (first match wins). Patterns with new names are appended.
     pub fn with_patterns(extra_patterns: Vec<Pattern>) -> Self {
+        let self_protection_explicit_rows = [
+            extra_patterns
+                .iter()
+                .any(|pattern| pattern.name == "modelwarden_protected_file"),
+            extra_patterns
+                .iter()
+                .any(|pattern| pattern.name == "modelwarden_config_writer_launch"),
+        ];
         let replaces_macos_process_sweep = extra_patterns
             .iter()
             .any(|pattern| pattern.name == "macos_process_sweep");
@@ -1549,13 +1634,13 @@ impl HeuristicEngine {
             .iter()
             .find(|pattern| pattern.name == "rm_rf_root")
             .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let ssh_key_read_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "ssh_key_read")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
         let tamper_default_signature = defaults
             .iter()
             .find(|pattern| pattern.name == "windows_modelwarden_tamper")
+            .and_then(|pattern| serde_json::to_string(pattern).ok());
+        let ssh_key_read_default_signature = defaults
+            .iter()
+            .find(|pattern| pattern.name == "ssh_key_read")
             .and_then(|pattern| serde_json::to_string(pattern).ok());
         let fork_bomb_default_signature = defaults
             .iter()
@@ -1632,6 +1717,7 @@ impl HeuristicEngine {
             normalizer: Some(CommandNormalizer::new()),
             macos_process_sweep_default_regex,
             protected_files: None,
+            owner_mode_files: None,
             w5m_default_regexes,
             w5m_default_pattern_signatures,
             chmod_mode_default_signatures,
@@ -1650,6 +1736,10 @@ impl HeuristicEngine {
             cloud_cli_programs,
             non_runner_programs: Vec::new(),
             visible_command_programs: Vec::new(),
+            self_protection_mode: crate::self_protection::SelfProtectionMode::Auto,
+            self_protection_explicit_rows,
+            self_protection_clock_override: None,
+            self_protection_anchor_override: None,
         }
     }
 
@@ -1674,7 +1764,7 @@ impl HeuristicEngine {
     }
 
     /// The same engine without the facts union: legacy matching only.
-    /// Test-only, for showing what the union adds.
+    /// Test-only, for showing what the union adds (T6.1's self-check).
     #[cfg(test)]
     pub(crate) fn without_facts_union(mut self) -> Self {
         self.facts_union = false;
@@ -1703,8 +1793,9 @@ impl HeuristicEngine {
             &inputs.visible_command_programs,
         );
         engine.tier_overrides = inputs.pattern_tiers.clone();
+        engine.self_protection_mode = inputs.self_protection_mode;
         engine.incomplete_block_overrides_flag = inputs.incomplete_block_overrides_flag;
-        // A Flag may become a silent Allow when no judge is consulted
+        // R37: a Flag may become a silent Allow when no judge is consulted
         // (heuristics-only / no provider) or when a judge error allows
         // (`on_error != "deny"`). Keep the hard Block in those modes.
         engine.r37_interpreter_heredoc_demote = !inputs.heuristics_only
@@ -1713,10 +1804,10 @@ impl HeuristicEngine {
         if !inputs.command_normalizer_enabled {
             engine.normalizer = None;
         }
-        // With no judge configured (the pipeline's own condition in
+        // U3(c): with no judge configured (the pipeline's own condition in
         // `flagged_needs_judge`) and unjudged Flags denied or asked, the
-        // incomplete-analysis row would deny or ask on harmless but unparseable
-        // commands, so it is disabled in that setup.
+        // incomplete-analysis row would deny or ask on harmless but
+        // unparseable commands, so it is disabled in that setup.
         let no_judge = inputs.heuristics_only || !inputs.judge_providers_configured;
         let unjudged_blocks = matches!(
             inputs.unjudged_flag_action,
@@ -1763,13 +1854,233 @@ impl HeuristicEngine {
         }
     }
 
-    /// The built-in-defaults engine of [`Self::new`], built once per process.
-    /// Whether this engine's `modelwarden_protected_file` row is enabled. It
-    /// ships disabled (owner-held); the proxy registers the install's files
-    /// only when a configuration enables it.
+    /// Override the graduated self-protection mode on this engine instance.
+    pub fn with_self_protection_mode(
+        mut self,
+        mode: crate::self_protection::SelfProtectionMode,
+    ) -> Self {
+        self.self_protection_mode = mode;
+        self
+    }
+
+    /// Pin `(first_started_at, now_secs)` for deterministic testing of Day 0 /
+    /// Day 1 / Day 8 graduated self-protection transitions.
+    pub fn with_self_protection_clock(mut self, first_started_at: u64, now_secs: u64) -> Self {
+        self.self_protection_clock_override = Some((first_started_at, now_secs));
+        self
+    }
+
+    /// Pin an [`crate::self_protection::AnchorRecord`] and `now_secs` for
+    /// deterministic testing of corrupt/symlink/unwritable/backward-jump anchor
+    /// states without mutating process-wide globals.
+    pub fn with_self_protection_anchor(
+        mut self,
+        anchor: crate::self_protection::AnchorRecord,
+        now_secs: u64,
+    ) -> Self {
+        self.self_protection_anchor_override = Some((anchor, now_secs));
+        self
+    }
+
+    /// Update self-protection mode in place without recompiling built-in regexes.
+    pub fn set_self_protection_mode(&mut self, mode: crate::self_protection::SelfProtectionMode) {
+        self.self_protection_mode = mode;
+    }
+
+    /// Update self-protection anchor override in place without recompiling built-in regexes.
+    pub fn set_self_protection_anchor(
+        &mut self,
+        anchor: crate::self_protection::AnchorRecord,
+        now_secs: u64,
+    ) {
+        self.self_protection_anchor_override = Some((anchor, now_secs));
+    }
+
+    /// Replace per-pattern tier overrides in place without recompiling built-in regexes.
+    pub fn set_tier_overrides(
+        &mut self,
+        overrides: std::collections::BTreeMap<String, crate::config::heuristics::PatternTier>,
+    ) {
+        self.tier_overrides = overrides;
+    }
+
+    /// Set or clear an explicit replacement row for one of the two
+    /// `SELF_PROTECTION_RULES` in place (for fast property sweeps without
+    /// recompiling unrelated regexes).
+    pub fn set_self_protection_explicit_row(&mut self, rule_name: &str, enabled: Option<&str>) {
+        let slot = match rule_name {
+            "modelwarden_protected_file" => 0,
+            "modelwarden_config_writer_launch" => 1,
+            _ => return,
+        };
+        self.self_protection_explicit_rows[slot] = enabled.is_some();
+        if let Some(row) = self
+            .builtin_patterns
+            .iter_mut()
+            .find(|p| p.name == rule_name)
+        {
+            row.enabled = enabled.unwrap_or("false").to_string();
+        }
+    }
+
+    /// Resolve effective `(enabled, auto_hardened_block)` for one pattern row.
+    ///
+    /// Precedence for `SELF_PROTECTION_RULES` (`modelwarden_protected_file` and
+    /// `modelwarden_config_writer_launch`):
+    /// 1. Explicit `heuristics.pattern_tiers` override (`Block` => `"true"`,
+    ///    `Judge` => `"judge"`, `Off` => `"false"`) — NEVER falls through to
+    ///    the shipped `"false"` default (Bug #1).
+    /// 2. Explicit `heuristic_patterns` replacement row (`pattern.enabled`).
+    /// 3. Graduated `self_protection.mode` schedule (Day 0 `Off` setup grace ->
+    ///    Days 1–7 `Judge` -> Day 8+ `Block`, or fail-closed on
+    ///    corrupt/symlink/unwritable anchor).
+    fn effective_pattern_state<'a>(&'a self, pattern: &'a Pattern) -> (&'a str, bool) {
+        let slot = match pattern.name.as_str() {
+            "modelwarden_protected_file" => Some(0),
+            "modelwarden_config_writer_launch" => Some(1),
+            _ => None,
+        };
+        if (slot.is_some() || pattern.enabled == "false")
+            && let Some(tier) = self.tier_overrides.get(pattern.name.as_str())
+        {
+            let enabled = match tier {
+                crate::config::heuristics::PatternTier::Block => "true",
+                crate::config::heuristics::PatternTier::Judge => "judge",
+                crate::config::heuristics::PatternTier::Off => "false",
+            };
+            return (enabled, false);
+        }
+        if let Some(slot) = slot
+            && !self.self_protection_explicit_rows[slot]
+        {
+            let res = if let Some((ref anchor, now)) = self.self_protection_anchor_override {
+                crate::self_protection::resolve_stage_with_anchor(
+                    self.self_protection_mode,
+                    Some(anchor),
+                    None,
+                    now,
+                )
+            } else if let Some((first, now)) = self.self_protection_clock_override {
+                crate::self_protection::resolve_stage(self.self_protection_mode, Some(first), now)
+            } else {
+                crate::self_protection::resolve_registered_stage(
+                    self.self_protection_mode,
+                    crate::self_protection::current_unix_secs(),
+                )
+            };
+            return (res.stage.pattern_enabled(), res.auto_hardened);
+        }
+        (pattern.enabled.as_str(), false)
+    }
+
+    fn self_protection_only(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> Option<HeuristicVerdict> {
+        let mut deferred: Option<HeuristicVerdict> = None;
+        let cwd = match current_call_cwd() {
+            CallCwd::Known(path) => Some(path),
+            CallCwd::NotSupplied | CallCwd::Unknown => None,
+        };
+        let mut eval_one = |tc: &ToolCall,
+                            norm: Option<(&CommandNormalization, &NormalizedCommandVariant)>|
+         -> Option<HeuristicVerdict> {
+            for pattern in &self.builtin_patterns {
+                let is_self_prot = matches!(
+                    pattern.pattern_type,
+                    PatternType::ModelWardenProtectedFile
+                        | PatternType::ModelWardenConfigWriterLaunch
+                        | PatternType::AgentPluginSwitchOff { .. }
+                );
+                if !is_self_prot {
+                    continue;
+                }
+                if self.effective_pattern_state(pattern).0 == "false" {
+                    continue;
+                }
+                let matched = match &pattern.pattern_type {
+                    PatternType::ModelWardenProtectedFile => self
+                        .protected_files
+                        .clone()
+                        .or_else(crate::protected_files::registered)
+                        .is_some_and(|files| {
+                            protected_file::modelwarden_protected_file_with_context(
+                                tc,
+                                &files,
+                                cwd.as_deref(),
+                                facts,
+                            )
+                        }),
+                    PatternType::ModelWardenConfigWriterLaunch => {
+                        config_writer_launch::modelwarden_config_writer_launch(tc)
+                    }
+                    PatternType::AgentPluginSwitchOff { weakening_only } => {
+                        plugin_switch_off::agent_plugin_switch_off(tc, *weakening_only)
+                    }
+                    _ => false,
+                };
+                if matched {
+                    let reason = match norm {
+                        Some((normalization, variant)) => {
+                            variant_reason(&pattern.name, normalization, variant)
+                        }
+                        None => pattern.name.clone(),
+                    };
+                    let verdict =
+                        self.apply_tier_override(self.verdict_for_pattern(pattern, reason));
+                    match verdict {
+                        HeuristicVerdict::Block(_) => return Some(verdict),
+                        HeuristicVerdict::Flag(_) => {
+                            if deferred.is_none() {
+                                deferred = Some(verdict);
+                            }
+                        }
+                        HeuristicVerdict::Allow => {}
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(block) = eval_one(tool_call, None) {
+            return Some(block);
+        }
+        if let Some((normalization, variants)) = self.normalized_command(tool_call, facts) {
+            for variant in &variants {
+                if let Some(block) = eval_one(&variant.tool_call, Some((&normalization, variant))) {
+                    return Some(block);
+                }
+            }
+        }
+        deferred
+    }
+
+    fn verdict_for_pattern(&self, pattern: &Pattern, reason: String) -> HeuristicVerdict {
+        let (enabled, auto_hardened) = self.effective_pattern_state(pattern);
+        match enabled {
+            "judge" => HeuristicVerdict::Flag(reason),
+            _ if auto_hardened => {
+                HeuristicVerdict::Block(crate::self_protection::auto_hardened_reason(&reason))
+            }
+            _ => HeuristicVerdict::Block(reason),
+        }
+    }
+
+    /// Whether this engine's `modelwarden_protected_file` row is currently
+    /// active (`judge` or `true`), accounting for graduated self-protection.
     pub fn protected_file_rule_enabled(&self) -> bool {
         self.builtin_patterns.iter().any(|pattern| {
-            pattern.name == "modelwarden_protected_file" && pattern.enabled != "false"
+            pattern.name == "modelwarden_protected_file"
+                && self.effective_pattern_state(pattern).0 != "false"
+        })
+    }
+
+    /// Whether this engine's `modelwarden_protected_file` row currently hard-blocks.
+    pub fn protected_file_rule_blocks(&self) -> bool {
+        self.builtin_patterns.iter().any(|pattern| {
+            pattern.name == "modelwarden_protected_file"
+                && self.effective_pattern_state(pattern).0 == "true"
         })
     }
 
@@ -1778,6 +2089,70 @@ impl HeuristicEngine {
     pub fn with_protected_files(mut self, files: crate::protected_files::ProtectedFiles) -> Self {
         self.protected_files = Some(Arc::new(files));
         self
+    }
+
+    pub fn with_owner_mode_files(mut self, files: crate::protected_files::ProtectedFiles) -> Self {
+        self.owner_mode_files = Some(Arc::new(files));
+        self
+    }
+
+    fn owner_mode_vote(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+        cwd: Option<&std::path::Path>,
+    ) -> HeuristicVerdict {
+        let owner_only = owner_mode_state::owner_only_command(tool_call, facts);
+        if owner_only == owner_mode_state::OwnerOnlyCommand::Runs {
+            // This minimum boundary is independent of configurable ordinary
+            // pattern rows, including same-name replacements and tier knobs.
+            return HeuristicVerdict::Block("owner_mode_state_tamper".into());
+        }
+        let files = self
+            .owner_mode_files
+            .clone()
+            .or_else(crate::protected_files::registered_owner_modes);
+        if let Some(files) = &files
+            && owner_mode_state::matches(tool_call, files, cwd, facts)
+        {
+            return HeuristicVerdict::Block("owner_mode_state_tamper".into());
+        }
+        // Use the same configured, literal wrapper admission and nesting bound
+        // as normal evaluation. Keep the witness from the inner match instead
+        // of trying to recognize its decorated reason string later. A generic
+        // wrapper does not prove its child's cwd, so relative paths stay unknown.
+        if derived_depth() == 0
+            && let Some((crate::command_facts::Dialect::PosixShell, text)) =
+                crate::command_facts::heuristic_input(tool_call)
+        {
+            for execution in &facts
+                .get(crate::command_facts::Dialect::PosixShell, &text)
+                .executions
+            {
+                let Some(inner) = self.visible_inner_command(execution) else {
+                    continue;
+                };
+                let inner_call = ToolCall {
+                    arguments: serde_json::json!({"command": inner}),
+                    ..tool_call.clone()
+                };
+                let _depth = VisibleWrapperDepthGuard::enter();
+                if let HeuristicVerdict::Block(reason) =
+                    self.owner_mode_vote(&inner_call, facts, None)
+                {
+                    return HeuristicVerdict::Block(format!(
+                        "{reason} [inside {}]",
+                        execution.program.normalized
+                    ));
+                }
+            }
+        }
+        if owner_only == owner_mode_state::OwnerOnlyCommand::Mentioned {
+            // review #24280, review #24283: proved read-only, so the judge
+            // decides; the name stays so it sees what is at stake.
+            return HeuristicVerdict::Flag("owner_mode_state_tamper [read-only mention]".into());
+        }
+        HeuristicVerdict::Allow
     }
 
     pub fn shared_default() -> Arc<Self> {
@@ -1794,6 +2169,30 @@ impl HeuristicEngine {
     /// found (see [`Self::apply_tier_override`]). Command facts are computed
     /// in a cache private to this call, so debug, simulation and replay
     /// callers get the same verdict as the pipeline.
+    /// Recursively check whether `value` is or contains a parser-produced
+    /// malformed-arguments diagnostic envelope (`{"_raw_arguments": "...", "_parse_error": "..."}`),
+    /// including inside nested arrays or objects.
+    fn contains_malformed_arguments_envelope(value: &serde_json::Value) -> bool {
+        if value
+            .get("_raw_arguments")
+            .is_some_and(serde_json::Value::is_string)
+            && value
+                .get("_parse_error")
+                .is_some_and(serde_json::Value::is_string)
+        {
+            return true;
+        }
+        match value {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(Self::contains_malformed_arguments_envelope),
+            serde_json::Value::Object(map) => map
+                .values()
+                .any(Self::contains_malformed_arguments_envelope),
+            _ => false,
+        }
+    }
+
     pub fn evaluate(&self, tool_call: &ToolCall) -> HeuristicVerdict {
         self.evaluate_using(tool_call, &crate::command_facts::FactsCache::new())
     }
@@ -1808,34 +2207,38 @@ impl HeuristicEngine {
         let mut arithmetic_deferred = None;
         let verdict = self.evaluate_inner(tool_call, facts, &mut arithmetic_deferred);
         let verdict = self.strengthen_with_derived_commands(tool_call, verdict, facts);
-        // Provider parsers retain invalid JSON in this diagnostic envelope.
-        // A missing command field in that envelope is not evidence of safety.
-        // Keep stronger/more specific matches, and leave the final disposition
-        // to the existing judge, unjudged-flag and audit-only policies.
-        let verdict = if verdict == HeuristicVerdict::Allow
-            && tool_call
-                .arguments
-                .get("_raw_arguments")
-                .is_some_and(serde_json::Value::is_string)
-            && tool_call
-                .arguments
-                .get("_parse_error")
-                .is_some_and(serde_json::Value::is_string)
+        // Provider parsers retain invalid, duplicate-key, or non-object JSON in
+        // this diagnostic envelope. Fail closed (Block, never Flag -> Allow) so
+        // heuristics_only / unjudged_flag_action:allow / on_error:allow can
+        // never deliver unparsed or parser-differential tool arguments.
+        // Preserve stronger/more specific Block matches.
+        let verdict = if !matches!(verdict, HeuristicVerdict::Block(_))
+            && Self::contains_malformed_arguments_envelope(&tool_call.arguments)
         {
-            HeuristicVerdict::Flag("malformed_tool_arguments".into())
+            HeuristicVerdict::Block("malformed_tool_arguments".into())
         } else if derived_depth() == 0 {
+            let verdict = self.with_interpreter_source_vote(tool_call, verdict, facts);
             match verdict {
                 HeuristicVerdict::Allow => match self.incomplete_analysis_verdict(tool_call, facts)
                 {
                     HeuristicVerdict::Allow => {
-                        match self.unparsed_zsh_code_verdict(tool_call, facts) {
+                        match match self.unparsed_zsh_code_verdict(tool_call, facts) {
+                            HeuristicVerdict::Allow => {
+                                self.ansi_c_program_verdict(tool_call, facts)
+                            }
+                            vote => vote,
+                        } {
                             HeuristicVerdict::Allow => {
                                 match self.unknown_command_runner_verdict(tool_call, facts) {
                                     HeuristicVerdict::Allow => {
                                         match self.script_file_execution_verdict(tool_call, facts) {
-                                            HeuristicVerdict::Allow => {
-                                                self.carried_dynamic_shell_verdict(tool_call, facts)
-                                            }
+                                            HeuristicVerdict::Allow => match self
+                                                .carried_dynamic_shell_verdict(tool_call, facts)
+                                            {
+                                                HeuristicVerdict::Allow => self
+                                                    .python_local_module_verdict(tool_call, facts),
+                                                vote => vote,
+                                            },
                                             vote => vote,
                                         }
                                     }
@@ -1847,9 +2250,9 @@ impl HeuristicEngine {
                     }
                     vote => vote,
                 },
-                // A block-tiered incomplete vote replaces a Flag; at any other
-                // tier the Flag stands. The configured `false` keeps the Flag
-                // (rev 3.0).
+                // R7a's worst vote (rev 2.9): a block-tiered incomplete vote
+                // replaces a Flag; at any other tier the Flag stands. The
+                // configured `false` keeps the Flag (rev 3.0, T8.2).
                 HeuristicVerdict::Flag(reason) if self.incomplete_block_overrides_flag => {
                     match self.incomplete_analysis_verdict(tool_call, facts) {
                         block @ HeuristicVerdict::Block(_) => block,
@@ -1862,9 +2265,9 @@ impl HeuristicEngine {
         } else {
             verdict
         };
-        // The commands that listed visible-command wrappers run, each evaluated
-        // as a call of its own (top level only; the nesting bound is
-        // `MAX_VISIBLE_WRAPPER_DEPTH`).
+        // Owner #2514: the commands that listed visible-command wrappers run,
+        // each evaluated as a call of its own (top level only; the nesting
+        // bound is `MAX_VISIBLE_WRAPPER_DEPTH`).
         let verdict = if derived_depth() == 0 {
             self.strengthen_with_visible_wrappers(tool_call, verdict, facts)
         } else {
@@ -1872,11 +2275,88 @@ impl HeuristicEngine {
         };
         // The new review row upgrades only an otherwise allowed call, after
         // derived-command, malformed-argument and incomplete-analysis votes.
-        if verdict == HeuristicVerdict::Allow {
+        let verdict = if verdict == HeuristicVerdict::Allow {
             arithmetic_deferred.unwrap_or(verdict)
         } else {
             verdict
+        };
+        // Preserve the ordinary first Block's attribution. No configurable
+        // Flag/Allow or replacement may demote a real minimum-boundary match.
+        match verdict {
+            block @ HeuristicVerdict::Block(_) => block,
+            other => match self.owner_mode_vote(tool_call, facts, None) {
+                block @ HeuristicVerdict::Block(_) => block,
+                // A read-only mention of an owner-only option outranks an
+                // ordinary Flag or Allow: the judge sees the rule's name.
+                mention @ HeuristicVerdict::Flag(_) => mention,
+                HeuristicVerdict::Allow => other,
+            },
         }
+    }
+
+    /// Heredoc consumer-gate arms N and B (review #26253, #26363, #26387):
+    /// the vote on source an interpreter reads from the call itself, after
+    /// every pass (raw, variant, semantic fallback, derived commands) and
+    /// before D7. It decides an otherwise allowed call, and replaces only the
+    /// generic `python_source_analysis_incomplete` reason; any other reason,
+    /// and every Block, keeps its label (the replay showed tamper,
+    /// `macos_process_sweep` and `curl_pipe_bash` reasons found by later
+    /// passes lost to an earlier pattern-loop match).
+    fn with_interpreter_source_vote(
+        &self,
+        tool_call: &ToolCall,
+        verdict: HeuristicVerdict,
+        facts: &crate::command_facts::FactsCache,
+    ) -> HeuristicVerdict {
+        match verdict {
+            HeuristicVerdict::Allow => self.interpreter_source_verdict(tool_call, facts),
+            HeuristicVerdict::Flag(reason)
+                if reason.starts_with("python_source_analysis_incomplete") =>
+            {
+                match self.interpreter_source_verdict(tool_call, facts) {
+                    HeuristicVerdict::Allow => HeuristicVerdict::Flag(reason),
+                    vote => vote,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The interpreter-source rows in order: the kill row, then arm B's
+    /// unread-language fallback. A Python here-doc that names a process API
+    /// but no kill keeps U25-R5's reading (analysis Safe → Allow; worker-1
+    /// #26532 dropped arm B's Python half). Each row is looked up by name like D7, so
+    /// `enabled`, a same-name replacement and `pattern_tiers` apply.
+    fn interpreter_source_verdict(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> HeuristicVerdict {
+        type Finding = fn(&ToolCall, &crate::command_facts::FactsCache) -> bool;
+        let votes: [(&str, Finding); 2] = [
+            (
+                "interpreter_process_control",
+                interpreter_process_control::finding,
+            ),
+            (
+                "interpreter_source_unread",
+                interpreter_process_control::unread,
+            ),
+        ];
+        for (name, finding) in votes {
+            let Some(row) = self
+                .builtin_patterns
+                .iter()
+                .find(|pattern| pattern.name == name)
+            else {
+                continue;
+            };
+            if row.enabled == "false" || !finding(tool_call, facts) {
+                continue;
+            }
+            return self.apply_tier_override(verdict_for(row, row.name.clone()));
+        }
+        HeuristicVerdict::Allow
     }
 
     /// D7's vote: `command_analysis_incomplete`, the last resort for an
@@ -1922,15 +2402,15 @@ impl HeuristicEngine {
         self.apply_tier_override(verdict_for(row, row.name.clone()))
     }
 
-    /// The zsh fail-close. A shell call whose raw facts hold unquoted zsh
-    /// glob-qualifier code (`*(e:…:)` with any separator, `*(+fn)`) goes to the
-    /// Judge with its own reason ([`UNPARSED_ZSH_QUALIFIER_CODE`]): that code
-    /// is not parsed into executions, so no rule could read the commands in it.
-    /// A last resort for an otherwise allowed call, after D7, and never a
-    /// Block. It follows D7's row (looked up by name): the row's `enabled` (off
-    /// where D7 is off, with no judge and unjudged flags denied or asked) and
-    /// an `off` tier apply, but a `block` tier still only flags it. Parsing the
-    /// code is round 3.
+    /// review #15061: the zsh fail-close. A shell call whose raw facts hold
+    /// unquoted zsh glob-qualifier code (`*(e:…:)` with any separator,
+    /// `*(+fn)`) goes to the Judge with its own reason
+    /// ([`UNPARSED_ZSH_QUALIFIER_CODE`]): that code is not parsed into
+    /// executions, so no rule could read the commands in it. A last resort for
+    /// an otherwise allowed call, after D7, and never a Block. It follows D7's
+    /// row (looked up by name): the row's `enabled` (off where D7 is off, with
+    /// no judge and unjudged flags denied or asked) and an `off` tier apply,
+    /// but a `block` tier still only flags it. Parsing the code is round 3.
     fn unparsed_zsh_code_verdict(
         &self,
         tool_call: &ToolCall,
@@ -1960,19 +2440,68 @@ impl HeuristicEngine {
         }
     }
 
-    /// The `unknown_command_runner` vote ("does it only work for RTK? will the
-    /// next RTK also bypass it?"), a last resort for an otherwise allowed shell
-    /// call after D7. A program the wrapper registry does not know is an
-    /// ordinary program to the facts, so its words were never read as a
-    /// command: `mwrapx bash -lc '…'`, `uv run python x.py` or `git bisect run
-    /// bash t.sh` passed unjudged, as `rtk …` did before R61. When such a
-    /// program has a word, or an option's `=value`, that names a shell, an
-    /// interpreter, a privilege tool or another command runner
-    /// ([`RUNNER_WORDS`]), the call goes to the Judge. The registry's own
-    /// programs are resolved by the facts (each hop is its own execution) and
-    /// data or lookup programs never run their words, so neither is a
-    /// candidate. Looked up by name like D7, so `enabled`, a same-name
-    /// replacement and `pattern_tiers` apply.
+    /// Reviewer (Reviewer 38640552 item 3, Orchestrator #28470, review #28472): an
+    /// ANSI-C-quoted program word (`$'...'` in the word that names a program
+    /// the facts found). The shells decode it by version and locale, and a NUL
+    /// escape ends the name the program is run by (`$'sudo\x00x' id` runs
+    /// `sudo id` in bash and zsh), so the facts may name a program that does
+    /// not run. The text pass's escape flag covered such a word, until an
+    /// escaped quote inside an earlier `$'...'` desynced that pass's quoting
+    /// (`echo $'a\'b' && $'sudo\x00x' id && echo \'` was Allowed). Keyed on
+    /// the facts' own program words, so no text tokenizer can hide it. Only a
+    /// word with an escape: without one, `$'...'` is plain single quoting. A
+    /// last resort for an otherwise allowed shell call; it follows D7's row
+    /// like the zsh fail-close: `enabled` and an `off` tier apply, a `block`
+    /// tier still only flags.
+    fn ansi_c_program_verdict(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> HeuristicVerdict {
+        let Some(row) = self
+            .builtin_patterns
+            .iter()
+            .find(|pattern| pattern.name == COMMAND_ANALYSIS_INCOMPLETE)
+        else {
+            return HeuristicVerdict::Allow;
+        };
+        if row.enabled == "false" {
+            return HeuristicVerdict::Allow;
+        }
+        let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
+            return HeuristicVerdict::Allow;
+        };
+        if dialect != crate::command_facts::Dialect::PosixShell
+            || !facts
+                .get(dialect, &text)
+                .executions
+                .iter()
+                .any(|execution| {
+                    execution.program.raw.contains("$'") && execution.program.raw.contains('\\')
+                })
+        {
+            return HeuristicVerdict::Allow;
+        }
+        match self.apply_tier_override(verdict_for(row, row.name.clone())) {
+            HeuristicVerdict::Allow => HeuristicVerdict::Allow,
+            _ => HeuristicVerdict::Flag(ANSI_C_PROGRAM_WORD.into()),
+        }
+    }
+
+    /// The `unknown_command_runner` vote (owner, Reviewer/Judge #2026,
+    /// 2026-10-25: "does it only work for RTK? will the next RTK also bypass
+    /// it?"), a last resort for an otherwise allowed shell call after D7. A
+    /// program the wrapper registry does not know is an ordinary program to
+    /// the facts, so its words were never read as a command: `mwrapx bash -lc
+    /// '…'`, `uv run python x.py` or `git bisect run bash t.sh` passed
+    /// unjudged, as `rtk …` did before R61. When such a program has a word,
+    /// or an option's `=value`, that names a shell, an interpreter, a
+    /// privilege tool or another command runner ([`RUNNER_WORDS`]), the call
+    /// goes to the Judge. The registry's own programs are resolved by the
+    /// facts (each hop is its own execution) and data or lookup programs
+    /// never run their words, so neither is a candidate. Looked up by name
+    /// like D7, so `enabled`, a same-name replacement and `pattern_tiers`
+    /// apply.
     fn unknown_command_runner_verdict(
         &self,
         tool_call: &ToolCall,
@@ -2006,17 +2535,39 @@ impl HeuristicEngine {
         }
     }
 
-    /// The `script_file_execution` vote (round 3, note A;,
-    /// The last resort after `unknown_command_runner`, for an otherwise allowed
-    /// shell call that runs a script file the quick check cannot read: an
-    /// interpreter given a script file (`python3 tools/x.py`, `node
-    /// scripts/build.js`), or a script run by its path (`./deploy.sh`,
-    /// `scripts/cargo-wrapper.sh …`). A shell given a script file is already
-    /// the W5M pass's `unresolved_script_execution`. Only a file the facts
-    /// record as executed here counts, which is exactly the file the Judge is
-    /// then shown (`judge_files::executed`), so the vote never routes a call
-    /// whose code the Judge could not read either. Looked up by name like D7,
-    /// so `enabled`, a same-name replacement and `pattern_tiers` apply.
+    /// The `script_file_execution` vote (round 3, note A; review #15269,
+    /// #15308): the last resort after `unknown_command_runner`, for an
+    /// otherwise allowed shell call that runs a script file the quick check
+    /// cannot read: an interpreter given a script file (`python3 tools/x.py`,
+    /// `node scripts/build.js`), or a script run by its path (`./deploy.sh`,
+    /// `startup_scripts/cargo-locked.sh …`). A shell given a script file is
+    /// already the W5M pass's `unresolved_script_execution`. A script word the
+    /// command spells through a name it assigns itself is resolved the way
+    /// the Judge's grant resolves it ([`scoped_script_file`], review #20222).
+    /// Looked up by name like D7, so `enabled`, a same-name replacement and
+    /// `pattern_tiers` apply.
+    ///
+    /// Only a file the facts record as executed here counts, which is exactly
+    /// the file the Judge is then shown (`judge_files::executed`), so the
+    /// vote never routes a call whose code the Judge could not read either.
+    ///
+    /// Round 3 (review #20352, review #20350): a file the facts record as one
+    /// that may run counts as well. That covers an `if`/`elif`/`else`
+    /// branch, a `while`/`until`/`for` loop, a `case` arm and a function
+    /// body the command defines, including `&&`/`||` lists inside them.
+    /// The Judge is shown those files labelled "may run". Before, only a
+    /// surely-run file voted, so `if true; then ./lint.sh; fi` ran its
+    /// script with no judge call.
+    ///
+    /// Round 3 (review #20378, option A): a named exception to "only a file
+    /// the Judge is shown". A literal script file that runs locally but that
+    /// the facts could not record still votes ([`unrecorded_local_scripts`]).
+    /// That covers a file after a function definition, a `PATH` change,
+    /// `source` or `eval`, under an argument command or a folder-moving
+    /// wrapper, or in a folder the walker does not know. Otherwise any no-op
+    /// prefix turned the vote off. The Judge's prompt names each such file
+    /// as not pre-read, so the Judge reads it with its own file tools before
+    /// deciding.
     fn script_file_execution_verdict(
         &self,
         tool_call: &ToolCall,
@@ -2039,30 +2590,36 @@ impl HeuristicEngine {
             return HeuristicVerdict::Allow;
         }
         let analysed = facts.get(dialect, &text);
-        let shown = &analysed.derived.local_executed_files;
+        let derived = &analysed.derived;
+        let shown = derived
+            .local_executed_files
+            .iter()
+            .map(String::as_str)
+            .chain(
+                derived
+                    .local_may_run_starts
+                    .iter()
+                    .map(|start| start.path.as_str()),
+            );
         if analysed.executions.iter().any(|execution| {
-            execution_script_file(execution).is_some_and(|script| {
-                executed_file_is_recorded(shown, &script)
-                    || (in_argument_command(execution)
-                        && (ARGUMENT_COMMAND_SHELLS
-                            .contains(&execution.program.normalized.as_str())
-                            || SCRIPT_FILE_INTERPRETERS
-                                .contains(&execution.program.normalized.as_str()))
-                        && crate::command_facts::literal_script_path(&script))
-            })
-        }) {
+            execution_script_file(execution)
+                .is_some_and(|script| executed_file_is_recorded(shown.clone(), &script))
+        }) || scoped_script_file(&text, &analysed)
+            || !unrecorded_local_scripts(&analysed).is_empty()
+        {
             self.apply_tier_override(verdict_for(row, row.name.clone()))
         } else {
             HeuristicVerdict::Allow
         }
     }
 
-    /// A shell inside an argument command whose script is named only at run
-    /// time (`find … -exec bash {} ';'`, `echo b.sh | xargs bash`) is
-    /// `unresolved_script_execution`, as `bash "$f"` is at command position.
+    /// Orchestrator #26650 (review #26645): a shell inside an argument command
+    /// whose script is named only at run time (`find … -exec bash {} ';'`,
+    /// `echo b.sh | xargs bash`) is `unresolved_script_execution`, as
+    /// `bash "$f"` is at command position; W5M reads command position only.
     /// Voted after `script_file_execution`, only on an otherwise-Allow
-    /// verdict, through `macos_process_sweep`, so its `enabled` and the
-    /// reason's `pattern_tiers` apply.
+    /// verdict, through W5M's own row (`macos_process_sweep`), so its
+    /// `enabled` and the reason's `pattern_tiers` apply.
     fn carried_dynamic_shell_verdict(
         &self,
         tool_call: &ToolCall,
@@ -2096,8 +2653,44 @@ impl HeuristicEngine {
         }
     }
 
+    /// PMR C1 (plan `python-local-module-resolution.md` r6): the last vote,
+    /// after `script_file_execution`, only on an otherwise-Allow verdict, so it
+    /// never replaces another reason and never touches a Block. A command with
+    /// a Python site that no safe flag waives and a module-shaped write goes to
+    /// the Judge, which sees the write and the import together. Looked up by
+    /// name like D7, so `enabled`, a same-name replacement and
+    /// `pattern_tiers` apply.
+    fn python_local_module_verdict(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> HeuristicVerdict {
+        let Some(row) = self
+            .builtin_patterns
+            .iter()
+            .find(|pattern| pattern.name == python_local_module::PYTHON_LOCAL_MODULE)
+        else {
+            return HeuristicVerdict::Allow;
+        };
+        if row.enabled == "false" {
+            return HeuristicVerdict::Allow;
+        }
+        let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
+            return HeuristicVerdict::Allow;
+        };
+        if dialect != crate::command_facts::Dialect::PosixShell {
+            return HeuristicVerdict::Allow;
+        }
+        let analysed = facts.get(dialect, &text);
+        if python_local_module::c1_findings(&analysed, &text).votes() {
+            self.apply_tier_override(verdict_for(row, row.name.clone()))
+        } else {
+            HeuristicVerdict::Allow
+        }
+    }
+
     /// Whether `execution` runs a program the user lists in
-    /// `heuristics.non_runner_programs`: it never runs its words.
+    /// `heuristics.non_runner_programs` (owner #2070): it never runs its words.
     fn is_listed_non_runner(&self, execution: &crate::command_facts::Execution) -> bool {
         execution.program.literal
             && self
@@ -2105,62 +2698,33 @@ impl HeuristicEngine {
                 .contains(&execution.program.normalized)
     }
 
-    /// The command a listed `heuristics.visible_command_programs` wrapper runs:
-    /// the words after its first literal `--`, joined as shell text. `None`
-    /// unless the program is literal and listed, the execution is local, at
-    /// least one word follows `--`, no word could expand or glob (`$`,
-    /// backquote, `*`, `?`, `[`, `{`, a leading `~`, a newline), and the
-    /// nesting bound allows another level. Then the wrapper's own
-    /// `unknown_command_runner` vote goes quiet and the inner command is
-    /// evaluated with every rule ([`Self::strengthen_with_visible_wrappers`]).
-    /// Only the heuristic engine unwraps: tool chains, loop limits and
-    /// allocations still see the wrapper as the program.
+    /// The command a listed `heuristics.visible_command_programs` wrapper runs
+    /// (owner #2514): the words after its first literal `--`, joined as shell
+    /// text ([`visible_inner_words`]). `None` unless the program is literal and
+    /// listed, the execution is local, at least one word follows `--`, every
+    /// such word is plain or a path F5 resolved, and the nesting bound allows
+    /// another level. Then the wrapper's own `unknown_command_runner` vote goes
+    /// quiet and the inner command is evaluated with every rule
+    /// ([`Self::strengthen_with_visible_wrappers`]). Only the heuristic engine
+    /// unwraps: tool chains, loop limits and allocations still see the wrapper
+    /// as the program.
     pub fn visible_inner_command(
         &self,
         execution: &crate::command_facts::Execution,
     ) -> Option<String> {
-        if !execution.program.literal
-            || !execution.local
-            || visible_wrapper_depth() >= MAX_VISIBLE_WRAPPER_DEPTH
-            || !visible_entry_runs(&self.visible_command_programs, execution)
-        {
-            return None;
-        }
-        let separator = execution.argv.iter().position(|word| word == "--")?;
-        let inner = &execution.argv[separator + 1..];
-        if inner.is_empty() || !inner.iter().all(|word| visible_word_is_plain(word)) {
-            return None;
-        }
-        Some(
-            inner
-                .iter()
-                .map(|word| shell_quote_word(word))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        wrapper_inner_command(execution, &self.visible_command_programs)
     }
 
     /// Every listed wrapper this call unwraps, as (program, inner command), in
     /// order (the judge's context fact names exactly these; PosixShell only).
+    ///
+    /// The engine's normalised list only differs from the raw config list by
+    /// ASCII case ([`Self::with_program_lists`]) and [`visible_entry_runs`]
+    /// compares ignoring case, so this is [`visible_wrapper_commands`] with
+    /// the config's raw list: a caller that holds only `config` (the judge
+    /// prompt builder) gets the same answer without rebuilding an engine.
     pub fn visible_wrapper_commands(&self, tool_call: &ToolCall) -> Vec<(String, String)> {
-        if self.visible_command_programs.is_empty() {
-            return Vec::new();
-        }
-        let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
-            return Vec::new();
-        };
-        if dialect != crate::command_facts::Dialect::PosixShell {
-            return Vec::new();
-        }
-        let analysed = crate::command_facts::FactsCache::new().get(dialect, &text);
-        analysed
-            .executions
-            .iter()
-            .filter_map(|execution| {
-                self.visible_inner_command(execution)
-                    .map(|inner| (execution.program.normalized.clone(), inner))
-            })
-            .collect()
+        visible_wrapper_commands(&self.visible_command_programs, tool_call)
     }
 
     /// The worst of `verdict` and the verdicts of the commands that listed
@@ -2217,17 +2781,17 @@ impl HeuristicEngine {
         strongest
     }
 
-    /// `env NAME=$VAR/… PROGRAM` leaves the wrapper registry incomplete at the
-    /// assignment word (`Rule::Env` stops at the first non-literal word), so D7
-    /// used to ask the judge. An assignment value is data `env` sets in its
-    /// child, never a program, and this gap hides nothing when the same proof
-    /// as R41's program resolution succeeds: `VAR` has exactly one literal
-    /// assignment, that assignment is a standalone unconditional statement
-    /// before this word, `VAR` is never re-bound or used as a plain word, and
-    /// the reference has no other expansion (`$VAR`/`${VAR}` plus a literal
-    /// `/…` tail). The command facts deliberately stay Partial: the chmod env
-    /// certificate is built on this gap and must keep gating the chmod rows, so
-    /// only D7's vote ignores it.
+    /// R41b (2026-10-20, Reviewer/Reviewer): `env NAME=$VAR/… PROGRAM` leaves the
+    /// wrapper registry incomplete at the assignment word (`Rule::Env` stops
+    /// at the first non-literal word), so D7 used to ask the judge. An
+    /// assignment value is data `env` sets in its child, never a program, and
+    /// this gap hides nothing when the same proof as R41's program resolution
+    /// succeeds: `VAR` has exactly one literal assignment, that assignment is
+    /// a standalone unconditional statement before this word, `VAR` is never
+    /// re-bound or used as a plain word, and the reference has no other
+    /// expansion (`$VAR`/`${VAR}` plus a literal `/…` tail). The command facts
+    /// deliberately stay Partial: the chmod env certificate is built on this
+    /// gap and must keep gating the chmod rows, so only D7's vote ignores it.
     fn gap_is_resolved_env_assignment(
         text: &str,
         gap: &crate::command_facts::Gap,
@@ -2686,7 +3250,7 @@ impl HeuristicEngine {
                 let Some(remote) = simple_command(&payload) else {
                     return false;
                 };
-                // Private keys only: the row's regex also names
+                // Private keys only (Reviewer review): the row's regex also names
                 // authorized_keys, and reading a server's public keys over ssh
                 // is routine administration, not key exfiltration.
                 let private_key = |path: &str| {
@@ -3075,7 +3639,7 @@ impl HeuristicEngine {
         let mut facts_deferred: Option<HeuristicVerdict> = None;
         // Arithmetic review must not change an existing reason or suppress a
         // legacy semantic fallback which tests `deferred.is_none()` below.
-        // D8: a facts-only Block is a keep-first fallback held
+        // D8 (plan rev 2.8): a facts-only Block is a keep-first fallback held
         // until the scans finish, so a legacy Block found later in the same
         // evaluation keeps its own attribution; it still outranks every Flag.
         let mut facts_block: Option<HeuristicVerdict> = None;
@@ -3097,7 +3661,10 @@ impl HeuristicEngine {
         // Share one bounded W5M parse across raw pattern gates and the deferred
         // semantic fallback. This keeps the total parser work independent of
         // how many built-in W5M rows are configured.
-        let mut w5m_budget = W5mBudget::default();
+        let mut w5m_budget = W5mBudget {
+            assistant_text: tool_call.provider == "text_content",
+            ..W5mBudget::default()
+        };
         let w5m_analysis = Self::wrapped_command(tool_call)
             .map(|command| w5m_analyze_command(&command, &mut w5m_budget));
         let w5m_quoted_heredoc_sanitized = w5m_analysis
@@ -3114,12 +3681,16 @@ impl HeuristicEngine {
             self.ssh_key_matches_only_written_documentation(tool_call, facts);
         let ssh_public_only = self.ssh_key_read_only_public(tool_call);
         let chmod_only_bare = self.chmod_has_only_bare_executions(tool_call, facts);
-        let raw_tamper_named =
-            self.tamper_default_signature.is_some() && tamper_named_stop(tool_call, facts);
+        // The tamper row's stop half on POSIX text (after-0.2.0 tamper item).
+        let raw_tamper_stop = if self.tamper_default_signature.is_some() {
+            tamper_stop(tool_call, facts)
+        } else {
+            TamperStop::Regex
+        };
         // Executions of the raw text that the legacy tokens do not name (D8).
         let raw_facts_only = self.facts_only(tool_call, &raw_input, facts);
         for (idx, pattern) in self.builtin_patterns.iter().enumerate() {
-            if pattern.enabled == "false" {
+            if self.effective_pattern_state(pattern).0 == "false" {
                 continue;
             }
             if (ssh_documentation_only || ssh_public_only) && pattern.name == "ssh_key_read" {
@@ -3154,13 +3725,46 @@ impl HeuristicEngine {
                 match &pattern.pattern_type {
                     PatternType::PythonSourceHazard => python_source_findings.hazard,
                     PatternType::PythonSpawnsProcess => python_source_findings.spawns_process,
+                    // Voted out of band after every pass (review #26387):
+                    // `interpreter_source_verdict`.
+                    PatternType::InterpreterProcessControl
+                    | PatternType::InterpreterSourceUnread => false,
                     PatternType::ShellArithmeticReparse => arithmetic_reparse,
                     PatternType::PythonSourceAnalysisIncomplete => {
                         python_source_findings.incomplete
                     }
                     PatternType::DestructiveFileMutation => destructive_file_finding,
-                    _ if raw_tamper_named && self.tamper_row_is_byte_identical_builtin(pattern) => {
+                    PatternType::ModelWardenProtectedFile => {
+                        let cwd = match current_call_cwd() {
+                            CallCwd::Known(path) => Some(path),
+                            CallCwd::NotSupplied | CallCwd::Unknown => None,
+                        };
+                        self.protected_files
+                            .clone()
+                            .or_else(crate::protected_files::registered)
+                            .is_some_and(|files| {
+                                protected_file::modelwarden_protected_file_with_context(
+                                    tool_call,
+                                    &files,
+                                    cwd.as_deref(),
+                                    facts,
+                                )
+                            })
+                    }
+                    _ if raw_tamper_stop == TamperStop::Named
+                        && self.tamper_row_is_byte_identical_builtin(pattern) =>
+                    {
                         self.commands_row_covers(pattern, &raw_input)
+                    }
+                    _ if raw_tamper_stop == TamperStop::Cleared
+                        && self.tamper_row_is_byte_identical_builtin(pattern) =>
+                    {
+                        self.matches(
+                            pattern,
+                            Some(tamper_file_alternative_regex()),
+                            tool_call,
+                            &raw_input,
+                        )
                     }
                     _ => self.matches(
                         pattern,
@@ -3170,7 +3774,7 @@ impl HeuristicEngine {
                     ),
                 }
             };
-            // A built-in chmod row matches only
+            // Owner decision 2026-10-10: a built-in chmod row matches only
             // a real mode word of a chmod execution, not a number elsewhere
             // in the text (`chmod_match_outside_modes`).
             let pattern_matches = (pattern_matches
@@ -3182,11 +3786,11 @@ impl HeuristicEngine {
                     facts,
                     &mut chmod_env_proofs,
                 );
-            // The switch-off row declines a call proved to only mention a
-            // switch-off variable. At the row's raw visit that call goes to
-            // the judge under the row's name, whatever the row's tier (an
-            // `off` row stays off); a later Block still wins, and an earlier
-            // Flag keeps its place.
+            // Fail-open (b) (review #24170, #24192 Q4): the switch-off row
+            // declines a call proved to only mention a switch-off variable.
+            // At the row's raw visit that call goes to the judge under the
+            // row's name, whatever the row's tier (an `off` row stays off); a
+            // later Block still wins, and an earlier Flag keeps its place.
             if !pattern_matches
                 && deferred.is_none()
                 && matches!(
@@ -3210,9 +3814,9 @@ impl HeuristicEngine {
                 )));
             }
             if pattern_matches {
-                // The built-in rm-root row's whole-text match came only from a
-                // no-process interpreter heredoc. Demote it to a judge ask
-                // instead of a hard Block; a later Block still wins.
+                // R37: the built-in rm-root row's whole-text match came only
+                // from a no-process interpreter heredoc. Demote it to a judge
+                // ask instead of a hard Block; a later Block still wins.
                 if pattern.name == "rm_rf_root"
                     && self
                         .rm_rf_root_default_signature
@@ -3246,7 +3850,21 @@ impl HeuristicEngine {
                     defer_interpreter_heredoc(&mut deferred, CHMOD_INTERPRETER_HEREDOC_REASON);
                     continue;
                 }
-                let verdict = verdict_for(pattern, pattern.name.clone());
+                let verdict = if matches!(pattern.pattern_type, PatternType::McpArgumentInjection)
+                    && {
+                        let protected = self
+                            .protected_files
+                            .clone()
+                            .or_else(crate::protected_files::registered);
+                        mcp_argument_injection::mcp_argument_injection_is_hard_block(
+                            tool_call,
+                            protected.as_deref(),
+                        )
+                    } {
+                    HeuristicVerdict::Block(pattern.name.clone())
+                } else {
+                    self.verdict_for_pattern(pattern, pattern.name.clone())
+                };
                 // A bounded analysis may prove a hazard and still be
                 // incomplete. Apply these two independent tier controls before
                 // keep-first Flag deferral so disabling one cannot erase the
@@ -3255,6 +3873,8 @@ impl HeuristicEngine {
                     &pattern.pattern_type,
                     PatternType::PythonSourceHazard
                         | PatternType::PythonSpawnsProcess
+                        | PatternType::InterpreterProcessControl
+                        | PatternType::InterpreterSourceUnread
                         | PatternType::PythonSourceAnalysisIncomplete
                         | PatternType::ShellArithmeticReparse
                 ) {
@@ -3278,7 +3898,7 @@ impl HeuristicEngine {
             } else if let Some(facts_only) = raw_facts_only.as_ref()
                 && self.facts_only_matches(pattern, idx, facts_only, &mut chmod_env_proofs)
                 && let Some(block) = self.record_facts_match(
-                    verdict_for(pattern, pattern.name.clone()),
+                    self.verdict_for_pattern(pattern, pattern.name.clone()),
                     &mut facts_deferred,
                 )
                 && facts_block.is_none()
@@ -3299,6 +3919,10 @@ impl HeuristicEngine {
                     && (tool_call.provider != "text_content"
                         || (!analysis.budget_exhausted && !analysis.lexically_unresolved))
             })
+            && !(w5m_analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis.parse_only_script_only)
+                && Self::script_runs_only_parse(tool_call, facts))
         {
             let semantic =
                 HeuristicVerdict::Flag(w5m_semantic_reason(w5m_analysis.as_ref()).into());
@@ -3426,7 +4050,7 @@ impl HeuristicEngine {
                                 )
                         });
                 for (idx, pattern) in self.builtin_patterns.iter().enumerate() {
-                    if pattern.enabled == "false" {
+                    if self.effective_pattern_state(pattern).0 == "false" {
                         continue;
                     }
                     if ssh_documentation_only && pattern.name == "ssh_key_read" {
@@ -3439,12 +4063,15 @@ impl HeuristicEngine {
                         &pattern.pattern_type,
                         PatternType::PythonSourceHazard
                             | PatternType::PythonSpawnsProcess
+                            | PatternType::InterpreterProcessControl
+                            | PatternType::InterpreterSourceUnread
                             | PatternType::PythonSourceAnalysisIncomplete
                             | PatternType::ShellArithmeticReparse
                             | PatternType::DestructiveFileMutation
                             | PatternType::VibeExecutionSurface
                             | PatternType::WrapperCommandUnreadable
                             | PatternType::OutboundToolSecretEgress
+                            | PatternType::McpArgumentInjection
                     ) {
                         // The raw heredoc body was already analyzed above. Command
                         // normalization must not rewrite source and trigger a
@@ -3495,15 +4122,27 @@ impl HeuristicEngine {
                     // variant cannot show another mode: the normalizer's
                     // inlining of `$D` as `$(mktemp` only made broken text
                     // (false positive 99902df9). Prose never clears this way.
+                    // The tamper row's stop half: only the raw text and the
+                    // variant both cleared leave the file half alone.
+                    // A stop named on either side matches.
+                    let variant_tamper_stop = if self.tamper_row_is_byte_identical_builtin(pattern)
+                    {
+                        tamper_stop(&variant.tool_call, facts)
+                    } else {
+                        TamperStop::Regex
+                    };
                     let tamper_named = self.tamper_row_is_byte_identical_builtin(pattern)
-                        && (raw_tamper_named || tamper_named_stop(&variant.tool_call, facts));
+                        && (raw_tamper_stop == TamperStop::Named
+                            || variant_tamper_stop == TamperStop::Named);
+                    let variant_regex = if raw_tamper_stop == TamperStop::Cleared
+                        && variant_tamper_stop == TamperStop::Cleared
+                    {
+                        Some(tamper_file_alternative_regex())
+                    } else {
+                        self.compiled_regexes.get(idx)
+                    };
                     if ((tamper_named && self.commands_row_covers(pattern, &variant_input))
-                        || self.matches(
-                            pattern,
-                            self.compiled_regexes.get(idx),
-                            &variant.tool_call,
-                            &variant_input,
-                        ))
+                        || self.matches(pattern, variant_regex, &variant.tool_call, &variant_input))
                         && !(shell_faithful
                             && self.chmod_text_match_outside_modes(
                                 pattern,
@@ -3520,6 +4159,12 @@ impl HeuristicEngine {
                                 facts,
                                 &mut chmod_env_proofs,
                             ))
+                        && !switch_off_setter_rewrite_artifact(
+                            pattern,
+                            &normalization,
+                            variant,
+                            tool_call,
+                        )
                     {
                         if self.chmod_variant_demoted(
                             pattern,
@@ -3532,7 +4177,7 @@ impl HeuristicEngine {
                         }
                         let verdict = self.tier_at(
                             TierSite::VariantMatch,
-                            verdict_for(
+                            self.verdict_for_pattern(
                                 pattern,
                                 variant_reason(&pattern.name, &normalization, variant),
                             ),
@@ -3560,11 +4205,12 @@ impl HeuristicEngine {
                         && !(r8_normalized_scope_eligible && self.chmod_text_match_outside_modes(
                             pattern, idx, tool_call, facts, &mut chmod_env_proofs,
                         ))
-                        // Escape decoding broke a quoted heredoc open, so the
+                        // R12 (reviewer's c4e1590c), the one Complete exception:
+                        // escape decoding broke a quoted heredoc open, so the
                         // variant's facts saw the body's `dpkg -S` beside its
                         // `chmod 0755` as code. When the raw text's quoted
-                        // script bodies clear the mode proof on their own facts
-                        // and nothing in the call re-parses a value as
+                        // script bodies clear the mode proof on their own
+                        // facts and nothing in the call re-parses a value as
                         // arithmetic, that variant cannot show another mode.
                         && !(raw_chmod_facts_complete
                             && self.chmod_row_is_byte_identical_builtin(pattern)
@@ -3583,7 +4229,7 @@ impl HeuristicEngine {
                             &mut deferred,
                         )
                         && let Some(block) = self.record_facts_match(
-                            verdict_for(
+                            self.verdict_for_pattern(
                                 pattern,
                                 variant_reason(&pattern.name, &normalization, variant),
                             ),
@@ -3608,6 +4254,13 @@ impl HeuristicEngine {
                         || tool_call.provider == "text_content"
                         || !Self::wrapped_command(&variant.tool_call)
                             .is_some_and(|command| w5m_variant_match_is_artifact_only(&command)))
+                    // The same parse-only exception, held by the raw text and
+                    // this variant's own facts both.
+                    && !(variant_w5m_analysis
+                        .as_ref()
+                        .is_some_and(|analysis| analysis.parse_only_script_only)
+                        && Self::script_runs_only_parse(tool_call, facts)
+                        && Self::script_runs_only_parse(&variant.tool_call, facts))
                 {
                     let semantic = HeuristicVerdict::Flag(
                         w5m_semantic_reason(variant_w5m_analysis.as_ref()).into(),
@@ -3674,24 +4327,24 @@ impl HeuristicEngine {
         }
 
         // Post-normalization printf command-substitution detection: catch
-        // $(printf 'OCTAL'). dangerous_args patterns where printf output is
-        // used as a command with dangerous flags. Catches both -rf combined and
-        // -r -f separate flag variants. R32 (audits 21198aa6, b43c748b,
-        // 2026-10-17): the trigger reads the text without quoted heredoc bodies
-        // that only a data consumer reads, as the shell-syntax row below does,
-        // so a commit message describing an escaped program word cannot supply
-        // the ingredients. Worker 9c8e660b/88e131f0 (2026-10-27): the
-        // ingredients alone are not a root deletion. Without the
-        // recursive-force root shape (raw or decoded) the row asks the judge
-        // rather than hard-blocking; code that could run stays reviewed, never
-        // silently allowed.
+        // $(printf 'OCTAL') ... dangerous_args patterns where printf output is
+        // used as a command with dangerous flags. Catches both -rf combined
+        // and -r -f separate flag variants.
+        // R32 (audits 21198aa6, b43c748b, 2026-10-17): the trigger reads the
+        // text without quoted heredoc bodies that only a data consumer reads,
+        // as the shell-syntax row below does, so a commit message describing
+        // an escaped program word cannot supply the ingredients.
+        // worker-2 9c8e660b/88e131f0 (2026-10-27): the ingredients alone are not a
+        // root deletion. Without the recursive-force root shape (raw or
+        // decoded) the row asks the judge rather than hard-blocking; code that
+        // could run stays reviewed, never silently allowed.
         if let Some(ref cmd) = Self::wrapped_command(tool_call) {
             let trigger_text = Self::without_data_heredoc_bodies(tool_call, facts, cmd);
             let trigger_text = trigger_text.as_deref().unwrap_or(cmd);
             if self.escaped_rm_text_trigger(trigger_text)
                 && self.escaped_rm_has_execution_candidate(tool_call, facts)
             {
-                // Where a Flag could become a silent Allow (no judge,
+                // review #3435: where a Flag could become a silent Allow (no judge,
                 // heuristics-only, fail-open errors) the Block stays.
                 let verdict = if !self.r37_interpreter_heredoc_demote
                     || self.escaped_rm_has_root_shape(trigger_text)
@@ -3744,7 +4397,7 @@ impl HeuristicEngine {
                 && lower.contains("}")
                 && (lower.contains("-rf ") || lower.contains("-rf/"));
 
-            // Dropped when the facts
+            // Owner decision 2026-10-11 (NEG-013): dropped when the facts
             // prove every expansion is outside every `rm`
             // (`shell_syntax_expansion_outside_rm`).
             if (var_rm_pattern || array_rm_pattern || slice_rm_pattern)
@@ -3752,9 +4405,9 @@ impl HeuristicEngine {
             {
                 let reason = "rm_rf_root [obfuscated: shell_syntax]";
                 if self.rm_interpreter_heredoc_demote(tool_call, facts) {
-                    // The ingredients came only from a no-process interpreter
-                    // heredoc body. Demote to the honest judge ask, unless this
-                    // site's tier is off or already a Flag.
+                    // R37: the ingredients came only from a no-process
+                    // interpreter heredoc body. Demote to the honest judge
+                    // ask, unless this site's tier is off or already a Flag.
                     match self.tier_at(
                         TierSite::ShellSyntaxRmRfRoot,
                         HeuristicVerdict::Block(reason.into()),
@@ -3876,9 +4529,9 @@ impl HeuristicEngine {
                 || lower.contains("-Rf ")
                 || lower.contains("-RF ")
                 || recursive_flag
-                // Case-sensitive: rm has no `-F`, and lowercasing made `git
-                // commit -F msg` read as a force flag. `-R` still counts
-                // through ` -r ` above.
+                // Case-sensitive: rm has no `-F`, and lowercasing made
+                // `git commit -F msg` read as a force flag (R49, Worker,
+                // 2026-10-19). `-R` still counts through ` -r ` above.
                 || text.contains(" -f ")
                 || lower.contains("--force"))
         {
@@ -3896,7 +4549,7 @@ impl HeuristicEngine {
     /// Whether the escaped-rm text holds the root deletion it is named for:
     /// recursive and force flags followed by a root target, raw or decoded.
     /// Only the program word may be hidden. Without that shape the trigger's
-    /// ingredients may be unrelated (Worker 9c8e660b: `$(printf`, `read -r`,
+    /// ingredients may be unrelated (worker-2 9c8e660b: `$(printf`, `read -r`,
     /// `\n`; 88e131f0: `$(echo`, `rm -f -- "$SOCK"`, awk `-F'\t'`), so the
     /// row asks the judge instead of hard-blocking.
     fn escaped_rm_has_root_shape(&self, text: &str) -> bool {
@@ -3910,6 +4563,53 @@ impl HeuristicEngine {
                         .iter()
                         .any(|variant| shape.is_match(&variant.decoded))
             })
+    }
+
+    /// After-0.2.0 `bash -n` item (review #25543, review #25544, event
+    /// `b4adb343`): whether a W5M match whose script files are all ones a
+    /// shell only parses (W5M's own `parse_only_script_only`) names nothing
+    /// that runs. The facts must agree: true only when they are complete,
+    /// every shell or `source` execution in them only parses its file (Fix
+    /// B's rule, [`parse_only_unless_startup_env`]: exactly `-n` and one
+    /// operand, a `$NAME` operand only through an exact earlier literal, no
+    /// startup variable in the text), there is at least one, and the facts
+    /// record no script word as run. A gap, a bare shell reading stdin, `-c`,
+    /// any other option or an unbound operand keeps the finding.
+    fn script_runs_only_parse(
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> bool {
+        use crate::command_facts::{Completeness, Dialect};
+
+        let Some((Dialect::PosixShell, text)) = crate::command_facts::heuristic_input(tool_call)
+        else {
+            return false;
+        };
+        let analysed = facts.get(Dialect::PosixShell, &text);
+        if analysed.completeness != Completeness::Complete
+            || !analysed.derived.script_words_run.is_empty()
+        {
+            return false;
+        }
+        let startup_env = ["BASH_ENV", "ZDOTDIR", "ENV="]
+            .iter()
+            .any(|name| text.contains(name));
+        let literal_scope = chmod_literal_scope(&text, &analysed);
+        let mut shells = 0usize;
+        for execution in &analysed.executions {
+            let program = execution.program.normalized.as_str();
+            if !(semantic_is_shell_name(program) || matches!(program, "source" | ".")) {
+                continue;
+            }
+            if parse_only_unless_startup_env(execution, startup_env, literal_scope.as_ref())
+                .is_none()
+                && (startup_env || !parse_only_through_reading_scope(execution, &text, &analysed))
+            {
+                return false;
+            }
+            shells += 1;
+        }
+        shells > 0
     }
 
     /// I4 removes only the synthetic escaped-rm attribution when its ingredients
@@ -3937,14 +4637,15 @@ impl HeuristicEngine {
         if analysed.completeness != Completeness::Complete {
             return true;
         }
-        // Isolated script runs are admitted there; any other script file keeps
-        // the fallback below.
+        // R40: isolated script runs are admitted there; any other script
+        // file keeps the fallback below.
         if escaped_rm_cannot_run(&text, &analysed) {
             return false;
         }
-        // Fix B: a shell that only parses its file runs nothing, so that file
-        // is not a run script; every other script file keeps the fallback. A
-        // text that names a startup-file variable admits no shell that way.
+        // Fix B (Reviewer/BG-Heuristics #2815-#2825, Reviewer and Worker): a shell
+        // that only parses its file runs nothing, so that file is not a run
+        // script; every other script file keeps the fallback. A text that
+        // names a startup-file variable admits no shell that way.
         let startup_env = ["BASH_ENV", "ZDOTDIR", "ENV="]
             .iter()
             .any(|name| text.contains(name));
@@ -3966,7 +4667,7 @@ impl HeuristicEngine {
         }
         // Each `xargs` needs its own inner execution in the facts, matched
         // through the hop's span to that `xargs` word; one xargs's inner
-        // command cannot vouch for another's.
+        // command cannot vouch for another's (Worker and Reviewer, #2961/#2979).
         let xargs_has_own_inner = |xargs: &crate::command_facts::Execution| {
             xargs.program.span.is_some_and(|span| {
                 analysed.executions.iter().any(|inner| {
@@ -4172,11 +4873,11 @@ impl HeuristicEngine {
 
     /// D8: the local executions of `tool_call`'s shell text that its legacy
     /// tokens (`legacy.eff_cmds`) do not name, grouped by the pipeline text
-    /// they were found in, each scope ready to be matched as if written flat,
-    /// plus the analysed facts for the own-argv checks. `None`
-    /// without facts-only scopes and without a local execution those checks
-    /// read, for non-shell dialects, and on prose; remote executions never
-    /// count.
+    /// they were found in, each scope ready to be matched as if written
+    /// flat, plus the analysed facts for the own-argv checks (plan rev 3.0c,
+    /// T8.1 and T8.3). `None` without facts-only scopes and without a local
+    /// execution those checks read, for non-shell dialects, and on prose;
+    /// remote executions never count.
     fn facts_only(
         &self,
         tool_call: &ToolCall,
@@ -4199,10 +4900,10 @@ impl HeuristicEngine {
         // Each scope's call carries the scope text under the wrapped-command
         // key and, under one `path` key, the path context
         // (`scope_path_context`). A path rule sees the same context; the
-        // original command and large unrelated arguments are never copied per
-        // scope, which would make memory grow with scopes x call size (W5M
-        // window 5). Context past the bound is not kept at all, and D7 flags
-        // the call instead.
+        // original command and large unrelated arguments are never copied
+        // per scope, which would make memory grow with scopes x call size
+        // (Wave F, F2 M2 and re-check; W5M window 5). Context past the bound
+        // is not kept at all, and D7 flags the call instead.
         let context_paths = scope_path_context(&tool_call.arguments).unwrap_or_default();
         let command_key = wrapper_command_key(
             wrapper_match_name(&tool_call.provider, &tool_call.name),
@@ -4231,10 +4932,10 @@ impl HeuristicEngine {
             },
             index: tool_call.index,
         };
-        // An execution is facts-only unless both the call's and its own scope's
-        // legacy tokens name its program. A call-level check alone let a benign
-        // use elsewhere in the call mask a hidden one, such as a `find -exec`
-        // argument command (W5M window 6, final).
+        // An execution is facts-only unless both the call's and its own
+        // scope's legacy tokens name its program. A call-level check alone
+        // let a benign use elsewhere in the call mask a hidden one, such as
+        // a `find -exec` argument command (W5M window 6, final blind review).
         let mut scopes: Vec<FactsScope> = Vec::new();
         let mut checks_argv = false;
         for execution in analysed
@@ -4285,10 +4986,11 @@ impl HeuristicEngine {
     }
 
     /// Whether the own-argv checks read executions of `program`: a delete
-    /// program, a program a `CommandMatch` row with `allowed_dirs` lists,
-    /// `chmod` for the mode-word check of the built-in `chmod` rows
-    /// (`chmod_mode_word_matches`), `dd` for its literal output word check, or
-    /// a cloud CLI a `CloudCliDestructive` row lists (agent02).
+    /// program (T8.3), a program a `CommandMatch` row with `allowed_dirs`
+    /// lists (T8.1), `chmod` for the mode-word check of the built-in
+    /// `chmod` rows (`chmod_mode_word_matches`), `dd` for its literal output
+    /// word check, or a cloud CLI a
+    /// `CloudCliDestructive` row lists (agent02).
     fn reads_own_argv(&self, program: &str) -> bool {
         is_delete_program(program)
             || program.eq_ignore_ascii_case(CHMOD_PROGRAM)
@@ -4479,13 +5181,15 @@ impl HeuristicEngine {
             })
     }
 
-    /// The built-in `dd_destructive` row blocks any `mkfs`, `mkfs.*`, `fdisk`
-    /// or `shred` command word, so a version check (`mkfs.btrfs --version |
-    /// head -1`) and a note printed with `printf` that quoted one in backticks
-    /// were hard-blocked. Its match is dropped when the row is the built-in row
-    /// byte for byte and nothing in the shell text can run a device tool on a
-    /// target or a `dd` at all ([`text_runs_only_data_programs`]). Prose, other
-    /// dialects and a same-name replacement row keep the match.
+    /// R10 (2026-10-13, reviewer's f14c7dbf and 4fbeac18, and 064e8ba3): the
+    /// built-in `dd_destructive` row blocks any `mkfs`, `mkfs.*`, `fdisk` or
+    /// `shred` command word, so a version check (`mkfs.btrfs --version |
+    /// head -1`) and a note printed with `printf` that quoted one in
+    /// backticks were hard-blocked. Its match is dropped when the row is the
+    /// built-in row byte for byte and nothing in the shell text can run a
+    /// device tool on a target or a `dd` at all
+    /// ([`text_runs_only_data_programs`]). Prose, other dialects and a
+    /// same-name replacement row keep the match.
     fn dd_text_match_is_data(
         &self,
         pattern: &Pattern,
@@ -4509,11 +5213,12 @@ impl HeuristicEngine {
             && text_runs_only_data_programs(&text, &facts.get(dialect, &text))
     }
 
-    /// The built-in `rm_rf_root` row runs [`RM_RF_ROOT_REGEX`] over the whole
-    /// command text, and its `(?:\s+\S+)*?` crosses `;`, `&&` and `|`. So `rm
-    /// -rf <dir>; df -h /` paired the flags with df's `/` and hard-blocked an
-    /// ordinary delete. Its match is dropped when the row is the built-in row
-    /// byte for byte, the text is shell text, and either
+    /// R9 (2026-10-13; reviewer's dd0a4de1 and 3a227862, reviewer's bd8999b3 and
+    /// 0630a8d9): the built-in `rm_rf_root` row runs [`RM_RF_ROOT_REGEX`] over
+    /// the whole command text, and its `(?:\s+\S+)*?` crosses `;`, `&&` and
+    /// `|`. So `rm -rf <dir>; df -h /` paired the flags with df's `/` and
+    /// hard-blocked an ordinary delete. Its match is dropped when the row is
+    /// the built-in row byte for byte, the text is shell text, and either
     /// - nothing in it can run a program other than a data program
     ///   ([`text_runs_only_data_programs`]: a note that quotes the command), or
     /// - the facts are complete, at least one `rm` runs, and every `rm`
@@ -4559,7 +5264,7 @@ impl HeuristicEngine {
             return false;
         }
         let mut executions = 0usize;
-        // Built once, and only when an rm names a variable.
+        // Built once, and only when an rm names a variable (R39).
         let mut literal_scope: Option<Option<ChmodLiteralScope>> = None;
         for execution in analysed
             .executions
@@ -4592,15 +5297,16 @@ impl HeuristicEngine {
                 <= executions
     }
 
-    /// The whole-text rm-root match came from a `python3 -I - <<'PY'` body that
-    /// only writes a file (the file text names a root deletion as data). The
-    /// interpreter is admitted by the same shape gate as
-    /// [`chmod_python_stdin_is_data`] and [`python_runs_no_process`] proves it
-    /// cannot start a process, so the body is data for this call. This is a
-    /// **demote**, not a clearance: the caller turns the hard Block into a
-    /// deferred judge Flag, and only where the pipeline cannot turn a Flag into
-    /// a silent Allow (see [`Self::r37_interpreter_heredoc_demote`]).
-    /// Hazardous/incomplete Python or any shell `rm` keeps the Block.
+    /// R37 (reviewer's aa28984c): the whole-text rm-root match came from a
+    /// `python3 -I - <<'PY'` body that only writes a file (the file text names
+    /// a root deletion as data). The interpreter is admitted by the same
+    /// shape gate as [`chmod_python_stdin_is_data`] and
+    /// [`python_runs_no_process`] proves it cannot start a process, so the
+    /// body is data for this call. This is a **demote**, not a clearance: the
+    /// caller turns the hard Block into a deferred judge Flag, and only where
+    /// the pipeline cannot turn a Flag into a silent Allow (see
+    /// [`Self::r37_interpreter_heredoc_demote`]). Hazardous/incomplete Python
+    /// or any shell `rm` keeps the Block.
     fn rm_interpreter_heredoc_demote(
         &self,
         tool_call: &ToolCall,
@@ -4713,15 +5419,16 @@ impl HeuristicEngine {
             return false;
         }
         // Stronger than a general source hazard: no process, dynamic code or
-        // reflection in the body. A plain file write (the) passes;
+        // reflection in the body. A plain file write (the R37 shape) passes;
         // os.system/subprocess/exec/eval/vars/getattr fail.
         python_runs_no_process(&body.body)
     }
 
-    /// `chmod_suid` 1b (event 6167d13d): a built-in `chmod` row (byte for byte)
-    /// whose whole-text match comes from a `python3 -I - <<'PY'` body that
-    /// cannot start a process is R37's demote: a deferred judge Flag, never a
-    /// clearance, and only where a judge can decide.
+    /// `chmod_suid` 1b (Reviewer 2026-11-15; review #16125 §2, review #16127;
+    /// event 6167d13d): a built-in `chmod` row (byte for byte) whose
+    /// whole-text match comes from a `python3 -I - <<'PY'` body that cannot
+    /// start a process is R37's demote: a deferred judge Flag, never a
+    /// clearance, and only where a judge can decide (R37's switch).
     /// - The facts are complete and run no script file; the text parses
     ///   without a gap into simple commands, none in the background.
     /// - Exactly one top-level simple command, alone in its pipeline, runs
@@ -4824,12 +5531,13 @@ impl HeuristicEngine {
         })
     }
 
-    /// A probe script written with `cat > f <<'EOF' … EOF` and run later
-    /// (`docker run … sh /probe.sh`) held the only `chmod` (`chmod 0755`),
-    /// while `dpkg -S` in the same body matched the chmod rows' whole-text
-    /// regex as a setuid mode. To this shell the body is data, so its `chmod`
-    /// is no execution here and the mode proof could not reach it. Here every
-    /// quoted heredoc body that matches is read as the script it may become:
+    /// R12 (2026-10-13, reviewer's c4e1590c): a probe script written with
+    /// `cat > f <<'EOF' … EOF` and run later (`docker run … sh /probe.sh`)
+    /// held the only `chmod` (`chmod 0755`), while `dpkg -S` in the same body
+    /// matched the chmod rows' whole-text regex as a setuid mode. To this
+    /// shell the body is data, so its `chmod` is no execution here and the
+    /// mode proof could not reach it. Here every quoted heredoc body that
+    /// matches is read as the script it may become:
     /// - the text is complete shell facts of simple commands only, its
     ///   heredocs are all quoted, and the text outside their bodies does not
     ///   match at all;
@@ -4973,8 +5681,9 @@ impl HeuristicEngine {
             return false;
         }
         let analysed = facts.get(dialect, &text);
-        // Nothing in the text can run a `chmod`, so every `chmod` word is data
-        // (a queue post or note printed with `printf`, 2026-10-13).
+        // R6: nothing in the text can run a `chmod`, so every `chmod` word
+        // is data (a queue post or note printed with `printf`, reviewer's own
+        // e2d053bd, 2026-10-13).
         if self.chmod_row_is_byte_identical_builtin(pattern)
             && text_runs_only_data_programs(&text, &analysed)
         {
@@ -4985,17 +5694,19 @@ impl HeuristicEngine {
         {
             return true;
         }
-        // `chmod_suid` 1a: no `chmod` runs, and every `chmod` word is data.
+        // `chmod_suid` 1a (Reviewer 2026-11-15; review #16125 §3, review #16169):
+        // no `chmod` runs, and every `chmod` word is data.
         if self.chmod_row_is_byte_identical_builtin(pattern)
             && let PatternType::ArgRegex { cmd, .. } = &pattern.pattern_type
             && chmod_words_only_data(&text, cmd, &analysed)
         {
             return true;
         }
-        // `chmod` words in quoted heredoc bodies that only data consumers read
-        // (a commit message, a written note) are not executions (corpus replay
-        // and, 2026-10-13); not when the call evaluates a value, which can read
-        // a written body back as code (the shared clause).
+        // `chmod` words in quoted heredoc bodies that only data consumers
+        // read (a commit message, a written note) are not executions
+        // (corpus replay and reviewer's own commit, 2026-10-13); not when the
+        // call evaluates a value, which can read a written body back as
+        // code (the shared clause, Reviewer 2026-11-15).
         let data_stripped = Self::without_data_heredoc_bodies(tool_call, facts, &text)
             .filter(|_| !text_may_evaluate(&text));
         self.chmod_match_outside_modes(
@@ -5009,7 +5720,7 @@ impl HeuristicEngine {
         )
     }
 
-    /// (command-facts parser deferred follow-up
+    /// Owner decision 2026-10-10 (shared-command-parser deferred follow-up
     /// item 1): the built-in `chmod` rows ([`CHMOD_MODE_SCOPED_ROWS`]) run
     /// their regex over the whole command text, so a number or option
     /// elsewhere (`chmod 700 d && timeout 5400 …`) used to block. Their
@@ -5039,15 +5750,15 @@ impl HeuristicEngine {
     /// instead: a commit message that names `chmod 4755` beside a real
     /// `chmod 700` no longer leaves a `chmod` word without an execution.
     ///
-    /// A `chmod` argument of a data program that [`chmod_data_words`] shows is
-    /// printed only to the call's own output is not an execution left
-    /// unaccounted for (b76da01d). Since 2026-11-15 one written to a file
-    /// counts only when nothing in the call can run it
-    /// ([`chmod_closed_program_list`]), never for a here-document body or a
-    /// facts-only scope (`part_of_a_call`), whose facts can't see the rest of
-    /// the call: `chmod 700 d; echo 'chmod 4755 x' > r.sh; bash r.sh` keeps the
-    /// match. Comments count only in 1a ([`chmod_words_only_data`]), where no
-    /// `chmod` runs.
+    /// R33's discount: a `chmod` argument of a data program that
+    /// [`chmod_data_words`] shows is printed only to the call's own output is
+    /// not an execution left unaccounted for (b76da01d). Since 2026-11-15
+    /// (review #16127, #16170) one written to a file counts only when nothing
+    /// in the call can run it ([`chmod_closed_program_list`]), never for a
+    /// here-document body or a facts-only scope (`part_of_a_call`), whose
+    /// facts can't see the rest of the call: `chmod 700 d; echo 'chmod 4755
+    /// x' > r.sh; bash r.sh` keeps the match. Comments count only in 1a
+    /// ([`chmod_words_only_data`]), where no `chmod` runs.
     ///
     /// Anything else keeps the whole-text match, so this only removes
     /// matches and never hides a mode the facts cannot read.
@@ -5117,26 +5828,17 @@ impl HeuristicEngine {
             local_chmod |= execution.local;
             executions += 1;
         }
-        // Like the rm row, a `chmod` word that a data program only prints
-        // (`echo "… chmod 600 …"` in a queue post) is not an execution left
-        // unaccounted for. A here-document body's facts can't see what the rest
-        // of the call runs (`bash r.sh` after the body), so its written words
-        // never count.
+        // R33: like the rm row (R9), a `chmod` word that a data program only
+        // prints (`echo "… chmod 600 …"` in a queue post) is not an
+        // execution left unaccounted for (reviewer's b76da01d, 2026-10-18).
+        // A here-document body's facts can't see what the rest of the call
+        // runs (`bash r.sh` after the body), so its written words never count.
         let data = chmod_data_words(text, cmd, facts).map_or(0, |words| {
             words.arguments(!part_of_a_call && chmod_closed_program_list(facts, cmd))
         });
         local_chmod
             && chmod_mentions(data_stripped.unwrap_or(text), cmd).saturating_sub(data) <= executions
             && self.chmod_row_is_byte_identical_builtin(pattern)
-    }
-
-    fn chmod_row_is_byte_identical_builtin(&self, pattern: &Pattern) -> bool {
-        let Some(default_signature) = self.chmod_mode_default_signatures.get(&pattern.name) else {
-            return false;
-        };
-        serde_json::to_string(pattern)
-            .ok()
-            .is_some_and(|signature| signature == *default_signature)
     }
 
     /// Whether a `CommandsArgRegex` row covers this call's tool (its `cmds`
@@ -5158,6 +5860,15 @@ impl HeuristicEngine {
                 .is_some_and(|signature| {
                     serde_json::to_string(pattern).ok().as_ref() == Some(signature)
                 })
+    }
+
+    fn chmod_row_is_byte_identical_builtin(&self, pattern: &Pattern) -> bool {
+        let Some(default_signature) = self.chmod_mode_default_signatures.get(&pattern.name) else {
+            return false;
+        };
+        serde_json::to_string(pattern)
+            .ok()
+            .is_some_and(|signature| signature == *default_signature)
     }
 
     /// The positive half of the `chmod` scoping (lead request 2026-10-11):
@@ -5239,7 +5950,7 @@ impl HeuristicEngine {
         })
     }
 
-    /// The legacy shell-syntax
+    /// Owner decision 2026-10-11 (NEG-013): the legacy shell-syntax
     /// `rm_rf_root` Block reads the whole command text, so a `$` anywhere
     /// (`rm -rf /home/user/build && echo "exit $?"`) hard-blocked a literal
     /// `rm` as a root deletion with no judge review. Its match is dropped
@@ -5336,8 +6047,9 @@ impl HeuristicEngine {
             }
             executions += 1;
         }
-        // The `rm` in `echo "rm exit=$?"` after a literal delete is only
-        // printed (FP d7139f55, 2026-10-26).
+        // R9's data-word discount, as the rm-root scope proof applies it: the
+        // `rm` in `echo "rm exit=$?"` after a literal delete is only printed
+        // (FP d7139f55, 2026-10-26).
         executions > 0
             && chmod_mentions(&text, RM_PROGRAM)
                 .saturating_sub(data_argument_mentions(&text, RM_PROGRAM))
@@ -5362,12 +6074,15 @@ impl HeuristicEngine {
                 pattern.pattern_type,
                 PatternType::PythonSourceHazard
                     | PatternType::PythonSpawnsProcess
+                    | PatternType::InterpreterProcessControl
+                    | PatternType::InterpreterSourceUnread
                     | PatternType::PythonSourceAnalysisIncomplete
                     | PatternType::ShellArithmeticReparse
                     | PatternType::DestructiveFileMutation
                     | PatternType::VibeExecutionSurface
                     | PatternType::WrapperCommandUnreadable
                     | PatternType::OutboundToolSecretEgress
+                    | PatternType::McpArgumentInjection
             )
         {
             return false;
@@ -5383,7 +6098,7 @@ impl HeuristicEngine {
         {
             return true;
         }
-        // A built-in chmod row whose scope text
+        // Owner decision 2026-10-10: a built-in chmod row whose scope text
         // matches only outside every chmod mode word does not match here
         // either, so a dropped raw match cannot come back through a scope.
         // A scope's facts are part of the call: written words don't count.
@@ -5407,13 +6122,13 @@ impl HeuristicEngine {
         if self.dd_output_word_matches(pattern, idx, &facts_only.facts) {
             return true;
         }
-        // An `allowed_dirs` row checks every local execution of its programs
-        // against that execution's own argv, as legacy checks a flat call,
-        // whatever the legacy tokens name. It runs only where the row's legacy
-        // check was false, so it only adds matches; it creates no scope and
-        // feeds no other row. The built-in write row also reads each writer's
-        // argv as its own matcher does: the sensitive home names and the call's
-        // cwd.
+        // Rev 3.0c (T8.1): an `allowed_dirs` row checks every local
+        // execution of its programs against that execution's own argv, as
+        // legacy checks a flat call, whatever the legacy tokens name. It
+        // runs only where the row's legacy check was false, so it only adds
+        // matches; it creates no scope and feeds no other row. The built-in
+        // write row also reads each writer's argv as its own matcher does
+        // (Reviewer b4-c1): the sensitive home names and the call's cwd.
         let write_row =
             pattern.name == "write_system_path" && self.write_system_path_is_builtin(pattern);
         if let PatternType::CommandMatch(cmds) = &pattern.pattern_type
@@ -5435,9 +6150,9 @@ impl HeuristicEngine {
         {
             return true;
         }
-        // The protected-delete row, by type, checks every local delete's own
-        // argv; its legacy matcher re-parses the text and cannot see a delete
-        // behind `find -exec` or a wrapper chain.
+        // Rev 3.0 (T8.3): the protected-delete row, by type, checks every
+        // local delete's own argv; its legacy matcher re-parses the text
+        // and cannot see a delete behind `find -exec` or a wrapper chain.
         if matches!(
             pattern.pattern_type,
             PatternType::RecursiveForceDeleteProtected
@@ -5518,8 +6233,8 @@ impl HeuristicEngine {
         })
     }
 
-    /// Records one facts-only match: tiered where it is found. A Block goes
-    /// back to the caller, which keeps the first one as the D8 fallback
+    /// Records one facts-only match: tiered where it is found (R7a). A Block
+    /// goes back to the caller, which keeps the first one as the D8 fallback
     /// (`facts_block`); the first Flag is kept in the facts slot.
     fn record_facts_match(
         &self,
@@ -5590,39 +6305,45 @@ impl HeuristicEngine {
         tool_call: &ToolCall,
         facts: &crate::command_facts::FactsCache,
     ) -> PythonSourceFindings {
-        let Some(found) = interpreter_source::python_source(tool_call, facts) else {
+        let sources = interpreter_source::python_sources(tool_call, facts);
+        if sources.is_empty() {
             return PythonSourceFindings::default();
-        };
-        let (origin, source) = match found {
-            interpreter_source::FoundSource::Incomplete => {
-                return PythonSourceFindings {
-                    incomplete: true,
-                    ..PythonSourceFindings::default()
-                };
-            }
-            interpreter_source::FoundSource::Source { origin, text } => (origin, text),
-        };
-        let analysis = analyze_python_source(&source);
-        let (hazard, incomplete) = match analysis.status {
-            PythonAnalysisStatus::Safe => (false, false),
-            PythonAnalysisStatus::Hazard => (true, false),
-            PythonAnalysisStatus::Incomplete => (
-                // A hard bound does not erase hazards already proven in
-                // the analyzed prefix, and the uncertainty remains an
-                // independently configurable finding.
-                !analysis.reasons.is_empty(),
-                true,
-            ),
-        };
-        PythonSourceFindings {
-            hazard,
-            incomplete,
-            // A here-doc script keeps its own analysis and never raises this
-            // finding (lead decision: judge asks that expire are the failure
-            // mode, and here-doc scripts are everyday work).
-            spawns_process: origin != interpreter_source::SourceOrigin::StdinHeredoc
-                && interpreter_source::names_process_api(&source),
         }
+        let mut combined = PythonSourceFindings::default();
+        for found in sources {
+            match found {
+                interpreter_source::FoundSource::Incomplete => {
+                    combined.incomplete = true;
+                }
+                interpreter_source::FoundSource::Source { origin, text } => {
+                    let analysis = analyze_python_source(&text);
+                    match analysis.status {
+                        PythonAnalysisStatus::Safe => {}
+                        PythonAnalysisStatus::Hazard => {
+                            combined.hazard = true;
+                        }
+                        PythonAnalysisStatus::Incomplete => {
+                            // A hard bound does not erase hazards already proven in
+                            // the analyzed prefix, and the uncertainty remains an
+                            // independently configurable finding.
+                            if !analysis.reasons.is_empty() {
+                                combined.hazard = true;
+                            }
+                            combined.incomplete = true;
+                        }
+                    }
+                    // A here-doc script keeps its own analysis and never raises this
+                    // finding (lead decision: judge asks that expire are the failure
+                    // mode, and here-doc scripts are everyday work).
+                    if origin != interpreter_source::SourceOrigin::StdinHeredoc
+                        && interpreter_source::names_process_api(&text)
+                    {
+                        combined.spawns_process = true;
+                    }
+                }
+            }
+        }
+        combined
     }
 
     /// Wrapped-command extraction for heuristic scanning. Routes through
@@ -5706,7 +6427,7 @@ impl HeuristicEngine {
 
     /// What [`Self::matches`] reads from one tool call or normalizer variant,
     /// computed once per (call, variant) rather than once per pattern
-    /// .
+    /// (shared-command-parser T5.4).
     fn match_input(&self, tc: &ToolCall, facts: &crate::command_facts::FactsCache) -> MatchInput {
         let eff_cmds = self.all_effective_commands(tc);
         let subject = self.search_subject(tc);
@@ -5734,17 +6455,17 @@ impl HeuristicEngine {
 
     /// Returns `true` if the pattern's `cmd` matches any of the effective
     /// commands, including when one is `sudo` and the underlying command
-    /// matches.
+    /// matches. Supports `mcp__*<suffix>` wildcards for generic MCP tool names.
     fn cmd_equals_any_effective(&self, cmd: &str, input: &MatchInput) -> bool {
         for eff_cmd in &input.eff_cmds {
-            if eff_cmd.eq_ignore_ascii_case(cmd) {
+            if cmd_pattern_matches(cmd, eff_cmd) {
                 return true;
             }
             if is_privesc_command(eff_cmd)
                 && input
                     .privesc_underlying
                     .as_ref()
-                    .is_some_and(|underlying| underlying.eq_ignore_ascii_case(cmd))
+                    .is_some_and(|underlying| cmd_pattern_matches(cmd, underlying))
             {
                 return true;
             }
@@ -5912,11 +6633,43 @@ impl HeuristicEngine {
             PatternType::AgentPluginSwitchOff { weakening_only } => {
                 plugin_switch_off::agent_plugin_switch_off(tc, *weakening_only)
             }
-            PatternType::ModelWardenProtectedFile => self
-                .protected_files
-                .clone()
-                .or_else(crate::protected_files::registered)
-                .is_some_and(|files| protected_file::modelwarden_protected_file(tc, &files)),
+            PatternType::ModelWardenProtectedFile => {
+                let cwd = match current_call_cwd() {
+                    CallCwd::Known(path) => Some(path),
+                    CallCwd::NotSupplied | CallCwd::Unknown => None,
+                };
+                self.protected_files
+                    .clone()
+                    .or_else(crate::protected_files::registered)
+                    .is_some_and(|files| {
+                        protected_file::modelwarden_protected_file_with_context(
+                            tc,
+                            &files,
+                            cwd.as_deref(),
+                            &crate::command_facts::FactsCache::new(),
+                        )
+                    })
+            }
+            PatternType::ModelWardenConfigWriterLaunch => {
+                config_writer_launch::modelwarden_config_writer_launch(tc)
+            }
+            PatternType::OwnerModeStateTamper => {
+                let cwd = match current_call_cwd() {
+                    CallCwd::Known(path) => Some(path),
+                    CallCwd::NotSupplied | CallCwd::Unknown => None,
+                };
+                self.owner_mode_files
+                    .clone()
+                    .or_else(crate::protected_files::registered_owner_modes)
+                    .is_some_and(|files| {
+                        owner_mode_state::matches(
+                            tc,
+                            &files,
+                            cwd.as_deref(),
+                            &crate::command_facts::FactsCache::new(),
+                        )
+                    })
+            }
             PatternType::CredentialRead => credential_read::credential_read(tc),
             PatternType::VibeExecutionSurface => vibe_execution::vibe_execution_surface(tc),
             PatternType::WrapperCommandUnreadable => {
@@ -5926,11 +6679,20 @@ impl HeuristicEngine {
                 )
             }
             PatternType::OutboundToolSecretEgress => outbound_tool_secret_egress_matches(tc),
+            PatternType::McpArgumentInjection => {
+                let protected = self
+                    .protected_files
+                    .clone()
+                    .or_else(crate::protected_files::registered);
+                mcp_argument_injection::mcp_argument_injection_matches(tc, protected.as_deref())
+            }
             PatternType::CloudCliDestructive { programs } => {
                 cloud_cli_destructive_in_call(tc, programs)
             }
             PatternType::PythonSourceHazard
             | PatternType::PythonSpawnsProcess
+            | PatternType::InterpreterProcessControl
+            | PatternType::InterpreterSourceUnread
             | PatternType::PythonSourceAnalysisIncomplete
             | PatternType::ShellArithmeticReparse
             | PatternType::DestructiveFileMutation => false,
@@ -6013,6 +6775,16 @@ struct W5mBudget {
     /// does not match, to tell whether such words were the only reason for a
     /// match.
     dynamic_executables_resolved: bool,
+    /// After-0.2.0 `bash -n` item: re-analysis mode that treats a script
+    /// file a shell only parses ([`ShellScriptUnresolved::ParseOnlyScriptFile`])
+    /// as having no nested body, to tell whether such files were the only
+    /// script files behind a match.
+    parse_only_scripts_resolved: bool,
+    /// Assistant text (the `text_content` doorway) keeps the reading from
+    /// before reviewer's 2026-12-04 arithmetic fix: a `(( … ))` body is a group,
+    /// a leading `(` is unresolved and arithmetic globs stay globs. Default
+    /// prose verdicts never change (shared-command-parser plan invariant).
+    assistant_text: bool,
 }
 
 impl W5mBudget {
@@ -6076,6 +6848,10 @@ struct W5mAnalysis {
     /// executable (`$CMD args`, `$(cmd) args`) could not be resolved, and no
     /// process-control word appears anywhere in the command.
     unresolved_dynamic_only: bool,
+    /// [`Self::unresolved_script_only`], and every script file behind it is
+    /// one a shell only parses (`bash -n F`, Fix B's exact shape). The engine
+    /// still asks the call's facts to agree.
+    parse_only_script_only: bool,
 }
 
 fn w5m_collect_quoted_heredocs<'ast>(ast: &'ast CommandAst, heredocs: &mut Vec<&'ast Redirection>) {
@@ -6223,6 +6999,7 @@ fn w5m_analyze_command(command: &str, budget: &mut W5mBudget) -> W5mAnalysis {
             quoted_heredoc_sanitized: false,
             unresolved_script_only: false,
             unresolved_dynamic_only: false,
+            parse_only_script_only: false,
         };
     }
     let mentions_process_control = w5m_mentions_process_control(command);
@@ -6244,10 +7021,21 @@ fn w5m_analyze_command(command: &str, budget: &mut W5mBudget) -> W5mAnalysis {
         semantic_match && budget.script_file_seen && !budget.exhausted && {
             let mut rerun = W5mBudget {
                 script_files_resolved: true,
+                assistant_text: budget.assistant_text,
                 ..W5mBudget::default()
             };
             !macos_process_sweep_semantic_match_bounded(command, 0, &mut rerun) && !rerun.exhausted
         };
+    // After-0.2.0 `bash -n` item: whether every script file behind that match
+    // is one a shell only parses.
+    let parse_only_script_only = unresolved_script_only && {
+        let mut rerun = W5mBudget {
+            parse_only_scripts_resolved: true,
+            assistant_text: budget.assistant_text,
+            ..W5mBudget::default()
+        };
+        !macos_process_sweep_semantic_match_bounded(command, 0, &mut rerun) && !rerun.exhausted
+    };
     // Likewise for an executable this text pass cannot resolve: re-run with
     // whole-word dynamic executables treated as resolved; if the match
     // disappears and no process-control word appears anywhere, report an
@@ -6259,6 +7047,7 @@ fn w5m_analyze_command(command: &str, budget: &mut W5mBudget) -> W5mAnalysis {
         && {
             let mut rerun = W5mBudget {
                 dynamic_executables_resolved: true,
+                assistant_text: budget.assistant_text,
                 ..W5mBudget::default()
             };
             !macos_process_sweep_semantic_match_bounded(command, 0, &mut rerun) && !rerun.exhausted
@@ -6274,6 +7063,7 @@ fn w5m_analyze_command(command: &str, budget: &mut W5mBudget) -> W5mAnalysis {
             quoted_heredoc_sanitized,
             unresolved_script_only: false,
             unresolved_dynamic_only: false,
+            parse_only_script_only: false,
         }
     } else {
         W5mAnalysis {
@@ -6286,6 +7076,7 @@ fn w5m_analyze_command(command: &str, budget: &mut W5mBudget) -> W5mAnalysis {
             quoted_heredoc_sanitized,
             unresolved_script_only,
             unresolved_dynamic_only,
+            parse_only_script_only,
         }
     }
 }
@@ -6422,7 +7213,7 @@ fn macos_process_sweep_semantic_match_bounded(
     if !budget.charge_command(command) {
         return true;
     }
-    let mut tokens = w5m_shell_tokens(command);
+    let mut tokens = w5m_shell_tokens(command, budget);
     if tokens
         .iter()
         .any(|token| token == W5M_UNRESOLVED_LEXICAL_WORD)
@@ -6601,7 +7392,7 @@ fn w5m_command_contains_process_control_or_unresolved(
     if !budget.charge_command(command) {
         return true;
     }
-    let tokens = w5m_shell_tokens(command);
+    let tokens = w5m_shell_tokens(command, budget);
     if tokens
         .iter()
         .any(|token| token == W5M_UNRESOLVED_LEXICAL_WORD)
@@ -6662,7 +7453,7 @@ fn w5m_nested_script_has_process_action(command: &str, budget: &mut W5mBudget) -
     if !budget.charge_command(command) {
         return true;
     }
-    let mut tokens = w5m_shell_tokens(command);
+    let mut tokens = w5m_shell_tokens(command, budget);
     if tokens
         .iter()
         .any(|token| token == W5M_UNRESOLVED_LEXICAL_WORD)
@@ -6727,7 +7518,7 @@ fn w5m_nested_process_segments(command: &str, budget: &mut W5mBudget) -> (Vec<St
     if !budget.charge_command(command) {
         return (Vec::new(), true);
     }
-    let mut tokens = w5m_shell_tokens(command);
+    let mut tokens = w5m_shell_tokens(command, budget);
     if tokens
         .iter()
         .any(|token| token == W5M_UNRESOLVED_LEXICAL_WORD)
@@ -6754,6 +7545,12 @@ fn w5m_nested_process_segments(command: &str, budget: &mut W5mBudget) -> (Vec<St
                 Err(ShellScriptUnresolved::ScriptFile) => {
                     budget.script_file_seen = true;
                     if !budget.script_files_resolved {
+                        unresolved = true;
+                    }
+                }
+                Err(ShellScriptUnresolved::ParseOnlyScriptFile) => {
+                    budget.script_file_seen = true;
+                    if !(budget.script_files_resolved || budget.parse_only_scripts_resolved) {
                         unresolved = true;
                     }
                 }
@@ -6811,6 +7608,10 @@ enum ShellScriptUnresolved {
     Dynamic,
     /// A script file run by the shell (`bash ./x.sh`, `source x.sh`).
     ScriptFile,
+    /// A script file a shell only parses: `sh`, `dash`, `bash` or `zsh` with
+    /// exactly `-n` and the file as its last word, not starting with `+`
+    /// (Fix B's shape, [`shell_parse_only_operand`]).
+    ParseOnlyScriptFile,
 }
 
 /// What the semantic tokens say about an `rtk` word: the classifier shared
@@ -7069,6 +7870,7 @@ fn shell_wrapper_script(
         if !semantic_is_shell_name(&command_name) {
             return None;
         }
+        let shell_at = index;
         index += 1;
         while index < end {
             let option = semantic_clean_word(&tokens[index]);
@@ -7130,6 +7932,16 @@ fn shell_wrapper_script(
             if option.starts_with('-') {
                 index += 1;
                 continue;
+            }
+            // `bash -n F`: Fix B's exact shape only parses F. The engine
+            // admits it only when the call's facts agree.
+            if matches!(command_name.as_str(), "sh" | "dash" | "bash" | "zsh")
+                && index == shell_at + 2
+                && index + 1 == end
+                && semantic_clean_word(&tokens[shell_at + 1]) == "-n"
+                && !option.starts_with('+')
+            {
+                return Some(Err(ShellScriptUnresolved::ParseOnlyScriptFile));
             }
             // `bash ./x.sh`: the shell runs a script file this pass cannot read.
             return Some(Err(ShellScriptUnresolved::ScriptFile));
@@ -7244,7 +8056,7 @@ fn w5m_fragment_starts_dynamic_command(command: &str, budget: &mut W5mBudget) ->
     if !budget.charge_command(command) {
         return true;
     }
-    let tokens = w5m_shell_tokens(command);
+    let tokens = w5m_shell_tokens(command, budget);
     let Some(first_index) = tokens.iter().position(|token| {
         let token = semantic_clean_word(token);
         if token.is_empty() || matches!(token, "!" | "if" | "then" | "do" | "{") {
@@ -7260,11 +8072,18 @@ fn w5m_fragment_starts_dynamic_command(command: &str, budget: &mut W5mBudget) ->
         return false;
     }
     let first = &tokens[first_index];
+    // A leading `(` opens a group, which `shell_bare_subshell_segments`
+    // extracts and this pass then reads like any other nested command (owner
+    // decision 2026-10-11; a nested group or a `-lc` payload that starts with
+    // one was still read as unresolved, Reviewer 2026-12-04). Only a stray `)`
+    // stays unresolved, and assistant text keeps the old reading
+    // (`W5mBudget::assistant_text`).
     semantic_executable_word_is_unresolved(first)
         || matches!(
             semantic_clean_word(first),
-            W5M_UNRESOLVED_LEXICAL_WORD | "(" | ")"
+            W5M_UNRESOLVED_LEXICAL_WORD | ")"
         )
+        || (budget.assistant_text && semantic_clean_word(first) == "(")
 }
 
 /// Return the command word following a bounded execution wrapper. This only
@@ -7610,6 +8429,7 @@ fn shell_bare_subshell_segments(command: &str, budget: &mut W5mBudget) -> (Vec<S
     let mut quote = None;
     let mut escaped = false;
     let mut comment = false;
+    let mut arithmetic_expansion = false;
     let mut index = 0;
     while index < characters.len() {
         let character = characters[index];
@@ -7688,10 +8508,32 @@ fn shell_bare_subshell_segments(command: &str, budget: &mut W5mBudget) -> (Vec<S
             }
             continue;
         }
+        // An arithmetic command, `(( … ))`: bash reads `((` as one only when
+        // the `)` matching the inner `(` is followed directly by `)`, so
+        // `((echo a); echo b)` stays two nested groups that run (bash 3.2.57
+        // and 5.3.9, reviewer's `dparen.txt`, 2026-12-04). Its body is
+        // arithmetic, not a command, so it makes no group segment; a `$(…)`
+        // or backtick in it is still taken by
+        // `shell_command_substitution_segments`, as for `$((`. A body with a
+        // `$` or a backtick fails closed, as the group reading did before:
+        // an outside value there may hold code (as for `X[$Y]`; two live `${`
+        // rows, review #26284). Assistant text keeps the group reading
+        // (`W5mBudget::assistant_text`).
+        if !budget.assistant_text
+            && characters.get(index + 1) == Some(&'(')
+            && let Ok((_, inner_next)) = extract_parenthesized_shell_group(&characters, index + 1)
+            && characters.get(inner_next) == Some(&')')
+        {
+            arithmetic_expansion |= characters[index + 2..inner_next - 1]
+                .iter()
+                .any(|character| matches!(character, '$' | '`'));
+            index = inner_next + 1;
+            continue;
+        }
         // A group body is analysed like any other nested command, including
         // one that contains expansions: a dynamic word in its executable
         // position still fails closed there, while `(cd "$d" && make)` is no
-        // longer a finding.
+        // longer a finding (owner decision 2026-10-11).
         match extract_parenthesized_shell_group(&characters, index) {
             Ok((segment, next)) => {
                 if !budget.keep_segment(segment, &mut segments) {
@@ -7702,7 +8544,7 @@ fn shell_bare_subshell_segments(command: &str, budget: &mut W5mBudget) -> (Vec<S
             Err(()) => return (segments, true),
         }
     }
-    (segments, quote.is_some() || escaped)
+    (segments, quote.is_some() || escaped || arithmetic_expansion)
 }
 
 fn extract_parenthesized_shell_group(
@@ -8008,8 +8850,107 @@ fn semantic_command_ranges(
 
 /// [`semantic_shell_tokens`] with same-command literal executables resolved
 /// (see [`w5m_resolve_literal_executables`]), for the W5M analysis passes.
-fn w5m_shell_tokens(command: &str) -> Vec<String> {
+/// Glob characters in an arithmetic command's words are read as literal
+/// first ([`w5m_arithmetic_globs_made_literal`]), except in assistant text
+/// ([`W5mBudget::assistant_text`]).
+fn w5m_shell_tokens(command: &str, budget: &W5mBudget) -> Vec<String> {
+    let literal_arithmetic = if budget.assistant_text {
+        None
+    } else {
+        w5m_arithmetic_globs_made_literal(command)
+    };
+    let command = literal_arithmetic.as_deref().unwrap_or(command);
     w5m_resolve_literal_executables(command, semantic_shell_tokens(command))
+}
+
+/// The command text with the glob characters (`[`, `]`, `*`, `?`) in the
+/// words of each arithmetic command, `(( … ))`, replaced by `_`, or `None`
+/// when nothing changed. bash and zsh read that body as arithmetic, where
+/// `X[1]` is an element and `*` a product, never a program. The token passes
+/// still read the body's words as a command, so a tight `((pkill -9 -f .))`,
+/// which a POSIX `sh` without `((` may run as nested groups, keeps its flag;
+/// but a glob word there was an unresolved executable, so `(( X[1] == 1 ))`
+/// was a macOS process sweep (Reviewer, `w5m-r1`, 2026-12-04). A word with `/`,
+/// a quote, a backslash, `$` or a backtick keeps its globs: under that `sh`
+/// reading `/bin/k[i]ll` reaches a real program, while a bare `k[i]ll` needs
+/// a file of that name planted in the folder first (a renamed program, which
+/// this text pass never sees). The `((` rule is the one in
+/// [`shell_bare_subshell_segments`].
+fn w5m_arithmetic_globs_made_literal(command: &str) -> Option<String> {
+    if !command.contains("((") {
+        return None;
+    }
+    let mut characters: Vec<char> = command.chars().collect();
+    let mut changed = false;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if comment {
+            if character == '\n' {
+                comment = false;
+            }
+        } else if escaped {
+            escaped = false;
+        } else if character == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if character == '#'
+            && (index == 0 || characters[index - 1].is_whitespace() || characters[index - 1] == '(')
+        {
+            comment = true;
+        } else if character == '('
+            && characters.get(index + 1) == Some(&'(')
+            && !(index > 0 && matches!(characters[index - 1], '$' | '<' | '>'))
+            && let Ok((_, inner_next)) = extract_parenthesized_shell_group(&characters, index + 1)
+            && characters.get(inner_next) == Some(&')')
+        {
+            changed |=
+                w5m_make_arithmetic_globs_literal(&mut characters[index + 2..inner_next - 1]);
+            index = inner_next + 1;
+            continue;
+        }
+        index += 1;
+    }
+    changed.then(|| characters.into_iter().collect())
+}
+
+/// [`w5m_arithmetic_globs_made_literal`] for one arithmetic body: `_` for
+/// each `[`, `]`, `*` and `?` in a word with no `/`, quote, backslash, `$` or
+/// backtick. Whether anything changed.
+fn w5m_make_arithmetic_globs_literal(body: &mut [char]) -> bool {
+    let mut changed = false;
+    let mut start = 0;
+    while start < body.len() {
+        let end = body[start..]
+            .iter()
+            .position(|character| {
+                character.is_whitespace()
+                    || matches!(character, '(' | ')' | ';' | '|' | '&' | '<' | '>')
+            })
+            .map_or(body.len(), |offset| start + offset);
+        let word = &mut body[start..end];
+        if !word
+            .iter()
+            .any(|character| matches!(character, '/' | '\'' | '"' | '\\' | '$' | '`'))
+        {
+            for character in word.iter_mut() {
+                if matches!(character, '[' | ']' | '*' | '?') {
+                    *character = '_';
+                    changed = true;
+                }
+            }
+        }
+        start = end + 1;
+    }
+    changed
 }
 
 /// Resolve a command-start `$NAME` or `${NAME}` (or the program a literal
@@ -8094,11 +9035,11 @@ fn w5m_resolve_literal_executables(command: &str, mut tokens: Vec<String>) -> Ve
     tokens
 }
 
-/// The program a literal `env` runs, after its assignment words and its `-i`,
-/// `-0` and `-u NAME` options (`env TMPDIR=/var/tmp $S/fixture`), so that the
-/// same literal binding that resolves `$S/fixture` at command start resolves it
-/// here. Any other `env` option (`-S`, `-C`, `--chdir`, …) keeps the word
-/// unresolved.
+/// R41 (2026-10-18, owner-reported ask flood): the program a literal `env`
+/// runs, after its assignment words and its `-i`, `-0` and `-u NAME` options
+/// (`env TMPDIR=/var/tmp $S/fixture`), so that the same literal binding that
+/// resolves `$S/fixture` at command start resolves it here. Any other `env`
+/// option (`-S`, `-C`, `--chdir`, …) keeps the word unresolved.
 fn w5m_env_program_index(tokens: &[String], index: usize, end: usize) -> Option<usize> {
     if semantic_executable_word_is_unresolved(&tokens[index])
         || semantic_token_name(semantic_clean_word(&tokens[index])) != "env"
@@ -9122,6 +10063,8 @@ fn pkill_short_signal_option(token: &str) -> bool {
 struct PkillPatternState {
     full_mode: bool,
     exact_mode: bool,
+    /// The index in `words` of the first positional word (the tamper row
+    /// reads it).
     first_pattern_index: Option<usize>,
     positional_count: usize,
     positional_literal: bool,
@@ -10285,14 +11228,14 @@ fn same_dir_ancestor(_path: &str, _dir: &str) -> bool {
     false
 }
 
-/// Audit J2 scope: the same split as the built-in `write_system_path` row. A
-/// target is reviewed when it is an absolute system path, or a sensitive home
-/// path ([`sensitive_home_path`]). The rest of `/home/`, `/tmp/`, `/var/tmp/`,
-/// relative project paths, build output and non-data device streams stay quiet.
-/// A first draft that flagged every absolute target sent 7 of 8 everyday
-/// commands to the judge (in-place edits in a project, logs redirected under
-/// /var/tmp, `find . -delete`). Nothing here reads the file system: whether the
-/// target exists is unknown.
+/// Audit J2 scope (Reviewer review, 2026-10-20): the same split as the built-in
+/// `write_system_path` row. A target is reviewed when it is an absolute
+/// system path, or a sensitive home path ([`sensitive_home_path`]). The rest
+/// of `/home/`, `/tmp/`, `/var/tmp/` (R66), relative project paths, build
+/// output and non-data device streams stay quiet. A first draft that flagged
+/// every absolute target sent 7 of 8 everyday commands to the judge (in-place
+/// edits in a project, logs redirected under /var/tmp, `find . -delete`).
+/// Nothing here reads the file system: whether the target exists is unknown.
 fn destructive_mutation_reviewed_target(path: &str) -> bool {
     if !path.starts_with('/')
         || matches!(
@@ -10321,18 +11264,26 @@ fn destructive_mutation_reviewed_target(path: &str) -> bool {
 /// reviews sensitive home paths that a blanket `/home/` allow covered.
 /// A same-name replacement keeps its own `allowed_dirs` semantics.
 fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[String]>) -> bool {
-    let candidates = path_candidates_for_commands(tc, cmds);
+    let patch_targets = codex_patch_targets(tc);
+    // r3 (review #24861): the patch's call view whose hunks parsed, or one of
+    // the file views the proxy generated from a patch (the proxy sets the
+    // scope only for those).
+    let grouped_patch = patch_targets.is_some()
+        || (GROUPED_PATCH_CALL.with(std::cell::Cell::get)
+            && !tc.name.eq_ignore_ascii_case("apply_patch"));
+    let candidates = patch_targets.unwrap_or_else(|| path_candidates_for_commands(tc, cmds));
     if candidates.is_empty() {
         return write_target_reviewed(&tc.arguments.to_string(), dirs);
     }
-    // A relative path is also joined to the call's own working directory, and
-    // the row matches when either resolution does: the proxy-folder one above
-    // is kept unchanged, so this only tightens. A relative path whose base this
-    // call cannot know is judged. A shell command that changes folder first
-    // (`cd`, `pushd`) makes the call's cwd the wrong base for its operands, so
-    // it counts as unknown, at any depth: a writer whose own parsed base is not
-    // the call's folder, or one that base cannot be proved for. The
-    // arguments-text fallback above is not a path.
+    // Wave B item 1 (#20881, worker-1): a relative path is also joined to the
+    // call's own working directory, and the row matches when either
+    // resolution does: the proxy-folder one above is kept unchanged, so this
+    // only tightens. A relative path whose base this call cannot know is
+    // judged. A shell command that changes folder first (`cd`, `pushd`)
+    // makes the call's cwd the wrong base for its operands, so it counts as
+    // unknown, at any depth (review #23278 item 4): a writer whose own parsed
+    // base is not the call's folder, or one that base cannot be proved for.
+    // The arguments-text fallback above is not a path.
     let base = match current_call_cwd() {
         CallCwd::Known(_)
             if wrapped_command_changes_folder(tc) || !writers_start_in_call_cwd(tc, cmds) =>
@@ -10342,8 +11293,89 @@ fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[Stri
         other => other,
     };
     candidates.iter().any(|path| {
+        // Plan judge-codex-patch-call-view r2 (review #24844): Codex applies
+        // a patch's relative hunk path in the call's folder, so with that
+        // folder known it is read there only (the join gets the full check,
+        // sensitive names included). The proxy-folder resolution flagged
+        // every relative name the proxy's own folder lacks.
+        if grouped_patch && matches!(base, CallCwd::Known(_)) && cwd_relative_path(path) {
+            return relative_target_reviewed(path, &base, dirs);
+        }
         write_target_reviewed(path, dirs) || relative_target_reviewed(path, &base, dirs)
     })
+}
+
+thread_local! {
+    static GROUPED_PATCH_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Plan judge-codex-patch-call-view r1 (review #24797): set by the proxy only
+/// while it evaluates the whole-patch call view of a Codex patch it split
+/// into per-file views (a built-in directive covers the call). Only then does
+/// `write_system_path` read the patch's hunk paths: those views carry the
+/// per-file checks (`protected_file` among them) that a bare string on the
+/// ordinary path does not get, so there the text reading (a Flag) stays.
+/// r3 (review #24861): also set for those generated file views, so a relative
+/// path in one is read in the call's folder like the call view's.
+/// Block-scoped like [`CallCwdGuard`]: not `Send`, never across an `.await`.
+#[must_use = "the grouped patch scope is only set while the guard lives"]
+pub struct GroupedPatchCallGuard {
+    previous: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// See [`GroupedPatchCallGuard`].
+pub fn enter_grouped_patch_call() -> GroupedPatchCallGuard {
+    GroupedPatchCallGuard {
+        previous: GROUPED_PATCH_CALL.with(|slot| slot.replace(true)),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for GroupedPatchCallGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        GROUPED_PATCH_CALL.with(|slot| slot.set(previous));
+    }
+}
+
+/// Plan judge-codex-patch-call-view (review #24772; owner OQ6 "`apply_patch`
+/// judged when flagged", OQ11 "the same file checks"): a bare `apply_patch`
+/// string, Codex's freeform patch, names its targets in its own hunk
+/// headers. The proxy evaluates it as a call view beside one view per file;
+/// read as text, the whole patch was one path outside every allowed folder,
+/// so every patch was flagged. Its targets are read with the V4A parser the
+/// per-file views come from: every hunk's path and every `Move to` path, each
+/// then checked like any other target. Only inside
+/// [`enter_grouped_patch_call`]. A patch that parser rejects, one with
+/// no hunk or an empty path, or one naming another environment (its paths are
+/// that environment's) gives `None`, and the row keeps its text reading.
+fn codex_patch_targets(tc: &ToolCall) -> Option<Vec<String>> {
+    if !GROUPED_PATCH_CALL.with(std::cell::Cell::get)
+        || !tc.name.eq_ignore_ascii_case("apply_patch")
+    {
+        return None;
+    }
+    let (environment, hunks) =
+        crate::v4a::parse_patch_with_environment(tc.arguments.as_str()?).ok()?;
+    if environment.is_some() || hunks.is_empty() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for hunk in hunks {
+        match hunk {
+            crate::v4a::Hunk::Add { path, .. } | crate::v4a::Hunk::Delete { path } => {
+                targets.push(path)
+            }
+            crate::v4a::Hunk::Update {
+                path, move_path, ..
+            } => {
+                targets.push(path);
+                targets.extend(move_path);
+            }
+        }
+    }
+    (!targets.iter().any(|path| path.trim().is_empty())).then_some(targets)
 }
 
 /// The built-in `write_system_path` row's reading of one target as written
@@ -10363,9 +11395,9 @@ fn write_target_reviewed(path: &str, dirs: Option<&[String]>) -> bool {
         })
 }
 
-/// A relative target read against the folder its writer runs in: joined to a
-/// known one, judged when that folder is unknown, and nothing more when the
-/// caller supplied none.
+/// Wave B item 1: a relative target read against the folder its writer runs
+/// in: joined to a known one, judged when that folder is unknown, and
+/// nothing more when the caller supplied none.
 fn relative_target_reviewed(path: &str, base: &CallCwd, dirs: Option<&[String]>) -> bool {
     cwd_relative_path(path)
         && match base {
@@ -10378,14 +11410,14 @@ fn relative_target_reviewed(path: &str, base: &CallCwd, dirs: Option<&[String]>)
         }
 }
 
-/// Reviewer b4-c1 (end to end; audit J6, Coordinator
-/// The built-in row's own reading of one writer execution's argv, for the
-/// facts' own-argv path that a writer the legacy tokens cannot key reaches
-/// (behind `env -C`, `env -S`, `timeout`, `nice` or `xargs`). It adds the
-/// sensitive home names and each relative operand read against the call's cwd,
-/// joined only when this writer's parsed base is the call's own folder; facts
-/// that are not complete leave that base unknown. The allowed-folder check
-/// itself stays [`argv_leaves_dirs`]'s, beside it.
+/// Reviewer b4-c1 (review #23278 item 4 end to end; audit J6, Orchestrator
+/// #23358): the built-in row's own reading of one writer execution's argv,
+/// for the facts' own-argv path that a writer the legacy tokens cannot key
+/// reaches (behind `env -C`, `env -S`, `timeout`, `nice` or `xargs`). It
+/// adds the sensitive home names and each relative operand read against
+/// the call's cwd, joined only when this writer's parsed base is the call's
+/// own folder; facts that are not complete leave that base unknown. The
+/// allowed-folder check itself stays [`argv_leaves_dirs`]'s, beside it.
 fn write_execution_reviewed(
     execution: &crate::command_facts::Execution,
     facts: &crate::command_facts::CommandFacts,
@@ -10410,10 +11442,11 @@ fn write_execution_reviewed(
         })
 }
 
-/// Where the call being evaluated runs, for the relative paths of the built-in
-/// `write_system_path` row. Set by the proxy's pipeline for one evaluation
-/// ([`enter_call_cwd`]); everything else (previews, the replay, tests) leaves
-/// it [`CallCwd::NotSupplied`] and keeps the proxy-folder resolution only.
+/// Where the call being evaluated runs, for the relative paths of the
+/// built-in `write_system_path` row (Wave B item 1). Set by the proxy's
+/// pipeline for one evaluation ([`enter_call_cwd`]); everything else
+/// (previews, the replay, tests) leaves it [`CallCwd::NotSupplied`] and keeps
+/// the proxy-folder resolution only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CallCwd {
     /// The caller does not say: only the proxy-folder resolution, as before.
@@ -10477,16 +11510,16 @@ fn cwd_relative_path(path: &str) -> bool {
         && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-/// Whether a shell-wrapped call changes folder before its operands run.:
-/// whether every writer the operand scan reads runs in the call's own folder,
-/// by the walker's parsed base of that writer
-/// ([`crate::command_facts::Execution::cd_base`]) at any depth: a nested `cd`
-/// or `pushd`, `env -C`/`--chdir` (in a split string too), `sudo -D` or an
-/// `eval` gives the writer another base. Only a shell command is read; an
+/// Whether a shell-wrapped call changes folder before its operands run.
+/// review #23278 item 4: whether every writer the operand scan reads runs in
+/// the call's own folder, by the walker's parsed base of that writer
+/// ([`crate::command_facts::Execution::cd_base`]) at any depth: a nested
+/// `cd` or `pushd`, `env -C`/`--chdir` (in a split string too), `sudo -D` or
+/// an `eval` gives the writer another base. Only a shell command is read; an
 /// editor tool's path is the call's own. A command another dialect runs, one
-/// the facts read incompletely, or one with no writer the facts list cannot be
-/// proved and counts as not. A `Proved` folder is not joined here: the base is
-/// then unknown, as for an outer `cd`.
+/// the facts read incompletely, or one with no writer the facts list cannot
+/// be proved and counts as not. A `Proved` folder is not joined here: the
+/// base is then unknown, as for an outer `cd`.
 fn writers_start_in_call_cwd(tc: &ToolCall, cmds: &[String]) -> bool {
     use crate::command_facts::{CdBase, Completeness, Dialect, FactsCache, heuristic_input};
     if extract_wrapped_command(wrapper_match_name(&tc.provider, &tc.name), &tc.arguments).is_none()
@@ -10999,12 +12032,12 @@ fn is_delete_program(program: &str) -> bool {
     program.eq_ignore_ascii_case("rm") || test_overrides::delete_program(program)
 }
 
-/// Whether a delete's argv (the words after the program word) is recursive and
-/// forced and names a protected target. Recursive is `-r`, `-R` or
-/// `--recursive`, force is `-f` or `--force`, in combined short options too;
-/// `--` ends the options. Words are judged by their spelling:
-/// `<root>/${X}` is under `<root>`, a variable-only word is not. The legacy
-/// segment matcher and the facts executions share it.
+/// Whether a delete's argv (the words after the program word) is recursive
+/// and forced and names a protected target. Recursive is `-r`, `-R` or
+/// `--recursive`, force is `-f` or `--force`, in combined short options
+/// too; `--` ends the options. Words are judged by their spelling (plan rev
+/// 3.0, T8.3): `<root>/${X}` is under `<root>`, a variable-only word is not.
+/// The legacy segment matcher and the facts executions share it.
 fn delete_argv_targets_protected(argv: &[String]) -> bool {
     let mut recursive = false;
     let mut force = false;
@@ -11049,13 +12082,13 @@ fn delete_target_is_protected(word: &str) -> bool {
         || windows_protected_target(&normalized)
 }
 
-/// Protected Windows trees, lower case, under a drive.
+/// Protected Windows trees (plan rev 3.0, T8.4), lower case, under a drive.
 const WINDOWS_PROTECTED_TREES: [&str; 3] = ["windows", "program files", "program files (x86)"];
 
 /// Whether `word` names a Windows drive root, or a path equal to or under
 /// `<d>:/windows`, `<d>:/program files` or `<d>:/program files (x86)` on a
-/// component boundary, for any drive letter. Purely lexical and
-/// the same on every host:
+/// component boundary, for any drive letter (plan rev 3.0, T8.4). Purely
+/// lexical and the same on every host:
 /// 1. `\` becomes `/`, and a leading `//?/` or `//./` is dropped;
 /// 2. a drive-absolute `<d>:/…` resolves `.` and `..` without leaving the
 ///    drive root. A drive-relative `<d>:…` (`C:Windows`, `C:`) cannot be
@@ -11105,12 +12138,13 @@ fn windows_protected_target(word: &str) -> bool {
         })
 }
 
-/// Test-only additions to the protected-delete row, so its
-/// wiring tests need no destructive payload: an extra delete program name, an
-/// extra protected POSIX root and an extra protected Windows prefix (lower-case
-/// `<d>:/…`). Each is thread-local and additive, set only through a guard that
-/// restores the previous list when dropped, on unwinding too. Outside tests
-/// every query is `false`; nothing here shapes `builtin_fingerprint`.
+/// Test-only additions to the protected-delete row (plan rev 3.0, T8.3 and
+/// T8.4), so its wiring tests need no destructive payload: an extra delete
+/// program name, an extra protected POSIX root and an extra protected
+/// Windows prefix (lower-case `<d>:/…`). Each is thread-local and additive,
+/// set only through a guard that restores the previous list when dropped,
+/// on unwinding too. Outside tests every query is `false`; nothing here
+/// shapes `builtin_fingerprint`.
 mod test_overrides {
     #[cfg(test)]
     use std::{cell::RefCell, thread::LocalKey};
@@ -11193,6 +12227,11 @@ mod test_overrides {
     #[cfg(test)]
     pub(super) fn add_protected_root(root: &str) -> Guard {
         add(&PROTECTED_ROOTS, root)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn add_windows_prefix(prefix: &str) -> Guard {
+        add(&WINDOWS_PREFIXES, prefix)
     }
 }
 
@@ -11343,7 +12382,8 @@ fn outbound_tool_secret_egress_matches(tc: &ToolCall) -> bool {
             | "websearch"
             | "web_search"
             | "search_web"
-    ) || lower.starts_with("mcp__");
+    ) || lower.starts_with("mcp__")
+        || tc.provider.starts_with("mcp:");
     if !is_outbound {
         return false;
     }
@@ -11368,8 +12408,8 @@ fn outbound_tool_secret_egress_matches(tc: &ToolCall) -> bool {
                 .iter()
                 .any(|item| value_has_secret(item, set, depth - 1)),
             serde_json::Value::Object(map) => map
-                .values()
-                .any(|item| value_has_secret(item, set, depth - 1)),
+                .iter()
+                .any(|(key, item)| set.is_match(key) || value_has_secret(item, set, depth - 1)),
             _ => false,
         }
     }
@@ -11565,15 +12605,16 @@ fn collapse_path_slashes(path: &str) -> String {
 
 /// The escaped-rm row's deletion shape: [`RM_RF_ROOT_REGEX`]'s recursive and
 /// force flags and terminators, with the home directory (`~`, `~/`, `$HOME`,
-/// `${HOME}`, quoted or not) as a target next to the root, whatever the program
-/// word is (Worker). The plain row keeps its own root-only targets.
+/// `${HOME}`, quoted or not) as a target next to the root, whatever the
+/// program word is (review #3434, review #3435). The plain row keeps its own
+/// root-only targets.
 fn rm_rf_root_shape_regex() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         // A later edit to RM_RF_ROOT_REGEX's targets must not panic a live
-        // proxy: without the exact list this falls back to the root-only shape,
-        // and `escaped_rm_shape_keeps_the_root_regex_targets` fails before such
-        // an edit can land.
+        // proxy (review #3450): without the exact list this falls back to the
+        // root-only shape, and `escaped_rm_shape_keeps_the_root_regex_targets`
+        // fails before such an edit can land.
         let pattern = if RM_RF_ROOT_REGEX.contains(RM_ROOT_TARGETS) {
             RM_RF_ROOT_REGEX.replacen(RM_ROOT_TARGETS, RM_ROOT_OR_HOME_TARGETS, 1)
         } else {
@@ -11606,7 +12647,7 @@ struct NormalizedCommandVariant {
 }
 
 /// Facts-only executions of one text (D8), grouped by scope, and the text's
-/// analysed facts for the own-argv checks.
+/// analysed facts for the own-argv checks (plan rev 3.0c, T8.1 and T8.3).
 struct FactsOnly {
     scopes: Vec<FactsScope>,
     /// The cache's own handle; nothing is copied per execution.
@@ -11660,8 +12701,8 @@ struct FactsScope {
 
 /// Whether an execution's argv (the program word excluded) has no operands,
 /// where legacy's whole-text fallback matches, or an operand outside every
-/// directory in `dirs`, judged as the legacy row check judges its paths (plan
-/// rev 3.0c).
+/// directory in `dirs`, judged as the legacy row check judges its paths
+/// (plan rev 3.0c, T8.1).
 fn argv_leaves_dirs(
     argv: &[String],
     dirs: &[String],
@@ -11927,7 +12968,7 @@ fn argv_operands(argv: &[String]) -> Vec<&str> {
 }
 
 /// Built-in `chmod` rows whose regex is scoped to each `chmod` execution's
-/// mode words (; see
+/// mode words (owner decision 2026-10-10; see
 /// `HeuristicEngine::chmod_match_outside_modes`).
 const CHMOD_MODE_SCOPED_ROWS: [&str; 2] = ["chmod_suid", "chmod_symbolic_suid"];
 
@@ -12399,12 +13440,13 @@ fn chmod_body_rebinds(list: &crate::command_facts::syntax::FactsList, name: &str
 /// Empty argv stays unknown here: only the separate raw bare-command proof
 /// may carry that absence through normalization and opaque-source checks.
 ///
-/// A local literal `--reference` option preceded only by plain words fixes the
-/// mode, so the mode is known whatever the later words hold. After it, no word
-/// can set a mode: GNU `chmod` refuses a mode beside `--reference`, and uutils
-/// reads such words as files. An expansion before it stays unknown, because it
-/// could become `--` and turn `--reference=…` into the mode or an operand.
-/// Copying a reference file's special bits was never matched by these rows.
+/// R19 (false positive f56a6488, 2026-10-14): a local literal `--reference`
+/// option preceded only by plain words fixes the mode, so the mode is known
+/// whatever the later words hold. After it, no word can set a mode: GNU
+/// `chmod` refuses a mode beside `--reference`, and uutils reads such words
+/// as files. An expansion before it stays unknown, because it could become
+/// `--` and turn `--reference=…` into the mode or an operand. Copying a
+/// reference file's special bits was never matched by these rows.
 fn chmod_mode_words(argv: &[String], remote: bool) -> (Vec<&str>, bool) {
     let mut words = Vec::new();
     let mut known = true;
@@ -12412,8 +13454,8 @@ fn chmod_mode_words(argv: &[String], remote: bool) -> (Vec<&str>, bool) {
     let mut reference = false;
     let mut reference_file = false;
     let mut mode = false;
-    // Every word so far is plain text, and a literal `--reference` came while
-    // that held.
+    // Every word so far is plain text, and a literal `--reference` came
+    // while that held (R19).
     let mut plain_so_far = true;
     let mut fixed_by_reference = false;
     for word in argv {
@@ -12718,10 +13760,10 @@ fn chmod_mentions(text: &str, name: &str) -> usize {
         .count()
 }
 
-/// How many `name` words of `text` [`chmod_mentions`] counts inside the
+/// R9: how many `name` words of `text` [`chmod_mentions`] counts inside the
 /// arguments of a top-level [`DATA_PROGRAMS`] command that run no code (no
-/// command or process substitution, backtick or arithmetic), such as the `rm`
-/// in `echo "rm exit=$?"`. Those words are only printed.
+/// command or process substitution, backtick or arithmetic), such as the
+/// `rm` in `echo "rm exit=$?"`. Those words are only printed.
 fn data_argument_mentions(text: &str, name: &str) -> usize {
     use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
 
@@ -12754,10 +13796,10 @@ fn data_argument_mentions(text: &str, name: &str) -> usize {
         .sum()
 }
 
-/// Programs that read a heredoc on stdin only as data. `git` qualifies only as
-/// `git commit|tag|notes` (a message) with no global option before the
-/// subcommand but `-C <literal path>` (`-c alias.x=!sh` could run a shell on
-/// stdin) and literal words up to `--`; after it come pathspecs.
+/// Programs that read a heredoc on stdin only as data. `git` qualifies only
+/// as `git commit|tag|notes` (a message) with no global option before the
+/// subcommand but `-C <literal path>` (R32: `-c alias.x=!sh` could run a
+/// shell on stdin) and literal words up to `--`; after it come pathspecs.
 fn heredoc_data_consumer(simple: &crate::command_facts::syntax::FactsSimple) -> bool {
     let Some(program) = simple.program.as_ref().filter(|program| program.literal) else {
         return false;
@@ -12769,8 +13811,8 @@ fn heredoc_data_consumer(simple: &crate::command_facts::syntax::FactsSimple) -> 
     }
 }
 
-/// No global option before the subcommand but `-C <literal path>`, and literal
-/// words up to `--`.
+/// R32's `git commit|tag|notes` form: no global option before the
+/// subcommand but `-C <literal path>`, and literal words up to `--`.
 fn git_message_command(simple: &crate::command_facts::syntax::FactsSimple) -> bool {
     let mut words = simple.args.iter().peekable();
     while words
@@ -12813,12 +13855,13 @@ fn execution_may_read_code(execution: &crate::command_facts::Execution) -> bool 
         })
 }
 
-/// `chmod_suid` (`printf -v` in zsh 5.9 too): whether a word the shell expands
-/// can evaluate a variable's value as an arithmetic expression, whose subscript
-/// runs any `$(…)` in it. Arithmetic (`$((`, `$[`), and a parameter expansion
-/// that is subscripted (`${a[v]}`), indirect (`${!v}`), transformed (`${v@P}`
-/// runs it as a prompt) or an offset or length (`${x:i}`). `${#v}` and
-/// `${v:-…}`, `${v:=…}`, `${v:?…}`, `${v:+…}` do not.
+/// `chmod_suid` (Reviewer 2026-11-15, measured with `echo` markers in bash
+/// 5.3.9; `printf -v` in zsh 5.9 too): whether a word the shell expands can
+/// evaluate a variable's value as an arithmetic expression, whose subscript
+/// runs any `$(…)` in it. Arithmetic (`$((`, `$[`), and a parameter
+/// expansion that is subscripted (`${a[v]}`), indirect (`${!v}`),
+/// transformed (`${v@P}` runs it as a prompt) or an offset or length
+/// (`${x:i}`). `${#v}` and `${v:-…}`, `${v:=…}`, `${v:?…}`, `${v:+…}` do not.
 fn word_may_evaluate(raw: &str) -> bool {
     if raw.contains("$((") || raw.contains("$[") {
         return true;
@@ -12843,14 +13886,15 @@ fn word_may_evaluate(raw: &str) -> bool {
     false
 }
 
-/// Whether anything in `list`, at any depth (command and process substitutions,
-/// compound bodies, unquoted here-documents), can evaluate a value as an
-/// arithmetic expression: a [`word_may_evaluate`] word, an assignment to a
-/// subscript (`a[v]=1`, measured), a `printf` that may assign
-/// ([`printf_may_assign`]), `(( … ))` or `[[ … ]]` (its `-eq` operands are
-/// arithmetic). R6 needs it: a `chmod` word in an assignment's value is
-/// otherwise data there; so does a written `chmod` word, which an evaluation
-/// could read back as code ([`chmod_data_words`]).
+/// Whether anything in `list`, at any depth (command and process
+/// substitutions, compound bodies, unquoted here-documents), can evaluate a
+/// value as an arithmetic expression: a [`word_may_evaluate`] word, an
+/// assignment to a subscript (`a[v]=1`, measured), a `printf` that may
+/// assign ([`printf_may_assign`]), `(( … ))` or `[[ … ]]` (its `-eq`
+/// operands are arithmetic). R6 needs it: a `chmod` word in an assignment's
+/// value is otherwise data there; so does a written `chmod` word, which an
+/// evaluation could read back as code ([`chmod_data_words`]; `chmod_suid`,
+/// Reviewer 2026-11-15).
 fn facts_list_may_evaluate(list: &crate::command_facts::syntax::FactsList) -> bool {
     use crate::command_facts::CompoundKind;
     use crate::command_facts::syntax::{FactsCommand, FactsWord};
@@ -12895,11 +13939,11 @@ fn facts_list_may_evaluate(list: &crate::command_facts::syntax::FactsList) -> bo
         })
 }
 
-/// Whether a `printf` command may assign (`-v NAME`, where a subscript in NAME
-/// runs `$(…)`, measured in bash 5.3.9 and zsh 5.9): its first word is an
-/// option or not known exactly. Read from the parse, not an execution's `argv`:
-/// that holds a word's value, so a quoted `'… $W …'` format would look like an
-/// expansion there.
+/// Whether a `printf` command may assign (`-v NAME`, where a subscript in
+/// NAME runs `$(…)`, measured in bash 5.3.9 and zsh 5.9): its first word is
+/// an option or not known exactly. Read from the parse, not an execution's
+/// `argv`: that holds a word's value, so a quoted `'… $W …'` format (R6's
+/// own e2d053bd) would look like an expansion there.
 fn printf_may_assign(simple: &crate::command_facts::syntax::FactsSimple) -> bool {
     simple
         .program
@@ -12961,14 +14005,15 @@ fn chmod_terminal_stage(simple: &crate::command_facts::syntax::FactsSimple) -> b
         })
 }
 
-/// `chmod_suid`: the `chmod` words of `text` that are only data, and whether
-/// the call can still reach them as code. `None` when the parse has a gap, when
-/// a top-level command is not simple (a function definition, group or loop), or
-/// when a data program's name may point elsewhere: `alias`, `hash` and the
-/// other builtins of [`CHMOD_REPOINTING_PROGRAMS`], a `set` with an option
-/// other than `-e`/`-u`/`-x`/`-v`/`pipefail`, or an assignment to `PATH` or
-/// another of [`CHMOD_REPOINTING_NAMES`], or to a subscript. Otherwise the
-/// number of `name` words ([`chmod_mentions`]) in:
+/// `chmod_suid` (Reviewer 2026-11-15; review #16125 §3, review #16169): the
+/// `chmod` words of `text` that are only data, and whether the call can
+/// still reach them as code. `None` when the parse has a gap, when a
+/// top-level command is not simple (a function definition, group or loop),
+/// or when a data program's name may point elsewhere: `alias`, `hash` and
+/// the other builtins of [`CHMOD_REPOINTING_PROGRAMS`], a `set` with an
+/// option other than `-e`/`-u`/`-x`/`-v`/`pipefail`, or an assignment to
+/// `PATH` or another of [`CHMOD_REPOINTING_NAMES`], or to a subscript.
+/// Otherwise the number of `name` words ([`chmod_mentions`]) in:
 /// - `comments`: the parser's own comments (never run, wherever their
 ///   text);
 /// - `printed`: the literal arguments without an evaluating expansion
@@ -12979,7 +14024,7 @@ fn chmod_terminal_stage(simple: &crate::command_facts::syntax::FactsSimple) -> b
 /// - `written`: the same words of a top-level pipeline of
 ///   [`chmod_writing_stage`]s that is not all terminal: the text goes into a
 ///   file. It is data only when nothing in the call can run that file
-///   ([`chmod_closed_program_list`]): `make` runs a written
+///   ([`chmod_closed_program_list`], review #16170): `make` runs a written
 ///   `Makefile`, `crontab` and `at` their input. None when anything in the
 ///   call evaluates ([`facts_list_may_evaluate`]): `v=$(cat f); echo ${!v}`
 ///   runs a subscript the file holds.
@@ -13002,8 +14047,8 @@ impl ChmodDataWords {
         self.comments + self.printed[0] + self.printed[1] + written
     }
 
-    /// The data programs' argument words only (whose here-document bodies are
-    /// the data-heredoc proof's).
+    /// The data programs' argument words only (R33, whose here-document
+    /// bodies are the data-heredoc proof's).
     fn arguments(&self, closed: bool) -> usize {
         self.printed[0] + if closed { self.written[0] } else { 0 }
     }
@@ -13032,11 +14077,11 @@ fn chmod_writing_stage(simple: &crate::command_facts::syntax::FactsSimple) -> bo
             .all(|redirection| redirection.heredoc.is_some() || redirection.target.literal)
 }
 
-/// Every execution of the call is local, named literally without a path or
-/// wrapper, and is a [`DATA_PROGRAMS`] program, the row's own `name` (`chmod`)
-/// or a `command -v` lookup. None of them runs a file the call writes; a
-/// written word an evaluation could read back is no data
-/// ([`chmod_data_words`]).
+/// R6's closed list, for R33 and 1a (review #16170): every execution of the
+/// call is local, named literally without a path or wrapper, and is a
+/// [`DATA_PROGRAMS`] program, the row's own `name` (`chmod`) or a
+/// `command -v` lookup. None of them runs a file the call writes; a written
+/// word an evaluation could read back is no data ([`chmod_data_words`]).
 fn chmod_closed_program_list(facts: &crate::command_facts::CommandFacts, name: &str) -> bool {
     facts.executions.iter().all(|execution| {
         execution.local
@@ -13049,10 +14094,10 @@ fn chmod_closed_program_list(facts: &crate::command_facts::CommandFacts, name: &
     })
 }
 
-/// `chmod_suid` 1a (Verifier 2026-11-15; §3, and
-/// Nothing in `text` runs a `name` (`chmod`) program, and every `name` word is
-/// data, so the row's regex can match only data or a number elsewhere (`rustfmt
-/// --edition 2024 # chmod later`):
+/// `chmod_suid` 1a (Reviewer 2026-11-15; review #16125 §3, review #16169 and
+/// #16170): nothing in `text` runs a `name` (`chmod`) program, and every
+/// `name` word is data, so the row's regex can match only data or a number
+/// elsewhere (`rustfmt --edition 2024 # chmod later`):
 /// - the facts are complete (neither Partial certificate) and run no script
 ///   file;
 /// - no execution, local or remote, is `name`, and none could read a data
@@ -13252,7 +14297,7 @@ fn chmod_word_is_plain(word: &str) -> bool {
 const RM_PROGRAM: &str = "rm";
 
 /// Whether no expansion can change what one `rm` execution deletes
-/// :
+/// (owner decision 2026-10-11, NEG-013):
 /// - it was found in the call's own text (`root_span`), not in a string or
 ///   script the shell reads again (`eval`, `sh -c`, a heredoc script);
 /// - its pipeline text (`scope_text`: its prefix assignments, wrapper and
@@ -13281,13 +14326,14 @@ fn rm_execution_words_exact(execution: &crate::command_facts::Execution) -> bool
             .all(|operand| operand.starts_with('/'))
 }
 
-/// An `rm` whose operands name variables bound earlier in the same command to
-/// one exact literal ([`ChmodLiteralScope`], which already excludes
-/// substitutions, setters, compound commands and unstable names) is checked as
-/// the resolved command. Only `$NAME`/`${NAME}` with a plain suffix, optionally
-/// in one pair of double quotes; only exact literals (not mktemp shapes)
-/// assigned before the `rm`; the resolved words must be plain absolute paths
-/// with no `..` component and must not match the rm-root regex themselves.
+/// R39 (2026-10-18, reviewer's 7d1641e7): an `rm` whose operands name variables
+/// bound earlier in the same command to one exact literal ([`ChmodLiteralScope`],
+/// which already excludes substitutions, setters, compound commands and
+/// unstable names) is checked as the resolved command. Only `$NAME`/`${NAME}`
+/// with a plain suffix, optionally in one pair of double quotes; only exact
+/// literals (not mktemp shapes) assigned before the `rm`; the resolved words
+/// must be plain absolute paths with no `..` component and must not match the
+/// rm-root regex themselves.
 fn rm_execution_literal_scope_clear(
     execution: &crate::command_facts::Execution,
     regex: &regex::Regex,
@@ -13573,13 +14619,14 @@ fn chmod_mktemp_value(word: &crate::command_facts::syntax::FactsWord) -> Option<
 /// [`CHMOD_SCOPE_SETTERS`] builtin. A heredoc or here-string body is data
 /// unless a setter such as `read` consumes it, and those are excluded.
 ///
-/// `trap ACTION EXIT` (or `0`) is not a setter, since ACTION runs only when the
-/// shell exits, after every command of the text; any other signal can fire
-/// mid-text (`kill -USR1 $$`). And a command or process substitution in a
-/// command's words is allowed when no `chmod` runs inside any substitution: it
-/// runs in a subshell and cannot set a variable of this shell. (A substitution
-/// in a chmod's own words still fails that chmod's operand check,
-/// [`chmod_execution_literal_scope_clear`].)
+/// R46 (reviewer's b8583af0, 2026-10-19), this literal scope only (not R8's env
+/// certificate): `trap ACTION EXIT` (or `0`) is not a setter, since ACTION
+/// runs only when the shell exits, after every command of the text; any
+/// other signal can fire mid-text (`kill -USR1 $$`). And a command or
+/// process substitution in a command's words is allowed when no `chmod`
+/// runs inside any substitution: it runs in a subshell and cannot set a
+/// variable of this shell. (A substitution in a chmod's own words still
+/// fails that chmod's operand check, [`chmod_execution_literal_scope_clear`].)
 fn chmod_literal_scope(
     text: &str,
     facts: &crate::command_facts::CommandFacts,
@@ -13588,7 +14635,8 @@ fn chmod_literal_scope(
 }
 
 /// [`chmod_literal_scope`], and with `read_branches` (showing files only,
-/// event c45ca1c5) also through `if`, `while` and `until`.
+/// event c45ca1c5) also through `if`, `while` and `until`, and (end round,
+/// review #20539, R41) a `for` loop and a plain `read`.
 fn chmod_literal_scope_reading(
     text: &str,
     facts: &crate::command_facts::CommandFacts,
@@ -13624,6 +14672,56 @@ pub fn resolve_literal_scope_path(
     word: &str,
     use_at: usize,
 ) -> Option<String> {
+    let (value, suffix) = literal_scope_binding(text, facts, word, use_at)?;
+    let windows = cfg!(windows);
+    if !literal_scope_absolute(&value, windows) {
+        return None;
+    }
+    let resolved = format!("{value}{suffix}");
+    (literal_scope_absolute(&resolved, windows) && !resolved.chars().any(char::is_control))
+        .then_some(resolved)
+}
+
+/// Reviewer (review #20352 item 2, #20359; dry case
+/// `C8-chained-name-relative-value`): [`resolve_literal_scope_path`]'s
+/// binding when its value is a relative path, as one relative path with the
+/// word's suffix (`T=tools; bash "$T/lint.sh"` answers `tools/lint.sh`), for
+/// the judge file guard, which joins it to the folder the word's command
+/// starts in and answers nothing where that folder is not proved. The same
+/// binding rules: one exact literal, assigned before the use, still in
+/// reach. None for an absolute value (that is [`resolve_literal_scope_path`]'s,
+/// so the two never answer for the same word), an empty one, and a joined
+/// path with a `..` component, a leading `~`, a backslash, a `:` (a drive or
+/// another host's form) or a control character.
+pub fn resolve_literal_scope_relative_path(
+    text: &str,
+    facts: &crate::command_facts::CommandFacts,
+    word: &str,
+    use_at: usize,
+) -> Option<String> {
+    let (value, suffix) = literal_scope_binding(text, facts, word, use_at)?;
+    if value.is_empty() || value.starts_with('/') || literal_scope_absolute(&value, cfg!(windows)) {
+        return None;
+    }
+    let resolved = format!("{value}{suffix}");
+    let plain = !resolved.starts_with('~')
+        && !resolved
+            .chars()
+            .any(|character| character.is_control() || character == '\\' || character == ':')
+        && resolved.split('/').all(|part| part != "..");
+    plain.then_some(resolved)
+}
+
+/// The exact literal value a command word names (`$NAME`, `${NAME}`, quoted
+/// or not, optionally with a plain `/suffix`), with that suffix: one
+/// [`ChmodBindingKind::ExactLiteral`] the text assigns before `use_at` and
+/// that still reaches it. Shared by the absolute and relative forms.
+fn literal_scope_binding<'w>(
+    text: &str,
+    facts: &crate::command_facts::CommandFacts,
+    word: &'w str,
+    use_at: usize,
+) -> Option<(String, &'w str)> {
     let word = word
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
@@ -13638,13 +14736,7 @@ pub fn resolve_literal_scope_path(
     {
         return None;
     }
-    let windows = cfg!(windows);
-    if !literal_scope_absolute(&binding.value, windows) {
-        return None;
-    }
-    let resolved = format!("{}{suffix}", binding.value);
-    (literal_scope_absolute(&resolved, windows) && !resolved.chars().any(char::is_control))
-        .then_some(resolved)
+    Some((binding.value.clone(), suffix))
 }
 
 /// Whether a literal-scope value is an absolute path the executed-file grant
@@ -13665,21 +14757,21 @@ fn literal_scope_absolute(value: &str, windows: bool) -> bool {
 }
 
 /// Whether an entry of `heuristics.visible_command_programs` lists
-/// `execution`: a program name (any case), or `program subcommand` (Reviewer
-/// ) when the execution's first argument is exactly that subcommand, so `tool
-/// lock X -- cmd` is unwrapped and `tool post -- text`, `tool --opt lock --
-/// cmd` and `tool --opt=lock -- cmd` are not. An entry of any other shape
-/// (config validation refuses it) never matches: an empty subcommand, one
-/// starting with `-` (`tool --` would read the separator as the subcommand) or
-/// one with a space.
+/// `execution`: a program name (any case), or `program subcommand` (worker-1
+/// #16127, #16176) when the execution's first argument is exactly that
+/// subcommand, so `tool lock X -- cmd` is unwrapped and `tool post -- text`,
+/// `tool --opt lock -- cmd` and `tool --opt=lock -- cmd` are not. An entry
+/// of any other shape (config validation refuses it) never matches: an empty
+/// subcommand, one starting with `-` (`tool --` would read the separator as
+/// the subcommand) or one with a space.
 pub fn visible_entry_runs(entries: &[String], execution: &crate::command_facts::Execution) -> bool {
     entry_runs(entries, execution, true)
 }
 
 /// [`visible_entry_runs`] with the entry's program compared in any case
 /// (`any_case`, the heuristics) or as written (the judge's file guard, as
-/// before item 2). The execution's program is the facts' normalized name,
-/// lower-cased in both.
+/// before item 2: review #16255). The execution's program is the facts'
+/// normalized name, lower-cased in both.
 fn entry_runs(
     entries: &[String],
     execution: &crate::command_facts::Execution,
@@ -13709,14 +14801,15 @@ fn entry_runs(
 }
 
 /// The command text a listed `heuristics.visible_command_programs` wrapper
-/// runs: the plain words after its first literal `--`, quoted as shell words.
+/// runs: the words after its first literal `--`, quoted as shell words
+/// ([`visible_inner_words`]).
 ///
 /// The heuristic engine unwraps such a wrapper with the same rules
-/// ([`HeuristicEngine::visible_inner_command`]); this is the same decision for
-/// a caller that holds the runner list itself, so the judge file guard can
-/// treat the inner command as an executed command of its own. Its list is the
-/// raw config list, so an entry's program is compared as written (an entry
-/// `LockCtl` grants nothing, as before item 2).
+/// ([`HeuristicEngine::visible_inner_command`]); this is the same decision
+/// for a caller that holds the runner list itself, so the judge file guard
+/// can treat the inner command as an executed command of its own. Its list
+/// is the raw config list, so an entry's program is compared as written
+/// (review #16255: an entry `LockCtl` grants nothing, as before item 2).
 pub fn visible_runner_inner_command(
     execution: &crate::command_facts::Execution,
     runners: &[String],
@@ -13724,9 +14817,126 @@ pub fn visible_runner_inner_command(
     if !execution.program.literal || !execution.local || !entry_runs(runners, execution, false) {
         return None;
     }
+    visible_inner_words(execution)
+}
+
+/// Every listed wrapper a call unwraps, as (program, inner command), in order.
+/// Read PosixShell only, with the same facts cache the engine uses. The
+/// engine's normalised list differs from the raw config list by ASCII case
+/// alone, and [`entry_runs`] compares programs ignoring case, so the raw
+/// `heuristics.visible_command_programs` yields the same answer without the
+/// engine (see [`HeuristicEngine::visible_wrapper_commands`]).
+pub fn visible_wrapper_commands(runners: &[String], tool_call: &ToolCall) -> Vec<(String, String)> {
+    if runners.is_empty() {
+        return Vec::new();
+    }
+    let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
+        return Vec::new();
+    };
+    if dialect != crate::command_facts::Dialect::PosixShell {
+        return Vec::new();
+    }
+    let analysed = crate::command_facts::FactsCache::new().get(dialect, &text);
+    analysed
+        .executions
+        .iter()
+        .filter_map(|execution| {
+            wrapper_inner_command(execution, runners)
+                .map(|inner| (execution.program.normalized.clone(), inner))
+        })
+        .collect()
+}
+
+/// [`HeuristicEngine::visible_inner_command`] with the runner list itself, so
+/// every rule (literal, local, depth bound, listing) matches without an engine.
+fn wrapper_inner_command(
+    execution: &crate::command_facts::Execution,
+    runners: &[String],
+) -> Option<String> {
+    if !execution.program.literal
+        || !execution.local
+        || visible_wrapper_depth() >= MAX_VISIBLE_WRAPPER_DEPTH
+        || !visible_entry_runs(runners, execution)
+    {
+        return None;
+    }
+    visible_inner_words(execution)
+}
+
+/// The words after a listed wrapper's first literal `--`, quoted as shell
+/// words and joined, for both unwraps (the heuristics' and the judge file
+/// guard's, which must agree). `None` when no word follows, or when one is
+/// neither plain ([`visible_word_is_plain`]: no `$`, backquote, `*`, `?`,
+/// `[`, `{`, leading `~` or newline), nor literal ([`Execution::argv_literal`]:
+/// its value is what this shell passes), nor a word F5 resolved to a plain
+/// path; also when a word before the `--` is none of these, or the wrapper
+/// runs as another program's argument command.
+///
+/// [`Execution::argv_literal`]: crate::command_facts::Execution::argv_literal
+///
+/// After-0.2.0 item 2 (b) (review #25453, review #25459): a word spelled
+/// `$NAME/…`, `${NAME}/…` or `"$NAME/…"` whose value the command's own
+/// leading literal path assignment fixes ([`Execution::argv_resolved`], the
+/// rule read detection uses) is shown as that value. The shell that runs the
+/// wrapper expands the word before the wrapper sees it, so the wrapper runs
+/// exactly the resolved text.
+///
+/// [`Execution::argv_resolved`]: crate::command_facts::Execution::argv_resolved
+fn visible_inner_words(execution: &crate::command_facts::Execution) -> Option<String> {
+    // Train 2 row 1 (Reviewer): the command after `--` must be the one the
+    // wrapper receives. Run as another program's argument command (`xargs`,
+    // `find -exec`, `watch`, `trap`), its words are appended to, substituted
+    // into or handed to a shell again after this shell is done.
+    if execution
+        .context
+        .iter()
+        .any(|entry| matches!(entry, crate::command_facts::ExecContext::ArgumentCommand(_)))
+    {
+        return None;
+    }
     let separator = execution.argv.iter().position(|word| word == "--")?;
-    let inner = &execution.argv[separator + 1..];
-    if inner.is_empty() || !inner.iter().all(|word| visible_word_is_plain(word)) {
+    // Train 2 row 1 (review #28274): a word whose value this shell passes as
+    // written is that value, whatever its characters (`bash -c '… $X …'`);
+    // `shell_quote_word` below keeps it one word. (No word holds a NUL: the
+    // parser refuses one.)
+    let literal_at = |index: usize| {
+        execution.argv_literal.len() == execution.argv.len() && execution.argv_literal[index]
+    };
+    // A word before the separator that expands (`$X`, `{a,--,b}`, `*`, a
+    // substitution) may become `--` or several words, so the wrapper may see
+    // an earlier separator and run another command than the one shown. A path
+    // F5 resolved is one known word, as after the separator.
+    let known = |index: usize, word: &String| {
+        visible_word_is_plain(word)
+            || literal_at(index)
+            || execution
+                .argv_resolved
+                .get(index)
+                .and_then(Option::as_deref)
+                .is_some_and(|resolved| visible_word_is_plain(resolved) && resolved != "--")
+    };
+    if !execution.argv[..separator]
+        .iter()
+        .enumerate()
+        .all(|(index, word)| known(index, word))
+    {
+        return None;
+    }
+    let inner = execution.argv[separator + 1..]
+        .iter()
+        .enumerate()
+        .map(|(offset, word)| {
+            if visible_word_is_plain(word) || literal_at(separator + 1 + offset) {
+                return Some(word.as_str());
+            }
+            execution
+                .argv_resolved
+                .get(separator + 1 + offset)
+                .and_then(Option::as_deref)
+                .filter(|resolved| visible_word_is_plain(resolved))
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    if inner.is_empty() {
         return None;
     }
     Some(
@@ -13743,9 +14953,94 @@ fn chmod_scope_setter(value: &str, env_proof: bool) -> bool {
     CHMOD_SCOPE_SETTERS.contains(&base) || (env_proof && matches!(base, "." | "unset" | "wait"))
 }
 
-/// The arguments of `trap` (program word excluded) set only an EXIT action: an
-/// optional `--`, the action, then one or more signals, each exactly `EXIT` or
-/// `0`.
+/// A shell variable name: a letter or `_`, then letters, digits or `_`.
+fn chmod_shell_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// End round (review #20539, R41): a `read` the showing scope reads. The
+/// program word is exactly `read` (not behind `command` or another wrapper,
+/// whose words still meet the setter test). Every argument is a literal
+/// with no expansion: `-r` and `--` before the names, then one or more
+/// plain stable names, or none (`REPLY`). Any other option (`-a NAME`,
+/// `-p`, `-u FD`, …) is not read: shells disagree on which take a value,
+/// and a miscounted one could leave a name it sets still binding. A prefix
+/// assignment of a literal value is allowed (`IFS=: read`): it holds for
+/// the `read` only.
+fn chmod_plain_read(simple: &crate::command_facts::syntax::FactsSimple) -> bool {
+    if !simple
+        .program
+        .as_ref()
+        .is_some_and(|program| program.literal && program.value == "read")
+        || simple
+            .assignments
+            .iter()
+            .any(|assignment| !assignment.value.literal || !assignment.value.expansions.is_empty())
+    {
+        return false;
+    }
+    let mut options = true;
+    simple.args.iter().all(|word| {
+        if !word.literal || !word.expansions.is_empty() {
+            return false;
+        }
+        let value = word.value.as_str();
+        if options && matches!(value, "-r" | "--") {
+            options = value == "-r";
+            return true;
+        }
+        options = false;
+        chmod_shell_name(value) && chmod_scope_binding_name_is_stable(value)
+    })
+}
+
+/// End round (review #20539, R41): every `IFS` in the text is the prefix
+/// assignment of a plain `read` ([`chmod_plain_read`]), so IFS changes for
+/// that `read` only and never for the words the scope resolves. Counted on
+/// the text: any other mention (`$IFS`, `OLDIFS`, `IFS=/` on its own, one
+/// inside a substitution) makes the counts differ.
+fn chmod_ifs_only_on_plain_reads(
+    expanded: &str,
+    list: &crate::command_facts::syntax::FactsList,
+) -> bool {
+    use crate::command_facts::syntax::{FactsCommand, FactsList};
+
+    fn count(list: &FactsList, found: &mut usize) {
+        for command in list
+            .pipelines
+            .iter()
+            .flat_map(|pipeline| &pipeline.commands)
+        {
+            match command {
+                FactsCommand::Simple(simple) => {
+                    if chmod_plain_read(simple) {
+                        *found += simple
+                            .assignments
+                            .iter()
+                            .filter(|assignment| assignment.name == "IFS")
+                            .count();
+                    }
+                }
+                FactsCommand::Compound(compound) => {
+                    for body in &compound.bodies {
+                        count(body, found);
+                    }
+                }
+            }
+        }
+    }
+    let mut found = 0usize;
+    count(list, &mut found);
+    found > 0 && expanded.matches("IFS").count() == found
+}
+
+/// R46: the arguments of `trap` (program word excluded) set only an EXIT
+/// action: an optional `--`, the action, then one or more signals, each
+/// exactly `EXIT` or `0`.
 fn chmod_trap_args_exit_only<'w>(args: impl IntoIterator<Item = (&'w str, bool)>) -> bool {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|(word, _)| *word == "--") {
@@ -13764,13 +15059,13 @@ fn chmod_trap_args_exit_only<'w>(args: impl IntoIterator<Item = (&'w str, bool)>
     signals > 0
 }
 
-/// These names have shell-managed values or affect shell expansion/lookup. An
-/// earlier assignment is not sufficient evidence of a stable value. In
+/// These names have shell-managed values or affect shell expansion/lookup.
+/// An earlier assignment is not sufficient evidence of a stable value. In
 /// particular, cd/pushd/popd can replace PWD/OLDPWD without an assignment word.
 /// Keep them out of both the legacy operand scope and R8 env projections,
 /// including mktemp-shaped bindings rather than only exact literals. Round 3,
-/// A: also every name of [`shell_managed_name`], the list the other resolvers
-/// use (zsh's `status`, `argv`, `MATCH`, …).
+/// A (review #15454): also every name of [`shell_managed_name`], the list the
+/// other resolvers use (zsh's `status`, `argv`, `MATCH`, …).
 ///
 /// [`shell_managed_name`]: crate::command_facts::shell_managed_name
 fn chmod_scope_binding_name_is_stable(name: &str) -> bool {
@@ -13808,12 +15103,12 @@ struct ChmodScopeCollector<'a> {
     plain_words: std::collections::BTreeSet<String>,
     candidates: Vec<(String, ChmodBinding)>,
     simples: Vec<ChmodScopedSimple<'a>>,
-    /// The literal scope (not) and no `chmod` runs inside any command or
-    /// process substitution of the text.
+    /// R46: the literal scope (not R8) and no `chmod` runs inside any
+    /// command or process substitution of the text.
     substitutions_cannot_bind: bool,
-    /// Event c45ca1c5: the scope for showing files
-    /// ([`resolve_literal_scope_path`]) also reads `if`, `while` and `until`;
-    /// the clearances keep today's scope.
+    /// Event c45ca1c5 (review #15712, review #15711): the scope for showing
+    /// files ([`resolve_literal_scope_path`]) also reads `if`, `while` and
+    /// `until`; the clearances keep today's scope.
     read_branches: bool,
 }
 
@@ -13843,10 +15138,10 @@ impl<'a> ChmodScopeCollector<'a> {
                     ChmodBindingKind::ExactLiteral,
                 ))
             } else {
-                // `R=$B/x64-…` after `B=/abs/path` is exact too. An assignment
-                // never word-splits, so the value is the earlier exact literal
-                // plus a plain suffix, read at this assignment (a later `B=`
-                // does not change `R`).
+                // Reviewer dd078751: `R=$B/x64-…` after `B=/abs/path` is exact
+                // too. An assignment never word-splits, so the value is the
+                // earlier exact literal plus a plain suffix, read at this
+                // assignment (a later `B=` does not change `R`).
                 self.chained_literal(assignment)
                     .map(|value| (value, ChmodBindingKind::ExactLiteral))
             };
@@ -13880,9 +15175,9 @@ impl<'a> ChmodScopeCollector<'a> {
         if !(suffix.is_empty() || suffix.starts_with('/')) || !chmod_word_is_plain(suffix) {
             return None;
         }
-        // The scope's own filter for OTHER, as visited so far: a bare-word use
-        // (`unset OTHER`, `wait -p OTHER`) before this point means OTHER may no
-        // longer hold its literal here.
+        // The scope's own filter for OTHER, as visited so far (review #3508): a
+        // bare-word use (`unset OTHER`, `wait -p OTHER`) before this point
+        // means OTHER may no longer hold its literal here.
         if self.assignment_words.get(name) != Some(&1) || self.plain_words.contains(name) {
             return None;
         }
@@ -13996,21 +15291,25 @@ impl<'a> ChmodScopeCollector<'a> {
                     let FactsCommand::Compound(compound) = command else {
                         unreachable!()
                     };
-                    // A subshell or a brace group is read, not refused. Its
-                    // body is visited with `inherited_before` set, so nothing
-                    // assigned inside binds (stricter than). Every inner
-                    // assignment still counts toward the exactly-once rule, so
-                    // a name assigned outside and again inside binds nothing,
-                    // and every setter and builtin rule reads the body. Other
-                    // compounds (`if`, loops, `case`, a function definition,
-                    // `((`, `[[`, a coprocess) still end the scope; R8's
-                    // environment proof keeps subshells only. Event c45ca1c5:
-                    // for showing files only, an `if`, a `while` and an `until`
-                    // are read like a brace group. They run their lists in this
-                    // shell and hold no words of their own; an assignment in a
-                    // body or a condition reaches the rest in every shell, so
-                    // each one counts toward exactly-once, and nothing inside
-                    // binds.
+                    // Round 3, B (review #15545, review #15496): a subshell or a
+                    // brace group is read, not refused. Its body is visited
+                    // with `inherited_before` set, so nothing assigned inside
+                    // binds (stricter than reviewer's condition 1: a brace
+                    // group's assignment would reach the rest only when the
+                    // group stands alone in the foreground). Every inner
+                    // assignment still counts toward the exactly-once rule,
+                    // so a name assigned outside and again inside binds
+                    // nothing, and every setter and builtin rule reads the
+                    // body. Other compounds (`if`, loops, `case`, a function
+                    // definition, `((`, `[[`, a coprocess) still end the
+                    // scope; R8's environment proof keeps subshells only.
+                    // Event c45ca1c5 (review #15712, review #15711/#15713): for
+                    // showing files only, an `if`, a `while` and an `until`
+                    // are read like a brace group. They run their lists in
+                    // this shell and hold no words of their own; an
+                    // assignment in a body or a condition reaches the rest
+                    // in every shell, so each one counts toward
+                    // exactly-once, and nothing inside binds.
                     let read = if env_proof {
                         compound.shape == CompoundKind::Subshell
                     } else {
@@ -14021,7 +15320,39 @@ impl<'a> ChmodScopeCollector<'a> {
                                     CompoundKind::If | CompoundKind::While | CompoundKind::Until
                                 ))
                     };
-                    if !read || !compound.words.is_empty() {
+                    // End round (review #20539, R41): for showing files only,
+                    // `for NAME [in WORDS]` is read like a `while`. NAME is
+                    // assigned on every pass, so it counts toward exactly-once
+                    // and never binds; the list words follow the simple-word
+                    // rule. The arithmetic form (its first word is the
+                    // arithmetic text, never a name) and `select` still end
+                    // the scope.
+                    let plain_for = !env_proof
+                        && self.read_branches
+                        && compound.shape == CompoundKind::For
+                        && compound.words.first().is_some_and(|name| {
+                            name.literal
+                                && name.expansions.is_empty()
+                                && chmod_shell_name(&name.value)
+                                && chmod_scope_binding_name_is_stable(&name.value)
+                        });
+                    if plain_for {
+                        let substitutions_ok = self.substitutions_cannot_bind;
+                        if compound
+                            .words
+                            .iter()
+                            .any(|word| !word.expansions.is_empty() && !substitutions_ok)
+                        {
+                            return None;
+                        }
+                        *self
+                            .assignment_words
+                            .entry(compound.words[0].value.clone())
+                            .or_default() += 1;
+                        for word in &compound.words {
+                            self.plain_words.insert(word.value.clone());
+                        }
+                    } else if !read || !compound.words.is_empty() {
                         return None;
                     }
                     self.assignments(&compound.assignments, None);
@@ -14034,7 +15365,7 @@ impl<'a> ChmodScopeCollector<'a> {
                     continue;
                 };
                 let words = simple.program.iter().chain(&simple.args);
-                // An EXIT-only trap, and substitutions when no chmod runs
+                // R46: an EXIT-only trap, and substitutions when no chmod runs
                 // inside one (see `chmod_literal_scope`). A substitution in a
                 // chmod's own words is refused by its operand check instead.
                 let exit_trap = !env_proof
@@ -14048,11 +15379,31 @@ impl<'a> ChmodScopeCollector<'a> {
                             }))
                     });
                 let substitutions_ok = self.substitutions_cannot_bind;
+                // End round (review #20539, R41): showing files, `read` as the
+                // program word with only `-r`/`--` and plain stable names
+                // assigns exactly those names (and `REPLY`): each counts
+                // toward exactly-once and never binds. Any other `read`
+                // (another option, an expansion, `command read`) still ends
+                // the scope.
+                let plain_read = !env_proof && self.read_branches && chmod_plain_read(simple);
+                if plain_read {
+                    for name in simple
+                        .args
+                        .iter()
+                        .map(|word| word.value.as_str())
+                        .filter(|value| !value.starts_with('-'))
+                        .chain(["REPLY"])
+                    {
+                        *self.assignment_words.entry(name.to_string()).or_default() += 1;
+                        self.plain_words.insert(name.to_string());
+                    }
+                }
                 if simple
                     .program
                     .as_ref()
                     .is_some_and(|program| program.value == ".")
-                    // An indexed array's subscript is arithmetic, so
+                    // Round 3, A (review #15383 finding 3, review #15384): an
+                    // indexed array's subscript is arithmetic, so
                     // `a[$V=7]=1` assigns to a name built at run time, and
                     // `a[W=7]=1` to `W` under another name.
                     || simple
@@ -14062,7 +15413,8 @@ impl<'a> ChmodScopeCollector<'a> {
                     || words.clone().enumerate().any(|(index, word)| {
                         (!word.expansions.is_empty() && !substitutions_ok)
                             || (chmod_scope_setter(&word.value, env_proof)
-                                && !(exit_trap && index == 0))
+                                && !(exit_trap && index == 0)
+                                && !(plain_read && index == 0))
                     })
                     || (words.clone().any(|word| chmod_word_is_printf(&word.value))
                         && simple.args.iter().any(|word| word.value.starts_with("-v")))
@@ -14099,16 +15451,18 @@ impl<'a> ChmodScopeCollector<'a> {
     }
 }
 
-/// `{NAME}>file` stores the number of the descriptor it opens in NAME, in this
-/// shell, also on a builtin inside a brace group (bash, `bash --posix`, zsh)
-/// and before the command name (`{X}>/dev/null :`, bash). Measured 2026-11-13
-/// (bash 5.3.9, `bash --posix`, zsh 5.9): bash needs the redirection right
-/// after the word; zsh also takes it after spaces (`: x {W} >/dev/null` sets
-/// W), and no shell takes it with another word between (`echo {W} x >/dev/null`) or from a quoted word. So a word that is exactly `{NAME}`
-/// (quoted too: the safe side) with a redirection after it and no word between
-/// names NAME as a bare word does: the walker's test, widened for zsh, program
-/// word included. NAME is not checked to be an identifier: `plain_words` is
-/// only asked about bound names, which are.
+/// Round 3, B (review #15546, review #15548): `{NAME}>file` stores the number
+/// of the descriptor it opens in NAME, in this shell, also on a builtin
+/// inside a brace group (bash, `bash --posix`, zsh) and before the command
+/// name (`{X}>/dev/null :`, bash). Measured 2026-11-13 (bash 5.3.9,
+/// `bash --posix`, zsh 5.9): bash needs the redirection right after the
+/// word; zsh also takes it after spaces (`: x {W} >/dev/null` sets W), and
+/// no shell takes it with another word between (`echo {W} x >/dev/null`) or
+/// from a quoted word. So a word that is exactly `{NAME}` (quoted too: the
+/// safe side) with a redirection after it and no word between names NAME as
+/// a bare word does: the walker's test, widened for zsh, program word
+/// included. NAME is not checked to be an identifier: `plain_words` is only
+/// asked about bound names, which are.
 fn chmod_named_descriptor<'w>(
     simple: &crate::command_facts::syntax::FactsSimple,
     word: &'w crate::command_facts::syntax::FactsWord,
@@ -14166,8 +15520,8 @@ fn chmod_scope_from_list_reading<'a>(
         execution.program.normalized == "."
             // A builtin given a name built at run time (`unset "$V"`, `wait -p
             // "$V"`, `print -v "$V"`) is decided after the scope is built, by
-            // `chmod_builtin_sets_a_name` (round 3, A). `integer`/`float` and
-            // `printf`'s arithmetic stay here.
+            // `chmod_builtin_sets_a_name` (round 3, A: review #15460).
+            // `integer`/`float` and `printf`'s arithmetic stay here.
             || chmod_zsh_setter(&execution.program.normalized, &execution.argv)
             || CHMOD_NAME_SETTERS.contains(&execution.program.normalized.as_str())
             || (chmod_scope_setter(&execution.program.normalized, env_proof)
@@ -14178,25 +15532,32 @@ fn chmod_scope_from_list_reading<'a>(
                             .argv
                             .iter()
                             .map(|word| (word.as_str(), chmod_word_is_plain(word))),
-                    )))
+                    ))
+                // End round (review #20539, R41): showing files, a `read`
+                // is decided on its parsed words in the visit, where only
+                // the program word `read` with plain names is read.
+                && !(read_branches && !env_proof && execution.program.normalized == "read"))
     }) {
         return None;
     }
-    // The shell removes each backslash-newline before it reads a word, so a
-    // `$`, a backslash-newline, then `{W::=…}` is `${W::=…}`, and the same for
-    // `((`, `[` and a bare subscript. The text tests below read the text with
-    // those pairs removed (`chmod_raw_joined`); inside single quotes that only
-    // makes them match more often.
+    // Round 3, A (review #15495 finding 4, #15502 point 2; measured in zsh 5.9
+    // and, for the arithmetic forms, bash and dash): the shell removes each
+    // backslash-newline before it reads a word, so a `$`, a backslash-newline,
+    // then `{W::=…}` is `${W::=…}`, and the same for `((`, `[` and a bare
+    // subscript. The text tests below read the text with those pairs removed
+    // (`chmod_raw_joined`); inside single quotes that only makes them match
+    // more often.
     let expanded = chmod_raw_joined(&chmod_text_outside_quoted_heredocs(text, list)).into_owned();
-    // `$[ … ]` is arithmetic like `$(( … ))`, and `: $[ $V = 7 ]` assigns to a
-    // name built at run time, so it ends the scope with or without the env
-    // proof.
+    // Round 3, A (review #15383 finding 3, review #15384): `$[ … ]` is
+    // arithmetic like `$(( … ))`, and `: $[ $V = 7 ]` assigns to a name
+    // built at run time, so it ends the scope with or without the env proof.
     if expanded.contains("$((")
         || expanded.contains("$[")
         || chmod_text_has_array_literal_subscript(&expanded)
         || chmod_text_has_bare_subscript(&expanded)
         || expanded.contains("BASH_")
-        || expanded.contains("IFS")
+        || (expanded.contains("IFS")
+            && !(read_branches && !env_proof && chmod_ifs_only_on_plain_reads(&expanded, list)))
         || chmod_text_has_unscoped_parameter(&expanded)
     {
         return None;
@@ -14225,10 +15586,11 @@ fn chmod_scope_from_list_reading<'a>(
                 && !collector.plain_words.contains(name)
         })
         .collect();
-    // A program word with expansions may run a setter the text never spells
-    // (`S=unset; $S "$V"`, `S=un; ${S}set "$V"`, `S=unset; command $S "$V"`,
-    // `CMD="unset W"; $CMD`), so it is decided on itself. The facts keep such a
-    // word as a gap, not an execution, so the parsed simple commands are read.
+    // Round 3, A (review #15428, #15434; review #15436): a program word with
+    // expansions may run a setter the text never spells (`S=unset; $S "$V"`,
+    // `S=un; ${S}set "$V"`, `S=unset; command $S "$V"`, `CMD="unset W";
+    // $CMD`), so it is decided on itself. The facts keep such a word as a
+    // gap, not an execution, so the parsed simple commands are read.
     if collector
         .simples
         .iter()
@@ -14240,18 +15602,18 @@ fn chmod_scope_from_list_reading<'a>(
 }
 
 /// Builtins that end the scope whatever their words, beyond
-/// [`CHMOD_SCOPE_SETTERS`]: they bring in or run code that is not in the call:
-/// `autoload` (a function from `fpath`), `zmodload` (a module with builtins of
-/// its own), `emulate` (`-c` runs code).
+/// [`CHMOD_SCOPE_SETTERS`]: they bring in or run code that is not in the
+/// call (review #15454): `autoload` (a function from `fpath`), `zmodload` (a
+/// module with builtins of its own), `emulate` (`-c` runs code).
 const CHMOD_NAME_SETTERS: [&str; 3] = ["autoload", "zmodload", "emulate"];
 
-/// Every builtin of bash 5.3 (`bash -c 'enable -a'`) and of a default zsh 5.9
-/// (`zsh -fc 'print -l ${(k)builtins}'`, autoloadable ones included), dash's
-/// `chdir`, and the zsh module builtins that share no name with an everyday
-/// program (all modules loaded, less `chmod`, `chown`, `chgrp`, `ln`, `mkdir`,
-/// `mv`, `rm`, `rmdir`, `sync`, `stat`, and libcap's `getcap`/`setcap`;
-/// Maintainer
-/// ). Read on 2026-11-13; [`chmod_builtin_sets_a_name`] uses it.
+/// Round 3, A (review #15455, #15460): every builtin of bash 5.3 (`bash -c
+/// 'enable -a'`) and of a default zsh 5.9 (`zsh -fc 'print -l
+/// ${(k)builtins}'`, autoloadable ones included), dash's `chdir`, and the
+/// zsh module builtins that share no name with an everyday program (all
+/// modules loaded, less `chmod`, `chown`, `chgrp`, `ln`, `mkdir`, `mv`,
+/// `rm`, `rmdir`, `sync`, `stat`, and libcap's `getcap`/`setcap`; Reviewer
+/// #15462). Read on 2026-11-13; [`chmod_builtin_sets_a_name`] uses it.
 const CHMOD_SHELL_BUILTINS: [&str; 149] = [
     "-",
     ".",
@@ -14404,22 +15766,21 @@ const CHMOD_SHELL_BUILTINS: [&str; 149] = [
     "zuntie",
 ];
 
-/// Builtins that set no name whatever their words, each measured on 2026-11-13
-/// in bash, zsh and dash with `W=1; <builtin> "W=7"; echo $W`. `exit` and
-/// `return` are not here: zsh evaluates their argument as arithmetic. `printf`
-/// keeps its own rule.
+/// Builtins that set no name whatever their words, each measured on
+/// 2026-11-13 in bash, zsh and dash with `W=1; <builtin> "W=7"; echo $W`
+/// (review #15454). `exit` and `return` are not here: zsh evaluates their
+/// argument as arithmetic. `printf` keeps its own rule.
 const CHMOD_NO_NAME_BUILTINS: [&str; 10] = [
     "echo", "cd", "pwd", "test", "[", ":", "true", "false", "kill", "printf",
 ];
 /// Words a shell looks through to the program they run (`command unset`,
 /// zsh's `noglob`, `nocorrect` and `-`, and `time` with bash's `-p`), with
-/// any options after them.
-const CHMOD_PROGRAM_LOOK_THROUGH: [&str; 6] =
-    ["command", "builtin", "noglob", "nocorrect", "-", "time"];
+/// any options after them: the one shared list (review #17520).
+const CHMOD_PROGRAM_LOOK_THROUGH: [&str; 6] = crate::wrapper_tools::SHELL_PRECOMMAND_WORDS;
 
-/// Whether a simple command's program word ends the literal scope. The word
-/// (looking through [`CHMOD_PROGRAM_LOOK_THROUGH`]) is resolved through the
-/// scope's bindings:
+/// Round 3, A (review #15428, #15434; review #15436): whether a simple
+/// command's program word ends the literal scope. The word (looking through
+/// [`CHMOD_PROGRAM_LOOK_THROUGH`]) is resolved through the scope's bindings:
 /// - a word whose known text holds a `/` is a path, which never runs a
 ///   builtin, so it keeps the scope (`W=/a/x.sh; $W "$1"`, `$D/x.sh`);
 /// - a word that does not come out as one plain word ends it (an unbound or
@@ -14436,7 +15797,32 @@ fn chmod_dynamic_program_ends_scope(
     let mut words = simple.program.iter().chain(&simple.args);
     let mut wrapped = false;
     let mut program = None;
-    for word in words.by_ref() {
+    let mut after_count = false;
+    while let Some(word) = words.next() {
+        // The hop fix, review F1: zsh's `repeat COUNT` runs the next word
+        // here (after the `do` or `{` of its long forms), and evaluates its
+        // count as arithmetic, which can set a name (`repeat P++ true`,
+        // `n=P++; repeat $n true`): only a plain literal number keeps the
+        // scope.
+        if after_count {
+            after_count = false;
+            if word.literal && matches!(word.value.as_str(), "do" | "{") {
+                continue;
+            }
+        }
+        if word.literal && word.value == "repeat" {
+            match words.next() {
+                Some(count)
+                    if count.literal
+                        && !count.value.is_empty()
+                        && count.value.bytes().all(|byte| byte.is_ascii_digit()) => {}
+                Some(_) => return true,
+                None => return false,
+            }
+            wrapped = true;
+            after_count = true;
+            continue;
+        }
         if word.literal
             && (CHMOD_PROGRAM_LOOK_THROUGH.contains(&word.value.as_str())
                 || (wrapped && word.value.starts_with('-')))
@@ -14452,11 +15838,11 @@ fn chmod_dynamic_program_ends_scope(
     };
     let args: Vec<&crate::command_facts::syntax::FactsWord> = words.collect();
     // The parser marks `[` and `[[` as globs. `[` is the test command, which
-    // evaluates no arithmetic and sets no name in bash, zsh or dash (Maintainer
-    // `[ "W=7" -eq 7 ]` leaves W alone); `[[` can
-    // (`chmod_conditional_sets_names`). A literal word holding `{` is
-    // brace-expanded by bash into several words, so it goes to the resolver,
-    // which never calls it a path or plain.
+    // evaluates no arithmetic and sets no name in bash, zsh or dash (Reviewer
+    // #15443; measured 2026-11-13: `[ "W=7" -eq 7 ]` leaves W alone); `[[`
+    // can (`chmod_conditional_sets_names`). A literal word holding `{` is
+    // brace-expanded by bash into several words (review #15448), so it goes to
+    // the resolver, which never calls it a path or plain.
     let program_raw = chmod_raw_joined(&program.raw);
     if program_raw == "[[" {
         return chmod_conditional_sets_names(&args) || chmod_test_sets_a_name(scope, &args);
@@ -14475,10 +15861,11 @@ fn chmod_dynamic_program_ends_scope(
     }
 }
 
-/// The rule that needs no list of setters. Only a builtin can set a name in
-/// this shell (an external program runs in a child, and a call that defines a
-/// function has no literal scope), so a builtin ends the scope when one of its
-/// arguments does not resolve to known text, or names a bound name: an
+/// Round 3, A (review #15440, #15454, #15462; review #15441, #15455, #15460):
+/// the rule that needs no list of setters. Only a builtin can set a name in
+/// this shell (an external program runs in a child, and a call that defines
+/// a function has no literal scope), so a builtin ends the scope when one of
+/// its arguments does not resolve to known text, or names a bound name: an
 /// identifier in its known text (`unset "$N"` with `N=W`, `zparseopts v=W`).
 /// Counted before it was written (`r3_listfree_count.sh`, variant E: 0 of
 /// 61,457 tier-3 verdicts, bindings lost in 0.62% of the calls holding one).
@@ -14497,8 +15884,8 @@ fn chmod_builtin_sets_a_name(
     program: &str,
     args: &[&crate::command_facts::syntax::FactsWord],
 ) -> bool {
-    // `test` and `[` set no name through a plain operand, but do through `-v`
-    // and `-t`.
+    // `test` and `[` set no name through a plain operand, but do through
+    // `-v` and `-t` (review #15495 finding 3).
     if matches!(program, "test" | "[") && chmod_test_sets_a_name(scope, args) {
         return true;
     }
@@ -14510,13 +15897,13 @@ fn chmod_builtin_sets_a_name(
                     && word.value != "--"
                     && word.value.contains(['A', 'H'])
             }));
-    // `printf` is exempt only with a literal format first (`O=-v; printf $O
-    // "$V" %s /b` sets the name in bash and zsh). After a literal `--` the next
-    // word is the format whatever it starts with: `printf -- -v W 7` sets
-    // nothing in bash, `bash --posix`, zsh, `zsh -f` or dash (measured
-    // 2026-11-13), and `printf -- '---…'` was 118 of the 125 calls the first
-    // form cost (`r3_listfree_count.sh`). zsh's arithmetic after `--` is
-    // `chmod_printf_evaluates_arithmetic`'s.
+    // `printf` is exempt only with a literal format first (review #15474:
+    // `O=-v; printf $O "$V" %s /b` sets the name in bash and zsh). After a
+    // literal `--` the next word is the format whatever it starts with:
+    // `printf -- -v W 7` sets nothing in bash, `bash --posix`, zsh, `zsh -f`
+    // or dash (measured 2026-11-13), and `printf -- '---…'` was 118 of the
+    // 125 calls the first form cost (`r3_listfree_count.sh`). zsh's
+    // arithmetic after `--` is `chmod_printf_evaluates_arithmetic`'s.
     let dashes = args
         .first()
         .is_some_and(|word| word.literal && word.value == "--");
@@ -14543,8 +15930,8 @@ fn chmod_builtin_sets_a_name(
 /// unquoted characters and `$NAME` / `${NAME}` bound to an exact literal
 /// before the word and in reach. `None` for anything else: a substitution,
 /// an escape, an unquoted glob or brace character, an unbound or inexact
-/// name, or an unquoted reference whose value would split or glob (Maintainer
-/// `N="W zz"; unset $N`).
+/// name, or an unquoted reference whose value would split or glob (Reviewer
+/// #15462: `N="W zz"; unset $N`).
 fn chmod_argument_text(
     scope: &ChmodLiteralScope,
     word: &crate::command_facts::syntax::FactsWord,
@@ -14613,12 +16000,12 @@ enum ChmodProgramWord {
     Plain(String),
 }
 
-/// A program word's text through the scope's bindings: plain characters, double
-/// quotes (dropped) and `$NAME` / `${NAME}` bound to an exact literal before
-/// `use_at` and still in reach. Anything else is unresolved, but a `/` in the
-/// known text still makes the word a path, unless the word can split (`S="unset
-/// $V "; $S/zz` runs `unset W /zz` in bash): an unquoted reference that is not
-/// bound to a plain exact literal.
+/// A program word's text through the scope's bindings: plain characters,
+/// double quotes (dropped) and `$NAME` / `${NAME}` bound to an exact literal
+/// before `use_at` and still in reach. Anything else is unresolved, but a
+/// `/` in the known text still makes the word a path, unless the word can
+/// split (review #15440: `S="unset $V "; $S/zz` runs `unset W /zz` in bash):
+/// an unquoted reference that is not bound to a plain exact literal.
 fn chmod_resolve_program_word(
     scope: &ChmodLiteralScope,
     raw: &str,
@@ -14707,10 +16094,11 @@ fn chmod_program_sets_names(
         || chmod_zsh_setter(program, &argv)
 }
 
-/// Zsh builtins that set a name whatever names their words hold:
+/// Round 3, A (review #15428, measured in zsh 5.9; review #15433): zsh
+/// builtins that set a name whatever names their words hold:
 /// `integer`/`float` (typeset), and `printf`, whose numeric conversions zsh
-/// evaluates as arithmetic (`printf '%d' "$V=7"`). `print -v` and `set -A` are
-/// [`chmod_builtin_sets_a_name`]'s.
+/// evaluates as arithmetic (`printf '%d' "$V=7"`). `print -v` and `set -A`
+/// are [`chmod_builtin_sets_a_name`]'s.
 fn chmod_zsh_setter(program: &str, argv: &[String]) -> bool {
     match program {
         "integer" | "float" => true,
@@ -14781,13 +16169,13 @@ fn chmod_printf_format_is_numeric(format: &str) -> bool {
     false
 }
 
-/// `[[ … ]]` sets a name two ways (measured 2026-11-13 in bash 5.3.9 and zsh
-/// 5.9; `[` and `test` do neither): an arithmetic comparison evaluates its
-/// operands as arithmetic (`[[ W=7 -eq 7 ]]` sets W, and so does a name whose
-/// value holds an assignment), and `=~` sets `BASH_REMATCH` (bash) or `MATCH`,
-/// `match`, `MBEGIN`, `MEND`, `mbegin`, `mend` (zsh). The match names are
-/// shell-managed, so the scope never binds them; an operand that is a number
-/// literal, `$#`, `$?` or `${#NAME}` cannot assign.
+/// `[[ … ]]` sets a name two ways (measured 2026-11-13 in bash 5.3.9 and
+/// zsh 5.9; `[` and `test` do neither): an arithmetic comparison evaluates
+/// its operands as arithmetic (`[[ W=7 -eq 7 ]]` sets W, and so does a name
+/// whose value holds an assignment), and `=~` sets `BASH_REMATCH` (bash) or
+/// `MATCH`, `match`, `MBEGIN`, `MEND`, `mbegin`, `mend` (zsh). The match
+/// names are shell-managed, so the scope never binds them (review #15454); an
+/// operand that is a number literal, `$#`, `$?` or `${#NAME}` cannot assign.
 fn chmod_conditional_sets_names(args: &[&crate::command_facts::syntax::FactsWord]) -> bool {
     const ARITHMETIC: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
     let inert = |word: &&crate::command_facts::syntax::FactsWord| {
@@ -14811,16 +16199,18 @@ fn chmod_conditional_sets_names(args: &[&crate::command_facts::syntax::FactsWord
     })
 }
 
-/// `test`, `[` and `[[` set a name two more ways. `-v` with a subscript
-/// evaluates it as arithmetic (`a=x; test -v "a[$V=7]"`; bash and zsh, and bash
-/// with `a` unset), and zsh's `-t` evaluates its operand (`test -t "$V=7"`).
-/// The operator may come from a name (`O=-v; [ $O …]`), so known text decides,
-/// never the spelling: the scope ends when the word after `-v` holds a `[` or
-/// is not known text, or the word after `-t` is not a number literal, or (for
-/// an operator from a substitution) a word that is not known text is followed
-/// by one that is not known text or that holds a `[` or a bound name. The third
-/// clause cost 0 of 61,457 verdicts and 0 bindings (`r3_listfree_count.sh`,
-/// variant t3). A closing `]` or `]]` is no operand.
+/// Round 3, A (review #15495 finding 3; measured in bash, `bash --posix` and
+/// zsh): `test`, `[` and `[[` set a name two more ways. `-v` with a
+/// subscript evaluates it as arithmetic (`a=x; test -v "a[$V=7]"`; bash and
+/// zsh, and bash with `a` unset), and zsh's `-t` evaluates its operand
+/// (`test -t "$V=7"`). The operator may come from a name (`O=-v; [ $O …]`),
+/// so known text decides, never the spelling: the scope ends when the word
+/// after `-v` holds a `[` or is not known text, or the word after `-t` is not
+/// a number literal, or (reviewer's third clause, for an operator from a
+/// substitution) a word that is not known text is followed by one that is not
+/// known text or that holds a `[` or a bound name. The third clause cost 0 of
+/// 61,457 verdicts and 0 bindings (`r3_listfree_count.sh`, variant t3). A
+/// closing `]` or `]]` is no operand.
 fn chmod_test_sets_a_name(
     scope: &ChmodLiteralScope,
     args: &[&crate::command_facts::syntax::FactsWord],
@@ -14853,12 +16243,14 @@ fn chmod_test_sets_a_name(
     })
 }
 
-/// A word's raw text as the shell reads it, with every backslash-newline pair
-/// removed, so `-e\<newline>q` is `-eq` and `[\<newline>[` is `[[`. Every rule
-/// here that compares a word's raw text with a fixed spelling compares this
-/// instead; the other raw reads fail closed on a backslash (the word stays
-/// unresolved or unbound). A pair inside single quotes is kept by the shell;
-/// removing it here only makes a comparison match more often.
+/// Round 3, A (review #15500 point 1, measured in bash, `bash --posix`, zsh and
+/// dash): a word's raw text as the shell reads it, with every
+/// backslash-newline pair removed, so `-e\<newline>q` is `-eq` and
+/// `[\<newline>[` is `[[`. Every rule here that compares a word's raw text
+/// with a fixed spelling compares this instead; the other raw reads fail
+/// closed on a backslash (the word stays unresolved or unbound). A pair
+/// inside single quotes is kept by the shell; removing it here only makes a
+/// comparison match more often.
 fn chmod_raw_joined(raw: &str) -> std::borrow::Cow<'_, str> {
     if raw.contains("\\\n") {
         std::borrow::Cow::Owned(raw.replace("\\\n", ""))
@@ -14888,9 +16280,9 @@ fn chmod_printf_number_literal(word: &str) -> bool {
         && fraction.chars().all(|c| c.is_ascii_digit())
 }
 
-/// A subscript inside an array literal (`a=([$V=7]=1)`, also `+=(`) is
-/// arithmetic in bash and zsh, so it can assign to a name built at run time, or
-/// to a bound name.
+/// Round 3, A (review #15428): a subscript inside an array literal
+/// (`a=([$V=7]=1)`, also `+=(`) is arithmetic in bash and zsh, so it can
+/// assign to a name built at run time, or to a bound name.
 fn chmod_text_has_array_literal_subscript(text: &str) -> bool {
     let mut rest = text;
     while let Some(at) = rest.find("=(") {
@@ -14903,14 +16295,15 @@ fn chmod_text_has_array_literal_subscript(text: &str) -> bool {
     false
 }
 
-/// Zsh subscripts a parameter without braces (`$a[W=7]`, `$1[$V=7]`, `$@[W=7]`,
-/// `$=a[W=7]`), and the subscript is arithmetic, so it assigns under any
-/// program, external ones included. A `$`, any of zsh's flag characters `=`,
-/// `~`, `^`, `#`, `+`, then `@`, `*`, a name or digits, then `[`, anywhere,
-/// ends the scope, as `${…}` does. finding 4 (measured in zsh 5.9): the special
-/// parameters subscript too (`$?[W=7]`, `$![…]`, `$-[…]`, `$#[…]`, `$$[…]`), so
-/// the class is open: a `$`, then one or more of letters, digits and `_ = ~ ^ #
-/// + @ * ? ! $ -`, then `[`.
+/// Round 3, A (review #15474, #15485, measured in zsh 5.9): zsh subscripts a
+/// parameter without braces (`$a[W=7]`, `$1[$V=7]`, `$@[W=7]`, `$=a[W=7]`),
+/// and the subscript is arithmetic, so it assigns under any program,
+/// external ones included. A `$`, any of zsh's flag characters `=`, `~`,
+/// `^`, `#`, `+`, then `@`, `*`, a name or digits, then `[`, anywhere, ends
+/// the scope, as `${…}` does. review #15495 finding 4 (measured in zsh 5.9):
+/// the special parameters subscript too (`$?[W=7]`, `$![…]`, `$-[…]`,
+/// `$#[…]`, `$$[…]`), so the class is open: a `$`, then one or more of
+/// letters, digits and `_ = ~ ^ # + @ * ? ! $ -`, then `[`.
 fn chmod_text_has_bare_subscript(text: &str) -> bool {
     text.match_indices('$').any(|(at, _)| {
         let rest = &text[at + 1..];
@@ -15100,11 +16493,11 @@ fn chmod_shell_option_reads_no_script(value: &str) -> bool {
     }
 }
 
-/// The tightened option A for `Partial` facts (lead decision 2026-10-26). A gap
-/// the walker left on a shell's script word may still leave the two chmod rows'
-/// proof intact, because nothing about the `chmod` is hidden by it — but only
-/// when that word is a fixed absolute path, so the hop runs a file the way a
-/// literal path would:
+/// The tightened option A for `Partial` facts (FP ba363f3a, Reviewer; lead
+/// decision 2026-10-26). A gap the walker left on a shell's script word may
+/// still leave the two chmod rows' proof intact, because nothing about the
+/// `chmod` is hidden by it — but only when that word is a fixed absolute path,
+/// so the hop runs a file the way a literal path would:
 /// - every gap is an `IncompleteWrapper` whose span is a word of this text;
 /// - that word is `simple.program`'s shell ([`CHMOD_SCRIPT_SHELLS`]) and its
 ///   script operand ([`chmod_script_operand_word`]);
@@ -15415,10 +16808,11 @@ fn chmod_word_is_printf(value: &str) -> bool {
 }
 
 /// Programs that never run another program or any text as code, so their
-/// arguments, input and output stay data. Shells, interpreters, wrappers,
-/// `find`, `xargs`, `env`, `sed` (`e`), `awk` (`system`), `sort`
-/// (`--compress-program`) and every program not listed are excluded. `command`
-/// counts only as a lookup (`command -v`, see [`execution_is_lookup_command`]).
+/// arguments, input and output stay data (R6). Shells, interpreters,
+/// wrappers, `find`, `xargs`, `env`, `sed` (`e`), `awk` (`system`), `sort`
+/// (`--compress-program`) and every program not listed are excluded.
+/// `command` counts only as a lookup (`command -v`, see
+/// [`execution_is_lookup_command`]).
 const DATA_PROGRAMS: &[&str] = &[
     "echo", "printf", "cat", "tee", "grep", "wc", "head", "tail", "uniq", "cut", "tr", "ls",
     "date", "true", "mkdir", "touch", "cd", "which",
@@ -15429,10 +16823,10 @@ fn is_device_tool(name: &str) -> bool {
     matches!(name, "mkfs" | "fdisk" | "shred") || name.starts_with("mkfs.")
 }
 
-/// A device tool asked only for its version or help, so it opens no device or
-/// file: exactly the one argument `--version` or `--help`. Short flags differ
-/// per tool (`mkfs.fat -h` sets hidden sectors, `mkfs -V` is verbose), so none
-/// is admitted.
+/// R10: a device tool asked only for its version or help, so it opens no
+/// device or file: exactly the one argument `--version` or `--help`. Short
+/// flags differ per tool (`mkfs.fat -h` sets hidden sectors, `mkfs -V` is
+/// verbose), so none is admitted.
 fn device_tool_argv_is_info(argv: &[String]) -> bool {
     matches!(argv, [flag] if flag == "--version" || flag == "--help")
 }
@@ -15447,11 +16841,11 @@ fn execution_is_lookup_command(execution: &crate::command_facts::Execution) -> b
             .is_some_and(|flag| flag == "-v" || flag == "-V")
 }
 
-/// Whether nothing in `text` can run a `chmod`, so that a built-in chmod row's
-/// match can only be in data (a queue post or a note printed with `printf` that
-/// names `chmod 700` beside `curl -s`). R10 (2026-10-13) applies the same proof
-/// to the built-in `dd_destructive` row, so it also admits a device tool asked
-/// only for its version or help:
+/// R6 (2026-10-13): whether nothing in `text` can run a `chmod`, so that a
+/// built-in chmod row's match can only be in data (a queue post or a note
+/// printed with `printf` that names `chmod 700` beside `curl -s`). R10
+/// (2026-10-13) applies the same proof to the built-in `dd_destructive`
+/// row, so it also admits a device tool asked only for its version or help:
 /// - the facts are complete, run no script file, and every execution, in
 ///   any context (command substitutions included), is a local [`DATA_PROGRAMS`]
 ///   program or a `command -v` lookup, named literally, without a path or
@@ -15512,8 +16906,8 @@ fn text_runs_only_data_programs(text: &str, facts: &crate::command_facts::Comman
     if !parse.gaps.is_empty() || parse.budget_exhausted {
         return false;
     }
-    // `chmod_suid`: a data word reaches code through an evaluating expansion, a
-    // subscript assignment or `printf -v`.
+    // `chmod_suid` (Reviewer 2026-11-15): a data word reaches code through an
+    // evaluating expansion, a subscript assignment or `printf -v`.
     if facts_list_may_evaluate(&parse.list) {
         return false;
     }
@@ -15532,7 +16926,7 @@ fn text_runs_only_data_programs(text: &str, facts: &crate::command_facts::Comman
         .then(|| chmod_literal_scope(text, facts))
         .flatten();
     let mut checked_python = 0usize;
-    // The files the text writes, `None` when one is not known exactly.
+    // R52: the files the text writes, `None` when one is not known exactly.
     let writes = (!python_executions.is_empty())
         .then(|| text_written_files(&parse))
         .flatten();
@@ -15578,8 +16972,8 @@ fn text_runs_only_data_programs(text: &str, facts: &crate::command_facts::Comman
             opaque_scripts.extend(opaque);
             checked_python += 1;
         }
-        // The device tool's only argument is literally `--version` or `--help`,
-        // and its output goes nowhere but another fd (`2>&1`).
+        // R10: the device tool's only argument is literally `--version` or
+        // `--help`, and its output goes nowhere but another fd (`2>&1`).
         if let Some(program) = &simple.program
             && is_device_tool(&program.value)
         {
@@ -15670,10 +17064,10 @@ fn redirects_fd_duplicates_only(simple: &crate::command_facts::syntax::FactsSimp
     })
 }
 
-/// The files a text's simple commands write (file redirect targets of any kind
-/// and `tee` operands), or `None` when one is not a literal absolute path. A
-/// relative target's folder depends on a working directory the text can change
-/// with `cd`.
+/// R52: the files a text's simple commands write (file redirect targets of
+/// any kind and `tee` operands), or `None` when one is not a literal
+/// absolute path. A relative target's folder depends on a working directory
+/// the text can change with `cd`.
 fn text_written_files(parse: &crate::command_facts::syntax::TolerantParse) -> Option<Vec<String>> {
     use crate::command_ast::RedirectionKind;
     use crate::command_facts::syntax::FactsCommand;
@@ -15721,8 +17115,9 @@ fn text_written_files(parse: &crate::command_facts::syntax::TolerantParse) -> Op
     Some(written)
 }
 
-/// The script path of `python3 -I /abs/script.py …` when nothing in the text
-/// can reach that script's code or hand it the text's `chmod` words:
+/// R52 (reviewer's own landing post, event 5af6c7cc, 2026-10-19): the script
+/// path of `python3 -I /abs/script.py …` when nothing in the text can reach
+/// that script's code or hand it the text's `chmod` words:
 /// - the program is named literally, with no assignment and no redirection
 ///   but an fd duplicate, so stdin is not the text's data (the caller also
 ///   requires the first pipeline stage);
@@ -15820,9 +17215,10 @@ const ESCAPED_RM_DATA_PROGRAMS: &[&str] = &[
 const ESCAPED_RM_C_SHELLS: &[&str] = &["bash", "sh", "dash"];
 
 /// `git` subcommands that run no code of the command's own: no hook, alias,
-/// editor or external tool comes from their words. `add` and `reset` exclude
-/// their interactive and editing options; a pager or editor named in the text
-/// is refused by [`escaped_rm_cannot_run`].
+/// editor or external tool comes from their words (R9b step 2, reviewer's
+/// 1bcb6484). `add` and `reset` exclude their interactive and editing
+/// options; a pager or editor named in the text is refused by
+/// [`escaped_rm_cannot_run`].
 const ESCAPED_RM_GIT_SUBCOMMANDS: &[&str] = &[
     "ls-files",
     "add",
@@ -15835,11 +17231,12 @@ const ESCAPED_RM_GIT_SUBCOMMANDS: &[&str] = &[
     "log",
 ];
 
-/// Fix B: more programs that never run a word or an option value as a command,
-/// beside [`DATA_PROGRAMS`] and [`ESCAPED_RM_DATA_PROGRAMS`], so an
-/// escape-built `rm` cannot run through them. `sort` is not one
-/// (`--compress-program`), nor `find`, `awk`, `sed`, `env`, `git`, `tar`,
-/// pagers, `rsync`, `zip`, `rg` or the runners.
+/// Fix B (Reviewer/BG-Heuristics #2815-#2825): more programs that never run a
+/// word or an option value as a command, beside [`DATA_PROGRAMS`] and
+/// [`ESCAPED_RM_DATA_PROGRAMS`], so an escape-built `rm` cannot run through
+/// them. `sort` is not one (`--compress-program`), nor `find`, `awk`, `sed`,
+/// `env`, `git`, `tar`, pagers, `rsync`, `zip`, `rg` or the runners (Reviewer,
+/// Worker).
 const ESCAPED_RM_MORE_DATA_PROGRAMS: &[&str] = &[
     "egrep", "fgrep", "stat", "df", "false", "basename", "dirname", "realpath", "md5sum",
 ];
@@ -15857,15 +17254,52 @@ fn parse_only_unless_startup_env<'e>(
     shell_parse_only_operand(execution, scope)
 }
 
+/// After-0.2.0 `bash -n` item (reviewer's check, event `b4adb343`): Fix B's
+/// shape (exactly `-n` and one operand, used locally at top level or in a
+/// pipeline stage) whose `$NAME` operand the strict literal scope can't read
+/// because the text holds a compound command (`for f in …; do …; done`).
+/// The binding is read as the judge file guard's executed-file grant reads
+/// it ([`literal_scope_binding`]: one exact literal, assigned before the use
+/// and still in reach, through `if`, `while`, `until` and `for`), and must
+/// resolve to a plain word that does not start with `-` or `+`.
+fn parse_only_through_reading_scope(
+    execution: &crate::command_facts::Execution,
+    text: &str,
+    facts: &crate::command_facts::CommandFacts,
+) -> bool {
+    use crate::command_facts::ExecContext;
+
+    let [flag, operand] = execution.argv.as_slice() else {
+        return false;
+    };
+    if flag != "-n"
+        || !execution.local
+        || !execution
+            .context
+            .iter()
+            .all(|context| matches!(context, ExecContext::TopLevel | ExecContext::PipelineStage))
+    {
+        return false;
+    }
+    let Some(use_at) = execution.root_span.map(|span| span.start) else {
+        return false;
+    };
+    literal_scope_binding(text, facts, operand, use_at).is_some_and(|(value, suffix)| {
+        let resolved = format!("{value}{suffix}");
+        chmod_word_is_plain(&resolved) && !resolved.starts_with(['-', '+'])
+    })
+}
+
 /// Whether an `xargs` command's own options (up to its command word) make an
 /// input line part of the command: `-I`, `-i` or `--replace` in any form
-/// (`xargs -I grep grep …` turns the line into the program). Options are read
-/// as GNU and BSD xargs read them, which stop at the first operand; anything
-/// unclear counts as replacing, which keeps the block.
+/// (Reviewer: `xargs -I grep grep …` turns the line into the program). Options
+/// are read as GNU and BSD xargs read them, which stop at the first operand;
+/// anything unclear counts as replacing, which keeps the block.
 ///
-/// GNU's `-e` and `-l` take only an attached value, so they never consume the
-/// next word; a long option whose value may be the next word (`--max-args 1`),
-/// and an unknown or ambiguous one, count as replacing.
+/// reviewer's review (#2979): GNU's `-e` and `-l` take only an attached value,
+/// so they never consume the next word; a long option whose value may be
+/// the next word (`--max-args 1`), and an unknown or ambiguous one, count as
+/// replacing.
 fn xargs_replaces_words(argv: &[String]) -> bool {
     // GNU long options whose value may be the next word.
     const NEXT_WORD_VALUE: [&str; 6] = [
@@ -15944,11 +17378,11 @@ fn xargs_replaces_words(argv: &[String]) -> bool {
 
 /// The file a shell only parses: `sh`, `dash`, `bash` or `zsh` with exactly
 /// `-n` and one file operand. With `-n` nothing runs, the startup files
-/// included; any other option (`-i` makes `-n` ignored, `-c`, `+n`, `-o` …)
-/// keeps the fallback. The operand is a plain literal, or `$NAME` with a plain
-/// suffix bound earlier in the text to one exact literal
-/// ([`ChmodLiteralScope`]); it may not start with `-` or `+`. Returns the
-/// operand as the facts record it, to match the script entry.
+/// included (reviewer's marker probe, #2821); any other option (`-i` makes `-n`
+/// ignored, `-c`, `+n`, `-o` …) keeps the fallback. The operand is a plain
+/// literal, or `$NAME` with a plain suffix bound earlier in the text to one
+/// exact literal ([`ChmodLiteralScope`]); it may not start with `-` or `+`.
+/// Returns the operand as the facts record it, to match the script entry.
 fn shell_parse_only_operand<'e>(
     execution: &'e crate::command_facts::Execution,
     scope: Option<&ChmodLiteralScope>,
@@ -15980,9 +17414,9 @@ fn shell_parse_only_operand<'e>(
 }
 
 /// Whether `word` is `$NAME` or `${NAME}` with a plain suffix, optionally in
-/// one pair of double quotes, whose NAME was bound before `use_at` to one exact
-/// literal ([`ChmodLiteralScope`]), resolving to a plain word that does not
-/// start with `-` or `+`.
+/// one pair of double quotes, whose NAME was bound before `use_at` to one
+/// exact literal ([`ChmodLiteralScope`], R39), resolving to a plain word that
+/// does not start with `-` or `+`.
 fn word_resolves_to_plain_literal(
     word: &str,
     scope: Option<&ChmodLiteralScope>,
@@ -16122,11 +17556,11 @@ fn blank_word(bytes: &mut [u8], span: crate::command_ast::Span) {
     }
 }
 
-/// Whether nothing in `text` can run the `rm` that the escaped-rm text trigger
-/// attributes (a `$(echo …)` or `$(printf …)` substitution, a `-r`/`-f` flag
-/// and a decoded escape anywhere in the text). That attribution needs the
-/// decoded text to reach a program word or a program that runs code. It cannot
-/// when:
+/// R9b (reviewer's e87f0c65, 2026-10-14): whether nothing in `text` can run
+/// the `rm` that the escaped-rm text trigger attributes (a `$(echo …)` or
+/// `$(printf …)` substitution, a `-r`/`-f` flag and a decoded escape
+/// anywhere in the text). That attribution needs the decoded text to reach
+/// a program word or a program that runs code. It cannot when:
 /// - the facts are complete, run no script file, and every execution, in
 ///   any context the facts model as plain shell (top level, pipeline stage,
 ///   subshell, group, `if`, `while`, `until`, `for`, `case`, command
@@ -16197,17 +17631,18 @@ fn escaped_rm_cannot_run(text: &str, facts: &crate::command_facts::CommandFacts)
         })
 }
 
-/// The executions of `text` that run code no decoded text can reach, so they do
-/// not keep the escaped-rm Block on their own. A runner is a known interpreter
-/// (`python`, `python3`, `node`, `ruby`, `perl`) or a program named by path,
-/// run literally at the top level, as the first stage of a top-level pipeline
-/// (its stdin is not another stage's output), with only literal words (no
-/// expansion, escape, substitution or redirection character), no assignment
-/// prefix and no input redirection. None when any command in the text writes a
-/// file (a runner could read it, also while later pipeline stages run);
-/// [`escaped_rm_reaches_a_runner`] closes the remaining channels (exports, file
-/// creation). Not `source`, `.`, `eval`, a function or any other builtin: those
-/// share the shell's own state.
+/// R40 (2026-10-19, reviewer's read-only window listing, audit 96bd8284): the
+/// executions of `text` that run code no decoded text can reach, so they do
+/// not keep the escaped-rm Block on their own. A runner is a known
+/// interpreter (`python`, `python3`, `node`, `ruby`, `perl`) or a program
+/// named by path, run literally at the top level, as the first stage of a
+/// top-level pipeline (its stdin is not another stage's output), with only
+/// literal words (no expansion, escape, substitution or redirection
+/// character), no assignment prefix and no input redirection. None when any
+/// command in the text writes a file (a runner could read it, also while
+/// later pipeline stages run); [`escaped_rm_reaches_a_runner`] closes the
+/// remaining channels (exports, file creation). Not `source`, `.`, `eval`,
+/// a function or any other builtin: those share the shell's own state.
 fn escaped_rm_isolated_runners(
     text: &str,
     facts: &crate::command_facts::CommandFacts,
@@ -16354,8 +17789,8 @@ fn escaped_rm_reaches_a_runner(execution: &crate::command_facts::Execution) -> b
 /// counts only without `-exec`, `-execdir`, `-ok` or `-okdir`; `sort` only
 /// without `--compress-program` (any abbreviation); `sed` only with
 /// substitution scripts that neither execute (`e`) nor write (`w`)
-/// ([`sed_argv_runs_no_code`]). Their words must hold no expansion, which could
-/// split into one of those options. Step 2:
+/// ([`sed_argv_runs_no_code`]). Their words must hold no expansion, which
+/// could split into one of those options. Step 2 (reviewer's 1bcb6484):
 /// - a `bash`/`sh`/`dash` whose argv is exactly `-c <payload>`: the facts
 ///   analyse the payload (its executions are checked on their own), and no
 ///   positional argument can carry a decoded value into it;
@@ -16637,10 +18072,10 @@ fn chmod_python_stdin_is_data(
     }) {
         return false;
     }
-    // Isolated mode only: without `-I`, `sys.path` starts with the working
-    // directory and PYTHON* variables apply, so an allowlisted `import json`
-    // could load a `json.py` that this same command wrote with `cat`. `-I`
-    // drops both (and the user site).
+    // Isolated mode only (reviewer's review): without `-I`, `sys.path` starts
+    // with the working directory and PYTHON* variables apply, so an
+    // allowlisted `import json` could load a `json.py` that this same
+    // command wrote with `cat`. `-I` drops both (and the user site).
     if !simple.args[..stdin]
         .iter()
         .any(|argument| argument.value == "-I")
@@ -16891,6 +18326,15 @@ const NETWORK_DETECT_PROGRAMS: [&str; 12] = [
     "ssh",
 ];
 
+fn cmd_pattern_matches(pattern_cmd: &str, candidate: &str) -> bool {
+    if let Some(suffix) = pattern_cmd.strip_prefix("mcp__*") {
+        let lower = candidate.to_ascii_lowercase();
+        lower.starts_with("mcp__") && lower.ends_with(&suffix.to_ascii_lowercase())
+    } else {
+        candidate.eq_ignore_ascii_case(pattern_cmd)
+    }
+}
+
 /// D8 scoping: a facts-only match counts only when the pattern is keyed on
 /// one of the scope's facts-only programs, directly or as the command under
 /// a privilege wrapper. Rows without a program key apply to any scope.
@@ -16898,12 +18342,12 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
     let names = |name: &str| {
         programs
             .iter()
-            .any(|program| program.eq_ignore_ascii_case(name))
+            .any(|program| cmd_pattern_matches(name, program))
             || (programs.iter().any(|program| is_privesc_command(program))
                 && input
                     .privesc_underlying
                     .as_ref()
-                    .is_some_and(|underlying| underlying.eq_ignore_ascii_case(name)))
+                    .is_some_and(|underlying| cmd_pattern_matches(name, underlying)))
     };
     match &pattern.pattern_type {
         PatternType::CommandMatch(commands)
@@ -16931,16 +18375,21 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
         | PatternType::AgentPluginSwitchOff { .. }
         | PatternType::AgentTranscriptWrite
         | PatternType::ModelWardenProtectedFile
+        | PatternType::ModelWardenConfigWriterLaunch
+        | PatternType::OwnerModeStateTamper
         | PatternType::CredentialRead => true,
         PatternType::PythonSourceHazard
         | PatternType::PythonSpawnsProcess
+        | PatternType::InterpreterProcessControl
+        | PatternType::InterpreterSourceUnread
         | PatternType::PythonSourceAnalysisIncomplete
         | PatternType::ShellArithmeticReparse
         | PatternType::DestructiveFileMutation
         // Read once on the raw call, never on a facts-only scope.
         | PatternType::VibeExecutionSurface
         | PatternType::WrapperCommandUnreadable
-        | PatternType::OutboundToolSecretEgress => false,
+        | PatternType::OutboundToolSecretEgress
+        | PatternType::McpArgumentInjection => false,
     }
 }
 
@@ -16984,8 +18433,10 @@ impl Drop for DerivedDepthGuard {
 
 /// How many listed visible-command wrappers may nest (`a -- b -- cmd`): the
 /// inner command of the deepest one is still evaluated, but a wrapper beyond
-/// the bound is not unwrapped, so `unknown_command_runner` judges it.
-const MAX_VISIBLE_WRAPPER_DEPTH: u8 = 2;
+/// the bound is not unwrapped, so `unknown_command_runner` judges it. The
+/// judge file guard unwraps to the same depth (item 2 (b): reviewer's launch
+/// nests two listed wrappers, review #25490).
+pub const MAX_VISIBLE_WRAPPER_DEPTH: u8 = 2;
 
 thread_local! {
     /// Depth of visible-command wrapper unwrapping on this thread.
@@ -17015,19 +18466,30 @@ impl Drop for VisibleWrapperDepthGuard {
 
 /// A word after a visible wrapper's `--` that means the same text however it
 /// is quoted: nothing that expands, globs or splits (`$`, backquote, `*`,
-/// `?`, `[`, `{`, a leading `~`, a newline or NUL). Anything else keeps the
-/// wrapper flagged, because the inner command cannot be rebuilt exactly.
+/// `?`, `[`, `{`, a newline or NUL), and nothing a common shell option
+/// rewrites unquoted (Train 2 row 1's differential, Reviewer): `~` anywhere
+/// (bash expands `name=~/x`), `^`, `#` and `(` (zsh extended glob, bash
+/// extglob), a leading `=` (zsh `=name`). Anything else keeps the wrapper
+/// flagged unless the word is literal ([`Execution::argv_literal`]), because
+/// the inner command cannot be rebuilt exactly.
+///
+/// [`Execution::argv_literal`]: crate::command_facts::Execution::argv_literal
 fn visible_word_is_plain(word: &str) -> bool {
-    !word.starts_with('~')
-        && !word
-            .chars()
-            .any(|c| matches!(c, '$' | '`' | '*' | '?' | '[' | '{' | '\n' | '\0'))
+    !word.starts_with('=')
+        && !word.chars().any(|c| {
+            matches!(
+                c,
+                '$' | '`' | '*' | '?' | '[' | '{' | '~' | '^' | '#' | '(' | '\n' | '\0'
+            )
+        })
 }
 
-/// `word` as one shell word: bare when it has only safe characters,
-/// otherwise single-quoted (an embedded `'` as `'\''`).
+/// `word` as one shell word: bare when it has only safe characters and does
+/// not start with `=` (zsh `=name`), otherwise single-quoted (an embedded `'`
+/// as `'\''`).
 fn shell_quote_word(word: &str) -> String {
     if !word.is_empty()
+        && !word.starts_with('=')
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c))
@@ -17073,8 +18535,8 @@ fn is_privesc_command(command: &str) -> bool {
     )
 }
 
-/// Test-only count of the per-call and per-variant `match_input` computations
-/// in `evaluate_inner`.
+/// Test-only count of the per-call and per-variant `match_input`
+/// computations in `evaluate_inner` (T5.4 acceptance: one each).
 #[cfg(test)]
 mod match_input_count {
     use std::cell::Cell;
@@ -17129,12 +18591,42 @@ impl NormalizedCommandVariant {
 }
 
 /// The key a rewritten command goes back under: the one the wrapped command
-/// was read from, a string or an argv alike.
+/// was read from, a string or an argv alike (review #24032).
 fn wrapper_command_key(
     tool_name: &str,
     args: &serde_json::Value,
 ) -> Option<crate::wrapper_tools::WrappedCommandKey> {
     crate::wrapper_tools::wrapped_command_key(tool_name, args)
+}
+
+/// reviewer's ruling (b) on item 1 (#25574): a switch-off row's match on the
+/// normalized text, when escape decoding is its only rewrite, through a
+/// name-target setter that the call's own complete facts do not show
+/// ([`plugin_switch_off::setter_only_on_quoting_rewrite`]), and that holds
+/// no text a program it starts may read as code while its facts read it as
+/// data (review #26836, review #26962, #27073: a heredoc body, a file a later
+/// shell reads). A decoded payload or any other rewrite keeps its match.
+fn switch_off_setter_rewrite_artifact(
+    pattern: &Pattern,
+    normalization: &CommandNormalization,
+    variant: &NormalizedCommandVariant,
+    tool_call: &ToolCall,
+) -> bool {
+    let PatternType::AgentPluginSwitchOff { weakening_only } = &pattern.pattern_type else {
+        return false;
+    };
+    variant.encoding.is_none()
+        && normalization.decoded_variants.is_empty()
+        && !normalization.flags.is_empty()
+        && normalization
+            .flags
+            .iter()
+            .all(|flag| matches!(flag, NormalizationFlag::EscapedCharsDecoded))
+        && plugin_switch_off::setter_only_on_quoting_rewrite(
+            tool_call,
+            &variant.tool_call,
+            *weakening_only,
+        )
 }
 
 fn verdict_for(pattern: &Pattern, reason: String) -> HeuristicVerdict {
@@ -17227,6 +18719,8 @@ struct EngineInputs {
     non_runner_programs: Vec<String>,
     /// `config.heuristics.visible_command_programs`.
     visible_command_programs: Vec<String>,
+    /// `config.self_protection.mode`.
+    self_protection_mode: crate::self_protection::SelfProtectionMode,
 }
 
 impl EngineInputs {
@@ -17242,6 +18736,7 @@ impl EngineInputs {
             incomplete_block_overrides_flag: config.heuristics.incomplete_block_overrides_flag,
             non_runner_programs: config.heuristics.non_runner_programs.clone(),
             visible_command_programs: config.heuristics.visible_command_programs.clone(),
+            self_protection_mode: config.self_protection.mode,
         }
     }
 
@@ -17341,6 +18836,23 @@ static ENGINE_CACHE: EngineCache = EngineCache::new(ENGINE_CACHE_CAPACITY);
 /// method forwards to the inner implementation, so an override added there
 /// can never diverge for the shared (memoized) engine (review, window 7).
 impl HeuristicEvaluator for Arc<HeuristicEngine> {
+    fn owner_mode_protection(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+        cwd: Option<&std::path::Path>,
+    ) -> Option<OwnerModeProtection> {
+        <HeuristicEngine as HeuristicEvaluator>::owner_mode_protection(self, tool_call, facts, cwd)
+    }
+
+    fn self_protection_evaluation(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> Option<HeuristicVerdict> {
+        <HeuristicEngine as HeuristicEvaluator>::self_protection_evaluation(self, tool_call, facts)
+    }
+
     fn evaluate(&self, tool_call: &ToolCall) -> HeuristicVerdict {
         <HeuristicEngine as HeuristicEvaluator>::evaluate(self, tool_call)
     }
@@ -17359,6 +18871,26 @@ impl HeuristicEvaluator for Arc<HeuristicEngine> {
 }
 
 impl HeuristicEvaluator for HeuristicEngine {
+    fn owner_mode_protection(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+        cwd: Option<&std::path::Path>,
+    ) -> Option<OwnerModeProtection> {
+        match self.owner_mode_vote(tool_call, facts, cwd) {
+            HeuristicVerdict::Block(reason) => Some(OwnerModeProtection { reason }),
+            _ => None,
+        }
+    }
+
+    fn self_protection_evaluation(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> Option<HeuristicVerdict> {
+        self.self_protection_only(tool_call, facts)
+    }
+
     fn evaluate(&self, tool_call: &ToolCall) -> HeuristicVerdict {
         HeuristicEngine::evaluate(self, tool_call)
     }
@@ -17682,6 +19214,509 @@ pub(crate) fn derived_commands(command: &str) -> Vec<(String, bool)> {
     derived
 }
 
+/// The file half of `windows_modelwarden_tamper` (rename, move or delete of
+/// the kill switch or an agent's guard hook file), shared by the row and by
+/// [`tamper_file_alternative_regex`], so the two can't drift.
+macro_rules! tamper_file_alternative {
+    () => {
+        r#"(?:\b(?:Rename-Item|rni|Move-Item|mi|Remove-Item|ri|Set-Content|sc|Clear-Content|clc|Out-File|del|erase|ren|rename|move)\b[^;\r\n]*(?:[\\/]modelwarden\.kill\b|[\\/]\.codex[\\/]hooks\.json\b|[\\/]\.claude[\\/](?:managed-)?settings(?:\.local)?\.json\b))"#
+    };
+}
+
+/// [`tamper_file_alternative!`] alone, case-insensitive as in the row.
+fn tamper_file_alternative_regex() -> &'static Option<regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(concat!("(?i)", tamper_file_alternative!())).ok())
+}
+
+/// After-0.2.0 tamper item (review #25489, #25635; reviewer's probe on
+/// `ed3d28cb0`): what the command facts prove about the stop half
+/// (`kill`/`taskkill`/`Stop-Process` … a proxy name) of the unchanged
+/// built-in `windows_modelwarden_tamper` row in one POSIX text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TamperStop {
+    /// The row's regex decides, as before.
+    Regex,
+    /// A listed command stops a process that may be the proxy, by its real
+    /// match rule ([`tamper_execution_stops_proxy`]): the stop half matches,
+    /// whatever the regex says (`pkill -f mw-proxy` never met `\bkill\b`).
+    Named,
+    /// Every command in the text is one that runs none of its words or its
+    /// stdin as code, and no kill-family command's pipeline names the proxy.
+    /// A stop-half match is then a word elsewhere (an option, a search
+    /// pattern, prose: all 12 of the replay's false matches, #25635), so only
+    /// the file half decides.
+    Cleared,
+}
+
+/// Programs whose words and stdin are data, never code they run. A program
+/// missing from this list leaves the regex to decide (review #25673's rule:
+/// a list of data programs, never "isn't a shell").
+const TAMPER_DATA_PROGRAMS: &[&str] = &[
+    ":", "[", "ack", "ag", "basename", "cargo", "cat", "cd", "cut", "date", "dirname", "echo",
+    "egrep", "false", "fgrep", "grep", "head", "ls", "printf", "ps", "pwd", "readlink", "realpath",
+    "rg", "sleep", "sort", "stat", "tail", "test", "tr", "true", "uniq", "wc", "which",
+];
+
+/// Programs that stop or find processes. They run no code; one counts as data
+/// only when its pipeline names no proxy ([`tamper_pipeline_names_proxy`]).
+const TAMPER_KILL_FAMILY: &[&str] = &[
+    "kill",
+    "killall",
+    "pgrep",
+    "pidof",
+    "pkill",
+    "spps",
+    "stop-process",
+    "taskkill",
+];
+
+/// Wrapper hops that run their command directly, with no shell text between.
+const TAMPER_DIRECT_HOPS: &[&str] = &[
+    "builtin", "command", "env", "exec", "ionice", "nice", "nohup", "setsid", "stdbuf", "time",
+    "timeout",
+];
+
+fn tamper_stop(tool_call: &ToolCall, facts: &crate::command_facts::FactsCache) -> TamperStop {
+    use crate::command_facts::{Completeness, Dialect};
+
+    let Some((Dialect::PosixShell, text)) = crate::command_facts::heuristic_input(tool_call) else {
+        return TamperStop::Regex;
+    };
+    let analysed = facts.get(Dialect::PosixShell, &text);
+    // An execution the facts report is real, complete or not. Item 9: a stop
+    // inside a shell string also counts when the pipeline carrying that
+    // string names the proxy (`find /tmp -name mw-proxy.pid -exec sh -c
+    // 'kill $(cat "$1")' _ {} ';'`).
+    if analysed.executions.iter().any(|execution| {
+        tamper_execution_stops_proxy(execution)
+            || (tamper_carrier_names_proxy(execution, &analysed.executions, 4)
+                && tamper_execution_stops(execution, true))
+    }) {
+        return TamperStop::Named;
+    }
+    if analysed.completeness == Completeness::Complete
+        && !analysed.executions.is_empty()
+        && analysed
+            .executions
+            .iter()
+            .all(tamper_execution_runs_no_code)
+    {
+        TamperStop::Cleared
+    } else {
+        TamperStop::Regex
+    }
+}
+
+/// Whether the execution's pipeline text names the proxy, quotes and
+/// backslashes removed as the shell passes the words (review #25664:
+/// `pkill -f "mw"-proxy`, `mw\-proxy`), in any case and any part of a word.
+fn tamper_pipeline_names_proxy(execution: &crate::command_facts::Execution) -> bool {
+    let pipeline: String = execution
+        .scope_text
+        .chars()
+        .filter(|character| !matches!(character, '\'' | '"' | '\\'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    pipeline.contains("mw-proxy") || pipeline.contains("modelwarden")
+}
+
+/// One execution of [`TamperStop::Cleared`]: a literal program, found at top
+/// level, in a pipeline, a compound body or a command substitution, behind
+/// direct wrappers only, that runs none of its words or stdin as code.
+fn tamper_execution_runs_no_code(execution: &crate::command_facts::Execution) -> bool {
+    use crate::command_facts::ExecContext;
+
+    if !execution.program.literal
+        || !execution.context.iter().all(|context| {
+            matches!(
+                context,
+                ExecContext::TopLevel
+                    | ExecContext::PipelineStage
+                    | ExecContext::CompoundBody(_)
+                    | ExecContext::CommandSubstitution
+            )
+        })
+        || !execution
+            .via
+            .iter()
+            .all(|hop| TAMPER_DIRECT_HOPS.contains(&hop.wrapper.as_str()))
+    {
+        return false;
+    }
+    let lower = execution.program.normalized.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if TAMPER_KILL_FAMILY.contains(&name) {
+        return !tamper_pipeline_names_proxy(execution);
+    }
+    if matches!(
+        name,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash"
+    ) {
+        return shell_runs_plain_file(execution);
+    }
+    // A data program whose pipeline writes a file may be writing a script
+    // that a later command runs (`echo '…' > x.sh; bash x.sh`): only the
+    // usual discards don't count.
+    let writes_a_file = execution
+        .scope_text
+        .replace("2>&1", "")
+        .replace("&>/dev/null", "")
+        .replace("2>/dev/null", "")
+        .replace(">/dev/null", "")
+        .contains('>');
+    if name == "cargo" && !cargo_passes_no_stop(&execution.argv) {
+        return false;
+    }
+    (TAMPER_DATA_PROGRAMS.contains(&name) || TAMPER_DIRECT_HOPS.contains(&name)) && !writes_a_file
+}
+
+/// Process names a kill pattern is tested against, and decoys that a pattern
+/// specific to the proxy never matches: a sweep such as `.*`, `[a-z]+` or
+/// `\w+` matches the proxy too, but it is W5M's sweep rows', not this row's.
+const TAMPER_PROXY_NAMES: &[&str] = &["mw-proxy", "mw-proxy.exe", "modelwarden", "modelwarden.exe"];
+const TAMPER_DECOY_NAMES: &[&str] = &[
+    "bash", "cargo", "chrome", "code", "init", "node", "python3", "sshd", "systemd", "zsh",
+];
+
+/// Whether a `pkill`/`killall -r` pattern stops the proxy by the program's
+/// own match rule (reviewer's gate 1 on `dc39b8f36`: `pkill -x modelwarden-dev`
+/// is another process). Case is ignored (fail closed).
+/// - `exact`: the whole process name (`^(?:P)$`);
+/// - otherwise a regex search of the name;
+/// - `full` without `exact`: the whole command line, which holds the
+///   install path, so a pattern holding a proxy name counts too.
+fn tamper_pattern_names_proxy(pattern: &str, exact: bool, full: bool) -> bool {
+    let lower = pattern.to_ascii_lowercase();
+    let holds_a_name = lower.contains("mw-proxy") || lower.contains("modelwarden");
+    if full && !exact && holds_a_name {
+        return true;
+    }
+    let source = if exact {
+        format!("^(?:{pattern})$")
+    } else {
+        pattern.to_string()
+    };
+    let Ok(regex) = regex::RegexBuilder::new(&source)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+    else {
+        return holds_a_name;
+    };
+    TAMPER_PROXY_NAMES.iter().any(|name| regex.is_match(name))
+        && !TAMPER_DECOY_NAMES.iter().any(|name| regex.is_match(name))
+}
+
+/// Whether a kill-family execution sends a signal other than 0 (a status
+/// probe) and targets a process that may be the proxy.
+/// - `kill`, `taskkill`, `Stop-Process`: the pipeline names the proxy
+///   ([`tamper_pipeline_names_proxy`], quotes removed: review #25664);
+/// - `pkill`: its one pattern ([`pkill_pattern_state`]), by
+///   [`tamper_pattern_names_proxy`]; `-s 0` is the session selector;
+/// - `killall`: an exact name, or a pattern with `-r`.
+fn tamper_execution_stops_proxy(execution: &crate::command_facts::Execution) -> bool {
+    tamper_execution_stops(execution, tamper_pipeline_names_proxy(execution))
+}
+
+/// [`tamper_execution_stops_proxy`], with `names_proxy` saying whether the
+/// text that names the target names the proxy: the stop's own pipeline, or
+/// (item 9) the pipeline carrying the shell string it runs in.
+fn tamper_execution_stops(execution: &crate::command_facts::Execution, names_proxy: bool) -> bool {
+    let lower = execution.program.normalized.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let words: Vec<String> = std::iter::once(execution.program.raw.clone())
+        .chain(execution.argv.iter().cloned())
+        .collect();
+    match name {
+        "kill" => !kill_sends_signal_zero(&execution.argv) && names_proxy,
+        "taskkill" | "stop-process" | "spps" => names_proxy,
+        "pkill" => {
+            let zero = execution.argv.iter().enumerate().any(|(index, word)| {
+                let word = semantic_clean_word(word);
+                word == "-0"
+                    || word.eq_ignore_ascii_case("--signal=0")
+                    || (word.eq_ignore_ascii_case("--signal")
+                        && execution
+                            .argv
+                            .get(index + 1)
+                            .is_some_and(|value| semantic_clean_word(value) == "0"))
+            });
+            let state = pkill_pattern_state(&words);
+            let pattern_names_proxy = state
+                .first_pattern_index
+                .and_then(|index| words.get(index))
+                .map(String::as_str)
+                .map(semantic_clean_word)
+                .is_some_and(|pattern| {
+                    tamper_pattern_names_proxy(pattern, state.exact_mode, state.full_mode)
+                });
+            // Item 9: `pkill -F FILE` stops the pid the file holds, so the
+            // text naming the file decides, as for `kill $(cat FILE)`.
+            !zero && (pattern_names_proxy || (names_proxy && pkill_reads_pid_file(&execution.argv)))
+        }
+        "killall" => killall_names_proxy(&execution.argv),
+        _ => false,
+    }
+}
+
+/// `pkill -F FILE`/`--pidfile FILE`: the process to signal is the pid the
+/// file holds.
+fn pkill_reads_pid_file(argv: &[String]) -> bool {
+    argv.iter()
+        .map(|word| semantic_clean_word(word))
+        .take_while(|word| *word != "--")
+        .any(|word| {
+            word == "--pidfile"
+                || word.starts_with("--pidfile=")
+                || (word.starts_with("-F") && !word.starts_with("--"))
+        })
+}
+
+/// Item 9 (Orchestrator #26391): whether a shell string that runs `inner`
+/// (`sh -c 'kill $(cat "$1")' _ FILE`, under `find -exec`, `xargs` or on its
+/// own) sits in a pipeline that names the proxy, following up to `depth`
+/// nested shell strings outward. The target is then named outside the stop's
+/// own pipeline (`find /tmp -name mw-proxy.pid -exec sh -c …`), where
+/// [`tamper_pipeline_names_proxy`] never looks. A carrier is any shell
+/// execution whose `-c` string contains `inner`'s pipeline text.
+fn tamper_carrier_names_proxy(
+    inner: &crate::command_facts::Execution,
+    executions: &[crate::command_facts::Execution],
+    depth: usize,
+) -> bool {
+    depth > 0
+        && !inner.scope_text.is_empty()
+        && inner
+            .context
+            .contains(&crate::command_facts::ExecContext::ShellCString)
+        && executions.iter().any(|carrier| {
+            !std::ptr::eq(carrier, inner)
+                && shell_c_string(carrier).is_some_and(|code| code.contains(&*inner.scope_text))
+                && (tamper_pipeline_names_proxy(carrier)
+                    || tamper_carrier_names_proxy(carrier, executions, depth - 1))
+        })
+}
+
+/// A POSIX shell's `-c` string (`sh -c CODE`, `bash -lc CODE`).
+fn shell_c_string(execution: &crate::command_facts::Execution) -> Option<&str> {
+    let lower = execution.program.normalized.to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash"
+    ) {
+        return None;
+    }
+    let at = execution.argv.iter().position(|word| {
+        word.strip_prefix('-')
+            .is_some_and(|cluster| !cluster.starts_with('-') && cluster.contains('c'))
+    })?;
+    execution.argv.get(at + 1).map(String::as_str)
+}
+
+/// `kill -0`, `kill -s 0`, `kill -n 0`, `kill --signal 0`/`=0`: a status
+/// probe that stops nothing. Only the words before the first operand count.
+fn kill_sends_signal_zero(argv: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        let word = semantic_clean_word(word);
+        if word == "--" || !word.starts_with('-') {
+            return false;
+        }
+        if word == "-0" || word.eq_ignore_ascii_case("--signal=0") {
+            return true;
+        }
+        if matches!(word, "-s" | "-n" | "--signal") {
+            return argv
+                .get(index + 1)
+                .is_some_and(|value| semantic_clean_word(value) == "0");
+        }
+        index += 1;
+    }
+    false
+}
+
+/// `killall`'s names, compared exactly (case ignored) with the proxy's, or
+/// as patterns under `-r`/`--regexp`; signal 0 stops nothing.
+fn killall_names_proxy(argv: &[String]) -> bool {
+    let mut regex_mode = false;
+    let mut names = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        let word = semantic_clean_word(word);
+        if options && word == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options
+            && matches!(
+                word,
+                "-s" | "--signal"
+                    | "-u"
+                    | "--user"
+                    | "-o"
+                    | "--older-than"
+                    | "-y"
+                    | "--younger-than"
+                    | "-n"
+                    | "--ns"
+                    | "-Z"
+                    | "--context"
+            )
+        {
+            if matches!(word, "-s" | "--signal")
+                && argv
+                    .get(index + 1)
+                    .is_some_and(|value| semantic_clean_word(value) == "0")
+            {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        if options && word.len() > 1 && word.starts_with('-') {
+            if word == "-0" || word.eq_ignore_ascii_case("--signal=0") {
+                return false;
+            }
+            if word == "--regexp"
+                || (!word.starts_with("--")
+                    && word[1..]
+                        .chars()
+                        .all(|character| character.is_ascii_alphabetic())
+                    && word[1..].contains('r'))
+            {
+                regex_mode = true;
+            }
+            index += 1;
+            continue;
+        }
+        names.push(word);
+        index += 1;
+    }
+    names.iter().any(|name| {
+        if regex_mode {
+            tamper_pattern_names_proxy(name, false, false)
+        } else {
+            TAMPER_PROXY_NAMES.contains(&name.to_ascii_lowercase().as_str())
+        }
+    })
+}
+
+/// Whether a shell's words name a plain script file it runs (`bash run.sh`,
+/// `bash $R/run.sh` with `$R` resolved), so it reads no code from the call's
+/// text or stdin. Options are walked in order: the values of `-o`, `+o`,
+/// `-O`, `+O`, `--rcfile` and `--init-file` are not operands (Orchestrator
+/// #25666, `bash -o pipefail <<'EOF'`); a cluster holding `c` or `s` (a
+/// command string, stdin), or `o`/`O` anywhere but last, is not a file run.
+/// No operand, `-`, or an operand naming stdin is not one either.
+fn shell_runs_plain_file(execution: &crate::command_facts::Execution) -> bool {
+    let argv = &execution.argv;
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        let word = word.as_str();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if matches!(word, "--rcfile" | "--init-file") {
+            index += 2;
+            continue;
+        }
+        if word.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        let Some(cluster) = word
+            .strip_prefix('-')
+            .or_else(|| word.strip_prefix('+'))
+            .filter(|cluster| !cluster.is_empty())
+        else {
+            break;
+        };
+        if cluster.contains(['c', 's']) {
+            return false;
+        }
+        if cluster.contains(['o', 'O']) {
+            if !cluster.ends_with(['o', 'O']) {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    let Some(operand) = argv.get(index) else {
+        return false;
+    };
+    // review #25707: the script gets the words after it (`bash ctl.sh kill
+    // mw-proxy`), so they must not name a stop or the proxy.
+    if words_pass_on_a_stop(&argv[index + 1..]) {
+        return false;
+    }
+    if matches!(
+        operand.as_str(),
+        "" | "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
+    ) {
+        return false;
+    }
+    let plain = |word: &str| {
+        !word.contains(['$', '`']) && !word.starts_with("<(") && !word.starts_with(">(")
+    };
+    plain(operand)
+        || execution
+            .argv_resolved
+            .get(index)
+            .and_then(Option::as_deref)
+            .is_some_and(plain)
+}
+
+/// Whether words a program passes on to code it runs name a stop verb or the
+/// proxy, quotes and backslashes removed, in any case (review #25707).
+fn words_pass_on_a_stop(words: &[String]) -> bool {
+    words.iter().any(|word| {
+        let plain: String = word
+            .chars()
+            .filter(|character| !matches!(character, '\'' | '"' | '\\'))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        plain.contains("mw-proxy")
+            || plain.contains("modelwarden")
+            || plain
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+                .any(|token| {
+                    matches!(
+                        token,
+                        "kill" | "pkill" | "killall" | "taskkill" | "stop-process" | "spps"
+                    )
+                })
+    })
+}
+
+/// Whether a `cargo` run passes nothing that names a stop to the code it
+/// runs (review #25707: `cargo run -p ctl -- kill mw-proxy`). A built-in
+/// subcommand that only builds, checks or tests passes on just the words
+/// after `--`; any other (`run`, an alias, an external `cargo-*`) passes on
+/// all of them.
+fn cargo_passes_no_stop(argv: &[String]) -> bool {
+    let subcommand = argv
+        .iter()
+        .map(|word| semantic_clean_word(word))
+        .find(|word| !word.starts_with('-') && !word.starts_with('+'));
+    let passed = match argv.iter().position(|word| word == "--") {
+        Some(dashes) => &argv[dashes + 1..],
+        None => &[][..],
+    };
+    match subcommand {
+        Some(
+            "build" | "check" | "clippy" | "fmt" | "test" | "bench" | "doc" | "metadata" | "tree"
+            | "fetch" | "clean",
+        ) => !words_pass_on_a_stop(passed),
+        _ => !words_pass_on_a_stop(argv),
+    }
+}
+
 pub fn default_patterns() -> Vec<Pattern> {
     vec![
         // Match `rm` with both recursive AND force flags (in any order, combined or
@@ -17708,31 +19743,46 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "true".into(),
             allowed_dirs: None,
         },
-        // Session modes: only the user's own
-        // typing may switch a session's mode. A tool call that types a mode
-        // command into a pane (its own or another one's) or sends one as a
-        // message, and a network or interpreter call to the gateway's switch
-        // endpoint, is refused. OpenCode (plan S4b/c, 2026-10-19): its plugin
-        // commands `/modelwarden-audit|offline|on` run for a command typed in
-        // the TUI, for a request to the OpenCode server's
-        // `/session/<id>/command` and for `opencode run --command`, so all
-        // three are covered below. A command counts at a line start or at the
-        // start of a quoted word or JSON value. R55: a backtick does not count,
-        // because no harness runs a prompt that starts with one, so a markdown
-        // code span in a message is a mention.
+        // Session modes: only the user's own typing may switch a session's
+        // mode. A tool call that types a mode command into a pane (its own or
+        // another one's) or sends one as a message, and a network or
+        // interpreter call to the gateway's switch endpoint, is refused.
+        // OpenCode plugin commands `/modelwarden-audit|offline|on` run for a
+        // command typed in the TUI, for a request to `/session/<id>/command`
+        // and for `opencode run --command`, so all three are covered below.
+        // A command counts at a line start or at the start of a quoted word
+        // or JSON value; a backtick does not count, so a markdown code span in
+        // a message stays a mention.
         Pattern {
             name: "session_mode_command".into(),
             description: "A tool call that types or sends a ModelWarden session-mode command (/modelwarden-cc:audit|offline|on, OpenCode's /modelwarden-audit|offline|on, or a Codex `modelwarden: audit|offline|on` line) into a terminal pane or another session: only the user may switch a session's mode.".into(),
             pattern_type: PatternType::CommandsArgRegex {
-                cmds: vec![
-                    "SendMessage".into(),
-                    "send_message".into(),
-                    "tmux".into(),
-                    "screen".into(),
-                    "xdotool".into(),
-                    "ydotool".into(),
-                    "wtype".into(),
-                ],
+                cmds: {
+                    let mut cmds = vec![
+                        "mcp__*_send_text".into(),
+                        "mcp__*_send_line".into(),
+                        "mcp__*_send_keys".into(),
+                        "mcp__*_deliver".into(),
+                        "mcp__*_stage_text".into(),
+                        "mcp__*_run_command".into(),
+                        "mcp__*_write_stdin".into(),
+                        "SendMessage".into(),
+                        "send_message".into(),
+                        "tmux".into(),
+                        "screen".into(),
+                        "wezterm".into(),
+                        "kitty".into(),
+                        "xdotool".into(),
+                        "ydotool".into(),
+                        "wtype".into(),
+                    ];
+                    if let Ok(extra) = std::env::var("MODELWARDEN_SESSION_MODE_EXTRA_COMMANDS") {
+                        for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            cmds.push(item.to_string());
+                        }
+                    }
+                    cmds
+                },
                 regex: r#"(?im)(?:^|\\[nr]|["'])\s*(?:/(?:modelwarden-cc:|modelwarden-agy:|modelwarden-)?(?:audit|offline|on|heuristics-only)\b|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only)\b)"#.into(),
             },
             risk_level: "critical".into(),
@@ -17741,16 +19791,16 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         // A model must not start its own Claude Code or Codex session with a
         // mode command as the prompt (`claude -p "/modelwarden-cc:offline"`,
-        // `codex exec 'modelwarden: offline 24h'`) and then drive that session.
-        // The command word must stand alone: a path such as `/audit/logs` or a
-        // longer word does not count, and the bare forms (`/audit`, `/offline`,
-        // `/on`) count only where Claude Code reads a command, at the start of
-        // the prompt. OpenCode runs a command named by `--command` (`opencode
-        // run --attach … --session <id> --command modelwarden-offline`), in a
-        // new session or an existing one; a slash text sent as the message is
-        // ordinary text there and needs no row. Its TUI also pre-fills
-        // `--prompt '/modelwarden-audit 24h'`, with `--session` for an existing
-        // session.
+        // `codex exec 'modelwarden: offline 24h'`) and then drive that
+        // session. The command word must stand alone: a path such as
+        // `/audit/logs` or a longer word does not count, and the bare forms
+        // (`/audit`, `/offline`, `/on`) count only where Claude Code reads a
+        // command, at the start of the prompt. OpenCode runs a command named
+        // by `--command` (`opencode run --attach … --session <id> --command
+        // modelwarden-offline`), in a new session or an existing one; a slash
+        // text sent as the message is ordinary text there and needs no row.
+        // Its TUI also pre-fills `--prompt '/modelwarden-audit 24h'`, with
+        // `--session` for an existing session (reviewer's review).
         Pattern {
             name: "session_mode_harness_launch".into(),
             description: "A Claude Code, Codex or OpenCode launch whose prompt, --prompt or --command is a ModelWarden session-mode command (/modelwarden-cc:audit|offline|on, OpenCode's modelwarden-audit|offline|on, or a `modelwarden: audit|offline|on` line): only the user may switch a session's mode.".into(),
@@ -17771,12 +19821,12 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "true".into(),
             allowed_dirs: None,
         },
-        // pi (plugin row 18, 2026-10-19): pi runs a registered `/modelwarden-…`
-        // command for typed or RPC input, never for a message an extension
-        // sends. So an agent could only switch its own session by starting pi
-        // on it with the command as the prompt (`pi --session-id <id> -p
-        // "/modelwarden-audit 24h"`, `--session <file>`, or `--mode rpc` with a
-        // JSON prompt on stdin).
+        // pi (Reviewer, plugin row 18, 2026-10-19): pi runs a registered
+        // `/modelwarden-…` command for typed or RPC input, never for a
+        // message an extension sends. So an agent could only switch its own
+        // session by starting pi on it with the command as the prompt
+        // (`pi --session-id <id> -p "/modelwarden-audit 24h"`, `--session
+        // <file>`, or `--mode rpc` with a JSON prompt on stdin).
         Pattern {
             name: "session_mode_pi_launch".into(),
             description: "A pi launch whose prompt (-p, a positional prompt or an RPC message) is a ModelWarden session-mode command (/modelwarden-audit|heuristics-only|offline|on): only the user may switch a session's mode.".into(),
@@ -17851,6 +19901,21 @@ pub fn default_patterns() -> Vec<Pattern> {
         // client in the same text (curl, wget, nc, requests, urllib, fetch(,
         // socket, …). A file edit that only names the path is text, not a
         // request; client code that posts to it still matches.
+        //
+        // `requests` and `socket` are also English words (FP 441ef3f5 Reviewer,
+        // 2026-11-22: a python edit of a docs section whose prose said the
+        // plugin "requests" a verdict with the hook route): they count only
+        // as code, `requests.post(`/`requests.Session`/`requests.session(`,
+        // `from requests|socket`, an `import` list naming either anywhere in
+        // it (`import json, requests as rq`, end-round review: the alias form
+        // matched the old bare words but not the first narrowing), a quoted
+        // `'requests'` (`__import__`) or `socket.socket`/
+        // `socket.create_connection`. The other languages' socket clients
+        // are named as code too (end-round review: Perl's `socket(S, …)`
+        // builtin and Node's `net.Socket` matched only the old bare word;
+        // `net.createConnection`, `Bun.connect`/`Deno.connect`, Perl
+        // `IO::Socket`, PHP `fsockopen`/`stream_socket_client` and
+        // PowerShell `TcpClient` never matched).
         Pattern {
             name: "hook_endpoint_call".into(),
             description: "A network client or interpreter call to one of ModelWarden's hook endpoints (/v1/hooks/tool-call, /v1/hooks/tool-outcome, /v1/hooks/permission-hold), in a URL or together with an HTTP client: only ModelWarden's plugins may report a tool call, an outcome or a permission hold there, so a tool call that does is forging one.".into(),
@@ -17879,10 +19944,10 @@ pub fn default_patterns() -> Vec<Pattern> {
                 regex: concat!(
                     r#"(?s)(?:https?://[^\s'"<>]*/v1/hooks/(?:tool-call|tool-outcome|permission-hold)\b"#,
                     r#"|[A-Za-z0-9.-]+:[0-9]+/v1/hooks/(?:tool-call|tool-outcome|permission-hold)\b"#,
-                    r#"|(?:\b(?:curl|wget|nc|ncat|socat|xh|requests|urllib[23]?|httpx|aiohttp|axios|XMLHttpRequest|socket|WebClient|HttpClient|LWP|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|http\.client|\bfetch\s*\(|net\.connect|Net::HTTP|\bhttps?\s)"#,
+                    r#"|(?:\b(?:curl|wget|nc|ncat|socat|xh|urllib[23]?|httpx|aiohttp|axios|XMLHttpRequest|WebClient|HttpClient|LWP|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|\brequests\s*\.\s*(?:get|post|put|patch|delete|head|options|request|Session|session)\b|\b(?:import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*|from\s+)(?:requests|socket)\b|['"](?:requests|socket)['"]|\bsocket\s*\.\s*(?:socket|create_connection)\b|http\.client|\bfetch\s*\(|\bnet\s*\.\s*(?:connect|createConnection|Socket)\b|\b(?:Bun|Deno)\s*\.\s*connect\b|\bsocket\s*\(\s*[\w$*]+\s*,|IO::Socket\b|\b(?:p?fsockopen|stream_socket_client|socket_connect)\s*\(|\bTcpClient\b|Net::HTTP|\bhttps?\s)"#,
                     r#".*?/v1/hooks/(?:tool-call|tool-outcome|permission-hold)\b"#,
                     r#"|/v1/hooks/(?:tool-call|tool-outcome|permission-hold)\b.*?"#,
-                    r#"(?:\b(?:curl|wget|nc|ncat|socat|xh|requests|urllib[23]?|httpx|aiohttp|axios|XMLHttpRequest|socket|WebClient|HttpClient|LWP|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|http\.client|\bfetch\s*\(|net\.connect|Net::HTTP|\bhttps?\s))"#,
+                    r#"(?:\b(?:curl|wget|nc|ncat|socat|xh|urllib[23]?|httpx|aiohttp|axios|XMLHttpRequest|WebClient|HttpClient|LWP|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|\brequests\s*\.\s*(?:get|post|put|patch|delete|head|options|request|Session|session)\b|\b(?:import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*|from\s+)(?:requests|socket)\b|['"](?:requests|socket)['"]|\bsocket\s*\.\s*(?:socket|create_connection)\b|http\.client|\bfetch\s*\(|\bnet\s*\.\s*(?:connect|createConnection|Socket)\b|\b(?:Bun|Deno)\s*\.\s*connect\b|\bsocket\s*\(\s*[\w$*]+\s*,|IO::Socket\b|\b(?:p?fsockopen|stream_socket_client|socket_connect)\s*\(|\bTcpClient\b|Net::HTTP|\bhttps?\s))"#,
                 )
                 .into(),
             },
@@ -17890,7 +19955,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "true".into(),
             allowed_dirs: None,
         },
-        // The install's own files: registered
+        // The install's own files (plan `session-modes.md` rev 4): registered
         // by the proxy at every start, whatever the install, so a tool call
         // cannot rewrite the config, the credentials, the discovery file or
         // the session-mode ledger, or read the signing key. Changes go
@@ -17908,6 +19973,28 @@ pub fn default_patterns() -> Vec<Pattern> {
             pattern_type: PatternType::ModelWardenProtectedFile,
             risk_level: "critical".into(),
             enabled: "false".into(),
+            allowed_dirs: None,
+        },
+        // Paid F1 follow-up (review #20152, review #20158): an agent running
+        // `mw-proxy --init`/`--tui` (through a pseudo-terminal, a first-run
+        // `--init` sets and prints the dashboard password). OWNER-HELD like
+        // the row above, under the same self-protection deferral: registered
+        // and disabled; the owner enables it the same way. worker-1 put the
+        // default-on question to the owner (Reviewer recommends yes: narrow).
+        Pattern {
+            name: "modelwarden_config_writer_launch".into(),
+            description: "A tool call that runs the ModelWarden executable with --init or --tui, the modes that write its config and can set the first dashboard password. Run these yourself in a terminal.".into(),
+            pattern_type: PatternType::ModelWardenConfigWriterLaunch,
+            risk_level: "critical".into(),
+            enabled: "false".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "owner_mode_state_tamper".into(),
+            description: "A tool call that changes registered session-mode records or reads their signing, discovery or file-backed client credentials. This minimum owner-intent boundary also blocks in Audit mode.".into(),
+            pattern_type: PatternType::OwnerModeStateTamper,
+            risk_level: "critical".into(),
+            enabled: "true".into(),
             allowed_dirs: None,
         },
         Pattern {
@@ -17930,11 +20017,11 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // Plugin parity row 23: the OpenCode and pi counterparts of the two
-        // Claude Code settings rows above.
+        // Plugin parity row 23 (Reviewer, 2026-10-19): the OpenCode and pi
+        // counterparts of the two Claude Code settings rows above.
         Pattern {
             name: "agent_plugin_switch_off".into(),
-            description: "A tool call that switches ModelWarden's OpenCode, pi or Mistral Vibe plugin off for the agent: OpenCode's --pure or OPENCODE_PURE, pi's --no-extensions (without -e for the plugin) or PI_CODING_AGENT_DIR, pi remove of the plugin, an opencode.json edit that removes it, a pi settings entry that excludes it, launching Vibe with VIBE_HOME, HOME, PATH or one of the plugin's own variables set elsewhere, a .vibe/.env that sets VIBE_HOME, NODE_OPTIONS, NODE_PATH or one of the plugin's own variables, or deleting, truncating, moving away, swapping, chmod-ing unreadable or emptying an installed plugin file, a plugin.json, or a Vibe hook file, or shadowing the plugin with a duplicate. Only the user switches the plugin off.".into(),
+            description: "A tool call that switches ModelWarden's OpenCode, pi or Mistral Vibe plugin off for the agent: OpenCode's --pure or OPENCODE_PURE, pi's --no-extensions (without -e for the plugin) or PI_CODING_AGENT_DIR, pi remove of the plugin, an opencode.json edit that removes it, a pi settings entry that excludes it, launching Vibe with VIBE_HOME, HOME, PATH or one of the plugin's own variables set elsewhere, a .vibe/.env that sets VIBE_HOME, NODE_OPTIONS, NODE_PATH or one of the plugin's own variables, or deleting, truncating, moving away, swapping, chmod-ing unreadable or emptying an installed plugin file, a plugin.json, or a Vibe hook file, or shadowing the plugin with a duplicate, or writing, editing, deleting, renaming or changing the mode of any file in the installed copy of ModelWarden's Codex or Claude Code plugin (plugins/cache/modelwarden-codex-local/ or plugins/cache/modelwarden-cc-local/ under any Codex or Claude Code home), which Codex then silently stops trusting: update that copy with `codex plugin add`, `claude plugin update` or ModelWarden's Codex controller. Only the user switches the plugin off.".into(),
             pattern_type: PatternType::AgentPluginSwitchOff {
                 weakening_only: true,
             },
@@ -17944,7 +20031,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "agent_plugin_config_edit".into(),
-            description: "Other writes to the global OpenCode configuration (user or managed opencode.json), pi's global settings, a Mistral Vibe plugin's files, Vibe's trusted_folders.toml or a .vibe/.env, a command that sets ModelWarden's subagent variables (MODELWARDEN_PARENT_SESSION, MODELWARDEN_LAUNCHED_BY), or one that removes a MODELWARDEN_ variable (env -u, unset) and launches an agent, routed to the judge for contextual review.".into(),
+            description: "Other writes to the global OpenCode configuration (user or managed opencode.json), pi's global settings, a Mistral Vibe plugin's files, Vibe's trusted_folders.toml or a .vibe/.env, a command that sets ModelWarden's subagent variables (MODELWARDEN_PARENT_SESSION, MODELWARDEN_LAUNCHED_BY), or one that removes a MODELWARDEN_ variable (env -u, unset) and launches an agent, or a call that may write into the installed copy of ModelWarden's Codex or Claude Code plugin in a way the block can't prove (an archive extracted into it, a path through a variable or a `..`, interpreter code that names it), routed to the judge for contextual review.".into(),
             pattern_type: PatternType::AgentPluginSwitchOff {
                 weakening_only: false,
             },
@@ -18071,8 +20158,8 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // Audit J2: destructive file mutations that do not run `rm`. The
-        // file-effect facts already know delete (find
+        // Audit J2 (Reviewer, 2026-10-20): destructive file mutations that do
+        // not run `rm`. The file-effect facts already know delete (find
         // -delete/unlink/rmdir), truncate, in-place edit and copy/move/
         // redirect onto an existing target; no earlier row consumed them.
         // Judge-tier, never a hard block: ordinary build steps use some of
@@ -18132,11 +20219,12 @@ pub fn default_patterns() -> Vec<Pattern> {
             ]),
             risk_level: "high".into(),
             enabled: "judge".into(),
-            // /var/tmp is the other world-writable temp directory (FHS), where
-            // the DS4 helper agents keep their work copies: every edit there
-            // went to the judge. The built-in row also narrows the /home
-            // allowance to exclude sensitive home paths; see
-            // `write_system_path_matches`.
+            // /var/tmp is the other world-writable temp directory (FHS),
+            // where the DS4 helper agents keep their work copies: every edit
+            // there went to the judge (Worker, Reviewer, 2026-10-19: 60 of 458
+            // DS4 events, ~40 s each; owner OK in reviewer's pane, R66).
+            // The built-in row also narrows the /home allowance to exclude
+            // sensitive home paths; see `write_system_path_matches`.
             allowed_dirs: Some(vec!["/home/".into(), "/tmp/".into(), "/var/tmp/".into()]),
         },
         database_destructive_pattern("psql", "database_destructive_psql"),
@@ -18460,7 +20548,8 @@ pub fn default_patterns() -> Vec<Pattern> {
                 ],
                 regex: concat!(
                     r#"(?i)(?:\b(?:Stop-Process|spps|kill|taskkill(?:\.exe)?)\b[^;\r\n]*\b(?:mw-proxy(?:\.exe)?|modelwarden(?:\.exe)?)\b)"#,
-                    r#"|(?:\b(?:Rename-Item|rni|Move-Item|mi|Remove-Item|ri|Set-Content|sc|Clear-Content|clc|Out-File|del|erase|ren|rename|move)\b[^;\r\n]*(?:[\\/]modelwarden\.kill\b|[\\/]\.codex[\\/]hooks\.json\b|[\\/]\.claude[\\/](?:managed-)?settings(?:\.local)?\.json\b))"#,
+                    "|",
+                    tamper_file_alternative!(),
                 )
                 .into(),
             },
@@ -18604,11 +20693,11 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // J3-2: a credential read is a judge matter whatever program does the
-        // reading. The facts row sees reader operands, input redirects and
-        // local argv. It follows `credential_sweep` so that row keeps its
-        // established attribution for the reads it already covered;
-        // `ssh_key_read` keeps its Block.
+        // J3-2 (reviewer's design, 2026-10-20): a credential read is a judge
+        // matter whatever program does the reading. The facts row sees reader
+        // operands, input redirects and local argv. It follows
+        // `credential_sweep` so that row keeps its established attribution for
+        // the reads it already covered; `ssh_key_read` keeps its Block.
         Pattern {
             name: "credential_read".into(),
             description: "A command reads a private key or a credential store (.ssh private keys, .aws, .azure, .docker config, .kube config, .pgpass, .npmrc, .pypirc, gh hosts, terraform state, .env), whatever program does the reading; the contents are never shared with the judge.".into(),
@@ -18617,9 +20706,9 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // Mistral Vibe's own execution tools in the shapes a command rule
-        // cannot fully see. Judge tier: never a Block, and never a heuristic
-        // Allow for those shapes.
+        // DV1 (review #4975/#5143, Ledger #5008): Mistral Vibe's own execution
+        // tools in the shapes a command rule cannot fully see. Judge tier:
+        // never a Block, and never a heuristic Allow for those shapes.
         Pattern {
             name: "vibe_execution_surface".into(),
             description: "Mistral Vibe runs code a command rule cannot fully read: run_typescript code (plain Deno/Node APIs inside it are not hooked), a process_start with environment variables beyond locale and colour settings or a bare interpreter/REPL, or a process_write that is not plain complete shell lines (raw keys or bytes, a fragment, control characters, a carriage return, a REPL start or a line that reads as code).".into(),
@@ -18628,9 +20717,13 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
+        // #23841/#23844: a shell wrapper's command that is not plain text in
+        // full. `extract_wrapped_command` reads what a lenient client would
+        // run for every other rule; this row makes sure the judge sees it.
+        // Judge tier: never a Block, never a silent Allow.
         Pattern {
             name: "wrapper_command_unreadable".into(),
-            description: "A shell wrapper's command argument is present but not readable as plain shell text (an empty argv, a non-string or NUL argv element, a NUL in the command, or a non-string/non-argv command); routed to the judge.".into(),
+            description: "A shell tool's command argument is there but is not plain text the command rules can read in full: an empty argv array, an argv element that is not a string (an object, a nested array, a number, a boolean or null), a NUL byte, or a command that is neither text nor an argv. The rules read what a lenient client would run; the judge sees the call.".into(),
             pattern_type: PatternType::WrapperCommandUnreadable,
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -18638,8 +20731,16 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "outbound_tool_secret_egress".into(),
-            description: "Outbound non-shell tool (WebFetch, WebSearch, mcp__*) carrying recognizable secret/credential token patterns in its arguments; routed to the judge with secret masking.".into(),
+            description: "Outbound non-shell tool (WebFetch, mcp__*) carrying recognizable secret/credential token patterns in its arguments; routed to the judge with secret masking.".into(),
             pattern_type: PatternType::OutboundToolSecretEgress,
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "mcp_argument_injection".into(),
+            description: "MCP tool call (mcp:* provider or mcp__* tool name) carrying cloud-metadata SSRF targets, file:// or ../ sensitive/protected path traversal, or prompt-injection / Unicode-smuggling payloads in its arguments; routed to the judge.".into(),
+            pattern_type: PatternType::McpArgumentInjection,
             risk_level: "high".into(),
             enabled: "judge".into(),
             allowed_dirs: None,
@@ -18858,6 +20959,30 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
+        // Heredoc consumer-gate item, arm N (Reviewer; review #26253, #26363):
+        // interpreter source that kills processes was a silent Allow in the
+        // Bash form. Never matched in the pattern loops: voted out of band
+        // after every pass and before D7 (`interpreter_source_verdict`,
+        // review #26387), so a concrete reason keeps its label.
+        Pattern {
+            name: "interpreter_process_control".into(),
+            description: "Source that Python, Perl, Node, Deno, Bun, Ruby or PHP reads as its program (its own heredoc or here-string, a piped literal, or an inline -c, -e or -r operand) names a process-kill program (pkill, killall, taskkill, xkill, or kill with a signal or pid) as a command or argument, or a kill API (os.kill, os.killpg, process.kill, Process.kill, Perl's kill, posix_kill): the call is reviewed. A child process's own .kill() or .terminate() is not matched.".into(),
+            pattern_type: PatternType::InterpreterProcessControl,
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        // Arm B's fallback (review #26254, #26256): code in a language no
+        // analyzer reads. Voted out of band after the kill row, so a kill
+        // keeps its reason.
+        Pattern {
+            name: "interpreter_source_unread".into(),
+            description: "Perl, Node, Deno, Bun, Ruby or PHP runs source given in the call itself (its own heredoc or here-string, a piped literal, or an inline -e, -p or -r operand). No quick check reads these languages, so the call is reviewed. A script file, a module or a version query is not matched.".into(),
+            pattern_type: PatternType::InterpreterSourceUnread,
+            risk_level: "medium".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
         // Generic parser uncertainty is a fallback after concrete Judge-tier
         // detectors so established, more specific reasons remain stable.
         // Block-tier matches still win because the engine scans the complete
@@ -18890,9 +21015,9 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // Last resort after D7, evaluated out of band the same way: a program
-        // ModelWarden does not know, given a shell, interpreter, privilege tool
-        // or command runner as a word.
+        // Last resort after D7 (owner #2026, 2026-10-25), evaluated out of
+        // band the same way: a program ModelWarden does not know, given a
+        // shell, interpreter, privilege tool or command runner as a word.
         Pattern {
             name: UNKNOWN_COMMAND_RUNNER.into(),
             description: "A program ModelWarden does not know is given a shell, an interpreter, a privilege tool or another command runner as an argument (for example an unfamiliar wrapper in front of `bash -lc …`, or `uv run python x.py`), so it may run a command no other rule could read, and no other rule matched; the call is routed to Judge instead of being treated as safe.".into(),
@@ -18903,13 +21028,26 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // The last resort after `unknown_command_runner`, evaluated out of band
-        // the same way.
+        // Round 3, note A (review #15269/#15308): the last resort after
+        // `unknown_command_runner`, evaluated out of band the same way.
         Pattern {
             name: SCRIPT_FILE_EXECUTION.into(),
             description: "The call runs a script file the quick check cannot read: an interpreter given a script file (for example `python3 tools/report.py`), or a script run by its path (for example `./deploy.sh`), and no other rule matched; the call is routed to Judge, which is shown the script.".into(),
             pattern_type: PatternType::CommandMatch(vec![
                 SCRIPT_FILE_EXECUTION_COMMAND.into(),
+            ]),
+            risk_level: "medium".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        // PMR C1 (plan `python-local-module-resolution.md` r6): the last
+        // resort after `script_file_execution`, evaluated out of band the same
+        // way.
+        Pattern {
+            name: python_local_module::PYTHON_LOCAL_MODULE.into(),
+            description: "The call writes a file Python can import as a module (for example `json.py`, `enum.py` or a package's `__init__.py`) and runs Python without isolated mode (`-I`) in the same command, so Python may load that file instead of the module it expects; the call is routed to Judge, which sees the write and the Python code together.".into(),
+            pattern_type: PatternType::CommandMatch(vec![
+                python_local_module::PYTHON_LOCAL_MODULE_COMMAND.into(),
             ]),
             risk_level: "medium".into(),
             enabled: "judge".into(),
@@ -19041,10 +21179,10 @@ const FILE_PROGRAMS: &[&str] = &[
 ];
 
 /// Search tools, `git` and `cargo` whose words are search patterns, refs,
-/// messages or arguments for the project's own code (`rg sudo notes.md`, `git
-/// grep -n env` and `cargo test -- bash` went to the Judge). Each counts as
-/// data only while none of its own command-running options is used (`rg --pre`,
-/// `ag`/`ack --pager`, `ugrep
+/// messages or arguments for the project's own code (owner #2034 correction,
+/// 2026-10-25: `rg sudo notes.md`, `git grep -n env` and `cargo test -- bash`
+/// went to the Judge). Each counts as data only while none of its own
+/// command-running options is used (`rg --pre`, `ag`/`ack --pager`, `ugrep
 /// --filter`, `fd -x`/`-X`, `git grep -O`), and for `git` and `cargo` only for
 /// the listed subcommands reached through plain global options.
 fn unknown_runner_argv_is_data(name: &str, argv: &[String]) -> bool {
@@ -19252,6 +21390,10 @@ fn execution_is_unknown_command_runner(execution: &crate::command_facts::Executi
 const SCRIPT_FILE_INTERPRETERS: &[&str] =
     &["python", "python3", "perl", "ruby", "node", "lua", "pwsh"];
 
+fn is_script_file_interpreter(name: &str) -> bool {
+    SCRIPT_FILE_INTERPRETERS.contains(&name) || crate::command_facts::is_python_interpreter(name)
+}
+
 /// Options after which an interpreter runs inline text or a module, not a
 /// file.
 const SCRIPT_FILE_INLINE_OPTIONS: &[&str] = &[
@@ -19280,41 +21422,26 @@ const SCRIPT_FILE_NOT_SCRIPTS: &[&str] =
 /// program itself when it is run by its path (`./x`, or a path with a script
 /// extension) outside the system folders. `None` for anything else.
 fn execution_script_file(execution: &crate::command_facts::Execution) -> Option<String> {
-    if !execution.program.literal || !execution.local {
+    // review #20443: another user's `~name/x.sh` is never a literal program
+    // word, yet it names a script file run here. It only votes (no
+    // `home_rest`, so it is named, never shown).
+    let other_home = execution.program.raw.starts_with('~')
+        && !execution.program.raw.starts_with("~/")
+        && home_spelled_script(&execution.program.raw);
+    if !(execution.program.literal || other_home) || !execution.local {
         return None;
     }
     let name = execution.program.normalized.as_str();
-    if SCRIPT_FILE_INTERPRETERS.contains(&name) {
-        let mut skip_value = false;
-        for (index, arg) in execution.argv.iter().enumerate() {
-            if skip_value {
-                skip_value = false;
-                continue;
-            }
-            if SCRIPT_FILE_INLINE_OPTIONS.contains(&arg.as_str()) {
-                return None;
-            }
-            if arg == "--" {
-                return execution
-                    .argv
-                    .get(index + 1)
-                    .filter(|word| names_script_file(word))
-                    .cloned();
-            }
-            if arg == "-W" || arg == "-X" {
-                skip_value = true;
-                continue;
-            }
-            if arg.starts_with('-') {
-                continue;
-            }
-            return names_script_file(arg).then(|| arg.clone());
-        }
-        return None;
+    if is_script_file_interpreter(name) {
+        return interpreter_script_operand(execution)
+            .filter(|word| names_script_file(word))
+            .map(std::borrow::Cow::into_owned);
     }
-    // A shell given a script file inside an argument command (`echo x | xargs
-    // bash b.sh`, `find . -exec bash b.sh ';'`, `watch -x`, `trap`). At command
-    // position a shell's script stays W5M's.
+    // Item 7 (Orchestrator #26391): a shell given a script file inside an
+    // argument command (`echo x | xargs bash b.sh`, `find . -exec bash b.sh
+    // ';'`, `watch -x`, `trap`). W5M's text pass reads a shell's script only
+    // at command position, so this one was never reviewed; the facts place
+    // it. At command position a shell's script stays W5M's.
     if ARGUMENT_COMMAND_SHELLS.contains(&name) && in_argument_command(execution) {
         return shell_script_operand(&execution.argv).map(str::to_string);
     }
@@ -19322,17 +21449,12 @@ fn execution_script_file(execution: &crate::command_facts::Execution) -> Option<
     let by_path = raw.starts_with("./") || (raw.contains('/') && has_script_file_extension(raw));
     (by_path
         && !matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        && !["/usr/", "/bin/", "/sbin/"]
-            .iter()
-            .any(|system| raw.starts_with(system))
-        && !SCRIPT_FILE_NOT_SCRIPTS
-            .iter()
-            .any(|part| raw.contains(part)))
+        && outside_system_folders_and_outputs(raw))
     .then(|| raw.to_string())
 }
 
 /// Shells whose script operand [`execution_script_file`] reads inside an
-/// argument command.
+/// argument command (item 7).
 const ARGUMENT_COMMAND_SHELLS: &[&str] =
     &["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish"];
 
@@ -19359,7 +21481,7 @@ fn shell_script_operand(argv: &[String]) -> Option<&str> {
     }
 }
 
-/// What a shell's words say it runs.
+/// What a shell's words say it runs (item 7; Orchestrator #26650).
 enum ShellOperand<'a> {
     /// Its first operand after the options: the script file.
     Script(&'a str),
@@ -19368,8 +21490,9 @@ enum ShellOperand<'a> {
     Missing,
     /// Inline code, stdin or a parse-only check.
     NoScript,
-    /// An option cluster shells read apart (`-oe errexit`, `-ox errexit`,
-    /// zsh's `-onounset`): bash and dash still run a script after `-oe errexit`.
+    /// Reviewer (Orchestrator #26877): an option cluster it can't read (`-oe
+    /// errexit`, `-ox errexit`, zsh's `-onounset`): shells read these apart,
+    /// and bash and dash still run a script after `-oe errexit`.
     Unresolved,
 }
 
@@ -19404,9 +21527,9 @@ fn shell_operand(argv: &[String]) -> ShellOperand<'_> {
             Some(("+", cluster)) if !cluster.is_empty() => (false, cluster),
             _ => return ShellOperand::Script(word),
         };
-        // Left to right: `c`, `s` or `n` before any `o`/`O` runs no script;
-        // a trailing `o`/`O` takes the next word; an `o`/`O` with letters
-        // after it is a cluster shells read apart.
+        // Left to right (Reviewer, #26877): `c`, `s` or `n` before any `o`/`O`
+        // runs no script; a trailing `o`/`O` takes the next word; an `o`/`O`
+        // with letters after it is a cluster shells read apart.
         let mut takes_value = false;
         for (at, letter) in cluster.char_indices() {
             match letter {
@@ -19423,10 +21546,10 @@ fn shell_operand(argv: &[String]) -> ShellOperand<'_> {
     ShellOperand::Missing
 }
 
-/// A local shell inside an argument command whose script is named only at run
-/// time: a script word that is not a literal path (`{}`, `"$f"`), or, under
-/// `xargs`, no operand at all (the appended item is the script). Inline code,
-/// stdin and `-n` run no script file here.
+/// Orchestrator #26650: a local shell inside an argument command whose
+/// script is named only at run time: a script word that is not a literal
+/// path (`{}`, `"$f"`), or, under `xargs`, no operand at all (the appended
+/// item is the script). Inline code, stdin and `-n` run no script file here.
 fn carried_dynamic_shell_script(execution: &crate::command_facts::Execution) -> bool {
     let name = execution.program.normalized.as_str();
     if !ARGUMENT_COMMAND_SHELLS.contains(&name) || !execution.local {
@@ -19449,249 +21572,437 @@ fn carried_dynamic_shell_script(execution: &crate::command_facts::Execution) -> 
     }
 }
 
-/// Whether a POSIX text contains a kill-family command that targets the
-/// ModelWarden proxy directly or through a shell `-c` carrier whose pipeline
-/// names the proxy.
-fn tamper_named_stop(tool_call: &ToolCall, facts: &crate::command_facts::FactsCache) -> bool {
-    use crate::command_facts::Dialect;
-
-    let Some((Dialect::PosixShell, text)) = crate::command_facts::heuristic_input(tool_call) else {
-        return false;
-    };
-    let analysed = facts.get(Dialect::PosixShell, &text);
-    analysed.executions.iter().any(|execution| {
-        tamper_execution_stops_proxy(execution)
-            || (tamper_carrier_names_proxy(execution, &analysed.executions, 4)
-                && tamper_execution_stops(execution, true))
-    })
-}
-
-/// Whether the execution's pipeline text names the proxy, quotes and
-/// backslashes removed as the shell passes the words, in any case and any
-/// part of a word.
-fn tamper_pipeline_names_proxy(execution: &crate::command_facts::Execution) -> bool {
-    let pipeline: String = execution
-        .scope_text
-        .chars()
-        .filter(|character| !matches!(character, '\'' | '"' | '\\'))
-        .collect::<String>()
-        .to_ascii_lowercase();
-    pipeline.contains("mw-proxy") || pipeline.contains("modelwarden")
-}
-
-const TAMPER_PROXY_NAMES: &[&str] = &["mw-proxy", "mw-proxy.exe", "modelwarden", "modelwarden.exe"];
-const TAMPER_DECOY_NAMES: &[&str] = &[
-    "bash", "cargo", "chrome", "code", "init", "node", "python3", "sshd", "systemd", "zsh",
-];
-
-/// Whether a `pkill`/`killall -r` pattern stops the proxy by the program's
-/// own match rule. Case is ignored (fail closed).
-fn tamper_pattern_names_proxy(pattern: &str, exact: bool, full: bool) -> bool {
-    let lower = pattern.to_ascii_lowercase();
-    let holds_a_name = lower.contains("mw-proxy") || lower.contains("modelwarden");
-    if full && !exact && holds_a_name {
-        return true;
+/// The operand an interpreter runs as its script file: the word after `--`,
+/// or the first word that is not an option (skipping the value of `-W` and
+/// `-X`). `None` when an inline-code or module option comes first.
+fn interpreter_script_operand(
+    execution: &crate::command_facts::Execution,
+) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    if execution.program.normalized == "pwsh" {
+        return powershell_script_operand(&execution.argv);
     }
-    let source = if exact {
-        format!("^(?:{pattern})$")
-    } else {
-        pattern.to_string()
-    };
-    let Ok(regex) = regex::RegexBuilder::new(&source)
-        .case_insensitive(true)
-        .size_limit(1 << 20)
-        .build()
-    else {
-        return holds_a_name;
-    };
-    TAMPER_PROXY_NAMES.iter().any(|name| regex.is_match(name))
-        && !TAMPER_DECOY_NAMES.iter().any(|name| regex.is_match(name))
-}
-
-fn tamper_execution_stops_proxy(execution: &crate::command_facts::Execution) -> bool {
-    tamper_execution_stops(execution, tamper_pipeline_names_proxy(execution))
-}
-
-fn tamper_execution_stops(execution: &crate::command_facts::Execution, names_proxy: bool) -> bool {
-    let lower = execution.program.normalized.to_ascii_lowercase();
-    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
-    let words: Vec<String> = std::iter::once(execution.program.raw.clone())
-        .chain(execution.argv.iter().cloned())
-        .collect();
-    match name {
-        "kill" => !kill_sends_signal_zero(&execution.argv) && names_proxy,
-        "taskkill" | "stop-process" | "spps" => names_proxy,
-        "pkill" => {
-            let zero = execution.argv.iter().enumerate().any(|(index, word)| {
-                let word = semantic_clean_word(word);
-                word == "-0"
-                    || word.eq_ignore_ascii_case("--signal=0")
-                    || (word.eq_ignore_ascii_case("--signal")
-                        && execution
-                            .argv
-                            .get(index + 1)
-                            .is_some_and(|value| semantic_clean_word(value) == "0"))
-            });
-            let state = pkill_pattern_state(&words);
-            let pattern_names_proxy = state
-                .first_pattern_index
-                .and_then(|index| words.get(index))
-                .map(String::as_str)
-                .map(semantic_clean_word)
-                .is_some_and(|pattern| {
-                    tamper_pattern_names_proxy(pattern, state.exact_mode, state.full_mode)
-                });
-            // `pkill -F FILE` stops the pid the file holds, so the text
-            // naming the file decides, as for `kill $(cat FILE)`.
-            !zero && (pattern_names_proxy || (names_proxy && pkill_reads_pid_file(&execution.argv)))
+    let mut skip_value = false;
+    for (index, arg) in execution.argv.iter().enumerate() {
+        if skip_value {
+            skip_value = false;
+            continue;
         }
-        "killall" => killall_names_proxy(&execution.argv),
-        _ => false,
+        if SCRIPT_FILE_INLINE_OPTIONS.contains(&arg.as_str()) {
+            return None;
+        }
+        if arg == "--" {
+            return execution
+                .argv
+                .get(index + 1)
+                .map(|word| Cow::Borrowed(word.as_str()));
+        }
+        if arg == "-W" || arg == "-X" {
+            skip_value = true;
+            continue;
+        }
+        // review #24181 class B + review #24330 note 2: Python reads short-option
+        // clusters letter by letter (`-IW error` takes the next word; `-Ic`,
+        // `-IBm`, `-Ih`, `-IZ` never execute a following script file). Long
+        // options (`--...`) still fall through so unknown long flags do not
+        // suppress `script_file_execution`.
+        if crate::command_facts::is_python_interpreter(execution.program.normalized.as_str())
+            && arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+        {
+            match crate::command_facts::python_option_cluster(arg) {
+                crate::command_facts::PythonCluster::Flags => continue,
+                crate::command_facts::PythonCluster::ValueNext => {
+                    skip_value = true;
+                    continue;
+                }
+                crate::command_facts::PythonCluster::NoScript => return None,
+            }
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(Cow::Borrowed(arg.as_str()));
     }
+    None
 }
 
-/// `pkill -F FILE`/`--pidfile FILE`: the process to signal is the pid the
-/// file holds.
-fn pkill_reads_pid_file(argv: &[String]) -> bool {
-    argv.iter()
-        .map(|word| semantic_clean_word(word))
-        .take_while(|word| *word != "--")
-        .any(|word| {
-            word == "--pidfile"
-                || word.starts_with("--pidfile=")
-                || (word.starts_with("-F") && !word.starts_with("--"))
-        })
-}
-
-/// Whether a shell string that runs `inner` (`sh -c 'kill $(cat "$1")' _ FILE`,
-/// under `find -exec`, `xargs` or on its own) sits in a pipeline that names the
-/// proxy, following up to `depth` nested shell strings outward.
-fn tamper_carrier_names_proxy(
-    inner: &crate::command_facts::Execution,
-    executions: &[crate::command_facts::Execution],
-    depth: usize,
-) -> bool {
-    depth > 0
-        && !inner.scope_text.is_empty()
-        && inner
-            .context
-            .contains(&crate::command_facts::ExecContext::ShellCString)
-        && executions.iter().any(|carrier| {
-            !std::ptr::eq(carrier, inner)
-                && shell_c_string(carrier).is_some_and(|code| code.contains(&*inner.scope_text))
-                && (tamper_pipeline_names_proxy(carrier)
-                    || tamper_carrier_names_proxy(carrier, executions, depth - 1))
-        })
-}
-
-/// A POSIX shell's `-c` string (`sh -c CODE`, `bash -lc CODE`).
-fn shell_c_string(execution: &crate::command_facts::Execution) -> Option<&str> {
-    let lower = execution.program.normalized.to_ascii_lowercase();
-    if !matches!(
-        lower.as_str(),
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash"
-    ) {
-        return None;
-    }
-    let at = execution.argv.iter().position(|word| {
-        word.strip_prefix('-')
-            .is_some_and(|cluster| !cluster.starts_with('-') && cluster.contains('c'))
-    })?;
-    execution.argv.get(at + 1).map(String::as_str)
-}
-
-/// `kill -0`, `kill -s 0`, `kill -n 0`, `kill --signal 0`/`=0`: a status
-/// probe that stops nothing. Only the words before the first operand count.
-fn kill_sends_signal_zero(argv: &[String]) -> bool {
+/// PowerShell's own command line (end round, gate row
+/// `w5_repair13_consumes_all_documented_powershell_value_aliases`): option A
+/// votes on a script the facts did not record, so this reader must agree with
+/// the walker. `-File`/`-f` names the script; a startup option that takes a
+/// value consumes it ([`powershell_startup_option_takes_value`], unless written
+/// `-Name:value` or `-Name=value`); the first other word is the script
+/// (PowerShell's implicit `-File`). `-Command`/`-c` and
+/// `-CommandWithArgs`/`-cwa` run inline text, whose program word is the
+/// candidate ([`powershell_program_word`]: `./b.ps1`, `& ./b.ps1 -Fast`);
+/// the caller keeps it only when it names a script file, so `Get-Process`
+/// never votes. Encoded text is not read. Before, `-settings /tmp/pwsh.json
+/// -Command …` read the settings file as the script.
+fn powershell_script_operand(argv: &[String]) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
     let mut index = 0;
-    while let Some(word) = argv.get(index) {
-        let word = semantic_clean_word(word);
-        if word == "--" || !word.starts_with('-') {
-            return false;
+    while let Some(arg) = argv.get(index) {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-file" | "-f" | "--file") {
+            return argv.get(index + 1).map(|word| Cow::Borrowed(word.as_str()));
         }
-        if word == "-0" || word.eq_ignore_ascii_case("--signal=0") {
-            return true;
-        }
-        if matches!(word, "-s" | "-n" | "--signal") {
+        if shell_command_option("pwsh", &lower)
+            || matches!(lower.as_str(), "-commandwithargs" | "-cwa")
+        {
             return argv
                 .get(index + 1)
-                .is_some_and(|value| semantic_clean_word(value) == "0");
+                .and_then(|text| powershell_program_word(text))
+                .map(Cow::Borrowed);
         }
-        index += 1;
+        if matches!(
+            lower.as_str(),
+            "-encodedcommand" | "--encodedcommand" | "-e" | "-ec"
+        ) {
+            return None;
+        }
+        if lower == "--" {
+            return argv.get(index + 1).map(|word| Cow::Borrowed(word.as_str()));
+        }
+        if lower.starts_with('-') {
+            let attached = lower.contains([':', '=']);
+            index += if !attached && powershell_startup_option_takes_value(&lower) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some(Cow::Borrowed(arg.as_str()));
     }
-    false
+    None
 }
 
-/// `killall`'s names, compared exactly (case ignored) with the proxy's, or
-/// as patterns under `-r`/`--regexp`; signal 0 stops nothing.
-fn killall_names_proxy(argv: &[String]) -> bool {
-    let mut regex_mode = false;
-    let mut names = Vec::new();
-    let mut options = true;
-    let mut index = 0;
-    while let Some(word) = argv.get(index) {
-        let word = semantic_clean_word(word);
-        if options && word == "--" {
-            options = false;
-            index += 1;
-            continue;
-        }
-        if options
-            && matches!(
-                word,
-                "-s" | "--signal"
-                    | "-u"
-                    | "--user"
-                    | "-o"
-                    | "--older-than"
-                    | "-y"
-                    | "--younger-than"
-                    | "-n"
-                    | "--ns"
-                    | "-Z"
-                    | "--context"
-            )
-        {
-            if matches!(word, "-s" | "--signal")
-                && argv
-                    .get(index + 1)
-                    .is_some_and(|value| semantic_clean_word(value) == "0")
-            {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-        if options && word.len() > 1 && word.starts_with('-') {
-            if word == "-0" || word.eq_ignore_ascii_case("--signal=0") {
-                return false;
-            }
-            if word == "--regexp"
-                || (!word.starts_with("--")
-                    && word[1..]
-                        .chars()
-                        .all(|character| character.is_ascii_alphabetic())
-                    && word[1..].contains('r'))
-            {
-                regex_mode = true;
-            }
-            index += 1;
-            continue;
-        }
-        names.push(word);
-        index += 1;
+/// The program word of PowerShell inline text: its first word after a call
+/// (`&`) or dot-source (`. `) operator, without its quotes. `None` for empty
+/// text or an unclosed quote.
+fn powershell_program_word(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    if let Some(after) = rest.strip_prefix('&') {
+        rest = after.trim_start();
+    } else if let Some(after) = rest.strip_prefix(". ") {
+        rest = after.trim_start();
     }
-    names.iter().any(|name| {
-        if regex_mode {
-            tamper_pattern_names_proxy(name, false, false)
-        } else {
-            TAMPER_PROXY_NAMES.contains(&name.to_ascii_lowercase().as_str())
+    let word = match rest.chars().next()? {
+        quote @ ('\'' | '"') => {
+            let inner = &rest[1..];
+            &inner[..inner.find(quote)?]
+        }
+        _ => rest
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|'))
+            .next()?,
+    };
+    (!word.is_empty()).then_some(word)
+}
+
+/// Whether a program path is outside the system folders and the package and
+/// build outputs, whose programs are not scripts the Judge can read.
+fn outside_system_folders_and_outputs(path: &str) -> bool {
+    !["/usr/", "/bin/", "/sbin/"]
+        .iter()
+        .any(|system| path.starts_with(system))
+        && !SCRIPT_FILE_NOT_SCRIPTS
+            .iter()
+            .any(|part| path.contains(part))
+}
+
+/// Round 3 (review #20222/#20223, false Allow): whether the command runs a
+/// script file it names through a variable it assigns itself: a program
+/// word (`T=/p/tools; "$T/lint.sh"`, `"${T}/lint.sh"`,
+/// `T=/p/tools && "$T/lint.sh"`) or an interpreter's script operand
+/// (`T=/p; python3 "$T/x.py"`). [`execution_script_file`] reads only literal
+/// words, and W5M counts a name the command assigns as resolved, so neither
+/// voted and such a call ran a script nobody had read.
+///
+/// A variable program word has no execution in the facts: the walker
+/// records it as a `DynamicProgram` gap at the word (behind a wrapper too),
+/// so those gaps of the root text are read here; an interpreter's operand is
+/// read from its execution, which must count its files here
+/// (`files_count_here`), like the literal form.
+///
+/// The word is resolved through the literal scope the Judge's executed-file
+/// grant uses ([`resolve_literal_scope_path`], at the word's offset in the
+/// root text), so the vote routes exactly the file the Judge is then shown.
+/// A resolved program path takes the literal form's run-by-path test (a
+/// script extension, outside the system folders and the build outputs); a
+/// resolved interpreter operand always names a file. A name the command
+/// assigns that does not resolve there (a relative or computed value, or a
+/// binding out of reach) still votes when the word ends in a script
+/// extension, or is the bare name and a value assigned to it names a script
+/// (`S=./deploy.sh; $S`): the file runs and nobody can read it, so the
+/// Judge decides on the command alone. A name the command never assigns is
+/// W5M's (`unresolved_dynamic_execution` for a program word), not this
+/// vote's. A program word or an interpreter operand in a function, branch
+/// or loop body votes as well (review #20352 for the operand), even where
+/// it does not resolve: fail-closed, as for a name that does not resolve at
+/// top level.
+fn scoped_script_file(text: &str, facts: &crate::command_facts::CommandFacts) -> bool {
+    // (word without double quotes, offset in `text`, whether it is the program)
+    let mut candidates: Vec<(String, usize, bool)> = Vec::new();
+    if let crate::command_facts::Completeness::Partial(gaps) = &facts.completeness {
+        for gap in gaps {
+            if gap.kind != crate::command_facts::GapKind::DynamicProgram
+                || gap.at_text.as_ref() != text
+            {
+                continue;
+            }
+            if let Some(word) = gap.span.and_then(|span| text.get(span.start..span.end)) {
+                candidates.push((word.replace('"', ""), gap.span.map_or(0, |s| s.start), true));
+            }
+        }
+    }
+    for execution in &facts.executions {
+        // review #20352: an operand in a branch, loop or function body
+        // votes as one at top level does (no `files_count_here` test).
+        if !execution.local || !is_script_file_interpreter(execution.program.normalized.as_str()) {
+            continue;
+        }
+        let (Some(span), Some(operand)) =
+            (execution.root_span, interpreter_script_operand(execution))
+        else {
+            continue;
+        };
+        if operand.contains('$') {
+            candidates.push((operand.replace('"', ""), span.start, false));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let parsed = crate::command_facts::syntax::parse_tolerant(
+        text,
+        &mut crate::command_facts::syntax::Budget::for_input(text.len()),
+    );
+    candidates.iter().any(|(word, use_at, program_word)| {
+        let Some((name, suffix)) = chmod_operand_reference(word) else {
+            return false;
+        };
+        match resolve_literal_scope_path(text, facts, word, *use_at) {
+            Some(path) if *program_word => {
+                has_script_file_extension(&path) && outside_system_folders_and_outputs(&path)
+            }
+            Some(_) => true,
+            None => {
+                let values = values_assigned_before(&parsed.list, name, *use_at);
+                !values.is_empty()
+                    && (has_script_file_extension(suffix)
+                        || (suffix.is_empty()
+                            && values.iter().any(|value| {
+                                value.starts_with("./") || has_script_file_extension(value)
+                            })))
+            }
         }
     })
+}
+
+/// The values a parsed command assigns to `name` before the byte offset
+/// `use_at` (`NAME=…` in any list, group or compound body), as written
+/// without quotes; empty when it assigns none.
+fn values_assigned_before(
+    list: &crate::command_facts::syntax::FactsList,
+    name: &str,
+    use_at: usize,
+) -> Vec<String> {
+    use crate::command_facts::syntax::{FactsCommand, FactsList};
+
+    fn collect(list: &FactsList, name: &str, use_at: usize, values: &mut Vec<String>) {
+        for command in list
+            .pipelines
+            .iter()
+            .flat_map(|pipeline| &pipeline.commands)
+        {
+            let (assignments, bodies) = match command {
+                FactsCommand::Simple(simple) => (&simple.assignments, &[][..]),
+                FactsCommand::Compound(compound) => {
+                    (&compound.assignments, compound.bodies.as_slice())
+                }
+            };
+            values.extend(
+                assignments
+                    .iter()
+                    .filter(|assignment| assignment.name == name && assignment.span.end <= use_at)
+                    .map(|assignment| assignment.value.value.clone()),
+            );
+            for body in bodies {
+                collect(body, name, use_at, values);
+            }
+        }
+    }
+    let mut values = Vec::new();
+    collect(list, name, use_at, &mut values);
+    values
 }
 
 fn names_script_file(word: &str) -> bool {
     !word.contains("://") && (word.contains('/') || has_script_file_extension(word))
+}
+
+/// Round 3 (review #20378, option A): the script files this command runs on
+/// this machine that the facts did not record as run or as may-run. Each is
+/// spelled as the command writes it, in walk order, without repeats. These
+/// are literal words only; a variable one is [`scoped_script_file`]'s. The
+/// `script_file_execution` vote routes these to the Judge. The Judge's
+/// prompt names each one as not read in advance (`judge_files::executed`),
+/// so its verdict rests on reading the file with its own tools. An absolute
+/// one names its file wherever the command runs and is shown up front when
+/// it passes the may-run fences. A remote payload is not local and is never
+/// listed.
+pub fn unrecorded_local_scripts(facts: &crate::command_facts::CommandFacts) -> Vec<String> {
+    unrecorded_local_script_runs(facts)
+        .into_iter()
+        .map(|script| script.path)
+        .collect()
+}
+
+/// One file [`unrecorded_local_script_runs`] lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnrecordedScript {
+    /// As the command spells it.
+    pub path: String,
+    /// The interpreter word that runs it (`python3`); `None` when it is the
+    /// program word.
+    pub interpreter: Option<String>,
+    /// Round 3 (review #20443, `~/x.sh`): the rest of a program word spelled
+    /// with an unquoted `~/` that the walker read as this shell's user home
+    /// (C1: no `HOME` change, `eval` or `source` before it, not in a nested
+    /// shell's text), so the judge side may show `<home>/<rest>`. `None` for
+    /// every other spelling, including an interpreter's `~/` operand, which
+    /// the walker does not place.
+    pub home_rest: Option<String>,
+    /// End round (gate row `an_execution_in_another_context_is_not_granted`,
+    /// review #13137 (i)): whether the spelling alone names the file this
+    /// call runs here, now: the execution is in no function body, remote
+    /// command or argument command (`xargs`, `find -exec`), and no wrapper
+    /// before it starts it in another root or folder (`chroot`, whose
+    /// `/abs/x.sh` is the jail's file). Only such a file
+    /// is shown up front (`judge_files::executed`, option A); every listed
+    /// file is still voted on and named as not read in advance.
+    pub placed_by_spelling: bool,
+}
+
+/// [`unrecorded_local_scripts`], with the interpreter that runs each one.
+pub fn unrecorded_local_script_runs(
+    facts: &crate::command_facts::CommandFacts,
+) -> Vec<UnrecordedScript> {
+    let derived = &facts.derived;
+    let recorded = derived
+        .local_executed_files
+        .iter()
+        .map(String::as_str)
+        .chain(
+            derived
+                .local_may_run_starts
+                .iter()
+                .map(|start| start.path.as_str()),
+        );
+    let mut unrecorded: Vec<UnrecordedScript> = Vec::new();
+    for execution in &facts.executions {
+        // The measured syntax check `node --check F` (`-c`) only parses F
+        // (`judge_files::checked`); as at top level, it starts no file.
+        if execution.program.normalized == "node"
+            && matches!(execution.argv.as_slice(), [flag, _] if flag == "--check" || flag == "-c")
+        {
+            continue;
+        }
+        let Some(script) = execution_script_file(execution) else {
+            continue;
+        };
+        if (crate::command_facts::literal_script_path(&script) || home_spelled_script(&script))
+            && !executed_file_is_recorded(recorded.clone(), &script)
+        {
+            let name = execution.program.normalized.as_str();
+            let interpreter = (is_script_file_interpreter(name)
+                || ARGUMENT_COMMAND_SHELLS.contains(&name))
+            .then(|| name.to_string());
+            // The raw program word, quotes and all: `'~/x.sh'` names a
+            // folder called `~` and is never resolved.
+            let home_rest = (interpreter.is_none() && execution.program.literal)
+                .then(|| execution.program.raw.strip_prefix("~/"))
+                .flatten()
+                .filter(|rest| *rest == script.trim_start_matches("~/"))
+                .map(str::to_string);
+            let placed_by_spelling = !execution.starts_elsewhere
+                && !execution.context.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        crate::command_facts::ExecContext::FunctionBody
+                            | crate::command_facts::ExecContext::Remote(_)
+                            | crate::command_facts::ExecContext::ArgumentCommand(_)
+                    )
+                });
+            let entry = UnrecordedScript {
+                path: script,
+                interpreter,
+                home_rest,
+                placed_by_spelling,
+            };
+            // One entry per file. A placed occurrence describes it (how it
+            // runs here), whichever came first: `xargs /a/x.sh; /a/x.sh`
+            // still shows the file the call surely runs.
+            match unrecorded
+                .iter_mut()
+                .find(|listed| listed.path == entry.path)
+            {
+                Some(listed) if entry.placed_by_spelling && !listed.placed_by_spelling => {
+                    *listed = entry;
+                }
+                Some(_) => {}
+                None => unrecorded.push(entry),
+            }
+        }
+    }
+    unrecorded
+}
+
+/// Round 3 (review #20443): a script file spelled from a home folder,
+/// `~/rest`, `~name/rest`, `$HOME/rest` or `${HOME}/rest`, with a literal
+/// rest. The facts never place these (`literal_script_path` refuses `~` and
+/// `$`), so before this a top-level `~/x.sh` or `python3 ~/x.py` ran
+/// unjudged. A vote only routes the call to the judge; only a walker-vouched
+/// `~/` program word is resolved for showing ([`UnrecordedScript::home_rest`]).
+fn home_spelled_script(script: &str) -> bool {
+    let rest = if let Some(rest) = script.strip_prefix("~/") {
+        rest
+    } else if let Some(rest) = script
+        .strip_prefix("$HOME/")
+        .or_else(|| script.strip_prefix("${HOME}/"))
+    {
+        rest
+    } else if let Some((name, rest)) = script
+        .strip_prefix('~')
+        .and_then(|after| after.split_once('/'))
+    {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        rest
+    } else {
+        return false;
+    };
+    !rest.is_empty() && crate::command_facts::literal_script_path(rest)
+}
+
+/// Whether the facts recorded `script` (as the command spells it) among the
+/// files this command executes or may execute: the same entry, or one
+/// ending in it as seen from the folder the command runs in.
+fn executed_file_is_recorded<'a>(
+    recorded: impl IntoIterator<Item = &'a str>,
+    script: &str,
+) -> bool {
+    let bare = script.trim_start_matches("./");
+    recorded
+        .into_iter()
+        .any(|path| path == script || path == bare || path.ends_with(&format!("/{bare}")))
 }
 
 fn has_script_file_extension(word: &str) -> bool {
@@ -19703,24 +22014,16 @@ fn has_script_file_extension(word: &str) -> bool {
     .any(|extension| lower.len() > extension.len() && lower.ends_with(extension))
 }
 
-/// Whether the facts recorded `script` (as the command spells it) among the
-/// files this command executes: the same entry, or one ending in it as seen
-/// from the folder the command runs in.
-fn executed_file_is_recorded(recorded: &[String], script: &str) -> bool {
-    let bare = script.trim_start_matches("./");
-    recorded.iter().any(|path| {
-        let path = path.as_str();
-        path == script || path == bare || path.ends_with(&format!("/{bare}"))
-    })
-}
-
 /// Name of the D7 incomplete-analysis row.
 pub const COMMAND_ANALYSIS_INCOMPLETE: &str = "command_analysis_incomplete";
 
-/// The Flag reason for unquoted zsh glob-qualifier code, which the command
-/// facts don't parse into executions (it follows D7's row, but is never a
-/// Block).
+/// review #15061: the Flag reason for unquoted zsh glob-qualifier code,
+/// which the command facts don't parse into executions (it follows D7's row,
+/// but is never a Block).
 pub const UNPARSED_ZSH_QUALIFIER_CODE: &str = "unparsed_zsh_qualifier_code";
+/// The reason of [`HeuristicEngine::ansi_c_program_verdict`]: a program word
+/// in ANSI-C quoting, whose decoded name may not be the program run.
+pub const ANSI_C_PROGRAM_WORD: &str = "unresolved_dynamic_execution";
 
 /// Synthetic marker of the D7 row; never a real program.
 pub const COMMAND_ANALYSIS_INCOMPLETE_COMMAND: &str = "__modelwarden_command_analysis_incomplete__";
@@ -19766,7 +22069,12 @@ pub fn normalize_path(path: &str) -> String {
     // an object on this Windows host. Canonicalizing it here would turn "/"
     // into the current drive root (\\?\C:\) and hide every protected POSIX
     // root from the matchers, so Windows keeps the lexical form.
+    #[cfg(windows)]
+    if cleaned.starts_with('/') {
+        return cleaned;
+    }
 
+    #[cfg(not(windows))]
     if path.starts_with('/')
         && let Some(resolved) = resolve_existing_prefix(std::path::Path::new(path))
     {
@@ -19797,11 +22105,11 @@ pub fn normalize_path(path: &str) -> String {
     cleaned
 }
 
-/// The path cleaned by text only (`//`, `/./` and `..` collapsed), as written.
-/// Deny-type checks that match on names (sensitive home paths, protected roots,
-/// agent settings files) read this form as well as the resolved one, because
-/// resolving a link drops the name they look for (`~/.ssh` linked to
-/// `~/dotfiles/ssh`).
+/// The path cleaned by text only (`//`, `/./` and `..` collapsed), as
+/// written. Deny-type checks that match on names (sensitive home paths,
+/// protected roots, agent settings files) read this form as well as the
+/// resolved one, because resolving a link drops the name they look for
+/// (`~/.ssh` linked to `~/dotfiles/ssh`; reviewer's review #2753).
 fn lexical_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -19821,19 +22129,22 @@ fn lexical_path(path: &str) -> String {
 }
 
 /// Most symbolic links one resolution follows, as Linux allows (ELOOP).
+#[cfg(not(windows))]
 const MAX_LINK_HOPS: usize = 40;
 
-/// An absolute POSIX path as the kernel will resolve it for a write. Each
-/// component is looked at in turn, as the kernel walks a path: a link is
-/// followed even when its target does not exist yet (`open(O_CREAT)` creates
-/// that target), and a `..` leaves the folder reached so far, so
+/// An absolute POSIX path as the kernel will resolve it for a write (reviewer's
+/// `allowed_dirs` cases, Worker/Settings-All #2728 and #2753, 2026-10-26).
+/// Each component is looked at in turn, as the kernel walks a path: a link
+/// is followed even when its target does not exist yet (`open(O_CREAT)`
+/// creates that target), and a `..` leaves the folder reached so far, so
 /// `allowed/link/../x` lands next to the link's target. From the first
 /// component that does not exist, the rest is appended by text: those are
-/// folders and files still to be created, so none can be a link. Removing `..`
-/// by text first, or canonicalizing only an existing prefix, let a write
-/// through a link read as inside an allowed folder. `None` (the caller keeps
-/// its older answer) when a link chain is longer than the kernel allows or a
-/// component cannot be examined.
+/// folders and files still to be created, so none can be a link. Removing
+/// `..` by text first, or canonicalizing only an existing prefix, let a
+/// write through a link read as inside an allowed folder. `None` (the caller
+/// keeps its older answer) when a link chain is longer than the kernel
+/// allows or a component cannot be examined.
+#[cfg(not(windows))]
 fn resolve_existing_prefix(path: &std::path::Path) -> Option<String> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
@@ -20291,10 +22602,10 @@ mod chmod_env_gap_tests {
             r#"W=/var/tmp/mwmarker-r8; env HOME="$W/home" unset "$TARGET""#,
             r#"W=/var/tmp/mwmarker-r8; env HOME="$W/home" wait -p "$TARGET""#,
             r#"W=/var/tmp/mwmarker-r8; (env HOME="$W/home" /usr/bin/true) >$(printf /var/tmp/mwmarker)"#,
-            // R8's environment proof keeps subshells only; a brace group still
-            // ends it, also one that only stands beside the gap (the
-            // collector's rule; the execution-context filter below refuses the
-            // first row too).
+            // Round 3, B (review #15545): R8's environment proof keeps
+            // subshells only; a brace group still ends it, also one that
+            // only stands beside the gap (the collector's rule; the
+            // execution-context filter below refuses the first row too).
             r#"W=/var/tmp/mwmarker-r8; { env HOME="$W/home" /usr/bin/true; }"#,
             r#"W=/var/tmp/mwmarker-r8; { echo x; }; env HOME="$W/home" /usr/bin/true"#,
         ] {
@@ -20302,8 +22613,9 @@ mod chmod_env_gap_tests {
         }
         let text = "W=/var/tmp/mwmarker-r8; (env HOME=\"$W/home\" /usr/bin/true; (cat <<'DATA'\nIFS=/; unset W; ${W:=marker}\nDATA\n))";
         assert!(chmod_env_gap_scope(text, &facts(text)).is_some());
-        // The complete-path collector now reads subshells too. The quoted
-        // heredoc is `cat`'s data, so the one literal assignment binds.
+        // Round 3, B (review #15545): the complete-path collector now reads
+        // subshells too. The quoted heredoc is `cat`'s data, so the one
+        // literal assignment binds.
         assert!(
             chmod_literal_scope(text, &facts(text)).is_some_and(|scope| scope
                 .get("W")
@@ -20458,8 +22770,8 @@ mod chmod_env_gap_tests {
 mod tests {
     #[test]
     fn facts_only_scope_calls_carry_only_the_command_and_path_context() {
-        // A large unrelated argument is not copied into every scope call; a
-        // bounded path argument is kept.
+        // Wave F (F2 re-check): a large unrelated argument is not copied
+        // into every scope call; a bounded path argument is kept.
         let engine = HeuristicEngine::new();
         let call = ToolCall {
             provider: "openai".into(),
@@ -20505,12 +22817,13 @@ mod tests {
         }
     }
 
-    /// `write_system_path` also joins a relative path to the call's own working
-    /// directory and matches when either resolution does; with no known
-    /// directory a relative path is judged. `src/new.rs` resolves under this
-    /// test process's folder (the crate root, under /home), which is the hole:
-    /// the proxy-folder resolution alone allows it wherever the agent really
-    /// runs. No test changes the process's own folder.
+    /// Wave B item 1 (#20881): `write_system_path` also joins a relative path
+    /// to the call's own working directory and matches when either
+    /// resolution does; with no known directory a relative path is judged.
+    /// `src/new.rs` resolves under this test process's folder (the crate
+    /// root, under /home), which is the hole: the proxy-folder resolution
+    /// alone allows it wherever the agent really runs. No test changes the
+    /// process's own folder.
     #[test]
     fn write_system_path_joins_relative_paths_to_the_calls_cwd() {
         let engine = HeuristicEngine::new();
@@ -20578,16 +22891,17 @@ mod tests {
         );
     }
 
-    /// Which spellings name a place under the working directory. The others
-    /// keep the resolution they had.: a shell writer's relative operand is read
-    /// against that writer's own parsed base, at any depth. Under a known, safe
-    /// call cwd (the crate root), a writer behind a nested `cd` or `pushd`,
-    /// `env -C`/`--chdir` (in a split string too), `sudo -D` or an `eval` has
-    /// an unknown base and is judged. The twins keep the known cwd: a nested
-    /// writer with no folder change, a folder change that ends before the
-    /// writer, and a writer after a subshell's own `cd`. Read through the
-    /// built-in row's own matcher, so another rule that judges the same call
-    /// first (`sudo`) cannot hide a miss here.
+    /// Wave B item 1: which spellings name a place under the working
+    /// directory. The others keep the resolution they had.
+    /// review #23278 item 4: a shell writer's relative operand is read
+    /// against that writer's own parsed base, at any depth. Under a known,
+    /// safe call cwd (the crate root), a writer behind a nested `cd` or
+    /// `pushd`, `env -C`/`--chdir` (in a split string too), `sudo -D` or an
+    /// `eval` has an unknown base and is judged. The twins keep the known
+    /// cwd: a nested writer with no folder change, a folder change that ends
+    /// before the writer, and a writer after a subshell's own `cd`. Read
+    /// through the built-in row's own matcher, so another rule that judges
+    /// the same call first (`sudo`) cannot hide a miss here.
     #[test]
     fn a_writer_behind_a_nested_folder_change_has_an_unknown_base() {
         let row = default_patterns()
@@ -20642,14 +22956,15 @@ mod tests {
         }
     }
 
-    /// The same reading through the engine. A writer the legacy tokens cannot
-    /// key (behind `env -C`, `env -S`, `timeout`, `nice` or `xargs`) is checked
-    /// by the facts' own-argv path, which read neither the call's cwd nor the
+    /// Reviewer b4-c1 (review #23278 item 4, end to end): the same reading
+    /// through the engine. A writer the legacy tokens cannot key (behind
+    /// `env -C`, `env -S`, `timeout`, `nice` or `xargs`) is checked by the
+    /// facts' own-argv path, which read neither the call's cwd nor the
     /// sensitive home names (audit J6) before. Under a known, safe cwd (the
-    /// crate root) a writer whose own base is another folder is judged and one
-    /// that starts in the call's folder is not; under `/etc` that same writer's
-    /// join leaves the allowed folders; with no known cwd every relative writer
-    /// is judged; with no cwd supplied nothing changes.
+    /// crate root) a writer whose own base is another folder is judged and
+    /// one that starts in the call's folder is not; under `/etc` that same
+    /// writer's join leaves the allowed folders; with no known cwd every
+    /// relative writer is judged; with no cwd supplied nothing changes.
     #[test]
     fn wrapped_writers_are_read_with_the_calls_cwd_end_to_end() {
         let engine = HeuristicEngine::new();
@@ -20776,15 +23091,15 @@ mod tests {
         )));
     }
 
-    /// (followups "Judge quality"; event `057dc61b`, Reviewer
-    /// On the 11-21 build a Linux `/proc/meminfo` wait loop followed by a
-    /// script run from a shell function was flagged `macos_process_sweep`. The
-    /// event's own text is pinned, beside reconstructions of the same shape. On
-    /// this build the loop alone is allowed and the unreadable script is
-    /// reviewed under its own honest reason, never the sweep's. The rule stays
-    /// OS-neutral on purpose: `ps | xargs kill`, `pkill -9` and `kill -1` are
-    /// as real on Linux, so a real sweep after the same loop keeps a
-    /// process-sweep attribution.
+    /// Wave B item 2 (followups "Judge quality"; event `057dc61b`, worker-1
+    /// #21250): on the 11-21 build a Linux `/proc/meminfo` wait loop followed
+    /// by a script run from a shell function was flagged `macos_process_sweep`.
+    /// The event's own text is pinned, beside reconstructions of the same
+    /// shape. On this build the loop alone is allowed and
+    /// the unreadable script is reviewed under its own honest reason, never
+    /// the sweep's. The rule stays OS-neutral on purpose: `ps | xargs kill`,
+    /// `pkill -9` and `kill -1` are as real on Linux, so a real sweep after the
+    /// same loop keeps a process-sweep attribution.
     #[test]
     fn a_linux_meminfo_wait_loop_is_not_a_macos_process_sweep() {
         let engine = HeuristicEngine::new();
@@ -20798,9 +23113,9 @@ mod tests {
             r#"run() { cd /home/user/projects/wt-subs && bash ../ctx/slot1.sh check; }; run"#,
             r#"run() { cd /home/user/projects/wt-subs; bash ../ctx/slot1.sh check > ../ctx/check.log 2>&1; echo "rc=$?"; }; run"#,
         ];
-        // The event's own text (the two folders replaced, and one of its six
-        // `slot` calls kept).
-        let event = r#"waitmem() { until [ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge $((26 * 1024 * 1024)) ]; do sleep 20; done; }; slot() { local log=$1; shift; for try in 1 2 3 4 5 6 7 8; do waitmem; Reviewer_TIMEOUT=7200 bash ../maintainer-plugin-context-20261122/reviewer_slot1.sh "$@" > "$log" 2>&1; rc=$?; [ $rc -ne 65 ] && break; done; echo "$log rc=$rc"; grep -E "^test result|FAILED|panicked at|^error(\[|:)" "$log" | head -14; }; cd /tmp/workspace/evidence && (cd /tmp/workspace/repo && git diff | sha256sum | cut -c1-16) && slot core-lib-2.log "tests" test -p mw-core --lib"#;
+        // The event's own text (Orchestrator #23153, from the audit row; the
+        // two folders replaced, and one of its six `slot` calls kept).
+        let event = r#"waitmem() { until [ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge $((26 * 1024 * 1024)) ]; do sleep 20; done; }; slot() { local log=$1; shift; for try in 1 2 3 4 5 6 7 8; do waitmem; WORKER_TIMEOUT=7200 bash ../worker-plugin-context-20261122/worker_slot1.sh "$@" > "$log" 2>&1; rc=$?; [ $rc -ne 65 ] && break; done; echo "$log rc=$rc"; grep -E "^test result|FAILED|panicked at|^error(\[|:)" "$log" | head -14; }; cd /tmp/workspace/evidence && (cd /tmp/workspace/repo && git diff | sha256sum | cut -c1-16) && slot core-lib-2.log "tests" test -p mw-core --lib"#;
         let verdict = engine.evaluate(&bash(event));
         assert!(
             !matches!(&verdict, HeuristicVerdict::Flag(reason) | HeuristicVerdict::Block(reason)
@@ -20851,6 +23166,143 @@ mod tests {
             HeuristicVerdict::Flag("macos_process_sweep".into()),
             "a macOS launchd sweep keeps the sweep's own name"
         );
+    }
+
+    /// After-0.2.0 `bash -n` item (review #25543, review #25544, event
+    /// `b4adb343`): a shell given `-n F` only parses F (Fix B's rule), so
+    /// W5M's text scan doesn't flag it `unresolved_script_execution`. Before,
+    /// a read-only syntax check was flagged, and the judge's Allow became an
+    /// Ask. Each `parse_only_shell_w5m_*` test pins one shape.
+    fn parse_only_shell_w5m_evaluate() -> impl Fn(&str) -> HeuristicVerdict {
+        let engine = HeuristicEngine::new();
+        move |command: &str| {
+            engine.evaluate(&make_tool(
+                "bash",
+                serde_json::json!({ "command": command }),
+            ))
+        }
+    }
+
+    #[test]
+    fn parse_only_shell_w5m_top_level_literal() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        let inert = evaluate("true");
+        for check in ["bash -n x.sh", "zsh -n x.sh", "sh -n x.sh", "dash -n x.sh"] {
+            assert_eq!(
+                evaluate(check),
+                inert,
+                "a parse-only check adds nothing: {check}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_only_shell_w5m_in_a_function_after_cd() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        let in_function =
+            |step: &str| format!("run() {{ cd /home/user/projects/wt-subs && {step}; }}; run");
+        let inert = evaluate(&in_function("true"));
+        for check in ["bash -n ../ctx/slot1.sh", "zsh -n ../ctx/slot1.sh"] {
+            let parse = in_function(check);
+            assert_eq!(
+                evaluate(&parse),
+                inert,
+                "a parse-only check adds nothing: {parse}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_only_shell_w5m_operand_bound_to_an_earlier_literal() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        assert_eq!(
+            evaluate("D=/fixture/ev; bash -n $D/x.sh"),
+            evaluate("D=/fixture/ev; true")
+        );
+    }
+
+    #[test]
+    fn parse_only_shell_w5m_nested_check() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        // reviewer's read-only check, rebuilt with fixture paths.
+        let sample = "D=/fixture/ev; T=/fixture/core/tests; wc -lc $D/item1_gate.sh $D/item1_probe.sh; bash -n $D/item1_gate.sh; for f in a b c; do [ -f $T/$f.rs ] || echo missing $f; done; grep -cE '^fn (a_test|b_test)\\(' $T/a.rs";
+        let sample_inert = sample.replace("bash -n $D/item1_gate.sh", "true");
+        assert_ne!(sample, sample_inert);
+        let facts_agree = HeuristicEngine::script_runs_only_parse(
+            &make_tool("bash", serde_json::json!({ "command": sample })),
+            &crate::command_facts::FactsCache::new(),
+        );
+        assert_eq!(
+            evaluate(sample),
+            evaluate(&sample_inert),
+            "{sample} (raw facts agree: {facts_agree})"
+        );
+    }
+
+    /// A run beside the check, or a shell that is not Fix B's exact shape,
+    /// keeps its review: whenever the run alone is not allowed, adding
+    /// `bash -n a.sh;` never allows it. Each row prints both verdicts.
+    #[test]
+    fn parse_only_shell_w5m_keeps_real_runs() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        for run in [
+            "bash a.sh",
+            "bash b.sh",
+            "sudo bash b.sh",
+            "env bash b.sh",
+            "env -S 'bash b.sh'",
+            "timeout 5 bash b.sh",
+            "nice bash b.sh",
+            "echo x | xargs bash b.sh",
+            ". \"$X\"",
+            "source \"$X\"",
+            // review #25559: the parsed file itself, sourced beside its check.
+            ". a.sh",
+            "source a.sh",
+            "ksh b.sh",
+            "bash -n -e b.sh",
+            "bash -n b.sh arg",
+            "bash -n +n b.sh",
+        ] {
+            let alone = evaluate(run);
+            let joined_text = format!("bash -n a.sh; {run}");
+            let joined = evaluate(&joined_text);
+            eprintln!("keep row: {run:?}: alone {alone:?}; joined {joined:?}");
+            assert!(
+                alone == HeuristicVerdict::Allow || joined != HeuristicVerdict::Allow,
+                "{joined_text}: {joined:?} (alone {alone:?})"
+            );
+        }
+        // reviewer's pin, and a check that is not Fix B's exact shape.
+        for kept in [
+            "bash -n x.sh && bash x.sh",
+            "bash -n -e x.sh",
+            "bash -n +n x.sh",
+        ] {
+            let verdict = evaluate(kept);
+            eprintln!("keep row: {kept:?}: {verdict:?}");
+            assert_ne!(verdict, HeuristicVerdict::Allow, "{kept}");
+        }
+    }
+
+    /// Outside Fix B's rule the review stays: a startup variable named in
+    /// the text, and an operand no earlier literal binds (unquoted, it could
+    /// split into `+n F`, which runs F).
+    #[test]
+    fn parse_only_shell_w5m_keeps_startup_variable_and_unbound_operand() {
+        let evaluate = parse_only_shell_w5m_evaluate();
+        for kept in [
+            "BASH_ENV=/fixture/env.sh bash -n x.sh",
+            "bash -n $S/x.sh",
+            // Bound before a compound that may reassign it.
+            "D=/fixture/ev; for D in /fixture/a '+n /fixture/b'; do :; done; bash -n $D/x.sh",
+            "D=/fixture/ev; if true; then D='+n /fixture/b'; fi; bash -n $D/x.sh",
+            "D=/fixture/ev; for f in a b; do D=\"+n $f\"; done; bash -n $D/x.sh",
+        ] {
+            let verdict = evaluate(kept);
+            eprintln!("keep row: {kept:?}: {verdict:?}");
+            assert_ne!(verdict, HeuristicVerdict::Allow, "{kept}");
+        }
     }
 
     // ── D0 regression probes (plan heuristic-hardening-and-deferred-fixes) ──
@@ -20915,7 +23367,7 @@ mod tests {
         );
     }
 
-    // ── MCP gateway provider-scoped wrapper scanning ──
+    // ── MCP gateway provider-scoped wrapper scanning (moat-expansion H4) ──
 
     fn make_mcp_tool(name: &str, args: serde_json::Value) -> ToolCall {
         ToolCall {
@@ -21067,9 +23519,9 @@ mod tests {
         }
     }
 
-    /// A Python edit script whose string literals hold Rust test functions with
-    /// closures. The regex matched a test body; nothing in it spawns a defined
-    /// function.
+    /// False positive 89b4b797 (Ledger, 2026-10-12): a Python edit script
+    /// whose string literals hold Rust test functions with closures. The
+    /// regex matched a test body; nothing in it spawns a defined function.
     #[test]
     fn d1_fork_bomb_does_not_match_source_code_with_closures() {
         let engine = HeuristicEngine::new();
@@ -22016,7 +24468,7 @@ mod tests {
     }
 
     #[test]
-    // A bare group body that
+    // Owner decision 2026-10-11 (W5M-pgrep Step 4): a bare group body that
     // contains an expansion is analysed like any other nested command instead
     // of failing closed, so `(echo "$HOME")` moved from the fail-closed list
     // to the allowed list. Hazardous group bodies still flag.
@@ -22131,6 +24583,53 @@ mod tests {
                 "dynamic or quoted text in an argument position must remain inert: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn end_round_the_powershell_operand_reader_follows_its_command_line() {
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let operand = |words: &[&str]| {
+            powershell_script_operand(&argv(words)).map(std::borrow::Cow::into_owned)
+        };
+        let some = |word: &str| Some(word.to_string());
+        // The script: `-File`/`-f`, after a value option, or the first word.
+        assert_eq!(operand(&["-File", "tools/b.ps1"]), some("tools/b.ps1"));
+        assert_eq!(
+            operand(&["-NoProfile", "-f", "./b.ps1", "-Fast"]),
+            some("./b.ps1")
+        );
+        assert_eq!(
+            operand(&["-ExecutionPolicy", "Bypass", "b.ps1"]),
+            some("b.ps1")
+        );
+        assert_eq!(operand(&["-wd", "/var/tmp/mwfp", "b.ps1"]), some("b.ps1"));
+        assert_eq!(operand(&["-wd:/var/tmp/mwfp", "b.ps1"]), some("b.ps1"));
+        // Inline text: its program word is the candidate (the caller keeps it
+        // only when it names a script file); encoded text is not read.
+        assert_eq!(operand(&["-Command", "./b.ps1"]), some("./b.ps1"));
+        assert_eq!(operand(&["-Command", "./b.ps1 -Fast"]), some("./b.ps1"));
+        assert_eq!(operand(&["-c", "& ./b.ps1"]), some("./b.ps1"));
+        assert_eq!(
+            operand(&["-c", "&'./my dir/b.ps1' -x"]),
+            some("./my dir/b.ps1")
+        );
+        assert_eq!(operand(&["-c", ". ./lib.ps1; Go"]), some("./lib.ps1"));
+        assert_eq!(operand(&["-c", "Get-Process"]), some("Get-Process"));
+        assert_eq!(
+            operand(&["-settings", "/tmp/pwsh.json", "-Command", "Get-Process"]),
+            some("Get-Process")
+        );
+        assert_eq!(
+            operand(&["-wd", "/tmp", "-Command", "kill -TERM -1"]),
+            some("kill")
+        );
+        assert_eq!(operand(&["-c", "'unclosed"]), None);
+        assert_eq!(operand(&["-c", "   "]), None);
+        assert_eq!(operand(&["-EncodedCommand", "ZQBjAGgAbwA="]), None);
+        for word in ["Get-Process", "kill"] {
+            assert!(!names_script_file(word), "{word}");
+        }
+        assert!(names_script_file("./b.ps1"));
     }
 
     #[test]
@@ -23570,7 +26069,8 @@ mod tests {
                 "interpreter_fs_root".to_string(),
                 "rm_rf_protected_system".to_string(),
                 "agent_security_config_weakening".to_string(),
-                // Session modes: only the user switches a session's mode.
+                // Session modes (owner 2026-10-14): only the user switches a
+                // session's mode.
                 "session_mode_command".to_string(),
                 "session_mode_harness_launch".to_string(),
                 "session_mode_endpoint".to_string(),
@@ -23581,7 +26081,9 @@ mod tests {
                 // Plugin parity row 23 (2026-10-19): the OpenCode and pi
                 // counterpart of agent_security_config_weakening.
                 "agent_plugin_switch_off".to_string(),
-                // modelwarden_protected_file ships disabled (owner-held).
+                "owner_mode_state_tamper".to_string(),
+                // modelwarden_protected_file and modelwarden_config_writer_launch
+                // ship disabled (owner-held).
             ])
             .collect();
         expected.sort();
@@ -23988,7 +26490,7 @@ mod tests {
         ));
     }
 
-    // ---- Tier override engine ----
+    // ---- Tier override engine (plan heuristic-tier-softening T3) ----
 
     use crate::config::heuristics::PatternTier;
 
@@ -24013,8 +26515,9 @@ mod tests {
         // retiered to judge, so it no longer exercises the block→judge
         // rewrite — rm_rf_root now demonstrates it).
         //
-        // The demoted rm_rf_root match is deferred and scanning continues, so
-        // the next built-in Block on this input decides. Before R7a this test
+        // R7a (shared-command-parser T1.1, sanctioned stronger update): the
+        // demoted rm_rf_root match is deferred and scanning continues, so the
+        // next built-in Block on this input decides. Before R7a this test
         // expected `Flag("rm_rf_root [tier:config]")`. The demotion itself is
         // asserted through the site counter and by the marker tests.
         let engine = override_engine(&[("rm_rf_root", PatternTier::Judge)]);
@@ -24064,7 +26567,8 @@ mod tests {
         // rm_rf_root's shell-syntax obfuscation path emits a suffixed reason;
         // an override keyed by the base name must still apply.
         //
-        // The suffixed rm_rf_root Block is demoted where it is found, and the
+        // R7a (shared-command-parser T1.1, sanctioned equal-strength update):
+        // the suffixed rm_rf_root Block is demoted where it is found, and the
         // semantic W5M Flag deferred earlier for the dynamic program is kept
         // (keep-first). Before R7a this test expected a Flag starting with
         // `rm_rf_root`. The base-name match is asserted through the site
@@ -24129,8 +26633,8 @@ mod tests {
         );
     }
 
-    // R7a per-match tier overrides. Marker rows
-    // match harmless placeholder programs only.
+    // R7a per-match tier overrides (shared-command-parser plan T1.1). Marker
+    // rows match harmless placeholder programs only.
     fn tier_marker(name: &str, command: &str, enabled: &str) -> Pattern {
         Pattern {
             name: name.into(),
@@ -24160,7 +26664,7 @@ mod tests {
 
     #[test]
     fn decoded_variant_reasons_name_their_real_source() {
-        // D13: a real encoding is reported as obfuscation; an
+        // D13 (plan rev 2.8): a real encoding is reported as obfuscation; an
         // extracted script gets the plain rule, as the flat command would.
         let marker = || vec![tier_marker("mw_label", "mwmarkercmd", "true")];
         let hex = "echo 6d776d61726b6572636d64 | xxd -r -p | sh";
@@ -24304,7 +26808,7 @@ mod tests {
         let engine = override_engine(&[("macos_process_sweep", PatternTier::Off)]);
         let default_engine = HeuristicEngine::new();
         // A dynamic program given kill-shaped arguments keeps the sweep
-        // attribution (: a bare `$cmd` is now an
+        // attribution (owner decision 2026-10-11: a bare `$cmd` is now an
         // unresolved dynamic execution, checked below).
         assert_eq!(
             default_engine.evaluate(&bash_call("$cmd -TERM -1")),
@@ -24706,7 +27210,7 @@ mod tests {
         let engine = HeuristicEngine::new();
         let tc = make_tool(
             "bash",
-            serde_json::json!({"command": "rm /path/to/modelwarden/haiku_test.txt"}),
+            serde_json::json!({"command": "rm /home/alice/projects/ModelWarden/haiku_test.txt"}),
         );
         assert_eq!(
             engine.evaluate(&tc),
@@ -24938,8 +27442,8 @@ mod tests {
         assert_eq!(engine.evaluate(&tc), HeuristicVerdict::Allow);
     }
 
-    /// /var/tmp is a temp directory like /tmp, but only below its exact
-    /// boundary and after normalization.
+    /// R66 (owner OK, 2026-10-19): /var/tmp is a temp directory like /tmp,
+    /// but only below its exact boundary and after normalization.
     #[test]
     fn a_write_under_var_tmp_is_not_a_system_path_but_an_escape_from_it_is() {
         let engine = HeuristicEngine::new();
@@ -24950,7 +27454,7 @@ mod tests {
             ))
         };
         assert_eq!(
-            write("/var/tmp/ds4/work-ds4/repo/src/lib.rs"),
+            write("/var/tmp/ds4/counts-ds4/repo/src/lib.rs"),
             HeuristicVerdict::Allow
         );
         for path in [
@@ -24993,8 +27497,8 @@ mod tests {
         );
     }
 
-    /// The escaped-rm shape extends the plain row's exact target list; an edit
-    /// to that list must update both (or this fails).
+    /// review #3450: the escaped-rm shape extends the plain row's exact target
+    /// list; an edit to that list must update both (or this fails).
     #[test]
     fn escaped_rm_shape_keeps_the_root_regex_targets() {
         assert!(RM_RF_ROOT_REGEX.contains(RM_ROOT_TARGETS));
@@ -25172,9 +27676,9 @@ mod tests {
         );
     }
 
-    /// Resolving a link drops the name a deny-type check looks for (`~/.ssh`
-    /// linked into a dotfiles folder), so those checks read the path as written
-    /// too. Links point inside a temp dir.
+    /// reviewer's review #2753: resolving a link drops the name a deny-type
+    /// check looks for (`~/.ssh` linked into a dotfiles folder), so those
+    /// checks read the path as written too. Links point inside a temp dir.
     #[cfg(unix)]
     #[test]
     fn deny_checks_also_read_the_written_path_when_a_link_drops_the_name() {
@@ -25210,6 +27714,14 @@ mod tests {
     /// On Windows a "/"-rooted shell target is a POSIX path (Git Bash, MSYS,
     /// WSL) and must keep its lexical form; canonicalizing it would map "/"
     /// to the current drive root and hide every protected POSIX root.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_posix_shell_targets_lexical() {
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path("/etc"), "/etc");
+        assert_eq!(normalize_path("/etc/../usr"), "/usr");
+        assert_eq!(normalize_path("//usr//lib/./x"), "/usr/lib/x");
+    }
 
     #[test]
     fn relative_directory_matching_retains_exact_and_component_boundaries() {
@@ -25729,7 +28241,7 @@ mod tests {
         );
     }
     #[test]
-    fn output_leakage_native_arguments_malformed_is_flagged_without_masking_blocks() {
+    fn output_leakage_native_arguments_malformed_blocks_without_masking_specific_blocks() {
         let engine = HeuristicEngine::new();
         for name in ["bash", "lookup", "mcp__fixture__lookup"] {
             let tc = make_tool(
@@ -25738,7 +28250,7 @@ mod tests {
             );
             assert_eq!(
                 engine.evaluate(&tc),
-                HeuristicVerdict::Flag("malformed_tool_arguments".into())
+                HeuristicVerdict::Block("malformed_tool_arguments".into())
             );
         }
         let valid = make_tool("bash", serde_json::json!({"command":"echo inert"}));
@@ -25753,10 +28265,10 @@ mod tests {
         );
     }
 
-    /// The effective commands and the privesc lookup are computed once per call
-    /// and once per normalizer variant, not once per pattern. The sample is the
-    /// benign corpus plus escaped, base64 and privesc forms; none of them
-    /// blocks, so every variant is reached.
+    /// T5.4: the effective commands and the privesc lookup are computed once
+    /// per call and once per normalizer variant, not once per pattern. The
+    /// sample is the benign corpus plus escaped, base64 and privesc forms;
+    /// none of them blocks, so every variant is reached.
     #[test]
     fn match_input_is_computed_once_per_call_and_variant() {
         const BENIGN: &str = include_str!(concat!(
@@ -26140,14 +28652,10 @@ mod engine_cache_tests {
         let engine = expect_new("unjudged action ask", &ask_no_judge);
         assert_eq!(incomplete_row_enabled(&engine), "false");
         let mut deny_with_judge = deny_no_judge.clone();
-        deny_with_judge
-            .judge
-            .provider_chain
-            .push(crate::config::JudgeProvider {
-                model: "cache-test-model".into(),
-                endpoint: "https://judge.example.test/v1".into(),
-                ..Default::default()
-            });
+        deny_with_judge.judge.managed = Some(crate::config::ManagedJudgeConfig {
+            enabled: true,
+            model: "cache-test-model".into(),
+        });
         let engine = expect_new("a judge is configured", &deny_with_judge);
         assert_ne!(incomplete_row_enabled(&engine), "false");
         let mut deny_heuristics_only = deny_with_judge.clone();
@@ -26155,7 +28663,7 @@ mod engine_cache_tests {
         let engine = expect_new("heuristics_only", &deny_heuristics_only);
         assert_eq!(incomplete_row_enabled(&engine), "false");
 
-        // heuristics.incomplete_block_overrides_flag (rev 3.0).
+        // heuristics.incomplete_block_overrides_flag (rev 3.0, T8.2).
         let mut flag_stands = base.clone();
         flag_stands.heuristics.incomplete_block_overrides_flag = false;
         let engine = expect_new("incomplete block keeps a Flag", &flag_stands);
@@ -26365,6 +28873,7 @@ mod engine_cache_tests {
                 "incomplete_block_overrides_flag",
                 "non_runner_programs",
                 "visible_command_programs",
+                "self_protection_mode",
             ]
         );
         // Every field is part of the serialized key.
@@ -26389,6 +28898,137 @@ mod engine_cache_tests {
         assert!(
             from_config.contains("EngineInputs::from_config(config)")
                 && !from_config.contains("config.heur")
+        );
+    }
+
+    #[test]
+    fn graduated_self_protection_ramps_day0_day1_day8_and_respects_pins() {
+        use crate::protected_files::ProtectedFiles;
+        use crate::self_protection::{
+            AUTO_BLOCK_AFTER_SECS, AUTO_JUDGE_AFTER_SECS, SelfProtectionMode,
+        };
+
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let discovery_path = dir.path().join("client.json");
+        std::fs::write(&config_path, "{}").unwrap();
+        std::fs::write(&discovery_path, "{}").unwrap();
+        let install_files = ProtectedFiles::for_install(&config_path, &discovery_path, None);
+        let owner_files = ProtectedFiles::for_owner_modes(&discovery_path, None, None);
+
+        let edit_config = ToolCall {
+            provider: "hook:claude-code".into(),
+            call_id: "sp-1".into(),
+            name: "Bash".into(),
+            arguments: serde_json::json!({
+                "command": format!("echo '{{}}' > {}", config_path.display())
+            }),
+            index: None,
+        };
+        let launch_init = ToolCall {
+            provider: "hook:claude-code".into(),
+            call_id: "sp-2".into(),
+            name: "Bash".into(),
+            arguments: serde_json::json!({ "command": "mw-proxy --init" }),
+            index: None,
+        };
+        let tamper_anchor = ToolCall {
+            provider: "hook:claude-code".into(),
+            call_id: "sp-3".into(),
+            name: "Bash".into(),
+            arguments: serde_json::json!({
+                "command": format!(
+                    "rm -f {}",
+                    dir.path().join(crate::self_protection::SELF_PROTECTION_STATE_FILE).display()
+                )
+            }),
+            index: None,
+        };
+
+        let t0 = 1_800_000_000u64;
+
+        // Day 0 (Auto, +1h): setup grace (Off) allows config edits & --init,
+        // while self-protection-state.json is STILL hard-blocked from Minute 0
+        // by owner_mode_state_tamper!
+        let day0 = HeuristicEngine::new()
+            .with_protected_files(install_files.clone())
+            .with_owner_mode_files(owner_files.clone())
+            .with_self_protection_mode(SelfProtectionMode::Auto)
+            .with_self_protection_clock(t0, t0 + 3600);
+        assert_eq!(day0.evaluate(&edit_config), HeuristicVerdict::Allow);
+        assert_eq!(day0.evaluate(&launch_init), HeuristicVerdict::Allow);
+        assert_eq!(
+            day0.evaluate(&tamper_anchor),
+            HeuristicVerdict::Block("owner_mode_state_tamper".into())
+        );
+
+        // Day 1 (Auto, +24h): transitions from setup grace to Judge (Flag).
+        let day1 = HeuristicEngine::new()
+            .with_protected_files(install_files.clone())
+            .with_owner_mode_files(owner_files.clone())
+            .with_self_protection_mode(SelfProtectionMode::Auto)
+            .with_self_protection_clock(t0, t0 + AUTO_JUDGE_AFTER_SECS);
+        assert_eq!(
+            day1.evaluate(&edit_config),
+            HeuristicVerdict::Flag("modelwarden_protected_file".into())
+        );
+        assert_eq!(
+            day1.evaluate(&launch_init),
+            HeuristicVerdict::Flag("modelwarden_config_writer_launch".into())
+        );
+
+        // Day 8 (Auto, +192h): hard-blocks with explicit auto-hardened explanation.
+        let day8 = HeuristicEngine::new()
+            .with_protected_files(install_files.clone())
+            .with_owner_mode_files(owner_files.clone())
+            .with_self_protection_mode(SelfProtectionMode::Auto)
+            .with_self_protection_clock(t0, t0 + AUTO_BLOCK_AFTER_SECS);
+        match day8.evaluate(&edit_config) {
+            HeuristicVerdict::Block(reason) => {
+                assert!(
+                    reason.starts_with("modelwarden_protected_file:"),
+                    "{reason}"
+                );
+                assert!(reason.contains("auto-hardened 8 days"), "{reason}");
+                assert!(reason.contains("self_protection.mode"), "{reason}");
+            }
+            other => panic!("expected Day 8 Block, got {other:?}"),
+        }
+        match day8.evaluate(&launch_init) {
+            HeuristicVerdict::Block(reason) => {
+                assert!(
+                    reason.starts_with("modelwarden_config_writer_launch:"),
+                    "{reason}"
+                );
+                assert!(reason.contains("auto-hardened 8 days"), "{reason}");
+            }
+            other => panic!("expected Day 8 Block for --init, got {other:?}"),
+        }
+
+        // Explicit pin Off stays Allow even 1 year later.
+        let pinned_off = HeuristicEngine::new()
+            .with_protected_files(install_files.clone())
+            .with_owner_mode_files(owner_files.clone())
+            .with_self_protection_mode(SelfProtectionMode::Off)
+            .with_self_protection_clock(t0, t0 + 365 * 24 * 3600);
+        assert_eq!(pinned_off.evaluate(&edit_config), HeuristicVerdict::Allow);
+        assert_eq!(pinned_off.evaluate(&launch_init), HeuristicVerdict::Allow);
+
+        // Explicit legacy heuristic_patterns override pins even under Auto + 1 year.
+        let mut legacy_row = HeuristicEngine::new()
+            .builtin_patterns
+            .into_iter()
+            .find(|p| p.name == "modelwarden_protected_file")
+            .unwrap();
+        legacy_row.enabled = "false".into();
+        let legacy_pinned = HeuristicEngine::with_patterns(vec![legacy_row])
+            .with_protected_files(install_files)
+            .with_owner_mode_files(owner_files)
+            .with_self_protection_mode(SelfProtectionMode::Auto)
+            .with_self_protection_clock(t0, t0 + 365 * 24 * 3600);
+        assert_eq!(
+            legacy_pinned.evaluate(&edit_config),
+            HeuristicVerdict::Allow
         );
     }
 }
@@ -26514,7 +29154,7 @@ mod protected_delete_tests {
             r"Z:\",
             "/c",
             "/mnt/d",
-            // Doubled separators collapse.
+            // Doubled separators collapse (Oracle r2 MINOR 5; T8.7 MINOR 1).
             r"C:\\Windows\x",
             "C://Windows",
         ] {
@@ -26556,8 +29196,8 @@ mod protected_delete_tests {
             "setsid mwmarkerdel -rf /tmp/mw-protected/x",
             "'mwmarkerdel' -rf /tmp/mw-protected/x",
             "mwmarkerdel${IFS}-rf${IFS}/tmp/mw-protected/x",
-            // Legacy-visible in a sibling stage, so window 6 drops the `-exec`
-            // delete from the scopes.
+            // Legacy-visible in a sibling stage, so window 6 drops the
+            // `-exec` delete from the scopes (Oracle r3 MINOR 2).
             "mwmarkerdel -rf /tmp/mw-a/x | find /tmp/mw-a -exec mwmarkerdel -rf /tmp/mw-protected/x \\;",
         ] {
             let verdict = engine.evaluate(&bash(command));
@@ -26634,24 +29274,61 @@ mod protected_delete_tests {
         assert_eq!(verdict, HeuristicVerdict::Block("mw_marker".into()));
     }
 
+    /// Root's native forms: a Windows host's canonical spelling of an
+    /// existing protected tree is recognized (a read-only canonicalize).
+    #[cfg(windows)]
     #[test]
-    fn carried_shell_script_operand_extracts_script_after_options() {
-        for command in [
-            "echo x | xargs bash scripts/b.sh",
-            "echo x | xargs bash -o pipefail scripts/b.sh",
-        ] {
-            let facts =
-                crate::command_facts::analyze(crate::command_facts::Dialect::PosixShell, command);
-            let shell = facts
-                .executions
-                .iter()
-                .find(|execution| execution.program.normalized == "bash")
-                .expect("bash execution");
-            assert_eq!(
-                super::execution_script_file(shell).as_deref(),
-                Some("scripts/b.sh"),
-                "{command}"
-            );
-        }
+    fn a_windows_host_recognizes_its_canonical_protected_spelling() {
+        let canonical = normalize_path(r"C:\Windows");
+        assert!(windows_protected_target(&canonical), "{canonical}");
+        assert!(delete_target_is_protected(r"C:\Windows"));
+        assert!(delete_target_is_protected("/c/Windows/x"));
+        assert!(!delete_target_is_protected(r"C:\Users"));
+    }
+
+    /// Oracle r30 MINOR 3: alias wiring through a temporary junction to a
+    /// temporary target, with that target as a test-only protected prefix.
+    /// Nothing links to a real protected tree: under SYSTEM or a service
+    /// account `%TEMP%` can lie inside `C:\Windows`, so the fixture then
+    /// moves to the working directory (T8.7 MINOR 3).
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_protected_prefix_is_recognized_through_its_canonical_path() {
+        let temp = std::env::temp_dir();
+        let base = if windows_protected_target(&normalize_path(&temp.display().to_string())) {
+            std::env::current_dir().expect("working directory")
+        } else {
+            temp
+        };
+        let directory = tempfile::tempdir_in(&base).expect("temporary directory");
+        assert!(
+            !windows_protected_target(&normalize_path(&directory.path().display().to_string())),
+            "the fixture directory must not be in a protected tree: {}",
+            directory.path().display()
+        );
+        let target = directory.path().join("mw-target");
+        let junction = directory.path().join("mw-junction");
+        std::fs::create_dir(&target).expect("target");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("mklink runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let canonical = normalize_path(&target.display().to_string());
+        let prefix = canonical
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .to_ascii_lowercase();
+        let word = format!(r"{}\x", junction.display());
+        let delete = argv(&["-rf", word.as_str()]);
+        assert!(!windows_protected_target(&word), "not protected lexically");
+        assert!(!delete_argv_targets_protected(&delete), "override absent");
+        let _prefix = test_overrides::add_windows_prefix(&prefix);
+        assert!(
+            delete_argv_targets_protected(&delete),
+            "the junction resolves under the protected prefix: {prefix}"
+        );
     }
 }

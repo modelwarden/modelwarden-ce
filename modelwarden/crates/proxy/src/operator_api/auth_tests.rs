@@ -281,6 +281,7 @@ async fn protected_operator_bearer_and_cookie_modes_share_admission_without_clie
         let via = match grant.via() {
             AuthVia::Bearer => "bearer",
             AuthVia::Session => "session",
+            AuthVia::OperatorToken => "operator_token",
             AuthVia::Disabled => "disabled",
             AuthVia::Uninitialized => "uninitialized",
         };
@@ -1156,7 +1157,7 @@ async fn fallback_reads_keep_cookie_and_digest_but_all_current_operator_writes_a
         Err(AuthenticationRequired::StaleOrMissing)
     ));
     config.dashboard.password = CLIENT_KEY.into();
-    let prepared = OperatorAuthState::prepare_config(&config).await.unwrap();
+    let prepared = state.authentication.prepare_config(&config).await.unwrap();
     let _writer = state.config_write_lock.lock_owned().await;
     state.authentication.apply(prepared);
     assert!(!state.authentication.is_current_grant(&original));

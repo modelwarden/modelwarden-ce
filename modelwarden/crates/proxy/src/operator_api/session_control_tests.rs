@@ -454,7 +454,7 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
     assert!(original.session_id().is_some());
     let request_headers: HeaderMap = request.headers().clone();
     let config = state.config.read().await.clone();
-    let restored = OperatorAuthState::prepare_config(&config).await.unwrap();
+    let restored = state.authentication.prepare_config(&config).await.unwrap();
     let app = router(state.clone(), "127.0.0.1");
     let writer = state.config_write_lock.lock_owned().await;
     let mut pending = std::pin::pin!(app.clone().oneshot(request));

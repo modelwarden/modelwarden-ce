@@ -1,28 +1,30 @@
-//! Shell line-continuation normalization for switch-off detection: bash, zsh,
-//! and dash delete a backslash-newline before reading a word, so
-//! `MODELWARDEN_FAIL_OPEN\<newline>=1 opencode run hi`,
-//! `export MODELWARDEN_FAIL\<newline>_OPEN=1`, or
-//! `: ${OPENCODE_PURE\<newline>:=1}` sets the switch-off variable just as the
-//! plain spelling does.
+//! review #26836 item 2 (review #26928, review #26931, reviewer's HOLD #26961):
+//! bash, zsh and dash delete a backslash-newline before they read a word,
+//! so `MODELWARDEN_FAIL_OPEN\<newline>=1 opencode run hi`,
+//! `export MODELWARDEN_FAIL\<newline>_OPEN=1` or
+//! `: ${OPENCODE_PURE\<newline>:=1}` set the switch-off variable exactly as
+//! the plain spellings do. The switch-off rows read names in the call's
+//! text, where the pair split the name, so these were Allow while the plain
+//! twin was a Block.
 //!
-//! [`shell_joined`] gives the switch-off check a second reading: the text with
-//! every shell-removed backslash-newline joined. It is only ever an extra
-//! reading, never in place of the raw one (a match occurs when either reads a
-//! switch-off), so it can add a finding and never lose one. As measured in
-//! bash, dash, and zsh, the pairs kept intact are:
+//! [`shell_joined`] gives the rows a second reading: the text with every
+//! backslash-newline removed, as the shell reads it. It is only ever an
+//! extra reading, never in place of the raw one (a row matches when either
+//! does), so it can add a finding and never lose one. Measured in bash, dash
+//! and zsh, the pairs that stay are:
 //! - in a comment: the comment still ends at the newline, and the next line
 //!   runs (`# note\` then `MODELWARDEN_FAIL_OPEN=1 …`);
 //! - in a quoted here-document body (`<<'EOF'`), which is read verbatim and
 //!   whose delimiter is found on the raw lines: a body line `hello\` before
-//!   `EOF` must not swallow the delimiter. The body's other pairs are joined,
-//!   for a shell that reads the body as its script;
+//!   `EOF` must not swallow the delimiter. The body's other pairs are
+//!   joined, for a shell that reads the body as its script;
 //! - after an escaped backslash (`\\` then a newline), which is a real
 //!   newline.
 //!
-//! An unquoted here-document body is joined before its delimiter is looked for
-//! (`hello\` then `EOF` is the body line `helloEOF`), matching shell parsing.
-//! A pair inside single quotes is joined too: the outer shell keeps it, while
-//! a nested `bash -c '…'` reads it as a continuation.
+//! An unquoted here-document body is joined before its delimiter is looked
+//! for (`hello\` then `EOF` is the body line `helloEOF`), as the shells do.
+//! A pair inside single quotes is joined too: the calling shell keeps it,
+//! but a nested `bash -c '…'` reads it as a continuation.
 
 /// A here-document whose body starts after the current line.
 struct HereDocument {
@@ -366,10 +368,10 @@ mod tests {
     #[test]
     fn pairs_the_shell_keeps_stay() {
         for text in [
-            // A comment still ends at its newline.
+            // review #26961: a comment still ends at its newline.
             "# note\\\nMODELWARDEN_FAIL_OPEN=1 opencode run hi",
             "echo ok; # note\\\nMODELWARDEN_FAIL_OPEN=1 opencode run hi",
-            // A quoted body's last line keeps its delimiter.
+            // review #26961: a quoted body's last line keeps its delimiter.
             "cat <<'EOF'\nhello\\\nEOF\nMODELWARDEN_FAIL_OPEN=1 opencode run hi",
             "cat <<\\EOF\nhello\\\nEOF\nx",
             "cat <<-\"EOF\"\n\thello\\\n\tEOF\nx",

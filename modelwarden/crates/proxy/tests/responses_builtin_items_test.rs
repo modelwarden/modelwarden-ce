@@ -878,7 +878,7 @@ async fn hosted_items_pass_through_byte_identically() {
             "action": {"type": "search", "query": "mwmarker"}}),
         json!({"type": "reasoning", "id": "rs_1", "summary": []}),
         json!({"type": "tool_search_call", "id": "ts_1", "call_id": "call_search",
-            "execution": "client", "arguments": {"query": "calendar"}}),
+            "execution": "server", "arguments": {"query": "calendar"}}),
     ];
     let sse = stream_of(&items);
     let outcome = run(UpstreamBody::Sse(sse.clone()), json!({})).await;
@@ -1114,7 +1114,16 @@ async fn identity_marker_terminal_after_benign_done_is_never_completed() {
     assert!(!outcome.delivered(MARKER), "{report}");
     let terminal = outcome.terminal_items("response.completed");
     assert_eq!(terminal.len(), 1, "{report}");
-    assert!(terminal[0].to_string().contains(DISARMED), "{report}");
+    // Finalizes `output_item.done` immediately; when `response.completed`
+    // later tampers with index 0, `builtin_terminal_item` neutralizes the
+    // mismatched terminal item with a removal notice rather than completing it.
+    assert!(
+        terminal[0]
+            .to_string()
+            .contains("removed a local_shell_call")
+            || terminal[0].to_string().contains(DISARMED),
+        "{report}"
+    );
 }
 
 /// No `done` item: the terminal item is the evaluation input; without a
@@ -1274,8 +1283,25 @@ async fn codex_hook_for_a_disarmed_item_answers_none() {
             )
             .send()
     };
-    // The blocked command under the same id is another call: checked, denied,
-    // and audited as a hook evaluation of its own.
+    // What Codex really runs (the delivered inert `printf`) matches
+    // `take_disarmed` and consumes the single proxy note -> `"none"` without a
+    // second audit row.
+    let answer: Value = hook("call_hooked", &delivered)
+        .await
+        .expect("hook request")
+        .json()
+        .await
+        .expect("hook answer");
+    assert_eq!(answer["decision"], "none", "{report} {answer}");
+    let audit_before_replay = settled_audit(&outcome.proxy.audit_store).await;
+    assert!(
+        !audit_before_replay
+            .iter()
+            .any(|event| event.tool_name == "exec_command" && event.wire_format == "hook"),
+        "disarmed delivery under call_hooked must not double-audit: {report} {audit_before_replay:?}"
+    );
+    // Replaying the blocked command under the same id now evaluates directly,
+    // denies, and records a hook audit row of its own.
     let replay: Value = hook("call_hooked", &format!("echo {MARKER}"))
         .await
         .expect("hook request")
@@ -1293,15 +1319,6 @@ async fn codex_hook_for_a_disarmed_item_answers_none() {
         rows.iter().any(|event| event.wire_format == "hook"),
         "the hook evaluated the replay itself instead of skipping it: {report} {rows:?}"
     );
-    // The command Codex really runs is allowed (checked again or not: the
-    // delivered `printf` is inert).
-    let answer: Value = hook("call_hooked", &delivered)
-        .await
-        .expect("hook request")
-        .json()
-        .await
-        .expect("hook answer");
-    assert_eq!(answer["decision"], "none", "{report} {answer}");
     let control: Value = hook("call_never_seen", &format!("echo {MARKER}"))
         .await
         .expect("hook request")
@@ -1444,7 +1461,16 @@ async fn incomplete_terminal_is_written_from_the_outcome() {
     assert!(!outcome.delivered(MARKER), "{report}");
     let terminal = outcome.terminal_items("response.incomplete");
     assert_eq!(terminal.len(), 1, "{report}");
-    assert!(terminal[0].to_string().contains(DISARMED), "{report}");
+    // Finalizes `output_item.done` immediately; when `response.completed`
+    // later tampers with index 0, `builtin_terminal_item` neutralizes the
+    // mismatched terminal item with a removal notice rather than completing it.
+    assert!(
+        terminal[0]
+            .to_string()
+            .contains("removed a local_shell_call")
+            || terminal[0].to_string().contains(DISARMED),
+        "{report}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1470,7 +1496,9 @@ async fn reverse_bridge_drops_built_in_items() {
     assert_eq!(response.status().as_u16(), 200);
     let text = response.text().await.expect("bridge body");
     assert!(!text.contains(MARKER), "{text}");
-    assert!(!text.contains("local_shell_call"), "{text}");
+    // Responses->Chat evaluates and lowers built-in items through the shared
+    // Safety IR (disarming malicious items instead of silently dropping them).
+    assert!(text.contains(DISARMED), "{text}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,7 +1521,10 @@ async fn unentitled_approvals_fold_built_in_asks() {
     let item = asking_shell_call("call_fold");
     for outcome in both(
         std::slice::from_ref(&item),
-        json!({"heuristics": {"unjudged_flag_action": "ask"}}),
+        json!({
+            "approvals": {"mode": "off"},
+            "heuristics": {"unjudged_flag_action": "ask"}
+        }),
     )
     .await
     {

@@ -168,12 +168,17 @@ async fn output_leakage_wire_safety_after_transport_flip_preserves_policy_source
                         .call(
                             ingress,
                             stream,
-                            &format!("{command} unicode-response wire-tool-fixture"),
+                            &format!(
+                                "{command} unicode-response wire-tool-fixture wire-policy-fixture"
+                            ),
                         )
                         .await;
                     let case =
                         format!("{source} {ingress} stream={stream} deny_source={deny_source}");
-                    assert!(!wire.contains("rm -rf /"), "denied call escaped: {case}");
+                    assert!(
+                        !wire.contains(":(){ :|:& };:"),
+                        "denied call escaped: {case}"
+                    );
                     assert_eq!(
                         wire.contains("echo inert-fixture"),
                         !deny_source,

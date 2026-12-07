@@ -1,5 +1,5 @@
 // Node tests for Offline while ModelWarden is unreachable (modelwarden-cc
-// 0.3.23).
+// 0.3.23; design settled with review #8530/#8620/#8702 and Coordinator #8605).
 //
 // The legacy conditional writer/readers retain their opt-in, reachability,
 // instance, duration and format rules. New typed commands use separate v2

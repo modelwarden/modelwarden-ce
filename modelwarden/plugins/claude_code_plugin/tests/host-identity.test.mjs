@@ -1,6 +1,6 @@
-// Node tests for the 0.3.9 host identity: the PreToolUse payload
-// carries this machine's host name and Claude Code's project folder, so
-// local audit logs can tell terminals and machines apart. Display only.
+// Node tests for the 0.3.9 host identity (user04 S8b): the PreToolUse payload
+// carries this machine's host name and Claude Code's project folder, so audit
+// logs can tell terminals and machines apart. Display only.
 // Run: node --test plugins/claude_code_plugin/tests/*.test.mjs
 //
 // Every case runs the real PreToolUse hook as a child process against an

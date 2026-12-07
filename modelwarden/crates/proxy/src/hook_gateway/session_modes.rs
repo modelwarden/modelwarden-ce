@@ -1,14 +1,14 @@
-//! The owner's per-session Audit and Offline modes (plan `session-modes.md` rev
-//! 4), switched from inside the session. The plugin's prompt hook (Claude
-//! Code's `UserPromptExpansion` on its `audit`, `offline` and `on` commands;
-//! Codex's and ZCode's `UserPromptSubmit` on a `modelwarden: …` line) posts the
-//! switch here. A ZCode session is keyed by its bare id
-//! (`super::client_session_id`), the key its tool calls use. The gateway keeps
-//! the ledger ([`mw_core::session_modes::SessionModes`]); every later call of
-//! an Audit session is evaluated with `audit_only` on, and of a Heuristics-only
-//! session with `heuristics_only` on, exactly as the global settings do, and
-//! nothing else changes. An Offline session's plugin reads the ledger itself
-//! and skips ModelWarden.
+//! The owner's per-session Audit and Offline modes (plan `session-modes.md`
+//! rev 4), switched from inside the session. The plugin's prompt hook
+//! (Claude Code's `UserPromptExpansion` on its `audit`, `offline` and `on`
+//! commands; Codex's and ZCode's `UserPromptSubmit` on a `modelwarden: …`
+//! line) posts the switch here. A ZCode session is keyed by its bare id
+//! (`super::client_session_id`), the key its tool calls use. The gateway keeps the ledger
+//! ([`mw_core::session_modes::SessionModes`]); every later call of an Audit
+//! session is evaluated with `audit_only` on, and of a Heuristics-only
+//! session with `heuristics_only` on (owner 2026-10-19), exactly as the
+//! global settings do, and nothing else changes. An Offline session's plugin
+//! reads the ledger itself and skips ModelWarden.
 
 use axum::{
     Json,
@@ -29,7 +29,6 @@ use uuid::Uuid;
 use super::session_stops::record_event;
 use super::{AUDIT_WIRE_LABEL, error};
 use crate::auth::{validate_anthropic_api_key, validate_api_key};
-use crate::operator_api::session_modes::{SessionModeView, SessionModesControl};
 use crate::response::current_unix_time;
 use crate::server::AppState;
 
@@ -54,6 +53,7 @@ const OFFLINE_CAPABILITY_HARNESSES: &[&str] = &[
     "pi",
     super::ZCODE_CLIENT,
     super::ANTIGRAVITY_CLIENT,
+    super::VIBE_CLIENT,
 ];
 
 #[derive(Deserialize)]
@@ -107,7 +107,7 @@ impl EnforcementMode {
 
 /// The session's mode for this request, applied to its config snapshot.
 /// It only ever turns audit_only / heuristics_only ON; it never clears
-/// them and never touches `enabled` or kill-switch fields.
+/// them and never touches `enabled`, licence or kill-switch fields.
 ///
 /// `session_id` is the **ledger key** the switch endpoint wrote; the caller
 /// keys it, so this resolver never re-keys (ZCode's `sess_` form is stripped
@@ -215,7 +215,6 @@ pub(crate) async fn handle_hook_session_mode(
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
     {
-        let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         if !validate_api_key(&headers, &config, &client_key)
@@ -243,12 +242,32 @@ pub(crate) async fn handle_hook_session_mode(
             "a session mode is switched only by the user's own command",
         );
     }
-    let config = state.config.read().await.clone();
+    let config = crate::free_config::effective_config(&*state.config.read().await);
     // The session key the client's tool calls use (ZCode: its bare id).
     let session_id = super::client_session_id(&request.client, &request.session_id);
     let now = now();
     if request.mode == "on" {
-        let ended = state.session_modes.end(&request.client, &session_id, now);
+        let modes = state.session_modes.clone();
+        let client = request.client.clone();
+        let session = session_id.clone();
+        let ended =
+            match tokio::task::spawn_blocking(move || modes.end(&client, &session, now)).await {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(error)) => {
+                    return refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ledger_unavailable",
+                        &format!("the mode ledger could not be updated: {error}"),
+                    );
+                }
+                Err(_) => {
+                    return refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ledger_unavailable",
+                        "the mode ledger update did not complete",
+                    );
+                }
+            };
         if ended {
             record(
                 &state,
@@ -289,10 +308,23 @@ pub(crate) async fn handle_hook_session_mode(
         );
     }
     let duration = request.duration_secs.unwrap_or(DEFAULT_DURATION_SECS);
-    match state
-        .session_modes
-        .set(&request.client, &session_id, mode, duration, origin, now)
-    {
+    let modes = state.session_modes.clone();
+    let client_owned = request.client.clone();
+    let session_owned = session_id.clone();
+    let origin_owned = origin.to_string();
+    let set_result = tokio::task::spawn_blocking(move || {
+        modes.set(
+            &client_owned,
+            &session_owned,
+            mode,
+            duration,
+            &origin_owned,
+            now,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err(SetError::Persist("ledger worker could not complete".into())));
+    match set_result {
         Ok(entry) => {
             let action = format!("session_mode_set:{}", mode.as_str());
             record(
@@ -333,7 +365,7 @@ pub(crate) async fn handle_hook_session_mode(
     }
 }
 
-/// Largest local Offline report accepted.
+/// Largest local Offline report accepted (review #8983 point 3).
 const LOCAL_REPORT_MAX_BYTES: usize = 4 * 1024;
 /// Longest covers time a report may claim for its note.
 const LOCAL_REPORT_MAX_DURATION_SECS: u64 = 86_400;
@@ -366,7 +398,6 @@ pub(crate) async fn handle_hook_session_mode_local_report(
         );
     }
     {
-        let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         if !validate_api_key(&headers, &config, &client_key)
@@ -382,11 +413,11 @@ pub(crate) async fn handle_hook_session_mode_local_report(
             "expected client, session_id, origin, created_at, expires_at, ended_at and kind",
         );
     };
-    if request.client != "claude-code" {
+    if !mw_core::session_modes::OFFLINE_HARNESSES.contains(&request.client.as_str()) {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported_client",
-            "only the Claude Code plugin writes a local Offline note",
+            "only Offline-capable plugin harnesses write a local Offline note",
         );
     }
     if request.origin != "unsigned_local" {
@@ -424,8 +455,9 @@ pub(crate) async fn handle_hook_session_mode_local_report(
             "expires_at - created_at must be at most 86400 seconds",
         );
     }
-    let config = state.config.read().await.clone();
+    let config = crate::free_config::effective_config(&*state.config.read().await);
     let event = local_offline_event(
+        &request.client,
         &request.session_id,
         request.created_at,
         request.ended_at,
@@ -435,14 +467,20 @@ pub(crate) async fn handle_hook_session_mode_local_report(
     Json(json!({ "ok": true })).into_response()
 }
 
-fn local_offline_event(session_id: &str, created_at: u64, ended_at: u64, kind: &str) -> AuditEvent {
+fn local_offline_event(
+    client: &str,
+    session_id: &str,
+    created_at: u64,
+    ended_at: u64,
+    kind: &str,
+) -> AuditEvent {
     AuditEvent {
         timestamp: chrono::Utc::now().to_rfc3339(),
         event_id: Uuid::new_v4(),
         session_id: session_id.to_string(),
         tool_name: "session_mode".to_string(),
         final_action: "session_mode_local_offline".to_string(),
-        decision_source: "claude-code:unsigned_local".to_string(),
+        decision_source: format!("{client}:unsigned_local"),
         risk_level: "low".to_string(),
         wire_format: AUDIT_WIRE_LABEL.to_string(),
         judge_reasoning: Some(format!(
@@ -472,7 +510,7 @@ pub(crate) fn spawn_orphan_note_audit(state: &AppState) {
 }
 
 async fn record_orphan_notes(state: &AppState) {
-    let config = state.config.read().await.clone();
+    let config = crate::free_config::effective_config(&*state.config.read().await);
     for note in state.session_modes.drain_orphan_notes() {
         let event = orphan_note_event(&note);
         record_event(state, &config, &event, "session_mode").await;
@@ -538,20 +576,22 @@ fn rfc3339(seconds: u64) -> String {
         .unwrap_or_else(|| seconds.to_string())
 }
 
-impl SessionModesControl for ProxySessionModes {
-    fn modes(&self) -> Vec<SessionModeView> {
+impl crate::operator_api::session_modes::SessionModesControl for ProxySessionModes {
+    fn modes(&self) -> Vec<crate::operator_api::session_modes::SessionModeView> {
         self.state
             .session_modes
             .list(now())
             .into_iter()
-            .map(|entry| SessionModeView {
-                harness: entry.harness,
-                session_id: entry.session_id,
-                mode: entry.mode.as_str().to_string(),
-                started_at: rfc3339(entry.started_at),
-                expires_at: rfc3339(entry.expires_at),
-                origin: entry.origin,
-            })
+            .map(
+                |entry| crate::operator_api::session_modes::SessionModeView {
+                    harness: entry.harness,
+                    session_id: entry.session_id,
+                    mode: entry.mode.as_str().to_string(),
+                    started_at: rfc3339(entry.started_at),
+                    expires_at: rfc3339(entry.expires_at),
+                    origin: entry.origin,
+                },
+            )
             .collect()
     }
 
@@ -571,10 +611,29 @@ impl SessionModesControl for ProxySessionModes {
         session_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            if !self.state.session_modes.end(harness, session_id, now()) {
+            let modes = self.state.session_modes.clone();
+            let harness_owned = harness.to_string();
+            let session_owned = session_id.to_string();
+            let current_now = now();
+            let ended = match tokio::task::spawn_blocking(move || {
+                modes.end(&harness_owned, &session_owned, current_now)
+            })
+            .await
+            {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "the mode ledger could not be updated");
+                    return false;
+                }
+                Err(_) => {
+                    tracing::warn!("the mode ledger update did not complete");
+                    return false;
+                }
+            };
+            if !ended {
                 return false;
             }
-            let config = self.state.config.read().await.clone();
+            let config = crate::free_config::effective_config(&*self.state.config.read().await);
             record(
                 &self.state,
                 &config,
@@ -614,6 +673,7 @@ mod local_report_tests {
         let mut config = ModelWardenConfig::default_valid();
         config.api_key = api_key.into();
         config.audit.enabled = false;
+        config.audit.persist_enabled = false;
         let mut state = crate::server::test_state(config);
         state.session_modes = Arc::new(SessionModes::open(dir.path(), true, 1_800_000_000));
         (dir, state)
@@ -776,8 +836,10 @@ mod local_report_tests {
     #[tokio::test]
     async fn wrong_client_origin_kind_or_times_are_422() {
         let (_dir, state) = state("");
-        let cases: [(&str, Value, &str); 7] = [
-            ("client", json!("codex"), "unsupported_client"),
+        let cases: [(&str, Value, &str); 9] = [
+            ("client", json!("unknown-client"), "unsupported_client"),
+            ("client", json!("antigravity"), "ok"),
+            ("client", json!("vibe"), "ok"),
             ("origin", json!("tool_call"), "invalid_origin"),
             ("kind", json!("other"), "invalid_kind"),
             ("kind", json!("connect_timeout"), "ok"),

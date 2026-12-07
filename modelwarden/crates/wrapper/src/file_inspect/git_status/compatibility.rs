@@ -13,6 +13,9 @@ use tokio::sync::Semaphore;
 mod snapshot;
 use snapshot::Prepared;
 
+#[cfg(windows)]
+mod windows;
+
 static INSPECTION_SLOTS: Semaphore = Semaphore::const_new(2);
 const MAX_PLUMBING_BYTES: usize = 1024 * 1024;
 const MAX_INDEX_INFO_BYTES: usize = 32 * 1024 * 1024;
@@ -165,6 +168,10 @@ async fn invalidate_index_stat_cache(prepared: &Prepared) -> Result<(), WrapperA
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .args(["update-index", "-z", "--index-info"]);
+    #[cfg(windows)]
+    let (mut child, _job) =
+        windows::spawn_trusted(command, &prepared.trusted_git).map_err(|_| unavailable())?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().map_err(|_| unavailable())?;
     let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
     stdin
@@ -194,6 +201,10 @@ async fn run(
     if scoped && let Some(pathspec) = &prepared.pathspec {
         command.arg(pathspec);
     }
+    #[cfg(windows)]
+    let (mut child, _job) =
+        windows::spawn_trusted(command, &prepared.trusted_git).map_err(|_| unavailable())?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().map_err(|_| unavailable())?;
     let mut output = Vec::new();
     child
@@ -228,6 +239,9 @@ async fn run(
 }
 
 fn trusted_command(prepared: &Prepared) -> Result<Command, WrapperAccessError> {
+    #[cfg(windows)]
+    let git_path = &prepared.trusted_git.path;
+    #[cfg(not(windows))]
     let git_path = trusted_git().ok_or_else(unavailable)?;
     let mut command = Command::new(git_path);
     command
@@ -259,6 +273,16 @@ fn trusted_command(prepared: &Prepared) -> Result<Command, WrapperAccessError> {
         .arg(&prepared.git_dir)
         .arg("--work-tree")
         .arg(&prepared.anchor);
+    #[cfg(windows)]
+    {
+        // Git for Windows needs the system root to resolve its bundled DLLs.
+        // Keep the child environment otherwise empty; executable discovery
+        // never consults this or any other environment value.
+        let system_root = std::env::var_os("SystemRoot").ok_or_else(unavailable)?;
+        let system_root =
+            windows::checked_system_root(Path::new(&system_root)).map_err(|_| unavailable())?;
+        command.env("SystemRoot", system_root);
+    }
     Ok(command)
 }
 
@@ -277,6 +301,7 @@ fn cap_output(text: &str) -> String {
     output.trim_end_matches('\n').to_owned()
 }
 
+#[cfg(not(windows))]
 fn trusted_git() -> Option<PathBuf> {
     #[cfg(unix)]
     let paths = ["/usr/bin/git", "/bin/git"];

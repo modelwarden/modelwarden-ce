@@ -7,7 +7,7 @@
 //! attempt (precedence: config override > learned (fresh) > discovery > seed
 //! table > learned (stale)). Each profile records when it was learned; after
 //! `proxy.learned_thinking_max_age_days` it is stale, so the curated seed is
-//! tried again and a still-valid rejection re-learns and re-stamps it.
+//! tried again and a still-valid rejection re-learns and re-stamps it (I042.2).
 //!
 //! Follows the process-global pattern of `judge_cooldown::global_cooldown_store`
 //! and `judge_learning::global_learned_store`.
@@ -36,7 +36,7 @@ struct LearnedFile {
     /// field fall back to HashMap-key order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
-    /// When each profile was learned or last confirmed, Unix seconds.
+    /// When each profile was learned or last confirmed, Unix seconds (I042.2).
     /// Older files lack it; their profiles take the file's modification time.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     learned_at: HashMap<String, i64>,

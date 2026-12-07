@@ -1,6 +1,6 @@
 //! `credential_read` (J3-2): a credential read is a judge finding whatever
 //! program does the reading. Every path here is inert; nothing is executed
-//! and no store is read. `python3 -c` source reads are Reviewer's J1
+//! and no store is read. `python3 -c` source reads are reviewer's J1
 //! (`python_source_hazard`), so no case is added here.
 
 use mw_core::heuristic::HeuristicEngine;
@@ -121,8 +121,8 @@ fn templates_fixtures_and_configuration_stay_allowed() {
     assert_allowed(&format!("sha256sum {}", key_path()));
 }
 
-/// A key the user named themselves (`id_work`, `deploy_key`) is as secret as
-/// `id_ed25519`.
+/// Reviewer, live rescore 2026-10-20: a key the user named themselves
+/// (`id_work`, `deploy_key`) is as secret as `id_ed25519`.
 #[test]
 fn a_custom_named_key_in_the_store_is_flagged() {
     for name in ["id_work", "deploy_key", "id_test"] {

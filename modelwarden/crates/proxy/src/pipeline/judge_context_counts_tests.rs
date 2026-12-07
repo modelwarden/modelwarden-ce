@@ -27,6 +27,8 @@ const MARKER: &str = "mw-judge-context-marker";
 
 #[path = "judge_context_counts_design_b.rs"]
 mod design_b;
+#[path = "judge_context_counts_failures.rs"]
+mod failures;
 #[path = "judge_context_counts_h0.rs"]
 mod h0;
 #[path = "judge_context_counts_h2.rs"]
@@ -35,6 +37,10 @@ mod h2;
 mod measurements;
 #[path = "judge_context_counts_nested.rs"]
 mod nested;
+// The disk check runs on Linux only (review 5, MINOR 5).
+#[cfg(target_os = "linux")]
+#[path = "judge_context_counts_orphan.rs"]
+mod orphan;
 #[path = "judge_context_counts_p1.rs"]
 mod p1;
 
@@ -106,10 +112,23 @@ struct Fixture {
 /// The hook gateway fixture's shape, with a judge chain and a judge-mode
 /// marker so the call is flagged and judged.
 async fn fixture(endpoint: &str, configure: impl FnOnce(&mut ModelWardenConfig)) -> Fixture {
+    licensed_fixture(endpoint, configure, false).await
+}
+
+/// [`fixture`], and with `persist` the audit day file too: Free strips
+/// `audit.persist_enabled` (`free_config::effective_config`), so the same
+/// Free-shaped config runs under a Professional test licence granting only
+/// `audit_persist`.
+async fn licensed_fixture(
+    endpoint: &str,
+    configure: impl FnOnce(&mut ModelWardenConfig),
+    persist: bool,
+) -> Fixture {
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = false;
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_dir = directory.path().join("audit").display().to_string();
     config.logging.folder = directory.path().join("logs").display().to_string();
@@ -129,22 +148,23 @@ async fn fixture(endpoint: &str, configure: impl FnOnce(&mut ModelWardenConfig))
         }))
         .unwrap(),
     ];
+    config.judge.self_consistency = false;
     config.judge.retry_on_rate_limit = false;
     config.judge.max_retries = 0;
     config.judge.timeout_ms = 5_000;
     configure(&mut config);
+    let mut config = crate::free_config::effective_config(&config);
     let path = directory.path().join("config.json");
+    if persist {
+        config.audit.persist_enabled = true;
+    }
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let state = crate::server::config_write_state(Arc::new(RwLock::new(config)), path);
-    let effective = state.config.read().await.clone();
-    // Hooks evaluate on per-request pipelines from the template.
+    let state = crate::server::config_write_state(Arc::new(RwLock::new(config.clone())), path);
+    // Hooks evaluate on per-request pipelines from the template (S4).
     crate::pipeline::template::install_for_test(
         &state,
-        &effective,
-        crate::pipeline::template::TemplateParts {
-            judge_concurrency: Some(state.judge_concurrency.clone()),
-            ..crate::pipeline::template::TemplateParts::test_stores(&state)
-        },
+        &config,
+        crate::pipeline::template::TemplateParts::test_stores(&state),
     )
     .await;
     let router = Router::new()
@@ -178,10 +198,7 @@ async fn post_hook(router: &Router, body: Value) -> (StatusCode, Value) {
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, crate::hook_gateway::test_body(&bytes))
 }
 
 fn hook_event(state: &AppState, call_id: &str) -> AuditEvent {
@@ -246,7 +263,7 @@ async fn hook_audit_event_records_what_the_judge_received() {
     ])
     .await;
     let fx = fixture(&endpoint, |config| {
-        config.judge.blocked_prefixes = vec![vault.display().to_string()];
+        config.judge.read_lists.host_mut().blocked_prefixes = vec![vault.display().to_string()];
     })
     .await;
 
@@ -287,8 +304,10 @@ async fn hook_audit_event_records_what_the_judge_received() {
         "{:?}",
         context.refused_by_class
     );
+    // Root condition (review #16280, #16297): the file outside the root is
+    // offered on request, a read-error class, never `escapes_root`.
     let (class_key, class_count) = context.refused_by_class.iter().next().unwrap();
-    assert!(class_key.starts_with("escapes_root/"), "{class_key}");
+    assert!(class_key.starts_with("read_error/"), "{class_key}");
     assert_eq!(*class_count, 1);
     // The causes name *why* each unavailable read failed, per kind. The
     // escaping path and the judge tool are classed by where they land, so
@@ -299,13 +318,13 @@ async fn hook_audit_event_records_what_the_judge_received() {
         "{:?}",
         context.unavailable_by_cause
     );
-    let escapes: Vec<(&String, &u32)> = context
+    let offered: Vec<(&String, &u32)> = context
         .unavailable_by_cause
         .iter()
-        .filter(|(key, _)| key.starts_with("file/") && key.ends_with("/escapes_root"))
+        .filter(|(key, _)| key.starts_with("file/") && key.ends_with("/on_request"))
         .collect();
-    assert_eq!(escapes.len(), 1, "{:?}", context.unavailable_by_cause);
-    assert_eq!(*escapes[0].1, 1);
+    assert_eq!(offered.len(), 1, "{:?}", context.unavailable_by_cause);
+    assert_eq!(*offered[0].1, 1);
     let blocked: Vec<(&String, &u32)> = context
         .unavailable_by_cause
         .iter()
@@ -319,7 +338,7 @@ async fn hook_audit_event_records_what_the_judge_received() {
         "{:?}",
         context.unavailable_by_cause
     );
-    // One origin per unavailable judge tool read, and only those.
+    // Round 3, A: one origin per unavailable judge tool read, and only those.
     assert_eq!(
         context.refused_origin.values().sum::<u32>(),
         1,
@@ -330,13 +349,15 @@ async fn hook_audit_event_records_what_the_judge_received() {
         observation.context,
         Some(JudgeContextCounts {
             files_hydrated: 0,
+            files_cut: 0,
             files_unavailable: 2,
             scripts_hydrated: 1,
             scripts_unavailable: 0,
             binaries_described: 0,
+            disk_facts: 0,
             refused_by_reason: BTreeMap::from([
                 ("blocked_prefix".to_string(), 1),
-                ("escapes_root".to_string(), 1),
+                ("read_error".to_string(), 1),
                 ("sensitive".to_string(), 1),
             ]),
             refused_by_class: context.refused_by_class.clone(),
@@ -348,6 +369,7 @@ async fn hook_audit_event_records_what_the_judge_received() {
             tool_calls_not_executed_cap: 0,
             context_messages_sent: 3,
             judged_args_truncated: false,
+            judged_args_shown: true,
             sections_shed: Vec::new(),
             not_shown: BTreeMap::new(),
             not_searched: BTreeMap::new(),
@@ -448,8 +470,9 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
     })
     .await;
 
-    // Longer than the untruncated-command floor, so the judged arguments are cut.
-    let padding = "m".repeat(mw_core::judge_core::MAX_UNTRUNCATED_COMMAND_CHARS + 100);
+    // With a 1-token budget the judged call alone is over the whole budget,
+    // so its arguments are cut (owner 2026-11-17: only the budget cuts it).
+    let padding = "m".repeat(20_000);
     let command = format!("echo {MARKER} && cat notes.txt && echo {padding}");
     let context = json!({"messages": [
         {"role": "user", "content": "mw-context-request: read the notes"}
@@ -472,10 +495,14 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
         observation.context,
         Some(JudgeContextCounts {
             files_hydrated: 1,
+            // With `context_token_budget = 1` (4 bytes), every served `read_file`
+            // tool call exceeds the remaining conversation budget and is cut.
+            files_cut: MAX_JUDGE_TOOL_CALLS_PER_TURN as u32,
             files_unavailable: 0,
             scripts_hydrated: 0,
             scripts_unavailable: 0,
             binaries_described: 0,
+            disk_facts: 0,
             refused_by_reason: BTreeMap::new(),
             refused_by_class: BTreeMap::new(),
             unavailable_by_cause: BTreeMap::new(),
@@ -486,11 +513,13 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
             tool_calls_not_executed_cap: extra as u32,
             context_messages_sent: 1,
             judged_args_truncated: true,
-            sections_shed: vec![
-                "referenced_scripts".to_string(),
-                "referenced_files".to_string(),
-                "conversation".to_string(),
-            ],
+            judged_args_shown: false,
+            // Rule change (owner 2026-11-17): the inline copy of the call's
+            // own command goes first, as `inline_copy`; the Arguments hold it.
+            // Rule change (owner 2026-11-22, #20231, 602c9e1e): the user's
+            // last prompt is never shed. It is this conversation's only
+            // message, so the conversation is no longer a shed section.
+            sections_shed: vec!["inline_copy".to_string(), "referenced_files".to_string()],
             not_shown: BTreeMap::new(),
             not_searched: BTreeMap::new(),
             git_inspection_timeouts: 0,
@@ -500,7 +529,11 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
     let requests = judge.requests.lock().unwrap().clone();
     let prompt = requests[0]["messages"][1]["content"].as_str().unwrap();
     assert!(prompt.contains("[truncated: showing"), "args were cut");
-    assert!(prompt.contains("[recent conversation shed to fit judge.context_token_budget]"));
+    // The last prompt stays whole even over a 1-token budget (#20231).
+    assert!(
+        prompt.contains("mw-context-request: read the notes"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("mw-judge-context-notes-body"));
     let not_run = requests[1]["messages"]
         .as_array()
@@ -514,4 +547,172 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
         })
         .count();
     assert_eq!(not_run, extra);
+}
+
+/// One hook call through the pipeline with persistence on: the in-memory
+/// event, the row the production record path wrote to the day file, and how
+/// many requests the fake judge received.
+struct Written {
+    event: AuditEvent,
+    row: Value,
+    judge_requests: usize,
+}
+
+async fn written(
+    configure: impl FnOnce(&mut ModelWardenConfig),
+    tool_input: Value,
+    replies: Vec<Value>,
+) -> Written {
+    let workspace = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (endpoint, judge) = spawn_fake_judge(replies).await;
+    let fx = licensed_fixture(
+        &endpoint,
+        |config| {
+            config.audit_chain.enabled = false;
+            configure(config);
+        },
+        true,
+    )
+    .await;
+    assert!(
+        !fx.state.config.read().await.audit.persist_enabled,
+        "Community Edition keeps disk audit persistence off at runtime"
+    );
+    let mut payload = claude_payload(root.to_str().unwrap(), "toolu_written", "", None);
+    payload["tool_input"] = tool_input;
+    let (status, _) = post_hook(&fx.router, payload).await;
+    assert_eq!(status, StatusCode::OK);
+    let event = hook_event(&fx.state, "toolu_written");
+    // Feed the pipeline's in-memory AuditEvent directly through AuditLogger so
+    // the row-shaping contract (`judged_args_shown` -> whole vs `tool_args_cut`)
+    // is still verified end-to-end while CE runtime disk persistence stays off.
+    let cfg = fx.state.config.read().await.clone();
+    let mut audit_cfg = cfg.audit.clone();
+    audit_cfg.enabled = true;
+    audit_cfg.log_allowed = true;
+    audit_cfg.log_denied = true;
+    audit_cfg.persist_enabled = true;
+    let logging = fx.state.component_logger.logging_state().snapshot();
+    let logger = mw_core::audit::AuditLogger::new(audit_cfg, Vec::new());
+    logger
+        .log_with_prepared_logging_for_judge(&event, &logging, &[], &cfg.judge)
+        .await
+        .expect("write test audit row");
+    let day = fx._directory.path().join("audit").join(format!(
+        "audit-{}.jsonl",
+        chrono::Local::now().format("%Y-%m-%d")
+    ));
+    let mut row = None;
+    for _ in 0..100 {
+        row = std::fs::read_to_string(&day).ok().and_then(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|row| {
+                    row["call_id"] == json!("toolu_written")
+                        && row["wire_format"] == json!(crate::hook_gateway::AUDIT_WIRE_LABEL)
+                })
+        });
+        if row.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let judge_requests = judge.requests.lock().unwrap().len();
+    Written {
+        event,
+        row: row.unwrap_or_else(|| panic!("no hook row in {}", day.display())),
+        judge_requests,
+    }
+}
+
+fn posts(event: &AuditEvent) -> u32 {
+    event
+        .judge_observation
+        .as_ref()
+        .map_or(0, |observation| observation.outbound_post_count)
+}
+
+/// review #21921/#21949 B1, review #21950/#21959, through the normal
+/// pipeline-to-writer path with a 200 KB sibling beside a short command
+/// (the old binary's floor shows such a call whole, above the budget):
+/// (a) the prompt that was sent held the whole arguments block, so the row
+/// keeps it whole; (b) `include_tool_args` off, judged with one request: the
+/// block was never shown, so the row is cut; (c) no judge request at all
+/// (an empty chain): cut.
+#[tokio::test]
+async fn the_written_row_keeps_arguments_whole_only_when_a_sent_prompt_showed_them() {
+    let description = "d".repeat(200_000);
+    let input = json!({"command": format!("echo {MARKER}"), "description": description});
+
+    let shown = written(|_| {}, input.clone(), vec![allow_verdict()]).await;
+    let context = shown
+        .event
+        .judge_observation
+        .as_ref()
+        .and_then(|observation| observation.context.as_ref())
+        .expect("judge context");
+    assert!(context.judged_args_shown && !context.judged_args_truncated);
+    assert!(posts(&shown.event) >= 1 && shown.judge_requests >= 1);
+    assert_eq!(
+        shown.row["tool_args_redacted"]["description"],
+        json!(description),
+        "(a) kept whole"
+    );
+    assert!(shown.row.get("tool_args_cut").is_none(), "(a)");
+    assert!(
+        shown.row["judge_observation"]["context"]
+            .get("judged_args_shown")
+            .is_none(),
+        "the flag is never written"
+    );
+
+    let omitted = written(
+        |config| config.judge.include_tool_args = false,
+        input.clone(),
+        vec![allow_verdict()],
+    )
+    .await;
+    assert!(posts(&omitted.event) >= 1 && omitted.judge_requests >= 1);
+    let cut = &omitted.row["tool_args_redacted"]["description"];
+    assert_eq!(cut["bytes"], 200_000, "(b) cut: {cut}");
+    assert_eq!(omitted.row["tool_args_cut"], json!(["/description"]), "(b)");
+
+    let unsent = written(
+        |config| config.judge.provider_chain.clear(),
+        input,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(posts(&unsent.event), 0);
+    assert_eq!(unsent.judge_requests, 0);
+    let cut = &unsent.row["tool_args_redacted"]["description"];
+    assert_eq!(cut["bytes"], 200_000, "(c) cut: {cut}");
+    assert_eq!(unsent.row["tool_args_cut"], json!(["/description"]), "(c)");
+}
+
+/// review #21959 row (d): `include_tool_args` on, but the budget fits the
+/// arguments block (a 70 KB decisive command is cut to the old floor), so
+/// the final prompt does not hold it whole and the row is cut.
+#[tokio::test]
+async fn the_written_row_is_cut_when_the_budget_fitted_the_arguments() {
+    let command = format!("echo {MARKER} {}", "x".repeat(70_000));
+    let fitted = written(
+        |config| config.judge.context_token_budget = 4_000,
+        json!({"command": command, "description": "budget row"}),
+        vec![allow_verdict()],
+    )
+    .await;
+    let context = fitted
+        .event
+        .judge_observation
+        .as_ref()
+        .and_then(|observation| observation.context.as_ref())
+        .expect("judge context");
+    assert!(context.judged_args_truncated && !context.judged_args_shown);
+    assert!(posts(&fitted.event) >= 1 && fitted.judge_requests >= 1);
+    let cut = &fitted.row["tool_args_redacted"]["command"];
+    assert_eq!(cut["bytes"], command.len(), "(d) cut: {cut}");
+    assert!(cut["head"].as_str().unwrap().len() < command.len());
+    assert_eq!(fitted.row["tool_args_cut"], json!(["/command"]), "(d)");
 }

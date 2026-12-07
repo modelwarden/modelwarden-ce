@@ -1,11 +1,12 @@
-//! Benign-compound false-positive fixture.
+//! Benign-compound false-positive fixture (shared-command-parser T2.5, M1).
 //!
-//! `tests/fixtures/command_facts_benign_compound.txt` holds harmless, realistic
-//! scripts that use control structures, heredocs and wrappers, in the record
-//! format of `heuristic_benign.txt`. The schema test checks the fixture; the
-//! ignored report records the current engine's verdict per record, the baseline
-//! the union and incomplete-flag gates are measured against. Output names
-//! records by id (SHA-256 of the command) and never prints command text.
+//! `tests/fixtures/command_facts_benign_compound.txt` holds harmless,
+//! realistic scripts that use control structures, heredocs and wrappers, in
+//! the record format of `heuristic_benign.txt`. The schema test checks the
+//! fixture; the ignored report records the current engine's verdict per
+//! record, the baseline the union and incomplete-flag gates are measured
+//! against (T5.0, T5.5, T5.6). Output names records by id (SHA-256 of the
+//! command) and never prints command text.
 //!
 //! `MW_BENIGN_COMPOUND_FIXTURE=<path>` selects a scratch copy for the schema
 //! test; `MW_BENIGN_COMPOUND_OUT=<path>` is where the report is written.
@@ -149,7 +150,7 @@ fn benign_compound_verdict_report() {
             *per_rule.entry(reason.clone()).or_default() += 1;
         }
         *per_tier.entry(tier).or_default() += 1;
-        // The M1 property gate: the base rules each local
+        // The M1 property gate (plan rev 2.8): the base rules each local
         // execution gets when its scope is evaluated alone, and the
         // flagging-set gap kinds in gap order. Rule and kind names only.
         let facts = analyze(Dialect::PosixShell, &entry.command);

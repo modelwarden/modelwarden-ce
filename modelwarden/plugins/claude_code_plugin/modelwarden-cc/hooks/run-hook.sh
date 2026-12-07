@@ -39,6 +39,11 @@ deny() {
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
 }
 
+# A marked PermissionRequest (ModelWarden's own ask) that crashed exits 3.
+deny_permission() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s","interrupt":false}}}\n' "$1"
+}
+
 if ! command -v node >/dev/null 2>&1; then
   if [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
     deny "ModelWarden could not check this tool call (Node.js is not on PATH), so it is blocked (fail-closed)."
@@ -48,6 +53,10 @@ fi
 
 out=$(node "$dir/$hook.mjs")
 status=$?
+if [ "$status" -eq 3 ] && [ "$hook" = "permission-request" ]; then
+  deny_permission "ModelWarden could not hold this confirmation (the hook script failed); denied."
+  exit 0
+fi
 if [ "$status" -ne 0 ] && [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
   deny "ModelWarden could not check this tool call (the hook script failed), so it is blocked (fail-closed)."
   exit 0

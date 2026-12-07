@@ -1,4 +1,4 @@
-//! P1: what a session's earlier
+//! P1 (plan `session-stop-and-owner-review`): what a session's earlier
 //! allowed calls wrote, for the judge. `rm_rf_system` is the largest judge-ask
 //! class, and in 21 of 51 such asks (October live audit) every deleted path
 //! had been written earlier by the same session, for example the `.before`
@@ -21,10 +21,14 @@ use mw_core::types::ToolCall;
 use mw_core::wrapper_tools::wrapper_match_name;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Sessions kept; the least recently used goes first.
 const SESSIONS: usize = 256;
+/// Sessions whose first-seen time is kept; the least recently touched goes
+/// first.
+const FIRST_SEEN_SESSIONS: usize = 16_384;
 /// Written paths kept per session; the oldest goes first.
 const PER_SESSION: usize = 256;
 /// Entries older than this are forgotten.
@@ -71,12 +75,42 @@ struct Session {
 struct Sessions {
     tick: u64,
     by_session: HashMap<String, Session>,
+    /// Each session's first-seen time (unix seconds) and when it was last
+    /// touched (`tick`). Kept apart from the file history, with a far larger
+    /// bound, so marking a session seen never pushes another session's
+    /// history out, and a busy proxy forgets a first-seen time much later
+    /// (orphan-target review 1, finding 4).
+    first_seen: HashMap<String, (u64, u64)>,
 }
 
 /// The paths each session's allowed calls wrote.
-#[derive(Default)]
 pub(crate) struct SessionFiles {
     inner: Mutex<Sessions>,
+    /// Set while an orphan-target disk check runs ([`Self::begin_disk_check`]).
+    disk_check: Arc<AtomicBool>,
+    /// When this store was made, at ModelWarden's start (unix seconds).
+    started_unix: u64,
+}
+
+impl Default for SessionFiles {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            disk_check: Arc::default(),
+            started_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        }
+    }
+}
+
+/// The one running orphan-target disk check; it ends when this drops.
+pub(crate) struct DiskCheckFlight(Arc<AtomicBool>);
+
+impl Drop for DiskCheckFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// How a call's words become exact paths.
@@ -89,6 +123,37 @@ pub(crate) struct Resolution<'a> {
 }
 
 impl SessionFiles {
+    /// Starts the one orphan-target disk check this store allows at a time:
+    /// `None` while an earlier one still runs. A check on a hung mount
+    /// outlives its 3 s timeout, so repeated deletes would otherwise pile up
+    /// blocking threads (review #16503 m3). Move the guard into the blocking
+    /// task, so the check ends when the reads do, not when the wait does.
+    pub(crate) fn begin_disk_check(&self) -> Option<DiskCheckFlight> {
+        self.disk_check
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(DiskCheckFlight(self.disk_check.clone()))
+    }
+
+    /// A store made at `started_unix`.
+    #[cfg(test)]
+    pub(crate) fn started_at(started_unix: u64) -> Self {
+        Self {
+            started_unix,
+            ..Self::default()
+        }
+    }
+
+    /// The latest time a file may have changed for an orphan-target line:
+    /// before `session` was first seen and before ModelWarden started, so a
+    /// folder another session dressed up since the start never qualifies
+    /// (review 3, M2; review #16527). Marks `session` as seen now.
+    pub(crate) fn disk_check_bound(&self, session: &str, now_unix: u64) -> u64 {
+        // Both on the check's clock (`now_unix` is; tests move it on).
+        self.touch(session, now_unix)
+            .min(crate::orphan_target::clock(self.started_unix))
+    }
+
     /// Records the paths `call`, which ModelWarden allowed, writes.
     pub(crate) fn record_allowed(
         &self,
@@ -146,6 +211,37 @@ impl SessionFiles {
                 entry.entries.pop_front();
             }
         }
+    }
+
+    /// Marks `session` as seen now and returns when it was first seen here
+    /// (unix seconds). Called for every evaluated call, so a file written
+    /// by this session is never older than the answer. Kept in memory only:
+    /// after a restart, or once [`FIRST_SEEN_SESSIONS`] other sessions were
+    /// touched since, the session starts again, later (a stated limit).
+    pub(crate) fn touch(&self, session: &str, now_unix: u64) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sessions = &mut *guard;
+        sessions.tick += 1;
+        let tick = sessions.tick;
+        if !sessions.first_seen.contains_key(session)
+            && sessions.first_seen.len() >= FIRST_SEEN_SESSIONS
+            && let Some(oldest) = sessions
+                .first_seen
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            sessions.first_seen.remove(&oldest);
+        }
+        let entry = sessions
+            .first_seen
+            .entry(session.to_string())
+            .or_insert((now_unix.max(1), tick));
+        entry.1 = tick;
+        entry.0
     }
 
     /// Notes for the judge about paths `call` deletes or moves away that this
@@ -320,7 +416,7 @@ fn effects_of(call: &ToolCall, resolution: Resolution<'_>) -> Vec<(PathBuf, File
 /// `is_absolute()` alone recorded nothing there. A drive or UNC word counts
 /// where this host reads it as absolute, also without a root (Codex without
 /// `workdir`). Native W3 v48, 2026-10-19.
-fn exact(word: &str, resolution: Resolution<'_>) -> Option<PathBuf> {
+pub(crate) fn exact(word: &str, resolution: Resolution<'_>) -> Option<PathBuf> {
     if word.is_empty() || word.contains(['$', '`', '*', '?', '[', '\n']) {
         return None;
     }
@@ -372,10 +468,10 @@ mod tests {
         }
     }
 
-    /// A path as one POSIX shell word, quoted the way a real client quotes one:
-    /// single quotes keep a Windows backslash from reading as an escape
+    /// A path as one POSIX shell word, quoted the way a real client quotes
+    /// one: single quotes keep a Windows backslash from reading as an escape
     /// (unquoted, `C:\Users\x` arrives as `C:Usersx`) and a space from
-    /// splitting the word. (Drafted by, W3 v48.)
+    /// splitting the word. (Drafted by reviewer's DS4 agent, W3 v48.)
     fn quoted(path: &Path) -> String {
         format!("'{}'", path.display())
     }
@@ -540,5 +636,72 @@ mod tests {
             files.record_allowed(&format!("s{index}"), &bash("echo x > /srv/a"), remote, T);
         }
         assert_eq!(files.inner.lock().unwrap().by_session.len(), SESSIONS);
+    }
+
+    /// review #16503 m3: one disk check at a time, ended by its guard.
+    #[test]
+    fn one_disk_check_runs_at_a_time() {
+        let files = SessionFiles::default();
+        let first = files.begin_disk_check().expect("none running");
+        assert!(files.begin_disk_check().is_none(), "one is still running");
+        let moved = std::thread::spawn(move || drop(first));
+        moved.join().unwrap();
+        assert!(
+            files.begin_disk_check().is_some(),
+            "it ended with its guard"
+        );
+    }
+
+    /// review #16527 M2: the bound is the earlier of the session's first-seen
+    /// time and ModelWarden's start.
+    #[test]
+    fn the_disk_check_bound_is_never_after_the_start() {
+        assert_eq!(SessionFiles::started_at(T).disk_check_bound("s", T + 50), T);
+        let later = SessionFiles::started_at(T + 900);
+        assert_eq!(later.disk_check_bound("s", T + 50), T + 50);
+        assert_eq!(
+            later.disk_check_bound("s", T + 5_000),
+            T + 50,
+            "first seen stays"
+        );
+    }
+
+    /// Orphan-target age rule: a session's first-seen time stays put while
+    /// it is touched, touching never pushes file history out, and the
+    /// first-seen map keeps its own bound.
+    #[test]
+    fn first_seen_stays_and_is_kept_apart_from_the_history() {
+        let files = SessionFiles::default();
+        let remote = Resolution {
+            root: None,
+            absolute_only: false,
+        };
+        assert_eq!(files.touch("s", T), T);
+        assert_eq!(files.touch("s", T + 9_000), T, "first seen stays");
+        files.record_allowed("kept", &bash("echo x > /srv/a"), remote, T);
+        for index in 0..(SESSIONS + 3) {
+            files.touch(&format!("t{index}"), T + 1);
+        }
+        assert!(
+            files.inner.lock().unwrap().by_session.contains_key("kept"),
+            "touching sessions doesn't evict file history"
+        );
+        assert_eq!(
+            files.touch("s", T + 9_100),
+            T,
+            "still kept after other sessions"
+        );
+        for index in 0..FIRST_SEEN_SESSIONS {
+            files.touch(&format!("u{index}"), T + 2);
+        }
+        assert_eq!(
+            files.inner.lock().unwrap().first_seen.len(),
+            FIRST_SEEN_SESSIONS
+        );
+        assert_eq!(
+            files.touch("s", T + 9_200),
+            T + 9_200,
+            "evicted, it starts again"
+        );
     }
 }

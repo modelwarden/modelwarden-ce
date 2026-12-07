@@ -86,7 +86,7 @@ pub enum ExecContext {
 pub struct Execution {
     pub program: ProgramName,
     pub argv: Vec<String>,
-    /// judge-oms-path-var-effects: each argv word's
+    /// judge-oms-path-var-effects (review #24328, #24334): each argv word's
     /// value when it is exactly `$NAME`, `${NAME}`, `"$NAME"` or `$NAME/…`,
     /// resolved through this shell's
     /// leading literal path assignments (F5's `path_vars`, by the rule read
@@ -96,6 +96,14 @@ pub struct Execution {
     /// keeps the spelling. Not serialized.
     #[serde(skip)]
     pub argv_resolved: Vec<Option<String>>,
+    /// Train 2 row 1 (Reviewer, review #28274): whether each argv word's value
+    /// is exactly what this shell passes: literal (no expansion, glob, brace
+    /// or tilde, so quoting decides nothing but the bytes) and not ANSI-C
+    /// quoted (`$'…'`, which the walker decodes to characters where the shell
+    /// gives bytes). Index-aligned with `argv`; empty when unknown. A listed
+    /// wrapper's unwrap shows such a word as its value. Not serialized.
+    #[serde(skip)]
+    pub argv_literal: Vec<bool>,
     /// Source text of the enclosing pipeline, in the text the execution was
     /// found in (root input, decoded script or normalizer variant). Shared
     /// by the executions of one pipeline, never copied per execution.
@@ -106,7 +114,7 @@ pub struct Execution {
     pub via: Vec<WrapperHop>,
     pub context: Vec<ExecContext>,
     pub local: bool,
-    /// Round 3, A: whether a local file this
+    /// Round 3, A (review #15555, review #15556): whether a local file this
     /// execution names may count as run here, by the walker's own rule for a
     /// literal file (`record_local_file`): it is local, every wrapper hop
     /// before it is a known one that keeps the root and folder
@@ -117,7 +125,7 @@ pub struct Execution {
     /// so the literal and the variable form cannot disagree. Not serialized.
     #[serde(skip)]
     pub files_count_here: bool,
-    /// Round 3): a file this execution names
+    /// Round 3 (review #15745, review #15747 (1)): a file this execution names
     /// may run: every test of `files_count_here` holds but the body one, and
     /// the execution is inside an `if`, a `while`, an `until`, a `for` or a
     /// `case`. The judge's file guard reads it for a variable word resolved
@@ -125,7 +133,7 @@ pub struct Execution {
     /// cannot disagree. Not serialized.
     #[serde(skip)]
     pub may_run_here: bool,
-    /// End round: a wrapper hop before it
+    /// End round (Reviewer, option A's `chroot` hole): a wrapper hop before it
     /// starts it in another root or folder (`chroot`, `nsenter`, `sudo
     /// --chroot`, `unshare --root`, `env -C`), the walker's own
     /// `foreign_folder` test. An absolute word it runs may name another
@@ -139,7 +147,7 @@ pub struct Execution {
     pub cd_base: CdBase,
 }
 
-/// D-10: the folder an execution
+/// D-10 (PLAN judge-e2e §0a step 9, owner #12565): the folder an execution
 /// runs in, from syntax only. Nothing is looked up: a consumer that reads
 /// files checks it (W-02's checks for [`CdBase::Assumed`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,7 +162,7 @@ pub enum CdBase {
     /// earlier part of the command is inert (no write redirection, only
     /// programs that create, move or remove nothing).
     Assumed(String),
-    /// Round 2: as [`CdBase::Assumed`],
+    /// Round 2 (review #15034, phase-9 follow-up): as [`CdBase::Assumed`],
     /// but a part between that `cd` and this execution may change files.
     /// Every part before the `cd` itself is inert, so nothing in the command
     /// could have changed whether `X` can be entered: the `cd` succeeds when
@@ -208,7 +216,7 @@ pub enum GapKind {
     UnknownHome,
     /// A shell dialect this layer does not parse (PowerShell, cmd, an
     /// unsupported shell): its text runs commands nobody listed, so its facts
-    /// are never `Complete`. Not an incomplete-flag kind: by
+    /// are never `Complete` (review #16294). Not an incomplete-flag kind: by
     /// itself it adds no Flag.
     UnparsedDialect,
 }
@@ -258,12 +266,23 @@ pub struct UnlistedWriteTarget {
     /// For an unquoted glob, the pattern bash matches: its unquoted `*`, `?`
     /// and `[` are active, and a quoted or backslash-escaped one is a
     /// one-character class (`[*]`, `[?]`, `[[]`), so `'mw-[x]'/a?` keeps the
-    /// folder's brackets literal and the `?` active.
+    /// folder's brackets literal and the `?` active (review #24796 item 1).
     /// `None` for a quoted name.
     pub pattern: Option<String>,
 }
 
-/// How a local executed file is run (round 3, A: row 12,
+/// One write-kind redirection recorded before the literal filter (D7 in
+/// `judge-standing-grants.md`), so standing-grant checks see non-literal,
+/// quoted, glob, and descriptor-ambiguous write targets alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawWriteRedirect {
+    pub kind: RedirectionKind,
+    pub raw_target: String,
+    pub target_value: String,
+    pub literal: bool,
+}
+
+/// How a local executed file is run (round 3, A: review #15333 row 12,
 /// measured in python3 3.14.4, node 24.15.0, bash 5.3.9, zsh 5.9 and dash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum ScriptRun {
@@ -288,12 +307,12 @@ pub struct LocalStart {
     pub interpreter: Option<String>,
     /// The folder the program starts in, as for an execution.
     pub base: CdBase,
-    /// Round 3, commit 6): the shell only
+    /// Round 3, commit 6 (review #15993 (3), review #15997): the shell only
     /// parses the file (`bash -n F`, also `sh`, `dash` and `zsh`, the
     /// measured shape exactly). A start of its own, so `bash -n F; bash F`
     /// keeps two.
     pub parse_only: bool,
-    /// Stale-content label: when a
+    /// Stale-content label (review #24194, review #24226, review #24462): when a
     /// non-content-safe command or output redirection ran earlier in the same
     /// shell command (`git checkout b; cd W && bash rel.sh`, `cd W && git pull
     /// && bash rel.sh`), names that first writer (normalized program name,
@@ -302,7 +321,7 @@ pub struct LocalStart {
     pub prior_writer: Option<String>,
 }
 
-/// Option A1: why the command facts
+/// Option A1 (review #25319, review #25321, review #25318): why the command facts
 /// refused to place a script run as proven to execute the bytes on disk now.
 /// When a run carries one of these causes, the shown text is still displayed so
 /// the judge can Deny on it, while `cap_allow_on_cut_scripts` caps an Allow
@@ -343,7 +362,7 @@ pub enum PriorWriterMatch {
     FolderWrite,
     /// Cross-frame folder extraction/copy (one side absolute, the other
     /// relative); the proxy resolves both against the real `cwd` when known
-    /// and fails closed when `cwd` is unknown.
+    /// and fails closed when `cwd` is unknown (review #25423, review #25425).
     FolderWriteCrossFrame,
 }
 
@@ -388,34 +407,34 @@ pub struct DerivedFacts {
     #[serde(skip)]
     pub script_words_executed: Vec<String>,
     /// Of `script_words_executed`, the words some use of which runs the
-    /// file, not only parses it: a word every use
+    /// file, not only parses it (`bash -n F`, review #21032): a word every use
     /// of which only parses it is left out, whether or not a start could be
-    /// placed for it. Not serialized.
+    /// placed for it (review #21214). Not serialized.
     #[serde(skip)]
     pub script_words_run: Vec<String>,
     /// Exact local executable files with a known directory context.
     pub local_executed_files: Vec<String>,
     /// How each of `local_executed_files` is run, one entry per distinct
-    /// (file, way), in walk order. The
+    /// (file, way), in walk order (round 3, A: review #15333 row 12). The
     /// judge's reader parses a file as shell source only when it runs as
     /// one. Not serialized.
     #[serde(skip)]
     pub local_executed_runs: Vec<(String, ScriptRun)>,
     /// How each of `local_executed_files` starts, one entry per distinct
-    /// start, in walk order (round 3, A: rows 5 and 12
-    /// the reader takes a file's language from the interpreter word
+    /// start, in walk order (round 3, A: review #15333 rows 5 and 12, worker-1
+    /// #15564): the reader takes a file's language from the interpreter word
     /// and joins its relative data names to the folder it starts in. Not
     /// serialized.
     #[serde(skip)]
     pub local_executed_starts: Vec<LocalStart>,
-    /// Round 3, A: a relative file run after a `cd X` whose
+    /// Round 3, A (review #15581): a relative file run after a `cd X` whose
     /// folder is only assumed (`cd X;`, a newline), with `path` as the
     /// command spells it and an `Assumed`/`AssumedAfterChanges` base with an
     /// absolute X. Never in `local_executed_files`: only the judge's file
     /// guard reads these, under W-02's checks. Not serialized.
     #[serde(skip)]
     pub local_assumed_starts: Vec<LocalStart>,
-    /// Round 3: an absolute file run inside an
+    /// Round 3 (review #15745, review #15747): an absolute file run inside an
     /// `if`, a `while`, an `until`, a `for` or a `case` (in a condition, a
     /// branch or a body), where every other test of `local_executed_files`
     /// holds: it may run. Never in `local_executed_files`: only the judge's
@@ -424,7 +443,7 @@ pub struct DerivedFacts {
     /// moves). Not serialized.
     #[serde(skip)]
     pub local_may_run_starts: Vec<LocalStart>,
-    /// Option A1: script runs the
+    /// Option A1 (review #25319, review #25321, review #25318): script runs the
     /// walker refused to prove safe to Allow because an earlier step writes or
     /// removes the file, a non-literal word precedes the operand, or an unsafe
     /// `PATH` entry precedes the system interpreter folder. Not serialized.
@@ -432,7 +451,7 @@ pub struct DerivedFacts {
     pub unplaced_runs: Vec<UnplacedRun>,
     pub files_read: Vec<String>,
     pub redirect_targets: Vec<RedirectTarget>,
-    /// judge-glob-redirect-state: a write
+    /// judge-glob-redirect-state (review #24645, probes P1/P4): a write
     /// redirection whose target [`literal_target_path`](super::derived) refuses
     /// although its text is known: an unquoted glob (`> …/sessio?.json`, which
     /// bash expands when it matches one file) or a quoted name holding `$`,
@@ -444,13 +463,28 @@ pub struct DerivedFacts {
     #[serde(skip)]
     pub unlisted_write_targets: Vec<UnlistedWriteTarget>,
     pub network_programs: Vec<String>,
-    /// a word the walker read holds an unquoted zsh glob
+    /// review #15061: a word the walker read holds an unquoted zsh glob
     /// qualifier group that may run code (`*(e:…:)` with any separator,
     /// `*(+fn)`). That code is not parsed into executions, so the heuristics
     /// send the call to the judge with an "unparsed zsh qualifier code" note.
     /// Not serialized.
     #[serde(skip)]
     pub unparsed_zsh_qualifier: bool,
+    /// D1 (`judge-standing-grants.md`): true when the parsed command contains
+    /// any compound command (`[[ ]]`, `(( ))`, subshell, brace group, `if`,
+    /// loop, `case`, function definition, coprocess). Not serialized.
+    #[serde(skip)]
+    pub compound: bool,
+    /// D2 (`judge-standing-grants.md`): true when the command carries any
+    /// bare/prefix variable assignment or `NAME+=…`/`NAME[…]…` program word.
+    /// Not serialized.
+    #[serde(skip)]
+    pub assigns: bool,
+    /// D7 (`judge-standing-grants.md`): every write-kind redirection recorded
+    /// before the literal target filter (`>`, `>|`, `>>`, `&>`, `&>>`, `<>`,
+    /// and `>&` whose target isn't literal digits or `-`). Not serialized.
+    #[serde(skip)]
+    pub write_redirects: Vec<RawWriteRedirect>,
 }
 
 /// Everything the layer knows about one command text.
@@ -460,7 +494,7 @@ pub struct CommandFacts {
     pub executions: Vec<Execution>,
     pub derived: DerivedFacts,
     pub completeness: Completeness,
-    /// D-10 repair: the
+    /// D-10 repair (2026-11-10, Ledger #14556, review #14646 and #14665): the
     /// operands of the command's `cd`s when every command the walker reads
     /// that can move the shell's folder is a `cd` with one literal absolute
     /// operand; empty when nothing can move the folder. `None` when anything
@@ -474,19 +508,71 @@ pub struct CommandFacts {
     /// change a file's name with no `cd` at all.
     #[serde(skip)]
     pub only_cd_targets: Option<Vec<String>>,
-    /// Round 3: the folder at each
+    /// Round 3 (review #20359, for review #20357): the folder at each
     /// `DynamicProgram` gap in the root input, read before the gap loses it.
     /// Each entry is the program word's byte offset and the folder it would
     /// run in. Only the judge's grant for a program word like
     /// `T=tools; "$T/lint.sh"` reads it. Not serialized.
     #[serde(skip)]
     pub dynamic_program_bases: Vec<(usize, CdBase)>,
+    /// After-0.2.0 item 1 (review #25401, #25408): the script of each shell
+    /// that reads its script from stdin, as the walker walks it: the shell's
+    /// own heredoc body or literal here-string, or a literal producer stage's
+    /// output (`cat <<'EOF' | bash`). The executions inside are recorded as
+    /// for any script; this is the text itself, for a rule that reads a
+    /// script's own syntax as a shell layer. Not serialized.
+    #[serde(skip)]
+    pub stdin_scripts: Vec<StdinScriptText>,
+    /// Heredoc consumer-gate item, arm N (review #26253, #26363): the source
+    /// each interpreter reads as its program, as the walker walks it: its own
+    /// heredoc or literal here-string, a literal producer stage's output
+    /// (`cat <<'EOF' | python3`), or an inline operand (`-c`, `-e`, `-r`,
+    /// `--eval`, `deno eval`). Only the `interpreter_process_control` row
+    /// reads it. Not serialized.
+    #[serde(skip)]
+    pub interpreter_sources: Vec<InterpreterSourceText>,
     /// Deterministic measure of the analysis work spent.
     pub work_units: u64,
 }
 
+/// One entry of [`CommandFacts::interpreter_sources`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterpreterSourceText {
+    /// The interpreter, normalized (lower-case basename).
+    pub program: String,
+    pub origin: InterpreterSourceOrigin,
+    pub text: String,
+    /// Where the source sits in the analysed input, when it is that input's
+    /// own text (not a re-parsed string) and the calling shell expands
+    /// nothing in it: a quoted heredoc's body, or a literal inline operand
+    /// or here-string word (quotes included). `None` otherwise (an unquoted
+    /// heredoc body, a piped producer, an attached `-cCODE` operand).
+    pub span: Option<Span>,
+}
+
+/// Where an [`InterpreterSourceText`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpreterSourceOrigin {
+    /// The interpreter's own heredoc or literal here-string.
+    Heredoc,
+    /// A literal producer stage piped into the interpreter.
+    Piped,
+    /// An inline operand: `-c`, `-e`, `-E`, `-r`, `--eval`, `deno eval`, ….
+    Inline,
+}
+
+/// One entry of [`CommandFacts::stdin_scripts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdinScriptText {
+    pub text: String,
+    /// The calling shell expands the text before the inner shell reads it (an
+    /// unquoted heredoc body holding `$`, a backtick or a backslash), so it is
+    /// not exactly the script that runs.
+    pub expanded: bool,
+}
+
 impl CommandFacts {
-    /// Option A1: script runs the
+    /// Option A1 (review #25318, review #25319, review #25321): script runs the
     /// command facts refused to place because the bytes on disk may not be the
     /// program that runs.
     pub fn unplaced_runs(&self) -> &[UnplacedRun] {

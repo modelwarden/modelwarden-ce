@@ -7,6 +7,7 @@ import argparse
 import base64
 import fcntl
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -38,7 +39,7 @@ MAX_STATE_BYTES = 256 * 1024
 MAX_CREDENTIAL_BYTES = 16 * 1024
 LOCK_TIMEOUT_SECONDS = 5.0
 PROVIDER_ID = "modelwarden"
-# Display-only terminal identity: static provider headers that let local
+# Display-only terminal identity (user04): static provider headers that let
 # audit logs name the client and machine of a routed call.
 # They never change a decision. The host name is recorded once, at setup.
 ROUTED_CLIENT_HEADER = "x-modelwarden-client"
@@ -50,7 +51,7 @@ BEGIN_MARKER = "# BEGIN MODELWARDEN CODEX PLUGIN (managed; use the plugin to edi
 END_MARKER = "# END MODELWARDEN CODEX PLUGIN"
 MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
 # While active, the plugin owns the provider and catalog selection. Model and effort stay the user's choice:
-# the Codex App's own picker writes them into the root config.
+# the Codex App's own picker writes them into the root config (owner decision 2026-10-06).
 OWNED_ROOT_KEYS = ("model_provider", "model_catalog_json")
 USER_SELECTABLE_ROOT_KEYS = ("model", "model_reasoning_effort")
 WILDCARD_RE = re.compile(r"[*?\[\]]")
@@ -2646,7 +2647,7 @@ HOOKS_COMMAND_RE = re.compile(
 )
 # Required events: hooks mode refuses to enable without them.
 HOOKS_EVENTS = {"preToolUse": "pre_tool_use", "postToolUse": "post_tool_use"}
-# Optional events (session modes): trusted, with the same
+# Optional events (session modes, plan session-modes.md rev 4): trusted, with the same
 # key, command and hash checks, when Codex lists them; an older plugin without them
 # still enables hooks mode.
 HOOKS_OPTIONAL_EVENTS = {"userPromptSubmit": "user_prompt_submit", "sessionStart": "session_start"}
@@ -2661,6 +2662,20 @@ HOOKS_KEY_RE = re.compile(r"^[A-Za-z0-9_.@:/+-]{1,300}$")
 # it with T, up to 3,590 s; hooks.json allows 3,600 s). 870 before 0.4.21, which the hook
 # reads as this default.
 HOOKS_DEFAULT_TIMEOUT_SECONDS = 1100
+# Stale-trust A2 (plan codex-stale-trust.md §3-§4): every enable checks the installed plugin's
+# files against the package the proxy serves (`GET /v1/hooks/plugin-digest`, A1), since
+# everything under a Codex home is agent-writable. The digest rule is a contract with the
+# proxy (proxy `plugin_files_digest`): sha256 over one "path\tsha256\n" line per file,
+# in path order.
+PLUGIN_DIGEST_FORMAT = "sha256-lines-v1"
+PLUGIN_DIGEST_PATH = "/v1/hooks/plugin-digest?client=codex"
+PLUGIN_DIGEST_TIMEOUT_SECONDS = 5.0
+PLUGIN_DIGEST_MAX_BYTES = 256 * 1024
+PLUGIN_ROOT_MAX_FILES = 256
+PLUGIN_ROOT_MAX_BYTES = 16 * 1024 * 1024
+HOOKS_ROOT_RE = re.compile(r'^sh "(/[^"\n]+)/hooks/run-hook\.sh" ')
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+SHOWN_VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]{1,40}\Z")
 
 
 def _hooks_state_path(paths: Paths) -> Path:
@@ -2984,7 +2999,16 @@ def _render_hooks_config(text: str, entries: list[tuple[str, str]]) -> str:
     return rendered
 
 
-def _hooks_state_document(mode: str, base_url: str, fail_open: bool, keys: list[str], timeout_seconds: int) -> bytes:
+def _hooks_state_document(
+    mode: str,
+    base_url: str,
+    fail_open: bool,
+    keys: list[str],
+    timeout_seconds: int,
+    *,
+    plugin_version: str | None = None,
+    hooks_digest: str | None = None,
+) -> bytes:
     document = {
         "schema_version": HOOKS_SCHEMA_VERSION,
         "mode": mode,
@@ -2993,6 +3017,12 @@ def _hooks_state_document(mode: str, base_url: str, fail_open: bool, keys: list[
         "timeout_seconds": timeout_seconds,
         "trusted_hooks": sorted(keys),
     }
+    # Optional schema-1 keys (plan §5, shared with codex-hooks-windows.md): what was verified at
+    # enable. Readers that predate them ignore them; the hook reads only mode and the transport keys.
+    if plugin_version is not None:
+        document["plugin_version"] = plugin_version
+    if hooks_digest is not None:
+        document["hooks_digest"] = hooks_digest
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
@@ -3069,13 +3099,24 @@ def hooks_mode(
     base = _validate_hooks_base_url(base_url)
     binary = _find_codex_binary(codex_bin)
     _check_deadline(deadline)
-    entries = _plugin_hook_entries(_hooks_list_runner(binary, paths.codex_home, os.getcwd(), _deadline_timeout(timeout, deadline)))
+    served = _served_plugin_digest(base, _hooks_client_key(paths), _deadline_timeout(PLUGIN_DIGEST_TIMEOUT_SECONDS, deadline))
+    # A2's three checks narrow, not close, the race with an agent that swaps the files: before
+    # Codex hashes them (hooks/list), after, and just before the config write (so a refusal
+    # never leaves a half-done enable). A later swap is caught by Codex's own hash.
+    early_root = _installed_plugin_root(paths, None, strict=False)
+    if early_root is not None:
+        _verify_installed_plugin(early_root, served)
+    raw_entries = _hooks_list_runner(binary, paths.codex_home, os.getcwd(), _deadline_timeout(timeout, deadline))
+    entries = _plugin_hook_entries(raw_entries)
+    root = _installed_plugin_root(paths, raw_entries, strict=True)
+    verified = _verify_installed_plugin(root, served)
     _ensure_directory(paths.codex_home)
     _ensure_directory(paths.managed)
     with _locked(paths, deadline=deadline):
         _check_deadline(deadline)
         raw, text, _parsed = _read_config(paths, paths.root_config)
         rendered = _render_hooks_config(text, entries)
+        _verify_installed_plugin(root, served)
         backup: str | None = None
         if rendered != text:
             snapshot = _snapshot_file(paths.root_config, 4 * 1024 * 1024)
@@ -3086,7 +3127,15 @@ def hooks_mode(
         key_written = _store_hooks_key(paths)
         _atomic_private_write(
             _hooks_state_path(paths),
-            _hooks_state_document(mode, base, bool(fail_open), [key for key, _ in entries], HOOKS_DEFAULT_TIMEOUT_SECONDS),
+            _hooks_state_document(
+                mode,
+                base,
+                bool(fail_open),
+                [key for key, _ in entries],
+                HOOKS_DEFAULT_TIMEOUT_SECONDS,
+                plugin_version=served["plugin_version"],
+                hooks_digest=_plugin_files_digest(verified),
+            ),
             0o600,
         )
     return {
@@ -3095,6 +3144,8 @@ def hooks_mode(
         "mode": mode,
         "hooks_enabled": True,
         "trusted_hooks": len(entries),
+        "plugin_verified": True,
+        "plugin_version": served["plugin_version"],
         "fail_open": bool(fail_open),
         "client_key_stored": key_written,
         "config_backup": backup,
@@ -3121,6 +3172,515 @@ def _store_hooks_key(paths: Paths) -> bool:
     _validate_http_bearer(value, "MODELWARDEN_CLIENT_API_KEY")
     _atomic_private_write(_hooks_key_path(paths), (value + "\n").encode("ascii"), 0o600)
     return True
+
+
+# The hook's own file rules (modelwarden_hook.py `_owned_private_text`, KEY_FILES and its bounds).
+# Whatever sends the client key to the state's proxy address reads both the way the hook does,
+# so it never sends the key where the hook would not.
+HOOK_KEY_FILES = ("hooks-client-key", "client-api-key")
+HOOK_MAX_STATE_BYTES = 64 * 1024
+HOOK_MAX_KEY_BYTES = 16 * 1024
+
+
+def _owned_file_bytes(path: Path, limit: int, *, private: bool) -> bytes | None:
+    """A small file that must belong to the current user and not be writable (state) or readable
+    (secret) by others, opened without following a link: None when missing; a refusal raises."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _error("state_error", f"{path.name} can't be opened safely (a link, or unreadable)") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise _error("state_error", f"{path.name} is not a regular file")
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise _error("state_error", f"{path.name} is owned by another user")
+        if info.st_mode & (0o077 if private else 0o022):
+            raise _error("state_error", f"{path.name} is accessible to other users")
+        if info.st_size > limit:
+            raise _error("state_error", f"{path.name} is too large")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            value = handle.read(limit + 1)
+    finally:
+        os.close(descriptor)
+    if len(value) > limit:
+        raise _error("state_error", f"{path.name} is too large")
+    return value
+
+
+def _hooks_client_key(paths: Paths) -> str | None:
+    """The client key, found as the hook finds it: MODELWARDEN_CLIENT_API_KEY, else the first stored
+    key file, read with the hook's rules (owner, 0600, no link). Never returned or printed."""
+    value = (os.environ.get("MODELWARDEN_CLIENT_API_KEY") or "").strip()
+    if not value:
+        for name in HOOK_KEY_FILES:
+            raw = _owned_file_bytes(paths.managed / name, HOOK_MAX_KEY_BYTES, private=True)
+            value = raw.decode("utf-8", "replace").strip() if raw else ""
+            if value:
+                break
+    return _validate_http_bearer(value, "the ModelWarden client key") if value else None
+
+
+def _plugin_files_digest(files: Mapping[str, str]) -> str:
+    """The proxy's `plugin_files_digest` rule (sha256-lines-v1); Python's str order is the
+    code-point order, which is the UTF-8 byte order the proxy sorts by."""
+    lines = "".join(f"{path}\t{files[path]}\n" for path in sorted(files))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _plugin_files(root: Path) -> dict[str, str]:
+    """sha256 of every file of an installed plugin root, as Codex hashes it (probe Q14): bytes
+    only, every ``__pycache__`` folder skipped. A link or special file refuses: what Codex makes
+    of it is not measured."""
+    try:
+        top = os.lstat(root)
+    except OSError as exc:
+        raise _error("hooks_unverified", "the installed ModelWarden plugin folder is missing") from exc
+    if not stat.S_ISDIR(top.st_mode):
+        raise _error("hooks_unverified", "the installed ModelWarden plugin folder is not a plain folder")
+    files: dict[str, str] = {}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        here = Path(dirpath)
+        for name in list(dirnames):
+            if name == "__pycache__":
+                dirnames.remove(name)
+            elif os.path.islink(here / name):
+                raise _error("hooks_unverified", f"the installed plugin has a link: {(here / name).relative_to(root).as_posix()}")
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise _error("hooks_unverified", f"the installed plugin has a link or special file: {relative}")
+            total += info.st_size
+            if len(files) >= PLUGIN_ROOT_MAX_FILES or total > PLUGIN_ROOT_MAX_BYTES:
+                raise _error("hooks_unverified", "the installed plugin folder is larger than any ModelWarden package")
+            files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return files
+
+
+def _installed_plugin_root(paths: Paths, entries: list[dict[str, Any]] | None, *, strict: bool) -> Path | None:
+    """The installed plugin root Codex runs the hooks from: the folder Codex's own hook commands
+    name (Codex expands ${PLUGIN_ROOT}, reviewer's Phase 0 kit on 0.169/0.172), else the only version
+    folder of this plugin in Codex's plugin cache. ``strict=False`` returns None when that can't
+    be told yet (the first check, before hooks/list)."""
+    named: set[str] = set()
+    for entry in entries or []:
+        if entry.get("source") != "plugin" or entry.get("pluginId") != HOOKS_PLUGIN_ID:
+            continue
+        command = entry.get("command")
+        matched = HOOKS_ROOT_RE.match(command) if isinstance(command, str) else None
+        if matched is not None:
+            named.add(matched.group(1))
+    if len(named) > 1:
+        raise _error(
+            "hooks_unverified",
+            "Codex lists the ModelWarden hooks from more than one folder; reinstall the plugin, restart Codex, then enable hooks mode again",
+        )
+    if named:
+        return Path(named.pop())
+    cache = paths.codex_home / "plugins" / "cache" / HOOKS_MARKETPLACE / HOOKS_PLUGIN_NAME
+    try:
+        versions = sorted(item for item in cache.iterdir() if item.is_dir() and not item.is_symlink())
+    except OSError:
+        versions = []
+    if len(versions) == 1:
+        return versions[0]
+    if not strict:
+        return None
+    if versions:
+        raise _error("hooks_unverified", "more than one copy of the ModelWarden plugin is installed and Codex doesn't say which it runs; reinstall the plugin, then enable hooks mode again")
+    raise _error("hooks_unverified", "the ModelWarden plugin is not in Codex's plugin cache; install it from the ModelWarden marketplace, then enable hooks mode again")
+
+
+def _shown_version(value: Any) -> str | None:
+    return value if isinstance(value, str) and SHOWN_VERSION_RE.match(value) else None
+
+
+def _installed_plugin_version(root: Path) -> str | None:
+    try:
+        raw = _read_bounded(root / ".codex-plugin" / "plugin.json", 64 * 1024, missing_ok=True)
+        value = json.loads(raw.decode("utf-8")) if raw else None
+    except (ControllerError, UnicodeDecodeError, ValueError):
+        return None
+    return _shown_version(value.get("version")) if isinstance(value, dict) else None
+
+
+def _served_plugin_digest(base: str, key: str | None, timeout: float) -> dict[str, Any]:
+    """A1's table from the proxy hooks mode uses. Unreachable, refused or malformed refuses the
+    enable: hooks mode needs the proxy anyway, so no offline enable is lost."""
+    target = urlsplit(base)
+    try:
+        port = target.port or (443 if target.scheme == "https" else 80)
+    except ValueError as exc:
+        raise _error("invalid_arguments", "the ModelWarden proxy address has an invalid port") from exc
+    connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    headers = {"Accept": "application/json", "Connection": "close"}
+    if key is not None:
+        headers["Authorization"] = f"Bearer {key}"
+    connection = connection_class(target.hostname, port, timeout=timeout)
+    try:
+        connection.request("GET", target.path.rstrip("/") + PLUGIN_DIGEST_PATH, headers=headers)
+        response = connection.getresponse()
+        status_code = response.status
+        body = response.read(PLUGIN_DIGEST_MAX_BYTES + 1)
+    except (OSError, http.client.HTTPException) as exc:
+        raise _error(
+            "proxy_unreachable",
+            "the ModelWarden proxy is not reachable to verify the plugin's files; start it (hooks mode needs it), then enable hooks mode again",
+        ) from exc
+    finally:
+        connection.close()
+    if status_code == 401:
+        raise _error("hooks_unverified", "the ModelWarden proxy refused the client key; set MODELWARDEN_CLIENT_API_KEY, then enable hooks mode again")
+    if status_code == 404:
+        raise _error("hooks_unverified", "this ModelWarden proxy can't verify the plugin's files yet; update ModelWarden, then enable hooks mode again")
+    if status_code != 200 or len(body) > PLUGIN_DIGEST_MAX_BYTES:
+        raise _error("hooks_unverified", f"the ModelWarden proxy's plugin check answered HTTP {status_code}; enable hooks mode again later")
+    try:
+        document = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        document = None
+    files = document.get("files") if isinstance(document, dict) else None
+    if (
+        not isinstance(document, dict)
+        or document.get("client") != "codex"
+        or document.get("digest_format") != PLUGIN_DIGEST_FORMAT
+        or _shown_version(document.get("plugin_version")) is None
+        or not isinstance(files, dict)
+        or not 0 < len(files) <= PLUGIN_ROOT_MAX_FILES
+        or not all(isinstance(path, str) and path and isinstance(value, str) and SHA256_HEX_RE.match(value) for path, value in files.items())
+        or document.get("hooks_digest") != _plugin_files_digest(files)
+    ):
+        raise _error("hooks_unverified", "the ModelWarden proxy's plugin check is not one this plugin understands; update the plugin or the proxy so both match")
+    return {"plugin_version": document["plugin_version"], "files": dict(files)}
+
+
+def _verify_installed_plugin(root: Path, served: Mapping[str, Any]) -> dict[str, str]:
+    """The installed files must be the served package's, file for file; returns them."""
+    disk = _plugin_files(root)
+    expected: Mapping[str, str] = served["files"]
+    if disk == expected:
+        return disk
+    installed = _installed_plugin_version(root)
+    if installed != served["plugin_version"]:
+        raise _error(
+            "hooks_skew",
+            f"the ModelWarden proxy serves Codex plugin {served['plugin_version']} but {installed or 'another version'} is "
+            "installed; update the plugin from the ModelWarden repository (or update the proxy) so both match, then enable hooks mode again",
+        )
+    differing = sorted((set(disk) ^ set(expected)) | {path for path in set(disk) & set(expected) if disk[path] != expected[path]})
+    raise _error(
+        "hooks_unverified",
+        f"the installed plugin's file {differing[0]} differs from the package the ModelWarden proxy serves; reinstall the plugin "
+        "from the ModelWarden repository, restart Codex, then enable hooks mode again",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stale-trust B0/B1m/B2 (plan codex-stale-trust.md §5). The MCP server is the one ModelWarden
+# process Codex starts each session, and Codex starts it even while it skips our hooks (Phase 0
+# row MQ1), so the server watches, without asking Codex: at start, its own plugin root against
+# the digest recorded at enable (a hint only: the state file is agent-writable) and against the
+# package the proxy serves (B0, B0s); then every 60 s, that the root, the hooks state and
+# fail_open are as they were (B1m). Red only for a change during the session; whatever can't be
+# confirmed is amber; never "on" from the state file alone.
+# ---------------------------------------------------------------------------
+
+HOOK_WATCH_INTERVAL_SECONDS = 60.0
+HOOK_WATCH_SERVED_TIMEOUT_SECONDS = 2.0
+HOOK_LINE_OFF = (
+    "ModelWarden hook checks are OFF in this Codex session ({reason}). Restart Codex; if they stay off, "
+    "ask to enable ModelWarden hooks mode again (you will be asked to confirm)."
+)
+HOOK_LINE_UNCONFIRMED = (
+    "ModelWarden can't confirm that its hook checks are on in this Codex session ({reason}). "
+    "Check with ModelWarden hooks mode status."
+)
+# Legacy-hash Codex (0.162.1) keeps trusting changed plugin files (one hash, no content half), so
+# there a change means changed hook code is running, not that the checks are off (plan §0, r17).
+HOOK_LINE_CHANGED_LEGACY = (
+    "ModelWarden's hook files changed during this Codex session ({reason}), so its hooks may now run code that "
+    "wasn't checked when hooks mode was enabled. Reinstall the plugin from the ModelWarden repository, restart "
+    "Codex, then enable hooks mode again."
+)
+HOOK_LINE_CHANGED_UNKNOWN = (
+    "ModelWarden hook checks in this Codex session may be OFF or running changed code ({reason}). Restart Codex; "
+    "if it persists, reinstall the plugin and enable ModelWarden hooks mode again (you will be asked to confirm)."
+)
+HOOK_LINE_UNDONE = (
+    "ModelWarden can't confirm that its hook checks are on in this Codex session (its files changed during the "
+    "session and were changed back). Restart Codex to be sure."
+)
+HOOK_LINE_FAIL_OPEN = (
+    "ModelWarden hook checks in this Codex session now let a call run when its check fails (fail_open was "
+    "turned on during this session). If you didn't change it, check with ModelWarden hooks mode status."
+)
+
+
+class HookLine(str):
+    """A session line that also carries its B3 wire reason (plan "B3 wire contract v1"). It is a str, so
+    it compares, prints and serialises as its text; the reporter reads ``reason``."""
+
+    reason: str
+
+    def __new__(cls, text: str, reason: str) -> "HookLine":
+        line = super().__new__(cls, text)
+        line.reason = reason
+        return line
+
+
+def hook_line_reason(line: str | None) -> str:
+    """The wire reason of a session line; ``none`` for no line."""
+    return getattr(line, "reason", "none") if line else "none"
+
+
+def hook_home(environ: Mapping[str, str]) -> Path | None:
+    """The Codex home the hook itself reads (run-hook.sh: CODEX_HOME, else HOME/.codex)."""
+    raw = environ.get("CODEX_HOME") or ""
+    if raw:
+        return Path(raw).expanduser().absolute()
+    home = environ.get("HOME") or ""
+    return Path(home).absolute() / ".codex" if home else None
+
+
+def _hook_base_url(value: Any) -> str | None:
+    """The state's proxy address, checked as the hook checks it before it sends the client key there
+    (modelwarden_hook.py: http(s), a host, no credentials; a trailing /v1 dropped)."""
+    if not isinstance(value, str):
+        return None
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        return None
+    base = value.rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _hook_trust_kind(home: Path) -> str | None:
+    """How Codex trusts the plugin hooks, from the managed block enable wrote: "content" (Codex >= 0.166,
+    a changed file untrusts the hooks), "legacy" (one hash: changed files stay trusted), or None."""
+    try:
+        raw = _read_bounded(home / "config.toml", 4 * 1024 * 1024, missing_ok=True)
+        _rest, block = _split_hooks_block(raw.decode("utf-8")) if raw is not None else ("", None)
+    except (ControllerError, OSError, UnicodeDecodeError):
+        return None
+    if block is None:
+        return None
+    if "trusted_content_hash" in block:
+        return "content"
+    return "legacy" if "trusted_hash" in block else None
+
+
+def hook_watch_facts(plugin_root: Path, home: Path | None) -> dict[str, Any]:
+    """Local facts only, bounded (B0/B1m): the plugin root's files and the hooks state the hook reads."""
+    facts: dict[str, Any] = {
+        "root_present": plugin_root.is_dir(),
+        "files": None,
+        "version": None,
+        "state": "no_home" if home is None else "missing",
+        "mode": None,
+        "fail_open": None,
+        "base_url": None,
+        "recorded_digest": None,
+        "recorded_version": None,
+        "trust_kind": None,
+    }
+    try:
+        facts["files"] = _plugin_files(plugin_root)
+        facts["version"] = _installed_plugin_version(plugin_root)
+    except (ControllerError, OSError):
+        pass
+    if home is None:
+        return facts
+    try:
+        raw = _owned_file_bytes(home / "modelwarden" / HOOKS_STATE_NAME, HOOK_MAX_STATE_BYTES, private=False)
+    except (ControllerError, OSError):
+        facts["state"] = "refused"  # the hook refuses it too; never trusted, never fetched from
+        return facts
+    if raw is None:
+        return facts
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        value = None
+    if not isinstance(value, dict) or value.get("schema_version") != HOOKS_SCHEMA_VERSION or value.get("mode") not in HOOKS_MODES:
+        facts["state"] = "invalid"
+        return facts
+    digest = value.get("hooks_digest")
+    facts.update(
+        state="ok",
+        mode=value["mode"],
+        fail_open=value.get("fail_open") is True,
+        base_url=_hook_base_url(value.get("base_url")),
+        recorded_digest=digest if isinstance(digest, str) and SHA256_HEX_RE.match(digest) else None,
+        recorded_version=_shown_version(value.get("plugin_version")),
+        trust_kind=_hook_trust_kind(home),
+    )
+    return facts
+
+
+def hook_watch_on(facts: Mapping[str, Any]) -> bool:
+    return facts.get("state") == "ok" and facts.get("mode") in ("hooks", "both")
+
+
+def hook_watch_start(facts: Mapping[str, Any], served: Mapping[str, Any] | None) -> tuple[str, str | None]:
+    """B0 + B0s, the verdict at session start: (state, session line). ``served`` is A1's table, or None
+    when it couldn't be read. States: inactive (hooks mode off), current, unconfirmed (amber)."""
+    def amber(code: str, reason: str) -> tuple[str, str | None]:
+        return "unconfirmed", HookLine(HOOK_LINE_UNCONFIRMED.format(reason=reason), code)
+
+    if facts.get("state") == "refused":
+        return amber(
+            "state_refused",
+            "the hooks-mode state file is a link, belongs to another user or others can change it, so it isn't trusted",
+        )
+    if not hook_watch_on(facts):
+        return "inactive", None
+    files = facts.get("files")
+    if files is None:
+        return amber("files_unreadable", "its plugin files can't be read")
+    if facts.get("recorded_digest") is None:
+        return amber(
+            "older_enable",
+            "hooks mode was enabled by an older plugin that recorded nothing to check; enable it again to record it",
+        )
+    if facts["recorded_digest"] != _plugin_files_digest(files):
+        return amber(
+            "files_changed_since_enable",
+            "the plugin's files changed since hooks mode was enabled, so Codex may be skipping its hooks",
+        )
+    if served is None:
+        return amber("proxy_unchecked", "the plugin couldn't be checked against the ModelWarden proxy")
+    if served.get("files") != files:
+        if served.get("plugin_version") != facts.get("version"):
+            return amber(
+                "version_skew",
+                f"the proxy serves plugin {served.get('plugin_version')} but {facts.get('version') or 'another version'} is installed",
+            )
+        return amber("package_differs", "the installed plugin differs from the package the proxy serves now")
+    return "current", None
+
+
+def _changed_line(start: Mapping[str, Any], reason: str, code: str) -> str:
+    kind = start.get("trust_kind")
+    template = HOOK_LINE_OFF if kind == "content" else HOOK_LINE_CHANGED_LEGACY if kind == "legacy" else HOOK_LINE_CHANGED_UNKNOWN
+    return HookLine(template.format(reason=reason), code)
+
+
+def hook_watch_change(start: Mapping[str, Any], now: Mapping[str, Any]) -> tuple[str, str | None] | None:
+    """B1m: (state, line) for a change during the session that can turn this session's hook checks off or
+    weaken them, ("inactive", None) when hooks mode was turned off on purpose, else None. Red states
+    ("off", "fail_open") come only from here. The line for changed files follows the trust kind."""
+    if not hook_watch_on(start):
+        return None
+    if not now.get("root_present"):
+        return "off", _changed_line(start, "the plugin folder this session runs from was removed", "root_removed")
+    if now.get("files") != start.get("files"):
+        return "off", _changed_line(start, "the plugin's files changed during this session", "files_changed")
+    if now.get("state") != "ok":
+        return "off", HookLine(
+            HOOK_LINE_OFF.format(reason="the hooks-mode state file was deleted, damaged or made changeable by others"),
+            "state_damaged",
+        )
+    if now.get("mode") not in ("hooks", "both"):
+        return "inactive", None
+    if now.get("fail_open") and not start.get("fail_open"):
+        return "fail_open", HookLine(HOOK_LINE_FAIL_OPEN, "fail_open_on")
+    return None
+
+
+def hook_watch_served(facts: Mapping[str, Any], home: Path | None) -> dict[str, Any] | None:
+    """B0s: A1's table from the proxy the hook uses (the state's base_url), 2 s; None when it can't be read."""
+    base = facts.get("base_url")
+    if not hook_watch_on(facts) or not isinstance(base, str) or home is None:
+        return None
+    try:
+        key = _hooks_client_key(_paths(home))
+        return _served_plugin_digest(base, key, HOOK_WATCH_SERVED_TIMEOUT_SECONDS)
+    except (ControllerError, OSError, ValueError):
+        return None
+
+
+# B3 (plan "B3 wire contract v1"): the watch reports its state to the proxy the hook uses. Report-only:
+# a refused or failed report changes nothing in the session, and nothing is retried in a loop.
+CLIENT_STATUS_PATH = "/v1/hooks/client-status"
+HOOK_REPORT_HEARTBEAT_CHECKS = 5  # every 5th 60 s check: a heartbeat every 5 minutes
+HOOK_REPORT_STOP_STATUSES = (401, 403, 404)  # a refused key, reports disabled, an older proxy
+_REPORT_VERSION_RE = re.compile(r"^[A-Za-z0-9.+-]{1,40}$")
+_REPORT_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _home_tag(home: Path | None) -> str:
+    """The first 16 hex of the sha256 of a home's absolute path: shorter, not private."""
+    text = str(home.absolute()) if home is not None else ""
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def hook_report_body(
+    kind: str,
+    identity: Mapping[str, str],
+    state: str,
+    line: str | None,
+    start: Mapping[str, Any],
+    now: Mapping[str, Any],
+    home: Path | None,
+) -> dict[str, Any]:
+    """One report, every field shaped as the endpoint checks it. Values the latest facts lack (the state
+    file unreadable mid-session) come from the session's start, which was in hooks mode."""
+    now_ok = now.get("state") == "ok"
+    version = now.get("version") or start.get("version") or "unknown"
+    now_mode = now.get("mode")
+    mode = now_mode if now_ok and (state == "inactive" or now_mode in ("hooks", "both")) else start.get("mode")
+    trust = now.get("trust_kind") if now_ok else start.get("trust_kind")
+    body: dict[str, Any] = {
+        "v": 1,
+        "client": "codex",
+        "kind": kind,
+        "instance": identity["instance"],
+        "secret": identity["secret"],
+        "state": state if state in ("current", "unconfirmed", "off", "fail_open", "inactive") else "unconfirmed",
+        "reason": hook_line_reason(line),
+        "plugin_version": version if _REPORT_VERSION_RE.match(str(version)) else "unknown",
+        "mode": mode if (mode in ("hooks", "both") or (state == "inactive" and mode == "proxy")) else "hooks",
+        "trust_kind": trust if trust in ("content", "legacy") else "unknown",
+        "fail_open": bool(now.get("fail_open") if now_ok else start.get("fail_open")),
+        "state_file": now.get("state") if now.get("state") in ("ok", "missing", "invalid", "refused") else "missing",
+        "home": _home_tag(home),
+        "resolved_home": _home_tag(_paths().codex_home),
+    }
+    if home is not None and _send_host_identity(_paths(home)):
+        host = _machine_host()
+        if host is not None and _REPORT_HOST_RE.match(host):
+            body["host"] = host
+    return body
+
+
+def hook_report_send(base: str, home: Path | None, body: Mapping[str, Any], timeout: float) -> int | None:
+    """POST one report to the hook's checked base_url with the key read under the hook's rules; the
+    HTTP status, or None when it couldn't be sent. Never raises, never retries."""
+    try:
+        key = _hooks_client_key(_paths(home)) if home is not None else None
+        target = urlsplit(base)
+        port = target.port or (443 if target.scheme == "https" else 80)
+        payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+        connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        connection = connection_class(target.hostname, port, timeout=timeout)
+        try:
+            connection.request("POST", target.path.rstrip("/") + CLIENT_STATUS_PATH, body=payload, headers=headers)
+            response = connection.getresponse()
+            response.read(4096)
+            return response.status
+        finally:
+            connection.close()
+    except (ControllerError, OSError, ValueError, http.client.HTTPException):
+        return None
 
 
 def _hooks_status(paths: Paths, *, codex_bin: str | None, timeout: float) -> dict[str, Any]:

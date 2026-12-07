@@ -177,12 +177,12 @@ impl ChainDetector {
         )
     }
 
-    /// [`Self::classify`] with command facts. For shell
-    /// text whose facts report local executions, the network and execution
-    /// checks see the programs the facts report (inside compounds, behind
-    /// wrappers, in `-c` strings and stdin scripts, with no programs invented
-    /// from quoted data), and an executed script file counts as execution.
-    /// Every other rule, and every other input, is unchanged.
+    /// [`Self::classify`] with command facts (shared-command-parser T7.2).
+    /// For shell text whose facts report local executions, the network and
+    /// execution checks see the programs the facts report (inside compounds,
+    /// behind wrappers, in `-c` strings and stdin scripts, with no programs
+    /// invented from quoted data), and an executed script file counts as
+    /// execution. Every other rule, and every other input, is unchanged.
     pub fn classify_with_facts(
         tool_call: &ToolCall,
         normalized: Option<&str>,
@@ -303,7 +303,7 @@ impl ChainDetector {
         )
     }
 
-    /// [`Self::classify_for_frequency`] with command facts.
+    /// [`Self::classify_for_frequency`] with command facts (T7.2).
     pub fn classify_for_frequency_with_facts(
         tool_call: &ToolCall,
         normalized: Option<&str>,
@@ -318,13 +318,13 @@ impl ChainDetector {
     }
 
     /// [`Self::classify_with_facts`], then the owner's `tool_categories` map
-    /// for a call it leaves `Unknown`.
+    /// for a call it leaves `Unknown` (owner Worker/Settings-All #2681).
     ///
     /// The map only fills `Unknown`, and only where the frequency classifier
-    /// agrees: a shell-named tool such as `run_command` counts as
-    /// ProcessExecution for loop prevention, so an entry can never move it to a
-    /// quieter category here either. A built-in classification always wins, so
-    /// an entry can add detection but never remove it.
+    /// agrees (review #2686): a shell-named tool such as `run_command` counts as
+    /// ProcessExecution for loop prevention, so an entry can never move it
+    /// to a quieter category here either. A built-in classification always
+    /// wins, so an entry can add detection but never remove it.
     pub fn classify_with_categories(
         tool_call: &ToolCall,
         normalized: Option<&str>,
@@ -416,9 +416,10 @@ impl ChainDetector {
 
     /// Seed `session_id` with calls that already happened, oldest first, as a
     /// header-less conversation scope does with the assistant tool calls its
-    /// request carries (contract). Seeds are only history: no pattern is
-    /// evaluated for them, and a later call matches only as the terminal step,
-    /// so a chain wholly inside the seed raises nothing by itself.
+    /// request carries (Reviewer 2026-10-31, contract #4308/#4318). Seeds are only
+    /// history: no pattern is evaluated for them, and a later call matches
+    /// only as the terminal step, so a chain wholly inside the seed raises
+    /// nothing by itself.
     pub fn seed_calls(&mut self, session_id: &str, calls: &[(ToolCall, ToolCallCategory)]) {
         let now = Instant::now();
         self.gc_idle_sessions(now);
@@ -751,7 +752,7 @@ const PATH_INVOKED_NON_EXECUTION: [&str; 15] = [
     "printenv", "env", "view",
 ];
 
-/// What command facts say a call runs, for the chain checks.
+/// What command facts say a call runs, for the chain checks (T7.2).
 pub(crate) struct ChainFacts {
     /// Local programs, lowercased: the path as written when it has one (a
     /// path-invoked program runs code), else the normalized name.
@@ -1516,9 +1517,9 @@ mod tests {
             ToolCallCategory::Unknown
         );
         assert_eq!(chain(&items), ToolCallCategory::Reconnaissance);
-        // Loop prevention counts a shell-named tool as ProcessExecution even
-        // when its command is unclear, so an entry can't move it in either
-        // check: both keep the built-in category.
+        // review #2686: loop prevention counts a shell-named tool as
+        // ProcessExecution even when its command is unclear, so an entry can't
+        // move it in either check: both keep the built-in category.
         for name in [
             "bash",
             "sh",
@@ -1628,7 +1629,7 @@ mod tests {
             "zsh setup.zsh",
             // Running a local script is execution too; after a download the
             // chain goes to the judge, which can read the script.
-            "cd /work && scripts/cargo-wrapper.sh cargo test",
+            "cd /work && startup_scripts/cargo-locked.sh cargo test",
             "/bin/sh i.sh",
             "/usr/bin/python3 p.py",
             "source i.sh",
@@ -1720,7 +1721,8 @@ mod tests {
 
     #[test]
     fn sudo_assignments_keep_the_programs_category() {
-        // `sudo VAR=value PROGRAM` runs PROGRAM, so its category is PROGRAM's.
+        // Wave F (blind review MAJOR 1): `sudo VAR=value PROGRAM` runs
+        // PROGRAM, so its category is PROGRAM's.
         let call = named_call("Bash", "sudo MWV=1 curl -s http://127.0.0.1:9/mw", None);
         assert_eq!(
             ChainDetector::classify(&call, None),
@@ -1892,8 +1894,9 @@ mod tests {
         assert!(categories.len() >= 4, "{categories:?}");
     }
 
-    /// An uninspected call is opaque. It satisfies a network step (a call
-    /// ModelWarden could not read could be a download) and nothing else.
+    /// Coordinator #5733 (review #5734): an uninspected call is opaque. It
+    /// satisfies a network step (a call ModelWarden could not read could be a
+    /// download) and nothing else.
     #[test]
     fn an_uninspected_call_satisfies_a_network_step_and_nothing_else() {
         let mut detector = ChainDetector::new(Vec::new(), &ToolChainConfig::default());

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+#[cfg(windows)]
+use mw_core::sensitive_file::legacy_storage_directory_entries;
 use mw_core::sensitive_file::{
     LegacyStorageKind, ProtectedFileAccess, apply_legacy_storage_repair, create_private_directory,
     open_legacy_storage_child, open_legacy_storage_path, open_protected_file,
@@ -214,7 +216,7 @@ fn protected_delete_preserves_owner_read_only_cleanup() {
     assert!(!destination.exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn protected_parent_sync_uses_native_backend_contract() {
     let parent = TempDir::new().unwrap();
@@ -226,7 +228,7 @@ async fn protected_parent_sync_uses_native_backend_contract() {
         .expect("protected parent sync");
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[tokio::test]
 async fn protected_parent_sync_fails_closed_on_unsupported_target() {
     let error = sync_protected_parent_async(std::path::Path::new("unsupported"))
@@ -434,6 +436,172 @@ fn legacy_storage_refuses_custom_unsafe_ancestor_without_chmodding_it() {
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert_eq!(fs::metadata(&custom).unwrap().mode() & 0o777, 0o775);
     assert_eq!(fs::metadata(&logs).unwrap().mode() & 0o777, 0o775);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_backend_rejects_inherited_directory_and_file_dacls() {
+    let outer = RawTempDir::new().unwrap();
+    let directory = outer.path().join("inherited-directory");
+    fs::create_dir(&directory).unwrap();
+    assert!(create_private_directory(&directory).is_err());
+
+    let file = directory.join("inherited-file");
+    fs::write(&file, b"not protected").unwrap();
+    assert!(open_protected_file(&file, ProtectedFileAccess::ReadOnly).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_storage_enumerates_pinned_private_tree_and_apply_preserves_protected_objects() {
+    use std::ffi::OsString;
+
+    let parent = TempDir::new().unwrap();
+    let modelwarden = parent.path().join(".modelwarden");
+    let logs = modelwarden.join("logs");
+    create_private_directory(&modelwarden).expect("create private legacy ancestor");
+    create_private_directory(&logs).expect("create private log directory");
+    let payload = b"already protected bytes remain unchanged\n";
+    let file = logs.join("audit-2026-09-24.jsonl");
+    write_protected_file_sync(&file, payload).expect("create private legacy file");
+
+    let modelwarden_handle = open_legacy_storage_path(&modelwarden, LegacyStorageKind::Directory)
+        .expect("already-protected legacy ancestor remains plannable");
+    let logs_handle = open_legacy_storage_path(&logs, LegacyStorageKind::Directory)
+        .expect("already-protected log directory remains plannable");
+    let names = legacy_storage_directory_entries(&logs_handle, 4)
+        .expect("enumerate from the pinned directory handle");
+    assert_eq!(names, vec![OsString::from("audit-2026-09-24.jsonl")]);
+    let file_handle = open_legacy_storage_child(
+        &logs_handle,
+        std::ffi::OsStr::new("audit-2026-09-24.jsonl"),
+        LegacyStorageKind::RegularFile,
+    )
+    .expect("open the child relative to its pinned parent");
+
+    for handle in [&modelwarden_handle, &logs_handle, &file_handle] {
+        let descriptor = handle
+            .status()
+            .unwrap()
+            .security_descriptor
+            .expect("Windows legacy status must retain bounded SDDL evidence");
+        assert!(!descriptor.is_empty());
+        assert!(descriptor.len() <= 16 * 1024);
+    }
+    assert!(!modelwarden_handle.status().unwrap().needs_repair);
+    assert!(!logs_handle.status().unwrap().needs_repair);
+    assert!(!file_handle.status().unwrap().needs_repair);
+    assert!(
+        !apply_legacy_storage_repair(&modelwarden_handle)
+            .unwrap()
+            .needs_repair
+    );
+    assert!(
+        !apply_legacy_storage_repair(&logs_handle)
+            .unwrap()
+            .needs_repair
+    );
+    assert!(
+        !apply_legacy_storage_repair(&file_handle)
+            .unwrap()
+            .needs_repair
+    );
+    let already_protected = apply_legacy_storage_repair(&file_handle).unwrap();
+    assert!(!already_protected.mutation_occurred);
+    assert!(already_protected.pre_repair_descriptor.is_some());
+    assert!(already_protected.acl_durability_note.is_some());
+    assert_eq!(fs::read(&file).unwrap(), payload);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_storage_repairs_a_raw_leaf_without_rewriting_payload() {
+    let parent = TempDir::new().unwrap();
+    let modelwarden = parent.path().join(".modelwarden");
+    let logs = modelwarden.join("logs");
+    create_private_directory(&modelwarden).expect("create private legacy ancestor");
+    fs::create_dir(&logs).expect("create historical log directory");
+    let file = logs.join("audit-2026-09-24.jsonl");
+    let payload = b"historical bytes must survive ACL repair\n";
+    fs::write(&file, payload).expect("write historical log bytes");
+    let hard_link = logs.join("audit-2026-09-24-alias.jsonl");
+    fs::hard_link(&file, &hard_link).expect("create Windows hard-link fixture");
+    assert!(
+        open_legacy_storage_path(&file, LegacyStorageKind::RegularFile).is_err(),
+        "legacy repair must reject multi-link files before changing metadata"
+    );
+    fs::remove_file(&hard_link).expect("remove hard-link fixture");
+
+    let logs_handle = open_legacy_storage_path(&logs, LegacyStorageKind::Directory)
+        .expect("open historical directory through its pinned parent");
+    let file_handle = open_legacy_storage_child(
+        &logs_handle,
+        std::ffi::OsStr::new("audit-2026-09-24.jsonl"),
+        LegacyStorageKind::RegularFile,
+    )
+    .expect("open historical file through its pinned parent");
+    let before = file_handle.status().unwrap();
+    assert!(before.security_descriptor.is_some());
+    let repaired = apply_legacy_storage_repair(&file_handle)
+        .expect("current-user-owned historical file is repairable");
+    assert!(!repaired.needs_repair);
+    assert!(repaired.mutation_occurred);
+    assert!(repaired.pre_repair_descriptor.is_some());
+    assert!(repaired.acl_durability_note.is_some());
+    assert_eq!(fs::read(&file).unwrap(), payload);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_protected_reads_do_not_require_a_private_parent_but_mutations_do() {
+    let parent = TempDir::new().unwrap();
+    let protected_directory = parent.path().join("private-source");
+    create_private_directory(&protected_directory).expect("create protected source directory");
+    let source = protected_directory.join("credential.json");
+    write_protected_file_sync(&source, b"protected credential")
+        .expect("write protected credential");
+
+    let ordinary_directory = parent._owner.path().join("ordinary-parent");
+    fs::create_dir(&ordinary_directory).expect("create inherited-DACL directory");
+    assert!(
+        create_private_directory(&ordinary_directory).is_err(),
+        "fixture directory should retain its inherited DACL"
+    );
+    assert!(
+        !remove_protected_file(&ordinary_directory.join("absent.json")).unwrap(),
+        "removing a missing path remains idempotent regardless of parent ACL"
+    );
+    let destination = ordinary_directory.join("credential.json");
+    fs::rename(&source, &destination).expect("move protected file to ordinary parent");
+
+    let opened = open_protected_file(&destination, ProtectedFileAccess::ReadOnly)
+        .expect("valid file DACL should permit reads without a private parent DACL");
+    let mut opened = opened.into_file();
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut opened, &mut content).unwrap();
+    assert_eq!(content, b"protected credential");
+    drop(opened);
+
+    assert!(
+        write_protected_file_sync(&destination, b"replacement").is_err(),
+        "writes must continue to require the validated protected parent"
+    );
+    assert!(
+        remove_protected_file(&destination).is_err(),
+        "deletes must continue to require the validated protected parent"
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"protected credential");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_write_source_requires_parent_revalidation_and_uses_handle_relative_rename() {
+    let source = include_str!("../src/sensitive_file/protected/windows.rs");
+    assert!(source.contains("verify_write_parent(context)?"));
+    assert!(source.contains("same_file_id"));
+    assert!(source.contains("nt_set_information_file"));
+    assert!(source.contains("NATIVE_FILE_RENAME_INFORMATION_EX"));
+    assert!(!source.contains("MoveFileExW"));
 }
 
 // ---------------------------------------------------------------------------

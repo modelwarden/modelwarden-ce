@@ -39,6 +39,7 @@ fn admitted_pipeline(state: &AppState) -> SafetyPipeline {
         .request_pipeline(
             state.behavioral.snapshot(),
             crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
         )
         .with_judge_concurrency(state.judge_concurrency.clone())
 }
@@ -211,7 +212,7 @@ async fn metadata_publication_does_not_wait_for_an_unchanged_pipeline_engine() {
 
 #[tokio::test]
 async fn route_metadata_is_current_before_late_observers_finish() {
-    use crate::route::{SingleRouteResolution, resolve_single_route};
+    use crate::route::resolve_route_cached;
     use mw_core::{config::ModelLimitConfig, types::ContextWindowSource};
     use std::sync::{Arc, atomic::Ordering};
     use tokio::sync::Barrier;
@@ -244,12 +245,13 @@ async fn route_metadata_is_current_before_late_observers_finish() {
             ..Default::default()
         },
     );
-    let SingleRouteResolution::Admitted(old) = resolve_single_route(&state, ALIAS).await else {
-        panic!("the old alias must resolve");
-    };
-    assert_eq!(old.entry().context_window, Some(4096));
+    let old_providers = resolve_route_cached(&state, ALIAS)
+        .await
+        .expect("the old alias must resolve");
+    let old = &old_providers[0];
+    assert_eq!(old.context_window, Some(4096));
     assert_eq!(
-        old.entry().context_window_source,
+        old.context_window_source,
         Some(ContextWindowSource::ModelDiscovery)
     );
     assert!(!state.route_cache.read().await.is_empty());
@@ -269,7 +271,7 @@ async fn route_metadata_is_current_before_late_observers_finish() {
         .provider_models
         .get_mut("primary")
         .unwrap()
-        .context_window = old.entry().context_window;
+        .context_window = old.context_window;
     let mut declaration_seeds =
         crate::model_discovery::seed_limits_from_declarations(&selected_config);
     let stale_limit = declaration_seeds
@@ -327,12 +329,13 @@ async fn route_metadata_is_current_before_late_observers_finish() {
             assert!(!discovery.limits.contains_key("stale-route"));
         }
 
-        let SingleRouteResolution::Admitted(new) = resolve_single_route(&state, ALIAS).await else {
-            panic!("the admitted alias must still resolve before observers finish");
-        };
-        assert_eq!(new.entry().endpoint, NEXT_ENDPOINT);
-        assert_eq!(new.entry().context_window, None);
-        assert_eq!(new.entry().context_window_source, None);
+        let new_providers = resolve_route_cached(&state, ALIAS)
+            .await
+            .expect("the admitted alias must still resolve before observers finish");
+        let new = &new_providers[0];
+        assert_eq!(new.endpoint, NEXT_ENDPOINT);
+        assert_eq!(new.context_window, None);
+        assert_eq!(new.context_window_source, None);
         barrier.wait().await;
     };
     tokio::time::timeout(Duration::from_secs(5), async {

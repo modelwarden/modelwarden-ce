@@ -29,7 +29,13 @@ pub(crate) struct JudgeAuth {
     auth_style: Option<ProviderAuthStyle>,
     chatgpt_account_id: Option<String>,
     chatgpt_subscription: bool,
+    /// Set only when `api_key` is a Claude.ai access token allowed for this
+    /// slot (`claude_subscription::static_key_send`): the trusted Anthropic
+    /// origin it may go to. `apply` sends it as a Bearer, and only to a
+    /// request URL with exactly this origin.
+    claude_subscription_origin: Option<String>,
     oauth_credential_ref: Option<String>,
+    oauth_digest: Option<[u8; 32]>,
 }
 
 impl JudgeAuth {
@@ -41,8 +47,16 @@ impl JudgeAuth {
             auth_style: None,
             chatgpt_account_id: None,
             chatgpt_subscription: false,
+            claude_subscription_origin: None,
             oauth_credential_ref: None,
+            oauth_digest: None,
         }
+    }
+
+    /// The URL a builder will send to, without consuming it.
+    fn builder_origin(request: &reqwest::RequestBuilder) -> Option<String> {
+        let built = request.try_clone()?.build().ok()?;
+        Some(built.url().origin().ascii_serialization())
     }
 
     pub(crate) fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -56,14 +70,41 @@ impl JudgeAuth {
         } else {
             request
         };
-        let request = match &self.api_key {
-            Some(key) => crate::forward::apply_provider_auth(
+        let request = match (&self.api_key, &self.claude_subscription_origin) {
+            (Some(key), Some(origin)) => {
+                // Fail closed: the Claude.ai credential goes only to the
+                // trusted Anthropic origin it was resolved for.
+                if Self::builder_origin(&request).as_deref() == Some(origin.as_str()) {
+                    mw_core::claude_subscription::log_notice_once("judge");
+                    crate::forward::apply_provider_auth(
+                        request,
+                        &self.format,
+                        None,
+                        crate::forward::ProviderAuthMaterial::ClaudeSubscription(key.clone()),
+                    )
+                    .header("anthropic-beta", mw_core::claude_subscription::OAUTH_BETA)
+                } else {
+                    tracing::warn!(
+                        "Judge request not given its Claude.ai credential: the URL is not the \
+                         trusted Anthropic origin it was resolved for"
+                    );
+                    request
+                }
+            }
+            // A Claude.ai credential never travels as a plain key (it is
+            // refused at resolution; this keeps that true here as well).
+            (Some(key), None)
+                if mw_core::claude_subscription::contains_credential(key.as_bytes()) =>
+            {
+                request
+            }
+            (Some(key), None) => crate::forward::apply_provider_auth(
                 request,
                 &self.format,
                 self.auth_style.as_ref(),
                 crate::forward::ProviderAuthMaterial::ApiKey(key.clone()),
             ),
-            None => request,
+            (None, _) => request,
         };
         let request = crate::forward::apply_format_headers(request, &self.format);
         if let Some(account_id) = &self.chatgpt_account_id {
@@ -85,12 +126,17 @@ impl JudgeAuth {
         self.oauth_credential_ref.as_deref()
     }
 
+    pub(crate) fn oauth_digest(&self) -> Option<[u8; 32]> {
+        self.oauth_digest
+    }
+
     pub(crate) fn is_chatgpt_subscription(&self) -> bool {
         self.chatgpt_subscription
     }
 
-    pub(crate) fn with_refreshed_token(mut self, token: String) -> Self {
+    pub(crate) fn with_refreshed_oauth(mut self, token: String, digest: [u8; 32]) -> Self {
         self.bearer = Some(token);
+        self.oauth_digest = Some(digest);
         self
     }
 
@@ -100,6 +146,10 @@ impl JudgeAuth {
                 .into_iter()
                 .flatten(),
         )
+    }
+
+    pub(crate) fn redact_text(&self, text: &str) -> String {
+        self.response_redactor().redact_text(text)
     }
 
     pub(crate) fn redact_response_text(&self, text: &str) -> String {
@@ -131,10 +181,16 @@ pub(crate) async fn resolve_judge_auth(
     if matches!(&resolved.auth_style, Some(ProviderAuthStyle::None)) {
         return Ok(JudgeAuth::keyless(format));
     }
+    if matches!(
+        &resolved.auth_style,
+        Some(ProviderAuthStyle::ClaudeClientLogin)
+    ) {
+        return Err(mw_core::judge_core::JUDGE_CLIENT_LOGIN_REFUSED.into());
+    }
 
     if let Some(ProviderAuthConfig::OpenAiOAuth { credential_ref }) = &resolved.auth {
         if let Some(reason) =
-            mw_core::judge_core::judge_credential_refusal(&resolved.format, true, "")
+            mw_core::judge_core::judge_credential_refusal(&resolved.format, true, "", false)
         {
             return Err(reason.into());
         }
@@ -148,12 +204,12 @@ pub(crate) async fn resolve_judge_auth(
                 resolved.format.as_wire_format()
             ));
         }
-        let credential = tokio::time::timeout(
+        let (credential, digest) = tokio::time::timeout(
             Duration::from_millis(config.judge.timeout_ms),
-            crate::provider_auth::refresh_openai_oauth_credential_if_needed(
+            crate::provider_auth::refresh_openai_oauth_credential_with_mode(
                 client,
                 credential_ref,
-                false,
+                crate::provider_auth::RefreshMode::IfExpired,
                 60,
             ),
         )
@@ -163,7 +219,8 @@ pub(crate) async fn resolve_judge_auth(
                 "OpenAI OAuth refresh timeout after {}ms",
                 config.judge.timeout_ms
             )
-        })??;
+        })?
+        .map_err(|error| error.message)?;
         if credential.access_token.trim().is_empty() {
             return Err(format!(
                 "OpenAI OAuth credential '{credential_ref}' has an empty access_token"
@@ -197,7 +254,9 @@ pub(crate) async fn resolve_judge_auth(
                 Some(credential.workspace_id.clone())
             },
             chatgpt_subscription,
+            claude_subscription_origin: None,
             oauth_credential_ref: Some(credential_ref.clone()),
+            oauth_digest: Some(digest),
         });
     }
 
@@ -211,10 +270,26 @@ pub(crate) async fn resolve_judge_auth(
     if key.trim().is_empty() {
         return Ok(JudgeAuth::keyless(format));
     }
-    if let Some(reason) =
-        mw_core::judge_core::judge_credential_refusal(&resolved.format, false, &key)
-    {
+    // A Claude.ai access token is allowed on an Anthropic Messages slot at a
+    // trusted Anthropic origin and goes as a Bearer (owner decision
+    // 2026-11-22); every other Claude.ai combination is refused. Both the
+    // configured format and the wire the Judge speaks must be Anthropic.
+    if let Some(reason) = mw_core::judge_core::judge_slot_credential_refusal(
+        resolved,
+        &key,
+        &config.provider_security,
+    ) {
         return Err(reason.into());
+    }
+    if mw_core::claude_subscription::classify(&key).is_some() {
+        let origin = reqwest::Url::parse(resolved.endpoint.trim())
+            .map(|url| url.origin().ascii_serialization())
+            .map_err(|_| mw_core::claude_subscription::REFUSED_UNTRUSTED.to_string())?;
+        return Ok(JudgeAuth {
+            api_key: Some(key),
+            claude_subscription_origin: Some(origin),
+            ..JudgeAuth::keyless(format)
+        });
     }
     // An explicit style wins (a bearer gateway in front of Messages or
     // generateContent stays bearer); the format default is the wire's own:
@@ -227,18 +302,23 @@ pub(crate) async fn resolve_judge_auth(
     })
 }
 
-/// One forced OAuth refresh (401 recovery). Bounded by the judge timeout.
-pub(crate) async fn refresh_judge_oauth_token(
+/// Digest-fenced OAuth refresh (401 recovery) so concurrent Judge 401s coalesce.
+pub(crate) async fn refresh_judge_oauth_token_with_digest(
     client: &reqwest::Client,
     credential_ref: &str,
+    observed_digest: Option<[u8; 32]>,
     config: &ModelWardenConfig,
-) -> Result<String, String> {
-    let credential = tokio::time::timeout(
+) -> Result<(String, [u8; 32]), String> {
+    let mode = observed_digest.map_or(
+        crate::provider_auth::RefreshMode::ForceUnconditional,
+        crate::provider_auth::RefreshMode::ForceIfDigestMatches,
+    );
+    let (credential, digest) = tokio::time::timeout(
         Duration::from_millis(config.judge.timeout_ms),
-        crate::provider_auth::refresh_openai_oauth_credential_if_needed(
+        crate::provider_auth::refresh_openai_oauth_credential_with_mode(
             client,
             credential_ref,
-            true,
+            mode,
             60,
         ),
     )
@@ -248,13 +328,14 @@ pub(crate) async fn refresh_judge_oauth_token(
             "OpenAI OAuth refresh timeout after {}ms",
             config.judge.timeout_ms
         )
-    })??;
+    })?
+    .map_err(|error| error.message)?;
     if credential.access_token.trim().is_empty() {
         return Err(format!(
             "OpenAI OAuth credential '{credential_ref}' has an empty access_token after refresh"
         ));
     }
-    Ok(credential.access_token)
+    Ok((credential.access_token, digest))
 }
 
 #[cfg(test)]
@@ -410,8 +491,12 @@ mod tests {
         assert!(headers.get("x-goog-api-key").is_none());
     }
 
+    /// Owner decision 2026-11-22, review #20083 points 3 and 4: a Claude.ai
+    /// access token on an Anthropic slot at the Anthropic origin is sent as a
+    /// Bearer (flipped from refused); everywhere else it is refused before any
+    /// request, and the reason never echoes it.
     #[tokio::test]
-    async fn claude_subscription_credentials_are_refused_before_any_request() {
+    async fn claude_subscription_credentials_go_only_to_anthropic_as_a_bearer() {
         let client = reqwest::Client::new();
         let config = ModelWardenConfig::default_valid();
         let oauth = ProviderConfig {
@@ -423,18 +508,86 @@ mod tests {
         // The refusal comes before any credential lookup or refresh.
         let error = resolve_judge_auth(&client, &oauth, &config)
             .await
-            .expect_err("anthropic OAuth is refused");
-        assert!(error.contains("API key only"), "{error}");
+            .expect_err("an OAuth ref on an Anthropic slot is refused");
+        assert!(error.contains("OpenAI-format slot"), "{error}");
 
-        let token = ProviderConfig {
-            api_key: "sk-ant-oat01-judge-canary".into(),
-            ..keyed(ProviderFormat::Anthropic, None)
+        const CANARY: &str = concat!("sk", "-ant-oat01-judge-canary");
+        let anthropic = |endpoint: &str, format: ProviderFormat, style| ProviderConfig {
+            endpoint: endpoint.into(),
+            api_key: CANARY.into(),
+            ..keyed(format, style)
         };
-        let error = resolve_judge_auth(&client, &token, &config)
-            .await
-            .expect_err("a Claude.ai OAuth token is refused");
-        assert!(error.contains("Claude.ai subscription"), "{error}");
-        assert!(!error.contains("judge-canary"));
+        // Allowed: the official origin, any explicit style but none.
+        for style in [
+            None,
+            Some(ProviderAuthStyle::FormatDefault),
+            Some(ProviderAuthStyle::XApiKey),
+            Some(ProviderAuthStyle::Bearer),
+        ] {
+            let slot = anthropic(
+                "https://api.anthropic.com",
+                ProviderFormat::Anthropic,
+                style,
+            );
+            let auth = resolve_judge_auth(&client, &slot, &config)
+                .await
+                .expect("an access token to Anthropic resolves");
+            let headers = auth
+                .apply(client.post("https://api.anthropic.com/v1/messages"))
+                .build()
+                .unwrap()
+                .headers()
+                .clone();
+            assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {CANARY}"));
+            assert!(headers[header::AUTHORIZATION].is_sensitive());
+            assert!(headers.get("x-api-key").is_none());
+            assert_eq!(
+                headers["anthropic-beta"],
+                mw_core::claude_subscription::OAUTH_BETA
+            );
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+            // The backstop inside `apply`: another URL gets no credential.
+            let elsewhere = auth
+                .apply(client.post("https://judge.example.test/v1/messages"))
+                .build()
+                .unwrap();
+            assert!(
+                !format!("{:?}", elsewhere.headers()).contains(CANARY),
+                "a Claude.ai credential never reaches another origin"
+            );
+        }
+        // Refused before any request: another endpoint, another format, a
+        // refresh token, and a client-login binding used as a slot.
+        for slot in [
+            anthropic(
+                "https://judge.example.test",
+                ProviderFormat::Anthropic,
+                None,
+            ),
+            anthropic("https://api.anthropic.com", ProviderFormat::OpenAI, None),
+            anthropic(
+                "https://api.deepseek.com/anthropic",
+                ProviderFormat::Anthropic,
+                None,
+            ),
+            ProviderConfig {
+                api_key: concat!("sk", "-ant-ort01-judge-canary").into(),
+                ..anthropic("https://api.anthropic.com", ProviderFormat::Anthropic, None)
+            },
+            ProviderConfig {
+                api_key: String::new(),
+                ..anthropic(
+                    "https://api.anthropic.com",
+                    ProviderFormat::Anthropic,
+                    Some(ProviderAuthStyle::ClaudeClientLogin),
+                )
+            },
+        ] {
+            let error = resolve_judge_auth(&client, &slot, &config)
+                .await
+                .expect_err("refused before any request");
+            assert!(!error.contains("judge-canary"), "{error}");
+        }
     }
 
     #[test]

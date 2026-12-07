@@ -158,31 +158,26 @@ async fn streamed_messages_client_of_a_chat_upstream_splits_cached_tokens() {
     )
     .await;
 
-    let start = frames
+    // Incremental Chat -> Messages streaming emits `message_start` on the
+    // first text chunk (before Chat sends its final usage frame), then
+    // delivers the full split usage on `message_delta`.
+    let _start = frames
         .iter()
         .find(|frame| frame["type"] == "message_start")
         .expect("a message_start frame");
-    assert_eq!(
-        start.pointer("/message/usage"),
-        Some(&json!({
-            "input_tokens": 200,
-            "cache_read_input_tokens": 800,
-            "cache_creation_input_tokens": 0,
-            "output_tokens": 50
-        })),
-        "message_start usage: {start}"
-    );
 
     let delta = frames
         .iter()
         .find(|frame| frame["type"] == "message_delta")
         .expect("a message_delta frame");
     assert_eq!(
-        delta["usage"]["input_tokens"], 200,
-        "message_delta usage: {delta}"
-    );
-    assert_eq!(
-        delta["usage"]["cache_read_input_tokens"], 800,
+        delta["usage"],
+        json!({
+            "input_tokens": 200,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 50
+        }),
         "message_delta usage: {delta}"
     );
     assert!(

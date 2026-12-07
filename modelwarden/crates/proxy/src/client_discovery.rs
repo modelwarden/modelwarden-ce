@@ -137,9 +137,9 @@ impl ClientDiscovery {
         }
     }
 
-    /// This process's `{pid, started_at}`, exactly as `client.json` renders it.
-    /// The pair is fixed once `start` has run: `refresh` reuses it and never
-    /// reads the clock again.
+    /// This process's `{pid, started_at}`, exactly as `client.json` renders
+    /// it. The pair is fixed once `start` has run: `refresh` reuses it and
+    /// never reads the clock again (review #8702 R3).
     pub fn instance(&self) -> Option<mw_core::session_modes::Instance> {
         let state = self.lock();
         state
@@ -184,16 +184,50 @@ impl Drop for ClientDiscoveryGuard {
     }
 }
 
-/// The configured path, or `client.json` beside the configuration file.
+/// The discovery file, and with it the owner-mode folder: the pinned path
+/// once the proxy's first start has pinned one (plan dashboard-auth-store.md,
+/// review #24059 option B), otherwise the configured path, or `client.json`
+/// beside the configuration file. A configuration edit never moves it.
 pub fn discovery_path(config: &ModelWardenConfig, config_path: &Path) -> PathBuf {
-    if let Some(path) = &config.proxy.client_discovery.path {
-        return path.clone();
-    }
+    mw_core::discovery_pin::effective(
+        config_path,
+        configured_discovery_path(config, config_path),
+        default_discovery_path(config_path),
+    )
+}
+
+/// What the configuration names, before the pin.
+pub fn configured_discovery_path(config: &ModelWardenConfig, config_path: &Path) -> PathBuf {
+    config
+        .proxy
+        .client_discovery
+        .path
+        .clone()
+        .unwrap_or_else(|| default_discovery_path(config_path))
+}
+
+/// `client.json` beside the configuration file.
+pub fn default_discovery_path(config_path: &Path) -> PathBuf {
     config_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(CLIENT_DISCOVERY_FILE_NAME)
+}
+
+/// The proxy's own startup, before anything uses the discovery folder: pin
+/// the configured path when no pin exists, or keep the pin and report a
+/// configuration that names another. The launch environment never moves it
+/// (review #24063): `MODELWARDEN_DISCOVERY_FILE` is the plugins' hint only.
+pub fn pin_at_startup(
+    config: &ModelWardenConfig,
+    config_path: &Path,
+) -> (PathBuf, mw_core::discovery_pin::PinOutcome) {
+    mw_core::discovery_pin::resolve_at_startup(
+        config_path,
+        &configured_discovery_path(config, config_path),
+        &default_discovery_path(config_path),
+    )
 }
 
 fn client_base_url(listen_host: &str, port: u16, tls: bool) -> String {

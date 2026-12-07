@@ -239,6 +239,52 @@ async fn native_world() -> World {
     .await
 }
 
+/// Reviewer lm-g1, review #24765, review #24768: a client's own Ollama controls
+/// (`keep_alive`, `options`, `top_k`) reach the native codec from every client
+/// wire, so the codec forwards valid ones and refuses an invalid one before
+/// the receiver, never dropping it silently.
+#[tokio::test]
+async fn output_leakage_native_ollama_takes_or_refuses_its_own_controls_from_every_client() {
+    for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        for (keep_alive, refused) in [(json!(true), true), (json!("5m"), false)] {
+            let world = native_world().await;
+            let mut request = if ingress == "/v1/responses" {
+                json!({"model":"fixture","input":"inert request","stream":false})
+            } else {
+                json!({"model":"fixture","max_tokens":500,"messages":[{"role":"user","content":"inert request"}],"stream":false})
+            };
+            request["keep_alive"] = keep_alive.clone();
+            request["options"] = json!({"num_ctx": 4096});
+            request["top_k"] = json!(40);
+            let response = world
+                .build
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(ingress)
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let received = world.received.lock().unwrap().clone();
+            if refused {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{ingress} {keep_alive}");
+                assert!(received.is_empty(), "{ingress} {keep_alive}");
+            } else {
+                assert_eq!(received.len(), 1, "{ingress} {keep_alive}: {status}");
+                assert_eq!(received[0]["keep_alive"], keep_alive, "{ingress}");
+                assert_eq!(received[0]["options"]["num_ctx"], 4096, "{ingress}");
+                assert_eq!(received[0]["options"]["top_k"], 40, "{ingress}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn output_leakage_native_ollama_real_router_buffered_and_streaming_all_clients() {
     for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
@@ -272,7 +318,9 @@ async fn output_leakage_native_ollama_real_router_buffered_and_streaming_all_cli
 }
 
 #[tokio::test]
-async fn output_leakage_native_ollama_real_router_thinking_is_preserved_without_visible_leakage() {
+async fn output_leakage_native_ollama_real_router_thinking_is_preserved_and_leakage_detected() {
+    // BUG-014-06: Ollama thinking blocks remain intact on the wire AND canary
+    // tokens echoed inside thinking blocks are now detected and audited.
     for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
         for stream in [false, true] {
             let world = native_world().await;
@@ -292,8 +340,8 @@ async fn output_leakage_native_ollama_real_router_thinking_is_preserved_without_
                 .shutdown(Duration::from_secs(5))
                 .await;
             assert!(receipt.worker_stopped);
-            assert_eq!(receipt.accepted, 0);
-            assert!(world.build.audit_store.events().is_empty());
+            assert_eq!(receipt.accepted, 1);
+            assert_eq!(world.build.audit_store.events().len(), 1);
             assert!(world.build.error_store.lock().unwrap().is_empty());
         }
     }

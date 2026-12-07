@@ -214,9 +214,9 @@ async fn anthropic_error_body_on_chat_call_flips_and_retries_with_messages() {
         "exactly one flipped messages-family retry"
     );
     assert_eq!(
-        global_learned_transports().lookup("flip-model"),
+        global_learned_transports().lookup_for_endpoint(&endpoint, "flip-model"),
         Some(LearnedTransport::Messages),
-        "the flip is learned for the model"
+        "the flip is learned for the model and endpoint"
     );
 }
 
@@ -234,7 +234,11 @@ async fn learned_family_overrides_inferred_transport_on_the_first_attempt() {
     };
     let endpoint = spawn_family_upstream(upstream.clone()).await;
     // transport_inferred = true: the learned store governs (learned > inferred).
-    global_learned_transports().learn("override-model", LearnedTransport::Messages);
+    global_learned_transports().learn_for_endpoint(
+        &endpoint,
+        "override-model",
+        LearnedTransport::Messages,
+    );
     let proxy_url = spawn_proxy(build_config(
         "override-test",
         &endpoint,

@@ -35,6 +35,17 @@
           }
         ]
       }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs\" || exit 0",
+            "timeoutMs": 600000
+          }
+        ]
+      }
     ]
   }
 }

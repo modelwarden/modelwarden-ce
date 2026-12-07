@@ -1,11 +1,11 @@
-//! An `rm -rf` whose operand is a variable bound, earlier in the same command,
-//! to one exact literal path is checked as that path.
+//! R39: an `rm -rf` whose operand is a variable bound, earlier in the same
+//! command, to one exact literal path is checked as that path.
 //!
-//! All commands are inert data under /tmp/mwmarker; none is run. The live proxy
-//! hard-blocked Reviewer's scratch cleanup as `rm_rf_root` (audit 7d1641e7,
-//! 2026-10-18): `S=/tmp/…/cleanup-sim && rm -rf $S; …`. The rm row cleared a
-//! whole-text match only when every `rm`'s own words were exact literals; the
-//! chmod rows already resolve such bindings.
+//! All commands are inert data under /tmp/mwmarker; none is run. The live
+//! proxy hard-blocked reviewer's scratch cleanup as `rm_rf_root` (audit
+//! 7d1641e7, 2026-10-18): `S=/tmp/…/cleanup-sim && rm -rf $S; …`. The rm
+//! row cleared a whole-text match only when every `rm`'s own words were exact
+//! literals; the chmod rows already resolve such bindings (R8 literal scope).
 
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};

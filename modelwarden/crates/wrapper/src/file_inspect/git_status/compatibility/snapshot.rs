@@ -2,7 +2,9 @@ use super::super::super::enforce_not_blocked_path;
 use super::{WrapperAccessError, unavailable};
 use mw_core::sensitive_file::{create_private_directory, write_protected_file_sync};
 use std::fs;
+#[cfg(not(windows))]
 use std::fs::File;
+#[cfg(not(windows))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +23,8 @@ pub(super) struct Prepared {
     pub(super) objects: PathBuf,
     pub(super) pathspec: Option<PathBuf>,
     pub(super) empty_config: PathBuf,
+    #[cfg(windows)]
+    pub(super) trusted_git: super::windows::VerifiedGit,
 }
 
 pub(super) async fn prepare(
@@ -57,6 +61,8 @@ fn prepare_sync(
         .ok_or_else(unavailable)?
         .to_owned();
     enforce_not_blocked_path(&anchor, blocked)?;
+    #[cfg(windows)]
+    super::windows::validate_directory(&anchor).map_err(|_| unavailable())?;
     let marker = anchor.join(".git");
     let git_dir = if marker.is_dir() {
         checked_directory(&marker, blocked)?
@@ -121,6 +127,8 @@ fn prepare_sync(
         return Ok(None);
     }
     let objects = checked_directory(&common.join("objects"), blocked)?;
+    #[cfg(windows)]
+    let trusted_git = super::windows::discover().map_err(|_| unavailable())?;
     let temporary = tempfile::Builder::new()
         .prefix("modelwarden-git-")
         .tempdir()
@@ -151,6 +159,8 @@ fn prepare_sync(
         0,
     )?;
     for source in [&common, &git_dir] {
+        #[cfg(windows)]
+        let _directory_guard = super::windows::open_directory(source).map_err(|_| unavailable())?;
         for entry in fs::read_dir(source).map_err(|_| unavailable())? {
             budget.visit()?;
             let entry = entry.map_err(|_| unavailable())?;
@@ -265,6 +275,8 @@ fn prepare_sync(
         objects,
         pathspec,
         empty_config,
+        #[cfg(windows)]
+        trusted_git,
     }))
 }
 
@@ -315,6 +327,8 @@ fn copy_tree(
     if !meta.is_dir() {
         return Err(unavailable());
     }
+    #[cfg(windows)]
+    let _directory_guard = super::windows::open_directory(source).map_err(|_| unavailable())?;
     create_private_directory(destination).map_err(|_| unavailable())?;
     for entry in fs::read_dir(source).map_err(|_| unavailable())? {
         let entry = entry.map_err(|_| unavailable())?;
@@ -349,6 +363,11 @@ fn optional_file(path: &Path, cap: usize) -> Result<Option<Vec<u8>>, WrapperAcce
 }
 
 fn read_file(path: &Path, cap: usize) -> Result<Vec<u8>, WrapperAccessError> {
+    #[cfg(windows)]
+    {
+        super::windows::read_regular_file(path, cap).map_err(|_| unavailable())
+    }
+    #[cfg(not(windows))]
     {
         let before = fs::symlink_metadata(path).map_err(|_| unavailable())?;
         if !before.is_file() || before.len() > cap as u64 {
@@ -400,6 +419,8 @@ fn checked_directory(path: &Path, blocked: &[String]) -> Result<PathBuf, Wrapper
     enforce_not_blocked_path(path, blocked)?;
     let path = fs::canonicalize(path).map_err(|_| unavailable())?;
     enforce_not_blocked_path(&path, blocked)?;
+    #[cfg(windows)]
+    super::windows::validate_directory(&path).map_err(|_| unavailable())?;
     if !path.is_dir() {
         return Err(unavailable());
     }

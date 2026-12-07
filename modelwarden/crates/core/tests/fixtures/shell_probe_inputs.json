@@ -1,5 +1,5 @@
 {
-  "source": "modelwarden/crates/core/src/parser_differential.rs (PROBES, marker_program_visibility_report) at 20323a53; validated against docs/evidence/parser-differential-2026-10-02/raw/{differential-report.jsonl,marker-report.txt}",
+  "source": "modelwarden/crates/core/src/parser_differential.rs (PROBES, marker_program_visibility_report) at 20323a53; validated against .internal/evidence/probe/raw/{differential-report.jsonl,marker-report.txt}",
   "probes": [
     {
       "n": 1,

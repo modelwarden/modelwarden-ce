@@ -47,7 +47,7 @@ test("un-enrolled legacy signed grants work with a normal owned 0755 ledger pare
 test("new private state can live below an owned non-writable-by-others 0755 ledger", POSIX, () => {
   const f = fixture();
   chmodSync(f.ledger, 0o755);
-  setOwnerMode("claude-code", SESSION, "offline", 172800, f.env, { now: NOW });
+  setOwnerMode("claude-code", SESSION, "offline", 86400, f.env, { now: NOW });
   assert.equal(effectiveOfflineMode("claude-code", SESSION, f.env, { now: NOW }).mode, "offline");
 });
 

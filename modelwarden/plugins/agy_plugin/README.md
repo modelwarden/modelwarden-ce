@@ -1,6 +1,6 @@
 # ModelWarden for Antigravity (`agy`)
 
-This native Antigravity plugin checks every tool call Antigravity is about to run with your local ModelWarden proxy (`POST /v1/hooks/tool-call`) before execution. ModelWarden applies the same heuristics, file inspection, judge, arbitration, and local audit logging used for proxied traffic, without touching Antigravity's own model connection or sign-in.
+This native Antigravity plugin checks every tool call Antigravity is about to run with your local ModelWarden proxy (`POST /v1/hooks/tool-call`) before execution. ModelWarden applies the same heuristics, file inspection, judge, arbitration, approvals, and audit logging used for proxied traffic, without touching Antigravity's own model connection or sign-in.
 
 ## What this plugin does
 
@@ -8,8 +8,8 @@ This native Antigravity plugin checks every tool call Antigravity is about to ru
   - Maps Antigravity's native effect-capable tool calls (`run_command`, `shell_exec`, `send_command_input`, `read_file`, `view_file`, `write_file`, `write_to_file`, `edit_file`, `replace_file_content`, `multi_replace_file_content`, `call_mcp_tool`, `search_web`, `read_url_content`, `web_fetch`) to ModelWarden's canonical tool shapes so all heuristic rules, protected-file guards, file hydration, and judge checks run identically to Claude Code.
   - Marks any unmapped Antigravity tool name (e.g. `delete_directory`, `invoke_subagent`, `run_workflow`, `manage_task`, `execute_browser_javascript`, or future tools) and any mapped tool arriving with unexpected argument keys (`tool_unmapped: true`) so the gateway always routes it to the Judge with full arguments instead of silently allowing it.
   - Sends bounded, NFKD record-escaped conversation context from the session transcript plus `lastUserInput` (never tool results, `thinking`, or the transcript path itself).
-  - Never emits `"allow"`, `"ask"`, or `"force_ask"`. An allowed call prints empty stdout (no opinion, preserving Antigravity's own permission flow). A denied call prints `{"decision":"deny","reason":"..."}`.
-  - In ModelWarden Community Edition (which has no web dashboard), `Ask` verdicts fold to `Deny` (fail-closed), because Antigravity's `force_ask` can run unchecked under always-proceed / `-p` mode.
+  - Never emits `"allow"`, `"ask"`, or `"force_ask"`. An allowed call prints empty stdout (no opinion, preserving Antigravity's own permission flow). A denied call prints `{"decision":"deny","reason":"..."}` with the audit link when available.
+  - Holds `Ask` verdicts in the local approvals CLI (`mw-proxy approvals` / `mw-proxy approve <token>` / `mw-proxy deny <token>`) until approved, denied, or expired (verified past 60 s under `timeout: 3600`).
   - **Fail-closed by default:** unreachable proxy, timeout, malformed response, or destination mismatch block the tool call unless `MODELWARDEN_FAIL_OPEN=1` is set. Empirically verified on Antigravity CLI 1.5.20 that a missing Node.js interpreter (exit 127), a non-zero hook exit, and a killed hook timeout all natively block the tool call before execution.
   - Dynamically scales its wait from the proxy's `hook_budget_ms` and persists changes in a detached writer after answering so cache I/O never delays a verdict.
 - **PostToolUse (`matcher: "*"`, timeout 15 s):**
@@ -18,7 +18,7 @@ This native Antigravity plugin checks every tool call Antigravity is about to ru
   - Checks `GET /health`, warms `hook_budget_ms` for the session, and warns if the proxy is unreachable.
 - **PreInvocation (timeout 15 s) — Discoverable `/` slash commands & per-session modes:**
   - Bundled plugin skills expose all five ModelWarden commands directly in Antigravity's `/` menu (and also accept `modelwarden: <cmd>` or `/modelwarden-agy:<cmd>`), terminating the turn before the model runs:
-    - `/modelwarden-status` — show plugin version, proxy health, key source, fail policy, active session mode, and local configuration details
+    - `/modelwarden-status` — show plugin version, proxy health, key source, fail policy, active session mode, and local config / approvals CLI details
     - `/modelwarden-audit [duration]` — record only, no blocks (default 2h)
     - `/modelwarden-heuristics-only [duration]` — hard rules still block, judge skipped (default 2h)
     - `/modelwarden-offline [duration]` — skip ModelWarden hooks locally for this session (default 2h)
@@ -32,17 +32,17 @@ This native Antigravity plugin checks every tool call Antigravity is about to ru
 
 Requires Node.js 18+ on `PATH` and a running ModelWarden proxy.
 
-1. Install the native plugin directly from `modelwarden/plugins/agy_plugin/modelwarden-agy/` using Antigravity CLI:
+1. Install the native plugin directly from this repository with Antigravity CLI:
    ```bash
    agy plugin install ./modelwarden/plugins/agy_plugin/modelwarden-agy
    ```
-   (Or copy the `modelwarden/plugins/agy_plugin/modelwarden-agy/` directory into `~/.gemini/config/plugins/modelwarden-agy/` on Linux/macOS or `%USERPROFILE%\.gemini\config\plugins\modelwarden-agy\` on Windows.)
+   (Or copy the `modelwarden-agy/` directory into `~/.gemini/config/plugins/modelwarden-agy/` on Linux/macOS or `%USERPROFILE%\.gemini\config\plugins\modelwarden-agy\` on Windows.)
 2. Verify the plugin is installed and valid:
    ```bash
    agy plugin list
    agy plugin validate ./modelwarden/plugins/agy_plugin/modelwarden-agy --strict
    ```
-3. Start a fresh `agy` session and run a benign command (e.g. `pwd`). With allowed-call logging enabled, verify it appears in your local ModelWarden audit log under provider `hook:antigravity`.
+3. Start a fresh `agy` session and run a benign command (e.g. `pwd`). With allowed-call logging enabled (`audit.enabled` and `audit.log_allowed`), verify it appears in ModelWarden's local audit logs under provider `hook:antigravity`.
 
 ## Configuration (Environment Variables)
 
@@ -53,5 +53,5 @@ Requires Node.js 18+ on `PATH` and a running ModelWarden proxy.
 - `MODELWARDEN_FAIL_OPEN=1` — allow tool calls when the proxy is unreachable or errors (off by default).
 - `MODELWARDEN_SEND_CONTEXT=0` — omit conversation transcript excerpts from hook payloads.
 - `MODELWARDEN_SEND_HOST_IDENTITY=0` — omit `host` and `project_dir` display metadata.
-- `MODELWARDEN_HOLD_SECS` — optional gateway wait hint (10–540 seconds; Community Edition has no web holding and folds `Ask` verdicts to `Deny`).
+- `MODELWARDEN_HOLD_SECS` — cap Approvals hold wait (10–540 seconds).
 - `MODELWARDEN_PARENT_SESSION` — optional parent session ID for child-agent audit attribution.

@@ -1,6 +1,6 @@
-//! Round 3, commit 6 (,; and
-//! The note on a file the call only syntax-checks, and the nested search
-//! stopped under a file every start of which only parses it.
+//! Round 3, commit 6 (review #15957, #15993; review #15995; review #15997 and
+//! #15999): the note on a file the call only syntax-checks, and the nested
+//! search stopped under a file every start of which only parses it.
 use serde_json::json;
 
 use super::*;
@@ -89,8 +89,19 @@ async fn shown(
     let inner = LoopbackWrapper::default();
     let facts = mw_core::command_facts::FactsCache::new();
     let root = tree.root();
-    let guard = JudgeStageGuard::build(&inner, Some(&root), &config, &call(command), &facts, None);
-    let local: &JudgeFileGuard<'_> = guard.0.as_ref();
+    let guard = JudgeStageGuard::build(
+        &inner,
+        Some(&root),
+        &config,
+        &call(command),
+        &facts,
+        None,
+        mw_core::config::ClientOs::host(),
+    );
+    let JudgeStageGuard::Local(local) = &guard else {
+        panic!("a loopback wrapper builds a local guard");
+    };
+    let local: &JudgeFileGuard<'_> = local;
     let sinks = ContextSinks::new(Default::default(), NoopContextSinkCollector);
     let (mut context, mut counts) = crate::judge_context::JudgeContext::from_request_counted(
         &call(command),
@@ -196,8 +207,8 @@ async fn each_measured_check_names_its_checker() {
     }
 }
 
-/// A shown check file carries the note, as an unavailable one does; here one
-/// the judge may read on request (advisor: B's note).
+/// review #15997 (1): a shown check file carries the note, as an unavailable
+/// one does; here one the judge may read on request (advisor: B's note).
 #[tokio::test]
 async fn the_note_also_goes_on_an_entry_offered_on_request() {
     let tree = Tree::new();
@@ -232,8 +243,8 @@ async fn the_note_also_goes_on_an_entry_offered_on_request() {
 }
 
 /// No note where the check may run something else, or the file may run
-/// elsewhere in the call (the self-shadow table for Python without `-I` or
-/// `-P`).
+/// elsewhere in the call (review #15995, review #15997 and #15999; the
+/// self-shadow table for Python without `-I` or `-P`).
 #[tokio::test]
 async fn no_note_where_the_file_may_run_after_all() {
     let tree = Tree::new();
@@ -259,15 +270,16 @@ async fn no_note_where_the_file_may_run_after_all() {
         "sh -c 'node --check c.cjs'",
         "bash -x -n p.sh",
         "bash -n p.sh arg",
-        // A sourced file or `eval` may define the checker.
+        // review #16041 (1): a sourced file or `eval` may define the checker.
         ". ./env.sh; node --check c.cjs",
         "source env.sh; node --check c.cjs",
         "eval true; node --check c.cjs",
-        // Through the builtin runners.
+        // review #16044: through the builtin runners.
         "command . ./env.sh; node --check c.cjs",
         "builtin source env.sh; node --check c.cjs",
         "builtin . ./env.sh; node --check c.cjs",
-        // A quoted or escaped name, and zsh's ways with no listed word.
+        // review #16075 (measured in bash, zsh or dash): a quoted or escaped
+        // name, and zsh's ways with no listed word.
         "\"source\" ./env.sh; bash -n p.sh",
         "\\. ./env.sh; bash -n p.sh",
         "'.' ./env.sh; bash -n p.sh",
@@ -296,15 +308,15 @@ async fn no_note_where_the_file_may_run_after_all() {
         "echo x >& ./node; node --check c.cjs",
         "{ echo x; } > ./node; node --check c.cjs",
         "{ printf x > ./node; }; node --check c.cjs",
-        // A named descriptor assigns its variable, and `<>`, `>|` and `&>`
-        // write.
+        // review #16080 (measured in bash, zsh and dash): a named descriptor
+        // assigns its variable, and `<>`, `>|` and `&>` write.
         "echo x {PATH}>/dev/null; node --check c.cjs",
         "echo x {PATH}</dev/null; node --check c.cjs",
         "printf x 1<> ./node; node --check c.cjs",
         "echo x >| ./node; node --check c.cjs",
         "echo x &> ./node; node --check c.cjs",
-        // A process substitution runs its commands inside a word; a path names
-        // any file of that name.
+        // review #16085 (measured): a process substitution runs its commands
+        // inside a word; a path names any file of that name.
         "true <(printf x > ./node); node --check c.cjs",
         "true >(printf x); node --check c.cjs",
         "true =(printf x); node --check c.cjs",
@@ -329,13 +341,15 @@ async fn no_note_where_the_file_may_run_after_all() {
         "printf x 1>&./node; node --check c.cjs",
         "echo x 2>&./node; node --check c.cjs",
         "PATH=./fake { node --check c.cjs; }",
-        // Glob-qualifier code in a companion's argument runs the checked file;
-        // and three function forms that run it, which zsh or dash take.
+        // review #16095 (measured in zsh 5.9; bash and dash stop with a
+        // syntax error): glob-qualifier code in a companion's argument runs
+        // the checked file; and three function forms that run it, which
+        // zsh or dash take.
         "echo *(e:'. ./p.??':); zsh -n p.sh",
         "true bash () { . ./p.??; }; bash -n p.sh",
         "() { . ./p.??; }; zsh -n p.sh",
         "bash() . ./p.??; bash -n p.sh",
-        // A shell fed its commands on its input.
+        // review #16095, cl-03: a shell fed its commands on its input.
         "printf true | sh; node --check c.cjs",
         "sh <<'E'\ntrue\nE\nnode --check c.cjs",
     ] {
@@ -353,10 +367,10 @@ async fn no_note_where_the_file_may_run_after_all() {
             .is_some_and(|origin| origin.starts_with("inside an `if`")),
         "{scripts:#?}"
     );
-    // The control: the same call without the change gets the note, also beside
-    // a `.` that is only an argument, and beside each companion: a plain `cd`,
-    // `echo`, `printf`, `true` or `:`, a keyword, and output sent to
-    // `/dev/null` or a descriptor copy.
+    // The control: the same call without the change gets the note, also
+    // beside a `.` that is only an argument, and beside each companion
+    // (review #16075): a plain `cd`, `echo`, `printf`, `true` or `:`, a
+    // keyword, and output sent to `/dev/null` or a descriptor copy.
     let cwd = tree.cwd.display();
     for command in [
         "node --check c.cjs".to_string(),
@@ -376,9 +390,10 @@ async fn no_note_where_the_file_may_run_after_all() {
     }
 }
 
-/// Under a file every start of which only parses it, no child is "run by" it,
-/// counted as `parsed_only`; a second start that runs it keeps the children.
-/// The stop keys on the starts, not on the note.
+/// review #15993 (3), review #15995, review #15997: under a file every start of
+/// which only parses it, no child is "run by" it, counted as
+/// `parsed_only`; a second start that runs it keeps the children. The stop
+/// keys on the starts, not on the note.
 #[tokio::test]
 async fn a_file_that_is_only_parsed_runs_no_children() {
     let tree = Tree::new();
@@ -421,8 +436,8 @@ async fn a_file_that_is_only_parsed_runs_no_children() {
     let (scripts, _) = shown(&tree, "bash -n p.sh; cat p.sh").await;
     assert_eq!(children(&scripts), 0, "{scripts:#?}");
     assert!(!noted(&scripts), "{scripts:#?}");
-    // A variable operand the guard resolves keeps the shape: plain, behind a
-    // wrapper, and in a body that may run.
+    // review #16041 (2): a variable operand the guard resolves keeps the
+    // shape: plain, behind a wrapper, and in a body that may run.
     let cwd = tree.cwd.display();
     let (scripts, _) = shown(&tree, &format!("S={cwd}; bash $S/p.sh")).await;
     assert_eq!(children(&scripts), 1, "the control: {scripts:#?}");
@@ -463,10 +478,13 @@ async fn a_file_that_is_only_parsed_runs_no_children() {
     }
 }
 
-/// The facts: `bash -n F` starts F only to parse it, a start of its own, also
-/// with `-x` or `-v` beside `-n`; any other shape is an ordinary start
-/// (`-n +n` runs; `-i` is left a run). The heuristics read neither (the verdict
-/// for a check call is unchanged).
+/// The facts: `bash -n F` starts F only to parse it, a start of its own,
+/// also with `-x` or `-v` beside `-n` (review #21032, measured); any other
+/// shape is an ordinary start (`-n +n` runs; `-i` is left a run). The
+/// `bash -n` fix (review #25543, event `b4adb343`, master `ed3d28cb0`)
+/// changed the check call's verdict on purpose: a parse-only check runs no
+/// script, so it is no unresolved script run, while the run itself still is.
+/// That replaces review #15995's "the verdict for a check call is unchanged".
 #[test]
 fn the_facts_keep_a_parse_only_start_apart() {
     use mw_core::command_facts::{Dialect, analyze};
@@ -492,6 +510,9 @@ fn the_facts_keep_a_parse_only_start_apart() {
     assert_eq!(starts("bash ./p.sh"), [false]);
     let verdict =
         |command: &str| mw_core::heuristic::HeuristicEngine::new().evaluate(&call(command));
-    assert_eq!(verdict("bash -n ./p.sh"), verdict("bash ./p.sh"));
-    assert_eq!(verdict("bash -n p.sh"), verdict("bash p.sh"));
+    let unresolved = mw_core::types::HeuristicVerdict::Flag("unresolved_script_execution".into());
+    assert_ne!(verdict("bash -n ./p.sh"), unresolved);
+    assert_ne!(verdict("bash -n p.sh"), unresolved);
+    assert_eq!(verdict("bash ./p.sh"), unresolved);
+    assert_eq!(verdict("bash p.sh"), unresolved);
 }

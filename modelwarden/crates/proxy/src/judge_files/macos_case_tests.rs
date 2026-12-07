@@ -46,6 +46,7 @@ fn shared_config_names_and_parents_use_the_same_host_fold() {
         dirs: vec![PathBuf::from("root/Config")],
         name: deny_fold_name("J\u{00fc}rgen.Config.json"),
         stem_prefix: format!("{}.", deny_fold_name("J\u{00fc}rgen.Config")),
+        exact_names: Vec::new(),
     };
     for name in [
         "J\u{00fc}rgen.Config.json",

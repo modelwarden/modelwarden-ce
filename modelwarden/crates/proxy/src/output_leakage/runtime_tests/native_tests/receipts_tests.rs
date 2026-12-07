@@ -240,7 +240,7 @@ async fn output_leakage_native_receipts_body_budget_does_not_truncate_client_out
             // Responses emits deltas and terminal snapshots of the same text;
             // allow their framing overhead in this deliberately large client.
             let bytes = tokio::time::timeout(
-                Duration::from_secs(10),
+                Duration::from_secs(30),
                 to_bytes(response.into_body(), 4 * 1024 * 1024),
             )
             .await

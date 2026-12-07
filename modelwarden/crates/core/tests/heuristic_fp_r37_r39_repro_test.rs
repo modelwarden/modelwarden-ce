@@ -1,11 +1,13 @@
 //! R37 and R39 regression tests (build on 3f42ce1d).
 //!
-//! A python stdin heredoc that only writes a file; the file text mentions a
-//! root deletion as inert data. The hard `rm_rf_root` Block becomes a judge ask
-//! (the safe half); hazardous Python and every other rm shape keep the Block.
+//! R37 (Reviewer, audit aa28984c, 2026-10-18): a python stdin heredoc that only
+//! writes a file; the file text mentions a root deletion as inert data. The
+//! hard `rm_rf_root` Block becomes a judge ask (the safe half); hazardous
+//! Python and every other rm shape keep the Block.
 //!
-//! An `rm -rf $S` whose `S` is bound to one literal path is checked as that
-//! path. Fixed by de04a488; this file pins the shape.
+//! R39 (Reviewer, audit 7d1641e7, 2026-10-18): an `rm -rf $S` whose `S` is bound
+//! to one literal path is checked as that path. Fixed by de04a488; this file
+//! pins the shape.
 //!
 //! Every command is inert synthetic data under /var/tmp/ds4-example; it is
 //! evaluated, never executed.
@@ -142,7 +144,7 @@ fn r37_the_demote_is_off_where_a_flag_could_silently_allow() {
                 "endpoint": "http://127.0.0.1:9/v1/chat/completions",
                 "api_key": "fixture-key"
             }]},
-            "audit": {"log_dir": "/tmp"}
+            "audit": {"log_dir": "/tmp", "retention_days": 7}
         }))
         .unwrap();
         HeuristicEngine::from_config(&config)

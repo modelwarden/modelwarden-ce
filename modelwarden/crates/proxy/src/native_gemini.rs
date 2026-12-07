@@ -5,8 +5,10 @@ use mw_core::types::{ProviderEntry, ProviderFormat};
 mod request;
 pub(crate) use request::from_chat_request;
 mod normalizer;
+#[cfg(test)]
+pub(crate) use normalizer::Normalizer;
 mod transport;
-pub(crate) use transport::forward;
+pub(crate) use transport::{forward, prepare_native_request};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CodecError {

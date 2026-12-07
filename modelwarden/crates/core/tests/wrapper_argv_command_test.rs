@@ -1,5 +1,5 @@
-//! Array-form commands (VerifyE2E on Wave C
-//! a shell wrapper whose command argument is an argv array, as
+//! Array-form commands (VerifyE2E on Wave C, Orchestrator #23832, Reviewer
+//! #23835): a shell wrapper whose command argument is an argv array, as
 //! Codex's `shell` function sends it (`command: ["bash", "-lc", "…"]`), was
 //! read as no command at all. `extract_wrapped_command` took strings only, so
 //! `heuristic_input` was `None` and every shell rule skipped the call on the
@@ -191,7 +191,7 @@ fn a_benign_argv_stays_allowed() {
     }
 }
 
-/// an empty argv, a non-string or NUL
+/// Orchestrator #23841, review #23844: an empty argv, a non-string or NUL
 /// element, a NUL in the command, and a `command` that is neither text nor an
 /// argv each reach the judge through `wrapper_command_unreadable`; none is a
 /// silent Allow. The rules still read the coerced text, so a hard row can
@@ -210,7 +210,7 @@ fn unreadable_commands_go_to_the_judge() {
             (json!({ *key: {"x": 1} }), true),
             (json!({ *key: "ls\u{0} -la" }), true),
             (json!({ *key: "ls", "args": ["-la", {"x": 1}] }), true),
-            // Commit 3: a program word whose `args`
+            // Commit 3 (review #23864, #23872): a program word whose `args`
             // holds shell syntax, which a client running it through a shell
             // (`spawn(command, args, {shell: true})`) runs as code; and an
             // `args` that is there but not an array.
@@ -253,7 +253,7 @@ fn readable_commands_are_not_flagged_as_unreadable() {
         // A shell line keeps its own reading: its `args` is not read.
         ("run", json!({"command": "npm test", "args": [{"x": 1}]})),
         // An object under an overloaded key is skipped, as before, and so is
-        // an array that is not all strings.
+        // an array that is not all strings (review #23872).
         ("execute", json!({"input": {"x": 1}})),
         (
             "execute",
@@ -282,9 +282,9 @@ fn readable_commands_are_not_flagged_as_unreadable() {
 }
 
 /// Our model catalog advertises `shell_type: "shell_command"` to Codex. Codex
-/// 0.172 sends `exec_command` anyway, but a version that honours
+/// 0.172 sends `exec_command` anyway (review #23859), but a version that honours
 /// it sends a `shell_command {command}` call, which must read exactly like
-/// `exec_command {cmd}`.
+/// `exec_command {cmd}` (review #23862).
 #[test]
 fn a_shell_command_call_is_read_like_exec_command() {
     for text in [FLAGGED, KEY_READ] {
@@ -306,7 +306,7 @@ fn a_shell_command_call_is_read_like_exec_command() {
     }
 }
 
-/// an array under an overloaded key (`input`, `code`, `script`,
+/// review #23872: an array under an overloaded key (`input`, `code`, `script`,
 /// `args`) is read as an argv only when it is all strings; any other array
 /// there is skipped, as an object is.
 #[test]
@@ -326,8 +326,8 @@ fn an_overloaded_key_reads_only_a_string_argv() {
     );
 }
 
-///  (rows 1-2 of the M1C gap table; measured on Wave D,
-/// a rule that reads a nested script's own scope, or a normalizer
+/// review #24032 (rows 1-2 of the M1C gap table, #24003; measured on Wave D,
+/// #24112): a rule that reads a nested script's own scope, or a normalizer
 /// variant, re-evaluates the call with that text under the command's key.
 /// Only a string command had a key, so an argv call's scopes and variants kept
 /// the whole original: a write into a plugin copy inside `bash -lc` was Block

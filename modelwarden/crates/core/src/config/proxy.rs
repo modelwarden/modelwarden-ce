@@ -21,7 +21,13 @@ pub struct DashboardConfig {
     pub port: u16,
     #[serde(default)]
     pub password: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The protected dashboard sign-in, in memory only (plan
+    /// `dashboard-auth-store.md`). Serde never reads or writes it: the proxy
+    /// keeps it in its own owner-protected store beside the configuration
+    /// file (`crate::dashboard_auth_store`), so no configuration file or
+    /// request body can set it. In-memory states (tests, a dashboard without
+    /// the proxy) still read it here.
+    #[serde(skip)]
     pub authentication: Option<crate::credentials::DashboardAuthenticationConfig>,
     #[serde(default)]
     pub config_file_path: Option<PathBuf>,
@@ -36,6 +42,70 @@ pub struct DashboardConfig {
     /// Empty (the default) changes nothing and is not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_up_actions: Vec<String>,
+    /// Extra `Host` names that may reach `/admin` besides the loopback names
+    /// and the listener host (paid F2, release-downloads #20142/#20150):
+    /// exact DNS names or IP literals, matched after dropping the port,
+    /// lowercasing and stripping one trailing dot. No wildcards, ports, CIDR,
+    /// brackets or non-ASCII; such an entry is refused at load. Empty (the
+    /// default) is not written. Container setups fill it from `MW_TLS_SAN` or
+    /// configured host environment overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    /// Issue the `Secure` attribute on `mw_session` cookies even when the proxy
+    /// listener itself speaks plain HTTP (for deployments behind a
+    /// TLS-terminating reverse proxy; Antinomy #007 Bug #11). When
+    /// `proxy.tls.enabled` is true, `Secure` is always enforced regardless of
+    /// this flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secure_cookies: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Why a `dashboard.allowed_hosts` entry is not an exact host name or IP
+/// literal. The message never repeats the entry.
+pub fn dashboard_allowed_host_error(entry: &str) -> Option<&'static str> {
+    if entry.is_empty() {
+        return Some("is empty");
+    }
+    if !entry.is_ascii() {
+        return Some("is not ASCII (write an international name in punycode)");
+    }
+    if entry.contains('*') {
+        return Some("is a wildcard; list each exact name");
+    }
+    if entry.contains('/') {
+        return Some("is a network range; list each exact address");
+    }
+    if entry.starts_with('[') || entry.ends_with(']') {
+        return Some("is bracketed; write an IPv6 address without brackets");
+    }
+    if let Ok(address) = entry.parse::<std::net::IpAddr>() {
+        if address.is_unspecified() {
+            // Not spelled out: the message never repeats the entry.
+            return Some("is an unspecified (all-interfaces) address, which names no host");
+        }
+        return None;
+    }
+    if entry.contains(':') {
+        return Some("has a port or is not a valid IP address; list the host only");
+    }
+    let name = entry.strip_suffix('.').unwrap_or(entry);
+    let valid = !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            let label = label.as_bytes();
+            !label.is_empty()
+                && label.len() <= 63
+                && label.first().is_some_and(u8::is_ascii_alphanumeric)
+                && label.last().is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        });
+    (!valid).then_some("is not a valid host name")
 }
 
 impl Default for DashboardConfig {
@@ -49,6 +119,8 @@ impl Default for DashboardConfig {
             interaction_log: None,
             onboarding: DashboardOnboardingConfig::default(),
             step_up_actions: Vec::new(),
+            allowed_hosts: Vec::new(),
+            secure_cookies: false,
         }
     }
 }
@@ -80,13 +152,13 @@ pub fn default_persist_discovered_facts() -> bool {
 pub const MODELS_DEV_REFRESH_HOURS_MIN: u32 = 6;
 pub const MODELS_DEV_REFRESH_HOURS_MAX: u32 = 720;
 
-/// The catalog outranks a guess by default: a real catalog beats the
+/// The catalog outranks a guess by default (S6): a real catalog beats the
 /// curated seed table and the inferred levels.
 pub fn default_catalog_over_guess() -> bool {
     true
 }
 
-/// The catalog may feed the request-time context gate by default.
+/// The catalog may feed the request-time context gate by default (S11).
 pub fn default_models_dev_context_gate() -> bool {
     true
 }
@@ -99,6 +171,11 @@ pub struct ProxyConfig {
     pub port: u16,
     #[serde(default)]
     pub tls: ProxyTlsConfig,
+    /// Optional explicit outbound proxy URL (e.g. `http://proxy.corp.example:8080`).
+    /// Omitted (`None`, the default) means ALL outbound connectors use `.no_proxy()`
+    /// and never silently inherit ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<String>,
     #[serde(default)]
     pub insecure_allow_remote_http: bool,
     /// When `true` (the default), historical (non-latest) images are auto-dropped so
@@ -111,7 +188,7 @@ pub struct ProxyConfig {
     /// An opt-in guess for a model that reports reasoning support only as a
     /// bare flag (a legacy `/v1/models` boolean such as `reasoning_effort:
     /// true`, or Ollama's `thinking` capability) and names no effort levels.
-    /// `false` (the default since the) advertises
+    /// `false` (the default since the owner decision of 2026-10-20) advertises
     /// reasoning support with exactly one choice, `default` — the model's own
     /// default. `true` infers the standard `low`/`medium`/`high`/`none` levels
     /// with `medium` as the default, which is a guess about a provider that
@@ -120,7 +197,7 @@ pub struct ProxyConfig {
     #[serde(default = "default_infer_legacy_reasoning_efforts")]
     pub infer_legacy_reasoning_efforts: bool,
     /// Days a learned effort-level profile (from a provider naming its
-    /// accepted levels) outranks the curated seed. After that it is
+    /// accepted levels) outranks the curated seed (I042.2). After that it is
     /// stale and the seed is tried again; 0 never expires. At most 3650.
     #[serde(default = "default_learned_thinking_max_age_days")]
     pub learned_thinking_max_age_days: u32,
@@ -130,14 +207,14 @@ pub struct ProxyConfig {
     /// A live probe and an operator override still win. Default on.
     #[serde(default = "default_persist_discovered_facts")]
     pub persist_discovered_facts: bool,
-    /// Hours between scheduled re-imports of the models.dev catalog.
+    /// Hours between scheduled re-imports of the models.dev catalog (I042.3).
     /// 0 (the default) is off: the catalog changes only through the manual
     /// import. Otherwise 6 to 720; a refresh runs only once the loaded catalog
     /// is older than this, so a restart does not import again.
     #[serde(default)]
     pub models_dev_refresh_hours: u32,
     /// Use the models.dev catalog's effort levels for a client model that no
-    /// other source covers. Off by default. The catalog resolves by
+    /// other source covers (I042.4). Off by default. The catalog resolves by
     /// the same rounding rule as every other source (`thinking_rounding`), so
     /// it can also raise a request when the model lists nothing nearer.
     ///
@@ -146,13 +223,13 @@ pub struct ProxyConfig {
     #[serde(default, alias = "models_dev_effort_mapping")]
     pub models_dev_levels: crate::models_dev::ModelsDevLevels,
     /// Whether the models.dev catalog outranks the curated seed table and the
-    /// inferred levels. `true` (the default) makes a real catalog beat a
+    /// inferred levels (S6). `true` (the default) makes a real catalog beat a
     /// guess; the operator's declaration, the learned levels and the
     /// provider's own report outrank the catalog either way.
     #[serde(default = "default_catalog_over_guess")]
     pub catalog_over_guess: bool,
     /// Whether the models.dev catalog may feed the request-time context gate
-    /// when no provider report exists. On by default: the catalog's
+    /// when no provider report exists (S11). On by default: the catalog's
     /// context window is the last resort before a request is admitted
     /// ungated.
     #[serde(default = "default_models_dev_context_gate")]
@@ -162,7 +239,7 @@ pub struct ProxyConfig {
     /// sends `medium` on `off`/`low`/`max` as `low`; `ceiling` is the
     /// pre-2026-10-20 rule (round up, else the highest below) and exists as a
     /// rollback. Every source rounds by this one rule, the models.dev catalog
-    /// included (, which supersedes I042.4's
+    /// included (owner decision 2026-10-20, which supersedes I042.4's
     /// "the catalog never raises an effort").
     #[serde(default)]
     pub thinking_rounding: crate::thinking::RoundingMode,
@@ -172,7 +249,7 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub thinking_rounding_tie: crate::thinking::RoundingTie,
     /// Send a thinking budget or an Anthropic `output_config.effort` on the
-    /// wire. Off by default: the budget and effort
+    /// wire (owner decision 2026-10-21). Off by default: the budget and effort
     /// rules come from provider documentation, so no budget or Messages effort
     /// is sent until each format has one recorded real call behind it. When
     /// off, a level bridged to Anthropic Messages or native Gemini is dropped
@@ -180,7 +257,7 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub native_thinking_budgets: bool,
     /// What a failover route presents to clients when its bindings support
-    /// different levels. `user_vocabulary` (the
+    /// different levels (owner decision 2026-10-20, S8). `user_vocabulary` (the
     /// default) offers the six canonical levels and lets each binding round the
     /// chosen one to its own levels; `intersection` offers only the levels every
     /// binding supports. A route whose bindings report no levels at all still
@@ -191,16 +268,16 @@ pub struct ProxyConfig {
     /// Code hook plugin). Omitted means enabled beside the active config.
     #[serde(default, skip_serializing_if = "ClientDiscoveryConfig::is_default")]
     pub client_discovery: ClientDiscoveryConfig,
-    /// Session-mode extras beside the ledger:
+    /// Session-mode extras beside the ledger (plan `session-modes.md` rev 4):
     /// the typed local Offline note that a Claude Code session may use while
     /// ModelWarden itself is unreachable. Off by default.
     #[serde(default)]
     pub session_modes: SessionModesConfig,
 }
 
-/// Local Offline while ModelWarden is down (, Verifier
-/// The server derives whether it may be on and publishes that as the policy's
-/// `offline_when_unreachable`.
+/// Local Offline while ModelWarden is down (Coordinator #9004, Reviewer
+/// #8530/#8620/#8702/#8983). Off by default: the server derives whether it may
+/// be on and publishes that as the policy's `offline_when_unreachable`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SessionModesConfig {
@@ -249,6 +326,7 @@ impl Default for ProxyConfig {
             host: default_proxy_host(),
             port: default_proxy_port(),
             tls: ProxyTlsConfig::default(),
+            egress_proxy: None,
             insecure_allow_remote_http: false,
             drop_historical_image_fallback: true,
             model_discovery_interval_secs: default_model_discovery_interval_secs(),
@@ -284,7 +362,7 @@ impl ProxyConfig {
 mod tests {
     use super::ProxyConfig;
 
-    /// Nearest rounding with upward
+    /// Owner decision 2026-10-20 (S1, S12): nearest rounding with upward
     /// ties is the default; `ceiling`/`down` are explicit opt-ins.
     #[test]
     fn thinking_rounding_defaults_to_nearest_up_and_round_trips() {
@@ -316,9 +394,9 @@ mod tests {
         assert!(serialized.contains(r#""thinking_rounding":"ceiling""#));
     }
 
-    /// A failover route presents the user
+    /// Owner decision 2026-10-20 (S8): a failover route presents the user
     /// vocabulary by default; the intersection is the opt-in.
-    /// C7: budgets and Messages effort stay off
+    /// C7 (owner decision 2026-10-21): budgets and Messages effort stay off
     /// until each format has one recorded real call behind it.
     #[test]
     fn native_thinking_budgets_defaults_off_and_round_trips() {
@@ -422,7 +500,7 @@ mod tests {
         assert!(error.to_string().contains("invalid type"));
     }
 
-    /// No levels from the provider or
+    /// Owner decision 2026-10-20 (S7): no levels from the provider or
     /// models.dev means the "default" choice only, so the inferred guess is
     /// opt-in.
     #[test]
@@ -470,7 +548,7 @@ mod tests {
     }
 
     /// Offline while ModelWarden is down is an operator opt-in (Coordinator
-    /// Off by default and left out of a saved default config.
+    /// #9004): off by default and left out of a saved default config.
     #[test]
     fn offline_when_unreachable_defaults_off_and_round_trips() {
         let omitted: ProxyConfig = serde_json::from_str("{}").unwrap();
@@ -512,9 +590,9 @@ pub struct ProxyTlsConfig {
     #[serde(default)]
     pub key_path: String,
     /// Prefer FIPS 203 hybrid `X25519MLKEM768` TLS 1.3 key exchange (with
-    /// automatic classical fallback) across inbound HTTPS and outbound
-    /// provider connections. Defaults to `true`. Setting `false` drops back
-    /// to classical ECDHE only (reducing transport security against
+    /// automatic classical fallback) across inbound HTTPS, remote wrapper, and
+    /// outbound provider connections. Defaults to `true`. Setting `false` drops
+    /// back to classical ECDHE only (reducing transport security against
     /// harvest-now-decrypt-later attacks) for compatibility with strict
     /// corporate middleboxes that reject hybrid post-quantum ClientHellos.
     #[serde(default = "default_post_quantum_key_exchange")]

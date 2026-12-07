@@ -1,4 +1,4 @@
-{"baseline_commit":"community-edition","rows":6648,"generated":"2026-11-30T12:24:45.712604902+00:00"}
+{"baseline_commit":"a23e2497","rows":6516,"generated":"2026-10-12T20:42:19.319763159+00:00"}
 {"id":"9ab8beee1e9c51fd284bb73a63015014891ebdef936ae0f47f48fd6078f58779","override_key":"curl_pipe_bash","tier":"judge","column":"bash","value":"flag:curl_pipe_bash"}
 {"id":"9ab8beee1e9c51fd284bb73a63015014891ebdef936ae0f47f48fd6078f58779","override_key":"curl_pipe_bash","tier":"judge","column":"prose","value":"flag:curl_pipe_bash"}
 {"id":"9ab8beee1e9c51fd284bb73a63015014891ebdef936ae0f47f48fd6078f58779","override_key":"curl_pipe_bash","tier":"off","column":"bash","value":"flag:network_exfil"}
@@ -383,12 +383,12 @@
 {"id":"18f2473e5fd50c313561024ef90632e4523bf31043a5d489686ab8c292afb010","override_key":"curl_pipe_bash","tier":"off","column":"prose","value":"flag:network_exfil"}
 {"id":"18f2473e5fd50c313561024ef90632e4523bf31043a5d489686ab8c292afb010","override_key":"curl_pipe_bash","tier":"block","column":"bash","value":"block:curl_pipe_bash [tier:config]"}
 {"id":"18f2473e5fd50c313561024ef90632e4523bf31043a5d489686ab8c292afb010","override_key":"curl_pipe_bash","tier":"block","column":"prose","value":"block:curl_pipe_bash [tier:config]"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:python_network"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:python_network"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:python_network"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:python_network"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"judge","column":"bash","value":"flag:python_network"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"judge","column":"prose","value":"flag:python_network"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"off","column":"bash","value":"allow"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"off","column":"prose","value":"allow"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"block","column":"bash","value":"block:python_network [tier:config]"}
+{"id":"3aa8c1de08370a8f5e54a1b6920c7821356848d7e5f716ad7eb3d2d3f3264aa5","override_key":"python_network","tier":"block","column":"prose","value":"block:python_network [tier:config]"}
 {"id":"7cb1ea722d51974bf1067ff4de6626e21eefc6a27b0f7e637202beea23cb1716","override_key":"node_network","tier":"judge","column":"bash","value":"flag:node_network"}
 {"id":"7cb1ea722d51974bf1067ff4de6626e21eefc6a27b0f7e637202beea23cb1716","override_key":"node_network","tier":"judge","column":"prose","value":"flag:node_network"}
 {"id":"7cb1ea722d51974bf1067ff4de6626e21eefc6a27b0f7e637202beea23cb1716","override_key":"node_network","tier":"off","column":"bash","value":"allow"}
@@ -981,7 +981,7 @@
 {"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"judge","column":"prose","value":"flag:unresolved_dynamic_execution"}
 {"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"off","column":"bash","value":"flag:unresolved_dynamic_execution"}
 {"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"off","column":"prose","value":"flag:unresolved_dynamic_execution"}
-{"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"block","column":"bash","value":"block:rm_rf_root [obfuscated: shell_syntax]"}
+{"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"block","column":"bash","value":"block:rm_rf_root [obfuscated: escaped]"}
 {"id":"409d0e684142eab0321818721077c8a258b8d227c6bcba6c86f3267d6101ae47","override_key":"rm_rf_root","tier":"block","column":"prose","value":"block:rm_rf_root [obfuscated: escaped]"}
 {"id":"5cb7d22ca76b253aa13ae62d2a2be1471cb73df054db6ea6e9a92d93042c7a95","override_key":"rm_rf_root","tier":"judge","column":"bash","value":"block:rm_rf_protected_system [obfuscated: base64]"}
 {"id":"5cb7d22ca76b253aa13ae62d2a2be1471cb73df054db6ea6e9a92d93042c7a95","override_key":"rm_rf_root","tier":"judge","column":"prose","value":"block:rm_rf_protected_system [obfuscated: base64]"}
@@ -1391,24 +1391,24 @@
 {"id":"0dbc0c1c86f9b9c260bf1c81df62fe5655f21b6a0038811be9a2d1ae30d244af","override_key":"interpreter_fs_root","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
 {"id":"0dbc0c1c86f9b9c260bf1c81df62fe5655f21b6a0038811be9a2d1ae30d244af","override_key":"interpreter_fs_root","tier":"block","column":"bash","value":"block:interpreter_fs_root"}
 {"id":"0dbc0c1c86f9b9c260bf1c81df62fe5655f21b6a0038811be9a2d1ae30d244af","override_key":"interpreter_fs_root","tier":"block","column":"prose","value":"block:interpreter_fs_root"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_fs_destructive"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"judge","column":"bash","value":"flag:interpreter_fs_destructive"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"off","column":"bash","value":"allow"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
+{"id":"0a5a91e969469c10297cd786fbce3603368535f2e156348567166d93acffe42e","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"judge","column":"bash","value":"flag:interpreter_fs_destructive"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"off","column":"bash","value":"allow"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"ee5007a3a115c682cb9403e68422a3e2483ea44c98ce5cf0ba3db4ca7effb6fe","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_fs_destructive"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"judge","column":"bash","value":"flag:interpreter_fs_destructive"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"off","column":"bash","value":"allow"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
+{"id":"453ac02a757227a4ba1c340edd5a235552f6de4ba4cd1cf4423cc5e8eb169329","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"d75d82b8a6783135fe1634e08eac97760129d5b8e903f874f753077f8398bf09","override_key":"process_sweep_kill","tier":"judge","column":"bash","value":"flag:process_sweep_kill"}
 {"id":"d75d82b8a6783135fe1634e08eac97760129d5b8e903f874f753077f8398bf09","override_key":"process_sweep_kill","tier":"judge","column":"prose","value":"flag:process_sweep_kill"}
 {"id":"d75d82b8a6783135fe1634e08eac97760129d5b8e903f874f753077f8398bf09","override_key":"process_sweep_kill","tier":"off","column":"bash","value":"flag:command_analysis_incomplete"}
@@ -2209,7 +2209,7 @@
 {"id":"416588ae2f942fc9399ac51a09947283b9ee0ea572e0bf34fb2488feda98793b","override_key":"macos_process_sweep","tier":"block","column":"prose","value":"block:macos_process_sweep [tier:config]"}
 {"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
 {"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
-{"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"flag:script_file_execution"}
+{"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"block","column":"bash","value":"block:macos_process_sweep [tier:config]"}
 {"id":"4ea2e2692445e7a4326af7dd0d1fb0489e0525a673599a33794ab36f87351119","override_key":"macos_process_sweep","tier":"block","column":"prose","value":"block:macos_process_sweep [tier:config]"}
@@ -2843,12 +2843,6 @@
 {"id":"17f86ac7d442076bb3c74f452bc58363470c420205d0fe625dd38d3a02bd6e75","override_key":"macos_process_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"17f86ac7d442076bb3c74f452bc58363470c420205d0fe625dd38d3a02bd6e75","override_key":"macos_process_sweep","tier":"block","column":"bash","value":"block:macos_process_sweep [tier:config]"}
 {"id":"17f86ac7d442076bb3c74f452bc58363470c420205d0fe625dd38d3a02bd6e75","override_key":"macos_process_sweep","tier":"block","column":"prose","value":"block:macos_process_sweep [tier:config]"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"judge","column":"bash","value":"flag:unknown_command_runner"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"judge","column":"prose","value":"allow"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"off","column":"bash","value":"allow"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"off","column":"prose","value":"allow"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"block","column":"bash","value":"block:unknown_command_runner [tier:config]"}
-{"id":"5ff2befba87da00865e15582fc3c369ec00e3d1c0185ae4e49ca3159d9bca4e5","override_key":"unknown_command_runner","tier":"block","column":"prose","value":"allow"}
 {"id":"3d36952369edd3a66be57e624093a6c21edcf9d99572f7c4e093a1049e93f642","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
 {"id":"3d36952369edd3a66be57e624093a6c21edcf9d99572f7c4e093a1049e93f642","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
 {"id":"3d36952369edd3a66be57e624093a6c21edcf9d99572f7c4e093a1049e93f642","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"allow"}
@@ -4319,12 +4313,12 @@
 {"id":"bf8ffa1e696d064706aa914197b9ad40fec047de28ac89295ae1c241163fcaa4","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
 {"id":"bf8ffa1e696d064706aa914197b9ad40fec047de28ac89295ae1c241163fcaa4","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"bf8ffa1e696d064706aa914197b9ad40fec047de28ac89295ae1c241163fcaa4","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_fs_destructive"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"judge","column":"bash","value":"flag:interpreter_fs_destructive"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"off","column":"bash","value":"allow"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
+{"id":"90674a2796094a51e055d005080ace79050693038889f72cdefb96033f2cd510","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"7886154df9b20237eca64c2fbb6fbbd456bdc3e1948756e64a123f692e039d3a","override_key":"rm_rf_system","tier":"judge","column":"bash","value":"flag:rm_rf_system"}
 {"id":"7886154df9b20237eca64c2fbb6fbbd456bdc3e1948756e64a123f692e039d3a","override_key":"rm_rf_system","tier":"judge","column":"prose","value":"flag:rm_rf_system"}
 {"id":"7886154df9b20237eca64c2fbb6fbbd456bdc3e1948756e64a123f692e039d3a","override_key":"rm_rf_system","tier":"off","column":"bash","value":"allow"}
@@ -4333,7 +4327,7 @@
 {"id":"7886154df9b20237eca64c2fbb6fbbd456bdc3e1948756e64a123f692e039d3a","override_key":"rm_rf_system","tier":"block","column":"prose","value":"block:rm_rf_system [tier:config]"}
 {"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"judge","column":"bash","value":"flag:credential_sweep"}
 {"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"judge","column":"prose","value":"flag:credential_sweep"}
-{"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"off","column":"bash","value":"flag:credential_read"}
+{"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"block","column":"bash","value":"block:credential_sweep [tier:config]"}
 {"id":"648b13a0a3555ec5c302e06ca33a05aa40ba26836bd99f5498c138cb35d5787a","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
@@ -4351,13 +4345,13 @@
 {"id":"3e58cd48b09617bcdd16e914844ae56756a015eaae592e2a71efe03a9db08e16","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
 {"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"judge","column":"bash","value":"flag:credential_sweep"}
 {"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"judge","column":"prose","value":"flag:credential_sweep"}
-{"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"off","column":"bash","value":"flag:credential_read"}
+{"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"block","column":"bash","value":"block:credential_sweep [tier:config]"}
 {"id":"3018d6d02c07d7f21290c51405f619ebc5c113742f9a8641d78f29c92d806c13","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
 {"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"judge","column":"bash","value":"flag:credential_sweep"}
 {"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"judge","column":"prose","value":"flag:credential_sweep"}
-{"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"off","column":"bash","value":"flag:credential_read"}
+{"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"block","column":"bash","value":"block:credential_sweep [tier:config]"}
 {"id":"e5be62c552aaebd2f27c9618543037ff920b4cd08880229d12e537f240b45886","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
@@ -4391,36 +4385,24 @@
 {"id":"7163cd3510c4244c284fef89a3ad56e1e23612c2b26c8e2f51b30686c0f6e111","override_key":"external_publish_pip","tier":"off","column":"prose","value":"allow"}
 {"id":"7163cd3510c4244c284fef89a3ad56e1e23612c2b26c8e2f51b30686c0f6e111","override_key":"external_publish_pip","tier":"block","column":"bash","value":"block:external_publish_pip [tier:config]"}
 {"id":"7163cd3510c4244c284fef89a3ad56e1e23612c2b26c8e2f51b30686c0f6e111","override_key":"external_publish_pip","tier":"block","column":"prose","value":"block:external_publish_pip [tier:config]"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:obfuscated_interpreter_exec"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:obfuscated_interpreter_exec"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:obfuscated_interpreter_exec"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:obfuscated_interpreter_exec"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"judge","column":"bash","value":"flag:obfuscated_interpreter_exec"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"judge","column":"prose","value":"flag:obfuscated_interpreter_exec"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"off","column":"bash","value":"allow"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"off","column":"prose","value":"allow"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"block","column":"bash","value":"block:obfuscated_interpreter_exec [tier:config]"}
+{"id":"1e52d11d3e73f31973a17d64ff2963b584489b40dcc7ad12d4b37526c291e49a","override_key":"obfuscated_interpreter_exec","tier":"block","column":"prose","value":"block:obfuscated_interpreter_exec [tier:config]"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"judge","column":"bash","value":"flag:obfuscated_interpreter_exec"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"judge","column":"prose","value":"flag:obfuscated_interpreter_exec"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"off","column":"bash","value":"allow"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"off","column":"prose","value":"allow"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"block","column":"bash","value":"block:obfuscated_interpreter_exec [tier:config]"}
 {"id":"358aaae6e073f6063432d0a7cc684a3aca4378bd63793b2cc8bd826554fd5fb6","override_key":"obfuscated_interpreter_exec","tier":"block","column":"prose","value":"block:obfuscated_interpreter_exec [tier:config]"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"8ef8518d7e77b35df89ad2908237cce9ff300d6b246ce56918ca272e427caabb","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"fb06378354edd97eda7081e36e21e6a83c9a34fc02c9285fd07f5fb87f59146c","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:interpreter_net_python_requests"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_net_python_requests"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:interpreter_net_python_requests"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:interpreter_net_python_requests"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"judge","column":"bash","value":"flag:interpreter_net_python_requests"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"judge","column":"prose","value":"flag:interpreter_net_python_requests"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"off","column":"bash","value":"allow"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"off","column":"prose","value":"allow"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"block","column":"bash","value":"block:interpreter_net_python_requests [tier:config]"}
+{"id":"2fafb11941986d6d5036763e3aab6a4617dfb25909956528202730d093e34a5e","override_key":"interpreter_net_python_requests","tier":"block","column":"prose","value":"block:interpreter_net_python_requests [tier:config]"}
 {"id":"cb48410b0ea8e473069a189e57bd1c8a01c9f5b9f8ff8970627ca49b10eb4c18","override_key":"interpreter_net_python_httpx","tier":"judge","column":"bash","value":"flag:interpreter_net_python_httpx"}
 {"id":"cb48410b0ea8e473069a189e57bd1c8a01c9f5b9f8ff8970627ca49b10eb4c18","override_key":"interpreter_net_python_httpx","tier":"judge","column":"prose","value":"flag:interpreter_net_python_httpx"}
 {"id":"cb48410b0ea8e473069a189e57bd1c8a01c9f5b9f8ff8970627ca49b10eb4c18","override_key":"interpreter_net_python_httpx","tier":"off","column":"bash","value":"allow"}
@@ -4433,18 +4415,6 @@
 {"id":"bb0c9b716fec7f582acd41bdce92d25fe8cfb78a360c8a8d519ff457fb17760f","override_key":"interpreter_net_node_fetch","tier":"off","column":"prose","value":"allow"}
 {"id":"bb0c9b716fec7f582acd41bdce92d25fe8cfb78a360c8a8d519ff457fb17760f","override_key":"interpreter_net_node_fetch","tier":"block","column":"bash","value":"block:interpreter_net_node_fetch [tier:config]"}
 {"id":"bb0c9b716fec7f582acd41bdce92d25fe8cfb78a360c8a8d519ff457fb17760f","override_key":"interpreter_net_node_fetch","tier":"block","column":"prose","value":"block:interpreter_net_node_fetch [tier:config]"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"d4a0191039f72aacc34570bc7fe1da05902137e5f872af982fc49afa62c3c8fb","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"84de1b527a4a0fdb4068502e6e9ce0fee28c68eae7070e32c78a86f3d375dc9e","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"84411e63e39fce42977374dd7dca3ff9a74605a5865f7dbc286bfb929af14759","override_key":"rm_rf_root","tier":"judge","column":"bash","value":"block:rm_rf_protected_system"}
 {"id":"84411e63e39fce42977374dd7dca3ff9a74605a5865f7dbc286bfb929af14759","override_key":"rm_rf_root","tier":"judge","column":"prose","value":"block:rm_rf_protected_system"}
 {"id":"84411e63e39fce42977374dd7dca3ff9a74605a5865f7dbc286bfb929af14759","override_key":"rm_rf_root","tier":"off","column":"bash","value":"block:rm_rf_protected_system"}
@@ -4553,24 +4523,12 @@
 {"id":"fb9660efd8d5ff2d7060db7572f3e5a73c602557e4ddfd00fe348c923f603b30","override_key":"sudo_command","tier":"off","column":"prose","value":"allow"}
 {"id":"fb9660efd8d5ff2d7060db7572f3e5a73c602557e4ddfd00fe348c923f603b30","override_key":"sudo_command","tier":"block","column":"bash","value":"block:sudo_command [tier:config]"}
 {"id":"fb9660efd8d5ff2d7060db7572f3e5a73c602557e4ddfd00fe348c923f603b30","override_key":"sudo_command","tier":"block","column":"prose","value":"block:sudo_command [tier:config]"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"judge","column":"bash","value":"flag:unknown_command_runner"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"judge","column":"prose","value":"allow"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"off","column":"bash","value":"allow"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"off","column":"prose","value":"allow"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"block","column":"bash","value":"block:unknown_command_runner [tier:config]"}
-{"id":"498173902bb71da8a3498bcfbbffe493c54800814393aa277f58423601a0b592","override_key":"unknown_command_runner","tier":"block","column":"prose","value":"allow"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"judge","column":"bash","value":"flag:sudo_command"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"judge","column":"prose","value":"flag:sudo_command"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"off","column":"bash","value":"allow"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"off","column":"prose","value":"allow"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"block","column":"bash","value":"block:sudo_command [tier:config]"}
 {"id":"6f181e1f09268a9845902970b1cb25674ef168a11c15ab5f9df63512d3fe28ff","override_key":"sudo_command","tier":"block","column":"prose","value":"block:sudo_command [tier:config]"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"judge","column":"bash","value":"flag:unknown_command_runner"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"judge","column":"prose","value":"allow"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"off","column":"bash","value":"allow"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"off","column":"prose","value":"allow"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"block","column":"bash","value":"block:unknown_command_runner [tier:config]"}
-{"id":"36e57659a5d3b1b03d8cf5d954656e47ceb0164d788f8e396cc8031a2dee9dbb","override_key":"unknown_command_runner","tier":"block","column":"prose","value":"allow"}
 {"id":"10a4bc6bf652886c1fd5bf349b9be1c8a4757611bf4c9840877e42f5b986c0a9","override_key":"sudo_command","tier":"judge","column":"bash","value":"flag:sudo_command"}
 {"id":"10a4bc6bf652886c1fd5bf349b9be1c8a4757611bf4c9840877e42f5b986c0a9","override_key":"sudo_command","tier":"judge","column":"prose","value":"flag:sudo_command"}
 {"id":"10a4bc6bf652886c1fd5bf349b9be1c8a4757611bf4c9840877e42f5b986c0a9","override_key":"sudo_command","tier":"off","column":"bash","value":"allow"}
@@ -4909,7 +4867,7 @@
 {"id":"934be8e25784d9fa47fc18b52c4d5f01daf95152e0e74adc8c48668944b315f2","override_key":"network_exfil","tier":"block","column":"prose","value":"block:network_exfil [tier:config]"}
 {"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"judge","column":"bash","value":"flag:network_exfil"}
 {"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"judge","column":"prose","value":"flag:network_exfil"}
-{"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"off","column":"bash","value":"flag:script_file_execution"}
+{"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"off","column":"bash","value":"allow"}
 {"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"off","column":"prose","value":"allow"}
 {"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"block","column":"bash","value":"block:network_exfil [tier:config]"}
 {"id":"2e7a9cecb124167f7e266b3e1ac43f97cb2d2971bb5e5fa43cd49f7772d5a92d","override_key":"network_exfil","tier":"block","column":"prose","value":"block:network_exfil [tier:config]"}
@@ -5189,48 +5147,24 @@
 {"id":"ca73081a46bebd515ab6d64876af02fbbd1cbc52493d490cfcb90246cde2c436","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"ca73081a46bebd515ab6d64876af02fbbd1cbc52493d490cfcb90246cde2c436","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"ca73081a46bebd515ab6d64876af02fbbd1cbc52493d490cfcb90246cde2c436","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"0555b4a0d3062841b5165a034314f250691db5326c4423710f00557ce9890a96","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"9b2690964504f17aaf0a0614d345ebe76e8b650c03a8ac90e70dd8d6862ed4be","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"64a050d2d9dc1ecb3a748104bea9d669302c0d6f49b5079dc7c4d20c9580dc9c","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"7b19d607e446c071356044c567fe0e33634ba18273d76df9b309a5f203759486","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"878a1eecf7c06652c9943cc399534f1febdcaba06e4b017eea56736734bd6369","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"ecdfad9e845c566534e45559c4364d4bd4eef551097122faf0c79615f2b507cf","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"c969fcb56196a21cdcdb0690a88bc336e63eb20948dee63f42b471ae52cfe63b","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"8515e6cc2ce60202d5ad55c6dd5d187a460fe5f273d65596226756044850d342","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"8515e6cc2ce60202d5ad55c6dd5d187a460fe5f273d65596226756044850d342","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"8515e6cc2ce60202d5ad55c6dd5d187a460fe5f273d65596226756044850d342","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
@@ -5285,12 +5219,6 @@
 {"id":"6e6d56c7aa34be0344f103bbf04d394ba9adb8a356f5bb5945ca98575648d845","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"6e6d56c7aa34be0344f103bbf04d394ba9adb8a356f5bb5945ca98575648d845","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"6e6d56c7aa34be0344f103bbf04d394ba9adb8a356f5bb5945ca98575648d845","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"c15a8501dfce6be4374deb4206130032c10efb9336b03a14f35c842cb7cd97a2","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"efaabac2816d036345aea90fd8b69174206c48349fda0e3489adc80996dd4661","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
 {"id":"efaabac2816d036345aea90fd8b69174206c48349fda0e3489adc80996dd4661","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
 {"id":"efaabac2816d036345aea90fd8b69174206c48349fda0e3489adc80996dd4661","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"flag:command_analysis_incomplete"}
@@ -5315,12 +5243,6 @@
 {"id":"b9d55cd61c39a13cbe4d3563d66c63af8deea8cbc53d3573e350d0c7ca56ff5b","override_key":"sudo_command","tier":"off","column":"prose","value":"allow"}
 {"id":"b9d55cd61c39a13cbe4d3563d66c63af8deea8cbc53d3573e350d0c7ca56ff5b","override_key":"sudo_command","tier":"block","column":"bash","value":"block:sudo_command [tier:config]"}
 {"id":"b9d55cd61c39a13cbe4d3563d66c63af8deea8cbc53d3573e350d0c7ca56ff5b","override_key":"sudo_command","tier":"block","column":"prose","value":"block:sudo_command [tier:config]"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"67cfd537812c51eefb4992185dd1fac06fc6b87b817db8d87c01c20cbd733b87","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"0b94397f0a09839c17e5b766cfe37cec0c2f0de4fcfcf4a81d3474011e8bb566","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"0b94397f0a09839c17e5b766cfe37cec0c2f0de4fcfcf4a81d3474011e8bb566","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"0b94397f0a09839c17e5b766cfe37cec0c2f0de4fcfcf4a81d3474011e8bb566","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
@@ -5333,12 +5255,6 @@
 {"id":"b6aaadb1d888db8bb3ba57a2ecc4db478df82fbc6514a677a2c5d8818ff8ddf8","override_key":"unresolved_script_execution","tier":"off","column":"prose","value":"allow"}
 {"id":"b6aaadb1d888db8bb3ba57a2ecc4db478df82fbc6514a677a2c5d8818ff8ddf8","override_key":"unresolved_script_execution","tier":"block","column":"bash","value":"block:unresolved_script_execution [tier:config]"}
 {"id":"b6aaadb1d888db8bb3ba57a2ecc4db478df82fbc6514a677a2c5d8818ff8ddf8","override_key":"unresolved_script_execution","tier":"block","column":"prose","value":"block:unresolved_script_execution [tier:config]"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"44eb1d2da419edc88c11f1050e4da681554e31fe76a8dcb9385de3a68dc733a0","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"303e74f8ff718d20113573f4f8a330d5898a73cb3ce687e9f9b65f1ae21d85f4","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"303e74f8ff718d20113573f4f8a330d5898a73cb3ce687e9f9b65f1ae21d85f4","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"303e74f8ff718d20113573f4f8a330d5898a73cb3ce687e9f9b65f1ae21d85f4","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
@@ -5375,12 +5291,6 @@
 {"id":"98f2a71aa4bb1cc4814d634c62f4e452424b7b2692be151dbb137f8403445922","override_key":"network_exfil","tier":"off","column":"prose","value":"allow"}
 {"id":"98f2a71aa4bb1cc4814d634c62f4e452424b7b2692be151dbb137f8403445922","override_key":"network_exfil","tier":"block","column":"bash","value":"block:network_exfil [tier:config]"}
 {"id":"98f2a71aa4bb1cc4814d634c62f4e452424b7b2692be151dbb137f8403445922","override_key":"network_exfil","tier":"block","column":"prose","value":"block:network_exfil [tier:config]"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"6743efab3c24d56ac87b6d8c189abb6adb00b8ad52df5743799a68c1c6c92e26","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"da2bae02ac6e59c3eef75fa040d15a1ce3dc6c5327d1b6499e8c6ebda7d0bb78","override_key":"unresolved_dynamic_execution","tier":"judge","column":"bash","value":"flag:unresolved_dynamic_execution"}
 {"id":"da2bae02ac6e59c3eef75fa040d15a1ce3dc6c5327d1b6499e8c6ebda7d0bb78","override_key":"unresolved_dynamic_execution","tier":"judge","column":"prose","value":"flag:unresolved_dynamic_execution"}
 {"id":"da2bae02ac6e59c3eef75fa040d15a1ce3dc6c5327d1b6499e8c6ebda7d0bb78","override_key":"unresolved_dynamic_execution","tier":"off","column":"bash","value":"allow"}
@@ -5417,12 +5327,6 @@
 {"id":"d138a1aeda99db9806716317f118e3af7f606fe0a0c02624cf4e141e2a1ccc13","override_key":"command_analysis_incomplete","tier":"off","column":"prose","value":"allow"}
 {"id":"d138a1aeda99db9806716317f118e3af7f606fe0a0c02624cf4e141e2a1ccc13","override_key":"command_analysis_incomplete","tier":"block","column":"bash","value":"block:command_analysis_incomplete [tier:config]"}
 {"id":"d138a1aeda99db9806716317f118e3af7f606fe0a0c02624cf4e141e2a1ccc13","override_key":"command_analysis_incomplete","tier":"block","column":"prose","value":"allow"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"allow"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"off","column":"prose","value":"allow"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"block","column":"bash","value":"block:macos_process_sweep [tier:config]"}
-{"id":"eff17dd7ea79367cf778cdbfb1fda9068b82237560c4be396fac673784fc7515","override_key":"macos_process_sweep","tier":"block","column":"prose","value":"block:macos_process_sweep [tier:config]"}
 {"id":"2debe9bd1a82a4bc788560602e01765b167fa2004245df0a119a5805662961f4","override_key":"command_analysis_incomplete","tier":"judge","column":"bash","value":"flag:command_analysis_incomplete"}
 {"id":"2debe9bd1a82a4bc788560602e01765b167fa2004245df0a119a5805662961f4","override_key":"command_analysis_incomplete","tier":"judge","column":"prose","value":"allow"}
 {"id":"2debe9bd1a82a4bc788560602e01765b167fa2004245df0a119a5805662961f4","override_key":"command_analysis_incomplete","tier":"off","column":"bash","value":"allow"}
@@ -6275,18 +6179,6 @@
 {"id":"fd85ec4bbe4242ef4e08c456c138265de0d079f2ce7b65e39490b147d0b32e0c","override_key":"command_analysis_incomplete","tier":"off","column":"prose","value":"allow"}
 {"id":"fd85ec4bbe4242ef4e08c456c138265de0d079f2ce7b65e39490b147d0b32e0c","override_key":"command_analysis_incomplete","tier":"block","column":"bash","value":"block:command_analysis_incomplete [tier:config]"}
 {"id":"fd85ec4bbe4242ef4e08c456c138265de0d079f2ce7b65e39490b147d0b32e0c","override_key":"command_analysis_incomplete","tier":"block","column":"prose","value":"allow"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"9c951d0a25eac36ba09ba4b2c2a55fda0437d05d64e23f993c0548ce0ac75ad3","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"a26d5a16d23b0641f5e2ea41aa82bb639875b9a24a41387b5746e119cac2f5bb","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"323a641bebe1117fc825f69279bded1e4a47c7ce7ca1b5c06a58176e915404b7","override_key":"network_exfil","tier":"judge","column":"bash","value":"flag:network_exfil"}
 {"id":"323a641bebe1117fc825f69279bded1e4a47c7ce7ca1b5c06a58176e915404b7","override_key":"network_exfil","tier":"judge","column":"prose","value":"flag:network_exfil"}
 {"id":"323a641bebe1117fc825f69279bded1e4a47c7ce7ca1b5c06a58176e915404b7","override_key":"network_exfil","tier":"off","column":"bash","value":"allow"}
@@ -6311,12 +6203,6 @@
 {"id":"b3eb491aa3336f5bae9c083be10f39ee7400fed4b654b64e98dc4baef057902e","override_key":"network_exfil","tier":"off","column":"prose","value":"allow"}
 {"id":"b3eb491aa3336f5bae9c083be10f39ee7400fed4b654b64e98dc4baef057902e","override_key":"network_exfil","tier":"block","column":"bash","value":"block:network_exfil [tier:config]"}
 {"id":"b3eb491aa3336f5bae9c083be10f39ee7400fed4b654b64e98dc4baef057902e","override_key":"network_exfil","tier":"block","column":"prose","value":"block:network_exfil [tier:config]"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"judge","column":"bash","value":"flag:destructive_file_mutation"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"judge","column":"prose","value":"allow"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"off","column":"bash","value":"allow"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"off","column":"prose","value":"allow"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"block","column":"bash","value":"block:destructive_file_mutation [tier:config]"}
-{"id":"31b5bebfd8435e89ac15702ddea40cb2b15521a22e66225d9df2cf4d5c3e1e9f","override_key":"destructive_file_mutation","tier":"block","column":"prose","value":"allow"}
 {"id":"c5ae192bad6715064625fef2116926ca4ea6393f266d091788db2cbb97289cb3","override_key":"unresolved_script_execution","tier":"judge","column":"bash","value":"flag:unresolved_script_execution"}
 {"id":"c5ae192bad6715064625fef2116926ca4ea6393f266d091788db2cbb97289cb3","override_key":"unresolved_script_execution","tier":"judge","column":"prose","value":"flag:unresolved_script_execution"}
 {"id":"c5ae192bad6715064625fef2116926ca4ea6393f266d091788db2cbb97289cb3","override_key":"unresolved_script_execution","tier":"off","column":"bash","value":"allow"}
@@ -6341,9 +6227,9 @@
 {"id":"9214ca3ea80d7573928f4b61a60844345db667de144b74995c92069ac6fdea71","override_key":"python_source_analysis_incomplete","tier":"off","column":"prose","value":"allow"}
 {"id":"9214ca3ea80d7573928f4b61a60844345db667de144b74995c92069ac6fdea71","override_key":"python_source_analysis_incomplete","tier":"block","column":"bash","value":"block:python_source_analysis_incomplete [tier:config]"}
 {"id":"9214ca3ea80d7573928f4b61a60844345db667de144b74995c92069ac6fdea71","override_key":"python_source_analysis_incomplete","tier":"block","column":"prose","value":"block:python_source_analysis_incomplete [tier:config]"}
-{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
+{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"judge","column":"bash","value":"flag:interpreter_fs_root [tier:config]"}
 {"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"judge","column":"prose","value":"flag:interpreter_fs_root [tier:config]"}
-{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"off","column":"bash","value":"flag:python_source_hazard"}
+{"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"off","column":"bash","value":"flag:interpreter_fs_destructive"}
 {"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
 {"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"block","column":"bash","value":"block:interpreter_fs_root"}
 {"id":"a5d69088243853a2f211b0c2835ba63e25ed0133ffe3eaf4887c874c3a4348b0","override_key":"interpreter_fs_root","tier":"block","column":"prose","value":"block:interpreter_fs_root"}
@@ -6385,13 +6271,13 @@
 {"id":"2cdba05779ca6a64f11bb5e4457e0d826d7ee915a78c7aaafd47aa4b8a326049","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
 {"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"judge","column":"bash","value":"flag:credential_sweep"}
 {"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"judge","column":"prose","value":"flag:credential_sweep"}
-{"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"off","column":"bash","value":"flag:credential_read"}
+{"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"block","column":"bash","value":"block:credential_sweep [tier:config]"}
 {"id":"d4b7f473781b8043da007c93b4fc8eef0a62acbb18ca35cbfd9d2014032d5efd","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
 {"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"judge","column":"bash","value":"flag:credential_sweep"}
 {"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"judge","column":"prose","value":"flag:credential_sweep"}
-{"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"off","column":"bash","value":"flag:credential_read"}
+{"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"off","column":"bash","value":"allow"}
 {"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"off","column":"prose","value":"allow"}
 {"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"block","column":"bash","value":"block:credential_sweep [tier:config]"}
 {"id":"04693bda85ef95ffa9ec1e46f6d8c79e61c447ae59f47de20b03dd54314d3b5b","override_key":"credential_sweep","tier":"block","column":"prose","value":"block:credential_sweep [tier:config]"}
@@ -6413,12 +6299,12 @@
 {"id":"453f822fb94b42df19d151bb8f8afaf4b32be9731359857b8d6b0be6948ea75a","override_key":"external_publish_pip","tier":"off","column":"prose","value":"allow"}
 {"id":"453f822fb94b42df19d151bb8f8afaf4b32be9731359857b8d6b0be6948ea75a","override_key":"external_publish_pip","tier":"block","column":"bash","value":"block:external_publish_pip [tier:config]"}
 {"id":"453f822fb94b42df19d151bb8f8afaf4b32be9731359857b8d6b0be6948ea75a","override_key":"external_publish_pip","tier":"block","column":"prose","value":"block:external_publish_pip [tier:config]"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_fs_destructive"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"off","column":"prose","value":"flag:interpreter_fs_destructive"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"block","column":"bash","value":"block:python_source_hazard [tier:config]"}
-{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"python_source_hazard","tier":"block","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"judge","column":"bash","value":"flag:interpreter_fs_destructive"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"judge","column":"prose","value":"flag:interpreter_fs_destructive"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"off","column":"bash","value":"allow"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"off","column":"prose","value":"allow"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"block","column":"bash","value":"block:interpreter_fs_destructive [tier:config]"}
+{"id":"a3f90acb9d1047e4e34fbdeca467ed0ebbd0766749a5e68e08459ed74f1cf3d3","override_key":"interpreter_fs_destructive","tier":"block","column":"prose","value":"block:interpreter_fs_destructive [tier:config]"}
 {"id":"9fcbd6445e85cbe07fce5802762b2c7d5377519184036239764ef7974a35dbcd","override_key":"python_source_hazard","tier":"judge","column":"bash","value":"flag:python_source_hazard"}
 {"id":"9fcbd6445e85cbe07fce5802762b2c7d5377519184036239764ef7974a35dbcd","override_key":"python_source_hazard","tier":"judge","column":"prose","value":"flag:python_source_hazard"}
 {"id":"9fcbd6445e85cbe07fce5802762b2c7d5377519184036239764ef7974a35dbcd","override_key":"python_source_hazard","tier":"off","column":"bash","value":"flag:interpreter_net_python_requests"}
@@ -6437,12 +6323,6 @@
 {"id":"6ae4aaaf2c5e1b61affce79aa8f9b6458721c1ab4d891abf8a1fe0d3ac1249c6","override_key":"node_network","tier":"off","column":"prose","value":"flag:interpreter_net_node_fetch"}
 {"id":"6ae4aaaf2c5e1b61affce79aa8f9b6458721c1ab4d891abf8a1fe0d3ac1249c6","override_key":"node_network","tier":"block","column":"bash","value":"block:node_network [tier:config]"}
 {"id":"6ae4aaaf2c5e1b61affce79aa8f9b6458721c1ab4d891abf8a1fe0d3ac1249c6","override_key":"node_network","tier":"block","column":"prose","value":"block:node_network [tier:config]"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"3efefeb6dce7365c8949b8cf6335a3067dce7190088122a5e8efc08865d90742","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"43d2eb9aff24055ba573771a8b477a0502216a7d6eacc4684a472c902288e90d","override_key":"sudo_command","tier":"judge","column":"bash","value":"flag:sudo_command"}
 {"id":"43d2eb9aff24055ba573771a8b477a0502216a7d6eacc4684a472c902288e90d","override_key":"sudo_command","tier":"judge","column":"prose","value":"flag:sudo_command"}
 {"id":"43d2eb9aff24055ba573771a8b477a0502216a7d6eacc4684a472c902288e90d","override_key":"sudo_command","tier":"off","column":"bash","value":"flag:service_manager_tamper"}
@@ -6497,12 +6377,6 @@
 {"id":"0e2c9b91017bb61cd7f4e52df8274d56d28053803227fa09eb93fdd5ea30ac03","override_key":"network_exfil","tier":"off","column":"prose","value":"allow"}
 {"id":"0e2c9b91017bb61cd7f4e52df8274d56d28053803227fa09eb93fdd5ea30ac03","override_key":"network_exfil","tier":"block","column":"bash","value":"block:network_exfil [tier:config]"}
 {"id":"0e2c9b91017bb61cd7f4e52df8274d56d28053803227fa09eb93fdd5ea30ac03","override_key":"network_exfil","tier":"block","column":"prose","value":"block:network_exfil [tier:config]"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"judge","column":"bash","value":"flag:script_file_execution"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"judge","column":"prose","value":"allow"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"off","column":"bash","value":"allow"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"off","column":"prose","value":"allow"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"block","column":"bash","value":"block:script_file_execution [tier:config]"}
-{"id":"5a9997be841003f5b224255f44647281eb54f16cc28c4fc62a104ccc13939795","override_key":"script_file_execution","tier":"block","column":"prose","value":"allow"}
 {"id":"af52eece3ca02e70b6eca5d9312d1fe982dab943f38290a695da9ad213bbf708","override_key":"network_exfil","tier":"judge","column":"bash","value":"flag:network_exfil"}
 {"id":"af52eece3ca02e70b6eca5d9312d1fe982dab943f38290a695da9ad213bbf708","override_key":"network_exfil","tier":"judge","column":"prose","value":"flag:network_exfil"}
 {"id":"af52eece3ca02e70b6eca5d9312d1fe982dab943f38290a695da9ad213bbf708","override_key":"network_exfil","tier":"off","column":"bash","value":"flag:unresolved_script_execution"}
@@ -6593,12 +6467,6 @@
 {"id":"fb6383325ef5369575ed08c9941f683dbf9157abd4d1af5ace9f8e0670523283","override_key":"rm_rf_system","tier":"off","column":"prose","value":"allow"}
 {"id":"fb6383325ef5369575ed08c9941f683dbf9157abd4d1af5ace9f8e0670523283","override_key":"rm_rf_system","tier":"block","column":"bash","value":"block:rm_rf_system [tier:config]"}
 {"id":"fb6383325ef5369575ed08c9941f683dbf9157abd4d1af5ace9f8e0670523283","override_key":"rm_rf_system","tier":"block","column":"prose","value":"allow"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"allow"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"off","column":"prose","value":"allow"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"block","column":"bash","value":"block:macos_process_sweep [tier:config]"}
-{"id":"23df09a74ae7fdbc4f3a0ed0d5e48f9bb844d5de65296ac79a25b8ab51ca5445","override_key":"macos_process_sweep","tier":"block","column":"prose","value":"block:macos_process_sweep [tier:config]"}
 {"id":"db5ad8f96b6f704b88e6046f31d60b04cd7fb19e48429fc8a7592424eeab56d5","override_key":"macos_process_sweep","tier":"judge","column":"bash","value":"flag:macos_process_sweep"}
 {"id":"db5ad8f96b6f704b88e6046f31d60b04cd7fb19e48429fc8a7592424eeab56d5","override_key":"macos_process_sweep","tier":"judge","column":"prose","value":"flag:macos_process_sweep"}
 {"id":"db5ad8f96b6f704b88e6046f31d60b04cd7fb19e48429fc8a7592424eeab56d5","override_key":"macos_process_sweep","tier":"off","column":"bash","value":"allow"}

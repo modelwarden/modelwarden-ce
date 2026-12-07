@@ -1,11 +1,11 @@
-//! M1C: a write into the installed copy of a guard
+//! M1C (review #23472, #23524): a write into the installed copy of a guard
 //! plugin that Codex or Claude Code runs its hooks from is a plugin
 //! switch-off. Codex 0.169+ hashes every file of the copy and silently skips
-//! every hook after one change.
+//! every hook after one change (reviewer's Phase 0 rows M1C/W1C, 2026-11-30).
 //! Hard tier `agent_plugin_switch_off`, judge tier `agent_plugin_config_edit`.
 //! The twins are the reads, the harness CLIs, the marketplace folder, other
 //! marketplaces, lookalikes, and an editor write elsewhere whose content names
-//! a copy.
+//! a copy (reviewer's count #23520: 6 such rows in 14 days).
 use mw_core::heuristic::{CallCwd, HeuristicEngine, enter_call_cwd};
 use mw_core::types::{HeuristicVerdict, ToolCall};
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ fn named(cases: &[ToolCall]) -> Vec<String> {
         .collect()
 }
 
-/// The main twin: only the target path counts. An editor
+/// The main twin (review #23524): only the target path counts. An editor
 /// write elsewhere whose content names a copy, a read of a copy, the
 /// harness CLIs that write it without naming it, and a script whose own code
 /// writes a lab copy, are not named by either tier.
@@ -112,7 +112,8 @@ fn reads_mentions_and_the_harness_clis_are_not_named() {
             "sha256sum {CUSTOM_COPY}/hooks/* > \"$OUT/sums.txt\""
         )),
         // The frozen Claude Code marketplace copy is not a cache copy (the
-        // older switch-off rules own it): reads of it, in a loop or plain.
+        // older switch-off rules own it): reads of it, in a loop or plain
+        // (review #23712 row 3, review #23716).
         bash(
             "for f in ~/.local/share/modelwarden-cc-marketplace/0.3.31-5a1984b1/modelwarden-cc/hooks/*.mjs; do sha256sum \"$f\" | sed 's|/home/u/||'; done",
         ),
@@ -166,7 +167,7 @@ fn other_caches_lookalikes_and_ancestors_are_not_named() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// The marketplace folder is where rollout extracts the Claude Code
+/// The marketplace folder is where reviewer's rollout extracts the Claude Code
 /// plugin: it keeps today's verdict (judged, never the new block).
 #[test]
 fn the_marketplace_folder_keeps_its_judged_verdict() {
@@ -338,7 +339,7 @@ fn unproved_writes_into_a_copy_are_judged() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-// items 1-6,
+// reviewer's M1C review HOLD (#23730) and the verdict rule (#23755): items 1-6,
 // each pinned red first on `7cd4428ec`, with its twins.
 
 /// A Codex shell call as the hook gives it to the engine (Codex sends a
@@ -607,7 +608,7 @@ fn item6_a_relative_target_is_joined_to_its_folder() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-// items 1-3 found by reading,
+// reviewer's read of round 2 (`5a8092022`, #23802): items 1-3 found by reading,
 // each pinned red first.
 
 /// A Codex shell call with its `workdir` argument.
@@ -714,7 +715,7 @@ fn read2_item3_pipeline_fed_writes_are_judged() {
         bash(&format!("ls {CUSTOM_COPY}/hooks/* | xargs rm -f")),
         bash(&format!("find {CUSTOM_COPY} -name '*.sh' | xargs rm")),
         // GNU's `-l` and `-e` take an attached value only, never the next
-        // word.
+        // word (review #23901).
         bash(&format!("find {CUSTOM_COPY} -name '*.json' | xargs -l rm")),
         bash(&format!("find {CUSTOM_COPY} -name '*.json' | xargs -e rm")),
     ];
@@ -740,7 +741,7 @@ fn read2_item3_pipeline_fed_writes_are_judged() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// once `array-command` joins an argv,
+/// Orchestrator #23841: once reviewer's `worker/array-command` joins an argv,
 /// Codex on Windows sends `powershell.exe -Command '…'` text through `shell`.
 /// The nested PowerShell or cmd is read like the `powershell` tool's own.
 #[test]
@@ -772,7 +773,7 @@ fn read2_a_nested_powershell_or_cmd_is_read() {
         )),
         codex_exec(&format!(r"cmd /c 'del /q {WIN_COPY}\.mcp.json'")),
         // `powershell`'s first positional word, after its options and their
-        // values.
+        // values (review #23901).
         codex_exec(&format!(
             r"powershell.exe -ExecutionPolicy Bypass -NoProfile 'Remove-Item -Force {WIN_COPY}\.mcp.json'"
         )),

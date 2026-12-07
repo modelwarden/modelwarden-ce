@@ -1,6 +1,6 @@
 //! The per-request record of an output cap ModelWarden lowered so that the
 //! prompt estimate plus the cap still fits the binding's context window
-//! (`protocol_bridge::fit_output_to_context`).
+//! (`protocol_bridge::fit_output_to_context`, Worker/Routing #6081).
 //!
 //! It rides the request's trace, beside `reasoning_effort`: both are
 //! non-failure facts about how ModelWarden shaped one request, shown on the

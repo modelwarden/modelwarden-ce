@@ -2,8 +2,11 @@ use serde::{Deserialize, Serialize};
 
 /// Per-category request-side DLP action.
 ///
-/// Free defaults to blocking credential-shaped secrets and flagging
-/// prompt-injection matches. The action table below configures both.
+/// Defaults (plan R3 "defused defaults"): `secrets` = Block (the high-signal
+/// token shapes are not plausibly benign chat content), `prompt_injection` =
+/// Flag (obfuscation FP family taught us injection-shaped prose is noisy),
+/// `pii` = Off (regex-only PII detection generates unacceptable false
+/// positives; enable per deployment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DlpAction {
@@ -12,6 +15,9 @@ pub enum DlpAction {
     /// Record the match in the audit trail and forward unchanged; a visible
     /// notice is appended to the response.
     Flag,
+    /// Rewrite matched spans with `redaction_placeholder` (requires the
+    /// `dlp_egress` entitlement when applied to outbound bodies).
+    Redact,
     /// Category disabled.
     Off,
 }
@@ -21,6 +27,7 @@ impl DlpAction {
         match self {
             Self::Block => "block",
             Self::Flag => "flag",
+            Self::Redact => "redact",
             Self::Off => "off",
         }
     }
@@ -28,12 +35,14 @@ impl DlpAction {
 
 /// Per-category action table for the DLP engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct DlpActionsConfig {
     /// Credential-shaped token matches (secrets corpus).
     pub secrets: DlpAction,
     /// Prompt-injection seed patterns.
     pub prompt_injection: DlpAction,
+    /// PII patterns (empty built-in corpus; extras only).
+    pub pii: DlpAction,
 }
 
 impl Default for DlpActionsConfig {
@@ -41,6 +50,7 @@ impl Default for DlpActionsConfig {
         Self {
             secrets: DlpAction::Block,
             prompt_injection: DlpAction::Flag,
+            pii: DlpAction::Off,
         }
     }
 }
@@ -50,7 +60,7 @@ impl Default for DlpActionsConfig {
 /// `enabled: false` (the default) makes the scanner fully inert: the walker is
 /// never invoked and no DLP audit fields are written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct DlpConfig {
     /// Master switch. When false, zero scanning happens.
     pub enabled: bool,
@@ -61,11 +71,30 @@ pub struct DlpConfig {
     /// Operator-provided extra secret signatures (validated regexes).
     pub secret_patterns_extras: Vec<String>,
 
+    /// Operator-provided extra PII signatures (validated regexes).
+    pub pii_patterns_extras: Vec<String>,
+
+    /// Replacement text for `Redact` action span rewrites.
+    pub redaction_placeholder: String,
+
+    /// When true, tool result payloads (function_call_output / tool_result
+    /// bodies) are also scanned. Requires the `dlp_egress` entitlement.
+    pub scan_tool_results: bool,
+
     /// Per-body scan budget in bytes. Content beyond the cap is not scanned;
-    /// the partial verdict is downgraded to `Flag` (flag-truncated-allow) and
-    /// the audit event records the truncation.
+    /// any matches already found within the scanned prefix still enforce their
+    /// configured action (`Block`/`Redact`/`Flag`), and the audit event records
+    /// that an unscanned tail remained.
     pub max_scan_bytes: usize,
 }
+
+/// Hard upper bound on operator-supplied regex rules per DLP extra list
+/// (BUG-014-14: prevents unbounded compile/scan amplification).
+pub const MAX_EXTRA_PATTERNS: usize = 64;
+/// Compiled regex size ceiling for operator-supplied DLP extra patterns.
+pub const MAX_EXTRA_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// Compiled DFA size ceiling for operator-supplied DLP extra patterns.
+pub const MAX_EXTRA_REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
 
 impl Default for DlpConfig {
     fn default() -> Self {
@@ -73,6 +102,9 @@ impl Default for DlpConfig {
             enabled: false,
             actions: DlpActionsConfig::default(),
             secret_patterns_extras: Vec::new(),
+            pii_patterns_extras: Vec::new(),
+            redaction_placeholder: "[redacted]".to_string(),
+            scan_tool_results: false,
             max_scan_bytes: 262_144,
         }
     }
@@ -81,15 +113,40 @@ impl Default for DlpConfig {
 impl DlpConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.redaction_placeholder.trim().is_empty() {
+            errors.push("dlp.redaction_placeholder must not be empty".to_string());
+        }
         if self.max_scan_bytes == 0 {
             errors.push("dlp.max_scan_bytes must be greater than 0".to_string());
         }
-        for (field, patterns) in [("secret_patterns_extras", &self.secret_patterns_extras)] {
-            for pattern in patterns {
-                if let Err(error) = regex::Regex::new(pattern) {
-                    errors.push(format!(
-                        "dlp.{field} entry {pattern:?} failed to compile: {error}"
-                    ));
+        for (field, patterns) in [
+            ("secret_patterns_extras", &self.secret_patterns_extras),
+            ("pii_patterns_extras", &self.pii_patterns_extras),
+        ] {
+            if patterns.len() > MAX_EXTRA_PATTERNS {
+                errors.push(format!(
+                    "dlp.{field} has {} entries, exceeding the maximum of {MAX_EXTRA_PATTERNS}",
+                    patterns.len()
+                ));
+            }
+            for pattern in patterns.iter().take(MAX_EXTRA_PATTERNS) {
+                match regex::RegexBuilder::new(pattern)
+                    .size_limit(MAX_EXTRA_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(MAX_EXTRA_REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                {
+                    Err(error) => {
+                        errors.push(format!(
+                            "dlp.{field} entry {pattern:?} failed to compile: {error}"
+                        ));
+                    }
+                    Ok(compiled) => {
+                        if compiled.is_match("") {
+                            errors.push(format!(
+                                "dlp.{field} entry {pattern:?} must not match the empty string"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -100,13 +157,82 @@ impl DlpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn free_request_dlp_defaults_and_unknown_options_are_explicit() {
-        let config: DlpConfig = serde_json::from_str("{}").unwrap();
-        assert!(!config.enabled);
+    fn default_is_disabled_with_r3_action_table() {
+        let config = DlpConfig::default();
+        assert!(!config.enabled, "DLP must be opt-in by default");
         assert_eq!(config.actions.secrets, DlpAction::Block);
         assert_eq!(config.actions.prompt_injection, DlpAction::Flag);
-        assert!(serde_json::from_str::<DlpConfig>(r#"{"scan_tool_results":true}"#).is_err());
-        assert!(serde_json::from_str::<DlpConfig>(r#"{"actions":{"secrets":"redact"}}"#).is_err());
+        assert_eq!(config.actions.pii, DlpAction::Off);
+        assert_eq!(config.max_scan_bytes, 262_144);
+        assert_eq!(config.redaction_placeholder, "[redacted]");
+        assert!(!config.scan_tool_results);
+    }
+
+    #[test]
+    fn missing_fields_use_defaults() {
+        let config: DlpConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.actions.secrets, DlpAction::Block);
+        assert_eq!(config.max_scan_bytes, 262_144);
+    }
+
+    #[test]
+    fn empty_json_uses_all_defaults() {
+        let config: DlpConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config, DlpConfig::default());
+    }
+
+    #[test]
+    fn deserializes_snake_case_actions() {
+        let config: DlpConfig = serde_json::from_str(
+            r#"{"enabled": true, "actions": {"secrets": "redact", "pii": "block"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.actions.secrets, DlpAction::Redact);
+        assert_eq!(config.actions.pii, DlpAction::Block);
+        assert_eq!(config.actions.prompt_injection, DlpAction::Flag);
+    }
+
+    #[test]
+    fn roundtrip_preserves_values() {
+        let original = DlpConfig {
+            enabled: true,
+            actions: DlpActionsConfig {
+                secrets: DlpAction::Redact,
+                prompt_injection: DlpAction::Off,
+                pii: DlpAction::Flag,
+            },
+            secret_patterns_extras: vec![r"mycorp-[A-Z0-9]{16}".into()],
+            pii_patterns_extras: vec![],
+            redaction_placeholder: "[REDACTED-MW]".into(),
+            scan_tool_results: true,
+            max_scan_bytes: 4096,
+        };
+        let serialized = serde_json::to_string(&original).unwrap();
+        let deserialized: DlpConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, original);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_regex() {
+        let config = DlpConfig {
+            secret_patterns_extras: vec!["(unclosed".into()],
+            ..DlpConfig::default()
+        };
+        let errors = config.validate();
+        assert!(errors.iter().any(|e| e.contains("secret_patterns_extras")));
+    }
+
+    #[test]
+    fn validate_rejects_empty_placeholder_and_zero_budget() {
+        let config = DlpConfig {
+            redaction_placeholder: "  ".into(),
+            max_scan_bytes: 0,
+            ..DlpConfig::default()
+        };
+        let errors = config.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
     }
 }

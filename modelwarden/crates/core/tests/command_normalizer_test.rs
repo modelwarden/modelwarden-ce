@@ -191,10 +191,10 @@ fn non_utf8_base64_payload_is_flagged_without_variant() {
 }
 
 // ---------------------------------------------------------------------------
-// U8: the normalizer can't hang or kill the proxy. Each case runs on its own 2
-// MB-stack thread behind a hang guard, so an exponential or unbounded recursion
-// fails the test instead of wedging it (a stack overflow aborts the test
-// binary, which also fails).
+// U8 (PLAN judge-e2e; S-16 = W-15 = N-1, N-12): the normalizer can't hang or
+// kill the proxy. Each case runs on its own 2 MB-stack thread behind a hang
+// guard, so an exponential or unbounded recursion fails the test instead of
+// wedging it (a stack overflow aborts the test binary, which also fails).
 // ---------------------------------------------------------------------------
 
 /// `normalize` on a 2 MB-stack thread: its result and the time it took, or a
@@ -348,6 +348,6 @@ fn u8_many_evals_before_a_payload_are_bounded() {
 
 /// The plan's 100 ms for 64 `eval`s; the large inputs get 2 s. Both hold in a
 /// debug build with a wide margin (measured: 0.3 ms and at most about 0.12 s,
-/// recorded in the) and sit far below the hang guard.
+/// recorded in the U8 evidence) and sit far below the hang guard.
 const U8_EVAL_64_MS: u64 = 100;
 const U8_LARGE_MS: u64 = 2_000;

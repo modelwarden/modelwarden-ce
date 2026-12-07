@@ -7,10 +7,28 @@
 // OpenCode 1 would load both.
 import { spawn } from "node:child_process";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import { homedir, hostname } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
+
+const NATIVE_FETCH = globalThis.fetch;
+const MAX_HOOK_RESPONSE_BYTES = 64 * 1024;
+const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
+const HEADER_ROOT_LOOKUP_MS = 100;
+const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
+
+// Deterministically normalize a tool_use_id (max 256) or agent_id (max 128) to
+// satisfy hook_gateway::is_label ([A-Za-z0-9._-]), matching dedupe::normalize_call_id.
+function sanitizeLabel(value, maxBytes = 256) {
+    if (typeof value !== "string" || value === "") return undefined;
+    if (Buffer.byteLength(value, "utf8") <= maxBytes && GATEWAY_LABEL.test(value)) {
+        return value;
+    }
+    return `mw_${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
 
 const PROVIDER_ID = "modelwarden";
 // The installed copy's version, shown in the served bytes and sent with the
@@ -28,7 +46,7 @@ const CACHE_TTL_MS = 3600000;
 const UNKNOWN_CACHE_TTL_MS = 10000;
 const FETCH_TIMEOUT_MS = 10000;
 const LOG_PREFIX = "[mw-plugin]";
-// Terminal identity for ModelWarden's Audit and Logs pages: the conversation,
+// Terminal identity for ModelWarden's audit log: the conversation,
 // this client, its project directory, this machine's host name and the
 // conversation's title. The proxy only displays all but the first; they never
 // change a decision or the judge.
@@ -54,9 +72,18 @@ function displayHeaderValue(value) {
         && /^[\x20-\x7e]+$/.test(trimmed) ? trimmed : null;
 }
 
+// UTF-8 path value for JSON hook payloads (cwd, project_dir): preserves
+// non-ASCII paths while rejecting control characters and oversized strings.
+function displayPathValue(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 && trimmed.length <= DISPLAY_VALUE_MAX
+        && !/[\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : null;
+}
+
 // A directory outside a git repository belongs to OpenCode's global project,
-// whose worktree is the root; the audit project label should name the
-// directory OpenCode runs in instead. Display only: never a verdict input.
+// whose worktree is the root; audit logs should show the directory OpenCode
+// runs in instead. Display only: never a verdict input.
 function displayProjectDir(worktree, directory) {
     if (worktree !== "/") return worktree;
     return directory && directory !== "/" ? directory : null;
@@ -111,21 +138,27 @@ function lookUpTitle(client, sessionID) {
 // provider, in either OpenCode version. One OpenCode conversation is one
 // learning session. Case variants are replaced so HTTP normalization cannot
 // merge two IDs (or two identities).
-function setIdentityHeaders(headers, sessionID, identity) {
+async function setIdentityHeaders(headers, sessionID, identity) {
     for (const name of Object.keys(headers)) {
         if (IDENTITY_HEADERS.includes(name.toLowerCase())) {
             delete headers[name];
         }
     }
     // A subagent's model requests name the root conversation, as its tool-call
-    // hook does, so the proxy-path dedupe sees one session (GW-10). Cache-only:
-    // a miss keeps the child for this request and fills the cache for the next.
-    const root = cachedRootSession(sessionID);
+    // hook does, so the proxy-path dedupe sees one session (GW-10). Resolve on
+    // cold cache within a short bounded budget so first-turn subagent calls
+    // correlate cleanly while a slow/hanging lookup still falls back quickly.
+    let root = cachedRootSession(sessionID);
+    if (typeof root !== "string") {
+        const resolved = await byDeadline(rootSessionOf(identity.client, sessionID), Date.now() + HEADER_ROOT_LOOKUP_MS);
+        if (typeof resolved === "string") root = resolved;
+        else fillRootSession(identity.client, sessionID);
+    }
     headers["x-modelwarden-session"] = typeof root === "string" ? root : sessionID;
-    if (typeof root !== "string") fillRootSession(identity.client, sessionID);
     headers["x-modelwarden-client"] = "opencode";
     headers["x-modelwarden-client-version"] = PLUGIN_VERSION;
-    if (identity.directory) headers["x-modelwarden-client-cwd"] = identity.directory;
+    const dirHeader = identity.directoryHeader ?? displayHeaderValue(identity.directory);
+    if (dirHeader) headers["x-modelwarden-client-cwd"] = dirHeader;
     if (identity.host) headers["x-modelwarden-host"] = identity.host;
     if (identity.sendNames) {
         const name = sessionTitles.get(sessionID);
@@ -181,9 +214,6 @@ async function writeCache(models) {
     } catch (e) { console.warn(LOG_PREFIX, "cache write:", e.message); }
 }
 
-// standalone copy at modelwarden/plugins/opencode_plugin/modelwarden-opencode.js is a
-// byte-synced mirror enforced by the golden tests in routing.rs. Edit the
-// template first, then re-sync the mirror.
 function mapModel(api) {
     const isReasoning = !!(api.reasoning_effort || api.custom_reasoning || api.reasoning);
     const discovered = api.capabilities || {};
@@ -235,13 +265,6 @@ function mapModel(api) {
     return model;
 }
 
-// Licence warnings (ModelWarden §10.7.1): an OpenCode toast, at once for a
-// new condition and then at most hourly per session. Never part of a prompt.
-const WARNING_CHECK_MS = 60000;
-const WARNING_REPEAT_MS = 3600000;
-const warningChecks = new Map();
-const shownWarnings = new Map();
-
 // Where ModelWarden is and which key the plugin sends, as in the Claude Code
 // plugin (hooks/common.mjs: readDiscovery, resolveSettings, runKeyHelper).
 // Resolved before every request, so a proxy restarted on another address is
@@ -264,6 +287,7 @@ const KEY_HELPER_TTL_MAX_SECS = 86400;
 const KEY_SETTINGS = "MODELWARDEN_API_KEY, MODELWARDEN_CLIENT_KEY_HELPER or the apiKey of the modelwarden "
     + "provider in opencode.json";
 let providerEntryKey = null;
+let providerEntryOrigin = null;
 let helperCache = null;
 const discoveryNotes = new Set();
 
@@ -291,11 +315,125 @@ function proxyOrigin(raw) {
     return base;
 }
 
+function authorityParts(value) {
+    const match = /^(https?):\/\/([^/?#\\]*)/i.exec(value);
+    if (!match) return null;
+    const authority = match[2];
+    const hostPortPart = authority.slice(authority.lastIndexOf("@") + 1);
+    let host = hostPortPart;
+    let port = null;
+    if (hostPortPart.startsWith("[")) {
+        const end = hostPortPart.indexOf("]");
+        if (end < 0) return null;
+        host = hostPortPart.slice(0, end + 1);
+        const tail = hostPortPart.slice(end + 1);
+        if (tail !== "") {
+            if (!tail.startsWith(":")) return null;
+            port = tail.slice(1);
+        }
+    } else {
+        const colon = hostPortPart.lastIndexOf(":");
+        if (colon >= 0) {
+            host = hostPortPart.slice(0, colon);
+            port = hostPortPart.slice(colon + 1);
+        }
+    }
+    const urlPath = value.slice(match[0].length).split(/[?#]/, 1)[0];
+    return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
+}
+
+function localHostname(hostname) {
+    const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+    const dnsHost = host.replace(/\.+$/, "");
+    return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+        || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
+            "ip6-localhost", "ip6-loopback"].includes(dnsHost)
+        || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+        || host === "::1" || host === "::" || host === "::ffff:0:0"
+        || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+// K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
+// dot/encoded path traversals, control characters, and userinfo on inferred URLs.
+function inspectDestination(raw) {
+    const invalid = Object.freeze({
+        url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
+    });
+    if (typeof raw !== "string" || raw.trim() === "") return invalid;
+    const value = raw.trim();
+    let url;
+    try { url = new URL(value); } catch { return invalid; }
+    if (!["http:", "https:"].includes(url.protocol) || url.hostname === "") return invalid;
+    const parts = authorityParts(value);
+    const host = url.hostname.toLowerCase();
+    const local = localHostname(host);
+    const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+    const origin = `${url.protocol}//${host}:${port}`;
+    const rawHost = parts?.host.toLowerCase() ?? "";
+    const asciiHost = rawHost.startsWith("[")
+        ? /^\[[0-9a-f:.]+\]$/.test(rawHost)
+        : /^[a-z0-9.-]+$/.test(rawHost);
+    const numericAlias = /^\d+\.\d+\.\d+\.\d+$/.test(host) && rawHost !== host;
+    const validPort = parts?.port === null
+        || (typeof parts?.port === "string" && /^[0-9]+$/.test(parts.port)
+            && Number(parts.port) >= 1 && Number(parts.port) <= 65535);
+    const rawPath = parts?.path ?? "";
+    const safePath = !rawPath.split("/").some((part) => part === "." || part === "..")
+        && !/%(?:2e|2f|5c)/i.test(rawPath) && !/%(?![0-9a-f]{2})/i.test(rawPath);
+    const comparable = parts !== null && `${parts.scheme}:` === url.protocol
+        && asciiHost && !numericAlias && validPort && safePath
+        && !/[\u0000-\u001f\u007f]/.test(raw) && !/\s|\\/.test(value)
+        && !parts.authority.includes("@") && !value.includes("?") && !value.includes("#");
+    const remoteExempt = !local && parts !== null && asciiHost && !numericAlias
+        && `${parts.scheme}:` === url.protocol;
+    return Object.freeze({ url, parsed: true, local, comparable, origin, remoteExempt });
+}
+
+// Sanitized base URL for user-facing audit links and diagnostics: strips userinfo, query, fragment.
+function displayOrigin(raw) {
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== "http:" && url.protocol !== "https:") return "the configured proxy";
+        const pathname = url.pathname.replace(/\/+$/, "");
+        return `${url.origin}${pathname === "/" ? "" : pathname}`;
+    } catch {
+        return "the configured proxy";
+    }
+}
+
+function destinationFailure(message) {
+    const error = new Error(message);
+    error.destination = true;
+    return error;
+}
+
+function validateDestination(proxy, { credential = false } = {}) {
+    const raw = proxy?.rawOrigin ?? proxy?.origin ?? "";
+    const dest = inspectDestination(raw);
+    if (!dest.parsed) throw destinationFailure("invalid proxy destination");
+    const urlCredential = dest.url.username !== "" || dest.url.password !== "";
+    const hasCred = Boolean(credential || urlCredential);
+    const source = proxy?.source ?? "built-in";
+    if (source === "MODELWARDEN_BASE_URL") return dest;
+    if (source === "discovery" || source === "download") {
+        if (!dest.comparable) throw destinationFailure("proxy destination is not comparable");
+        return dest;
+    }
+    if (!dest.comparable) throw destinationFailure("proxy destination refused");
+    if (dest.remoteExempt) return dest;
+    if (!hasCred) return dest;
+    throw destinationFailure("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
+}
+
 // A small file that must belong to the current user. On POSIX a file another
 // user owns or can write is refused, because it could send this plugin (and
 // its key) to a different server; privateOnly also refuses one others can read.
 function readOwnedFile(file, privateOnly = false) {
-    const fd = openSync(file, "r");
+    // O_NOFOLLOW | O_NONBLOCK on POSIX: symlinks fail immediately and a FIFO
+    // opens without blocking and fails the regular-file check below.
+    const openFlags = fsConstants.O_RDONLY
+        | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    const fd = openSync(file, openFlags);
     try {
         const info = fstatSync(fd);
         if (!info.isFile()) throw new Error("not a regular file");
@@ -333,7 +471,7 @@ function discoveryFilePath(env) {
 }
 
 // The folder of client.json, where the proxy also keeps its session-mode
-// ledger (Offline).
+// ledger (Offline, plan session-modes.md).
 function sessionModeDir(env) {
     const file = discoveryFilePath(env);
     if (!file) return "";
@@ -435,7 +573,7 @@ function readDiscovery(env) {
     if (!document || typeof document !== "object" || document.version !== 1) {
         return { note: `discovery file ${file} ignored: unsupported version` };
     }
-    if (typeof document.base_url !== "string" || !isHttpUrl(document.base_url)) {
+    if (typeof document.base_url !== "string" || !inspectDestination(document.base_url).comparable) {
         return { note: `discovery file ${file} ignored: no usable base_url` };
     }
     if (!Number.isSafeInteger(document.pid) || document.pid <= 0) {
@@ -446,10 +584,10 @@ function readDiscovery(env) {
     }
     const clientKey = document.client_key && typeof document.client_key === "object"
         ? document.client_key : { kind: "none" };
-    return { origin: proxyOrigin(document.base_url), clientKey };
+    return { origin: proxyOrigin(document.base_url), rawOrigin: document.base_url, clientKey };
 }
 
-// The proxy for one request: { origin, apiBase, source, discovery }.
+// The proxy for one request: { origin, rawOrigin, apiBase, source, discovery }.
 function resolveProxy(env = process.env) {
     const explicit = firstNonEmpty(env.MODELWARDEN_BASE_URL);
     const discovery = explicit ? {} : readDiscovery(env);
@@ -458,12 +596,13 @@ function resolveProxy(env = process.env) {
         console.warn(LOG_PREFIX, discovery.note);
     }
     let origin;
+    let rawOrigin;
     let source;
-    if (explicit) [origin, source] = [proxyOrigin(explicit), "MODELWARDEN_BASE_URL"];
-    else if (discovery.origin) [origin, source] = [discovery.origin, "discovery"];
-    else if (isHttpUrl(API_BASE)) [origin, source] = [proxyOrigin(API_BASE), "download"];
-    else [origin, source] = [BUILT_IN_ORIGIN, "built-in"];
-    return { origin, apiBase: origin + "/v1", source, discovery };
+    if (explicit) [origin, rawOrigin, source] = [proxyOrigin(explicit), explicit, "MODELWARDEN_BASE_URL"];
+    else if (discovery.origin) [origin, rawOrigin, source] = [discovery.origin, discovery.rawOrigin ?? discovery.origin, "discovery"];
+    else if (isHttpUrl(API_BASE)) [origin, rawOrigin, source] = [proxyOrigin(API_BASE), API_BASE, "download"];
+    else [origin, rawOrigin, source] = [BUILT_IN_ORIGIN, BUILT_IN_ORIGIN, "built-in"];
+    return { origin, rawOrigin, apiBase: origin + "/v1", source, discovery };
 }
 
 // A failure to obtain the key: the call is treated like an unreachable proxy.
@@ -580,8 +719,12 @@ async function helperKey(command, refresh) {
 }
 
 // The key for one request to `proxy`: { value, source }; value "" sends none.
+// A providerEntryKey from opencode.json is strictly bound to its configured
+// origin so it never leaks to a different MODELWARDEN_BASE_URL or client.json.
 async function keyFor(proxy, refresh = false) {
-    if (providerEntryKey) return { value: providerEntryKey, source: "provider" };
+    if (providerEntryKey && providerEntryOrigin !== null && providerEntryOrigin === proxy.origin) {
+        return { value: providerEntryKey, source: "provider" };
+    }
     const envKey = firstNonEmpty(process.env.MODELWARDEN_API_KEY);
     if (envKey) return { value: envKey, source: "env" };
     const helper = firstNonEmpty(process.env.MODELWARDEN_CLIENT_KEY_HELPER);
@@ -590,44 +733,356 @@ async function keyFor(proxy, refresh = false) {
     return { value: "", source: "none" };
 }
 
+const CORRELATION_HEADER_MAX_CHARS = 128;
+const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CORRELATION_SECRET_ENV_NAME =
+    /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
+const CORRELATION_SPECS = Object.freeze([
+    { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
+    { field: "terminal_generation", env: "MODELWARDEN_TERMINAL_GENERATION", header: "X-ModelWarden-Terminal-Generation" },
+    { field: "run_id", env: "MODELWARDEN_RUN_ID", header: "X-ModelWarden-Run-Id" },
+    { field: "agent_label", env: "MODELWARDEN_AGENT_LABEL", header: "X-ModelWarden-Agent-Label" },
+    { field: "client_pid", env: "MODELWARDEN_CLIENT_PID", header: "X-ModelWarden-Client-Pid", numericPid: true },
+    { field: "tty_dev", env: "MODELWARDEN_TTY_DEV", header: "X-ModelWarden-Tty-Dev" },
+]);
+
+function isPlainRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeCorrelationValue(raw, maxLen = CORRELATION_HEADER_MAX_CHARS) {
+    if (typeof raw !== "string") return "";
+    const cleaned = raw
+        .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+        .replace(/[^\x20-\x7e]+/g, "")
+        .trim();
+    return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+function sanitizeEnvContextMap(raw) {
+    if (!isPlainRecord(raw)) return {};
+    const map = {};
+    for (const spec of CORRELATION_SPECS) {
+        const envName = raw[spec.field];
+        if (
+            typeof envName === "string"
+            && CORRELATION_ENV_NAME.test(envName)
+            && !CORRELATION_SECRET_ENV_NAME.test(envName)
+        ) {
+            map[spec.field] = envName;
+        }
+    }
+    return map;
+}
+
+function readEnvContextMap(env = process.env) {
+    const file = discoveryFilePath(env);
+    if (!file) return {};
+    try {
+        const document = JSON.parse(readOwnedFile(file));
+        if (!isPlainRecord(document)) return {};
+        if (document.version !== undefined && document.version !== 1) return {};
+        return sanitizeEnvContextMap(document.env_context_map);
+    } catch {
+        return {};
+    }
+}
+
+function correlationHeaders(env = process.env) {
+    const map = readEnvContextMap(env);
+    const defaultPid = Number.isSafeInteger(process.pid) && process.pid > 0
+        ? process.pid
+        : (Number.isSafeInteger(process.ppid) && process.ppid > 0 ? process.ppid : undefined);
+    const headers = {};
+    for (const spec of CORRELATION_SPECS) {
+        const direct = sanitizeCorrelationValue(env?.[spec.env]);
+        const mappedName = map[spec.field];
+        const mapped = mappedName ? sanitizeCorrelationValue(env?.[mappedName]) : "";
+        if (spec.numericPid) {
+            let value = "";
+            if (CORRELATION_NUMERIC_PID.test(direct)) value = direct;
+            else if (CORRELATION_NUMERIC_PID.test(mapped)) value = mapped;
+            else if (defaultPid !== undefined) value = String(defaultPid);
+            if (value !== "") headers[spec.header] = value;
+        } else {
+            const value = direct || mapped;
+            if (value !== "") headers[spec.header] = value;
+        }
+    }
+    return headers;
+}
+
+const SOFT_RESTART_MAX_ELAPSED_MS = 2500;
+const SOFT_RESTART_DEFAULT_DELAYS_MS = Object.freeze([150, 300, 600, 900]);
+
+function resolveSoftRestartRetryConfig(retryMs, env = process.env) {
+    const raw = retryMs !== undefined ? retryMs : firstNonEmpty(env?.MODELWARDEN_SOFT_RESTART_RETRY_MS);
+    if (raw === undefined || raw === null || raw === "") {
+        return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+    }
+    if (Array.isArray(raw)) {
+        const parsed = raw
+            .map((item) => Math.floor(Number(item)))
+            .filter((item) => Number.isFinite(item) && item >= 0)
+            .map((item) => Math.min(item, SOFT_RESTART_MAX_ELAPSED_MS));
+        return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: parsed };
+    }
+    if (typeof raw === "string" && raw.includes(",")) {
+        const parts = raw.split(",").map((item) => item.trim()).filter((item) => item !== "");
+        if (parts.length > 0 && parts.every((item) => /^\d+$/.test(item))) {
+            return {
+                maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS,
+                delaysMs: parts.map((item) => Math.min(Number(item), SOFT_RESTART_MAX_ELAPSED_MS)),
+            };
+        }
+        return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric) || numeric < 0) {
+        return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+    }
+    const budget = Math.min(SOFT_RESTART_MAX_ELAPSED_MS, Math.floor(numeric));
+    if (budget === 0) return { maxElapsedMs: 0, delaysMs: [] };
+    if (budget === SOFT_RESTART_MAX_ELAPSED_MS) {
+        return { maxElapsedMs: SOFT_RESTART_MAX_ELAPSED_MS, delaysMs: [...SOFT_RESTART_DEFAULT_DELAYS_MS] };
+    }
+    const delaysMs = SOFT_RESTART_DEFAULT_DELAYS_MS.map((delay) =>
+        Math.max(1, Math.floor((delay * budget) / SOFT_RESTART_MAX_ELAPSED_MS)));
+    return { maxElapsedMs: budget, delaysMs };
+}
+
+function isSoftRestartRetryableError(error) {
+    if (!error || typeof error !== "object") return false;
+    if (error.clientKey) return false;
+    if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+    const retryableCode = (code) =>
+        code === "ECONNREFUSED" || code === "ECONNRESET" || code === "UND_ERR_SOCKET";
+    if (retryableCode(error.code) || retryableCode(error.cause?.code) || retryableCode(error.cause?.cause?.code)) {
+        return true;
+    }
+    const list = Array.isArray(error.errors) ? error.errors
+        : Array.isArray(error.cause?.errors) ? error.cause.errors : null;
+    if (list && list.length > 0 && list.every((entry) => entry && retryableCode(entry.code))) {
+        return true;
+    }
+    return false;
+}
+
+function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withSoftRestartRetry(attemptFn, { deadline, retryMs, env = process.env, shouldContinue = () => true } = {}) {
+    const { maxElapsedMs, delaysMs } = resolveSoftRestartRetryConfig(retryMs, env);
+    const retryDeadline = Date.now() + maxElapsedMs;
+    for (let attempt = 0; ; attempt += 1) {
+        try {
+            return await attemptFn(attempt);
+        } catch (error) {
+            if (!isSoftRestartRetryableError(error) || attempt >= delaysMs.length || !shouldContinue()) {
+                throw error;
+            }
+            const hardStop = Number.isFinite(deadline) ? Math.min(retryDeadline, deadline) : retryDeadline;
+            const remaining = hardStop - Date.now();
+            if (remaining <= 0) throw error;
+            const delay = Math.min(delaysMs[attempt], remaining);
+            if (delay > 0) await sleepMs(delay);
+            if (!shouldContinue()) throw error;
+            if (Number.isFinite(deadline) && Date.now() >= deadline) throw error;
+        }
+    }
+}
+
+const STRUCTURED_LABEL = /^[A-Za-z0-9_.:\/-]{1,120}$/;
+
+function formatStructuredReason(verdict, baseReason) {
+    const label = (value) => (typeof value === "string" && STRUCTURED_LABEL.test(value) ? value : undefined);
+    const details = isPlainRecord(verdict?.details) ? verdict.details : undefined;
+    const ruleId = label(verdict?.rule_id) ?? label(details?.rule_id);
+    const rawCode = label(verdict?.code) ?? label(details?.code);
+    const code = !ruleId && rawCode && LICENSE_REFUSAL_CODES.includes(rawCode) ? undefined : rawCode;
+    const primary = ruleId ?? code;
+    const secondary = ruleId && code && code !== ruleId ? code : undefined;
+    if (!primary) return baseReason;
+    let text = baseReason;
+    if (!text.includes(`[${primary}]`)) {
+        text = `[${primary}] ${text}`;
+    }
+    if (secondary && !text.includes(secondary)) {
+        text = `${text} (code: ${secondary})`;
+    }
+    return text;
+}
+
 // One request to ModelWarden at `proxy` (default: resolved now) with its key.
 // When the proxy rejects a helper's key, the helper runs once more and the
 // request is sent again once. Resolves { response, proxy }.
-async function modelWardenFetch(path, init = {}, proxy = resolveProxy()) {
+async function readBoundedText(res, maxBytes = MAX_HOOK_RESPONSE_BYTES) {
+    if (res?.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let size = 0;
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const buf = Buffer.from(value);
+                size += buf.length;
+                if (size > maxBytes) {
+                    try { await reader.cancel(); } catch {}
+                    throw new Error("response too large");
+                }
+                chunks.push(buf);
+            }
+        } finally {
+            try { reader.releaseLock(); } catch {}
+        }
+        return Buffer.concat(chunks).toString("utf8");
+    }
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("response too large");
+    return text;
+}
+
+// Isolated HTTP(S) transport with empty proxyEnv (never routed through ambient
+// HTTP_PROXY/HTTPS_PROXY) and a hard response-size cap. Falls back to
+// globalThis.fetch only when a test harness has replaced it.
+async function isolatedFetch(urlStr, options = {}, { maxBytes = MAX_HOOK_RESPONSE_BYTES } = {}) {
+    if (globalThis.fetch !== NATIVE_FETCH) {
+        const res = await globalThis.fetch(urlStr, options);
+        return {
+            ok: res.ok,
+            status: res.status,
+            text: () => readBoundedText(res, maxBytes),
+            json: async () => {
+                if (typeof Response !== "undefined" && res.json === Response.prototype.json) {
+                    return JSON.parse(await readBoundedText(res, maxBytes));
+                }
+                const cl = Number(res.headers?.get?.("content-length"));
+                if (Number.isFinite(cl) && cl > maxBytes) throw new Error("response too large");
+                return res.json();
+            },
+        };
+    }
+    return new Promise((resolve, reject) => {
+        let target;
+        try {
+            target = new URL(urlStr);
+        } catch {
+            reject(new Error("invalid proxy URL"));
+            return;
+        }
+        const transport = target.protocol === "https:" ? https : target.protocol === "http:" ? http : null;
+        if (!transport) {
+            reject(new Error("proxy URL must use http or https"));
+            return;
+        }
+        const signal = options.signal;
+        if (signal?.aborted) {
+            reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+            return;
+        }
+        const headers = { ...(options.headers || {}) };
+        let payload;
+        if (options.body !== undefined && options.body !== null) {
+            payload = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body), "utf8");
+            if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+                headers["Content-Length"] = String(payload.length);
+            }
+        }
+        let responseReceived = false;
+        let settled = false;
+        let onAbort;
+        const cleanup = () => {
+            if (signal && onAbort) {
+                try { signal.removeEventListener("abort", onAbort); } catch {}
+            }
+        };
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (error && typeof error === "object") {
+                try { error.mwResponseReceived = responseReceived; } catch {}
+            }
+            reject(error);
+        };
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
+        const agent = new transport.Agent({ keepAlive: false, proxyEnv: {} });
+        const req = transport.request(target, { method: options.method || "GET", headers, agent }, (res) => {
+            responseReceived = true;
+            const chunks = [];
+            let size = 0;
+            res.on("data", (chunk) => {
+                size += chunk.length;
+                if (size > maxBytes) {
+                    const err = new Error("response too large");
+                    req.destroy(err);
+                    fail(err);
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            res.on("end", () => {
+                const status = res.statusCode ?? 0;
+                const bodyText = Buffer.concat(chunks).toString("utf8");
+                finish({
+                    ok: status >= 200 && status < 300,
+                    status,
+                    text: async () => bodyText,
+                    json: async () => JSON.parse(bodyText),
+                });
+            });
+            res.on("error", fail);
+        });
+        if (signal) {
+            onAbort = () => {
+                const reason = signal.reason instanceof Error
+                    ? signal.reason
+                    : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+                req.destroy(reason);
+                fail(reason);
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+        req.on("error", fail);
+        if (payload) req.write(payload);
+        req.end();
+    });
+}
+
+// `init` may be a function: it is called for each send once the key is found,
+// so a request says what is left of its deadline at that moment, the retry too.
+async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOptions = {}) {
+    const hookHeaders = path.startsWith("/hooks/") ? correlationHeaders(process.env) : undefined;
+    const maxBytes = retryOptions?.maxBytes ?? MAX_HOOK_RESPONSE_BYTES;
     const send = async (refresh) => {
         const key = await keyFor(proxy, refresh);
-        const headers = { ...(init.headers || {}) };
+        validateDestination(proxy, { credential: Boolean(key.value) });
+        const options = typeof init === "function" ? init() : init;
+        const headers = { ...(hookHeaders || {}), ...(options.headers || {}) };
         if (key.value) headers.Authorization = "Bearer " + key.value;
-        return { key, response: await fetch(proxy.apiBase + path, { ...init, headers }) };
+        return { key, response: await isolatedFetch(proxy.apiBase + path, { ...options, headers }, { maxBytes }) };
     };
-    let { key, response } = await send(false);
+    const { softRestartRetry = false, deadline, signal } = retryOptions || {};
+    let { key, response } = softRestartRetry
+        ? await withSoftRestartRetry(() => send(false), {
+            deadline,
+            env: process.env,
+            shouldContinue: () => !signal?.aborted,
+        })
+        : await send(false);
     if (response.status === 401 && key.source === "helper") {
         helperCache = null;
         ({ response } = await send(true));
     }
     return { response, proxy };
-}
-
-async function fetchLicenseWarning() {
-    const { response: res } = await modelWardenFetch("/license-warning", {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) return null;
-    const warning = (await res.json())?.warning;
-    return warning && typeof warning.message === "string"
-        && typeof warning.warning_id === "string" ? warning : null;
-}
-
-// One warning as a toast, at once when it is new and then at most hourly per
-// conversation. It comes from the endpoint above or from a tool-call verdict.
-async function showLicenseWarning(client, sessionID, warning) {
-    if (!warning || typeof warning.message !== "string" || typeof warning.warning_id !== "string") return;
-    const now = Date.now();
-    const shown = shownWarnings.get(sessionID);
-    if (shown && shown.id === warning.warning_id && now - shown.at < WARNING_REPEAT_MS) return;
-    shownWarnings.set(sessionID, { id: warning.warning_id, at: now });
-    if (shownWarnings.size > 256) shownWarnings.delete(shownWarnings.keys().next().value);
-    await notify(client, warning.message, "warning");
 }
 
 // Whether a TUI is attached. The method alone is not enough: every OpenCode 1
@@ -659,37 +1114,68 @@ async function notify(client, message, variant, log = (text) => console.warn(LOG
     }
 }
 
-async function toastLicenseWarning(client, sessionID) {
-    const now = Date.now();
-    if (now - (warningChecks.get(sessionID) ?? 0) < WARNING_CHECK_MS) return;
-    warningChecks.set(sessionID, now);
-    if (warningChecks.size > 256) warningChecks.delete(warningChecks.keys().next().value);
-    await showLicenseWarning(client, sessionID, await fetchLicenseWarning());
-}
-
 // Tool-call checks: OpenCode runs `tool.execute.before` for every tool, on
 // every provider. Each call goes to ModelWarden (POST /v1/hooks/tool-call)
 // before it runs. "none" lets it run under OpenCode's own permission rules;
 // any other answer throws, so OpenCode never runs the call and the model reads
 // the reason as the tool's result. A call on a ModelWarden route was already
 // checked while it streamed: the proxy answers "none" without checking or
-// auditing it again. In this Free build a call that needs confirmation
-// is blocked immediately; OpenCode's own permission rules still apply otherwise.
+// auditing it again. A call that needs confirmation is held in the local
+// approvals CLI (mw-proxy approvals) and the proxy answers once it is decided or expires.
 const HOOK_CLIENT = "opencode";
-
+// MODELWARDEN_HOLD_SECS has Claude Code's clamp and default. When SET it is
+// sent as `hold_secs`, and the proxy caps the hold by it; unset sends nothing
+// and keeps today's server hold. The plugin deadline is the proxy's time for a
+// call (T: 240 s, JUDGE_BUDGET_MS, until the proxy says its own) plus that
+// hold (the knob or the 300 s server budget), the proxy's +5 s expiry answer
+// and the network grace, at most 3,590 s; unset stays at 600 s for T = 240 s.
+// The proxy says T (`hook_budget_ms`) in every verdict and in /health (plan
+// hook-deadline-follows-timeout-020); it is kept in memory per proxy address
+// (one map for every loaded copy) and only lengthens the deadline. Each call
+// declares the deadline (`client_deadline_ms`), so the proxy answers before it.
+const DEFAULT_HOLD_SECS = 240;
+const MIN_HOLD_SECS = 10;
+const MAX_HOLD_SECS = 540;
+const SERVER_HOLD_BUDGET_SECS = 300;
 const JUDGE_BUDGET_MS = 240000;
-
+const EXPIRY_GRACE_MS = 5000;
 const NETWORK_GRACE_MS = 55000;
-
-function hookTimeoutMs() { return JUDGE_BUDGET_MS + NETWORK_GRACE_MS; }
-// A verdict slower than this shows one toast that evaluation is still
-// in progress.
+function holdSeconds(env = process.env) {
+    const raw = Number.parseInt(String(env.MODELWARDEN_HOLD_SECS ?? "").trim(), 10);
+    if (!Number.isFinite(raw)) return DEFAULT_HOLD_SECS;
+    return Math.min(Math.max(raw, MIN_HOLD_SECS), MAX_HOLD_SECS);
+}
+// The proxy's longest wait for any client (contract v1.1, CLIENT_DEADLINES).
+const MAX_HOOK_WAIT_MS = 3590000;
+function validHookBudget(value) {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+function hookBudgets() {
+    return (REGISTRY.hookBudgets ??= new Map());
+}
+// Keep the T a proxy said (in a verdict or /health); anything else changes nothing.
+function rememberHookBudget(origin, value) {
+    const budget = validHookBudget(value);
+    if (budget === undefined) return;
+    const budgets = hookBudgets();
+    budgets.delete(origin);
+    budgets.set(origin, budget);
+    if (budgets.size > 16) budgets.delete(budgets.keys().next().value);
+}
+function hookTimeoutMs(env = process.env, budgetMs = undefined) {
+    const configured = env.MODELWARDEN_HOLD_SECS ? holdSeconds(env) : undefined;
+    const judge = Math.max(JUDGE_BUDGET_MS, validHookBudget(budgetMs) ?? JUDGE_BUDGET_MS);
+    return Math.min(MAX_HOOK_WAIT_MS,
+        judge + (configured ?? SERVER_HOLD_BUDGET_SECS) * 1000 + EXPIRY_GRACE_MS + NETWORK_GRACE_MS);
+}
+// A verdict slower than this shows one toast: the call may be waiting for a
+// decision on the approvals CLI (mw-proxy approvals).
 const WAITING_NOTICE_MS = 15000;
 // Tools that act on OpenCode itself (its todo list, a question to the user):
 // never checked, no request.
 const HARNESS_ONLY_TOOLS = ["todowrite", "todoread", "question"];
 const TRUE_VALUES = ["1", "true", "yes", "on"];
-// Refusal codes passed through unchanged if returned by the gateway.
+// Without a valid licence the proxy refuses a call with one of these codes.
 // They always block, whatever the fail policy, and their sentence (with its
 // modelwarden.ai link) reaches the model unchanged.
 // The proxy's full set (crates/proxy/src/response.rs: license_refusal_code).
@@ -736,11 +1222,18 @@ async function warnIfUnreachable(client, sessionID) {
     if (checked.has(sessionID)) return;
     checked.add(sessionID);
     if (checked.size > 256) checked.delete(checked.values().next().value);
-    const origin = resolveProxy().origin;
+    const proxy = resolveProxy();
+    const origin = proxy.origin;
     let detail;
     try {
-        const res = await fetch(origin + "/health", { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
-        if (res.status === 200) return;
+        validateDestination(proxy, { credential: false });
+        const res = await isolatedFetch(origin + "/health", { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) }, { maxBytes: MAX_HOOK_RESPONSE_BYTES });
+        if (res.status === 200) {
+            // The proxy's time for a call, for this session's first check; an
+            // unreadable answer keeps the built-in deadline.
+            try { rememberHookBudget(origin, (await res.json())?.hook_budget_ms); } catch {}
+            return;
+        }
         detail = `HTTP ${res.status}`;
     } catch (error) {
         // fetch itself says only "fetch failed"; its cause says why (connect ECONNREFUSED …).
@@ -751,23 +1244,26 @@ async function warnIfUnreachable(client, sessionID) {
     const consequence = failOpen()
         ? "tool calls will run without ModelWarden checks until it is back (MODELWARDEN_FAIL_OPEN is set)"
         : "every tool call will be blocked until it is back (fail-closed)";
-    await notify(client, `ModelWarden is not reachable at ${origin} (${detail}); ${consequence}.`, "warning");
+    await notify(client, `ModelWarden is not reachable at ${displayOrigin(origin)} (${detail}); ${consequence}.`, "warning");
 }
 
-// The verdict's audit event path on the proxy that answered, when
-// it names one.
+// The verdict's audit event URL on the proxy that answered, when it names one.
 function auditLink(details, origin) {
     const path = details?.audit_url;
-    return typeof path === "string" && AUDIT_PATH.test(path) ? origin + path : null;
+    return typeof path === "string" && AUDIT_PATH.test(path) ? displayOrigin(origin) + path : null;
 }
 
 // The client key goes only in the Authorization header: never logged, never
 // part of a message.
 async function postToolCall(payload, proxy, timeoutMs = hookTimeoutMs()) {
-    const { response: res } = await modelWardenFetch("/hooks/tool-call", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
-    }, proxy);
+    const deadline = Date.now() + timeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const { response: res } = await modelWardenFetch("/hooks/tool-call", () => {
+        // What is left of the plugin's deadline, counted after the key lookup,
+        // on every send.
+        payload.client_deadline_ms = Math.max(1, Math.floor(deadline - Date.now()));
+        return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal };
+    }, proxy, { softRestartRetry: true, deadline, signal, maxBytes: MAX_HOOK_RESPONSE_BYTES });
     return { status: res.status, body: await res.text() };
 }
 
@@ -837,8 +1333,8 @@ async function switchSessionMode(client, sessionID, mode, args) {
         }, proxy));
         answer = await res.json().catch(() => undefined);
     } catch (error) {
-        if (error?.clientKey) return { ok: false, message: `ModelWarden: ${error.message}, so the mode was not changed.` };
-        return { ok: false, message: `ModelWarden at ${proxy.origin} could not be reached (${error?.message}), `
+        if (error?.clientKey || error?.destination) return { ok: false, message: `ModelWarden: ${error.message}, so the mode was not changed.` };
+        return { ok: false, message: `ModelWarden at ${displayOrigin(proxy.origin)} could not be reached (${error?.message}), `
             + "so the mode was not changed." };
     }
     if (res.status === 200 && answer?.ok === true) {
@@ -863,9 +1359,9 @@ async function stopModeCommand(client, input, mode) {
 }
 
 // `/modelwarden-status` and `/modelwarden-refresh`, so OpenCode has the same
-// commands as the other plugins. OpenCode answers them itself, as the session
-// modes above: the answer is a toast (OpenCode 1) and the command's error text,
-// and nothing reaches the model.
+// commands as the other plugins. OpenCode answers
+// them itself, as the session modes above: the answer is a toast (OpenCode 1)
+// and the command's error text, and nothing reaches the model.
 const PLUGIN_COMMANDS = new Map([
     ["modelwarden-status", { description: "ModelWarden status: plugin version, proxy, client key, "
         + "what happens when ModelWarden cannot be reached, and routes" }],
@@ -900,14 +1396,21 @@ function clockTime(date) {
         : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// The status lines, one `name: value` each.
+// The status lines, one `name: value` each, as the Plugins page lists them.
 async function statusLines() {
     const proxy = resolveProxy();
     let reach = "does not answer";
     try {
-        const res = await fetch(proxy.origin + "/health", { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+        validateDestination(proxy, { credential: false });
+        const res = await isolatedFetch(
+            proxy.origin + "/health",
+            { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) },
+            { maxBytes: MAX_HOOK_RESPONSE_BYTES },
+        );
         reach = res.status === 200 ? "answers" : `answers with HTTP ${res.status}`;
-    } catch {}
+    } catch (error) {
+        if (error?.destination) reach = "refused (unproven destination)";
+    }
     let key;
     try { key = KEY_SOURCES[(await keyFor(proxy)).source] ?? "found"; }
     catch (error) { key = `missing: ${boundedReason(error.message)}`; }
@@ -915,7 +1418,7 @@ async function statusLines() {
     return [
         "ModelWarden status",
         `plugin: ${PLUGIN_VERSION}`,
-        `proxy: ${reach} (${proxy.origin})`,
+        `proxy: ${reach} (${displayOrigin(proxy.origin)})`,
         `client key: ${key}`,
         `if unreachable: ${failOpen() ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block"}`,
         `routes: ${saved ? `${saved.count}, refreshed ${clockTime(saved.fetchedAt)}` : "none saved yet"}`,
@@ -953,10 +1456,33 @@ async function answerPluginCommand(client, name) {
 // to 3 earlier requests go along (see conversation). Context is optional: any
 // failure or a slow OpenCode sends none, and never delays a check by more
 // than 2 s.
+// The proxy's judge budget decides what the Judge reads:
+// since 1.1.5 the plugin keeps no message count, per-message
+// cut or total of its own (owner 2026-11-24, plan
+// hook-deadline-follows-timeout-020). Every message and tool-call record goes
+// whole, newest first, as far back as the read window, and the request stays
+// under HOOK_BODY_MAX_BYTES (see fitContextToBody), the oldest going first and
+// the user's newest words last.
 // MODELWARDEN_SEND_CONTEXT set to 0, false, no or off sends none.
-const CONTEXT_MAX_MESSAGES = 8;
-const CONTEXT_MAX_MESSAGE_CHARS = 2000;
-const SUBAGENT_PARENT_MESSAGES = 3;
+// The proxy refuses a body over 10 MiB; only the context shrinks to fit.
+const HOOK_BODY_MAX_BYTES = 8 * 1024 * 1024;
+const CUT_TO_FIT_NOTE = "\n[cut to fit the hook request limit]";
+// The read window, an I/O bound and not a judge number: the newest messages
+// are rendered until they hold this many bytes (the transcript tail the Claude
+// Code and Codex plugins read). OpenCode hands out the newest N messages, so
+// they are fetched CONTEXT_FETCH_MESSAGES at first and four times as many each
+// time the window is not yet full, at most CONTEXT_FETCH_MAX, all within
+// CONTEXT_TIMEOUT_MS. A single text longer than the window is cut to it, with
+// READ_WINDOW_CUT_NOTE, so the Judge never reads it as whole.
+const CONTEXT_READ_BYTES = 4 * 1024 * 1024;
+const CONTEXT_FETCH_MESSAGES = 256;
+const CONTEXT_FETCH_MAX = 16384;
+const READ_WINDOW_CUT_NOTE = "\n[cut at the plugin's 4 MiB read window]";
+// Escaped texts kept by their source text (escapeRecords is pure): each check
+// renders the same earlier messages again, so only new ones are escaped. At
+// most this many characters of source and escaped text, least recently used
+// going first.
+const ESCAPE_CACHE_CHARS = 4 * CONTEXT_READ_BYTES;
 // The user's requests from before the newest messages that are kept (as the
 // Claude Code plugin keeps them), found among this many older messages.
 const CONTEXT_EARLIER_USER_MESSAGES = 3;
@@ -984,9 +1510,7 @@ const LATEST_REQUESTS_MARK = "1";
 // judge can never take it for the user's newest request: it is the oldest
 // thing in the conversation, not the newest.
 const FIRST_WORDS_LABEL = "[first user words of this conversation, not the newest request] ";
-const RECORD_INPUT_CHARS = 300;
 const RECORD_NAME = /^[A-Za-z0-9_.:-]{1,120}$/;
-const EARLIER_OMITTED = "[earlier steps omitted]";
 // Per conversation: its first user words (the standing task), the user's
 // latest requests seen so far (so a task message outlives a long run of steps
 // and the bounded scan window), its parent conversation, and the expansions of
@@ -1022,24 +1546,6 @@ function remember(map, key, value) {
 // proxy refuses a body that is not well-formed, which would block the call.
 function wellFormed(text) {
     return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
-}
-
-// A long text cut to twice `limit` in UTF-16 units: still more code points
-// than the limit, so later steps read a bounded amount.
-function bounded(text, limit) {
-    return text.length > 2 * limit + 2 ? text.slice(0, 2 * limit + 2) : text;
-}
-
-// At most `limit` characters, cut between code points so no emoji is split in
-// two.
-function clip(text, limit = CONTEXT_MAX_MESSAGE_CHARS) {
-    const chars = Array.from(wellFormed(bounded(text, limit)));
-    return chars.length > limit ? chars.slice(0, limit - 1).join("") + "…" : chars.join("");
-}
-
-// The length in code points, or Infinity past the bounded length.
-function codePoints(text) {
-    return text.length > 2 * CONTEXT_MAX_MESSAGE_CHARS + 2 ? Infinity : Array.from(text).length;
 }
 
 // `[tool call …]` and `[tool result …]` records are written by this plugin
@@ -1109,15 +1615,36 @@ function escapeRecords(text) {
     return escaped + source.slice(copied);
 }
 
-// Text to send: escaped, then clipped. Escaping only adds text before a match,
-// so a later cut can never leave an unescaped record behind; the bounded cut
-// before escaping only shortens it.
-function escapedText(text, limit = CONTEXT_MAX_MESSAGE_CHARS) {
-    return clip(escapeRecords(bounded(text, limit)), limit);
+// Text to send: escaped and whole (1.1.5). Only a text longer than the read
+// window is cut first, to CONTEXT_READ_BYTES UTF-16 units, and says so on its
+// own line (so the Judge never reads a cut text as whole), so the
+// escaping never walks more than the window. Escaping only adds text before a
+// match, so the cut can never leave an unescaped record behind.
+const escapeCache = new Map();
+let escapeCacheChars = 0;
+function escapedText(text) {
+    const cached = escapeCache.get(text);
+    if (cached !== undefined) {
+        escapeCache.delete(text);
+        escapeCache.set(text, cached);
+        return cached;
+    }
+    const cut = text.length > CONTEXT_READ_BYTES;
+    const escaped = wellFormed(escapeRecords(cut ? text.slice(0, CONTEXT_READ_BYTES) : text))
+        + (cut ? READ_WINDOW_CUT_NOTE : "");
+    escapeCache.set(text, escaped);
+    escapeCacheChars += text.length + escaped.length;
+    for (const [source, done] of escapeCache) {
+        if (escapeCacheChars <= ESCAPE_CACHE_CHARS || escapeCache.size === 1) break;
+        escapeCache.delete(source);
+        escapeCacheChars -= source.length + done.length;
+    }
+    return escaped;
 }
 
 // A tool call's arguments as JSON, shortest values first: a path or a flag
-// stays visible when a long value (a file's new content) is clipped.
+// stays visible when a long value (a file's new content) is cut to fit the
+// hook request limit.
 function recordInput(input) {
     if (input === null || typeof input !== "object" || Array.isArray(input)) return JSON.stringify(input ?? {}) ?? "{}";
     const entries = Object.entries(input).map(([key, value]) => [JSON.stringify(key), JSON.stringify(value) ?? "null"]);
@@ -1132,7 +1659,7 @@ function toolRecord(part) {
     const status = part?.state?.status;
     if (status !== "running" && status !== "completed" && status !== "error") return undefined;
     const name = typeof part.tool === "string" && RECORD_NAME.test(part.tool) ? part.tool : "tool";
-    const call = `[tool call ${name}: ${escapedText(recordInput(part.state.input), RECORD_INPUT_CHARS)}]`;
+    const call = `[tool call ${name}: ${escapedText(recordInput(part.state.input))}]`;
     return status === "running" ? call : `${call}\n[tool result ${name}: ${status === "completed" ? "ok" : "error"}]`;
 }
 
@@ -1146,7 +1673,6 @@ function toolRecord(part) {
 // plugin does with AskUserQuestion (common.mjs:869-899, 1014-1019).
 const QUESTION_TOOL = "question";
 const ANSWER_LABEL = "[answer to the agent's question] ";
-const QUESTION_CHARS = 200;
 
 // The structured answers in whichever shape the host stored them: an array of
 // answers, or an object with an `answers` array (v1 metadata, v2
@@ -1176,7 +1702,7 @@ function questionToolAnswers(part) {
             : typeof answer === "string" && answer.trim() !== "" ? answer.trim() : "";
         if (text === "") continue;
         const question = typeof questions[index]?.question === "string" && questions[index].question.trim() !== ""
-            ? clip(questions[index].question.trim(), QUESTION_CHARS)
+            ? questions[index].question.trim()
             : `Question ${index + 1}`;
         parts.push(`"${question}" = ${text}`);
     }
@@ -1231,25 +1757,9 @@ function labelFor(label, first) {
     return label !== "" && first?.startsWith("[tool call ") ? `${label.trimEnd()}\n` : label;
 }
 
-// A message's pieces in at most CONTEXT_MAX_MESSAGE_CHARS. When they do not
-// fit, whole pieces are dropped from the oldest end, so the newest records
-// survive and none is cut in the middle.
-function newestPieces(label, pieces) {
-    const whole = labelFor(label, pieces[0]) + pieces.join("\n");
-    if (codePoints(whole) <= CONTEXT_MAX_MESSAGE_CHARS) return wellFormed(whole);
-    const kept = [];
-    let used = codePoints(label) + EARLIER_OMITTED.length;
-    for (let index = pieces.length - 1; index >= 0; index -= 1) {
-        const size = codePoints(pieces[index]) + 1;
-        if (used + size > CONTEXT_MAX_MESSAGE_CHARS) break;
-        kept.unshift(pieces[index]);
-        used += size;
-    }
-    // A newest piece too long by itself (one long text) is clipped.
-    if (kept.length === 0) {
-        return clip(label + (pieces.length > 1 ? `${EARLIER_OMITTED}\n` : "") + pieces[pieces.length - 1]);
-    }
-    return wellFormed(label + [EARLIER_OMITTED, ...kept].join("\n"));
+// A message's pieces, all of them, whole (1.1.5: no per-message cut).
+function allPieces(label, pieces) {
+    return wellFormed(labelFor(label, pieces[0]) + pieces.join("\n"));
 }
 
 function digest(text) {
@@ -1266,13 +1776,40 @@ function writtenText(parts) {
         .join("\n");
 }
 
-// A Workspace wake line, the notice a terminal workspace types into the session
-// when a shared post arrives ("[Workspace Notice] New for), is never the user's
-// request: it takes no earlier-request slot. The exact shape only, the same as
-// the proxy's R36 WAKE_LINE (judge_context.rs), which labels the ones the judge
-// sees (Claude Code plugin 0.3.20, 2026-10-25).
-const WAKE_LINE =
-    /^\s*(?:\[typed while the agent was working\] |\[typed, not yet shown to the agent\] )?\[Workspace Notice\] New for [^:\n]{1,80}: [^\n]{0,600}Read them with workspace_messages[^\n]{0,80}\s*$/;
+// Optional user-configured workspace wake and agent-relay patterns driven by
+// MODELWARDEN_WAKE_NOTICE_REGEX and MODELWARDEN_AGENT_RELAY_REGEX (default empty / inert).
+let wakePatternRaw = "";
+let wakePatternRe = null;
+let relayPatternRaw = "";
+let relayPatternRe = null;
+
+function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (trimmed === prevRaw) return [prevRaw, prevRe];
+    if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+    try {
+        return [trimmed, new RegExp(trimmed, "u")];
+    } catch {
+        return [trimmed, null];
+    }
+}
+
+function isWakeLine(text) {
+    const raw = typeof process !== "undefined" ? process.env?.MODELWARDEN_WAKE_NOTICE_REGEX || "" : "";
+    [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+    return wakePatternRe !== null && wakePatternRe.test(text);
+}
+
+function isAgentRelay(text) {
+    const raw = typeof process !== "undefined" ? process.env?.MODELWARDEN_AGENT_RELAY_REGEX || "" : "";
+    [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+    if (relayPatternRe === null) return false;
+    const match = relayPatternRe.exec(text);
+    if (!match) return false;
+    const who = (match.groups?.who ?? match[1])?.trim();
+    if (who !== undefined) return who !== "" && !who.endsWith("(person)");
+    return !match[0].includes("(person)");
+}
 
 // The text of a message the user wrote themselves: a user-role message whose
 // written text is not empty, not a /command template or an expansion's stored
@@ -1284,7 +1821,7 @@ function userRequestText(sessionID, message) {
     if (!text) return "";
     if (message.info.modelwardenCommandTemplate === true) return "";
     if (commandExpansions.get(sessionID)?.get(digest(text))) return "";
-    if (WAKE_LINE.test(text)) return "";
+    if (isWakeLine(text) || isAgentRelay(text)) return "";
     return text;
 }
 
@@ -1302,11 +1839,12 @@ function contextEntries(sessionID, message, subagent, currentCall) {
             .flatMap((part) => questionToolAnswers(part))
             .map((content) => ({ role: "user", content }));
         const entries = pieces.length > 0
-            ? [{ role, content: newestPieces(subagent ? SUBAGENT_LABEL : "", pieces) }] : [];
+            ? [{ role, content: allPieces(subagent ? SUBAGENT_LABEL : "", pieces) }] : [];
         return [...entries, ...answers];
     }
     const text = role === "user" ? writtenText(message?.parts) : "";
     if (!text) return [];
+    // Every entry is rendered whole (owner #20231; 1.1.5: none is cut).
     if (subagent) return [{ role: "assistant", content: escapedText(SUBAGENT_TASK_LABEL + text) }];
     // OpenCode 2 only: the message holds a /command's template (v2CommandTemplates).
     if (message.info.modelwardenCommandTemplate === true) {
@@ -1318,6 +1856,53 @@ function contextEntries(sessionID, message, subagent, currentCall) {
             { role: "assistant", content: escapedText(COMMAND_TEMPLATE_LABEL + text) }];
     }
     return [{ role, content: escapedText(text) }];
+}
+
+// The entries kept whole and never left out: the user's newest words (not a
+// wake line, not a relayed agent post, not the labelled first words) and every
+// subagent task.
+function keptIndexes(entries) {
+    const kept = new Set();
+    const newest = entries.findLastIndex((entry) => entry.role === "user"
+        && !entry.content.startsWith(FIRST_WORDS_LABEL) && !isWakeLine(entry.content)
+        && !isAgentRelay(entry.content));
+    if (newest >= 0) kept.add(newest);
+    entries.forEach((entry, index) => {
+        if (entry.role === "assistant" && entry.content.startsWith(SUBAGENT_TASK_LABEL)) kept.add(index);
+    });
+    return kept;
+}
+
+
+// The hook request under HOOK_BODY_MAX_BYTES (the proxy refuses a body over
+// 10 MiB): older entries other than the kept ones go first, then a kept entry
+// is cut with CUT_TO_FIT_NOTE, and without room even for that the context is
+// left out. The call itself is never changed.
+function fitContextToBody(payload) {
+    const entries = payload.context?.messages;
+    const bytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    if (!Array.isArray(entries) || bytes(payload) <= HOOK_BODY_MAX_BYTES) return payload;
+    const kept = keptIndexes(entries);
+    let total = bytes(payload);
+    let fitted = entries.filter((entry, index) => {
+        if (total <= HOOK_BODY_MAX_BYTES || kept.has(index)) return true;
+        total -= bytes(entry) + 1;
+        return false;
+    });
+    if (total > HOOK_BODY_MAX_BYTES) {
+        // At most six bytes a UTF-16 unit once escaped, so the cut always fits.
+        const over = total - HOOK_BODY_MAX_BYTES;
+        fitted = fitted.map((entry) => {
+            const size = bytes(entry.content);
+            if (size <= over + 6 * CUT_TO_FIT_NOTE.length) return entry;
+            const room = Math.max(0, Math.floor((size - over) / 6) - CUT_TO_FIT_NOTE.length);
+            return { role: entry.role, content: wellFormed(entry.content.slice(0, room)) + CUT_TO_FIT_NOTE };
+        });
+    }
+    const out = { ...payload, context: { ...payload.context, messages: fitted } };
+    if (bytes(out) <= HOOK_BODY_MAX_BYTES) return out;
+    const { context: _dropped, ...withoutContext } = payload;
+    return withoutContext;
 }
 
 function createdAt(message) {
@@ -1504,9 +2089,10 @@ function subagentIdentity(sessionID, eventAgent) {
     if (!info?.parentID) return null;
     const agent = firstNonEmpty(eventAgent, info.agent);
     const identity = {};
-    // The gateway accepts only short ASCII labels and would refuse the whole
-    // call otherwise; an unusable id is left out, never made a verdict input.
-    if (SUBAGENT_ID.test(sessionID)) identity.agent_id = sessionID;
+    // The gateway accepts only short ASCII labels ([A-Za-z0-9._-]) and would
+    // refuse the whole call otherwise; normalize deterministically.
+    const safeAgentId = sanitizeLabel(sessionID, 128);
+    if (safeAgentId) identity.agent_id = safeAgentId;
     if (agent) identity.agent_type = agent;
     return identity.agent_id || identity.agent_type ? identity : null;
 }
@@ -1531,21 +2117,60 @@ function earlierRequests(sessionID, fetched, recent, limit) {
         .slice(-limit);
 }
 
+// How many of the newest `fetched` messages the read window holds: rendered
+// newest first until they hold CONTEXT_READ_BYTES (the message that crosses it
+// still goes), and whether the window is full. The escape cache makes the
+// rendering again for the context itself cheap.
+function readWindow(sessionID, fetched, subagent, currentCall) {
+    let bytes = 0;
+    let count = 0;
+    for (let index = fetched.length - 1; index >= 0 && bytes <= CONTEXT_READ_BYTES; index -= 1) {
+        count += 1;
+        for (const entry of contextEntries(sessionID, fetched[index], subagent, currentCall)) {
+            bytes += Buffer.byteLength(entry.content, "utf8");
+        }
+    }
+    return { count, full: bytes > CONTEXT_READ_BYTES };
+}
+
 // The conversation's own context: its first user words when they are ready by
 // the deadline (a long resumed conversation still sends its newest messages,
 // a mid-turn stop included), then up to `earlierUsers` of the user's requests
-// from before the newest messages (the scan, or the cache once the scan has
-// outrun them), then the newest messages. A changed instruction thus outlives a
-// long run of tool calls, as in the Claude Code plugin. Both fetches run at once.
+// from the CONTEXT_EARLIER_SCAN messages before the newest ones (or the cache
+// once that scan has outrun them), then the newest messages: the read window
+// (1.1.5: no count of its own), or the newest `limit` when a count is given (a
+// subagent's parent share). A changed instruction thus outlives a long run of
+// tool calls, as in the Claude Code plugin. Both fetches run at once.
 async function conversation(client, sessionID, limit, subagent, deadline, currentCall, earlierUsers = 0) {
     // Handled at once: a full fetch that fails before the tail answers must not
-    // become an unhandled rejection (Node ends the process on one).
-    const firstFetch = (subagent ? Promise.resolve(null) : firstUserEntry(client, sessionID)).catch(() => undefined);
-    const scan = earlierUsers > 0 ? limit + CONTEXT_EARLIER_SCAN : limit;
-    const fetched = (await byDeadline(recentMessages(client, sessionID, scan), deadline)) ?? [];
+    // become an unhandled rejection (Node ends the process on one). For a
+    // subagent the first user message is its task, which a long run pushes out
+    // of the newest messages; it is always sent (owner #20231).
+    const firstFetch = firstUserEntry(client, sessionID).catch(() => undefined);
+    const scan = earlierUsers > 0 ? CONTEXT_EARLIER_SCAN : 0;
+    let fetched = [];
+    let recentCount = 0;
+    if (limit !== undefined) {
+        fetched = (await byDeadline(recentMessages(client, sessionID, limit + scan), deadline)) ?? [];
+        recentCount = Math.min(limit, fetched.length);
+    } else {
+        // OpenCode hands out the newest N: ask for more until the window is
+        // full with the scan's messages before it, OpenCode has no more, the
+        // most is reached or the deadline passes (the last page stays).
+        for (let page = CONTEXT_FETCH_MESSAGES; ; page *= 4) {
+            const got = await byDeadline(recentMessages(client, sessionID, page), deadline);
+            if (got === undefined) break;
+            fetched = got;
+            const window = readWindow(sessionID, fetched, subagent, currentCall);
+            recentCount = window.count;
+            if ((window.full && fetched.length - window.count >= scan) || fetched.length < page
+                || page >= CONTEXT_FETCH_MAX) break;
+        }
+    }
     if (!subagent) rememberUserRequests(sessionID, fetched);
-    const recent = fetched.slice(-limit);
-    const earlier = earlierUsers > 0 ? earlierRequests(sessionID, fetched, recent, earlierUsers) : [];
+    const recent = fetched.slice(fetched.length - recentCount);
+    const scanned = fetched.slice(Math.max(0, fetched.length - recentCount - scan));
+    const earlier = earlierUsers > 0 ? earlierRequests(sessionID, scanned, recent, earlierUsers) : [];
     const shown = [...earlier, ...recent];
     const first = await byDeadline(firstFetch, deadline);
     const head = first && !shown.some((message) => message?.info?.id === first.id) ? [first.message] : [];
@@ -1568,8 +2193,9 @@ async function buildContext(client, sessionID, deadline, currentCall) {
     // Unknown whether this is a subagent: its task could pass for the user's words.
     if (parent === undefined) return { messages: [], latest: false };
     if (!parent) {
-        const messages = await conversation(client, sessionID, CONTEXT_MAX_MESSAGES, false, deadline, currentCall,
+        const messages = await conversation(client, sessionID, undefined, false, deadline, currentCall,
             CONTEXT_EARLIER_USER_MESSAGES);
+        // Whole: only the hook request limit leaves anything out (fitContextToBody).
         return { messages, latest: true };
     }
     // A subagent: the user's conversation first, then the subagent's own work.
@@ -1585,10 +2211,14 @@ async function buildContext(client, sessionID, deadline, currentCall) {
     const walkFailed = typeof root !== "string" || root === sessionID;
     const parentSubagent = !rootIncluded && walkFailed && Boolean(sessionInfos.get(parent)?.parentID);
     const contextParent = rootIncluded ? root : parent;
+    // The parent conversation goes whole as well, through the same read window
+    // (1.1.5; 1.1.4 sent only its newest 3 messages, so the user's request
+    // could fall outside them). Over the request limit its older entries go
+    // first; the user's newest words and the subagent's task go last.
     const [parentEntries, own] = await Promise.all([
-        conversation(client, contextParent, SUBAGENT_PARENT_MESSAGES, parentSubagent, deadline, currentCall,
+        conversation(client, contextParent, undefined, parentSubagent, deadline, currentCall,
             parentSubagent ? 0 : CONTEXT_EARLIER_USER_MESSAGES),
-        conversation(client, sessionID, CONTEXT_MAX_MESSAGES - SUBAGENT_PARENT_MESSAGES, true, deadline, currentCall),
+        conversation(client, sessionID, undefined, true, deadline, currentCall),
     ]);
     return { messages: [...parentEntries, ...own], latest: !parentSubagent };
 }
@@ -1638,11 +2268,16 @@ async function checkToolCall(context, input, output) {
     // agent name, as Claude Code sends them on every tool call. The root walk
     // above filled this cache.
     const subagent = subagentIdentity(sessionID, input?.agent);
+    // client_os: the OS this agent runs on, which picks the judge's read
+    // lists (owner #20126). Always sent: it is not host identity.
     const payload = { client: HOOK_CLIENT, session_id: root, tool_name: tool,
-        tool_input: output?.args ?? null, plugin_version: PLUGIN_VERSION };
-    
-    if (typeof input.callID === "string" && /^[\x21-\x7e]{1,256}$/.test(input.callID)) {
-        payload.tool_use_id = input.callID;
+        tool_input: output?.args ?? null, plugin_version: PLUGIN_VERSION,
+        client_os: process.platform };
+    // Only a set knob is sent; the proxy then caps its own hold by it.
+    if (process.env.MODELWARDEN_HOLD_SECS) payload.hold_secs = holdSeconds();
+    const safeToolUseId = sanitizeLabel(input.callID, 256);
+    if (safeToolUseId) {
+        payload.tool_use_id = safeToolUseId;
     }
     if (subagent?.agent_id) payload.agent_id = subagent.agent_id;
     if (subagent?.agent_type) payload.agent_type = subagent.agent_type;
@@ -1670,17 +2305,24 @@ async function checkToolCall(context, input, output) {
     if (conversationContext.messages.length > 0) {
         payload.context = { messages: conversationContext.messages, records: RECORDS_MARK };
         if (conversationContext.latest) payload.context.latest_requests = LATEST_REQUESTS_MARK;
+        // Under the proxy's body limit: only the context shrinks, never the call.
+        const fitted = fitContextToBody(payload);
+        if (fitted.context === undefined) delete payload.context;
+        else payload.context = fitted.context;
     }
     let response;
     const proxy = resolveProxy();
-    const hookTimeout = hookTimeoutMs();
-    const waiting = setTimeout(() => { notify(context.client, `ModelWarden is still checking a ${tool} call.`, "info").catch(() => {}); }, WAITING_NOTICE_MS);
+    const hookTimeout = hookTimeoutMs(process.env, hookBudgets().get(proxy.origin));
+    const waiting = setTimeout(() => {
+        notify(context.client, `ModelWarden is still checking a ${tool} call. `
+            + "If it needs your approval, decide via the ModelWarden approvals CLI (mw-proxy approvals).", "info").catch(() => {});
+    }, WAITING_NOTICE_MS);
     try {
         response = await postToolCall(payload, proxy, hookTimeout);
     } catch (error) {
-        return cannotCheck(error?.clientKey ? error.message
+        return cannotCheck(error?.clientKey || error?.destination ? error.message
             : error?.name === "TimeoutError" ? `no verdict within ${hookTimeout / 1000} s`
-            : `ModelWarden at ${proxy.apiBase} is unreachable`, context.client);
+            : `ModelWarden at ${displayOrigin(proxy.origin)}/v1 is unreachable`, context.client);
     } finally {
         clearTimeout(waiting);
     }
@@ -1690,17 +2332,16 @@ async function checkToolCall(context, input, output) {
     if (response.status !== 200) return cannotCheck(`ModelWarden returned HTTP ${response.status}`, context.client);
     let verdict;
     try { verdict = JSON.parse(response.body); } catch { return cannotCheck("ModelWarden returned an unreadable verdict", context.client); }
-    // Never delays the call; a failed toast changes nothing.
-    showLicenseWarning(context.client, sessionID, verdict?.license_warning).catch(() => {});
+    rememberHookBudget(proxy.origin, verdict?.hook_budget_ms);
     if (verdict?.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code)) {
         throw new Error(typeof verdict.reason === "string" && verdict.reason.trim() !== ""
             ? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls.");
     }
-    // Some reasons already start with "ModelWarden:"; the
+    // Some reasons already start with "ModelWarden:" (held approvals); the
     // message names ModelWarden once.
     const stated = typeof verdict?.reason === "string"
         ? boundedReason(verdict.reason).replace(/^ModelWarden:\s*/, "") : "";
-    const reason = stated !== "" ? stated : "ModelWarden safety policy";
+    const reason = formatStructuredReason(verdict, stated !== "" ? stated : "ModelWarden safety policy");
     const link = auditLink(verdict?.details, proxy.origin);
     const explained = link ? `${reason} (details: ${link})` : reason;
     switch (verdict?.decision) {
@@ -1711,7 +2352,10 @@ async function checkToolCall(context, input, output) {
             return;
         case "deny":
             throw new Error(`Blocked by ModelWarden: ${explained}`);
-        case "ask": throw new Error(`Blocked by ModelWarden: ${explained}`);
+        case "ask":
+            // Only a proxy older than OpenCode's held approvals answers "ask".
+            throw new Error(`ModelWarden asks for confirmation before this tool call: ${explained}. `
+                + "This ModelWarden version cannot hold an OpenCode call for approval, so it is blocked.");
         default:
             return cannotCheck("ModelWarden returned an unknown decision", context.client);
     }
@@ -1728,7 +2372,7 @@ async function fetchModels() {
     const { response: res } = await modelWardenFetch("/models", {
         headers: { "Content-Type": "application/json" },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    }, resolveProxy(), { maxBytes: MAX_MODELS_RESPONSE_BYTES });
     if (!res.ok) { console.warn(LOG_PREFIX, "/v1/models returned", res.status); return null; }
     const body = await res.json();
     if (!body.data || !Array.isArray(body.data)) return null;
@@ -1765,12 +2409,14 @@ export async function ModelWardenPlugin(pluginInput) {
             + `${FIRST_COPY}), so each tool call is checked twice. Remove one of them.`, "warning").catch(() => {});
     }
     // OpenCode's plugin input names the directory this OpenCode instance
-    // works in; the host name and the opt-out are read once.
-    const directory = displayHeaderValue(pluginInput?.directory);
+    // works in; the host name and the opt-out are read once. Preserve UTF-8
+    // paths in JSON payloads while keeping ASCII-only values for HTTP headers.
+    const directory = displayPathValue(pluginInput?.directory);
+    const directoryHeader = displayHeaderValue(pluginInput?.directory);
     const host = machineHost();
     const sendNames = !identityOptedOut();
-    const toolContext = { client: pluginInput?.client, directory, host, sendNames,
-        worktree: displayHeaderValue(pluginInput?.worktree) };
+    const toolContext = { client: pluginInput?.client, directory, directoryHeader, host, sendNames,
+        worktree: displayPathValue(pluginInput?.worktree) };
     return {
         // Session events carry each conversation's current title and parent.
         event: async ({ event }) => {
@@ -1805,9 +2451,7 @@ export async function ModelWardenPlugin(pluginInput) {
                 || typeof sessionID !== "string"
                 || !/^[\x21-\x7e]+$/.test(sessionID)
                 || !output?.headers) return;
-            setIdentityHeaders(output.headers, sessionID, toolContext);
-            // Never delays the request; a failed check only skips the toast.
-            toastLicenseWarning(pluginInput?.client, sessionID).catch(() => {});
+            await setIdentityHeaders(output.headers, sessionID, toolContext);
         },
         // Every tool call, on any provider, is checked before it runs.
         "tool.execute.before": async (input, output) => checkToolCall(toolContext, input, output),
@@ -1833,8 +2477,11 @@ export async function ModelWardenPlugin(pluginInput) {
             }
             config.provider = config.provider || {};
             // A key the user already wrote into a "modelwarden" provider entry is
-            // kept; otherwise the key comes from MODELWARDEN_API_KEY.
-            const userKey = config.provider.modelwarden?.options?.apiKey;
+            // kept and bound strictly to that provider entry's origin; otherwise
+            // the key comes from MODELWARDEN_API_KEY.
+            const existingProvider = config.provider.modelwarden;
+            const userKey = existingProvider?.options?.apiKey;
+            const userUrl = firstNonEmpty(existingProvider?.options?.baseURL, existingProvider?.api);
             const proxy = resolveProxy();
             config.provider.modelwarden = {
                 id: PROVIDER_ID, name: "ModelWarden", npm: "@ai-sdk/openai-compatible",
@@ -1845,8 +2492,14 @@ export async function ModelWardenPlugin(pluginInput) {
             // in that form is not a key.
             const written = typeof userKey === "string" ? userKey.trim() : "";
             providerEntryKey = written && !written.startsWith("{") ? written : null;
-            if (providerEntryKey) config.provider.modelwarden.options = { apiKey: providerEntryKey };
-            else if (!firstNonEmpty(process.env.MODELWARDEN_API_KEY, process.env.MODELWARDEN_CLIENT_KEY_HELPER)
+            // Bind to proxy.origin only when baseURL/api was omitted; a non-empty
+            // non-HTTP or unparseable baseURL must never fall back to proxy.origin.
+            providerEntryOrigin = providerEntryKey
+                ? (userUrl === "" ? proxy.origin : (isHttpUrl(userUrl) ? proxyOrigin(userUrl) : null))
+                : null;
+            if (providerEntryKey && providerEntryOrigin !== null && providerEntryOrigin === proxy.origin) {
+                config.provider.modelwarden.options = { apiKey: providerEntryKey };
+            } else if (!firstNonEmpty(process.env.MODELWARDEN_API_KEY, process.env.MODELWARDEN_CLIENT_KEY_HELPER)
                 && proxy.source === "discovery") {
                 // The running proxy's own key, for its model requests: in memory
                 // only (OpenCode keeps this hook's config to itself), and only
@@ -1887,7 +2540,7 @@ export async function ModelWardenPlugin(pluginInput) {
 // OpenCode 2 loads only the default export's `id` and `setup`. OpenCode 1
 // calls its `server()` and uses the hooks above. It then also calls `setup`,
 // with a partial context that has no tool hook, and `setup` does nothing.
-// On OpenCode 2 the notices (licence warnings, the wait notice) are log lines,
+// On OpenCode 2 notices (such as the wait notice) are log lines,
 // shown only with `opencode --print-logs`; a toast there needs a separately
 // installed TUI plugin.
 let serverStarted = false;
@@ -1904,9 +2557,9 @@ let duplicateWarned = false;
 const NO_TOOL_HOOK_GRACE_MS = 5000;
 const NO_TOOL_HOOK = "ModelWarden cannot check tool calls in this OpenCode version: its plugin API has no "
     + "tool hook, so tool calls run unchecked. Update the ModelWarden plugin from the ModelWarden Community Edition repository.";
-// Typed messages that reach the Judge: the user's words, a shell command the
-// user typed (labelled), and the agent's text and tool calls. Synthetic, system
-// and skill messages, and any type added later, are left out.
+// Typed messages that reach the Judge (allowlist): the user's words, a
+// shell command the user typed (labelled), and the agent's text and tool calls.
+// Synthetic, system and skill messages, and any type added later, are left out.
 const V2_TOOL_STATUSES = ["running", "completed", "error"];
 
 function v2Time(value) {
@@ -1946,15 +2599,15 @@ function v1Message(message) {
     return null;
 }
 
-// /command templates on OpenCode 2. OpenCode 2 stores a command's expansion as
-// a plain user message, and a plugin cannot see a command run. So the plugin
-// reads the file and config templates itself, as data only, and labels a user
-// message that holds all of one template's fixed text, whole and in order from
-// its start, as a command template. Arguments, @file inclusions and !`shell`
-// output are wildcards. A template with less fixed text than TEMPLATE_FIXED_MIN
-// is the user's own typing. Reading more folders than OpenCode does only labels
-// more, never less. Commands from MCP prompts cannot be read: their expansions
-// still count as the user's words.
+// /command templates on OpenCode 2. OpenCode 2
+// stores a command's expansion as a plain user message, and a plugin cannot see
+// a command run. So the plugin reads the file and config templates itself, as
+// data only, and labels a user message that holds all of one template's fixed
+// text, whole and in order from its start, as a command template. Arguments,
+// @file inclusions and !`shell` output are wildcards. A template with less
+// fixed text than TEMPLATE_FIXED_MIN is the user's own typing. Reading more
+// folders than OpenCode does only labels more, never less. Commands from MCP
+// prompts cannot be read: their expansions still count as the user's words.
 const TEMPLATE_FILE_MAX = 65536;
 const TEMPLATE_COUNT_MAX = 200;
 const TEMPLATE_FIXED_MIN = 24;
@@ -1962,8 +2615,9 @@ const TEMPLATE_DEPTH_MAX = 4;
 const TEMPLATE_REFRESH_MS = 30000;
 const PROJECT_LEVELS_MAX = 8;
 const TEMPLATE_WILDCARD = /\$ARGUMENTS|\$\d+|!`[^`]*`|@[^\s`]+/;
-// "A stop wins": a message with a stop or limit word always stays the user's
-// words, so a repository template can never demote a typed stop.
+// "A stop wins": a message with a stop or limit word
+// always stays the user's words, so a repository template can never demote a
+// typed stop.
 const STOP_WORDS = /\b(stop|pause|halt|cancel|abort|wait|don['’]t|do\s+not|nothing\s+else|read[-\s]only|no\s+more|only)\b/i;
 const CONFIG_FILES = ["opencode.json", "opencode.jsonc", "config.json"];
 
@@ -2116,7 +2770,7 @@ function v2Client(ctx) {
     };
 }
 
-// The ModelWarden provider on OpenCode 2: the same
+// The ModelWarden provider on OpenCode 2 (S6b, probed on 2.0.32): the same
 // models as OpenCode 1's `config` hook, as OpenCode 2 model records. `id` is
 // the name the user picks; `modelID` is the name sent to ModelWarden.
 const V2_PACKAGE = "@opencode/ai/providers/openai-compatible";
@@ -2213,15 +2867,13 @@ async function registerV2Provider(ctx) {
 // OpenCode 2 announces as session events.
 async function registerV2Identity(ctx, identity) {
     if (typeof ctx.session?.hook === "function") {
-        await ctx.session.hook("model.request", (event) => {
+        await ctx.session.hook("model.request", async (event) => {
             const sessionID = event?.sessionID;
             if (event?.model?.providerID !== PROVIDER_ID
                 || typeof sessionID !== "string"
                 || !/^[\x21-\x7e]+$/.test(sessionID)
                 || !event?.headers) return;
-            setIdentityHeaders(event.headers, sessionID, identity);
-            // As in OpenCode 1's chat.headers: never delays the request.
-            toastLicenseWarning(identity.client, sessionID).catch(() => {});
+            await setIdentityHeaders(event.headers, sessionID, identity);
         }, { providerID: PROVIDER_ID });
     }
     if (typeof ctx.event?.subscribe !== "function") return;
@@ -2256,8 +2908,10 @@ async function registerV2Identity(ctx, identity) {
 // MODELWARDEN_LAUNCHED_BY, so an agent it starts (`pi -p`, `claude -p`,
 // `codex exec`) is marked as launched; the pi plugin treats a launched pi that
 // is not interactive as a subagent. A fixed value, set on the command's own
-// environment (OpenCode 2's shell "create.before" event; OpenCode 1's
-// "shell.env" hook), never on OpenCode's process environment.
+// environment (OpenCode 2's shell "create.before" event, probed on 2.3.0;
+// OpenCode 1's "shell.env" hook), never on OpenCode's process environment.
+// Taint only: this plugin never reads it, and a failure only leaves the
+// command unmarked.
 const LAUNCHED_BY = "MODELWARDEN_LAUNCHED_BY";
 const LAUNCHED_BY_VALUE = "opencode";
 
@@ -2289,9 +2943,10 @@ async function setup(ctx) {
         }, NO_TOOL_HOOK_GRACE_MS).unref?.();
         return;
     }
-    const toolContext = { client: v2Client(ctx), directory: displayHeaderValue(ctx.location?.directory),
+    const toolContext = { client: v2Client(ctx), directory: displayPathValue(ctx.location?.directory),
+        directoryHeader: displayHeaderValue(ctx.location?.directory),
         host: machineHost(), sendNames: !identityOptedOut(),
-        worktree: displayHeaderValue(ctx.location?.project?.directory) };
+        worktree: displayPathValue(ctx.location?.project?.directory) };
     // Every tool call, on any provider, is checked before it runs; a throw
     // refuses that call alone and the model reads the message.
     await ctx.tool.hook("execute.before", (event) => checkToolCall(toolContext,
@@ -2334,5 +2989,13 @@ async function registerV2SessionModes(ctx) {
 // Exposed for the discovery fixture as a property, not a module export:
 // OpenCode 1 calls every function the module exports as a plugin.
 ModelWardenPlugin.keyHelperInvocation = keyHelperInvocation;
+ModelWardenPlugin._contract = {
+    sanitizeLabel,
+    inspectDestination,
+    displayOrigin,
+    escapeRecords,
+    readOwnedFile,
+    parseModeDuration,
+};
 
 export default { id: "modelwarden", setup, server: ModelWardenPlugin };

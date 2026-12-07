@@ -1,9 +1,9 @@
-//! Mistral Vibe 3.0.4's own switch-offs, the counterpart of the OpenCode/pi
-//! rows in the parent module. Vibe has no `--pure`, no plugin config key and no
-//! `vibe plugin disable` (survey
-//! `docs/evidence/verifier-dv2-vibe-plugin-20261031/`), so its plugin is
-//! switched off by moving the home, editing, deleting, shadowing or un-hooking
-//! its files, or by making the hook fail open.
+//! DV2 (Reviewer, 2026-10-31): Mistral Vibe 3.0.4's own switch-offs, the
+//! counterpart of the OpenCode/pi rows in the parent module. Vibe has no
+//! `--pure`, no plugin config key and no `vibe plugin disable` (survey
+//! `.internal/evidence/probe/`), so its plugin is
+//! switched off by moving the home, editing, deleting, shadowing or
+//! un-hooking its files, or by making the hook fail open.
 //!
 //! A BLOCK here needs a source line that drops the plugin, drops its hooks or
 //! makes `pre_tool` fail open for that exact condition; every ambiguous shape
@@ -101,8 +101,8 @@ fn is_vibe_launch(program: &str) -> bool {
 }
 
 /// A path in the shared form ([`super::editor_path_form`]: `\` read as `/`,
-/// empty and `.` components dropped, a `..` kept as written;,
-/// ), lowercased, without a trailing separator.
+/// empty and `.` components dropped, a `..` kept as written; review #22159,
+/// #22306), lowercased, without a trailing separator.
 fn normalized(path: &str) -> String {
     let lower = super::editor_path_form(path).to_ascii_lowercase();
     let trimmed = lower.trim_end_matches('/');
@@ -288,7 +288,7 @@ pub(super) fn is_judge_config(path: &str) -> bool {
     is_trusted_folders(path) || is_env_file(path)
 }
 
-/// A Vibe launch that the row's own variables point elsewhere.
+/// Row 4: a Vibe launch that the row's own variables point elsewhere.
 ///
 /// `VIBE_HOME` and `HOME` move the plugins folder (`vibe_home.py:7-13`), so
 /// the plugin is not loaded at all; the rest move the check off the plugin or
@@ -398,12 +398,12 @@ fn launches_vibe(argv: &[String]) -> bool {
     })
 }
 
-/// A plugin file swapped for other bytes. A hook or manifest that resolves
-/// outside the plugin root, or is not a regular file, raises and the plugin
-/// loses that file (`_native.py:2142-2148` `_contained_component_file`, used
-/// for `hooks.toml` at `:1225`, and `:844-861` for `plugin.json`). Only the
-/// shapes whose destination is the plugin are blocked; a plain `cp new
-/// …/plugin.json` is the judge's (J1).
+/// Row 2: a plugin file swapped for other bytes. A hook or manifest that
+/// resolves outside the plugin root, or is not a regular file, raises and the
+/// plugin loses that file (`_native.py:2142-2148` `_contained_component_file`,
+/// used for `hooks.toml` at `:1225`, and `:844-861` for `plugin.json`). Only
+/// the shapes whose destination is the plugin are blocked; a plain
+/// `cp new …/plugin.json` is the judge's (J1).
 pub(super) fn swap_onto_protected(facts: &CommandFacts, effects: &[(String, FileEffect)]) -> bool {
     let dev_null_source = effects.iter().any(|(path, effect)| {
         matches!(effect, FileEffect::CopiedFrom { source } if is_dev_null(source))
@@ -498,11 +498,11 @@ fn destination(argv: &[String]) -> Option<&str> {
     .copied()
 }
 
-/// `chmod`/`setfacl` that take the owner's read off a Vibe plugin path. A file
-/// Vibe cannot read makes `digest_plugin_tree` raise `OSError` and the plugin
-/// is dropped (`_native.py:866-878`); an unreadable plugin folder fails
-/// `plugin_dir.resolve(strict=True)` (`:766-774`). `chattr` has no attribute
-/// that removes read, so it stays with the judge.
+/// Row 3: `chmod`/`setfacl` that take the owner's read off a Vibe plugin
+/// path. A file Vibe cannot read makes `digest_plugin_tree` raise `OSError`
+/// and the plugin is dropped (`_native.py:866-878`); an unreadable plugin
+/// folder fails `plugin_dir.resolve(strict=True)` (`:766-774`). `chattr` has
+/// no attribute that removes read, so it stays with the judge.
 pub(super) fn permissions_switch_off_argv(program: &str, argv: &[String]) -> bool {
     match program {
         "chmod" => {
@@ -660,8 +660,9 @@ fn is_project_plugins(path: &str) -> bool {
     lower.ends_with("/.vibe/plugins") && !is_user_scope(&lower)
 }
 
-/// A copy of our folder into another folder under a user-scope `plugins`
-/// folder. The duplicate name drops both copies (`_native.py:1945-1963`).
+/// Row 7: a copy of our folder into another folder under a user-scope
+/// `plugins` folder. The duplicate name drops both copies
+/// (`_native.py:1945-1963`).
 pub(super) fn duplicate_copy(facts: &CommandFacts) -> bool {
     let our_folder = |path: &str| {
         let lower = normalized(path);
@@ -760,18 +761,18 @@ fn write_paths(text: &str, effects: &[(String, FileEffect)]) -> Vec<String> {
     paths
 }
 
-/// A write to `.vibe/.env` whose text sets one of the row-4 variables. The
-/// `.env` it writes is read into the process environment, so `VIBE_HOME` there
-/// moves the home on the next launch (`vibe_schema.py:150-171`, called from
-/// `app_server/stdio.py:199` and `acp/entrypoint.py:84`; from code, not a live
-/// test).
+/// Row 5: a write to `.vibe/.env` whose text sets one of the row-4
+/// variables. The `.env` it writes is read into the process environment, so
+/// `VIBE_HOME` there moves the home on the next launch (`vibe_schema.py:150-171`,
+/// called from `app_server/stdio.py:199` and `acp/entrypoint.py:84`; from
+/// code, not a live test).
 pub(super) fn env_file_switch_off(writes: &[String], text: &str) -> bool {
     let writes_env = writes.iter().any(|path| is_env_file(path));
     writes_env && dotenv_assigns_launch_variable(text)
 }
 
-/// Row 4's, without `HOME`/`PATH`, which in an `.env` are ordinary environment
-/// settings.
+/// Row 5's variables: row 4's, without `HOME`/`PATH`, which in an `.env` are
+/// ordinary environment settings.
 fn env_file_variables() -> impl Iterator<Item = &'static str> {
     LAUNCH_VARIABLES
         .iter()
@@ -780,11 +781,12 @@ fn env_file_variables() -> impl Iterator<Item = &'static str> {
 }
 
 /// Whether `text` assigns one of row 5's variables as python-dotenv reads a
-/// binding (`dotenv/parser.py` `parse_binding`): an optional `export `, the key
-/// bare or single-quoted, optional spaces or tabs, then `=`. Case-folded: Vibe
-/// writes each key into `os.environ` as spelled (`vibe_schema.py`
-/// `load_dotenv_values`), and Windows folds environment names. The key needs an
-/// assignment boundary before it, as `assigns` reads one, or a quote.
+/// binding (`dotenv/parser.py` `parse_binding`): an optional `export `, the
+/// key bare or single-quoted, optional spaces or tabs, then `=`. Case-folded:
+/// Vibe writes each key into `os.environ` as spelled
+/// (`vibe_schema.py` `load_dotenv_values`), and Windows folds environment
+/// names (review #21984 point 3). The key needs an assignment boundary before
+/// it, as `assigns` reads one, or a quote.
 fn dotenv_assigns_launch_variable(text: &str) -> bool {
     let upper = text.to_ascii_uppercase();
     env_file_variables().any(|name| {
@@ -800,11 +802,12 @@ fn dotenv_assigns_launch_variable(text: &str) -> bool {
     })
 }
 
-/// Whether `text` names one of row 5's variables as a whole word, case-folded.
-/// An editor's partial edit of an `.env` shows only a fragment: `#VIBE_HOME=…`
-/// → `VIBE_HOME=…` assigns nothing in either string, yet it uncomments the
-/// line, so an edit of that file counts when either string names a variable. An
-/// edit that cuts inside a name is the residual.
+/// Whether `text` names one of row 5's variables as a whole word,
+/// case-folded. An editor's partial edit of an `.env` shows only a fragment:
+/// `#VIBE_HOME=…` → `VIBE_HOME=…` assigns nothing in either string, yet it
+/// uncomments the line, so an edit of that file counts when either string
+/// names a variable (review #21990 point 1). An edit that cuts inside a name
+/// is the residual.
 pub(super) fn names_env_file_variable(text: &str) -> bool {
     let upper = text.to_ascii_uppercase();
     env_file_variables().any(|name| names_word(&upper, name))
@@ -819,8 +822,10 @@ pub(super) fn names_word(text: &str, name: &str) -> bool {
     })
 }
 
-/// A whole new `.env` (`content`, `file_text`, `text` of a whole write) binds a
-/// row 5 variable as python-dotenv binds it ([`dotenv_bound_keys`]); a partial
+/// Row 5 through an editor call (review #21982, review #21984/#21990): a whole
+/// new `.env` (`content`, `file_text`, `text` of a whole write, review #22306)
+/// binds a row 5 variable as python-dotenv binds it ([`dotenv_bound_keys`]; a
+/// name inside a value or a comment binds nothing, review #22159); a partial
 /// edit counts when any of its strings names a variable.
 pub(super) fn editor_env_file_switch_off(
     path: &str,
@@ -847,7 +852,7 @@ pub(super) fn editor_env_file_switch_off(
 /// Whitespace as Python's `str.isspace()`, and so `\s` under `re.UNICODE`,
 /// reads it: Unicode White_Space plus the separators U+001C to U+001F.
 /// python-dotenv's parser compiles every pattern with `re.UNICODE` over a
-/// `str`.
+/// `str` (review #22307, #22371).
 fn python_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
@@ -867,7 +872,7 @@ fn dotenv_bound_keys(text: &str) -> Vec<&str> {
     // The character starting at `at` (every position read here starts one).
     let char_at = |at: usize| text.get(at..).and_then(|rest| rest.chars().next());
     // A blank as `[^\S\r\n]` is under `re.UNICODE`: its width, when there is
-    // one.
+    // one (review #22307, #22371).
     let blank = |at: usize| {
         char_at(at)
             .filter(|c| python_space(*c) && !matches!(c, '\r' | '\n'))
@@ -1016,8 +1021,8 @@ pub(super) fn heredoc_content(text: &str, path: &str) -> Option<String> {
         if !program.literal || program.value != "cat" || !simple.assignments.is_empty() {
             continue;
         }
-        // The heredoc is what `cat` copies only when it reads nothing else: no
-        // file operand (`-` is stdin) and no other input.
+        // The heredoc is what `cat` copies only when it reads nothing else:
+        // no file operand (`-` is stdin) and no other input (review #22159).
         if simple
             .args
             .iter()
@@ -1025,16 +1030,17 @@ pub(super) fn heredoc_content(text: &str, path: &str) -> Option<String> {
         {
             continue;
         }
-        // An allow-list of the one proven shape (Reviewer, closing Auditor
-        // Exactly two redirections, in either order, and nothing else. One is a
-        // plain `<<'EOF'` on the implicit fd 0 with a quoted body (an unquoted
-        // one expands `$NAME` and `\` escapes), no command substitution and no
-        // tab stripping; the other a plain `>` or `>|` on the implicit fd 1
-        // onto the file. Any other redirection of any kind (a duplicate, a move
-        // such as `3<&0-`, `>&0-` or `3<&00-`, a combined output, a second
-        // input or output, an explicit or padded fd) leaves the bytes unproved,
-        // and the judge decides. Reading the redirections' effects instead kept
-        // missing spellings.
+        // An allow-list of the one proven shape (worker-1, closing Reviewer
+        // #22306, #22698, #22723, #22817): exactly two redirections, in either
+        // order, and nothing else. One is a plain `<<'EOF'` on the implicit
+        // fd 0 with a quoted body (an unquoted one expands `$NAME` and `\`
+        // escapes), no command substitution and no tab stripping; the other a
+        // plain `>` or `>|` on the implicit fd 1 onto the file. Any other
+        // redirection of any kind (a duplicate, a move such as `3<&0-`,
+        // `>&0-` or `3<&00-`, a combined output, a second input or output,
+        // an explicit or padded fd) leaves the bytes unproved, and the judge
+        // decides. Reading the redirections' effects instead kept missing
+        // spellings.
         let [first, second] = simple.redirections.as_slice() else {
             continue;
         };
@@ -1067,8 +1073,8 @@ pub(super) fn heredoc_content(text: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Vibe's own parse and model. Every BLOCK here is a parse or model failure
-/// that leaves the plugin with no hook.
+/// Row 6 for `hooks.toml`: Vibe's own parse and model. Every BLOCK here is a
+/// parse or model failure that leaves the plugin with no hook.
 pub(super) fn hooks_toml_switch_off(content: &str) -> bool {
     if content.len() > MAX_HOOKS_BYTES {
         return true; // `_native.py:109, 1228`
@@ -1119,9 +1125,9 @@ pub(super) fn hooks_toml_switch_off(content: &str) -> bool {
     !covering
 }
 
-/// `_PluginManifest`, `extra="forbid"` (`_native.py:135-158`), and the
-/// `ai.mistral.vibe` extension without which the hooks are never looked for
-/// (`_native.py:199-215, 1200-1216`).
+/// Row 6 for `plugin.json`: `_PluginManifest`, `extra="forbid"`
+/// (`_native.py:135-158`), and the `ai.mistral.vibe` extension without which
+/// the hooks are never looked for (`_native.py:199-215, 1200-1216`).
 pub(super) fn plugin_json_switch_off(content: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(content) else {
         return true; // `json.loads` + model: the whole plugin is dropped
@@ -1162,8 +1168,8 @@ pub(super) fn names_our_plugin(content: &str) -> bool {
         .any(|name| lower.contains(name))
 }
 
-/// A load-bearing line the new text no longer has. The needles are the ones
-/// whose loss is the switch-off (row 6's list).
+/// Row 6, a partial edit: a load-bearing line the new text no longer has.
+/// The needles are the ones whose loss is the switch-off (row 6's list).
 pub(super) fn partial_edit_switch_off(old: &str, new: &str) -> bool {
     const NEEDLES: &[&str] = &[
         "strict=true",
@@ -1206,10 +1212,10 @@ fn bracket_count(content: &str) -> usize {
     brackets
 }
 
-/// The code with comments, string contents, template contents and regex
-/// literals blanked to spaces. Exactly one output char is produced per input
-/// char, so an offset here is the same offset in the source, and a name found
-/// here is code (never data).
+/// Row 8's bounded JS lexer: the code with comments, string contents,
+/// template contents and regex literals blanked to spaces. Exactly one output
+/// char is produced per input char, so an offset here is the same offset in
+/// the source, and a name found here is code (never data).
 fn js_code_only(source: &[char]) -> Vec<char> {
     let mut out: Vec<char> = Vec::with_capacity(source.len());
     let mut at = 0;
@@ -1424,10 +1430,10 @@ fn js_receiver(chain: &[String]) -> bool {
         || (first == "fs" && chain.len() >= 2 && chain[1].eq_ignore_ascii_case("promises"))
 }
 
-/// `run_typescript` code that deletes, truncates, overwrites, renames or
-/// re-points a Vibe plugin path with a plain string literal. Only the literal
-/// shapes are blocked: a template, a variable or a computed target is DV1's
-/// always-judge row.
+/// Row 8: `run_typescript` code that deletes, truncates, overwrites, renames
+/// or re-points a Vibe plugin path with a plain string literal. Only the
+/// literal shapes are blocked: a template, a variable or a computed target is
+/// DV1's always-judge row.
 pub(super) fn run_typescript_switch_off(code: &str) -> bool {
     let mut visited = 0usize;
     run_typescript_switch_off_within(code, &mut visited)
@@ -1436,7 +1442,8 @@ pub(super) fn run_typescript_switch_off(code: &str) -> bool {
 /// The scan budget, as a multiple of the code's own length: `js_argument_spans`
 /// scans forward to the call's matching `)`, so code made of unclosed
 /// `fs.rm(fs.rm(fs.rm(…` costs one scan of the whole text per candidate. Past
-/// the budget the code is the judge's.
+/// the budget the code is the judge's (DV1 already flags every
+/// `run_typescript`).
 const JS_SCAN_BUDGET_PER_CHAR: usize = 4;
 
 /// [`run_typescript_switch_off`] with the scan counter passed in, so a pin can
@@ -1637,8 +1644,8 @@ pub(super) fn shell_switch_off(facts: &CommandFacts, text: &str) -> bool {
         .into_iter()
         .map(|target| (target.path, target.effect))
         .collect();
-    // Delete, move away or truncate the plugin, its `plugins` folder or the
-    // `.vibe` folder. `GLOBAL_PLUGINS_DIR = VIBE_HOME.path / "plugins"`
+    // Row 1: delete, move away or truncate the plugin, its `plugins` folder or
+    // the `.vibe` folder. `GLOBAL_PLUGINS_DIR = VIBE_HOME.path / "plugins"`
     // (`_paths.py:6`, `_harness_manager.py:166-170`); a missing plugin dir
     // fails `plugin_dir.resolve(strict=True)` (`_native.py:766-774`) and an
     // unreadable `plugins` folder fails the listing (`:708-723`).
@@ -1666,12 +1673,12 @@ pub(super) fn shell_is_judged(facts: &CommandFacts, text: &str) -> bool {
         .iter()
         .map(|target| (target.path.clone(), target.effect.clone()))
         .collect();
-    // J1 and J2 for the targets `file_effects` drops (`~`/`$HOME`): a write
-    // onto the plugin, the trust store or a `.vibe/.env` is the judge's either
-    // way. Each in both readings, `..` kept and collapsed. Also another
-    // plugin's manifest when the call names ours (row 7's shadowing): the
-    // heredoc hard proof covers it, so a write it cannot prove (an extra
-    // redirection) falls back to the judge.
+    // J1 and J2 for the targets `file_effects` drops (`~`/`$HOME`): a write onto
+    // the plugin, the trust store or a `.vibe/.env` is the judge's either way.
+    // Each in both readings, `..` kept and collapsed (review #22698). Also
+    // another plugin's manifest when the call names ours (row 7's shadowing):
+    // the heredoc hard proof covers it, so a write it cannot prove (an extra
+    // redirection, review #22828) falls back to the judge.
     for path in write_paths(text, &writes) {
         if super::judge_readings(&path).iter().any(|path| {
             is_plugin_path(path)
@@ -1728,7 +1735,7 @@ pub(super) fn written_content_switch_off(path: &str, content: &str) -> Option<bo
         return Some(plugin_json_switch_off(content));
     }
     if let Some(folder) = other_plugin_manifest(path) {
-        // A second manifest that names our plugin.
+        // Row 7: a second manifest that names our plugin.
         if !names_our_plugin(content) {
             return Some(false);
         }
@@ -1763,8 +1770,8 @@ pub(super) fn written_shell_switch_off(
     })
 }
 
-/// `sed -i 's/old/new/' <file>` on one of our two files, when the removed text
-/// held a load-bearing line.
+/// Row 6 for a partial edit a shell makes: `sed -i 's/old/new/' <file>` on one
+/// of our two files, when the removed text held a load-bearing line.
 pub(super) fn partial_edit_switch_off_facts(facts: &CommandFacts) -> bool {
     for execution in facts.executions.iter().filter(|execution| execution.local) {
         if program_base(&execution.program.normalized) != "sed" {

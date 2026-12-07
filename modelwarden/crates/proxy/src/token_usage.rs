@@ -1,10 +1,102 @@
-use crate::stream_sse::parse_sse;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mw_core::observability::{ObservabilityStore, TokenUsage};
 use mw_core::types::ProviderFormat;
 use serde_json::Value;
+use tokio::sync::RwLock;
+
+use crate::stream_sse::parse_sse;
+
+/// Attribution captured at request routing time. Streaming usage is recorded
+/// only after an authoritative successful terminal event, so this owned value
+/// can safely outlive the request handler.
+#[derive(Clone)]
+pub(crate) struct TokenUsageAttribution {
+    store: Option<Arc<RwLock<ObservabilityStore>>>,
+    provider: String,
+    model: String,
+    upstream_model: Option<String>,
+    journal_route: Option<String>,
+}
+
+impl TokenUsageAttribution {
+    /// `provider` is the binding name, `model` the route the record is shown
+    /// under, and `upstream_model` the model the request was sent to on that
+    /// binding (`forward::upstream_request_model`), which prices it (row 44).
+    pub(crate) fn new(
+        store: Option<Arc<RwLock<ObservabilityStore>>>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        upstream_model: impl Into<String>,
+    ) -> Self {
+        let upstream_model = upstream_model.into();
+        Self {
+            store,
+            provider: provider.into(),
+            model: model.into(),
+            upstream_model: (!upstream_model.trim().is_empty()).then_some(upstream_model),
+            journal_route: None,
+        }
+    }
+
+    /// Override only the route key written to the persistent journal (so glob
+    /// routes record their configured pattern key instead of `<unlisted>`).
+    pub(crate) fn with_journal_route(mut self, journal_route: Option<String>) -> Self {
+        self.journal_route = journal_route;
+        self
+    }
+}
+
+/// A validated, once-only usage write that may outlive its response body.
+pub(crate) struct OwnedTokenUsageWrite {
+    store: Arc<RwLock<ObservabilityStore>>,
+    row: TokenUsage,
+    journal_route: Option<String>,
+}
+
+impl OwnedTokenUsageWrite {
+    pub(crate) async fn record(mut self) {
+        // The read lock only clones the `Arc`; the price is computed outside every store lock
+        // (Coordinator #7262/#7344).
+        let attached = self.store.read().await.usage_attachment();
+        // `recorded_at` does not affect the price, so pricing before it is set is correct.
+        let price = attached
+            .as_ref()
+            .and_then(|attachment| attachment.pricing.price(&self.row));
+        let mut store = self.store.write().await;
+        // Preserve the existing timestamp semantics: time of publication,
+        // after acquiring the store, rather than time queued for publication.
+        self.row.recorded_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+            .unwrap_or(0);
+        store.record_token_usage_journaled_for_route(
+            self.row,
+            self.journal_route.as_deref(),
+            attached,
+            price,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UsageCounters {
+    input: Option<u32>,
+    output: Option<u32>,
+    total: Option<u32>,
+    cache_creation_input: Option<u32>,
+    cache_read_input: Option<u32>,
+    /// The 1-hour part of `cache_creation_input` (Anthropic).
+    cache_creation_1h_input: Option<u32>,
+    /// Whether the cache counts are inside the input count (OpenAI, Gemini)
+    /// or beside it (Anthropic); `None` until a usage object names them.
+    cache_in_prompt: Option<bool>,
+}
 
 /// A protocol-authoritative terminal disposition observed in a complete
 /// native SSE frame. This is deliberately separate from usage validity:
-/// malformed usage must never hide a later explicit
+/// malformed counters must disable accounting without hiding a later explicit
 /// provider failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeStreamDisposition {
@@ -109,7 +201,8 @@ pub(crate) fn classify_terminal(
                 ));
             }
             let value = value?;
-            let event_type = event.or_else(|| value.get("type").and_then(Value::as_str));
+            // JSON data.type is strictly authoritative; sse.event is fallback only.
+            let event_type = value.get("type").and_then(Value::as_str).or(event);
             match event_type {
                 Some("error") => Some(NativeStreamDisposition::Failed(
                     NativeStreamFailure::classified(NativeStreamFailureKind::AnthropicError, data),
@@ -143,7 +236,8 @@ pub(crate) fn classify_terminal(
                 ));
             }
             let value = value?;
-            let event_type = event.or_else(|| value.get("type").and_then(Value::as_str));
+            // JSON data.type is strictly authoritative; sse.event is fallback only.
+            let event_type = value.get("type").and_then(Value::as_str).or(event);
             // Explicit error evidence wins over an incomplete status/reason in
             // the same envelope. Never infer an operational error from an
             // unknown future incomplete reason alone.
@@ -201,21 +295,24 @@ pub(crate) fn classify_terminal(
 /// as [`crate::stream_sse::event_end_after_push`] reads them.
 const DISCARD_TAIL: usize = 6;
 
-/// Bounded native SSE terminal and failure monitor. No token or cache counts
-/// are collected; the provider bytes remain owned by the response path.
+/// Bounded streaming accumulator. It retains counters and at most one
+/// incomplete SSE frame; response or replay bytes are never retained here.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct NativeStreamMonitor {
+pub(crate) struct StreamTokenUsage {
+    counters: UsageCounters,
     incomplete_event: Vec<u8>,
     discarding_oversized_event: bool,
     discard_tail: [u8; DISCARD_TAIL],
     discard_tail_len: usize,
     invalid: bool,
     terminal_seen: bool,
+    terminal_success: bool,
     terminal_disposition: Option<NativeStreamDisposition>,
     failure_reported: bool,
+    committed: bool,
 }
 
-impl NativeStreamMonitor {
+impl StreamTokenUsage {
     pub(crate) fn invalidate(&mut self) {
         self.invalid = true;
         self.incomplete_event.clear();
@@ -223,8 +320,8 @@ impl NativeStreamMonitor {
 
     /// One byte of an oversized event being skipped: the skipping ends at the
     /// event's blank line, found by the framer's own rule (every form the SSE
-    /// specification gives). A byte that decided a lone CR is the next event's
-    /// first, so it is kept.
+    /// specification gives, Batch A). A byte that decided a lone CR is the next
+    /// event's first, so it is kept.
     fn observe_discard_byte(&mut self, byte: u8) -> bool {
         if self.discard_tail_len < self.discard_tail.len() {
             self.discard_tail[self.discard_tail_len] = byte;
@@ -259,30 +356,201 @@ impl NativeStreamMonitor {
         Some(failure)
     }
 
+    pub(crate) fn from_json_body(body: &[u8]) -> Self {
+        let mut capture = Self::default();
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            capture.invalid = true;
+            return capture;
+        };
+        if body_is_error(&value) {
+            capture.invalid = true;
+        } else {
+            capture.merge_json_usage(&value);
+        }
+        capture.terminal_seen = true;
+        capture.terminal_success = true;
+        capture
+    }
+
+    pub(crate) fn from_judge_response(value: &Value) -> Self {
+        let mut capture = Self::default();
+        if body_is_error(value) {
+            capture.invalid = true;
+        } else {
+            capture.merge_json_usage(value);
+        }
+        capture.terminal_seen = true;
+        capture.terminal_success = true;
+        capture
+    }
+
+    fn merge_json_usage(&mut self, value: &Value) {
+        if let Some(usage) = value
+            .get("usage")
+            .or_else(|| value.pointer("/response/usage"))
+        {
+            self.merge_usage(usage);
+            return;
+        }
+        if let Some(meta) = value.get("usageMetadata").and_then(Value::as_object) {
+            let input = meta
+                .get("promptTokenCount")
+                .and_then(|v| parse_counter(v).ok());
+            let candidates = meta
+                .get("candidatesTokenCount")
+                .and_then(|v| parse_counter(v).ok());
+            let thoughts = meta
+                .get("thoughtsTokenCount")
+                .and_then(|v| parse_counter(v).ok());
+            let output = match (candidates, thoughts) {
+                (Some(c), Some(t)) => Some(c.saturating_add(t)),
+                (Some(c), None) => Some(c),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            let total = meta
+                .get("totalTokenCount")
+                .and_then(|v| parse_counter(v).ok());
+            let cached = meta
+                .get("cachedContentTokenCount")
+                .and_then(|v| parse_counter(v).ok());
+            merge_counter(&mut self.counters.input, input);
+            merge_counter(&mut self.counters.output, output);
+            merge_counter(&mut self.counters.total, total);
+            merge_counter(&mut self.counters.cache_read_input, cached);
+            merge_counter(&mut self.counters.cache_in_prompt, cached.map(|_| true));
+        }
+    }
+
+    pub(crate) fn cache_creation_input_tokens(&self) -> Option<u32> {
+        if self.invalid {
+            None
+        } else {
+            self.counters
+                .cache_creation_input
+                .filter(|value| *value > 0)
+        }
+    }
+
+    pub(crate) fn cache_read_input_tokens(&self) -> Option<u32> {
+        if self.invalid {
+            None
+        } else {
+            self.counters.cache_read_input.filter(|value| *value > 0)
+        }
+    }
+
+    /// Observe one complete upstream SSE event. Once a terminal marker is
+    /// accepted, later bytes are ignored so duplicate terminals or junk cannot
+    /// overwrite the authoritative counters.
     pub(crate) fn observe_sse_event(&mut self, format: ProviderFormat, raw_event: &[u8]) {
         if self.terminal_seen {
             return;
         }
         let Some(sse) = parse_sse(raw_event) else {
+            if std::str::from_utf8(raw_event).is_err() {
+                self.invalid = true;
+            }
             return;
         };
         let data = sse.data.trim();
         let parsed = serde_json::from_str::<Value>(data).ok();
+        if !self.invalid
+            && format == ProviderFormat::OpenAIResponses
+            && parsed.as_ref().is_some_and(|value| {
+                let event_type = sse
+                    .event
+                    .as_deref()
+                    .or_else(|| value.get("type").and_then(Value::as_str));
+                matches!(
+                    event_type,
+                    Some("response.completed" | "response.incomplete")
+                ) && !explicit_error(value)
+            })
+            && let Some(usage) = parsed
+                .as_ref()
+                .and_then(|value| value.pointer("/response/usage"))
+        {
+            self.merge_usage(usage);
+        }
         if let Some(disposition) =
-            classify_terminal(format, sse.event.as_deref(), data, parsed.as_ref())
+            classify_terminal(format.clone(), sse.event.as_deref(), data, parsed.as_ref())
         {
             self.terminal_seen = true;
+            self.terminal_success = matches!(
+                disposition,
+                NativeStreamDisposition::Completed | NativeStreamDisposition::Incomplete(_)
+            );
             self.terminal_disposition = Some(disposition);
+            if !self.terminal_success {
+                self.invalid = true;
+            }
+            return;
+        }
+
+        // Usage parsing may already be invalid, but complete-frame terminal
+        // classification above must continue so an explicit later error is
+        // still visible to the operational diagnostics path.
+        if self.invalid {
+            return;
+        }
+
+        match format {
+            ProviderFormat::OpenAI | ProviderFormat::Ollama => {
+                let Some(value) = parsed else {
+                    self.invalid = true;
+                    return;
+                };
+                if let Some(usage) = value.get("usage") {
+                    self.merge_usage(usage);
+                }
+            }
+            ProviderFormat::Anthropic => {
+                let Some(value) = parsed else {
+                    self.invalid = true;
+                    return;
+                };
+                let event_type = sse
+                    .event
+                    .as_deref()
+                    .or_else(|| value.get("type").and_then(Value::as_str));
+                match event_type {
+                    Some("message_start") => {
+                        if let Some(usage) = value.pointer("/message/usage") {
+                            self.merge_usage(usage);
+                        }
+                    }
+                    Some("message_delta") => {
+                        if let Some(usage) = value.get("usage") {
+                            self.merge_usage(usage);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ProviderFormat::OpenAIResponses => {
+                let Some(value) = parsed else {
+                    self.invalid = true;
+                    return;
+                };
+                if let Some(usage) = value.pointer("/response/usage") {
+                    self.merge_usage(usage);
+                }
+            }
+            _ => {}
         }
     }
 
+    /// Observe arbitrary transport chunking without changing the forwarded
+    /// bytes. An overlarge incomplete frame disables usage capture for this
+    /// stream but never turns observability into a response failure.
     pub(crate) fn observe_sse_chunk(
         &mut self,
         format: ProviderFormat,
         chunk: &[u8],
         max_incomplete_event_bytes: usize,
     ) {
-        if self.terminal_seen {
+        if self.terminal_seen || self.committed {
             return;
         }
         // Copy at most one bounded frame at a time. This avoids retaining an
@@ -318,7 +586,7 @@ impl NativeStreamMonitor {
 
             // The framer's own rule, one byte at a time: every blank-line form,
             // and a lone CR decided by the byte after it, which opens the next
-            // event (LF LF and CRLF CRLF alone missed every other form).
+            // event (Batch A; LF LF and CRLF CRLF alone missed every other form).
             if let Some(end) = crate::stream_sse::event_end_after_push(&self.incomplete_event) {
                 let next = self.incomplete_event.split_off(end);
                 let event = std::mem::replace(&mut self.incomplete_event, next);
@@ -332,9 +600,9 @@ impl NativeStreamMonitor {
 
     /// The stream has ended: what the chunk framer still holds is closed input,
     /// so an event whose blank line ends in a lone CR is complete now; on live
-    /// input it waited for a byte that never came.
+    /// input it waited for a byte that never came (Batch A).
     pub(crate) fn observe_sse_end(&mut self, format: ProviderFormat) {
-        if self.terminal_seen || self.discarding_oversized_event {
+        if self.terminal_seen || self.committed || self.discarding_oversized_event {
             return;
         }
         if crate::stream_sse::is_one_complete_sse_event(&self.incomplete_event) {
@@ -349,7 +617,7 @@ impl NativeStreamMonitor {
         raw_event: &[u8],
         max_event_bytes: usize,
     ) {
-        if self.terminal_seen {
+        if self.terminal_seen || self.committed {
             return;
         }
         if raw_event.len() > max_event_bytes {
@@ -358,6 +626,220 @@ impl NativeStreamMonitor {
         }
         self.observe_sse_event(format, raw_event);
     }
+
+    pub(crate) async fn record_success_once(&mut self, attribution: &TokenUsageAttribution) {
+        if let Some(write) = self.prepare_success_write(attribution) {
+            write.record().await;
+        }
+    }
+
+    pub(crate) async fn record_judge_once(&mut self, attribution: &TokenUsageAttribution) {
+        if let Some(write) =
+            self.prepare_usage_write(attribution, mw_core::observability::UsagePurpose::Judge)
+        {
+            write.record().await;
+        }
+    }
+
+    /// Claim accounting synchronously, retaining the parser's terminal state
+    /// and committed latch even if the caller drops the asynchronous write.
+    pub(crate) fn prepare_success_write(
+        &mut self,
+        attribution: &TokenUsageAttribution,
+    ) -> Option<OwnedTokenUsageWrite> {
+        self.prepare_usage_write(attribution, mw_core::observability::UsagePurpose::Request)
+    }
+
+    pub(crate) fn prepare_usage_write(
+        &mut self,
+        attribution: &TokenUsageAttribution,
+        purpose: mw_core::observability::UsagePurpose,
+    ) -> Option<OwnedTokenUsageWrite> {
+        if self.committed {
+            return None;
+        }
+        self.committed = true;
+        if self.invalid || !self.terminal_success {
+            return None;
+        }
+        let store = attribution.store.as_ref()?;
+        let prompt_tokens = self.counters.input.unwrap_or(0);
+        let completion_tokens = self.counters.output.unwrap_or(0);
+        let total_tokens = match self.counters.total {
+            Some(total) => total,
+            None => prompt_tokens.checked_add(completion_tokens)?,
+        };
+        if total_tokens == 0 {
+            return None;
+        }
+        Some(OwnedTokenUsageWrite {
+            store: store.clone(),
+            row: TokenUsage {
+                provider: attribution.provider.clone(),
+                model: attribution.model.clone(),
+                upstream_model: attribution.upstream_model.clone(),
+                purpose,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cache_creation_input_tokens: self.counters.cache_creation_input.unwrap_or(0),
+                cache_read_input_tokens: self.counters.cache_read_input.unwrap_or(0),
+                cache_creation_1h_input_tokens: self.counters.cache_creation_1h_input.unwrap_or(0),
+                cache_tokens_in_prompt: self.counters.cache_in_prompt,
+                // Presence, not value: an explicitly supplied zero is a
+                // reported cache field, a missing one is not. The numbers
+                // themselves, their pricing and the counters are unchanged.
+                cache_read_reported: Some(self.counters.cache_read_input.is_some()),
+                cache_write_reported: Some(self.counters.cache_creation_input.is_some()),
+                input_output_complete: Some(
+                    self.counters.input.is_some() && self.counters.output.is_some(),
+                ),
+                recorded_at: 0,
+                record_price: Default::default(),
+            },
+            journal_route: attribution.journal_route.clone(),
+        })
+    }
+
+    fn merge_usage(&mut self, usage: &Value) {
+        // Streaming Chat commonly sends `usage: null` on intermediate chunks.
+        if usage.is_null() {
+            return;
+        }
+        match parse_usage(usage) {
+            Ok(parsed) => {
+                merge_counter(&mut self.counters.input, parsed.input);
+                merge_counter(&mut self.counters.output, parsed.output);
+                merge_counter(&mut self.counters.total, parsed.total);
+                merge_counter(
+                    &mut self.counters.cache_creation_input,
+                    parsed.cache_creation_input,
+                );
+                merge_counter(&mut self.counters.cache_read_input, parsed.cache_read_input);
+                merge_counter(
+                    &mut self.counters.cache_creation_1h_input,
+                    parsed.cache_creation_1h_input,
+                );
+                merge_counter(&mut self.counters.cache_in_prompt, parsed.cache_in_prompt);
+            }
+            Err(()) => self.invalid = true,
+        }
+    }
+}
+
+fn merge_counter<T>(current: &mut Option<T>, update: Option<T>) {
+    if update.is_some() {
+        *current = update;
+    }
+}
+
+fn parse_usage(usage: &Value) -> Result<UsageCounters, ()> {
+    let Some(object) = usage.as_object() else {
+        return Err(());
+    };
+    let direct_cache_read = parse_alias(object, &["cache_read_input_tokens"])?;
+    let nested_cache_read = parse_nested_alias(
+        object,
+        &["prompt_tokens_details", "input_tokens_details"],
+        "cached_tokens",
+    )?;
+    let cache_creation_input = parse_alias(object, &["cache_creation_input_tokens"])?;
+    // Cached tokens named inside the input details are part of the input
+    // count; Anthropic's own keys count them beside it. Both present (a
+    // gateway in front of Claude) counts as inside, so no token is priced twice.
+    let cache_in_prompt = if nested_cache_read.is_some() {
+        Some(true)
+    } else if direct_cache_read.is_some() || cache_creation_input.is_some() {
+        Some(false)
+    } else {
+        None
+    };
+    Ok(UsageCounters {
+        input: parse_alias(object, &["prompt_tokens", "input_tokens"])?,
+        output: parse_alias(object, &["completion_tokens", "output_tokens"])?,
+        total: parse_alias(object, &["total_tokens"])?,
+        cache_creation_input,
+        cache_read_input: merge_equal(direct_cache_read, nested_cache_read)?,
+        cache_creation_1h_input: anthropic_1h_cache_write(object),
+        cache_in_prompt,
+    })
+}
+
+/// Anthropic's `cache_creation.ephemeral_1h_input_tokens`. Read leniently: the
+/// breakdown only splits a write total that is already counted, so a
+/// malformed one is ignored rather than invalidating the usage.
+fn anthropic_1h_cache_write(object: &serde_json::Map<String, Value>) -> Option<u32> {
+    object
+        .get("cache_creation")?
+        .get("ephemeral_1h_input_tokens")
+        .and_then(|value| parse_counter(value).ok())
+}
+
+fn parse_nested_alias(
+    object: &serde_json::Map<String, Value>,
+    parents: &[&str],
+    key: &str,
+) -> Result<Option<u32>, ()> {
+    let mut parsed = None;
+    for parent in parents {
+        let Some(value) = object.get(*parent) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let nested = value.as_object().ok_or(())?;
+        let Some(value) = nested.get(key) else {
+            continue;
+        };
+        parsed = merge_equal(parsed, Some(parse_counter(value)?))?;
+    }
+    Ok(parsed)
+}
+
+fn merge_equal(left: Option<u32>, right: Option<u32>) -> Result<Option<u32>, ()> {
+    match (left, right) {
+        (Some(left), Some(right)) if left != right => Err(()),
+        (Some(value), _) | (_, Some(value)) => Ok(Some(value)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_alias(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<Option<u32>, ()> {
+    let mut parsed = None;
+    for key in keys {
+        let Some(value) = object.get(*key) else {
+            continue;
+        };
+        let value = parse_counter(value)?;
+        if parsed.is_some_and(|existing| existing != value) {
+            return Err(());
+        }
+        parsed = Some(value);
+    }
+    Ok(parsed)
+}
+
+fn parse_counter(value: &Value) -> Result<u32, ()> {
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or(())
+}
+
+fn body_is_error(value: &Value) -> bool {
+    explicit_error(value)
+        || matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("error" | "response.failed" | "response.cancelled")
+        )
+        || matches!(
+            value
+                .get("status")
+                .or_else(|| value.pointer("/response/status"))
+                .and_then(Value::as_str),
+            Some("failed" | "cancelled")
+        )
 }
 
 #[cfg(test)]
@@ -371,11 +853,12 @@ mod tests {
         format!("{event}data: {data}\n\n").into_bytes()
     }
 
-    /// The pass-through monitor's terminal disposition and validity are the
-    /// same whatever blank-line form ends the events and wherever the
-    /// transport splits them. Each stream (terminal or failure, per format),
-    /// with an oversized event first to be skipped or without, is fed in random
-    /// chunks (seeded: `MW_SWEEP_SEED`, `MW_SWEEP_CASES`).
+    /// Batch A (review #26709): the pass-through capture's usage is the same
+    /// whatever blank-line form ends the events and wherever the transport splits
+    /// them. Each stream (usage and a terminal, or a failure, per format), with an
+    /// oversized event first to be skipped or without, is fed in random chunks
+    /// (seeded: `MW_SWEEP_SEED`, `MW_SWEEP_CASES`) and must leave the counters,
+    /// the disposition and the validity the LF stream leaves.
     #[test]
     fn sweep_usage_is_the_same_under_every_blank_line_form_and_split() {
         const BLANKS: [&str; 8] = [
@@ -391,8 +874,10 @@ mod tests {
                     "data: [DONE]",
                 ],
             ),
-            // The terminal alone, right after an oversized event: every byte of it
-            // counts (a lone CR's deciding byte is its first).
+            // The terminal alone, so right after an oversized event: every byte of it
+            // counts (a lone CR's deciding byte is its first). After an oversized
+            // event the capture is invalid and keeps no counters, so the terminal is
+            // what shows a lost byte.
             (
                 "openai terminal first",
                 ProviderFormat::OpenAI,
@@ -466,16 +951,18 @@ mod tests {
                 .into_bytes()
         };
         let observed = |format: &ProviderFormat, chunks: &[&[u8]], limit: usize| {
-            let mut capture = NativeStreamMonitor::default();
+            let mut capture = StreamTokenUsage::default();
             for chunk in chunks {
                 capture.observe_sse_chunk(format.clone(), chunk, limit);
             }
-            // The upstream ends, as the pass-through stream's EOF tells the monitor.
+            // The upstream ends, as the pass-through stream's EOF tells the capture.
             capture.observe_sse_end(format.clone());
             (
+                capture.counters.clone(),
                 capture.terminal_disposition,
                 capture.invalid,
                 capture.terminal_seen,
+                capture.terminal_success,
             )
         };
         let mut wrong = Vec::new();
@@ -492,12 +979,13 @@ mod tests {
                 let lf = render(&all, "\n\n");
                 let baseline = observed(&format, &[&lf], limit);
                 assert!(
-                    baseline.0.is_some(),
+                    baseline.1.is_some(),
                     "{name}: the LF stream reached no terminal: {baseline:?}"
                 );
+                // A failure leaves the capture invalid too, so only this direction holds.
                 assert!(
-                    baseline.1 || !oversized,
-                    "{name}: the LF stream's oversized event left the monitor valid"
+                    baseline.2 || !oversized,
+                    "{name}: the LF stream's oversized event left the capture valid"
                 );
                 for blank in BLANKS {
                     let stream = render(&all, blank);
@@ -536,7 +1024,7 @@ mod tests {
 
     #[test]
     fn malformed_usage_does_not_hide_later_explicit_failure() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(
             ProviderFormat::OpenAI,
             &event(None, r#"{"usage":{"prompt_tokens":-1}}"#),
@@ -569,7 +1057,7 @@ mod tests {
     #[test]
     fn openrouter_in_band_context_overflow_is_flagged() {
         let data = r#"{"id":"gen-1","object":"chat.completion.chunk","created":1,"model":"m","provider":"P","error":{"code":400,"message":"This endpoint's maximum context length is 128000 tokens. However, you requested about 140000 tokens.","metadata":{"error_type":"context_length_exceeded"}},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#;
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(ProviderFormat::OpenAI, &event(None, data));
         assert_eq!(
             capture.take_unreported_failure(),
@@ -582,7 +1070,7 @@ mod tests {
 
     #[test]
     fn rate_limit_in_band_failure_is_not_context_overflow() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(
             ProviderFormat::OpenAI,
             &event(
@@ -601,7 +1089,7 @@ mod tests {
 
     #[test]
     fn anthropic_overloaded_in_band_failure_is_not_context_overflow() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(
             ProviderFormat::Anthropic,
             &event(
@@ -620,7 +1108,7 @@ mod tests {
 
     #[test]
     fn oversized_frame_discard_still_finds_later_error_same_chunk() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         let mut chunk = format!("data: {{\"padding\":\"{}\"}}\n\n", "x".repeat(80)).into_bytes();
         let error = event(Some("error"), r#"{"error":{"message":"private"}}"#);
         let limit = 64;
@@ -641,7 +1129,7 @@ mod tests {
 
     #[test]
     fn oversized_frame_discard_tracks_split_delimiter_before_error() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         let first = format!("data: {{\"padding\":\"{}\"}}\n", "x".repeat(80));
         let error = event(Some("error"), r#"{"error":{"message":"private"}}"#);
         let limit = 64;
@@ -677,7 +1165,7 @@ mod tests {
             ),
             ("future_reason", NativeStreamIncompleteReason::Other),
         ] {
-            let mut capture = NativeStreamMonitor::default();
+            let mut capture = StreamTokenUsage::default();
             capture.observe_sse_event(
                 ProviderFormat::OpenAIResponses,
                 &event(
@@ -702,7 +1190,7 @@ mod tests {
 
     #[test]
     fn responses_explicit_error_precedes_nested_incomplete_status() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(
             ProviderFormat::OpenAIResponses,
             &event(
@@ -721,7 +1209,7 @@ mod tests {
 
     #[test]
     fn chat_finish_reason_is_not_an_authoritative_stream_terminal() {
-        let mut capture = NativeStreamMonitor::default();
+        let mut capture = StreamTokenUsage::default();
         capture.observe_sse_event(
             ProviderFormat::OpenAI,
             &event(None, r#"{"choices":[{"finish_reason":"stop"}]}"#),
@@ -732,5 +1220,905 @@ mod tests {
             capture.terminal_disposition(),
             Some(NativeStreamDisposition::Completed)
         );
+    }
+
+    async fn rows(
+        capture: &mut StreamTokenUsage,
+    ) -> Vec<mw_core::observability::TokenUsageByModelRow> {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        capture
+            .record_success_once(&TokenUsageAttribution::new(
+                Some(store.clone()),
+                "provider",
+                "route",
+                "upstream-model",
+            ))
+            .await;
+        store.read().await.get_token_usage_by_model(60)
+    }
+
+    /// Row 44: the stored record names the model the request was sent to,
+    /// apart from the route it is shown under; an empty model is not one.
+    #[tokio::test]
+    async fn a_usage_record_names_the_model_it_was_sent_to() {
+        for (sent, expected) in [("claude-haiku-5-5", Some("claude-haiku-5-5")), ("  ", None)] {
+            let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let mut capture = StreamTokenUsage::default();
+            capture.observe_sse_event(
+                ProviderFormat::OpenAI,
+                &event(
+                    None,
+                    r#"{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#,
+                ),
+            );
+            capture.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+            capture
+                .record_success_once(&TokenUsageAttribution::new(
+                    Some(store.clone()),
+                    "haiku",
+                    "fast",
+                    sent,
+                ))
+                .await;
+            let pairs = store.read().await.usage_binding_models(60);
+            let expected: std::collections::HashSet<(String, String)> = expected
+                .map(|model| ("haiku".to_string(), model.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(pairs, expected, "sent {sent:?}");
+            let rows = store.read().await.get_token_usage_by_model(60);
+            assert_eq!(
+                (rows[0].provider.as_str(), rows[0].model.as_str()),
+                ("haiku", "fast")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_accepts_usage_after_finish_before_done_once() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let attribution =
+            TokenUsageAttribution::new(Some(store.clone()), "provider", "route", "upstream-model");
+        let mut capture = StreamTokenUsage::default();
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(None, r#"{"choices":[{"finish_reason":"stop"}]}"#),
+        );
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#,
+            ),
+        );
+        capture.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(None, r#"{"usage":{"total_tokens":999}}"#),
+        );
+        capture.record_success_once(&attribution).await;
+        capture.record_success_once(&attribution).await;
+        let captured = store.read().await.get_token_usage_by_model(60);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].prompt_tokens, 11);
+        assert_eq!(captured[0].completion_tokens, 7);
+        assert_eq!(captured[0].total_tokens, 18);
+        assert_eq!(captured[0].cache_read_input_tokens, 0);
+    }
+
+    /// The record a capture would store, with the cache fields the per-model
+    /// rows do not carry.
+    fn raw_row(capture: &mut StreamTokenUsage) -> TokenUsage {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        capture
+            .prepare_success_write(&TokenUsageAttribution::new(
+                Some(store),
+                "provider",
+                "route",
+                "upstream-model",
+            ))
+            .expect("a complete, successful usage")
+            .row
+    }
+
+    #[test]
+    fn openai_shaped_cached_tokens_are_counted_inside_the_prompt() {
+        let mut chat = StreamTokenUsage::default();
+        chat.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+            ),
+        );
+        chat.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        let row = raw_row(&mut chat);
+        assert_eq!(row.cache_read_input_tokens, 5);
+        assert_eq!(row.cache_tokens_in_prompt, Some(true));
+
+        // A gateway in front of Claude that sends both shapes counts as
+        // inside, so no cached token is priced twice.
+        let mut both = StreamTokenUsage::default();
+        both.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"cache_read_input_tokens":5,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+            ),
+        );
+        both.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert_eq!(raw_row(&mut both).cache_tokens_in_prompt, Some(true));
+    }
+
+    #[tokio::test]
+    async fn chat_and_responses_capture_nested_cached_tokens() {
+        let mut chat = StreamTokenUsage::default();
+        chat.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+            ),
+        );
+        chat.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        let chat_rows = rows(&mut chat).await;
+        assert_eq!(chat_rows[0].cache_read_input_tokens, 5);
+
+        let mut responses = StreamTokenUsage::default();
+        responses.observe_sse_event(
+            ProviderFormat::OpenAIResponses,
+            &event(
+                Some("response.completed"),
+                r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":13,"output_tokens":2,"total_tokens":15,"input_tokens_details":{"cached_tokens":9}}}}"#,
+            ),
+        );
+        let responses_rows = rows(&mut responses).await;
+        assert_eq!(responses_rows[0].cache_read_input_tokens, 9);
+    }
+
+    #[test]
+    fn anthropic_cache_counts_sit_beside_the_input_with_their_1h_part() {
+        let start = |usage: &str| {
+            event(
+                Some("message_start"),
+                &format!(r#"{{"type":"message_start","message":{{"usage":{usage}}}}}"#),
+            )
+        };
+        let finish = |capture: &mut StreamTokenUsage| {
+            capture.observe_sse_event(
+                ProviderFormat::Anthropic,
+                &event(
+                    Some("message_delta"),
+                    r#"{"type":"message_delta","usage":{"output_tokens":6}}"#,
+                ),
+            );
+            capture.observe_sse_event(
+                ProviderFormat::Anthropic,
+                &event(Some("message_stop"), r#"{"type":"message_stop"}"#),
+            );
+        };
+
+        let mut split = StreamTokenUsage::default();
+        split.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &start(
+                r#"{"input_tokens":20,"cache_creation_input_tokens":8,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":3}}"#,
+            ),
+        );
+        finish(&mut split);
+        let split = [raw_row(&mut split)];
+        assert_eq!(split[0].cache_creation_input_tokens, 8);
+        assert_eq!(split[0].cache_creation_1h_input_tokens, 3);
+        assert_eq!(split[0].cache_tokens_in_prompt, Some(false));
+
+        // The breakdown only splits a total already counted: a malformed one
+        // is ignored and the usage stays valid.
+        let mut malformed = StreamTokenUsage::default();
+        malformed.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &start(
+                r#"{"input_tokens":20,"cache_creation_input_tokens":8,"cache_creation":{"ephemeral_1h_input_tokens":"three"}}"#,
+            ),
+        );
+        finish(&mut malformed);
+        let malformed = [raw_row(&mut malformed)];
+        assert_eq!(malformed[0].cache_creation_input_tokens, 8);
+        assert_eq!(malformed[0].cache_creation_1h_input_tokens, 0);
+
+        // No cache keys at all: nothing says how they were counted.
+        let mut plain = StreamTokenUsage::default();
+        plain.observe_sse_event(ProviderFormat::Anthropic, &start(r#"{"input_tokens":20}"#));
+        finish(&mut plain);
+        assert_eq!(raw_row(&mut plain).cache_tokens_in_prompt, None);
+    }
+
+    /// Absent cache fields and an explicit zero are different facts even
+    /// though both leave the token numbers at zero. The flags record which
+    /// one the stream showed; counters and inside-prompt semantics stay as
+    /// they were.
+    #[test]
+    fn cache_presence_flags_distinguish_absent_from_explicit_zero() {
+        let start = |usage: &str| {
+            event(
+                Some("message_start"),
+                &format!(r#"{{"type":"message_start","message":{{"usage":{usage}}}}}"#),
+            )
+        };
+        let finish = |capture: &mut StreamTokenUsage| {
+            capture.observe_sse_event(
+                ProviderFormat::Anthropic,
+                &event(
+                    Some("message_delta"),
+                    r#"{"type":"message_delta","usage":{"output_tokens":6}}"#,
+                ),
+            );
+            capture.observe_sse_event(
+                ProviderFormat::Anthropic,
+                &event(Some("message_stop"), r#"{"type":"message_stop"}"#),
+            );
+        };
+
+        let mut absent = StreamTokenUsage::default();
+        absent.observe_sse_event(ProviderFormat::Anthropic, &start(r#"{"input_tokens":20}"#));
+        finish(&mut absent);
+        let absent = raw_row(&mut absent);
+        assert_eq!(absent.cache_read_reported, Some(false));
+        assert_eq!(absent.cache_write_reported, Some(false));
+        assert_eq!(
+            (
+                absent.prompt_tokens,
+                absent.completion_tokens,
+                absent.total_tokens,
+                absent.cache_read_input_tokens,
+                absent.cache_creation_input_tokens,
+                absent.cache_tokens_in_prompt,
+            ),
+            (20, 6, 26, 0, 0, None)
+        );
+
+        let mut zero = StreamTokenUsage::default();
+        zero.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &start(
+                r#"{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#,
+            ),
+        );
+        finish(&mut zero);
+        let zero = raw_row(&mut zero);
+        assert_eq!(zero.cache_read_reported, Some(true));
+        assert_eq!(zero.cache_write_reported, Some(true));
+        assert_eq!(zero.cache_read_input_tokens, 0);
+        assert_eq!(zero.cache_creation_input_tokens, 0);
+        assert_eq!(zero.cache_tokens_in_prompt, Some(false));
+        assert_eq!(zero.total_tokens, 26);
+    }
+
+    /// A nested read with no write alias alongside it reports only the read.
+    #[test]
+    fn streaming_nested_read_without_a_write_reports_only_the_read() {
+        let mut chat = StreamTokenUsage::default();
+        chat.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+            ),
+        );
+        chat.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        let row = raw_row(&mut chat);
+        assert_eq!(row.cache_read_reported, Some(true));
+        assert_eq!(row.cache_write_reported, Some(false));
+        assert_eq!(row.cache_read_input_tokens, 5);
+        assert_eq!(row.cache_creation_input_tokens, 0);
+        assert_eq!(row.total_tokens, 18);
+        assert_eq!(row.cache_tokens_in_prompt, Some(true));
+    }
+
+    /// Buffered bodies go through the same capture, so the flags describe
+    /// what the body supplied rather than what the numbers happen to be.
+    #[test]
+    fn buffered_body_capture_preserves_cache_presence() {
+        let row = raw_row(&mut StreamTokenUsage::from_json_body(
+            br#"{"usage":{"input_tokens":20,"output_tokens":6}}"#,
+        ));
+        assert_eq!(
+            (row.cache_read_reported, row.cache_write_reported),
+            (Some(false), Some(false))
+        );
+        assert_eq!(row.total_tokens, 26);
+        assert_eq!(row.cache_read_input_tokens, 0);
+
+        let row = raw_row(&mut StreamTokenUsage::from_json_body(
+            br#"{"usage":{"input_tokens":20,"output_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#,
+        ));
+        assert_eq!(
+            (row.cache_read_reported, row.cache_write_reported),
+            (Some(true), Some(true))
+        );
+        assert_eq!(row.total_tokens, 26);
+
+        let row = raw_row(&mut StreamTokenUsage::from_json_body(
+            br#"{"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":5}}}"#,
+        ));
+        assert_eq!(
+            (row.cache_read_reported, row.cache_write_reported),
+            (Some(true), Some(false))
+        );
+        assert_eq!(row.cache_read_input_tokens, 5);
+        assert_eq!(row.cache_tokens_in_prompt, Some(true));
+    }
+
+    #[tokio::test]
+    async fn null_usage_is_ignored_but_error_and_malformed_frames_invalidate_capture() {
+        let usage = event(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        );
+
+        let mut null_usage = StreamTokenUsage::default();
+        null_usage.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(None, r#"{"choices":[{"delta":{}}],"usage":null}"#),
+        );
+        null_usage.observe_sse_event(ProviderFormat::OpenAI, &usage);
+        null_usage.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert_eq!(rows(&mut null_usage).await[0].total_tokens, 5);
+
+        let mut explicit_error = StreamTokenUsage::default();
+        explicit_error.observe_sse_event(ProviderFormat::OpenAI, &usage);
+        explicit_error.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(Some("error"), r#"{"error":{"message":"failed"}}"#),
+        );
+        explicit_error.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert!(rows(&mut explicit_error).await.is_empty());
+
+        let mut malformed = StreamTokenUsage::default();
+        malformed.observe_sse_event(ProviderFormat::OpenAI, &usage);
+        malformed.observe_sse_event(ProviderFormat::OpenAI, &event(None, "{not-json"));
+        malformed.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert!(rows(&mut malformed).await.is_empty());
+
+        let mut invalid_utf8 = StreamTokenUsage::default();
+        invalid_utf8.observe_sse_event(ProviderFormat::OpenAI, b"data: \xff\n\n");
+        invalid_utf8.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert!(rows(&mut invalid_utf8).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anthropic_merges_split_usage_and_cache_counters() {
+        let mut capture = StreamTokenUsage::default();
+        capture.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &event(
+                Some("message_start"),
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":8,"cache_read_input_tokens":4}}}"#,
+            ),
+        );
+        capture.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &event(
+                Some("message_delta"),
+                r#"{"type":"message_delta","usage":{"output_tokens":6}}"#,
+            ),
+        );
+        capture.observe_sse_event(
+            ProviderFormat::Anthropic,
+            &event(Some("message_stop"), r#"{"type":"message_stop"}"#),
+        );
+        let rows = rows(&mut capture).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens, 26);
+        assert_eq!(rows[0].cache_creation_input_tokens, 8);
+        assert_eq!(rows[0].cache_read_input_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn responses_requires_completed_status_and_complete_valid_counters() {
+        let mut incomplete = StreamTokenUsage::default();
+        incomplete.observe_sse_event(
+            ProviderFormat::OpenAIResponses,
+            &event(
+                Some("response.incomplete"),
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#,
+            ),
+        );
+        let incomplete_rows = rows(&mut incomplete).await;
+        assert_eq!(incomplete_rows.len(), 1);
+        assert_eq!(incomplete_rows[0].prompt_tokens, 3);
+        assert_eq!(incomplete_rows[0].completion_tokens, 2);
+        assert_eq!(incomplete_rows[0].total_tokens, 5);
+
+        let mut invalid = StreamTokenUsage::default();
+        invalid.observe_sse_event(
+            ProviderFormat::OpenAIResponses,
+            &event(
+                Some("response.completed"),
+                r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":"3","output_tokens":2,"total_tokens":5}}}"#,
+            ),
+        );
+        assert!(rows(&mut invalid).await.is_empty());
+
+        let mut negative = StreamTokenUsage::default();
+        negative.observe_sse_event(
+            ProviderFormat::OpenAIResponses,
+            &event(
+                Some("response.completed"),
+                r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":-1,"output_tokens":2,"total_tokens":1}}}"#,
+            ),
+        );
+        assert!(rows(&mut negative).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_byte_chunks_capture_only_after_terminal() {
+        let bytes = event(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        );
+        let done = event(None, "[DONE]");
+        let mut capture = StreamTokenUsage::default();
+        for byte in bytes.iter().chain(done.iter()) {
+            capture.observe_sse_chunk(ProviderFormat::OpenAI, &[*byte], 1024);
+        }
+        let rows = rows(&mut capture).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn bounded_chunk_parser_handles_many_frames_and_rejects_huge_complete_frame() {
+        let mut burst = Vec::new();
+        for _ in 0..512 {
+            burst.extend_from_slice(b": keepalive\n\n");
+        }
+        burst.extend_from_slice(&event(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        ));
+        burst.extend_from_slice(&event(None, "[DONE]"));
+        let mut capture = StreamTokenUsage::default();
+        capture.observe_sse_chunk(ProviderFormat::OpenAI, &burst, 256);
+        assert_eq!(rows(&mut capture).await[0].total_tokens, 5);
+
+        let mut oversized = StreamTokenUsage::default();
+        let huge = event(
+            None,
+            &format!(
+                r#"{{"choices":[],"padding":"{}","usage":{{"prompt_tokens":3,"completion_tokens":2}}}}"#,
+                "x".repeat(1024)
+            ),
+        );
+        oversized.observe_sse_chunk(ProviderFormat::OpenAI, &huge, 128);
+        oversized.observe_sse_chunk(ProviderFormat::OpenAI, &event(None, "[DONE]"), 128);
+        assert!(oversized.invalid);
+        assert!(oversized.incomplete_event.is_empty());
+        assert!(rows(&mut oversized).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_invalid_or_truncated_usage_records_nothing() {
+        let mut missing = StreamTokenUsage::default();
+        missing.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            ),
+        );
+        assert!(rows(&mut missing).await.is_empty());
+
+        let mut truncated = StreamTokenUsage::default();
+        truncated.observe_sse_chunk(ProviderFormat::OpenAI, b"data: {xxxxxxxx", 4);
+        truncated.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        assert!(rows(&mut truncated).await.is_empty());
+    }
+
+    /// A catalogue with one priced model for the journaling tests.
+    fn journal_catalog_with(
+        provider: &str,
+        model: &str,
+        input: f64,
+        output: f64,
+    ) -> mw_core::models_dev::Catalog {
+        let mut catalog = mw_core::models_dev::Catalog::empty();
+        catalog.fetched_at = "2026-10-17T00:00:00Z".into();
+        let mut entry = mw_core::models_dev::ProviderEntry::default();
+        entry.models.insert(
+            model.into(),
+            mw_core::models_dev::ModelEntry {
+                cost: Some(mw_core::models_dev::CostEntry {
+                    input,
+                    output,
+                    cache_read: None,
+                    cache_write: None,
+                    tiers: Default::default(),
+                    tiers_unusable_above: None,
+                }),
+                ..Default::default()
+            },
+        );
+        catalog.providers.insert(provider.into(), entry);
+        catalog
+    }
+
+    fn journal_config_with_binding(
+        name: &str,
+        endpoint: &str,
+        model: &str,
+        override_id: Option<&str>,
+    ) -> mw_core::config::ModelWardenConfig {
+        let mut config = mw_core::config::ModelWardenConfig::default_valid();
+        config.route.insert(
+            "costs".into(),
+            vec![mw_core::config::ProviderConfig {
+                name: name.into(),
+                endpoint: endpoint.into(),
+                model: model.into(),
+                models_dev_provider: override_id.map(str::to_string),
+                ..mw_core::config::ProviderConfig::default()
+            }],
+        );
+        config
+    }
+
+    fn journal_for(
+        dir: &std::path::Path,
+    ) -> Arc<mw_core::observability::usage_journal::UsageJournal> {
+        use mw_core::observability::usage_journal::{AllowedNames, JournalPolicy, UsageJournal};
+        Arc::new(
+            UsageJournal::open_with_allowed_names(
+                dir.to_path_buf(),
+                JournalPolicy::default(),
+                "test-build",
+                AllowedNames {
+                    bindings: ["alpha".to_string()].into(),
+                    routes: ["route".to_string()].into(),
+                    models: ["upstream-model".to_string()].into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn journal_pricing() -> Arc<mw_core::observability::pricing_catalog::RecordPricing> {
+        Arc::new(mw_core::observability::pricing_catalog::RecordPricing::new(
+            journal_config_with_binding(
+                "alpha",
+                "https://gateway.example.test/v1",
+                "route",
+                Some("deepseek"),
+            ),
+            journal_catalog_with("deepseek", "upstream-model", 0.27, 1.1),
+        ))
+    }
+
+    fn journal_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?.to_owned();
+                (name.starts_with("usage-") && name.ends_with(".jsonl")).then_some(path)
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "exactly one day file in {}", dir.display());
+        std::fs::read_to_string(files.remove(0))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Record 11 prompt + 7 completion tokens for the journal tests' binding, route and model.
+    async fn journal_usage(store: &Arc<RwLock<ObservabilityStore>>) {
+        let mut capture = StreamTokenUsage::default();
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#,
+            ),
+        );
+        capture.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        capture
+            .record_success_once(&TokenUsageAttribution::new(
+                Some(store.clone()),
+                "alpha",
+                "route",
+                "upstream-model",
+            ))
+            .await;
+    }
+
+    /// The record the store holds after `journal_usage`, as the producer built it.
+    fn journal_expected_row() -> TokenUsage {
+        TokenUsage {
+            provider: "alpha".into(),
+            model: "route".into(),
+            prompt_tokens: 11,
+            completion_tokens: 7,
+            total_tokens: 18,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_1h_input_tokens: 0,
+            cache_tokens_in_prompt: None,
+            // Legacy construction: this row only prices, and the flags are
+            // metadata that pricing ignores.
+            cache_read_reported: None,
+            cache_write_reported: None,
+            recorded_at: 0,
+            input_output_complete: Some(true),
+            upstream_model: Some("upstream-model".into()),
+            purpose: mw_core::observability::UsagePurpose::Request,
+            record_price: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_usage_is_journaled_with_its_record_time_price() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let dir = temp.path().join("logs");
+        let journal = journal_for(&dir);
+        let pricing = journal_pricing();
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        store.write().await.set_usage_attachment(Some(Arc::new(
+            mw_core::observability::usage_attachment::UsageAttachment::new(
+                journal.clone(),
+                pricing.clone(),
+            ),
+        )));
+        journal_usage(&store).await;
+        journal.flush().unwrap();
+        let lines = journal_lines(&dir);
+        let usage_lines: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|line| line["kind"] == "usage")
+            .collect();
+        assert_eq!(usage_lines.len(), 1, "one usage line");
+        let expected = pricing
+            .price(&journal_expected_row())
+            .expect("the record is priced");
+        assert_eq!(
+            usage_lines[0]["price"]["total_cost"].as_f64(),
+            Some(expected.total_cost)
+        );
+        let recorded = store.read().await.get_token_usage_by_model(60);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            (
+                recorded[0].provider.as_str(),
+                recorded[0].model.as_str(),
+                recorded[0].total_tokens
+            ),
+            ("alpha", "route", 18)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_journal_line_without_an_attachment() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        journal_usage(&store).await;
+        let recorded = store.read().await.get_token_usage_by_model(60);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].total_tokens, 18);
+    }
+
+    #[tokio::test]
+    async fn seeded_property_accounting_invariants_across_protocols_and_store_pricing() {
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x018_0004_AC07);
+        let cases: usize = std::env::var("MW_SWEEP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let mut s = seed;
+        let mut next_u64 = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let pricing = journal_pricing();
+        for case in 0..cases {
+            let input_t = ((next_u64() % 10_000) + 1) as u32;
+            let cached_t = ((next_u64() % input_t as u64) + 1) as u32;
+            let cache_write_t = ((next_u64() % 2_000) + 1) as u32;
+            let output_t = ((next_u64() % 4_000) + 1) as u32;
+            let tool_prompt_t = ((next_u64() % 1_500) + 1) as u32;
+
+            // 1) OpenAI Responses `response.incomplete` (max_output_tokens) preserves full usage + cost.
+            let inc_event = format!(
+                "event: response.incomplete\ndata: {}\n\n",
+                serde_json::json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp-inc",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {
+                            "input_tokens": input_t + cached_t,
+                            "input_tokens_details": {"cached_tokens": cached_t},
+                            "output_tokens": output_t
+                        }
+                    }
+                })
+            );
+            let mut cap = StreamTokenUsage::default();
+            cap.observe_sse_event(ProviderFormat::OpenAIResponses, inc_event.as_bytes());
+            assert!(
+                matches!(
+                    cap.terminal_disposition(),
+                    Some(NativeStreamDisposition::Incomplete(
+                        NativeStreamIncompleteReason::MaxOutputTokens
+                    ))
+                ),
+                "seed={seed:#x} case={case}: incomplete reason not preserved"
+            );
+            let store_inc = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let tmp_inc = mw_core::sensitive_file::private_test_tempdir().unwrap();
+            let dir_inc = tmp_inc.path().join("inc");
+            let journal_inc = journal_for(&dir_inc);
+            let attachment_inc = Arc::new(
+                mw_core::observability::usage_attachment::UsageAttachment::new(
+                    journal_inc.clone(),
+                    pricing.clone(),
+                ),
+            );
+            store_inc
+                .write()
+                .await
+                .set_usage_attachment(Some(attachment_inc));
+            let attr = TokenUsageAttribution::new(
+                Some(store_inc.clone()),
+                "alpha",
+                "route",
+                "upstream-model",
+            );
+            cap.record_success_once(&attr).await;
+            journal_inc.flush().unwrap();
+            let rec_inc = store_inc.read().await.get_token_usage_by_model(60);
+            assert_eq!(
+                rec_inc.len(),
+                1,
+                "seed={seed:#x} case={case}: response.incomplete usage dropped!"
+            );
+            assert_eq!(rec_inc[0].completion_tokens, u64::from(output_t));
+            assert_eq!(rec_inc[0].cache_read_input_tokens, u64::from(cached_t));
+            let inc_usage_lines: Vec<serde_json::Value> = journal_lines(&dir_inc)
+                .into_iter()
+                .filter(|line| line["kind"] == "usage")
+                .collect();
+            assert_eq!(inc_usage_lines.len(), 1);
+            assert!(
+                inc_usage_lines[0]["price"]["total_cost"]
+                    .as_f64()
+                    .is_some_and(|cost| cost > 0.0),
+                "seed={seed:#x} case={case}: response.incomplete cost missing: {:?}",
+                inc_usage_lines[0]
+            );
+
+            // 2) Gemini `toolUsePromptTokenCount` normalized via native Gemini normalizer
+            // must preserve prompt_tokens and NEVER freeze $0.00 with unpriced=false.
+            let gemini_raw = serde_json::json!({
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 0,
+                    "toolUsePromptTokenCount": tool_prompt_t,
+                    "candidatesTokenCount": output_t
+                }
+            });
+            let gemini_normalized = crate::native_gemini::Normalizer::new("gemini-2.5-pro")
+                .convert(gemini_raw, false)
+                .expect("native Gemini response normalizes");
+            let mut gem_cap =
+                StreamTokenUsage::from_json_body(&serde_json::to_vec(&gemini_normalized).unwrap());
+            let store_gem = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let tmp_gem = mw_core::sensitive_file::private_test_tempdir().unwrap();
+            let dir_gem = tmp_gem.path().join("gem");
+            let journal_gem = journal_for(&dir_gem);
+            store_gem.write().await.set_usage_attachment(Some(Arc::new(
+                mw_core::observability::usage_attachment::UsageAttachment::new(
+                    journal_gem.clone(),
+                    pricing.clone(),
+                ),
+            )));
+            gem_cap
+                .record_success_once(&TokenUsageAttribution::new(
+                    Some(store_gem.clone()),
+                    "alpha",
+                    "route",
+                    "upstream-model",
+                ))
+                .await;
+            journal_gem.flush().unwrap();
+            let rec_gem = store_gem.read().await.get_token_usage_by_model(60);
+            assert_eq!(rec_gem.len(), 1);
+            assert!(
+                rec_gem[0].prompt_tokens >= u64::from(tool_prompt_t),
+                "seed={seed:#x} case={case}: toolUsePromptTokenCount lost: {:?}",
+                rec_gem[0]
+            );
+            let gem_usage_lines: Vec<serde_json::Value> = journal_lines(&dir_gem)
+                .into_iter()
+                .filter(|line| line["kind"] == "usage")
+                .collect();
+            assert_eq!(gem_usage_lines.len(), 1);
+            assert!(
+                gem_usage_lines[0]["price"]["total_cost"]
+                    .as_f64()
+                    .is_some_and(|cost| cost > 0.0),
+                "seed={seed:#x} case={case}: Gemini toolUsePrompt frozen at $0.00! {:?}",
+                gem_usage_lines[0]["price"]
+            );
+
+            // Also verify incomplete usage (total > 0 without prompt/completion breakdown)
+            // never freezes `$0.00` as if priced cleanly.
+            let mut incomplete_row = journal_expected_row();
+            incomplete_row.prompt_tokens = 0;
+            incomplete_row.completion_tokens = 0;
+            incomplete_row.total_tokens = tool_prompt_t;
+            incomplete_row.input_output_complete = Some(false);
+            assert!(
+                pricing.price(&incomplete_row).is_none(),
+                "seed={seed:#x} case={case}: incomplete zero-split usage must stay unpriced instead of freezing $0.00"
+            );
+
+            // 3) Hybrid gateway `cached_tokens` + `cache_creation_input_tokens` bills cache write cleanly.
+            let hybrid_body = serde_json::json!({
+                "id": "chatcmpl-hybrid",
+                "usage": {
+                    "prompt_tokens": input_t + cached_t,
+                    "completion_tokens": output_t,
+                    "total_tokens": input_t + cached_t + output_t,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "cache_creation_input_tokens": cache_write_t
+                }
+            });
+            let mut hyb_cap =
+                StreamTokenUsage::from_json_body(&serde_json::to_vec(&hybrid_body).unwrap());
+            let store_hyb = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let tmp_hyb = mw_core::sensitive_file::private_test_tempdir().unwrap();
+            let dir_hyb = tmp_hyb.path().join("hyb");
+            let journal_hyb = journal_for(&dir_hyb);
+            store_hyb.write().await.set_usage_attachment(Some(Arc::new(
+                mw_core::observability::usage_attachment::UsageAttachment::new(
+                    journal_hyb.clone(),
+                    pricing.clone(),
+                ),
+            )));
+            hyb_cap
+                .record_success_once(&TokenUsageAttribution::new(
+                    Some(store_hyb.clone()),
+                    "alpha",
+                    "route",
+                    "upstream-model",
+                ))
+                .await;
+            journal_hyb.flush().unwrap();
+            let rec_hyb = store_hyb.read().await.get_token_usage_by_model(60);
+            assert_eq!(rec_hyb.len(), 1);
+            assert_eq!(
+                rec_hyb[0].cache_creation_input_tokens,
+                u64::from(cache_write_t)
+            );
+            let hyb_usage_lines: Vec<serde_json::Value> = journal_lines(&dir_hyb)
+                .into_iter()
+                .filter(|line| line["kind"] == "usage")
+                .collect();
+            assert_eq!(hyb_usage_lines.len(), 1);
+            assert!(
+                hyb_usage_lines[0]["price"]["cache_cost"]
+                    .as_f64()
+                    .is_some_and(|cost| cost > 0.0),
+                "seed={seed:#x} case={case}: hybrid cache write billed at $0.00! {:?}",
+                hyb_usage_lines[0]["price"]
+            );
+        }
     }
 }

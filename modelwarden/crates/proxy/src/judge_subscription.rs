@@ -24,9 +24,23 @@ pub(crate) const MAX_JUDGE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct PreparedJudgeRequest {
     pub(crate) url: String,
     pub(crate) body: Value,
+    pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) chatgpt_subscription: bool,
     /// The transport actually sent (observation input).
     pub(crate) transport: ProviderTransport,
+}
+
+impl PreparedJudgeRequest {
+    pub(crate) fn apply_headers(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        if self.headers.is_empty() {
+            builder
+        } else {
+            builder.headers(self.headers.clone())
+        }
+    }
 }
 
 /// Select the actual Judge transport, by the same rule as the slot paths: a
@@ -71,17 +85,45 @@ pub(crate) fn prepare_request(
         ProviderTransport::ChatCompletions
         | ProviderTransport::AnthropicMessages
         | ProviderTransport::GeminiGenerateContent => supplied_body,
-        ProviderTransport::OpenAiResponses => responses_body(supplied_body),
+        ProviderTransport::OpenAiResponses => {
+            responses_body(supplied_body, resolved.judge_parameters.as_ref())
+        }
     };
 
-    // Judge's generic builder adds a fixed temperature. A slot known not to
-    // take it (declared on its provider model, or learned from an earlier
-    // rejection by this model) gets none; unknown support keeps it.
-    if !chatgpt_subscription
-        && temperature_unsupported(config, resolved)
-        && let Some(object) = body.as_object_mut()
-    {
-        object.remove("temperature");
+    // Judge's generic builder adds a fixed temperature. A slot whose provider
+    // model declares it unsupported gets none (including nested
+    // `generationConfig.temperature` on Gemini). Then the fields this
+    // (endpoint, model, protocol) was proven to refuse are dropped or renamed
+    // (`mw_core::request_fields`); a declaration that the model takes
+    // `temperature` wins over a learned drop. Unknown support keeps the body.
+    if !chatgpt_subscription {
+        let declared = declared_temperature(config, resolved);
+        if declared == Some(false)
+            && let Some(object) = body.as_object_mut()
+        {
+            object.remove("temperature");
+            if let Some(generation_config) = object
+                .get_mut("generationConfig")
+                .and_then(Value::as_object_mut)
+            {
+                generation_config.remove("temperature");
+            }
+        }
+        // Mistral Chat Completions accepts `random_seed` instead of `seed`.
+        if transport == ProviderTransport::ChatCompletions
+            && crate::forward::is_mistral_endpoint(&resolved.endpoint)
+            && let Some(object) = body.as_object_mut()
+            && let Some(seed) = object.remove("seed")
+        {
+            object.entry("random_seed").or_insert(seed);
+        }
+        mw_core::request_fields::FieldFacts::global().apply(
+            &resolved.endpoint,
+            &resolved.model,
+            transport,
+            &mut body,
+            |fix| !(declared == Some(true) && fix.field() == "temperature"),
+        );
     }
 
     if chatgpt_subscription {
@@ -111,6 +153,15 @@ pub(crate) fn prepare_request(
         chatgpt_subscription,
         &mut body,
     );
+    // Anthropic extended thinking (`thinking.type == "enabled"` or
+    // `thinking.budget_tokens`) rejects fixed `temperature: 0.1` (`BUG-019-12`).
+    if transport == ProviderTransport::AnthropicMessages
+        && (body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled")
+            || body.pointer("/thinking/budget_tokens").is_some())
+        && let Some(object) = body.as_object_mut()
+    {
+        object.remove("temperature");
+    }
 
     let url = if chatgpt_subscription {
         crate::forward::chatgpt_subscription_responses_url(&resolved.endpoint)
@@ -134,9 +185,21 @@ pub(crate) fn prepare_request(
         supplied_url
     };
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    let _ = config;
+    if let Some(session_value) = mw_core::config::opencode_session_header_value(
+        &resolved.endpoint,
+        "",
+        &format!("judge:{}", resolved.model),
+    ) && let Ok(header_value) = reqwest::header::HeaderValue::from_str(&session_value)
+    {
+        headers.insert(mw_core::config::OPENCODE_SESSION_HEADER, header_value);
+    }
+
     PreparedJudgeRequest {
         url,
         body,
+        headers,
         chatgpt_subscription,
         transport,
     }
@@ -176,6 +239,7 @@ pub(crate) fn effort_rejection_retry_body(
     config: &ModelWardenConfig,
     resolved: &ProviderConfig,
     prepared: &PreparedJudgeRequest,
+    sent: &Value,
     status: u16,
     error_body: &[u8],
 ) -> Option<Value> {
@@ -184,30 +248,40 @@ pub(crate) fn effort_rejection_retry_body(
     {
         return None;
     }
-    let mut stripped = prepared.body.clone();
+    // When a Chat Completions host rejects `reasoning_effort` alongside
+    // function tools and explicitly directs us to `/v1/responses`, do not
+    // strip the user's configured effort on Chat Completions — let the caller
+    // switch to Responses with the effort preserved.
+    if prepared.transport == ProviderTransport::ChatCompletions
+        && ProviderTransport::pinned_for(&resolved.format, &resolved.endpoint).is_none()
+        && mw_core::judge_core::is_responses_shaped_error(
+            status,
+            &String::from_utf8_lossy(error_body),
+        )
+    {
+        return None;
+    }
+    let mut stripped = sent.clone();
     let removed = crate::thinking_profiles::strip_effort_fields(stripped.as_object_mut()?);
     if removed.is_empty() {
         return None;
     }
     let store = mw_core::thinking_learned::global_learned_thinking_store();
-    let learned = crate::thinking_profiles::parse_supported_levels(error_body)
-        .is_some_and(|profile| store.learn(&resolved.model, profile));
+    let parsed_profile = crate::thinking_profiles::parse_supported_levels(error_body);
+    let learned = parsed_profile
+        .as_ref()
+        .is_some_and(|profile| store.learn(&resolved.model, profile.clone()));
     let mut rebuilt = stripped.clone();
-    if store.lookup(&resolved.model).is_some() {
-        let transport = actual_transport(resolved, &prepared.body);
+    if parsed_profile.is_some() && store.lookup(&resolved.model).is_some() {
         crate::judge_effort::apply_judge_reasoning_effort(
             config,
             resolved,
-            transport,
+            prepared.transport,
             false,
             &mut rebuilt,
         );
     }
-    let retry = if rebuilt != prepared.body {
-        rebuilt
-    } else {
-        stripped
-    };
+    let retry = if rebuilt != *sent { rebuilt } else { stripped };
     tracing::warn!(
         model = %resolved.model,
         removed_fields = ?removed,
@@ -221,127 +295,81 @@ pub(crate) fn effort_rejection_retry_body(
     Some(retry)
 }
 
-/// Models that answered a Judge request's `temperature` with a 400 (Anthropic
-/// deprecates the parameter from Claude 4.7 on), learned for the life of the
-/// process and keyed by model id, as the learned thinking store is.
-static TEMPERATURE_REJECTED: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Whether this Judge slot is known not to take `temperature`: the operator's
-/// declaration on the slot's provider model first (the source forwarding reads
-/// first), then a rejection this model gave earlier in the process. Unknown
-/// support keeps the parameter.
-pub(crate) fn temperature_unsupported(
-    config: &ModelWardenConfig,
-    resolved: &ProviderConfig,
-) -> bool {
-    if let Some(declared) = resolved
+/// Whether the slot's provider model declares `temperature` support (the
+/// source forwarding reads first); `None` when it says nothing.
+fn declared_temperature(config: &ModelWardenConfig, resolved: &ProviderConfig) -> Option<bool> {
+    resolved
         .provider_ref
         .as_deref()
         .and_then(|reference| config.provider_models.get(reference))
         .and_then(|model| model.capabilities.as_ref())
         .and_then(|capabilities| capabilities.temperature)
-    {
-        return !declared;
-    }
-    TEMPERATURE_REJECTED
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .contains(&resolved.model)
 }
 
-/// A 400 whose error names `temperature` as deprecated or unsupported, for
-/// example Anthropic's "`temperature` is deprecated for this model." or
-/// OpenAI's "Unsupported parameter: 'temperature' is not supported with this
-/// model.". Any other 400 (a bad range, a missing field) is not one.
-///
-/// Only the parsed error's own `message` and `param` are read, never the raw
-/// body: some hosts echo request content in a validation error, and the Judge
-/// prompt carries attacker-chosen tool arguments, so a crafted argument saying
-/// "temperature unsupported" must not make an unrelated 400 look like this.
-pub(crate) fn rejects_temperature(status: u16, error_body: &[u8]) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(error_body) else {
-        return false;
-    };
-    // Anthropic and OpenAI nest the error under `error`; some compatible hosts
-    // put `message` at the top level.
-    let error = value
-        .get("error")
-        .filter(|error| error.is_object())
-        .unwrap_or(&value);
-    let Some(message) = error.get("message").and_then(Value::as_str) else {
-        return false;
-    };
-    let message = message.to_ascii_lowercase();
-    let names_temperature = error.get("param").and_then(Value::as_str) == Some("temperature")
-        || message.contains("temperature");
-    names_temperature
-        && [
-            "deprecated",
-            "unsupported",
-            "not supported",
-            "does not support",
-        ]
-        .iter()
-        .any(|phrase| message.contains(phrase))
-}
-
-/// Remember a `temperature` rejection by this model, so later Judge requests
-/// to it are prepared without the parameter. Returns whether it was one.
-pub(crate) fn learn_temperature_rejection(
+/// The body to resend when the host refused one optional field of `sent`
+/// (`mw_core::request_fields::classify_rejection`: parsed fields only, the
+/// protocol's own lists, a rename only from the structured `param`/`loc`).
+/// Never a resend that undoes the prepared body's own spelling, so two
+/// rejections cannot bounce a field between its names.
+fn field_rejection_retry_body(
     resolved: &ProviderConfig,
-    status: u16,
-    error_body: &[u8],
-) -> bool {
-    if !rejects_temperature(status, error_body) {
-        return false;
-    }
-    TEMPERATURE_REJECTED
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(resolved.model.clone());
-    true
-}
-
-/// Route parity for the `temperature` that forwarding drops for a binding
-/// whose capability says false: when the Judge host rejects it, the request
-/// is resent once without it and the model is remembered. Returns the body to
-/// resend, or `None` when the rejection is not about `temperature` or the sent
-/// body had none (so a second rejection never loops).
-pub(crate) fn temperature_rejection_retry_body(
-    resolved: &ProviderConfig,
-    sent_body: &Value,
+    prepared: &PreparedJudgeRequest,
+    sent: &Value,
     status: u16,
     error_body: &[u8],
 ) -> Option<Value> {
-    if !learn_temperature_rejection(resolved, status, error_body) {
+    if prepared.chatgpt_subscription {
         return None;
     }
-    let mut stripped = sent_body.clone();
-    stripped.as_object_mut()?.remove("temperature")?;
+    let fix =
+        mw_core::request_fields::classify_rejection(prepared.transport, status, error_body, sent)?;
+    if let mw_core::request_fields::FieldFix::Rename { to, .. } = fix
+        && prepared.body.get(to).is_some()
+    {
+        return None;
+    }
+    let mut retry = sent.clone();
+    if !fix.apply(&mut retry) {
+        return None;
+    }
     tracing::warn!(
         model = %resolved.model,
-        "Judge host rejected `temperature`; resending once without it"
+        fix = ?fix,
+        "Judge host refused a request field; resending once with it changed"
     );
-    Some(stripped)
+    Some(retry)
 }
 
-/// Resends one Judge exchange may make after rejections.
-pub(crate) const MAX_JUDGE_RESENDS: usize = 2;
+/// A resend the host accepted proves the fields it changed: they are learned
+/// for this (endpoint, model, protocol), so later requests are prepared with
+/// them. Nothing is learned from a rejection alone.
+fn learn_proven_fields(resolved: &ProviderConfig, prepared: &PreparedJudgeRequest, resent: &Value) {
+    let facts = mw_core::request_fields::FieldFacts::global();
+    for fix in mw_core::request_fields::proven_fixes(prepared.transport, &prepared.body, resent) {
+        facts.learn(&resolved.endpoint, &resolved.model, prepared.transport, fix);
+        tracing::info!(
+            model = %resolved.model,
+            fix = ?fix,
+            "Judge request field learned after an accepted resend"
+        );
+    }
+}
+
+/// Resends one Judge exchange may make after rejections (enough to recover in
+/// one exchange when a host refuses a cap spelling, reasoning effort, and an
+/// optional knob such as `temperature` in sequence).
+pub(crate) const MAX_JUDGE_RESENDS: usize = 3;
 
 /// The body to resend after a rejected Judge request, at most
-/// [`MAX_JUDGE_RESENDS`] times per exchange. The first resend answers an effort or a `temperature` rejection
-/// of the original body. A second is allowed only for a `temperature`
-/// rejection of the first resend, which is a different parameter, so an effort
-/// retry that the host then refuses for `temperature` still ends in a judged
-/// call rather than one fail-open evaluation. Neither can repeat itself: the
-/// effort retry reads only the original body, and a body without
-/// `temperature` gets no `temperature` resend. After the last resend a
-/// `temperature` rejection is still learned for the next request.
+/// [`MAX_JUDGE_RESENDS`] times per exchange; each resend builds on the last.
+///
+/// Any resend may answer either an effort rejection (learning supported levels
+/// and re-resolving or stripping the effort field while preserving earlier
+/// field fixes) or a refused optional field (`field_rejection_retry_body`).
+///
+/// Both resend loops call this again after every resend with that resend's
+/// status, so a 2xx after a resend is where its changes are proven and
+/// learned (`learn_proven_fields`); the loops need nothing else.
 pub(crate) fn rejection_retry_body(
     config: &ModelWardenConfig,
     resolved: &ProviderConfig,
@@ -351,21 +379,22 @@ pub(crate) fn rejection_retry_body(
     status: u16,
     error_body: &[u8],
 ) -> Option<Value> {
-    match (resends, resent) {
-        (resends, _) if resends >= MAX_JUDGE_RESENDS => {
-            learn_temperature_rejection(resolved, status, error_body);
-            None
+    if (200..300).contains(&status) {
+        if let Some(resent) = resent {
+            learn_proven_fields(resolved, prepared, resent);
         }
-        (0, _) => effort_rejection_retry_body(config, resolved, prepared, status, error_body)
-            .or_else(|| {
-                temperature_rejection_retry_body(resolved, &prepared.body, status, error_body)
-            }),
-        (1, Some(resent)) => temperature_rejection_retry_body(resolved, resent, status, error_body),
-        _ => {
-            learn_temperature_rejection(resolved, status, error_body);
-            None
-        }
+        return None;
     }
+    if resends >= MAX_JUDGE_RESENDS {
+        return None;
+    }
+    let sent = resent.unwrap_or(&prepared.body);
+    if let Some(retry) =
+        effort_rejection_retry_body(config, resolved, prepared, sent, status, error_body)
+    {
+        return Some(retry);
+    }
+    field_rejection_retry_body(resolved, prepared, sent, status, error_body)
 }
 
 /// Read a successful Judge response with a hard byte ceiling. Subscription
@@ -385,7 +414,7 @@ pub(crate) async fn read_success_body(
 
 /// A failed judge body read: the message callers already use and, when the
 /// transport failed while reading, its error, so the observer can label the
-/// POST. The error itself is never shown.
+/// POST (U26 T4, Coordinator #12902). The error itself is never shown.
 #[derive(Debug)]
 pub(crate) struct BodyReadError {
     pub(crate) message: String,
@@ -437,7 +466,7 @@ async fn read_bounded_body(response: reqwest::Response) -> Result<Vec<u8>, BodyR
 /// The single-shot driver initially supplies Chat-shaped Judge messages.
 /// Reuse the shared Judge builder to preserve the constitution and native
 /// tool transcript rules instead of maintaining another wire conversion.
-fn responses_body(body: Value) -> Value {
+fn responses_body(body: Value, params: Option<&mw_core::config::ModelParameters>) -> Value {
     if body.get("input").is_some() {
         return body;
     }
@@ -449,7 +478,7 @@ fn responses_body(body: Value) -> Value {
     else {
         return body;
     };
-    let mut converted = mw_core::judge_core::build_responses_body(
+    let mut converted = mw_core::judge_core::build_responses_body_with_params(
         body.get("model")
             .and_then(Value::as_str)
             .unwrap_or_default(),
@@ -459,6 +488,7 @@ fn responses_body(body: Value) -> Value {
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(0),
         body.get("tools").is_some(),
+        params,
     );
     for key in ["reasoning", "reasoning_effort", "reasoningEffort"] {
         if let Some(value) = body.get(key) {
@@ -470,9 +500,12 @@ fn responses_body(body: Value) -> Value {
 
 fn collapse_completed_sse(body: &[u8]) -> Result<Vec<u8>, String> {
     std::str::from_utf8(body).map_err(|_| "invalid ChatGPT Responses SSE encoding".to_string())?;
-    let mut remaining = body.to_vec();
-    while let Some(frame) = crate::stream_sse::drain_next_complete_sse_event(&mut remaining) {
-        let Some(event) = crate::stream_sse::parse_sse(&frame) else {
+    // The whole body has arrived, so it is closed input: a last event whose
+    // blank line ends in a lone CR is complete (review #27036).
+    let mut offset = 0;
+    while let Some((start, end)) = crate::stream_sse::next_sse_event_bounds(body, offset, true) {
+        offset = end;
+        let Some(event) = crate::stream_sse::parse_sse(&body[start..end]) else {
             continue;
         };
         let data = event.data.trim();
@@ -540,6 +573,69 @@ mod tests {
 
     const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
+    fn subscription_body(terminal: &str) -> String {
+        let text = r#"{"verdict":"allow"}"#;
+        let status = if terminal == "response.completed" {
+            "completed"
+        } else {
+            "failed"
+        };
+        let events = [
+            (
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "output_index": 0,
+                    "content_index": 0, "delta": text}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"type": "response.output_item.done", "output_index": 0,
+                    "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}]}}),
+            ),
+            (
+                terminal,
+                json!({"type": terminal, "response": {"id": "resp_1", "status": status,
+                    "output": [], "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}}),
+            ),
+        ];
+        events
+            .iter()
+            .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+            .collect()
+    }
+
+    /// review #27036, the judge subscription's row of the line-end sweep: the
+    /// body is read whole, so it is closed input. Whatever its line ends, and
+    /// when its last event ends in a lone CR too, it collapses to the LF form's
+    /// verdict body or error.
+    #[test]
+    fn a_subscription_body_collapses_the_same_under_any_line_end() {
+        use crate::stream_sse::line_end_sweep::{mixed, shown, sweep};
+        let completed = subscription_body("response.completed");
+        assert!(
+            collapse_completed_sse(completed.as_bytes()).is_ok(),
+            "the LF fixture collapses"
+        );
+        let (seed, mut rng, cases) = sweep(40);
+        for lf in [completed, subscription_body("response.failed")] {
+            let expected = collapse_completed_sse(lf.as_bytes());
+            for case in 0..cases {
+                let body = mixed(lf.as_bytes(), &mut rng, case % 2 == 0);
+                assert_eq!(
+                    collapse_completed_sse(&body),
+                    expected,
+                    "seed={seed} case={case}: {}",
+                    shown(&body)
+                );
+            }
+        }
+    }
+
     /// A judge that answers every POST with `head` and then keeps the
     /// connection open without sending more.
     async fn raw_judge(head: &'static str) -> String {
@@ -559,8 +655,11 @@ mod tests {
         format!("http://{address}/v1/chat/completions")
     }
 
-    /// The typed body error leaves the message callers see exactly as before,
-    /// through the measured response wrapper.
+    /// review #12928: the typed body error (U26 T4) leaves the message callers
+    /// see exactly as before, through the measured response wrapper. A
+    /// success read the connection ended is the transport failure a failed
+    /// send is, never an answer without a verdict (review #22106); a complete
+    /// body the reader cannot take stays an invalid verdict.
     #[tokio::test]
     async fn a_failed_body_read_keeps_the_callers_message() {
         const STALLED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
@@ -581,7 +680,7 @@ mod tests {
                 STALLED,
                 true,
                 false,
-                "judge response read failed".to_string(),
+                "transport: judge request timed out".to_string(),
             ),
             (
                 STALLED,
@@ -593,7 +692,7 @@ mod tests {
                 OVERSIZED,
                 true,
                 false,
-                "judge response exceeds 8388608 byte limit".to_string(),
+                "invalid verdict: judge response exceeds 8388608 byte limit".to_string(),
             ),
             (
                 OVERSIZED,
@@ -601,7 +700,7 @@ mod tests {
                 false,
                 "judge response exceeds 8388608 byte limit".to_string(),
             ),
-            (NOT_SSE, true, true, not_sse),
+            (NOT_SSE, true, true, format!("invalid verdict: {not_sse}")),
         ] {
             let url = raw_judge(head).await;
             let response = crate::judge_observer::send_request(
@@ -618,7 +717,18 @@ mod tests {
             .await
             .expect("the headers arrive");
             let read = if success {
-                response.read_success_body(chatgpt).await
+                response
+                    .read_success_body(chatgpt)
+                    .await
+                    .map_err(|error| match error {
+                        mw_core::judge_core::JudgeAttemptError::Transport(text) => {
+                            format!("transport: {text}")
+                        }
+                        mw_core::judge_core::JudgeAttemptError::InvalidVerdict(text) => {
+                            format!("invalid verdict: {text}")
+                        }
+                        other => format!("{other:?}"),
+                    })
             } else {
                 response.read_error_body().await
             };
@@ -668,8 +778,12 @@ mod tests {
         .expect("declared test config")
     }
 
+    /// The pre-learner `temperature` cases, now read by the shared learner
+    /// (`mw_core::request_fields`): each `true` is a drop of `temperature`,
+    /// each `false` no fix at all.
     #[test]
-    fn temperature_rejections_are_recognised_by_their_message() {
+    fn temperature_rejections_are_recognised_by_their_parsed_fields() {
+        let sent = judge_body("claude-temperature-cases");
         for (status, body, expected) in [
             (
                 400,
@@ -729,9 +843,15 @@ mod tests {
                 true,
             ),
         ] {
+            let fix = mw_core::request_fields::classify_rejection(
+                ProviderTransport::AnthropicMessages,
+                status,
+                body.as_bytes(),
+                &sent,
+            );
             assert_eq!(
-                rejects_temperature(status, body.as_bytes()),
-                expected,
+                fix,
+                expected.then_some(mw_core::request_fields::FieldFix::Drop("temperature")),
                 "{status} {body}"
             );
         }
@@ -775,36 +895,108 @@ mod tests {
     }
 
     #[test]
-    fn a_temperature_rejection_resends_once_without_it_and_is_remembered() {
+    fn a_refused_field_is_resent_once_and_learned_only_after_the_host_accepts() {
+        let config = config();
         let model = "claude-learned-temperature-test";
         let slot = anthropic_slot(model, None);
         let body = judge_body(model);
+        let prepared = prepare_request(&config, &slot, false, MESSAGES_URL.into(), body.clone());
         let rejection = br#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}"#;
 
-        // Another 400 is not about temperature: no resend, nothing learned.
-        assert!(
-            temperature_rejection_retry_body(
-                &slot,
-                &body,
-                400,
-                br#"{"error":{"message":"max_tokens: Field required"}}"#
-            )
-            .is_none()
-        );
-        assert!(!temperature_unsupported(&config(), &slot));
+        // Another 400 is not about a listed field: no resend.
+        let other = br#"{"error":{"message":"max_tokens: Field required"}}"#;
+        assert!(rejection_retry_body(&config, &slot, &prepared, None, 0, 400, other).is_none());
 
-        let retry =
-            temperature_rejection_retry_body(&slot, &body, 400, rejection).expect("one resend");
+        let retry = rejection_retry_body(&config, &slot, &prepared, None, 0, 400, rejection)
+            .expect("one resend");
         assert!(retry.get("temperature").is_none());
         assert_eq!(retry["max_tokens"], 512);
         assert_eq!(retry["messages"], body["messages"]);
         // A body that already has no temperature is never resent for it.
-        assert!(temperature_rejection_retry_body(&slot, &retry, 400, rejection).is_none());
+        assert!(
+            rejection_retry_body(&config, &slot, &prepared, Some(&retry), 1, 400, rejection)
+                .is_none()
+        );
+        // A rejection alone teaches nothing.
+        let again = prepare_request(&config, &slot, false, MESSAGES_URL.into(), body.clone());
+        assert_eq!(again.body["temperature"], 0.1);
 
-        // Later requests to the same model are prepared without it.
-        assert!(temperature_unsupported(&config(), &slot));
-        let prepared = prepare_request(&config(), &slot, false, MESSAGES_URL.into(), body);
-        assert!(prepared.body.get("temperature").is_none());
+        // The host accepted the resend: proven, and later requests to this
+        // endpoint and model are prepared without it.
+        assert!(
+            rejection_retry_body(&config, &slot, &prepared, Some(&retry), 1, 200, b"{}").is_none()
+        );
+        let learned = prepare_request(&config, &slot, false, MESSAGES_URL.into(), body.clone());
+        assert!(learned.body.get("temperature").is_none());
+        assert_eq!(learned.body["max_tokens"], 512);
+        // Another endpoint serving the same model learned nothing.
+        let elsewhere = ProviderConfig {
+            endpoint: "https://gateway.example.test".into(),
+            ..anthropic_slot(model, None)
+        };
+        let other = prepare_request(&config, &elsewhere, false, MESSAGES_URL.into(), body);
+        assert_eq!(other.body["temperature"], 0.1);
+    }
+
+    /// The terra failure (11-28): a Chat slot whose model wants
+    /// `max_completion_tokens`. The cap is renamed, never dropped, and the
+    /// rename is learned once the host accepts it.
+    #[test]
+    fn a_chat_cap_rejection_renames_the_cap_and_is_learned_on_success() {
+        let config = config();
+        let slot = ProviderConfig {
+            endpoint: "https://judge.example.test/v1".into(),
+            model: "chat-cap-rename-test".into(),
+            format: ProviderFormat::OpenAI,
+            ..ProviderConfig::default()
+        };
+        let body = json!({"model": "chat-cap-rename-test", "max_tokens": 1024, "temperature": 0.1,
+            "messages": [{"role": "user", "content": "review"}]});
+        let url = "https://judge.example.test/v1/chat/completions".to_string();
+        let prepared = prepare_request(&config, &slot, false, url.clone(), body.clone());
+        assert_eq!(prepared.transport, ProviderTransport::ChatCompletions);
+        let terra = br#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#;
+        let retry = rejection_retry_body(&config, &slot, &prepared, None, 0, 400, terra)
+            .expect("one resend");
+        assert_eq!(retry["max_completion_tokens"], 1024);
+        assert!(retry.get("max_tokens").is_none());
+        assert_eq!(retry["temperature"], 0.1);
+        // The same model then refuses `temperature`: the second resend keeps
+        // the renamed cap.
+        let temperature = br#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.1 with this model.","param":"temperature","code":"unsupported_value"}}"#;
+        let second =
+            rejection_retry_body(&config, &slot, &prepared, Some(&retry), 1, 400, temperature)
+                .expect("second resend");
+        assert_eq!(second["max_completion_tokens"], 1024);
+        assert!(second.get("temperature").is_none());
+        // Re-rejecting an already-renamed field produces no further resend.
+        assert!(
+            rejection_retry_body(&config, &slot, &prepared, Some(&second), 2, 400, terra).is_none()
+        );
+        // Accepted: both are learned and the next request is sent right.
+        assert!(
+            rejection_retry_body(&config, &slot, &prepared, Some(&second), 2, 200, b"{}").is_none()
+        );
+        let next = prepare_request(&config, &slot, false, url.clone(), body.clone());
+        assert_eq!(next.body["max_completion_tokens"], 1024);
+        assert!(next.body.get("max_tokens").is_none());
+        assert!(next.body.get("temperature").is_none());
+
+        // review #22981 point 2: the host goes back to `max_tokens`. One
+        // resend proves it, and the learned direction of the pair is
+        // replaced: a fresh prepare sends `max_tokens` again.
+        let back = br#"{"error":{"message":"Unsupported parameter: 'max_completion_tokens' is not supported with this model. Use 'max_tokens' instead.","type":"invalid_request_error","param":"max_completion_tokens","code":"unsupported_parameter"}}"#;
+        let reversal =
+            rejection_retry_body(&config, &slot, &next, None, 0, 400, back).expect("one resend");
+        assert_eq!(reversal["max_tokens"], 1024);
+        assert!(reversal.get("max_completion_tokens").is_none());
+        assert!(
+            rejection_retry_body(&config, &slot, &next, Some(&reversal), 1, 200, b"{}").is_none()
+        );
+        let fresh = prepare_request(&config, &slot, false, url, body);
+        assert_eq!(fresh.body["max_tokens"], 1024);
+        assert!(fresh.body.get("max_completion_tokens").is_none());
+        assert!(fresh.body.get("temperature").is_none());
     }
 
     #[test]
@@ -903,14 +1095,13 @@ mod tests {
     fn anthropic_slot_keeps_its_messages_body_and_uses_the_forward_url() {
         let resolved = ProviderConfig {
             endpoint: "https://judge.example.test/api/anthropic".into(),
-            model: "judge".into(),
+            model: "claude-sonnet-4-6".into(),
             format: ProviderFormat::Anthropic,
-            // No effort field is ever written onto a Messages body yet.
             judge_reasoning_effort: Some(mw_core::thinking::ThinkingLevel::High),
             ..ProviderConfig::default()
         };
         let body = mw_core::judge_core::build_messages_body(
-            "judge",
+            "claude-sonnet-4-6",
             &[
                 mw_core::judge_core::JudgeWireMessage::system("sys"),
                 mw_core::judge_core::JudgeWireMessage::user("review"),
@@ -933,7 +1124,9 @@ mod tests {
             prepared.url,
             "https://judge.example.test/api/anthropic/v1/messages"
         );
-        assert_eq!(prepared.body, body);
+        let mut expected = body;
+        expected["output_config"] = json!({"effort": "high"});
+        assert_eq!(prepared.body, expected);
         assert!(!prepared.chatgpt_subscription);
         // A Responses-looking body cannot re-derive another wire either.
         assert_eq!(
@@ -972,14 +1165,13 @@ mod tests {
     fn native_gemini_slot_keeps_its_body_and_uses_the_native_url() {
         let resolved = ProviderConfig {
             endpoint: "https://judge.example.test/v1beta/models".into(),
-            model: "judge".into(),
+            model: "gemini-3".into(),
             format: ProviderFormat::Gemini,
-            // No effort field is ever written onto a Gemini body yet.
             judge_reasoning_effort: Some(mw_core::thinking::ThinkingLevel::High),
             ..ProviderConfig::default()
         };
         let body = mw_core::judge_core::build_gemini_body(
-            "judge",
+            "gemini-3",
             &[
                 mw_core::judge_core::JudgeWireMessage::system("sys"),
                 mw_core::judge_core::JudgeWireMessage::user("review"),
@@ -997,9 +1189,11 @@ mod tests {
         assert_eq!(prepared.transport, ProviderTransport::GeminiGenerateContent);
         assert_eq!(
             prepared.url,
-            "https://judge.example.test/v1beta/models/judge:generateContent"
+            "https://judge.example.test/v1beta/models/gemini-3:generateContent"
         );
-        assert_eq!(prepared.body, body);
+        let mut expected = body;
+        expected["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": "high"});
+        assert_eq!(prepared.body, expected);
         assert!(!prepared.chatgpt_subscription);
         assert_eq!(
             actual_transport(&resolved, &json!({"input": []})),
@@ -1114,5 +1308,157 @@ mod tests {
         }
         let truncated = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}";
         assert!(collapse_completed_sse(truncated).is_err());
+    }
+
+    #[test]
+    fn prepare_request_omits_opencode_session_header_for_non_opencode_endpoint() {
+        let config = ModelWardenConfig::default_valid();
+        let non_opencode = ProviderConfig {
+            name: "openai_judge".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            model: "gpt-6.1-terra".into(),
+            ..Default::default()
+        };
+        let prepared_openai = prepare_request(
+            &config,
+            &non_opencode,
+            false,
+            "https://api.openai.com/v1/chat/completions".into(),
+            json!({"model": "gpt-6.1-terra", "messages": []}),
+        );
+        assert!(prepared_openai.headers.is_empty());
+    }
+
+    #[test]
+    fn effort_rejection_defers_to_responses_fallback_when_host_directs_to_responses() {
+        let config = ModelWardenConfig::default_valid();
+        let resolved = ProviderConfig {
+            name: "openai_judge".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            model: "gpt-6.1-terra".into(),
+            judge_reasoning_effort: Some(mw_core::thinking::ThinkingLevel::Medium),
+            ..Default::default()
+        };
+        let chat_prepared = prepare_request(
+            &config,
+            &resolved,
+            false,
+            "https://api.openai.com/v1/chat/completions".into(),
+            json!({"model": "gpt-6.1-terra", "messages": [], "tools": []}),
+        );
+        let openai_400 = br#"{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-6.1-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.","type":"invalid_request_error"}}"#;
+        assert!(
+            effort_rejection_retry_body(
+                &config,
+                &resolved,
+                &chat_prepared,
+                &chat_prepared.body,
+                400,
+                openai_400
+            )
+            .is_none(),
+            "Chat Completions 400 pointing to /v1/responses must not strip reasoning_effort"
+        );
+
+        let generic_effort_400 = br#"{"error":{"message":"Unsupported parameter: reasoning_effort is not supported for this model"}}"#;
+        let stripped = effort_rejection_retry_body(
+            &config,
+            &resolved,
+            &chat_prepared,
+            &chat_prepared.body,
+            400,
+            generic_effort_400,
+        )
+        .expect("ordinary effort rejection still strips reasoning_effort");
+        assert!(stripped.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn rejection_retry_preserves_prior_field_fixes_on_effort_retry_and_caps_at_max_resends() {
+        let config = config();
+        let model = "provider-agnostic-chained-effort-retry-test";
+        let slot = ProviderConfig {
+            endpoint: "https://judge.example.test/v1".into(),
+            model: model.into(),
+            format: ProviderFormat::OpenAI,
+            judge_reasoning_effort: Some(mw_core::thinking::ThinkingLevel::Off),
+            ..ProviderConfig::default()
+        };
+        let body = json!({
+            "model": model,
+            "max_tokens": 1024,
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "messages": [{"role": "user", "content": "review"}]
+        });
+        let url = "https://judge.example.test/v1/chat/completions".to_string();
+        let prepared = prepare_request(&config, &slot, false, url.clone(), body.clone());
+        assert_eq!(prepared.body["max_tokens"], 1024);
+        assert_eq!(prepared.body["reasoning_effort"], "off");
+        assert_eq!(prepared.body["temperature"], 0.1);
+
+        // Resend 0: cap rename (`max_tokens` -> `max_completion_tokens`).
+        let cap_400 = br#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#;
+        let first = rejection_retry_body(&config, &slot, &prepared, None, 0, 400, cap_400)
+            .expect("resend 1: cap rename");
+        assert_eq!(first["max_completion_tokens"], 1024);
+        assert!(first.get("max_tokens").is_none());
+        assert_eq!(first["reasoning_effort"], "off");
+
+        // Resend 1: effort 400 MUST run at resends > 0, learn `'none'`, and
+        // preserve `max_completion_tokens`.
+        let effort_400 = br#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'off' with this model. Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}"#;
+        let second =
+            rejection_retry_body(&config, &slot, &prepared, Some(&first), 1, 400, effort_400)
+                .expect("resend 2: effort remap preserves cap rename");
+        assert_eq!(second["max_completion_tokens"], 1024);
+        assert!(second.get("max_tokens").is_none());
+        assert_eq!(second["reasoning_effort"], "none");
+        assert_eq!(second["temperature"], 0.1);
+
+        // Resend 2: temperature drop preserves both prior fixes.
+        let temp_400 = br#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.1 with this model.","param":"temperature","code":"unsupported_value"}}"#;
+        let third =
+            rejection_retry_body(&config, &slot, &prepared, Some(&second), 2, 400, temp_400)
+                .expect("resend 3: temperature drop preserves cap + effort");
+        assert_eq!(third["max_completion_tokens"], 1024);
+        assert_eq!(third["reasoning_effort"], "none");
+        assert!(third.get("temperature").is_none());
+
+        // Hard bound: resends == MAX_JUDGE_RESENDS stops even on a fresh field.
+        let top_p_400 = br#"{"error":{"message":"Unsupported parameter: 'top_p' is not supported with this model.","param":"top_p","code":"unsupported_parameter"}}"#;
+        assert!(
+            rejection_retry_body(
+                &config,
+                &slot,
+                &prepared,
+                Some(&third),
+                MAX_JUDGE_RESENDS,
+                400,
+                top_p_400
+            )
+            .is_none(),
+            "hard resend cap must stop further resends"
+        );
+
+        // 200 proves field fixes; subsequent prepare_request sends all three
+        // learned adaptations on the first attempt with zero 400s.
+        assert!(
+            rejection_retry_body(
+                &config,
+                &slot,
+                &prepared,
+                Some(&third),
+                MAX_JUDGE_RESENDS,
+                200,
+                b"{}"
+            )
+            .is_none()
+        );
+        let next = prepare_request(&config, &slot, false, url, body);
+        assert_eq!(next.body["max_completion_tokens"], 1024);
+        assert!(next.body.get("max_tokens").is_none());
+        assert_eq!(next.body["reasoning_effort"], "none");
+        assert!(next.body.get("temperature").is_none());
     }
 }

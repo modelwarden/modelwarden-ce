@@ -871,8 +871,8 @@ mod tests {
                 "parent-only environment variable leaked: {forbidden}"
             );
         }
-        // CoreFoundation may add this one runtime variable after native
-        // startup, at most once; the filter must not hide a duplicate.
+        // CoreFoundation may add this one runtime variable after native startup,
+        // at most once; the filter must not hide a duplicate (review #7045).
         #[cfg(target_os = "macos")]
         assert!(
             names

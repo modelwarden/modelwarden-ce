@@ -1,5 +1,5 @@
 //! Shared shell-command corpus and golden-file helpers for the
-//! the shared command-facts parser.
+//! shared-command-parser plan (T0.3–T0.5).
 //!
 //! Each test binary uses only part of this module.
 #![allow(dead_code)]
@@ -16,8 +16,9 @@ pub const SRC_HEURISTIC_BENIGN: &str = "heuristic_benign";
 pub const SRC_HEURISTIC_ADVERSARIAL: &str = "heuristic_adversarial";
 pub const SRC_PROBES: &str = "probes";
 pub const SRC_MARKERS: &str = "markers";
-/// Harmless compound, heredoc and wrapper scripts. Not
-/// a frozen source: the verdict golden adds it only at the T5.7 fold.
+/// Harmless compound, heredoc and wrapper scripts (shared-command-parser
+/// T2.5). Not a frozen source: the verdict golden adds it only at the T5.7
+/// fold.
 pub const SRC_BENIGN_COMPOUND: &str = "benign_compound";
 
 /// Sources of the frozen goldens. Golden tests select sources from an

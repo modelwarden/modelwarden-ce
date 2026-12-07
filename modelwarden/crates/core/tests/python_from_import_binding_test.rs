@@ -1,7 +1,8 @@
-//! A from-imported call keeps the reasons of its qualified form.
-//! `collect_bindings` read the `import` of `from X import Y` a second time and
-//! rebound `Y` to its bare name, so `from os import unlink; unlink(p)` was Safe
-//! and a heuristic Allow while `os.unlink(p)` was a `python.file_delete` Flag.
+//! U25 (review #13527, Coordinator #13521): a from-imported call keeps the
+//! reasons of its qualified form. `collect_bindings` read the `import` of
+//! `from X import Y` a second time and rebound `Y` to its bare name, so
+//! `from os import unlink; unlink(p)` was Safe and a heuristic Allow while
+//! `os.unlink(p)` was a `python.file_delete` Flag.
 //!
 //! The analysis reasons are checked separately from the engine verdict, so
 //! another rule cannot mask a lost reason. Every source is inert data with
@@ -113,11 +114,11 @@ fn every_alias_of_an_import_list_is_bound() {
     );
 }
 
-/// The fix only adds reasons: a name some checks match bare (`open`, `exec`,
-/// `SourceFileLoader`, `dotenv_values`, `fork`, `bytes`) keeps every reason it
-/// had when the from-import still read as the bare name, even where the
-/// module-qualified name is matched by no check (`codecs.open`, `gzip.open`,
-/// `pty.fork`, `dotenv.dotenv_values`).
+/// The fix only adds reasons (review #13543): a name some checks match bare
+/// (`open`, `exec`, `SourceFileLoader`, `dotenv_values`, `fork`, `bytes`)
+/// keeps every reason it had when the from-import still read as the bare
+/// name, even where the module-qualified name is matched by no check
+/// (`codecs.open`, `gzip.open`, `pty.fork`, `dotenv.dotenv_values`).
 #[test]
 fn a_from_import_keeps_every_reason_of_the_bare_name() {
     let mut wrong = Vec::new();

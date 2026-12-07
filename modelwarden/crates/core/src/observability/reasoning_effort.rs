@@ -36,7 +36,7 @@ pub struct ReasoningEffortResolution {
     /// The binding removed the effort field for this level.
     #[serde(default)]
     pub field_removed: bool,
-    /// Set when the levels came from the models.dev catalog: that
+    /// Set when the levels came from the models.dev catalog (I042.4): that
     /// import's `fetched_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_import: Option<String>,

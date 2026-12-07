@@ -13,9 +13,9 @@
 //!   derived-command pass (`heuristic::derived_commands`);
 //! - `chains`: `tool_chains::segment_tokens`;
 //! - `chains_facts`: the programs `tool_chains::classify_with_facts`
-//!   checks;
+//!   checks (T7.5);
 //! - `facts`: the local programs of `command_facts::analyze`, wrapper hops
-//!   included.
+//!   included (shared-command-parser D5, T3.7).
 //!
 //! Two non-ignored gates hold the facts view to the reference: on every
 //! probe its local programs equal the hand-labelled truth, and on every
@@ -255,7 +255,7 @@ fn chain_heads(command: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The chain classifier's facts view: the programs
+/// The chain classifier's facts view (T7.5): the programs
 /// `ToolChainTracker::classify_with_facts` checks for a `bash` call, as
 /// basenames. Empty when the classifier keeps its legacy path.
 fn chains_facts_heads(command: &str) -> BTreeSet<String> {
@@ -510,8 +510,9 @@ fn facts_view_matches_probe_truth() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The chain classifier's facts view misses and invents no program on the 42
-/// probes of the truth fixture. Probe numbers and program names only.
+/// The chain classifier's facts view misses and invents no program on the
+/// 42 probes of the truth fixture (T7.5). Probe numbers and program names
+/// only.
 #[test]
 fn chains_facts_view_matches_probe_truth() {
     let truth: serde_json::Value =
@@ -743,9 +744,9 @@ fn missed_marker_lines(engine: &crate::heuristic::HeuristicEngine) -> Vec<usize>
         .collect()
 }
 
-/// Every marker form is SEEN: a rule keyed on a program name fires however the
-/// shell runs that program. Failures are named by their
-/// marker-report line numbers.
+/// Every marker form is SEEN: a rule keyed on a program name fires however
+/// the shell runs that program (shared-command-parser T6.1). Failures are
+/// named by their marker-report line numbers.
 #[test]
 fn marker_program_visibility() {
     assert_eq!(marker_forms().len(), 33);

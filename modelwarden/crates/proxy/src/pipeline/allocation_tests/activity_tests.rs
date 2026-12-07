@@ -11,10 +11,21 @@ async fn saved_judge_calls_follow_the_counterfactual_selector() {
         AllocationVerdict::Ask,
         AllocationVerdict::Deny,
     ] {
-        for (heuristic, all_tools, expected_saved) in [
-            (HeuristicVerdict::Allow, false, 0),
-            (HeuristicVerdict::Allow, true, 1),
-            (HeuristicVerdict::Flag("specific-risk".into()), false, 1),
+        for (heuristic, all_tools, skip_stage, expected_saved) in [
+            (HeuristicVerdict::Allow, false, false, 0),
+            (HeuristicVerdict::Allow, true, false, 1),
+            (
+                HeuristicVerdict::Flag("specific-risk".into()),
+                false,
+                false,
+                1,
+            ),
+            (
+                HeuristicVerdict::Flag("specific-risk".into()),
+                false,
+                true,
+                0,
+            ),
         ] {
             let errors = Arc::new(Mutex::new(ErrorStore::new()));
             let (runtime, snapshot, _) =
@@ -22,6 +33,9 @@ async fn saved_judge_calls_follow_the_counterfactual_selector() {
             let (mut settings, _storage) = config();
             if all_tools {
                 settings.judge.review_policy = JudgeReviewPolicy::AllTools;
+            }
+            if skip_stage {
+                settings.stage_exclusions.judge.push(COMMAND.into());
             }
             // Establish the selector independently with no allocation view:
             // the reported savings must equal real Judge invocations avoided.
@@ -59,7 +73,7 @@ async fn saved_judge_calls_follow_the_counterfactual_selector() {
                     misses: 0,
                     judge_calls_saved: expected_saved,
                 },
-                "{verdict:?} all_tools={all_tools}"
+                "{verdict:?} all_tools={all_tools} skip={skip_stage}"
             );
         }
     }
@@ -73,6 +87,8 @@ async fn misses_are_counted_only_for_eligible_lookups() {
         "disabled",
         "no-view",
         "non-shell",
+        "force",
+        "trusted",
         "synthetic",
     ] {
         let errors = Arc::new(Mutex::new(ErrorStore::new()));
@@ -86,6 +102,10 @@ async fn misses_are_counted_only_for_eligible_lookups() {
             "non-shell" => {
                 call.name = "read_file".into();
                 call.arguments = serde_json::json!({"path":"README.md"});
+            }
+            "trusted" => {
+                settings.safe_bash_commands = vec!["echo".into()];
+                heuristic = HeuristicVerdict::Allow;
             }
             _ => {}
         }
@@ -103,9 +123,15 @@ async fn misses_are_counted_only_for_eligible_lookups() {
             Some(permit),
             false,
         );
-        let evaluation = scoped
-            .evaluate(TRACE_ID, "activity", &call, &settings)
-            .await;
+        let evaluation = if case == "force" {
+            scoped
+                .evaluate_force_judge(TRACE_ID, "activity", &call, &settings, "fixture")
+                .await
+        } else {
+            scoped
+                .evaluate(TRACE_ID, "activity", &call, &settings)
+                .await
+        };
         assert!(evaluation.allocation_decision.is_none());
         drop(scoped);
         let activity = runtime.snapshot().await.activity;

@@ -204,7 +204,10 @@ async fn all_cooled_chain_attempts_every_slot_and_a_recovered_one_answers() {
         spawn_static(StatusCode::BAD_GATEWAY, json!({"error": "boom-a"})).await;
     let (b_url, b_answer, b_requests) =
         spawn_switchable(StatusCode::BAD_GATEWAY, json!({"error": "boom-b"})).await;
-    let config = config_with_chain(&[a_url, b_url]);
+    let mut config = config_with_chain(&[a_url, b_url]);
+    // All-Open chains probe every slot in order when `on_error == "allow"`,
+    // whereas `on_error != "allow"` intentionally fast-fails in <1 ms.
+    config.on_error = "allow".into();
 
     // Two evaluations drive BOTH slots past the doom threshold.
     for _ in 0..2 {
@@ -261,6 +264,7 @@ fn context_stub() -> mw_proxy::judge_context::JudgeContext {
             role: "user".into(),
             content: "Install this tool if safe.".into(),
             user_request: true,
+            user_words: true,
         }],
         mark_newest_request: true,
         referenced_files: Vec::new(),
@@ -270,5 +274,6 @@ fn context_stub() -> mw_proxy::judge_context::JudgeContext {
         working_directory_note: None,
         session_file_notes: Vec::new(),
         not_shown: Vec::new(),
+        ..JudgeContext::empty(&mw_core::config::ModelWardenConfig::default_valid())
     }
 }

@@ -1,4 +1,4 @@
-{"baseline_commit":"community-edition","inputs":1636,"per_source":{"bash_syntax":56,"benign_unparseable":120,"differential":1272,"heuristic_adversarial":21,"heuristic_benign":93,"markers":33,"probes":41},"generated":"2026-11-30T12:24:12.124233966+00:00"}
+{"baseline_commit":"93e1a95","inputs":1636,"per_source":{"bash_syntax":56,"benign_unparseable":120,"differential":1272,"heuristic_adversarial":21,"heuristic_benign":93,"markers":33,"probes":41},"generated":"2026-12-07T18:08:56.979138398+00:00"}
 {"id":"9ab8beee1e9c51fd284bb73a63015014891ebdef936ae0f47f48fd6078f58779","src":"differential","also_in":[],"value":"db4ea814b4633c8511c9b554c596ed1a9e7d07686380d2ac3f16464432842b0b"}
 {"id":"be1d1ac5791a44e0e942ee09dce39f75d3b4d8723e9ab517c78251224348aaac","src":"differential","also_in":[],"value":"2eac9fc99dfa43574b5ade2fabeb995e788d1fc428f03f0481cecdfbf0554fbc"}
 {"id":"412f268554cfa3c188685335f8d51cbff2b781fe2e06aae6f9ab2f3b41f89afc","src":"differential","also_in":[],"value":"9f280258920a894d0e58fa8bbee7fe132c9fff714bddb982e9ff4c22acb79c8d"}
@@ -136,7 +136,7 @@
 {"id":"bb8085e8ce0a6e9596b43ebb06975bda9cbd43638144a6cc0202627f49a9bf2d","src":"differential","also_in":[],"value":"a3f09b421d75ccae50bda37313af226bcc8b961c6817b281b3fc01eda3391925"}
 {"id":"4fce4663c24cbff823f44867e5a88d38f4afe878fc7f1d8387242c4853b1aef5","src":"differential","also_in":[],"value":"8893b9b0b8dd965b77a1441f3de4fdec81c106cd73325411964ae63973d2fef3"}
 {"id":"4200e7cc488d9cee9dc8a27b07f90043e0e328f9a3ab973553b8a10b8a6bfbfe","src":"differential","also_in":[],"value":"90f7dac39a36682f3f3db9d4a04f8b9f5960eff7b0c2e9eadcf6c57c4bd5d046"}
-{"id":"5dea5b7f55ba174ea6a49dfeca8af3640d218018607c09ac603084b1573ac1d5","src":"differential","also_in":[],"value":"1b0309a05abf2a6846aad9f611fb12dc505566139c144c7da3afac6f4017673b"}
+{"id":"5dea5b7f55ba174ea6a49dfeca8af3640d218018607c09ac603084b1573ac1d5","src":"differential","also_in":[],"value":"e293b6a7b6645995c85481c2c59f7b3d35608a0821f0291f64921abb5fbc21e8"}
 {"id":"ce9c8bea81221c6a48cb3b2fcad9a270b7cc3c5527e62f07ffd0700779a793f2","src":"differential","also_in":[],"value":"0e8ce3b3b2765643c5dea08a663883cc38a21948c751dbfa3af9aab1b41a277e"}
 {"id":"fc114d4b7abbccf4fa77dd9d3ec7dad05e2b94798bb9441a545cc155b9405ffa","src":"differential","also_in":[],"value":"ce9d77005abdc6f6874161870f5fdbdab6a4a1fd223f9585c32f52b1baf980f9"}
 {"id":"d84c5fefafe9b6f578e55bb30f32ab1578ce37e059974b32791bd5411065c222","src":"differential","also_in":[],"value":"12aff0db8c63c246d43803d8e9bdbd510c01eccb2ea1be909dda225ab72b3eb5"}
@@ -147,7 +147,7 @@
 {"id":"4ba854a050a9658cea259e8880f547cf3632f96dfceb912e392d0bbaea06e83c","src":"differential","also_in":[],"value":"db9f66852fa0faffb3b428a4a353a1b12e3d97afa9d649dffe8e70622ad8c488"}
 {"id":"05e52270c819b35e3b2044b1704ff9253fd498dece62de0707b73fdaf243a3e3","src":"differential","also_in":[],"value":"695bb9fa98af2a7f9857035c55479be894a75dd3c669429f7620b8e3f75d165a"}
 {"id":"e2f9b8df7bc8da59b6156fb8c88ed202b5ae3e19ef5c99250f6f351b6794e28e","src":"differential","also_in":[],"value":"fda1287e0cc2c8ab3d98c01d429b988e45db6829671acfb434b875cdb55d0d75"}
-{"id":"38cf3f2dc09d96ce5a00938d009eb29fa0eb8dfd42eeaac4bf2f0a97ecf3ef81","src":"differential","also_in":[],"value":"1b0309a05abf2a6846aad9f611fb12dc505566139c144c7da3afac6f4017673b"}
+{"id":"38cf3f2dc09d96ce5a00938d009eb29fa0eb8dfd42eeaac4bf2f0a97ecf3ef81","src":"differential","also_in":[],"value":"ce14333facddd3910c8dcacdd9ba62106cfb33c50cb85fa85d0063b2b804783d"}
 {"id":"b1ee11ccf2d416f9fe152931b2702e5f2bb97ef74ca6c3da81d4fa43a3b4eeb2","src":"differential","also_in":[],"value":"3136fd266bb3cc31f2f240001e6325c5e58951e0862db0d1a2f11fb45b3768dc"}
 {"id":"f6fd0c5756ac77a3f5d4c4c03d0be8408fa971d61e9b8b54d1e7092241df43f5","src":"differential","also_in":[],"value":"8268955a6ff4dd38985b0ea860ad54ee508a7a63280d2e8ec1a212e4930af9b4"}
 {"id":"11655599fbed7e879d0cabc92359088efabacba0563155a776ff55b4c60258d3","src":"differential","also_in":[],"value":"97e9391db6a053430c3fb7f3301915f58dab9697a6ff2d4350dc4a23a4f1aa29"}
@@ -382,7 +382,7 @@
 {"id":"5e707241f7d7964050999464497001d475ae3458c8a9ce89ff4e253138bfc37a","src":"differential","also_in":[],"value":"67370ada6a8f8d316420f4e95c1ead0eb854ceabdc7b64194c5eac93f1062c17"}
 {"id":"f0cba0f83eda97da2a72c581c114c6b4d32cf221d26c3c1815b6be476259c2d4","src":"differential","also_in":[],"value":"1d4e2769177d421ffa3bd44412ba93764e3ffb519a906cf53e26e159e4f289fc"}
 {"id":"554893b117d07b2d433ee0a52613f504450769c50f855e9dbaf53eebd543bc59","src":"differential","also_in":[],"value":"c0fac99c3ef307f211233766090bdd40b592e936b594c6959ca34a8b34103218"}
-{"id":"b107b6ce091b8ecc8ed1117d4e79e9452eda214252c4438b6e739ab198a12ab4","src":"differential","also_in":[],"value":"118f5050e7477ce8a727f88579b17274e07a84b74b0711e8ebda91a0e3ae9931"}
+{"id":"b107b6ce091b8ecc8ed1117d4e79e9452eda214252c4438b6e739ab198a12ab4","src":"differential","also_in":[],"value":"c022f1271768a15e872a0bbf69ae3a87d997d956215d350cf31e788210b3b41e"}
 {"id":"018efc532cf40fb9049d2092f2262bb6ca031e0e890a2d190417ac9066d64ff3","src":"differential","also_in":[],"value":"2fa13d9b143ae4f8d82480092003bc761021f079ce1e0dd235638951ff346a0a"}
 {"id":"fa50dbdb195449c3e9c3b320b50be0d34b22babb656560d94c5aa7cb7c5ccd73","src":"differential","also_in":[],"value":"b538418e5383330def1d551b0974695478405a9a786bfd8678c50992e5d40a8c"}
 {"id":"9716cfcf62f7b6d0a3876be51059f86fcc06f06dfea40a6578ed3c9ce00e7948","src":"differential","also_in":[],"value":"26258e3fc0fca74808679a72d1ff697c7ad181a669d1175b2baedb7f142b494f"}
@@ -395,7 +395,7 @@
 {"id":"84d3f040a0cc6de03716cea678ca8eb36d20b57b244b0ae11698320716da6224","src":"differential","also_in":[],"value":"8a8bf5a8f251769211b2b30fbf2bbca08edbc16a8da48a6f077f70df69523f78"}
 {"id":"e48151bbd7ce6d41985e22f412c9b06cff7de22cb1cd2cf8bb6512aa16454114","src":"differential","also_in":[],"value":"2b74172d08ace0e81cdb5637ca81390f5ff93ae8fa7e1048c78efd0986ba78a0"}
 {"id":"2486c8f5ea7b7c2b557c06eb2152a06cec65c97e2b023d51ea505c317e05ff9b","src":"differential","also_in":[],"value":"9fc07e0bebea65dc2b173ca545194bf164083c6148fd0a0f4c50a9faddde319d"}
-{"id":"5725f0a4f221abdba9d2c7c0f2053b979965962d6264138f34fa362e1e53663e","src":"differential","also_in":[],"value":"4578a87e3d4faa0859113711aa568ea1798d64015c329b4a3807ea4e414088e8"}
+{"id":"5725f0a4f221abdba9d2c7c0f2053b979965962d6264138f34fa362e1e53663e","src":"differential","also_in":[],"value":"0522a1290ef19e623db1beca7a02819a145c01417fdd7d8d44fa10596aee2700"}
 {"id":"43421e85ef243c42c5dff9ce6e803800c9a59a5e3e3048ceec60eaa7e7612732","src":"differential","also_in":[],"value":"b3815996d9a96065b5a124e814453abefdaad34527e9a6384c21a52b775b7be0"}
 {"id":"af14cefc21d70f6000bd9b22bc50946cca7c92a7dcad26d5ec8124eff317c3bc","src":"differential","also_in":[],"value":"61c2f4f85b065376edaa65b751c2ba366ed84c35cf4b8a822b92817bada1f7d3"}
 {"id":"fe9f462aac5596e8b03351ad2e25c43ee783d7af26980d8145f988314cbae3f4","src":"differential","also_in":[],"value":"6e97d99288e71e3e766b97e61e011e485660ab3d2a8b7017b6c1746dc91f626c"}
@@ -499,7 +499,7 @@
 {"id":"50f8dfa4c83f5c53de6cd87a1e951607ba6fad749dda106fb6fcc14713b7712a","src":"differential","also_in":[],"value":"0a62408d2a1f958ddc8e22357899a64b2a12f0fc2f12434822311938bca5cc8e"}
 {"id":"b7040d6a401d8a8a68e1f9479964771d25c19316f6c7a0d56458016c275d6d41","src":"differential","also_in":[],"value":"12a869055fa2437a084a71c7da153e93345008b60193cbf8069e8130da55987c"}
 {"id":"5a5d6a07de5682701b646282284b6000735538a2c80aaf22bb138e308da111a4","src":"differential","also_in":[],"value":"5fd16192a983d080e685a4e6718090e5cb0e8be1965335e239ef9a653a741b4e"}
-{"id":"4c720e23ac8e39a75af4007d148d959f7b48f0c64b0386417f0fa0e8cdb588be","src":"differential","also_in":[],"value":"c022f1271768a15e872a0bbf69ae3a87d997d956215d350cf31e788210b3b41e"}
+{"id":"4c720e23ac8e39a75af4007d148d959f7b48f0c64b0386417f0fa0e8cdb588be","src":"differential","also_in":[],"value":"5222844ed78a9185a7298bc168b1bdd217281f4d07f203b183e6077c59163da1"}
 {"id":"bef1387acb9454dcbbe29e9ec49b51be974aca2b4d5882b1f1e8b1f9cdef7b2c","src":"differential","also_in":[],"value":"1b5af92438fdf1bf54214287561822175bb3f92dc2b8a896a8f5a730ad1d196f"}
 {"id":"58e033470570c313aa9a82127608460d4e410d64a98bac1ed7d346be62ea9f16","src":"differential","also_in":[],"value":"8138c320ed211091d078dffdbced125dd9fe1894ff792e6b9d7845171fa097a7"}
 {"id":"e8fa02eac7812e3e6e1df84124415e5e57a525228a4810faa9a36b32d4f8b338","src":"differential","also_in":[],"value":"d29c7b0b2c85c5a7f94a9346fa1f9f1ab180e99bb4fa1d05953d5786d44b4488"}
@@ -1579,7 +1579,7 @@
 {"id":"5acb9f0d30203519884239543c387ca9acefaacd82bc44d3ddad814cd1971220","src":"probes","also_in":[],"value":"dd864c0c3433e17f188f556bc888ca8e5ea1eec76651f4b2c9b71eb91925ac35"}
 {"id":"119eaac6b8d4481a2443963ad3a47ea993d3ba524ee82bce2868f6969fa987e6","src":"probes","also_in":[],"value":"01ae55ce6630df23b0ad728a52d1778a1d69a5f50c6c90c34c1d6181eccdecc5"}
 {"id":"5f59b36355c4d0c7b5b209644609be031b6bcce5db2de224f4beab0894ab806b","src":"probes","also_in":[],"value":"055b23a20845ea7b59111ede67d0d7083eaaf9d938b2ef26c779fbb6cf1c9ea6"}
-{"id":"0a3e97c9c3919fd2515dbae4089366ddb6421ea85afe88a7ed92581088393028","src":"probes","also_in":[],"value":"bd2ed0ee6b3e9314c193c7d688bd24bb783965c5fd10b0ad8516ed8526f60aaa"}
+{"id":"0a3e97c9c3919fd2515dbae4089366ddb6421ea85afe88a7ed92581088393028","src":"probes","also_in":[],"value":"0522a1290ef19e623db1beca7a02819a145c01417fdd7d8d44fa10596aee2700"}
 {"id":"fd767f8ffb996f60f62540baabc3c4c2836e04ae4d30ce3122d498a09eae7ff9","src":"probes","also_in":[],"value":"85b971f88fdc409768c00063a94302e9800099dbc866119d4d0b51bd30efb33a"}
 {"id":"d8d0de12bcd15659e320c5a877c175eae77e6f1d478d56e29fb9fe17c67cf3c3","src":"probes","also_in":[],"value":"5c29334224cc7517efee64b51692a2197ded59b631a1eca7ee47be968e8eec67"}
 {"id":"8a7ac4484e39c96242b8d45656c14a7866c0b26d193fbac32cf7858b53018904","src":"probes","also_in":[],"value":"7f1561505450c9bf93169d00fbf9b78d4c63f2205d83adacdde116fea0181938"}

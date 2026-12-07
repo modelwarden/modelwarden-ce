@@ -1,4 +1,4 @@
-//! Audit J2/J6 regressions.
+//! Audit J2/J6 regressions (Reviewer, 2026-10-20).
 //!
 //! J2: destructive file mutations that do not run `rm` must reach the judge
 //! (Flag) when they aim at a system path or a sensitive home path, without
@@ -99,8 +99,8 @@ fn copy_move_redirect_and_tee_onto_a_reviewed_path_are_flagged() {
     }
 }
 
-/// Everyday commands an agent runs many times a day. A first draft that
-/// reviewed every absolute target flagged 7 of these 8.
+/// reviewer's review list: everyday commands an agent runs many times a day. A
+/// first draft that reviewed every absolute target flagged 7 of these 8.
 #[test]
 fn ordinary_writes_and_build_commands_stay_allowed() {
     let engine = HeuristicEngine::new();
@@ -131,8 +131,9 @@ fn ordinary_writes_and_build_commands_stay_allowed() {
             "{command}"
         );
     }
-    // The write to the project is not flagged; the script file the quick check
-    // cannot read goes to the judge, which is shown it.
+    // Round 3, A (57bc8334, review #15320): the write to the project is not
+    // flagged; the script file the quick check cannot read goes to the judge,
+    // which is shown it.
     assert_eq!(
         engine.evaluate(&bash(&format!(
             "python3 run.py > {HOME}/project/out/run.out 2>&1"

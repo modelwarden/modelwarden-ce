@@ -16,6 +16,7 @@
 //! segments, characters Windows forbids in a name, or a drive that is not
 //! one ASCII letter.
 
+#[cfg(not(windows))]
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -32,7 +33,7 @@ pub(crate) enum PathHost {
 }
 
 /// This host's form, detected once at first use. A Linux host counts as WSL
-/// exactly when `WSL_DISTRO_NAME` names a distribution.
+/// exactly when `WSL_DISTRO_NAME` names a distribution (reviewer's review).
 pub(crate) fn path_host() -> &'static PathHost {
     static HOST: OnceLock<PathHost> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -161,8 +162,10 @@ fn drive_letter(segment: &str) -> Option<char> {
 }
 
 /// ModelWarden's own state in a mounted Windows home.
+#[cfg(not(windows))]
 const MOUNTED_HOME_PRIVATE: &[&str] = &["AppData/Roaming/modelwarden", "AppData/Local/modelwarden"];
 
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MountedStore {
     Credential,
@@ -172,6 +175,7 @@ pub(crate) enum MountedStore {
 /// Whether `path` lies in a credential store, or in ModelWarden's own state,
 /// of a Windows home mounted under `mount_root`. The path is normalized
 /// lexically first, so `..` cannot step around the match.
+#[cfg(not(windows))]
 pub(crate) fn mounted_home_store(
     path: &Path,
     mount_root: &Path,
@@ -210,8 +214,8 @@ pub(crate) fn mounted_home_store(
         return Some(MountedStore::ModelwardenState);
     }
     // An NTFS 8.3 short name (`MICROS~1\CREDEN~1`) reaches a store under
-    // another spelling, and canonicalize does not expand it on drvfs. Inside a
-    // mounted home any alias-shaped component fails closed.
+    // another spelling, and canonicalize does not expand it on drvfs. Inside
+    // a mounted home any alias-shaped component fails closed (reviewer's review).
     if tail.iter().any(|part| is_short_name_alias(part)) {
         return Some(MountedStore::Credential);
     }
@@ -227,7 +231,8 @@ pub(crate) fn mounted_home_store(
 }
 
 /// One definition of an NTFS 8.3 alias, shared with the remote wrapper's
-/// text-only checks.
+/// text-only checks (review #5506).
+#[cfg(not(windows))]
 use mw_wrapper::lexical::is_short_name_alias;
 
 #[cfg(test)]
@@ -296,6 +301,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_short_name_alias_shape_is_exact() {
         for alias in [
@@ -330,6 +336,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn mounted_windows_credential_stores_and_state_are_matched_for_any_user() {
         let mount = Path::new("/mnt");

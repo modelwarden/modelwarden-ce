@@ -46,26 +46,31 @@ fn unique_temp_dir(name: &str) -> FixtureRoot {
 }
 
 #[test]
-fn cli_subcommands_parse_status_and_config() {
-    assert!(matches!(
-        Cli::try_parse_from(["mw-wrapper", "status"])
-            .unwrap()
-            .command,
-        Command::Status
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["mw-wrapper", "config"])
-            .unwrap()
-            .command,
-        Command::Config
-    ));
-    assert!(Cli::try_parse_from(["mw-wrapper", "start"]).is_err());
+fn cli_subcommands_parse_start_status_and_config() {
+    let start = Cli::parse_from([
+        "mw-wrapper",
+        "start",
+        "--endpoint",
+        "ws://127.0.0.1:9000/register",
+        "--wrapper-id",
+        "wrapper-a",
+        "--token",
+        "test-token",
+    ]);
+    assert!(matches!(start.command, Command::Start { .. }));
+
+    let status = Cli::parse_from(["mw-wrapper", "status"]);
+    assert!(matches!(status.command, Command::Status));
+
+    let config = Cli::parse_from(["mw-wrapper", "config"]);
+    assert!(matches!(config.command, Command::Config));
 }
 
 #[test]
 fn default_blocked_prefixes_include_secret_locations() {
     let prefixes = default_blocked_prefixes();
 
+    #[cfg(not(windows))]
     {
         assert!(prefixes.contains(&"~/.ssh".to_string()));
         assert!(prefixes.contains(&"~/.aws".to_string()));
@@ -75,6 +80,41 @@ fn default_blocked_prefixes_include_secret_locations() {
         assert_eq!(
             blocked_prefix_match("/etc/../etc/shadow", &prefixes),
             Some("/etc/shadow".to_string())
+        );
+    }
+    #[cfg(windows)]
+    {
+        for expected in [
+            r"%USERPROFILE%\.ssh",
+            r"%USERPROFILE%\.aws",
+            r"%USERPROFILE%\.gnupg",
+            r"%USERPROFILE%\.config\gcloud",
+            r"%APPDATA%\Microsoft\Credentials",
+            r"%APPDATA%\Microsoft\Protect",
+            r"%LOCALAPPDATA%\Microsoft\Credentials",
+            r"%LOCALAPPDATA%\Microsoft\Protect",
+            r"%APPDATA%\GitHub CLI",
+            r"%APPDATA%\gcloud",
+            r"%APPDATA%\Mozilla\Firefox\Profiles",
+            r"%LOCALAPPDATA%\Google\Chrome\User Data",
+            r"%LOCALAPPDATA%\Microsoft\Edge\User Data",
+        ] {
+            assert!(prefixes.iter().any(|prefix| prefix == expected));
+        }
+        assert!(
+            !prefixes
+                .iter()
+                .any(|prefix| matches!(prefix.as_str(), "/etc/shadow" | "/proc/"))
+        );
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").expect("native user profile"));
+        let request = profile
+            .join(".ssh")
+            .join("..")
+            .join(".ssh")
+            .join("fixture-key");
+        assert_eq!(
+            blocked_prefix_match(request.to_str().expect("UTF-8 fixture profile"), &prefixes),
+            Some(r"%USERPROFILE%\.ssh".to_string())
         );
     }
 }
@@ -91,7 +131,10 @@ async fn status_and_config_functions_return_safe_public_state() {
     let config = wrapper.config().await.unwrap();
 
     assert_eq!(status, WrapperStatus::Ready);
+    #[cfg(not(windows))]
     let ssh_prefix = "~/.ssh";
+    #[cfg(windows)]
+    let ssh_prefix = r"%USERPROFILE%\.ssh";
     assert!(config.blocked_prefixes.contains(&ssh_prefix.to_string()));
     assert!(!format!("{status:?} {config:?}").contains("not-logged-by-status"));
 }

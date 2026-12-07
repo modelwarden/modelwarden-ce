@@ -17,12 +17,81 @@ use std::net::IpAddr;
 /// distinct route keys remain intact.
 pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     let mut config = source.clone();
+    config.policy_profile = "default".to_owned();
     config.thresholds = ModelWardenConfig::default_valid().thresholds;
     for bindings in config.route.values_mut() {
         bindings.truncate(1);
     }
     if !config.heuristics_only && config.judge.provider_chain.is_empty() {
         config.heuristics_only = true;
+    }
+    // CE single-slot BYO judge uses the default constitution without
+    // self-consistency, smart mode, or managed judge credentials.
+    config.judge.smart_mode = false;
+    config.judge.custom_instructions.clear();
+    for slot in &mut config.judge.provider_chain {
+        slot.custom_instructions = None;
+        slot.instruction_mode = mw_core::config::JudgeInstructionMode::Append;
+    }
+    config.judge.self_consistency = false;
+    config.judge.self_consistency_retries = 0;
+    config.judge.managed = None;
+    // Commercial Pro/Enterprise policy & fleet controls stay inert in CE.
+    config.allowlist.clear();
+    config.denylist.clear();
+    config.safe_bash_commands.clear();
+    config.trusted_directories.clear();
+    config.stage_exclusions = Default::default();
+    config.logging.drains.clear();
+    config.audit.persist_enabled = false;
+    config.wrapper_runtime.mode = mw_core::config::WrapperMode::Loopback;
+    config.wrapper_runtime.endpoint.clear();
+    config.wrapper_runtime.wrapper_id.clear();
+    config.wrapper_runtime.auth_token.clear();
+    config.wrapper_runtime.auth_token_ref = None;
+    config.wrapper_runtime.tls_ca_path.clear();
+    config.wrapper_runtime.peers.clear();
+    config.session_replay.persist_enabled = false;
+    config.anomaly_detection.enabled = false;
+    config.uptime_monitoring.enabled = false;
+    config.cron_monitoring.enabled = false;
+    // Pro-only DLP egress controls (redaction, PII scanning, tool-result
+    // scanning) stay inert in CE; fail-closed Block/Flag stays intact.
+    if config.dlp.actions.secrets == mw_core::config::DlpAction::Redact {
+        config.dlp.actions.secrets = mw_core::config::DlpAction::Block;
+    }
+    if config.dlp.actions.prompt_injection == mw_core::config::DlpAction::Redact {
+        config.dlp.actions.prompt_injection = mw_core::config::DlpAction::Flag;
+    }
+    if matches!(
+        config.dlp.actions.pii,
+        mw_core::config::DlpAction::Redact | mw_core::config::DlpAction::Flag
+    ) {
+        config.dlp.actions.pii = mw_core::config::DlpAction::Off;
+    }
+    config.dlp.pii_patterns_extras.clear();
+    config.dlp.scan_tool_results = false;
+    // Community Edition supports Email and Webhook notification channels only;
+    // Pro-only channel kinds (Slack, Discord, PagerDuty) stay inert.
+    config.alerting.notification_channels.retain(|channel| {
+        matches!(
+            channel.kind,
+            mw_core::observability::AlertChannel::Webhook
+                | mw_core::observability::AlertChannel::Email
+        )
+    });
+    // Desktop approval cards require a desktop session notifier outside CE;
+    // CE uses local CLI approvals (`mw-proxy approvals list|approve|deny`).
+    config.approvals.desktop_notifications = false;
+    // Out-of-process extensions (`pre_tool_evaluate`, `post_tool_result`,
+    // `audit_sink`) run in CE; out-of-band remote approval bridges
+    // (`approval_notifier` + signed remote decision callbacks) are Pro/Enterprise-only.
+    config
+        .extensions
+        .hooks
+        .retain(|hook| hook.point != mw_core::config::ExtensionPoint::ApprovalNotifier);
+    for hook in &mut config.extensions.hooks {
+        hook.callback_secret_ref = None;
     }
     config
 }
@@ -433,5 +502,61 @@ mod tests {
             &reload_errors(&current, &added_custom),
             "Only builtin alert Email/Webhook delivery may be changed"
         ));
+    }
+
+    #[test]
+    fn effective_config_keeps_ce_extensions_and_strips_approval_notifier() {
+        use mw_core::config::{
+            ExtensionHookConfig, ExtensionOnError, ExtensionPoint, ExtensionTransport,
+            StdioWorkerMode,
+        };
+        use std::collections::BTreeMap;
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.extensions.enabled = true;
+        let mk = |name: &str, point: ExtensionPoint, with_cb: bool| ExtensionHookConfig {
+            name: name.into(),
+            enabled: true,
+            point,
+            transport: ExtensionTransport::Stdio {
+                command: "true".into(),
+                args: vec![],
+                env_allowlist: vec![],
+                env_refs: BTreeMap::new(),
+                worker_mode: StdioWorkerMode::PerCall,
+                max_concurrency: None,
+                max_requests: None,
+            },
+            timeout_ms: 1500,
+            on_error: ExtensionOnError::Deny,
+            tool_filter: vec![],
+            callback_secret_ref: with_cb.then(|| SecretReference::Environment {
+                name: "EXT_CB_SECRET".into(),
+            }),
+        };
+        cfg.extensions.hooks = vec![
+            mk("pre-hook", ExtensionPoint::PreToolEvaluate, true),
+            mk("post-hook", ExtensionPoint::PostToolResult, false),
+            mk("remote-approvals", ExtensionPoint::ApprovalNotifier, true),
+            mk("siem-sink", ExtensionPoint::AuditSink, false),
+        ];
+
+        let effective = effective_config(&cfg);
+        assert!(effective.extensions.enabled);
+        let names: Vec<&str> = effective
+            .extensions
+            .hooks
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["pre-hook", "post-hook", "siem-sink"]);
+        assert!(
+            effective
+                .extensions
+                .hooks
+                .iter()
+                .all(|h| h.callback_secret_ref.is_none()),
+            "CE projection strips remote approval callback secrets"
+        );
     }
 }

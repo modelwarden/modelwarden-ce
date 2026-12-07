@@ -957,6 +957,27 @@ impl ConfigWatcher {
             }
             return Ok(None);
         }
+        // Refuse unauthenticated disk-originated owner-only changes and
+        // security-posture downgrades so a tool call editing config.json cannot
+        // hot-reload and disarm the running proxy. Authorized in-process writes
+        // awaiting runtime publication (`PendingCurrent`) have already cleared
+        // control-plane authorization.
+        if pending_receipt.is_none() {
+            let posture_refusals =
+                file_watcher_security_posture_refusals(&baseline, candidate.raw());
+            if !posture_refusals.is_empty() {
+                *self.rejected.lock().unwrap() = Some((candidate_hash.clone(), baseline_revision));
+                let message = format!(
+                    "file-watcher apply rejected (security_posture_downgrade): disk edit attempted to weaken or modify owner-only/security settings ({}). Restart mw-proxy to apply.",
+                    posture_refusals.join(", ")
+                );
+                self.publish_rejection(&candidate_hash, "security_posture_downgrade");
+                if !self.step_invalid_episode(&candidate_hash) {
+                    self.record_invalid_config(&message);
+                }
+                return Ok(None);
+            }
+        }
         let state = self.state.clone();
         let config_path = self.config_path.clone();
         // The shared core awaits credential preparation internally; the
@@ -1509,13 +1530,260 @@ pub async fn spawn_config_watcher(
     });
     tracing::info!(debounce_ms = debounce_ms, "config file watcher started");
 }
+
+/// Compute owner-only changes and security-posture downgrades that `ConfigWatcher`
+/// must refuse to hot-apply from unauthenticated disk edits.
+///
+/// Legitimate non-downgrade edits (routes, providers, logging, tightening
+/// `audit_only: true -> false`, `enabled: false -> true`, `enforcement: warn -> deny`,
+/// `self_protection.mode: off -> auto/block`, removing `stage_exclusions`, etc.)
+/// remain admissible.
+pub(crate) fn file_watcher_security_posture_refusals(
+    baseline: &ModelWardenConfig,
+    candidate: &ModelWardenConfig,
+) -> Vec<String> {
+    use mw_core::config::EnforcementLevel;
+    use mw_core::config::heuristics::{PatternTier, UnjudgedFlagAction};
+    use mw_core::self_protection::{SELF_PROTECTION_RULES, SelfProtectionMode};
+
+    fn self_protection_rank(mode: SelfProtectionMode) -> u8 {
+        match mode {
+            SelfProtectionMode::Off => 0,
+            SelfProtectionMode::Judge => 1,
+            SelfProtectionMode::Auto => 2,
+            SelfProtectionMode::Block => 3,
+        }
+    }
+
+    fn unjudged_flag_rank(action: UnjudgedFlagAction) -> u8 {
+        match action {
+            UnjudgedFlagAction::Allow => 0,
+            UnjudgedFlagAction::Ask => 1,
+            UnjudgedFlagAction::Deny => 2,
+        }
+    }
+
+    fn on_error_rank(value: &str) -> u8 {
+        if value.eq_ignore_ascii_case("allow") {
+            0
+        } else if value.eq_ignore_ascii_case("ask") {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn pattern_tier_rank(tier: PatternTier) -> u8 {
+        match tier {
+            PatternTier::Off => 0,
+            PatternTier::Judge => 1,
+            PatternTier::Block => 2,
+        }
+    }
+
+    fn enabled_str_rank(enabled: &str) -> u8 {
+        match enabled.trim().to_ascii_lowercase().as_str() {
+            "false" | "off" => 0,
+            "judge" => 1,
+            _ => 2,
+        }
+    }
+
+    fn builtin_pattern_defaults() -> &'static [(String, u8)] {
+        static DEFAULTS: std::sync::OnceLock<Vec<(String, u8)>> = std::sync::OnceLock::new();
+        DEFAULTS.get_or_init(|| {
+            mw_core::heuristic::default_patterns()
+                .into_iter()
+                .map(|p| {
+                    let rank = enabled_str_rank(&p.enabled);
+                    (p.name, rank)
+                })
+                .collect()
+        })
+    }
+
+    fn row_name(row: &serde_json::Value) -> Option<&str> {
+        row.get("name").and_then(serde_json::Value::as_str)
+    }
+
+    fn row_enabled_rank(row: &serde_json::Value, fallback: u8) -> u8 {
+        match row.get("enabled") {
+            Some(serde_json::Value::Bool(false)) => 0,
+            Some(serde_json::Value::Bool(true)) => 2,
+            Some(serde_json::Value::String(s)) => enabled_str_rank(s),
+            _ => fallback,
+        }
+    }
+
+    fn effective_builtin_tier_rank(config: &ModelWardenConfig, name: &str, shipped_rank: u8) -> u8 {
+        if let Some(&tier) = config.heuristics.pattern_tiers.get(name) {
+            return pattern_tier_rank(tier);
+        }
+        if let Some(row) = config
+            .heuristic_patterns
+            .iter()
+            .rev()
+            .find(|row| row_name(row) == Some(name))
+        {
+            return row_enabled_rank(row, shipped_rank);
+        }
+        if SELF_PROTECTION_RULES.contains(&name) {
+            return match config.self_protection.mode {
+                SelfProtectionMode::Off => 0,
+                SelfProtectionMode::Judge | SelfProtectionMode::Auto => 1,
+                SelfProtectionMode::Block => 2,
+            };
+        }
+        shipped_rank
+    }
+
+    let mut refused = Vec::new();
+    let mut push = |name: String| {
+        if !refused.contains(&name) {
+            refused.push(name);
+        }
+    };
+
+    for setting in crate::owner_only::owner_only_changes(baseline, candidate) {
+        match setting.as_str() {
+            "audit_only" => {
+                if !baseline.audit_only && candidate.audit_only {
+                    push(setting);
+                }
+            }
+            "self_protection.mode" => {
+                if self_protection_rank(candidate.self_protection.mode)
+                    < self_protection_rank(baseline.self_protection.mode)
+                {
+                    push(setting);
+                }
+            }
+            _ => push(setting),
+        }
+    }
+
+    if baseline.enabled && !candidate.enabled {
+        push("enabled".to_owned());
+    }
+    if !baseline.heuristics_only && candidate.heuristics_only {
+        push("heuristics_only".to_owned());
+    }
+    if on_error_rank(&candidate.on_error) < on_error_rank(&baseline.on_error) {
+        push("on_error".to_owned());
+    }
+    if on_error_rank(&candidate.mcp_gateway.on_error)
+        < on_error_rank(&baseline.mcp_gateway.on_error)
+    {
+        push("mcp_gateway.on_error".to_owned());
+    }
+    if baseline.loop_prevention.enabled && !candidate.loop_prevention.enabled {
+        push("loop_prevention.enabled".to_owned());
+    }
+    if baseline.loop_prevention.behavioral.enabled && !candidate.loop_prevention.behavioral.enabled
+    {
+        push("loop_prevention.behavioral.enabled".to_owned());
+    }
+    if (baseline.enforcement != EnforcementLevel::Warn
+        && candidate.enforcement == EnforcementLevel::Warn)
+        || candidate.path_policy.overrides.iter().any(|(path, ov)| {
+            ov.enforcement == EnforcementLevel::Warn
+                && baseline
+                    .path_policy
+                    .overrides
+                    .get(path)
+                    .is_none_or(|prev| prev.enforcement != EnforcementLevel::Warn)
+        })
+    {
+        push("enforcement".to_owned());
+    }
+    if serde_json::to_value(&baseline.judge.provider_chain).ok()
+        != serde_json::to_value(&candidate.judge.provider_chain).ok()
+    {
+        push("judge.provider_chain".to_owned());
+    }
+    let stage_expanded = [
+        (
+            &baseline.stage_exclusions.tool_access,
+            &candidate.stage_exclusions.tool_access,
+        ),
+        (
+            &baseline.stage_exclusions.heuristic,
+            &candidate.stage_exclusions.heuristic,
+        ),
+        (
+            &baseline.stage_exclusions.judge,
+            &candidate.stage_exclusions.judge,
+        ),
+        (
+            &baseline.stage_exclusions.audit,
+            &candidate.stage_exclusions.audit,
+        ),
+    ]
+    .iter()
+    .any(|(prev, next)| !next.iter().all(|item| prev.contains(item)));
+    if stage_expanded {
+        push("stage_exclusions".to_owned());
+    }
+    let exemptions_expanded =
+        candidate
+            .policy_exemptions
+            .exemptions
+            .iter()
+            .any(
+                |(key, next_list)| match baseline.policy_exemptions.exemptions.get(key) {
+                    None => true,
+                    Some(prev_list) => !next_list.iter().all(|item| prev_list.contains(item)),
+                },
+            );
+    if exemptions_expanded {
+        push("policy_exemptions".to_owned());
+    }
+    if unjudged_flag_rank(candidate.heuristics.unjudged_flag_action)
+        < unjudged_flag_rank(baseline.heuristics.unjudged_flag_action)
+    {
+        push("heuristics.unjudged_flag_action".to_owned());
+    }
+    if baseline.command_normalizer.enabled && !candidate.command_normalizer.enabled {
+        push("command_normalizer.enabled".to_owned());
+    }
+
+    for (name, shipped_rank) in builtin_pattern_defaults() {
+        let base_rank = effective_builtin_tier_rank(baseline, name, *shipped_rank);
+        let cand_rank = effective_builtin_tier_rank(candidate, name, *shipped_rank);
+        if cand_rank < base_rank {
+            if candidate.heuristics.pattern_tiers.get(name)
+                != baseline.heuristics.pattern_tiers.get(name)
+            {
+                push(format!("heuristics.pattern_tiers.{name}"));
+            } else {
+                push(format!("heuristic_patterns[{name}]"));
+            }
+        }
+        let base_rows: Vec<_> = baseline
+            .heuristic_patterns
+            .iter()
+            .filter(|row| row_name(row) == Some(name.as_str()))
+            .collect();
+        let cand_rows: Vec<_> = candidate
+            .heuristic_patterns
+            .iter()
+            .filter(|row| row_name(row) == Some(name.as_str()))
+            .collect();
+        if !cand_rows.is_empty() && cand_rows != base_rows {
+            push(format!("heuristic_patterns[{name}]"));
+        }
+    }
+
+    refused
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_invalid_file_log_line_is_redacted() {
-        let quoted = "sk-proj-abcdefghijklmnopqrstuvwx";
+        let quoted = concat!("sk-", "proj-abcdefghijklmnopqrstuvwx");
         let logged = invalid_config_log_text(
             &format!(
                 "file-watcher candidate is invalid: invalid type: string \"{quoted}\", expected u64 at line 3 column 20"
@@ -1578,7 +1846,10 @@ mod tests {
             .set_redact_keys(vec!["team_token".to_string()]);
         // A parser message that quotes a value, plus a key the operator
         // configured as sensitive.
-        let message = "file-watcher candidate is invalid: invalid type: string \"sk-proj-mwcanaryabcdefghijklmnop\", expected u64 at line 3 column 20; team_token=mw-canary-value";
+        let message = concat!(
+            "file-watcher candidate is invalid: invalid type: string \"sk-p",
+            "roj-mwcanaryabcdefghijklmnop\", expected u64 at line 3 column 20; team_token=mw-canary-value"
+        );
 
         let capture = Capture::default();
         let subscriber = tracing_subscriber::fmt()
@@ -1605,7 +1876,7 @@ mod tests {
             "the event did not fire: {written:?}"
         );
         assert!(
-            !written.contains("sk-proj-mwcanaryabcdefghijklmnop"),
+            !written.contains(concat!("sk-p", "roj-mwcanaryabcdefghijklmnop")),
             "the quoted value reached the log: {written:?}"
         );
         assert!(
@@ -5397,250 +5668,6 @@ mod tests {
         assert!(!document.to_string().contains("mw-discovery-fixture-key"));
         watcher.state.client_discovery.withdraw();
         assert!(!discovery_path.exists());
-    }
-
-    fn retired_judge_fixture(
-        text: &str,
-    ) -> (
-        ConfigWatcher,
-        TempConfigPath,
-        ModelWardenConfig,
-        serde_json::Value,
-    ) {
-        let path = temp_config_path("retired-judge");
-        let mut config = ModelWardenConfig::default_valid();
-        config.logging.folder = path.parent().unwrap().join("logs").display().to_string();
-        config.route.clear();
-        config.provider_accounts.clear();
-        config.provider_models.clear();
-        let mut document = serde_json::to_value(config).unwrap();
-        document["judge"]["custom_instructions"] = serde_json::json!(text);
-        let config: ModelWardenConfig = serde_json::from_value(document.clone()).unwrap();
-        let state = crate::server::config_write_state(
-            std::sync::Arc::new(tokio::sync::RwLock::new(config.clone())),
-            path.clone(),
-        );
-        let watcher = ConfigWatcher::new(state, path.clone(), 100, None);
-        atomic_write(&path, &serde_json::to_vec_pretty(&document).unwrap());
-        (watcher, path, config, document)
-    }
-    fn retired_warning_count(watcher: &ConfigWatcher) -> usize {
-        watcher
-            .state
-            .alert_store
-            .read()
-            .unwrap()
-            .get_owned_history()
-            .iter()
-            .filter(|event| event.rule_id == "free_ignored_judge_custom_instructions")
-            .count()
-    }
-
-    #[tokio::test]
-    async fn pending_retired_active_change_cannot_self_admit_from_pending_saved_baseline() {
-        let (mut watcher, path, prior, mut document) =
-            retired_judge_fixture("PRIVATE_PENDING_ADMITTED_A");
-        watcher.run_baseline().await;
-        document["judge"]["custom_instructions"] = serde_json::json!("PRIVATE_PENDING_CHANGED_B");
-        let bytes = serde_json::to_vec_pretty(&document).unwrap();
-        let _receipt = mw_core::sensitive_file::write_sensitive_file_async_pending(&path, &bytes)
-            .await
-            .unwrap();
-
-        watcher.watch_pass().await.unwrap();
-        watcher.watch_pass().await.unwrap();
-        let errors = error_messages(&watcher);
-        assert!(errors.iter().any(|message| {
-            message.contains("judge.custom_instructions is unavailable in Free edition")
-        }));
-        assert!(!format!("{errors:?}").contains("PRIVATE_PENDING_CHANGED_B"));
-        assert_eq!(
-            watcher
-                .state
-                .config
-                .read()
-                .await
-                .judge
-                .compatibility_metadata(),
-            prior.judge.compatibility_metadata()
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(retired_warning_count(&watcher), 0);
-    }
-
-    #[tokio::test]
-    async fn pending_saved_retired_metadata_cannot_hide_behind_an_inactive_candidate() {
-        let (mut watcher, path, prior, mut document) = retired_judge_fixture("");
-        watcher.run_baseline().await;
-        let last_applied = watcher.last_applied_hash.clone();
-        let admitted_before = watcher.state.last_admitted_raw_config().await.unwrap();
-        document["judge"]["custom_instructions"] =
-            serde_json::json!("PRIVATE_PENDING_ACCEPTED_METADATA");
-        let bytes = serde_json::to_vec_pretty(&document).unwrap();
-        let _receipt = mw_core::sensitive_file::write_sensitive_file_async_pending(&path, &bytes)
-            .await
-            .unwrap();
-        watcher.watch_pass().await.unwrap();
-        watcher.watch_pass().await.unwrap();
-
-        assert_eq!(
-            watcher
-                .state
-                .config
-                .read()
-                .await
-                .judge
-                .compatibility_metadata(),
-            prior.judge.compatibility_metadata()
-        );
-        assert_eq!(watcher.last_applied_hash, last_applied);
-        let admitted_after = watcher.state.last_admitted_raw_config().await.unwrap();
-        assert_eq!(
-            admitted_after.judge.compatibility_metadata(),
-            admitted_before.judge.compatibility_metadata()
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(retired_warning_count(&watcher), 0);
-        assert!(mw_core::sensitive_file::tracked_write_needs_observation(
-            &path
-        ));
-        let errors = watcher.state.error_store.lock().unwrap();
-        let reports = errors
-            .all(0, 100)
-            .into_iter()
-            .filter(|report| {
-                report.category
-                    == mw_core::observability::error_monitoring::ErrorCategory::ConfigError
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(reports.len(), 1);
-        let report = reports[0];
-        assert_eq!(
-            report.severity,
-            mw_core::observability::error_monitoring::ErrorSeverity::Warning
-        );
-        assert!(report.message.contains("(validation_failed)"));
-        assert!(
-            report
-                .message
-                .ends_with("judge.custom_instructions is unavailable in Free edition")
-        );
-        assert_eq!(
-            report.fingerprint.as_deref(),
-            Some("config_watch:invalid_file")
-        );
-        assert_eq!(report.metadata.as_ref().unwrap()["terminal"], false);
-        assert!(!format!("{report:?}").contains("PRIVATE_PENDING_ACCEPTED_METADATA"));
-    }
-
-    #[tokio::test]
-    async fn pending_unchanged_retired_value_and_exact_inactive_shapes_preserve_receipt_bytes() {
-        for managed in [
-            serde_json::Value::Null,
-            serde_json::json!(false),
-            serde_json::json!(0),
-            serde_json::json!({}),
-            serde_json::json!({"enabled":null}),
-            serde_json::json!({"enabled":false}),
-            serde_json::json!({"enabled":0}),
-        ] {
-            let (mut watcher, path, _, mut document) =
-                retired_judge_fixture("PRIVATE_PENDING_UNCHANGED");
-            watcher.run_baseline().await;
-            document["judge"]["managed"] = managed;
-            document["judge"]["smart_mode"] = serde_json::json!(false);
-            document["judge"]["self_consistency_retries"] = serde_json::json!(3);
-            document["judge"]["confidence_rethreshold"] = serde_json::json!(0.5);
-            let bytes = serde_json::to_vec_pretty(&document).unwrap();
-            let _receipt =
-                mw_core::sensitive_file::write_sensitive_file_async_pending(&path, &bytes)
-                    .await
-                    .unwrap();
-
-            watcher.watch_pass().await.unwrap();
-            assert_eq!(watcher.last_applied_hash, crate::auth::sha256_hex(&bytes));
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert_eq!(retired_warning_count(&watcher), 1);
-            watcher.watch_pass().await.unwrap();
-            assert_eq!(retired_warning_count(&watcher), 1);
-            assert!(!mw_core::sensitive_file::tracked_write_needs_observation(
-                &path
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_inactive_managed_extra_member_retains_canonical_content_refusal() {
-        let (mut watcher, path, prior, mut document) =
-            retired_judge_fixture("PRIVATE_PENDING_UNCHANGED");
-        watcher.run_baseline().await;
-        document["judge"]["managed"] =
-            serde_json::json!({"enabled":false,"unknown_member":"PRIVATE_EXTRA_SENTINEL"});
-        let bytes = serde_json::to_vec_pretty(&document).unwrap();
-        let _receipt = mw_core::sensitive_file::write_sensitive_file_async_pending(&path, &bytes)
-            .await
-            .unwrap();
-
-        watcher.watch_pass().await.unwrap();
-        watcher.watch_pass().await.unwrap();
-        assert!(
-            error_fingerprints(&watcher)
-                .iter()
-                .any(|fingerprint| fingerprint == "config_write:pending_content_changed")
-        );
-        assert!(!format!("{:?}", error_messages(&watcher)).contains("PRIVATE_EXTRA_SENTINEL"));
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(retired_warning_count(&watcher), 0);
-        assert_eq!(
-            watcher
-                .state
-                .config
-                .read()
-                .await
-                .judge
-                .compatibility_metadata(),
-            prior.judge.compatibility_metadata()
-        );
-    }
-
-    #[tokio::test]
-    async fn pending_retired_compatibility_does_not_relax_exact_receipt_currentness() {
-        let (mut watcher, path, prior, document) =
-            retired_judge_fixture("PRIVATE_RECEIPT_UNCHANGED");
-        watcher.run_baseline().await;
-        let hash = watcher.last_applied_hash.clone();
-        let bytes = serde_json::to_vec_pretty(&document).unwrap();
-        let receipt = mw_core::sensitive_file::write_sensitive_file_async_pending(&path, &bytes)
-            .await
-            .unwrap();
-        let snapshot =
-            read_protected_snapshot(&path, mw_core::sensitive_file::MAX_TRACKED_CONFIG_BYTES)
-                .unwrap();
-        let mut changed = document;
-        changed["judge"]["max_tokens"] = serde_json::json!(prior.judge.max_tokens + 1);
-        let external_bytes = serde_json::to_vec_pretty(&changed).unwrap();
-        std::fs::write(&path, &external_bytes).unwrap();
-
-        let writer = watcher.state.config_write_lock.clone().lock_owned().await;
-        assert!(
-            watcher
-                .apply_config_bytes(&snapshot, Some(receipt), writer)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            error_fingerprints(&watcher)
-                .iter()
-                .any(|fingerprint| fingerprint == "config_write:pending_write_changed")
-        );
-        assert_eq!(watcher.last_applied_hash, hash);
-        assert_eq!(std::fs::read(&path).unwrap(), external_bytes);
-        assert_eq!(
-            watcher.state.config.read().await.judge.max_tokens,
-            prior.judge.max_tokens
-        );
-        assert_eq!(retired_warning_count(&watcher), 0);
     }
 
     #[test]

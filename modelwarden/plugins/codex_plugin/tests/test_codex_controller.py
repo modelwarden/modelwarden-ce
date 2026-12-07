@@ -855,7 +855,7 @@ model = "profile-model"
         self.assertIn('model_providers.modelwarden', tomllib.loads(self.native_config_path.read_text(encoding="utf-8"))["note"])
 
     def test_client_model_and_effort_choice_is_not_a_conflict_and_deactivate_restores_native(self) -> None:
-        # The Codex App's own picker writes model and effort into the root config.
+        # The Codex App's own picker writes model and effort into the root config (owner decision 2026-10-06).
         self.native_config_path.write_text('model = "native"\nmodel_reasoning_effort = "low"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
         self.assertEqual(self.run_controller("activate", key=None).returncode, 0)

@@ -1,5 +1,5 @@
-//! Flat-equivalent matching from command facts and
-//! the out-of-band incomplete-analysis flag (D7).
+//! Flat-equivalent matching from command facts (shared-command-parser D8,
+//! T5.5) and the out-of-band incomplete-analysis flag (D7, T5.6).
 //!
 //! Marker rules use the harmless placeholders `mwmarkercmd`/`mwmarkertwo`;
 //! network inputs are loopback only. Output names corpus inputs by id only.
@@ -392,7 +392,7 @@ fn the_union_never_applies_to_prose_remote_or_non_wrapper_names() {
     assert_eq!(engine.evaluate(&bash("mwmarkercmd")), block("mw_marker"));
 }
 
-// ---- D8 fallback: a facts-only Block waits ---------------
+// ---- D8 fallback: a facts-only Block waits (plan rev 2.8) ---------------
 
 fn second_marker(enabled: &str) -> Pattern {
     pattern(
@@ -546,9 +546,10 @@ fn the_second_check_never_removes_a_legacy_keyed_result() {
 
 #[test]
 fn path_context_arguments_keep_facts_only_verdicts() {
-    // A facts-only scope keeps the path context the path matchers read
-    // (top-level, nested and array values) and drops large unrelated arguments,
-    // so the verdict is the same with or without a large `description`.
+    // Wave F window 5: a facts-only scope keeps the path context the path
+    // matchers read (top-level, nested and array values) and drops large
+    // unrelated arguments, so the verdict is the same with or without a
+    // large `description`.
     let mut scoped = marker("true");
     scoped.allowed_dirs = Some(vec!["/tmp/".into()]);
     // A path-write rule reads the path context itself.
@@ -602,9 +603,9 @@ fn path_context_arguments_keep_facts_only_verdicts() {
 
 #[test]
 fn a_program_after_a_long_wrapper_chain_still_matches() {
-    // Past `MAX_WRAPPER_HOPS` the hops are not reported, but the program at the
-    // end of the chain still is, in the raw text and in a normalizer variant
-    // (`${IFS}` spaces).
+    // Wave F (F2 re-check round 3): past `MAX_WRAPPER_HOPS` the hops are not
+    // reported, but the program at the end of the chain still is, in the
+    // raw text and in a normalizer variant (`${IFS}` spaces).
     let engine = engine(vec![marker("true")], &[]);
     let chain = format!("{}mwmarkercmd --go", "setsid ".repeat(40));
     assert_eq!(engine.evaluate(&bash(&chain)), block("mw_marker"));
@@ -618,8 +619,8 @@ fn a_program_after_a_long_wrapper_chain_still_matches() {
 
 #[test]
 fn every_program_of_a_long_wrapper_chain_stays_visible() {
-    // A chain that ends in a wrapper the rule is keyed on, and a continuation
-    // after 31 hops, raw and with `${IFS}`.
+    // Wave F (F2 re-check round 4): a chain that ends in a wrapper the rule
+    // is keyed on, and a continuation after 31 hops, raw and with `${IFS}`.
     let keyed = engine(
         vec![pattern(
             "mw_keyed_wrapper",
@@ -693,8 +694,8 @@ fn engine_with_arg_rule() -> HeuristicEngine {
 
 #[test]
 fn a_benign_use_elsewhere_does_not_mask_a_hidden_execution() {
-    // W5M window 6 (final): a legacy-visible use of a program elsewhere in the
-    // call no longer hides its `find -exec` use.
+    // W5M window 6 (final blind review MAJOR 2): a legacy-visible use of a
+    // program elsewhere in the call no longer hides its `find -exec` use.
     let mut scoped = marker("true");
     scoped.allowed_dirs = Some(vec!["/tmp/".into()]);
     let engine = engine(vec![scoped], &[]);
@@ -735,9 +736,9 @@ fn a_benign_use_elsewhere_does_not_mask_a_hidden_execution() {
 
 #[test]
 fn path_context_past_the_bound_fails_closed() {
-    // Past the scope bound the path context is neither truncated nor partly
-    // kept; the call is flagged for incomplete analysis, and a protected path
-    // still blocks through the raw evaluation.
+    // Wave F window 5: past the scope bound the path context is neither
+    // truncated nor partly kept; the call is flagged for incomplete analysis,
+    // and a protected path still blocks through the raw evaluation.
     let mut path_write = pattern("mw_path_write", PatternType::PathWrite, "true");
     path_write.allowed_dirs = Some(vec!["/tmp/".into()]);
     let guarded = engine(vec![marker("true"), path_write], &[]);
@@ -825,7 +826,7 @@ fn the_incomplete_flag_is_a_last_resort() {
         )),
         block("mw_marker")
     );
-    // The malformed-envelope Flag keeps its reason.
+    // The malformed-envelope Block keeps its reason (#010 fail-closed).
     let envelope = ToolCall {
         provider: "openai".into(),
         call_id: "facts-union".into(),
@@ -836,7 +837,10 @@ fn the_incomplete_flag_is_a_last_resort() {
         }),
         index: None,
     };
-    assert_eq!(engine.evaluate(&envelope), flag("malformed_tool_arguments"));
+    assert_eq!(
+        engine.evaluate(&envelope),
+        block("malformed_tool_arguments")
+    );
     // A legacy review reason for a dynamic command string keeps its name.
     assert_eq!(
         HeuristicEngine::new().evaluate(&bash("bash -c \"$MWX\"")),
@@ -857,6 +861,8 @@ fn data_forms_derived_fragments_and_variants_never_raise_the_flag() {
         "mwcount=$((mwcount + 1))",
         "let mwcount=1+2",
         "echo $((1 + 2))",
+        // W5M reviewed this as a group until reviewer's `((` fix (2026-12-04).
+        "(( mwcount += 1 ))",
         // A heredoc script whose lines are not complete on their own: the
         // derived line-by-line fragments are depth > 0 and never count.
         "bash <<'EOF'\nif true; then\n  echo mw-a\nfi\nEOF",
@@ -867,19 +873,15 @@ fn data_forms_derived_fragments_and_variants_never_raise_the_flag() {
             "{command:?}"
         );
     }
-    // The legacy W5M analysis already reviews these; the incomplete flag
-    // never replaces that reason.
-    for command in [
-        "(( mwcount += 1 ))",
-        // A base64 variant that decodes to broken shell: only raw facts count.
-        "echo ZWNobyAi | base64 -d",
-    ] {
-        assert_eq!(
-            engine.evaluate(&bash(command)),
-            flag("macos_process_sweep"),
-            "{command:?}"
-        );
-    }
+    // The legacy W5M analysis already reviews this one; the incomplete flag
+    // never replaces that reason. A base64 variant that decodes to broken
+    // shell: only raw facts count.
+    let command = "echo ZWNobyAi | base64 -d";
+    assert_eq!(
+        engine.evaluate(&bash(command)),
+        flag("macos_process_sweep"),
+        "{command:?}"
+    );
 }
 
 #[test]
@@ -905,8 +907,8 @@ fn the_incomplete_row_follows_tiers_enabled_and_the_no_judge_rule() {
         engine(vec![disabled], &[]).evaluate(&bash(UNRESOLVED)),
         HeuristicVerdict::Allow
     );
-    // A block tier also wins over another rule's Flag (rev 2.9); at the judge
-    // and off tiers that Flag stands.
+    // A block tier also wins over another rule's Flag (R7a's worst vote,
+    // rev 2.9); at the judge and off tiers that Flag stands.
     let flagger = pattern(
         "mw_flagger",
         PatternType::CommandMatch(vec!["mwmarkertwo".into()]),
@@ -936,7 +938,7 @@ fn the_incomplete_row_follows_tiers_enabled_and_the_no_judge_rule() {
         )),
         block("mw_marker")
     );
-    // No judge configured and unjudged Flags denied or asked → off.
+    // U3(c): no judge configured and unjudged Flags denied or asked → off.
     use mw_core::config::heuristics::UnjudgedFlagAction;
     for (action, expected) in [
         (UnjudgedFlagAction::Deny, HeuristicVerdict::Allow),
@@ -976,9 +978,10 @@ fn path_write_rows_see_a_path_behind_an_argument_command() {
 
 #[test]
 fn every_listed_execution_checks_its_own_argv() {
-    // An `allowed_dirs` row checks every local execution of its programs
-    // against that execution's own argv, whatever the legacy tokens name.
-    // Legacy finding the program does not mean legacy read its operands.
+    // Rev 3.0c (T8.1; Oracle r30 BLOCKER 1, r2): an `allowed_dirs` row
+    // checks every local execution of its programs against that execution's
+    // own argv, whatever the legacy tokens name. Legacy finding the program
+    // does not mean legacy read its operands.
     let mut scoped = marker("true");
     scoped.allowed_dirs = Some(vec!["/tmp/mw-a".into()]);
     let engine = engine(vec![scoped], &[]);
@@ -996,9 +999,9 @@ fn every_listed_execution_checks_its_own_argv() {
         r#"find /tmp/mw-a -name "$(mwmarkercmd /tmp/mw-a)" -exec mwmarkercmd /etc/mw-x \;"#,
         // A negated pipeline.
         r"! find /tmp/mw-a -exec mwmarkercmd /etc/mw-x \; | mwmarkercmd /tmp/mw-a/y",
-        // The operand rule, on an execution only the facts see, beside an
-        // allowed sibling that stops legacy's fallback: a word after `--` is an
-        // operand even when it starts with `-`.
+        // The operand rule (T8.7 MINOR 2), on an execution only the facts
+        // see, beside an allowed sibling that stops legacy's fallback: a
+        // word after `--` is an operand even when it starts with `-`.
         r"find /tmp/mw-a -exec mwmarkercmd /tmp/mw-a/y -- -mw-outside \; | mwmarkercmd /tmp/mw-a/x",
     ] {
         assert_eq!(
@@ -1024,9 +1027,9 @@ fn every_listed_execution_checks_its_own_argv() {
 
 #[test]
 fn a_shell_named_by_full_path_checks_its_own_argv() {
-    // `all_command_tokens` keeps the full path of a `<shell> -c` program, so
-    // the legacy row check (whole-entry comparison) never runs for it; the
-    // facts execution's own argv still does.
+    // Rev 3.0c (T8.1): `all_command_tokens` keeps the full path of a
+    // `<shell> -c` program, so the legacy row check (whole-entry comparison)
+    // never runs for it; the facts execution's own argv still does.
     let mut shell_row = pattern(
         "mw_shell_row",
         PatternType::CommandMatch(vec!["sh".into()]),
@@ -1045,8 +1048,8 @@ fn a_shell_named_by_full_path_checks_its_own_argv() {
 
 #[test]
 fn the_own_argv_check_adds_no_scope_for_rows_without_a_program() {
-    // The own-argv check creates no facts-only scope, so a `PathWrite` row sees
-    // exactly what it saw before.
+    // Oracle r2 BLOCKER 1(c): the own-argv check creates no facts-only
+    // scope, so a `PathWrite` row sees exactly what it saw before.
     let mut path_write = pattern("mw_path_write", PatternType::PathWrite, "true");
     path_write.allowed_dirs = Some(vec!["/tmp/mw-a".into()]);
     let mut scoped = marker("true");
@@ -1067,9 +1070,10 @@ fn the_own_argv_check_adds_no_scope_for_rows_without_a_program() {
 
 #[test]
 fn the_incomplete_block_override_of_a_flag_is_configurable() {
-    // `heuristics.incomplete_block_overrides_flag`. `true` (the default) lets a
-    // block-tiered incomplete vote replace another rule's Flag; `false` keeps
-    // the Flag. An otherwise allowed call is decided by the vote either way.
+    // Rev 3.0, T8.2: `heuristics.incomplete_block_overrides_flag`. `true`
+    // (the default) lets a block-tiered incomplete vote replace another
+    // rule's Flag; `false` keeps the Flag. An otherwise allowed call is
+    // decided by the vote either way.
     let flagger = pattern(
         "mw_flagger",
         PatternType::CommandMatch(vec!["mwmarkertwo".into()]),

@@ -88,6 +88,11 @@ pub enum CredentialError {
     Randomness,
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_credential_random(buf: &mut [u8]) -> Result<(), CredentialError> {
+    getrandom::fill(buf).map_err(|_| CredentialError::Randomness)
+}
+
 /// Ordinary config editors may preserve protected dashboard/client/provider credentials,
 /// but changing their references requires the dedicated migration/rotation
 /// transaction and its safe backup. Retain the original helper name for callers.
@@ -95,9 +100,16 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
     previous: &crate::config::ModelWardenConfig,
     candidate: &crate::config::ModelWardenConfig,
 ) -> bool {
+    // `dashboard.authentication` is in memory only (plan
+    // dashboard-auth-store.md): editors carry the current value over, and a
+    // body that names it is refused before this check.
     previous.dashboard.authentication != candidate.dashboard.authentication
         || previous.api_key_ref != candidate.api_key_ref
         || (previous.api_key_ref.is_some() && previous.api_key != candidate.api_key)
+        || previous.wrapper_runtime.auth_token_ref != candidate.wrapper_runtime.auth_token_ref
+        || (previous.wrapper_runtime.auth_token_ref.is_some()
+            && previous.wrapper_runtime.auth_token != candidate.wrapper_runtime.auth_token)
+        || previous.wrapper_runtime.peers != candidate.wrapper_runtime.peers
         || inline_credential_families(previous) != inline_credential_families(candidate)
         || previous.provider_accounts.iter().any(|(id, account)| {
             match candidate.provider_accounts.get(id) {
@@ -113,6 +125,17 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
         })
         || candidate.provider_accounts.iter().any(|(id, account)| {
             !previous.provider_accounts.contains_key(id) && account.uses_secret_references()
+        })
+        || candidate.logging.drains.iter().any(|drain| {
+            match previous
+                .logging
+                .drains
+                .iter()
+                .find(|old| old.name == drain.name)
+            {
+                Some(old) => old.credential_refs != drain.credential_refs,
+                None => !drain.credential_refs.is_empty(),
+            }
         })
         || candidate.mcp_gateway.servers.iter().any(|server| {
             match previous
@@ -202,7 +225,7 @@ fn credential_store_dir(
     Ok(parent.join(name))
 }
 
-fn stage_config_secret_sync(
+pub fn stage_config_secret_sync(
     config_path: &std::path::Path,
     secret: SecretValue,
 ) -> Result<SecretReference, CredentialError> {
@@ -254,11 +277,19 @@ pub fn validate_secret_reference(reference: &SecretReference) -> Result<(), Cred
     let valid = match reference {
         SecretReference::File { path } => {
             let bytes = path.as_os_str().as_encoded_bytes();
-            path.is_absolute() && bytes.len() <= 4096 && !bytes.contains(&0)
+            let has_parent_dir = path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir));
+            path.is_absolute()
+                && !has_parent_dir
+                && bytes.len() <= 4096
+                && !bytes.contains(&0)
+                && !is_forbidden_secret_file_path(path)
         }
         SecretReference::Environment { name } => {
             let mut chars = name.bytes();
             name.len() <= 256
+                && !name.eq_ignore_ascii_case("MW_OPERATOR_AUTOMATION_TOKEN")
                 && chars
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -270,6 +301,40 @@ pub fn validate_secret_reference(reference: &SecretReference) -> Result<(), Cred
     } else {
         Err(CredentialError::InvalidReference)
     }
+}
+
+/// Reject obvious non-ModelWarden OS/SSH/cloud private credential locations
+/// (Antinomy #007 Bug #6) so a same-UID secret file reference can never target
+/// user SSH keys, AWS/GCP/Kube configs, or OS kernel/shadow files.
+fn is_forbidden_secret_file_path(path: &std::path::Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return true;
+    }
+    // Block kernel virtual filesystems and shadow files.
+    if matches!(components[0].as_str(), "proc" | "sys" | "dev") {
+        return true;
+    }
+    if components[0] == "etc"
+        && components
+            .get(1)
+            .is_some_and(|name| matches!(name.as_str(), "shadow" | "gshadow" | "sudoers" | "ssh"))
+    {
+        return true;
+    }
+    // Block well-known user private-key / cloud credential directories anywhere in the path.
+    components.iter().any(|part| {
+        matches!(
+            part.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".netrc"
+        )
+    })
 }
 
 pub fn validate_dashboard_auth(
@@ -321,18 +386,13 @@ fn password_hasher() -> Result<Argon2<'static>, CredentialError> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-/// Fill credential bytes using the operating system's secure randomness.
-pub fn fill_credential_random(bytes: &mut [u8]) -> Result<(), CredentialError> {
-    getrandom::fill(bytes).map_err(|_| CredentialError::Randomness)
-}
-
 /// CPU/memory work: call from bounded blocking work, never a request executor.
 pub fn hash_password(password: &str) -> Result<String, CredentialError> {
     if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
         return Err(CredentialError::PasswordSize);
     }
     let mut salt = [0u8; 16];
-    fill_credential_random(&mut salt)?;
+    getrandom::fill(&mut salt).map_err(|_| CredentialError::Randomness)?;
     let salt = SaltString::encode_b64(&salt).map_err(|_| CredentialError::PasswordHash)?;
     password_hasher()?
         .hash_password(password.as_bytes(), &salt)
@@ -394,6 +454,46 @@ fn read_secret_file(path: &std::path::Path) -> Result<SecretValue, CredentialErr
     let value =
         std::str::from_utf8(bytes.as_slice()).map_err(|_| CredentialError::InvalidSecret)?;
     SecretValue::new(value.to_owned())
+}
+
+/// Every file path `config` names as a secret: each `{"kind": "file", "path": ...}`
+/// [`SecretReference::File`] (providers, license, dashboard bearer, notifications,
+/// log drains, MCP gateway refs), plus TLS `key_path` and audit-chain
+/// `signing_key_path`. Never opens any file.
+pub fn config_secret_files(config: &crate::config::ModelWardenConfig) -> Vec<PathBuf> {
+    fn collect(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 2
+                    && map.get("kind").and_then(serde_json::Value::as_str) == Some("file")
+                    && let Some(path) = map.get("path").and_then(serde_json::Value::as_str)
+                    && !path.trim().is_empty()
+                {
+                    out.push(PathBuf::from(path));
+                }
+                for (key, item) in map {
+                    if matches!(key.as_str(), "key_path" | "signing_key_path")
+                        && let Some(path) = item.as_str()
+                        && !path.trim().is_empty()
+                    {
+                        out.push(PathBuf::from(path));
+                    }
+                    collect(item, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(value) = serde_json::to_value(config) {
+        collect(&value, &mut out);
+    }
+    out
 }
 
 #[cfg(all(unix, test))]
@@ -469,34 +569,40 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_editors_preserve_client_credential_references_until_rotation() {
-        let mut previous = crate::config::ModelWardenConfig::default_valid();
-        previous.api_key_ref = Some(SecretReference::Environment {
-            name: "MW_CLIENT_KEY".into(),
-        });
-        let mut candidate = previous.clone();
-        candidate.audit.log_allowed = !candidate.audit.log_allowed;
+    fn secret_reference_rejects_operator_automation_token_env_and_sensitive_paths() {
+        for forbidden_env in [
+            "MW_OPERATOR_AUTOMATION_TOKEN",
+            "mw_operator_automation_token",
+            "Mw_Operator_Automation_Token",
+        ] {
+            assert_eq!(
+                validate_secret_reference(&SecretReference::Environment {
+                    name: forbidden_env.into(),
+                }),
+                Err(CredentialError::InvalidReference),
+                "expected {forbidden_env} blocked"
+            );
+        }
         assert!(
-            !dashboard_authentication_change_requires_dedicated_operation(&previous, &candidate)
+            validate_secret_reference(&SecretReference::Environment {
+                name: "OPENAI_API_KEY".into(),
+            })
+            .is_ok()
         );
-
-        candidate.api_key = "replacement-client-key".into();
-        assert!(
-            dashboard_authentication_change_requires_dedicated_operation(&previous, &candidate)
-        );
-        assert!(
-            dashboard_authentication_change_requires_dedicated_operation(&candidate, &previous)
-        );
-
-        candidate = previous.clone();
-        candidate.api_key_ref = Some(SecretReference::Environment {
-            name: "MW_CLIENT_KEY_NEXT".into(),
-        });
-        assert!(
-            dashboard_authentication_change_requires_dedicated_operation(&previous, &candidate)
-        );
-        assert!(
-            dashboard_authentication_change_requires_dedicated_operation(&candidate, &previous)
-        );
+        for forbidden_path in [
+            "/home/user/.ssh/id_ed25519",
+            "/home/user/.aws/credentials",
+            "/proc/self/environ",
+            "/etc/shadow",
+            "/tmp/safe/../.ssh/id_rsa",
+        ] {
+            assert_eq!(
+                validate_secret_reference(&SecretReference::File {
+                    path: forbidden_path.into(),
+                }),
+                Err(CredentialError::InvalidReference),
+                "expected {forbidden_path} blocked"
+            );
+        }
     }
 }

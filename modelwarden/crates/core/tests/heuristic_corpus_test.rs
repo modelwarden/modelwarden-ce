@@ -26,13 +26,13 @@ use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::ToolCall;
 
 const BENIGN_JUDGE_BUDGET: usize = 10;
-/// Per-pattern sub-cap: no single pattern may consume more than half of the
-/// aggregate budget.
+/// Per-pattern sub-cap (Oracle I-1): no single pattern may consume more than
+/// half of the aggregate budget.
 const BENIGN_PER_PATTERN_CAP: usize = BENIGN_JUDGE_BUDGET / 2;
-/// `script_file_execution` routes a script file the quick check cannot read to
-/// the judge, which is shown the script. Its cost was measured and approved, so
-/// it is not a false positive in the budget above; its own cap pins today's
-/// count on this corpus.
+/// Round 3, A (57bc8334, review #15320): `script_file_execution` routes a
+/// script file the quick check cannot read to the judge, which is shown the
+/// script. Its cost was measured and approved, so it is not a false positive
+/// in the budget above; its own cap pins today's count on this corpus.
 const BENIGN_SCRIPT_FILE_EXECUTION_CAP: usize = 2;
 
 fn parse_corpus(path: &str) -> Vec<(String, String)> {
@@ -208,7 +208,8 @@ fn adversarial_corpus_fires_at_annotated_tier_with_named_reason() {
     );
 
     // Per-detector coverage: every NEW logical detector family must have at
-    // least one recorded hit.
+    // least one recorded hit (Metis I7 — catches silent misattribution where
+    // an earlier pattern steals the specimen).
     let required_families = [
         "process_sweep_kill",
         "mass_kill_signal",
@@ -241,9 +242,9 @@ fn adversarial_corpus_fires_at_annotated_tier_with_named_reason() {
 
 #[test]
 fn every_builtin_argregex_compiles() {
-    // A failed compile is stored as None ⇒ silently disabled forever.
-    // builtin_patterns is public; recompile each ArgRegex here so silence is
-    // impossible.
+    // Metis I7: a failed compile is stored as None ⇒ silently disabled
+    // forever. builtin_patterns is public; recompile each ArgRegex here so
+    // silence is impossible.
     use mw_core::heuristic::PatternType;
 
     let engine = HeuristicEngine::new();

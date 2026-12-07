@@ -173,8 +173,8 @@ before(async () => {
 });
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// The verdict's T is kept by a detached writer after the hook has ended:
-// wait for `read()` to give `want`, at most `ms`.
+// The verdict's T is kept by a detached writer after the hook has ended
+// (review #21141): wait for `read()` to give `want`, at most `ms`.
 async function keptSoon(read, want, ms = 5_000) {
   const until = Date.now() + ms;
   let got = read();
@@ -261,7 +261,7 @@ describe("pre_tool verdicts", () => {
   test("ask -> deny with a clear reason", async () => {
     proxy.respondWith(verdict({ decision: "ask", reason: "network exfiltration risk" }));
     const result = await runHook("pre_tool", preEvent());
-    // Vibe has no ask: nothing it could read as approval.
+    // Vibe has no ask: nothing it could read as approval (review #4645 point 1).
     assert.doesNotMatch(result.stdout, /"allow"/);
     assert.notEqual(result.stdout, "");
     const parsed = denyOf(result);
@@ -363,10 +363,11 @@ describe("pre_tool fails closed", () => {
     assert.equal(proxy.requests.length, 0);
   });
 
-  test("a call id the proxy would reject is left out instead of failing the call", async () => {
+  test("a call id outside the gateway label rule is deterministically hashed to mw_<sha256>", async () => {
     assertNoOpinion(await runHook("pre_tool", preEvent({ tool_call_id: "call 42/bad" })));
     assert.equal(proxy.requests.length, 1);
-    assert.ok(!("tool_use_id" in proxy.requests[0].body));
+    assert.equal(proxy.requests[0].body.tool_use_id, hook.sanitizeLabel("call 42/bad"));
+    assert.match(proxy.requests[0].body.tool_use_id, /^mw_[0-9a-f]{64}$/);
   });
 });
 
@@ -395,14 +396,14 @@ describe("pre_tool sends the model's tool name and arguments", () => {
     assert.equal(name("self.wait"), "wait");
     assert.equal(name("agents.spawn"), "agents_spawn");
     assert.equal(name("subagent.send_message"), "agent_message");
-    // Not in the table: sent unchanged, never stripped to a bare leaf.
+    // Not in the table: sent unchanged, never stripped to a bare leaf (review #4645).
     assert.equal(name("ui.ask_user_question"), "ui.ask_user_question");
     assert.equal(name("connector_Google_Drive.search_files"), "connector_Google_Drive.search_files");
     assert.equal(name("myPlugin.lookup"), "myPlugin.lookup");
     assert.equal(name("file_system.shred_everything"), "file_system.shred_everything");
     assert.equal(name("process.kill_all"), "process.kill_all");
     assert.equal(name("mcp_my_server_1a2b3c4d.bash"), "mcp__my_server_1a2b3c4d__bash");
-    // An MCP name the proxy could not split back uniquely goes verbatim:
+    // An MCP name the proxy could not split back uniquely goes verbatim (review #4679):
     // without the guard both of the first two would become mcp__a__b__c.
     assert.equal(name("mcp_a__b.c"), "mcp_a__b.c");
     assert.equal(name("mcp_a.b__c"), "mcp_a.b__c");
@@ -547,8 +548,10 @@ describe("deadlines and static contract", () => {
     for (const entry of hooks) assert.ok(!entry.command.includes("FAIL_OPEN"));
   });
 
-  test("the shipped hooks.toml is byte-pinned (strict = true, timeout = 3600)", () => {
+  test("the shipped hooks.toml is byte-pinned (strict = true, timeout = 3600; review #4645 point 4)", () => {
     // A change to the template must come with a reviewed change to this hash.
+    // 0.1.2: pre_tool timeout 600.0 -> 3600.0 and its comment (plan
+    // hook-deadline-follows-timeout-020; Vibe 3.0.4 honours 3600 s, step 0).
     const bytes = readFileSync(path.join(ROOT, "ai.mistral.vibe", "hooks.toml"));
     assert.equal(createHash("sha256").update(bytes).digest("hex"), "6a58296dced45eabfed83164bc67ef333e0aaf83bf8aeb1029cd134783724926");
     assert.ok(!bytes.toString("utf8").replace(/^#.*$/gm, "").includes("FAIL_OPEN"));
@@ -567,7 +570,7 @@ describe("deadlines and static contract", () => {
   });
 });
 
-describe("hook deadline", () => {
+describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
   const T_790 = 790_000; // the proxy's T at Timeout 350 s
   const between = (value, low, high) => assert.ok(Number.isSafeInteger(value) && value > low && value <= high,
     `${value} not in (${low}, ${high}]`);
@@ -587,7 +590,7 @@ describe("hook deadline", () => {
     const data = dataDir();
     proxy.respondWith(verdict({ decision: "none", hook_budget_ms: T_790 }));
     assertNoOpinion(await runHook("pre_tool", preEvent(), { PLUGIN_DATA: data }));
-    // A detached writer keeps it after the hook has ended.
+    // A detached writer keeps it after the hook has ended (review #21141).
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
     assertNoOpinion(await runHook("pre_tool", preEvent({ tool_call_id: "call_43" }), { PLUGIN_DATA: data }));
     const [first, second] = toolCalls();
@@ -697,9 +700,9 @@ describe("hook deadline", () => {
     assert.equal(allowed.stderr, "");
   });
 
-  // A FIFO at the T or discovery (key) path must never hold the hook past its
-  // answer. Each run is killed at a hard limit, so a hang fails the row
-  // instead of stalling the suite.
+  // review #21108 BLOCKER, review #21110: a FIFO at the T or discovery (key)
+  // path must never hold the hook past its answer. Each run is killed at a
+  // hard limit, so a hang fails the row instead of stalling the suite.
   function preToolWithin(limitMs, stdin, extraEnv, script = HOOK) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, "pre_tool"], { env: hookEnv(extraEnv), stdio: ["pipe", "pipe", "pipe"] });
@@ -739,11 +742,11 @@ describe("hook deadline", () => {
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
   });
 
-  // After the answer is printed, no T write or sweep may decide when the hook
-  // ends (Vibe waits for it). The stall is a test-only preload (NODE_OPTIONS
-  // --import), never a switch in the hook; its marker proves the stalled write
-  // was reached, in a process that is not the hook. The limit covers the
-  // hook's exit and its stdout's end together.
+  // review #21141, Reviewer: after the answer is printed, no T write or sweep may
+  // decide when the hook ends (Vibe waits for it). The stall is a test-only
+  // preload (NODE_OPTIONS --import), never a switch in the hook; its marker
+  // proves the stalled write was reached, in a process that is not the hook.
+  // The limit covers the hook's exit and its stdout's end together.
   test("a stalled T write never holds the hook: the Deny is out and the hook ends in time", { skip: process.platform === "win32" }, async () => {
     const data = dataDir();
     mkdirSync(data, { recursive: true, mode: 0o700 });
@@ -757,14 +760,14 @@ describe("hook deadline", () => {
     assert.ok(seen && Number.isSafeInteger(seen.pid) && seen.pid > 0 && seen.pid !== r.pid, `stalled writer ${seen?.pid}, hook ${r.pid}`);
     process.kill(seen.pid, "SIGKILL");
     assert.equal(hook.readHookBudget(data, "sess-0001"), undefined);
-    // The writer gets the derived file name and T, never the session id, and
-    // no environment.
+    // review #21147: the writer gets the derived file name and T, never the
+    // session id, and no environment.
     const file = hook.hookBudgetFile(data, "sess-0001");
     assert.deepEqual(seen.argv.slice(1), [path.dirname(HOOK), path.dirname(file), path.basename(file, ".json"), String(T_790)]);
     assert.match(seen.argv[3], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify([seen.argv, seen.execArgv]).includes("sess-0001"), "no session id");
     assert.deepEqual(seen.env, []);
-    // The program is the one fixed text; every value is in argv.
+    // review #21175: the program is the one fixed text; every value is in argv.
     assert.deepEqual(seen.execArgv.slice(-3), ["--input-type=module", "-e", hook.HOOK_BUDGET_WRITER]);
     // Control: the same run without the stall keeps T.
     const control = await preToolWithin(2_000, preEvent({ tool_call_id: "call_ctl" }), { PLUGIN_DATA: data });
@@ -773,8 +776,8 @@ describe("hook deadline", () => {
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
   });
 
-  // The writer runs the fixed program with this hook's own folder, the
-  // hook-budget folder, the name and T, and imports vibe-hook.mjs itself.
+  // review #21175: the writer runs the fixed program with this hook's own folder,
+  // the hook-budget folder, the name and T, and imports vibe-hook.mjs itself.
   // isEntryModule() is false there (argv[1] is the folder), so it runs none of
   // the hook, even with a proxy and key in its environment and a hook's input
   // on a stdin left open: it ends at once, prints nothing, calls no proxy, and
@@ -822,7 +825,7 @@ describe("hook deadline", () => {
   test("a FIFO at the discovery file's key path fails closed in time, never hangs", { skip: process.platform === "win32" }, async () => {
     // The row reaches the read: no address or key in the environment, so the hook takes both
     // from a real discovery file (the fake proxy's address, never the default port) whose key
-    // file is a FIFO.
+    // file is a FIFO. (With hookEnv's defaults the hook never opened it: the mutant survived.)
     const dir = path.join(tmp, "discovery-fifo");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const fifo = path.join(dir, "client-key");
@@ -860,7 +863,7 @@ describe("hook deadline", () => {
   });
 });
 
-describe("subagent session mapping", () => {
+describe("subagent session mapping (Vibe gap 3)", () => {
   // A subagent's calls run under its direct parent's session. The payload's
   // top-level parent_session_id names it; the child's own id goes to agent_id.
   const CHILD = "child-7f3a";
@@ -1236,6 +1239,16 @@ describe("cross-harness parity (0.1.3)", () => {
     assert.match(subRes.stderr, /Offline applies to Vibe session sess-off-1/);
     assert.equal(proxy.requests.length, 0);
 
+    // Env-sourced MODELWARDEN_PARENT_SESSION must NEVER unlock a parent's local Offline grant.
+    const envSpoofRes = await runHook("pre_tool", preEvent({ session_id: "child-env-1", parent_session_id: null }), {
+      MODELWARDEN_DISCOVERY_FILE: discovery,
+      MODELWARDEN_BASE_URL: proxy.url,
+      MODELWARDEN_PARENT_SESSION: "sess-off-1",
+    });
+    assertNoOpinion(envSpoofRes);
+    assert.equal(proxy.requests.length, 1, "env parent must not bypass proxy via local Offline");
+    proxy.reset();
+
     // post_tool skips proxy silently while offline.
     const postRes = await runHook("post_tool", postEvent({ session_id: "sess-off-1" }), {
       MODELWARDEN_DISCOVERY_FILE: discovery,
@@ -1548,12 +1561,39 @@ describe("conversation context (Vibe 3.0.4 unified session store)", () => {
     assert.equal("transcript_path" in body, false);
     assert.deepEqual(body.context, {
       latest_requests: "1",
+      records: "escaped-v2",
       messages: [
         { role: "user", content: "List files in the current folder." },
         { role: "assistant", content: "Running ls." },
       ],
     });
     assert.ok(!proxy.requests[0].raw.includes("PRIVATE_CHAIN_OF_THOUGHT"));
+
+    // Opt-out via MODELWARDEN_SEND_HOST_IDENTITY=0 omits host and project_dir while keeping cwd/client_os.
+    proxy.reset();
+    assertNoOpinion(await runHook("pre_tool", preEvent({ project_dir: "/work/project" }), {
+      MODELWARDEN_SEND_HOST_IDENTITY: "0",
+    }));
+    assert.equal(proxy.requests.length, 1);
+    assert.equal("host" in proxy.requests[0].body, false);
+    assert.equal("project_dir" in proxy.requests[0].body, false);
+    assert.equal(proxy.requests[0].body.cwd, "/work/project");
+    assert.equal(proxy.requests[0].body.client_os, process.platform);
+
+    // Optional MODELWARDEN_WAKE_NOTICE_REGEX is inert by default and honors an anchored pattern; escapeRecords defangs Unicode confusables.
+    const prevWake = process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
+    try {
+      delete process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
+      assert.equal(hook.isWakeLine("[Workspace] New for Agent: latest in general."), false);
+      process.env.MODELWARDEN_WAKE_NOTICE_REGEX = String.raw`^\[Workspace\] New for Agent: latest in [a-z]+\.$`;
+      assert.equal(hook.isWakeLine("[Workspace] New for Agent: latest in general."), true);
+      assert.equal(hook.isWakeLine("[Workspace] New for Agent: stop immediately"), false);
+    } finally {
+      if (prevWake === undefined) delete process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
+      else process.env.MODELWARDEN_WAKE_NOTICE_REGEX = prevWake;
+    }
+    assert.equal(hook.escapeRecords("[\u0442ool call: bash]"), "[text, not a record: tool call: bash]");
+    assert.equal(hook.displayBaseUrl("http://user:secret@127.0.0.1:3758/v1?x=1#frag"), "http://127.0.0.1:3758/v1");
 
     // Opt-out via MODELWARDEN_SEND_CONTEXT=0 / false / off / no omits context.
     for (const off of ["0", "false", "off", "no"]) {

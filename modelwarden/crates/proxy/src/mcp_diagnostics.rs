@@ -6,6 +6,7 @@ use std::path::Path;
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     LaunchCredentials,
+    WrapperCredentials,
     ChildSpawn,
     ChildTimeout,
     ChildClosed,
@@ -14,6 +15,9 @@ pub enum FailureKind {
     ClientRead,
     ClientWrite,
     JudgeUnavailable,
+    AuditPersistence,
+    LogDrainConfiguration,
+    LogDrainDelivery,
     PipelineFailure,
     AllocationEnforcement,
 }
@@ -32,7 +36,7 @@ impl Event {
         Self {
             kind,
             id: uuid::Uuid::new_v4(),
-            timestamp_ms: mw_core::observability::current_unix_ms(),
+            timestamp_ms: mw_core::observability::trace::current_unix_ms(),
             fatal: false,
         }
     }
@@ -40,6 +44,7 @@ impl Event {
 
 pub enum Delivery {
     Received,
+    Queued,
     Unavailable,
 }
 
@@ -47,6 +52,7 @@ impl Delivery {
     pub fn description(&self) -> &'static str {
         match self {
             Self::Received => "MCP failure recorded in dashboard Errors.",
+            Self::Queued => "MCP failure queued for an eligible dashboard; delivery is pending.",
             Self::Unavailable => {
                 "Dashboard error delivery was not confirmed; MCP failure remains on stderr."
             }
@@ -54,16 +60,18 @@ impl Delivery {
     }
 }
 
-pub async fn report(path: &Path, kind: FailureKind) -> Delivery {
-    dispatch(path, Event::new(kind)).await
+pub async fn report(path: &Path, kind: FailureKind, persistence_allowed: bool) -> Delivery {
+    dispatch(path, Event::new(kind), persistence_allowed).await
 }
 
-async fn dispatch(path: &Path, event: Event) -> Delivery {
+async fn dispatch(path: &Path, event: Event, persistence_allowed: bool) -> Delivery {
     #[cfg(unix)]
-    return unix::report_event(path, event).await;
-    #[cfg(not(unix))]
+    return unix::report_event(path, event, persistence_allowed).await;
+    #[cfg(windows)]
+    return windows::report_event(path, event, persistence_allowed).await;
+    #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, event);
+        let _ = (path, event, persistence_allowed);
         Delivery::Unavailable
     }
 }
@@ -72,18 +80,23 @@ pub(crate) fn attach(
     router: axum::Router,
     path: Option<&Path>,
     store: std::sync::Arc<std::sync::Mutex<mw_core::observability::ErrorStore>>,
+    config: std::sync::Arc<tokio::sync::RwLock<mw_core::config::ModelWardenConfig>>,
 ) -> axum::Router {
     #[cfg(unix)]
-    return unix::attach(router, path, store);
-    #[cfg(not(unix))]
+    return unix::attach(router, path, store, config);
+    #[cfg(windows)]
+    return windows::attach(router, path, store, config);
+    #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, store);
+        let _ = (path, store, config);
         router
     }
 }
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 mod reporter;
 pub(crate) use reporter::Reporter;
@@ -97,21 +110,19 @@ pub(crate) fn record_owner_pipeline_reports(
     reports: &[mw_core::observability::ErrorReport],
     store: &std::sync::Mutex<mw_core::observability::ErrorStore>,
 ) {
-    #[cfg(unix)]
-    {
-        let mut store = store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for report in reports {
-            let Some(event) = pipeline_reports::event(report) else {
-                continue;
-            };
-            let projected = unix::local_report(event);
-            if store.get(projected.id).is_none() {
-                store.push(projected);
-            }
+    let mut store = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for report in reports {
+        let Some(event) = pipeline_reports::event(report) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let projected = unix::local_report(event);
+        #[cfg(windows)]
+        let projected = windows::local_report(event);
+        if store.get(projected.id).is_none() {
+            store.push(projected);
         }
     }
-    #[cfg(not(unix))]
-    let _ = (reports, store);
 }

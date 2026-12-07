@@ -2,7 +2,7 @@ use mw_core::config::ModelWardenConfig;
 use mw_core::types::{Evaluation, FinalAction, HeuristicVerdict, ProviderFormat};
 use serde_json::{Map, Value, json};
 
-pub(super) const JUDGE_UNAVAILABLE_NOTICE: &str = "[Judge unavailable]";
+pub(crate) const JUDGE_UNAVAILABLE_NOTICE: &str = "[Judge unavailable]";
 pub(super) const TEXT_DANGEROUS_NOTICE: &str = "[Dangerous text content detected]";
 
 pub(super) fn is_fail_open_judge_unavailable(
@@ -10,8 +10,8 @@ pub(super) fn is_fail_open_judge_unavailable(
     config: &ModelWardenConfig,
 ) -> bool {
     !evaluation.judge_intentionally_skipped
-        // A licence-capacity, kill-switch or deadline outcome is never "judge
-        // unavailable", also when audit-only allows it.
+        // A licence-capacity, kill-switch or deadline outcome is never
+        // "judge unavailable" (plan S-4), also when audit-only allows it.
         && !evaluation.judge_stopped_by_capacity_guard()
         && matches!(evaluation.heuristic_verdict, HeuristicVerdict::Flag(_))
         && evaluation.judge_verdict.is_none()

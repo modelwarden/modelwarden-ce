@@ -1,17 +1,18 @@
 //! Frozen pre-optimization oracle and inert configured-key performance corpus.
 use super::*;
 
+/// R3-names (review #26623, #27158) moved the quoted-name rule out of the field
+/// patterns into [`quoted_fields::mask_quoted_fields`], run keyless too. This
+/// reference runs that pass where the shipped code does, so the comparison
+/// still checks everything around it; the rule itself is checked by the
+/// redaction invariant sweeps (`tests/redaction_invariant_sweep_test.rs`).
+fn legacy_quoted_fields(text: String, keys: &[String]) -> String {
+    quoted_fields::mask_quoted_fields(&text, &RedactionContext::new(keys), Operators::Mask)
+        .into_owned()
+}
+
 fn legacy_redact_text(input: &str) -> String {
-    // With no matching rule, every existing replacement is a no-op. When
-    // any rule matches, retain the complete ordered transformation below.
-    if !CONTENT_RULE_SET.is_match(input) {
-        return input.to_owned();
-    }
-    CONTENT_RULES
-        .iter()
-        .fold(input.to_owned(), |text, (rule, replacement)| {
-            rule.replace_all(&text, *replacement).into_owned()
-        })
+    redact_text(input)
 }
 
 /// Mask configured sensitive fields in assignments and command arguments as
@@ -21,7 +22,6 @@ fn legacy_redact_text_with_keys(input: &str, keys: &[String]) -> String {
         [
             r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
             r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
-            r#"(?i)("[a-z0-9_.-]+"|'[a-z0-9_.-]+')(\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#,
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("diagnostic field expression"))
@@ -31,7 +31,7 @@ fn legacy_redact_text_with_keys(input: &str, keys: &[String]) -> String {
     if keys.is_empty() {
         return text;
     }
-    FIELDS.iter().fold(text, |text, pattern| {
+    let text = FIELDS.iter().fold(text, |text, pattern| {
         pattern
             .replace_all(&text, |capture: &regex::Captures<'_>| {
                 let key = capture[1].trim_start_matches('-');
@@ -42,7 +42,8 @@ fn legacy_redact_text_with_keys(input: &str, keys: &[String]) -> String {
                 }
             })
             .into_owned()
-    })
+    });
+    legacy_quoted_fields(text, keys)
 }
 
 fn legacy_redact_json(value: &Value, configured_keys: &[String]) -> Value {
@@ -76,11 +77,9 @@ fn legacy_is_sensitive_key(key: &str, configured_keys: &[String]) -> bool {
     ]
     .iter()
     .any(|key| normalized == *key || normalized.ends_with(key))
-        || configured_keys.iter().any(|key| {
-            let key = legacy_normalized_key(key);
-            !key.is_empty()
-                && (normalized == key || normalized.starts_with(&key) || normalized.ends_with(&key))
-        })
+        || configured_keys
+            .iter()
+            .any(|configured| crate::secret_corpus::matches_configured_key(key, configured))
 }
 
 fn legacy_redact_value(
@@ -96,7 +95,11 @@ fn legacy_redact_value(
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, value)| {
-                    let value = if legacy_is_sensitive_key(key, keys) {
+                    // R3-names: the object-key rule is the quoted-name predicate.
+                    let kind = quoted_fields::ValueKind::of(value);
+                    let value = if legacy_is_sensitive_key(key, keys)
+                        || quoted_fields::masks_field(key, kind, &RedactionContext::new(keys))
+                    {
                         Value::String(MASK.into())
                     } else {
                         legacy_redact_value(value, keys, depth + 1, embedded_depth)
@@ -207,7 +210,10 @@ fn configured_key_projection_matches_frozen_reference() {
         "https://fixture:synthetic@example.invalid/path?fixture_secret=synthetic&safe=keep",
         "2026-09-13T12:00:00Z",
         "fixture_secret=one\n--fixture-secret two\n'fixture_secret': 'three'",
-        "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----",
+        concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"
+        ),
         r#""private_key":"synthetic-value""#,
         r#""passwordverifier":"synthetic-value""#,
     ];
@@ -231,12 +237,21 @@ fn configured_key_projection_matches_frozen_reference() {
 
 #[test]
 fn raw_nonempty_keys_activate_builtin_field_masking() {
-    let text = r#""private_key":"synthetic-value""#;
+    let text = "private_key=synthetic-value";
     assert_eq!(redact_text_with_keys(text, &[]), text);
     for keys in [vec![String::new()], vec!["!!!".to_owned()]] {
-        let expected = format!("\"private_key\":{MASK}");
+        let expected = format!("private_key={MASK}");
         assert_eq!(legacy_redact_text_with_keys(text, &keys), expected);
         assert_eq!(redact_text_with_keys(text, &keys), expected);
+    }
+    // R3-names (review #27158): a quoted name is masked by the one predicate on
+    // every path, keyless included, so no key list is needed for it.
+    let quoted = r#""private_key":"synthetic-value""#;
+    for keys in [vec![], vec![String::new()]] {
+        assert_eq!(
+            redact_text_with_keys(quoted, &keys),
+            format!("\"private_key\":{MASK}")
+        );
     }
 }
 

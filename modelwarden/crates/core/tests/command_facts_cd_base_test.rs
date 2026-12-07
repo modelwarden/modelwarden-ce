@@ -1,6 +1,7 @@
-//! D-10: the folder each execution runs in, from syntax only; nothing is looked
-//! up. `Proved` follows a literal `cd X &&`; `Assumed` a literal `cd X` before
-//! `;`, a newline, `||` or `&` (usable only through); `Unknown` when the folder
+//! D-10 (PLAN judge-e2e §0a step 9, owner #12565): the folder each execution
+//! runs in, from syntax only; nothing is looked up. `Proved` follows a
+//! literal `cd X &&`; `Assumed` a literal `cd X` before `;`, a newline, `||`
+//! or `&` (usable only through W-02's checks); `Unknown` when the folder
 //! can't be known.
 use mw_core::command_facts::{CdBase, Dialect, analyze};
 
@@ -22,11 +23,12 @@ fn assumed(dir: &str) -> CdBase {
     CdBase::Assumed(dir.into())
 }
 
-/// A `cd` inside a group. A subshell's `cd` never moves the outer folder. A
-/// brace group's `cd` runs in this shell, so the outer `cd` never holds after
-/// it. A first pipeline stage runs in a subshell in all four shells, so the
-/// outer folder still holds; a last stage runs here in zsh only, so neither
-/// folder holds after it.
+/// Round 3, B (review #15545 condition 1, review #15496, measured in bash,
+/// `bash --posix`, zsh and dash): a `cd` inside a group. A subshell's `cd`
+/// never moves the outer folder. A brace group's `cd` runs in this shell, so
+/// the outer `cd` never holds after it. A first pipeline stage runs in a
+/// subshell in all four shells, so the outer folder still holds; a last
+/// stage runs here in zsh only, so neither folder holds after it.
 #[test]
 fn a_cd_inside_a_group_never_lends_the_wrong_folder() {
     let folder = |base: &CdBase| match base {
@@ -52,8 +54,8 @@ fn a_cd_inside_a_group_never_lends_the_wrong_folder() {
             "cd /fixture/a; true | { cd /fixture/b; }; bash x.sh",
             &[None][..],
         ),
-        // A file a brace group runs after its own `cd` joins that folder or
-        // nothing.
+        // Round 3 (review #15560, review #15561): a file a brace group runs
+        // after its own `cd` joins that folder or nothing.
         (
             "cd /fixture/a; { cd /fixture/b; bash x.sh; }",
             &[Some("/fixture/b"), None][..],
@@ -62,8 +64,8 @@ fn a_cd_inside_a_group_never_lends_the_wrong_folder() {
             "cd /fixture/a && { cd /fixture/b && bash x.sh; } | cat",
             &[Some("/fixture/b"), None][..],
         ),
-        // A `cd` inside a group run in the background never moves the folder of
-        // what follows.
+        // review #15565 (measured in four shells): a `cd` inside a group run in
+        // the background never moves the folder of what follows.
         (
             "cd /fixture/a; { cd /fixture/b; } & bash x.sh",
             &[Some("/fixture/a"), None][..],
@@ -148,12 +150,13 @@ fn a_change_before_the_cd_leaves_the_folder_unknown() {
     }
 }
 
-/// A part after the `cd` that may change files no longer loses the folder. Only
-/// inert parts come before the `cd`, so it succeeds when the folder can be
-/// entered (the consumer checks that now), and what follows runs there as after
-/// `cd X &&`. The base says so, apart from `Assumed`; the consumer keeps W-02's
-/// comparison with the starting folder's same-named file (review of round 2
-/// item 1).
+/// Round 2 (review #15034, the phase-9 follow-up): a part after the `cd`
+/// that may change files no longer loses the folder. Only inert parts come
+/// before the `cd`, so it succeeds when the folder can be entered (the
+/// consumer checks that now), and what follows runs there as after
+/// `cd X &&`. The base says so, apart from `Assumed`; the consumer keeps
+/// W-02's comparison with the starting folder's same-named file (review of
+/// round 2 item 1).
 #[test]
 fn a_change_after_the_cd_keeps_the_folder_as_assumed_after_changes() {
     for command in [
@@ -178,8 +181,8 @@ fn a_change_after_the_cd_keeps_the_folder_as_assumed_after_changes() {
     );
 }
 
-/// Anything that may move the folder still loses it, whatever came before; so
-/// does a second `cd` that is not from the starting folder.
+/// Round 2: anything that may move the folder still loses it, whatever
+/// came before; so does a second `cd` that is not from the starting folder.
 #[test]
 fn a_folder_mover_after_the_cd_still_loses_the_folder() {
     for command in [
@@ -320,9 +323,9 @@ fn in_shell_movers_are_not_turned_into_gaps() {
     }
 }
 
-/// A wrapper that starts its child in another folder or root leaves the child's
-/// folder unknown, for the starting folder too (`env -C /q cat y` reads /q/y,
-/// not the start's y).
+/// review #15050: a wrapper that starts its child in another folder or root
+/// leaves the child's folder unknown, for the starting folder too (`env -C
+/// /q cat y` reads /q/y, not the start's y).
 #[test]
 fn a_wrapper_that_sets_the_childs_folder_makes_it_unknown() {
     for command in [
@@ -385,8 +388,8 @@ fn a_wrapper_that_sets_the_childs_folder_makes_it_unknown() {
     }
 }
 
-/// A function body in a command where nothing can move the folder runs in the
-/// starting one, as it did before D-10.
+/// Reviewer, Ledger #13175: a function body in a command where nothing can move
+/// the folder runs in the starting one, as it did before D-10.
 #[test]
 fn a_function_body_runs_in_the_starting_folder_when_nothing_moves_it() {
     for command in [
@@ -428,7 +431,8 @@ fn a_folder_that_cannot_be_known_is_unknown() {
         "f() { cat y; }; pushd /fixture/p; f",
         "f() { cat y; }; source ./env.sh; f",
         "f() { cat y; }; eval \"$X\"; f",
-        // A program word the facts can't resolve may be `cd`.
+        // review #13196 (1), Coordinator #13193: a program word the facts
+        // can't resolve may be `cd`.
         "\"$M\" /fixture/x; cat y",
         "\"$M\" /fixture/x && cat y",
         "M=cd; f() { cat y; }; \"$M\" /fixture/other; f",
@@ -436,8 +440,8 @@ fn a_folder_that_cannot_be_known_is_unknown() {
         r"find . -name x -exec cat {} \;",
         "for d in a b; do cat y; cd /fixture/p; done",
         "ssh host cat y",
-        // An assumed folder needs the one other folder to be the starting one;
-        // here there are more.
+        // Coordinator #13125 and Reviewer: an assumed folder needs the one
+        // other folder to be the starting one; here there are more.
         "cd /fixture/p; cd ./b; cat y",
         "cd /fixture/p && cd ./b && cat y",
         "cd /fixture/p; cd ./q && cat y",
@@ -461,8 +465,8 @@ fn a_cd_in_a_subshell_or_child_shell_does_not_leak() {
         "bash -c 'cd /fixture/p; true'; cat y",
         "for d in a b; do cat y; done",
         "if true; then cat y; fi",
-        // A background job's cd never moves the parent, and the failure arm of
-        // `cd X ||` runs where the cd failed.
+        // Coordinator #13125: a background job's cd never moves the parent,
+        // and the failure arm of `cd X ||` runs where the cd failed.
         "cd /fixture/p & cat y",
         "cd /fixture/p && ls & cat y",
         "cd /fixture/p || cat y",
@@ -481,9 +485,10 @@ fn a_cd_in_a_subshell_or_child_shell_does_not_leak() {
     assert_ne!(base, proved("/fixture/p"));
 }
 
-/// The whole-command answer a consumer uses to tell a command whose `cd`s all
-/// name the starting folder. `Some` only when every command that can move the
-/// folder is a `cd` with one literal absolute operand, wherever it stands.
+/// 2026-11-10 repair (Ledger #14556): the whole-command answer a consumer
+/// uses to tell a command whose `cd`s all name the starting folder. `Some`
+/// only when every command that can move the folder is a `cd` with one
+/// literal absolute operand, wherever it stands.
 #[test]
 fn the_cd_targets_are_listed_only_when_nothing_else_can_move_the_folder() {
     let targets = |command: &str| analyze(Dialect::PosixShell, command).only_cd_targets;
@@ -497,9 +502,9 @@ fn the_cd_targets_are_listed_only_when_nothing_else_can_move_the_folder() {
             some(&["/fixture/p", "/fixture/q"]),
         ),
         ("ls; set -e; cd /fixture/p; cat y", some(&["/fixture/p"])),
-        // A part that may change files before a `cd` does not unlist it: the
-        // list says which folders the `cd`s name, and the consumer's pairing
-        // test says what that is worth.
+        // A part that may change files before a `cd` does not unlist it
+        // (review #14665): the list says which folders the `cd`s name, and the
+        // consumer's pairing test says what that is worth.
         ("touch x; cd /fixture/p; cat y", some(&["/fixture/p"])),
         (
             "cd /fixture/p; touch x; cd /fixture/q; cat y",
@@ -507,8 +512,8 @@ fn the_cd_targets_are_listed_only_when_nothing_else_can_move_the_folder() {
         ),
         // A function body counts, wherever it is called.
         ("f() { cd /fixture/q; }; f; cat y", some(&["/fixture/q"])),
-        // A trap's payload that moves the folder runs at any later point: no
-        // answer ( (1) already loses the folder there).
+        // A trap's payload that moves the folder runs at any later point:
+        // no answer (review #13196 (1) already loses the folder there).
         ("trap 'cd /fixture/q' EXIT; cat y", None),
         // A subshell's `cd` is listed too: the answer is about the text.
         ("(cd /fixture/q); cat y", some(&["/fixture/q"])),
@@ -570,7 +575,8 @@ fn zshs_chdir_and_a_cd_behind_a_precommand_modifier_lose_the_folder() {
     assert_eq!(base_of("nocorrect make all; cat y", "cat"), CdBase::Start);
 }
 
-/// `set` beyond its plain options can make a later `cd` fail; an assignment to
+/// review #14629 (1), (2) and (4), measured in bash 5.3.9 and zsh 5.9: `set`
+/// beyond its plain options can make a later `cd` fail; an assignment to
 /// `functions`, the alias tables, `BASH_ALIASES` or `POSIXLY_CORRECT` changes
 /// what `cd` runs; zsh runs a pipeline's last stage in this shell. Each loses
 /// the folder, before or after the `cd`.
@@ -704,11 +710,11 @@ fn an_argument_naming_a_folder_mover_unlists_the_command_only() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Landing-2 review L10 and the zsh glob-code scanner: a `(` group holding `e`
-/// or `+` runs code in zsh only when it is unquoted. zsh 5.9 runs
-/// `r9_m*.py(eXtrueX)` and `(eatruea)`, so any `e` counts. Text in quotes, a
-/// substitution, arithmetic, a parameter expansion and an array's own
-/// parentheses keep the folder.
+/// Landing-2 review L10 and the zsh glob-code scanner (review #15061): a
+/// `(` group holding `e` or `+` runs code in zsh only when it is unquoted.
+/// zsh 5.9 runs `r9_m*.py(eXtrueX)` and `(eatruea)`, so any `e` counts. Text
+/// in quotes, a substitution, arithmetic, a parameter expansion and an
+/// array's own parentheses keep the folder.
 #[test]
 fn only_unquoted_zsh_glob_code_loses_the_folder() {
     for command in [
@@ -875,5 +881,47 @@ fn more_wrapper_forms_that_start_the_child_elsewhere() {
         ("perl x.pl", "perl"),
     ] {
         assert_eq!(base_of(command, program), CdBase::Start, "{command}");
+    }
+}
+
+/// U28 W1 (review #16226; Reviewer probe 1, `sample-u28-20261115/probe1b.log`):
+/// PowerShell's folder movers, as a Windows client's POSIX-named tool may
+/// send them. The walker doesn't resolve them, so the folder after one is
+/// unknown and the command is not a `cd`-only one. At `20a4e3b1` each gave
+/// `Start` and `Some([])`: the starting folder's file, shown as the
+/// command's.
+#[test]
+fn powershell_folder_movers_lose_the_folder() {
+    for command in [
+        "sl /fixture/x; cat f",
+        "sl C:\\x; cat f",
+        "Set-Location /fixture/x; cat f",
+        "set-location /fixture/x && cat f",
+        "SL /fixture/x; cat f",
+        "Push-Location /fixture/x; cat f",
+        "Pop-Location; cat f",
+        "'Microsoft.PowerShell.Management\\Set-Location' /fixture/x; cat f",
+        "Microsoft.PowerShell.Management\\Set-Location /fixture/x; cat f",
+        "cd /fixture/a && sl /fixture/x; cat f",
+        "cd /fixture/a; Set-Location /fixture/x; cat f",
+        // Review of W1 (a): a wrapper and a brace group reach it too.
+        "command sl /fixture/x; cat f",
+        "{ Set-Location /fixture/x; }; cat f",
+    ] {
+        assert_eq!(base_of(command, "cat"), CdBase::Unknown, "{command}");
+        assert_eq!(
+            analyze(Dialect::PosixShell, command).only_cd_targets,
+            None,
+            "{command}"
+        );
+    }
+    // A word that only contains a mover's name is not one.
+    for command in [
+        "slx /fixture/x; cat f",
+        "echo Set-Location; cat f",
+        "Set-Locationx /fixture/x; cat f",
+        "Pop-Locations; cat f",
+    ] {
+        assert_eq!(base_of(command, "cat"), CdBase::Start, "{command}");
     }
 }

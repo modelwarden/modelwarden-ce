@@ -57,7 +57,7 @@ impl StreamPipeline {
         Some(call)
     }
 
-    /// The refusal of a declared provider computer call. Anthropic: the
+    /// The refusal of a declared provider computer call (§6). Anthropic: the
     /// declared shell function's disarm when one exists, else a `tool_use`
     /// with the wire name and an inert `screenshot` input, plus a notice on a
     /// fresh block. Gemini: the inert predefined `wait_5_seconds` with empty
@@ -96,7 +96,7 @@ impl StreamPipeline {
                 )
                 .into_bytes()
             }
-            ProviderFormat::Gemini => generic_tool_delta(&StreamToolUpdate {
+            ProviderFormat::Gemini => gemini_tool_delta(&StreamToolUpdate {
                 index,
                 call_id: Some(call_id.to_string()),
                 name: Some("wait_5_seconds".into()),

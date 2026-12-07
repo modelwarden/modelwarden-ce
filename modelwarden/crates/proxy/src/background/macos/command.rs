@@ -557,14 +557,14 @@ mod tests {
     };
 
     #[derive(Default)]
-    struct CallLedger {
+    struct Ledger {
         polls: usize,
         terminations: usize,
         retained: usize,
     }
 
     struct FixtureChild {
-        ledger: Arc<Mutex<CallLedger>>,
+        ledger: Arc<Mutex<Ledger>>,
         exits: VecDeque<io::Result<Option<ExitStatus>>>,
         terminate_error: bool,
         wait_policy_error: bool,
@@ -603,8 +603,8 @@ mod tests {
 
     fn fixture_owner(
         exits: Vec<io::Result<Option<ExitStatus>>>,
-    ) -> (ChildOwner<FixtureChild>, Arc<Mutex<CallLedger>>) {
-        let ledger = Arc::new(Mutex::new(CallLedger::default()));
+    ) -> (ChildOwner<FixtureChild>, Arc<Mutex<Ledger>>) {
+        let ledger = Arc::new(Mutex::new(Ledger::default()));
         let owner = ChildOwner::new(FixtureChild {
             ledger: Arc::clone(&ledger),
             exits: exits.into(),

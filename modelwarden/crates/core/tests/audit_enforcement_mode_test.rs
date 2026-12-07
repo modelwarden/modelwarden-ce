@@ -1,4 +1,4 @@
-//! The audit row's `enforcement_mode`.
+//! U1 of the judge plan (PLAN r4.6): the audit row's `enforcement_mode`.
 //!
 //! The field records which mode an evaluation ran under (`session:audit`,
 //! `session:heuristics_only`, `session:offline`, `global:audit`; absent =

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Manual saved-decision sidecar lifecycle settings.
-/// Automatic allocation learning is not part of the Free edition.
+/// Sidecar lifecycle settings. The initial store/API stage is verdict-neutral;
+/// learning thresholds have no runtime effect until smart-mode wiring lands.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AllocationsConfig {
@@ -9,6 +9,7 @@ pub struct AllocationsConfig {
     pub min_confidence: u8,
     pub ttl_days: u32,
     pub max_entries: usize,
+    pub learn_from_judge: bool,
 }
 
 impl Default for AllocationsConfig {
@@ -18,6 +19,7 @@ impl Default for AllocationsConfig {
             min_confidence: 85,
             ttl_days: 30,
             max_entries: 10_000,
+            learn_from_judge: true,
         }
     }
 }

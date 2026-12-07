@@ -1,6 +1,6 @@
-//! Design B depth 2, end to end through the hook gateway: the judge prompt for
-//! `bash <tools>/run-live.sh` holds the scripts run-live.sh runs and passes on,
-//! labelled with their origin (31 ask, 2026-10-13).
+//! Design B depth 2, end to end through the hook gateway: the judge prompt
+//! for `bash <tools>/run-live.sh` holds the scripts run-live.sh runs and
+//! passes on, labelled with their origin (reviewer's 07:31 ask, 2026-10-13).
 use super::*;
 
 fn codex_payload(cwd: &str, tool_use_id: &str, command: &str) -> Value {

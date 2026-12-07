@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// outer pass loop: when every provider of the resolved list fails with a
 /// retryable upstream error and budget remains, the proxy sleeps a computed
 /// backoff and re-runs the list instead of returning the terminal 503
-/// immediately. See `docs/plans/proxy-internal-retry-failover.md`
+/// immediately. See `.internal/plans/proxy-internal-retry-failover.md`
 /// (this reverses the "option A rejected" decision recorded in
 /// `universal-retryable-error-responses.md`).
 ///

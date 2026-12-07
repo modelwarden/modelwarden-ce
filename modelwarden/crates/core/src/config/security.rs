@@ -13,6 +13,36 @@ pub struct ThresholdConfig {
     pub allow_below: f64,
 }
 
+impl ThresholdConfig {
+    /// The thresholds `ModelWardenConfig::default_valid()` carries. Reading
+    /// this instead of constructing a whole config keeps a licence projection
+    /// on the request path from building all 70 fields to read two numbers
+    /// (`license_policy::effective_config`, twice, on the Free tier).
+    pub fn shipped_default() -> ThresholdConfig {
+        default_thresholds()
+    }
+
+    /// The thresholds a built-in policy profile uses in place of the saved
+    /// ones, or `None` for `custom`, whose saved thresholds apply. Any other
+    /// name runs as `default`. The proxy applies these
+    /// (`license_policy::apply_policy_profile`) and Settings → Safety shows
+    /// them, so the two can't disagree.
+    pub fn for_profile(profile: &str) -> Option<ThresholdConfig> {
+        match profile {
+            "custom" => None,
+            "strict" => Some(ThresholdConfig {
+                deny_above: 0.65,
+                allow_below: 0.25,
+            }),
+            "permissive" => Some(ThresholdConfig {
+                deny_above: 0.90,
+                allow_below: 0.60,
+            }),
+            _ => Some(default_thresholds()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopPreventionConfig {
     #[serde(default = "default_true")]
@@ -66,27 +96,30 @@ impl Default for BehavioralConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_retention")]
+    pub retention_days: u32,
+    /// Daily audit files strictly older than today and at least this many
+    /// days old are gzip-compressed by the daily cleanup; `0` never
+    /// compresses. Only paid history persistence writes daily files.
+    #[serde(default = "default_compress_after_days")]
+    pub compress_after_days: u32,
     #[serde(default = "default_log_dir")]
     pub log_dir: String,
     #[serde(default)]
     pub log_allowed: bool,
     #[serde(default = "default_true")]
     pub log_denied: bool,
-}
-
-impl Default for AuditConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_true(),
-            log_dir: default_log_dir(),
-            log_allowed: false,
-            log_denied: default_true(),
-        }
-    }
+    #[serde(default = "default_true")]
+    pub persist_enabled: bool,
+    /// When enabled alongside `audit.enabled`, fail closed (deny/error) if an
+    /// audit event cannot be durably written to disk/chain instead of allowing
+    /// unlogged execution. Defaults to `false` for backward compatibility.
+    #[serde(default)]
+    pub fail_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +205,47 @@ impl Default for CommandNormalizerConfig {
     }
 }
 
+/// Per-endpoint enforcement mode. Default = Deny (SECURITY-CRITICAL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementLevel {
+    Warn,
+    #[default]
+    Deny,
+}
+
+/// Per-path policy override applied via longest-prefix matching (14.3)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathPolicyOverride {
+    #[serde(default)]
+    pub enforcement: EnforcementLevel,
+    pub min_tool_tier: Option<u8>,
+    pub require_judge: Option<bool>,
+}
+
+/// Per-stage exclusion lists (14.2)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageExclusionsConfig {
+    #[serde(default)]
+    pub tool_access: Vec<String>,
+    #[serde(default)]
+    pub heuristic: Vec<String>,
+    #[serde(default)]
+    pub judge: Vec<String>,
+    #[serde(default)]
+    pub audit: Vec<String>,
+}
+
+/// Path-based policy config (14.3)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PathPolicyConfig {
+    #[serde(
+        default,
+        serialize_with = "super::serialization::serialize_hashmap_sorted"
+    )]
+    pub overrides: HashMap<String, PathPolicyOverride>,
+}
+
 /// Test mode exemptions (14.5)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExemptionConfig {
@@ -182,8 +256,25 @@ pub struct ExemptionConfig {
     pub exemptions: HashMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Tool call danger tier classification (14.8)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DangerTierConfig {
+    #[serde(
+        default,
+        serialize_with = "super::serialization::serialize_hashmap_sorted"
+    )]
+    pub tool_tiers: HashMap<String, u8>,
+    #[serde(
+        default,
+        serialize_with = "super::serialization::serialize_hashmap_sorted"
+    )]
+    pub endpoint_minimum_tier: HashMap<String, u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditChainConfig {
+    #[serde(default)]
+    pub enabled: bool,
     #[serde(default = "default_audit_chain_checkpoint_every")]
     pub checkpoint_every: u32,
     #[serde(default)]
@@ -193,8 +284,42 @@ pub struct AuditChainConfig {
 impl Default for AuditChainConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             checkpoint_every: default_audit_chain_checkpoint_every(),
             signing_key_path: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThresholdConfig;
+    use crate::config::ModelWardenConfig;
+
+    #[test]
+    fn built_in_profiles_replace_the_thresholds_and_custom_keeps_them() {
+        let defaults = ModelWardenConfig::default_valid().thresholds;
+        for name in ["default", "balanced", "no_such_profile"] {
+            assert_eq!(
+                ThresholdConfig::for_profile(name),
+                Some(defaults.clone()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ThresholdConfig::for_profile("strict"),
+            Some(ThresholdConfig {
+                deny_above: 0.65,
+                allow_below: 0.25
+            })
+        );
+        assert_eq!(
+            ThresholdConfig::for_profile("permissive"),
+            Some(ThresholdConfig {
+                deny_above: 0.90,
+                allow_below: 0.60
+            })
+        );
+        assert_eq!(ThresholdConfig::for_profile("custom"), None);
     }
 }

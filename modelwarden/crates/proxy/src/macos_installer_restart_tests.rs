@@ -26,6 +26,8 @@ fn manifest() -> InstanceManifest {
         init: false,
         env_names_set: vec![],
         restart_blockers: vec![],
+        tls_enabled: None,
+        tls_cert_path: None,
     }
 }
 fn live() -> ProcessIdentity {
@@ -123,7 +125,7 @@ impl Backend for Fake {
             Err(io::Error::other("fake spawn refused"))
         }
     }
-    async fn healthy(&self, pid: u32, _: SocketAddr) -> io::Result<bool> {
+    async fn healthy(&self, pid: u32, _: SocketAddr, _: &InstanceManifest) -> io::Result<bool> {
         assert_eq!(pid, 5000);
         self.health.fetch_add(1, Ordering::SeqCst);
         match self.health_identity_failure {
@@ -234,7 +236,7 @@ async fn background_instances_belong_to_phase_one() {
 }
 
 #[tokio::test]
-async fn every_blocker_stops_gracefully_and_names_the_exact_manual_command() {
+async fn every_blocker_is_left_running_without_sigterm_and_names_the_exact_manual_command() {
     for blocker in [
         RestartBlocker::Tui,
         RestartBlocker::Init,
@@ -250,7 +252,7 @@ async fn every_blocker_stops_gracefully_and_names_the_exact_manual_command() {
         m.validate().unwrap();
         let fake = Fake::new(Some(live()));
         let (result, _) = handle(&m, outgoing(), 501, &fake).await;
-        assert_eq!(result.outcome, "stopped_not_restarted");
+        assert_eq!(result.outcome, "blocked");
         assert_eq!(
             result.reason_code,
             Some(match blocker {
@@ -260,7 +262,7 @@ async fn every_blocker_stops_gracefully_and_names_the_exact_manual_command() {
                 RestartBlocker::BackgroundRun => unreachable!(),
             })
         );
-        assert_eq!(fake.counts(), (1, 0, 0));
+        assert_eq!(fake.counts(), (0, 0, 0));
         assert_eq!(result.command, Some(start_command(&m)));
         if m.tui {
             assert!(result.command.as_deref().unwrap().ends_with("'--tui'"));

@@ -1,0 +1,131 @@
+# ModelWarden on Kubernetes: a minimal example (see https://modelwarden.ai/docs/docker#kubernetes).
+#
+# 1. Put your licence token in the Secret below, and the name clients use in
+#    MW_TLS_SAN. Pull from Docker Hub (`modelwarden/modelwarden:latest`) or
+#    GHCR (`ghcr.io/modelwarden/modelwarden:latest`).
+# 2. kubectl apply -f modelwarden.yaml
+# 3. kubectl exec deploy/modelwarden -- mw-credentials
+#
+# The proxy only accepts a data folder that its own uid owns with no group or
+# other access and no extended ACL, so there is no fsGroup (it would make the
+# volume group-writable). A short init container gives the fresh volume to
+# uid 10001 instead. Clusters that forbid root init containers (restricted Pod
+# Security, OpenShift's restricted SCC) need a volume already owned by 10001.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: modelwarden-licence
+type: Opaque
+stringData:
+  license-token: "paste-your-licence-token-here"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: modelwarden-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: modelwarden
+  labels:
+    app: modelwarden
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: modelwarden
+  template:
+    metadata:
+      labels:
+        app: modelwarden
+    spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: data-owner
+          image: modelwarden/modelwarden:latest
+          command: ["sh", "-c", "chown 10001:10001 /var/lib/modelwarden && chmod 700 /var/lib/modelwarden"]
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "FOWNER"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/modelwarden
+      containers:
+        - name: modelwarden
+          image: modelwarden/modelwarden:latest
+          ports:
+            - name: https
+              containerPort: 3758
+          env:
+            - name: MW_TLS_SAN
+              value: "modelwarden,modelwarden.default.svc"
+            - name: MW_LICENSE_TOKEN_FILE
+              value: "/run/secrets/modelwarden/license-token"
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/docker-entrypoint.sh", "healthcheck"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/docker-entrypoint.sh", "healthcheck"]
+            periodSeconds: 30
+            timeoutSeconds: 15
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/modelwarden
+            - name: license
+              mountPath: /run/secrets/modelwarden
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: modelwarden-data
+        - name: license
+          secret:
+            secretName: modelwarden-licence
+            defaultMode: 0400
+            items:
+              - key: license-token
+                path: license-token
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: modelwarden
+spec:
+  selector:
+    app: modelwarden
+  ports:
+    - name: https
+      port: 3758
+      targetPort: 3758

@@ -1102,6 +1102,7 @@ fn mcp_config(root: &Path) -> (ModelWardenConfig, McpGatewayConfig, McpServerCon
         on_error: "deny".into(),
         servers: vec![server.clone()],
         request_timeout_secs: 3,
+        ..Default::default()
     };
     config.mcp_gateway = gateway.clone();
     (config, gateway, server)
@@ -1402,6 +1403,7 @@ async fn protected_standalone_judge_calls_prepare_once_per_complete_operation() 
                     wrapper: &wrapper,
                     error_sink: None,
                     origin: mw_core::judge_observation::EvaluationOrigin::Runtime,
+                    hard_deadline: None,
                 })
                 .await
                 .verdict

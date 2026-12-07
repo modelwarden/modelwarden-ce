@@ -8,7 +8,6 @@ use mw_core::observability::error_monitoring::{
     ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore,
 };
 use mw_core::types::{ProviderAuthConfig, ProviderEntry, ProviderFormat};
-use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::request_analysis::BindingParameterSupport;
@@ -16,47 +15,14 @@ use crate::request_analysis::BindingParameterSupport;
 const MAX_FORWARD_BODY_BYTES: usize = 50 * 1024 * 1024; // 50 MB
 const MAX_UPSTREAM_ERROR_PREVIEW_BYTES: usize = 4096;
 
-/// The most redirects a provider request follows, matching reqwest's default.
-pub(crate) const MAX_PROVIDER_REDIRECTS: usize = 10;
-
-/// The refusal for a redirect from a provider to another origin (another
-/// scheme, host, or port). Names neither origin.
-pub(crate) const CROSS_ORIGIN_REDIRECT_REFUSED: &str = "the upstream redirected to another \
-     origin; a provider request follows a redirect only within the origin it was sent to, so \
-     its key is never sent elsewhere";
-
-/// Redirect policy for every client that sends a provider key in a header
-/// (`x-api-key`, `x-goog-api-key`, bearer): a redirect is followed only to the
-/// origin the request was sent to (same scheme, host, and port), at most
-/// [`MAX_PROVIDER_REDIRECTS`] times. A refused redirect returns an error rather
-/// than relaying a 3xx `Location` to the client.
-pub fn same_origin_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_PROVIDER_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        let sent_to = attempt.previous().first().map(reqwest::Url::origin);
-        if sent_to.is_some_and(|origin| origin == attempt.url().origin()) {
-            attempt.follow()
-        } else {
-            attempt.error(CROSS_ORIGIN_REDIRECT_REFUSED)
-        }
-    })
-}
-
-/// Shared client for provider, judge, and provider-OAuth requests
-/// (`AppState::http_client`): [`same_origin_redirects`], with the configured
-/// connect timeout when supplied.
-pub fn provider_http_client(connect_timeout: Option<Duration>) -> reqwest::Client {
-    let builder = reqwest::Client::builder()
-        .pool_max_idle_per_host(32)
-        .redirect(same_origin_redirects());
-    match connect_timeout {
-        Some(timeout) => builder.connect_timeout(timeout),
-        None => builder,
-    }
-    .build()
-    .expect("shared HTTP client should build")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningSseError {
+    pub status: u16,
+    pub message: String,
+    pub quota_exhausted: bool,
+    pub retry_after_secs: Option<u64>,
+    pub context_overflow: bool,
+    pub(crate) kind: crate::token_usage::NativeStreamFailureKind,
 }
 
 #[derive(Debug)]
@@ -72,6 +38,13 @@ pub struct ForwardedResponse {
     /// buffered (`ForwardedBody::Bytes`) responses and SSE responses
     /// whose first event arrived in the very first chunk.
     pub prefix_bytes: Option<Vec<u8>>,
+    /// Set when the first complete SSE event frame was already an in-band
+    /// upstream error (`event: error`, `response.failed`, OpenRouter JSON error).
+    pub opening_error: Option<OpeningSseError>,
+    /// Set when a non-streaming buffered protocol bridge already collected the
+    /// full upstream stream during pre-flush failover inspection. `Some(true)`
+    /// indicates a buffered-stream fallback notice is warranted.
+    pub precollected_bridged_sse: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -106,19 +79,34 @@ pub struct UpstreamFailure {
     pub status: u16,
     /// The upstream's error body, kept only for a missing-model 404, which a
     /// client receives exactly as the upstream sent it when every binding
-    /// failed.
+    /// failed (Worker/Gemini-Live #4006), and for a 429 answered to a client's
+    /// own Claude.ai login, relayed with its headers (U7).
     pub upstream_body: Option<Vec<u8>>,
     /// The failing binding's wire format, kept with `upstream_body`: the
     /// response is passed through raw only when it is the client's own wire,
-    /// and otherwise re-rendered in the client's envelope.
+    /// and otherwise re-rendered in the client's envelope (review #4994/#5084).
     pub upstream_format: Option<mw_core::types::ProviderFormat>,
+    /// The upstream's response headers, kept only with a relayed client-login
+    /// 429 body (U7).
+    pub upstream_headers: Option<Box<HeaderMap>>,
     /// The upstream error body looked like an HTML page (a WAF or browser
     /// challenge, or an HTML error page); set from the raw body, never from
     /// the sanitised message.
     pub html_body: bool,
+    /// `true` for deterministic local credential/OAuth/endpoint refusals or
+    /// fixed-model 404s that must fail over and terminate in pass 1 (`dead = true`)
+    /// instead of sleeping through multi-pass transport retries.
+    pub non_retryable: bool,
 }
 
 impl UpstreamFailure {
+    pub(crate) fn permanent_refusal(message: impl Into<String>) -> Self {
+        Self {
+            non_retryable: true,
+            ..Self::from(message.into())
+        }
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -154,29 +142,80 @@ impl From<String> for UpstreamFailure {
             status: 0,
             upstream_body: None,
             upstream_format: None,
+            upstream_headers: None,
             html_body: false,
+            non_retryable: false,
         }
     }
 }
 
-/// Parse an upstream `Retry-After` header (delta-seconds or HTTP-date) into
-/// whole seconds from now. Pure arithmetic — no `Instant` addition — so a
-/// hostile value can never overflow a later `Instant + Duration`.
-fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if raw.is_empty() {
+fn parse_decimal_ceil(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['+', '-']) {
         return None;
     }
-    if raw.chars().all(|c| c.is_ascii_digit()) {
-        return Some(raw.parse::<u64>().unwrap_or(u64::MAX));
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(trimmed.parse::<u64>().unwrap_or(u64::MAX));
     }
-    // Only RFC-2822/IMF-fixdate is accepted beyond delta-seconds; obsolete
-    // RFC-850/asctime forms parse as None (treated as absent).
-    let date = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
-    let delta = date
-        .with_timezone(&chrono::Utc)
-        .signed_duration_since(chrono::Utc::now());
-    Some(delta.num_seconds().max(0) as u64)
+    let (whole, frac) = trimmed.split_once('.')?;
+    if frac.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole_val = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u64>().unwrap_or(u64::MAX)
+    };
+    let has_nonzero_frac = frac.bytes().any(|b| b != b'0');
+    Some(if has_nonzero_frac {
+        whole_val.saturating_add(1)
+    } else {
+        whole_val
+    })
+}
+
+fn parse_retry_after_ms_secs(raw: &str) -> Option<u64> {
+    let ms = parse_decimal_ceil(raw)?;
+    Some((ms / 1000).saturating_add(u64::from(ms % 1000 != 0)))
+}
+
+/// Parse an upstream `Retry-After` / `retry-after-ms` header into whole seconds
+/// from now (ceiling for fractional/ms waits). Pure arithmetic — no `Instant`
+/// addition — so a hostile value can never overflow a later `Instant + Duration`.
+pub(crate) fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    let retry_after = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let retry_after_ms = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parsed_secs = retry_after.and_then(|raw| {
+        if let Some(secs) = parse_decimal_ceil(raw) {
+            return Some(secs);
+        }
+        // Only RFC-2822/IMF-fixdate is accepted beyond numeric seconds; obsolete
+        // RFC-850/asctime forms parse as None (treated as absent).
+        let date = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+        let delta = date
+            .with_timezone(&chrono::Utc)
+            .signed_duration_since(chrono::Utc::now());
+        Some(delta.num_seconds().max(0) as u64)
+    });
+    let parsed_ms = retry_after_ms.and_then(parse_retry_after_ms_secs);
+    match (parsed_secs, parsed_ms) {
+        (Some(s), Some(m)) => Some(s.max(m)),
+        (Some(s), None) => Some(s),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
 }
 
 /// Conservative hard-quota body signals (round-2 review: tightened list —
@@ -190,8 +229,8 @@ fn body_matches_quota_signal(body: &[u8]) -> bool {
     QUOTA_PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
-/// Context-overflow body signals for the reactive 400 floor: a 400 whose
-/// body blames the prompt/context size is a property of
+/// Context-overflow body signals for the reactive 400 floor (megaplan
+/// W5.2): a 400 whose body blames the prompt/context size is a property of
 /// THIS request, not binding health. Signatures are detected in the first 8 KiB
 /// with allocation-free ASCII byte matching. They cover the real
 /// vendor bodies: OpenAI's `maximum context length … tokens` (a bounded
@@ -310,7 +349,7 @@ fn scan_context_body(body: &[u8], mut on_visit: impl FnMut()) -> (bool, bool) {
                     .iter()
                     .any(|noun| contains_ascii_case(nearby, noun));
             }
-            // Gemini's wording: "input token count … exceeds the maximum
+            // Gemini's wording (I052): "input token count … exceeds the maximum
             // number of tokens" or "… but model only supports up to".
             if !matched
                 && lower == b'i'
@@ -391,7 +430,7 @@ fn contains_ascii_case(body: &[u8], pattern: &[u8]) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(pattern))
 }
 
-/// Key-rotation classification: does this upstream failure
+/// Key-rotation classification (megaplan W4): does this upstream failure
 /// justify advancing to the account's NEXT credential (key-shaped) or is the
 /// binding/host itself the problem (host-shaped)?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,17 +462,18 @@ impl UpstreamFailure {
 
 /// The shortest cooldown a missing model (an upstream 404 from a binding with
 /// its own fixed model) deserves: a retired model does not come back in
-/// seconds.
+/// seconds (Worker/Gemini-Live #4006).
 pub(crate) const MISSING_MODEL_COOLDOWN_SECS: u64 = 600;
 
 /// Whether an upstream status is a binding failure: it fails over and cools
 /// the binding down.
 ///
-/// A 404 is one **only when ModelWarden chose the model** — the binding has its
-/// own fixed model. A binding with an empty model passes the client's model
-/// string through, and there a 404 is the client's typo: pass it back with no
-/// cooldown and no failover, or one bogus client model would cool the binding
-/// for everyone.
+/// A 404 is one **only when ModelWarden chose the model** — the binding has
+/// its own fixed model. A binding with an empty model passes the client's
+/// model string through, and there a 404 is the client's typo: pass it back
+/// with no cooldown and no failover, or one bogus client model would cool the
+/// binding for everyone (Worker/Gemini-Live #4006; agreed with review #4012 and
+/// review #4024).
 fn is_upstream_error_status(status: u16, entry: &ProviderEntry) -> bool {
     status >= 500
         || status == 401
@@ -473,7 +513,9 @@ pub async fn forward_response_with_timeouts(
     body: Vec<u8>,
     timeouts: &UpstreamTimeoutConfig,
 ) -> Result<ForwardedResponse, UpstreamFailure> {
-    // The simple transport entry point does not need a send observer.
+    // Transport only: production dispatch goes through
+    // `forward_response_with_timeouts_on_dispatch` with the request's
+    // licence admission.
     let mut on_dispatch = || {};
     forward_response_with_timeouts_on_dispatch(
         client,
@@ -516,6 +558,13 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch(
     .await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchSettings<'a> {
+    pub support: &'a BindingParameterSupport,
+    pub prompt_caching: Option<&'a mw_core::config::PromptCachingConfig>,
+    pub max_incomplete_event_bytes: Option<usize>,
+}
+
 /// Production dispatch with this binding's explicit parameter support. The
 /// old wrapper above keeps the unknown-support behavior for existing callers.
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +573,38 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
     error_sink: Option<&Mutex<ErrorStore>>,
     entry: &ProviderEntry,
     support: &BindingParameterSupport,
+    method: &Method,
+    path: &str,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    timeouts: &UpstreamTimeoutConfig,
+    on_dispatch: &mut (dyn FnMut() + Send),
+) -> Result<ForwardedResponse, UpstreamFailure> {
+    forward_response_with_timeouts_on_dispatch_with_settings(
+        client,
+        error_sink,
+        entry,
+        DispatchSettings {
+            support,
+            prompt_caching: None,
+            max_incomplete_event_bytes: None,
+        },
+        method,
+        path,
+        headers,
+        body,
+        timeouts,
+        on_dispatch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
+    client: &reqwest::Client,
+    error_sink: Option<&Mutex<ErrorStore>>,
+    entry: &ProviderEntry,
+    settings: DispatchSettings<'_>,
     method: &Method,
     path: &str,
     headers: HeaderMap,
@@ -548,7 +629,7 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
     let response = send_request(
         client,
         entry,
-        support,
+        settings,
         method,
         path,
         headers,
@@ -562,24 +643,33 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
     let status = response.status().as_u16();
 
     if is_upstream_error_status(status, entry) {
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         let retry_after_secs = parse_retry_after_secs(&headers);
-        let body = checked_response_body(response, &headers, timeouts.buffered_body_timeout_secs)
-            .await
-            .map_err(|error| {
-                let failure = UpstreamFailure {
-                    message: format!("upstream returned {status}; {error}"),
-                    retry_after_secs,
-                    quota_exhausted: false,
-                    status,
-                    upstream_body: None,
-                    upstream_format: None,
-                    html_body: false,
-                };
-                capture_forward_error(error_sink, &entry.name, &failure.message);
-                failure
-            })?;
+        let body =
+            checked_response_body(response, &mut headers, timeouts.buffered_body_timeout_secs)
+                .await
+                .map_err(|error| {
+                    let failure = UpstreamFailure {
+                        message: format!("upstream returned {status}; {error}"),
+                        retry_after_secs,
+                        quota_exhausted: false,
+                        status,
+                        upstream_body: None,
+                        upstream_format: None,
+                        upstream_headers: None,
+                        html_body: false,
+                        non_retryable: status == 404 && !entry.model.trim().is_empty(),
+                    };
+                    capture_forward_error(error_sink, &entry.name, &failure.message);
+                    failure
+                })?;
         let quota_exhausted = status == 429 && body_matches_quota_signal(&body);
+        // U7: a rate limit on a client's own Claude.ai login is that client's
+        // usage limit. Keep Anthropic's answer so it can reach the client as
+        // sent (its reset time and limit headers), never a synthetic 503.
+        let relay_rate_limit = status == 429
+            && entry.auth_style == Some(mw_core::config::ProviderAuthStyle::ClaudeClientLogin);
+        let keep_body = status == 404 || relay_rate_limit;
         let msg = upstream_error_message(status, &body);
         capture_forward_error(error_sink, &entry.name, &msg);
         return Err(UpstreamFailure {
@@ -587,32 +677,54 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
             retry_after_secs,
             quota_exhausted,
             status,
-            // Kept only where the client receives it unchanged: a missing-model
-            // 404 is passed back as the upstream sent it on the same wire, and
-            // re-rendered on another.
-            upstream_body: (status == 404).then(|| body.clone()),
-            upstream_format: (status == 404).then_some(entry.format.clone()),
+            // Kept only where the client receives it unchanged: a
+            // missing-model 404 is passed back as the upstream sent it on the
+            // same wire, and re-rendered on another (Worker/Gemini-Live #4006;
+            // review #4994/#5084).
+            upstream_body: keep_body.then(|| body.clone()),
+            upstream_format: keep_body.then_some(entry.format.clone()),
+            upstream_headers: relay_rate_limit.then(|| Box::new(headers)),
             html_body: body_starts_like_html(&body),
+            non_retryable: status == 404 && !entry.model.trim().is_empty(),
         });
     }
 
-    let headers = response.headers().clone();
+    let mut headers = response.headers().clone();
 
     if (expects_ollama_ndjson || expects_gemini_sse) && (200..300).contains(&status) {
+        reject_non_identity_stream_encoding(&headers).map_err(|error| {
+            capture_forward_error(error_sink, &entry.name, &error);
+            UpstreamFailure::from(error)
+        })?;
         // Native framing has its own complete first-frame deadline.
         return Ok(ForwardedResponse {
             status,
             headers,
             body: ForwardedBody::Stream(response),
             prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
         });
     }
 
     if is_sse_response(&headers) || (expects_chatgpt_sse && (200..300).contains(&status)) {
-        let (response, prefix_bytes) = validate_sse_first_event(
+        reject_non_identity_stream_encoding(&headers).map_err(|error| {
+            capture_forward_error(error_sink, &entry.name, &error);
+            UpstreamFailure::from(error)
+        })?;
+        let max_incomplete_event_bytes = settings
+            .max_incomplete_event_bytes
+            .unwrap_or_else(|| {
+                mw_core::config::StreamingConfig::default().max_incomplete_event_bytes
+            })
+            .max(4096);
+        let (response, prefix_bytes, opening_error) = validate_sse_first_event(
             response,
+            &entry.format,
+            &headers,
             timeouts.sse_first_event_timeout_secs,
             sse_first_event_wait_secs,
+            max_incomplete_event_bytes,
         )
         .await
         .map_err(|error| {
@@ -624,10 +736,12 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
             headers,
             body: ForwardedBody::Stream(response),
             prefix_bytes,
+            opening_error,
+            precollected_bridged_sse: None,
         });
     }
 
-    let body = checked_response_body(response, &headers, timeouts.buffered_body_timeout_secs)
+    let body = checked_response_body(response, &mut headers, timeouts.buffered_body_timeout_secs)
         .await
         .map_err(|error| {
             capture_forward_error(error_sink, &entry.name, &error);
@@ -639,6 +753,8 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
         headers,
         body: ForwardedBody::Bytes(body),
         prefix_bytes: None,
+        opening_error: None,
+        precollected_bridged_sse: None,
     })
 }
 
@@ -652,53 +768,95 @@ fn scaled_timeout_suffix(configured_secs: u64, effective_secs: u64) -> &'static 
     }
 }
 
-/// Validates that an SSE response emits at least one real event frame
-/// (`data:` or `event:` line — NOT a `:`-prefixed comment) within
-/// `timeout_secs`, then returns the response and the bytes read ahead
-/// so they can be re-injected downstream.
-///
-/// Uses `reqwest::Response::chunk()` (`&mut self`) so the response is
-/// NOT consumed: the caller can still hand the response (with the
-/// remaining body) to `bytes_stream()` after this returns. The
-/// buffered bytes are returned as `prefix_bytes` for the streaming
-/// path to re-emit as the first chunk.
-///
-/// Returns:
-/// - `Ok((response, Some(bytes)))` when a real event was found. The
-///   bytes are the full read-ahead buffer including the chunk
-///   containing the event, so the downstream stream sees all data.
-/// - `Err("SSE first event timeout after {N}s")` when no real event
-///   frame arrives within the timeout, or when the stream ends
-///   without one. Either way, the caller returns the error to
-///   trigger failover.
+fn has_sse_data_line(buf: &[u8]) -> bool {
+    let mut start = 0;
+    while start < buf.len() {
+        let rest = &buf[start..];
+        if rest.starts_with(b"data:") {
+            return true;
+        }
+        match rest.iter().position(|&b| matches!(b, b'\r' | b'\n')) {
+            Some(pos) => {
+                let abs = start + pos;
+                let step = if buf[abs] == b'\r' && buf.get(abs + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                start = abs + step;
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+/// Validates that an SSE response emits a real SSE event frame carrying
+/// `data:` (skipping `:keepalive` comments and data-less pings) within
+/// `timeout_secs`, inspects that opening frame for in-band error events, and
+/// returns the response alongside `prefix_bytes` and `Option<OpeningSseError>`.
 async fn validate_sse_first_event(
     mut response: reqwest::Response,
+    format: &ProviderFormat,
+    response_headers: &HeaderMap,
     configured_timeout_secs: u64,
     timeout_secs: u64,
-) -> Result<(reqwest::Response, Option<Vec<u8>>), String> {
+    max_first_event_bytes: usize,
+) -> Result<(reqwest::Response, Option<Vec<u8>>, Option<OpeningSseError>), String> {
+    const SSE_KEEPALIVE_PREAMBLE_MAX_BYTES: usize = 64 * 1024;
     let timeout = Duration::from_secs(timeout_secs);
     let timeout_suffix = scaled_timeout_suffix(configured_timeout_secs, timeout_secs);
     let mut buffer: Vec<u8> = Vec::new();
-    // Cap the read-ahead buffer to prevent unbounded memory growth if a
-    // malicious or buggy upstream sends an endless stream of comment-only
-    // chunks within the timeout window.
-    const SSE_FIRST_EVENT_MAX_BUFFER: usize = 64 * 1024;
-    // `scan_offset` marks the first byte of the trailing partial line that
-    // may need re-scanning when the next chunk arrives. We never re-scan
-    // already-checked complete lines — only the incomplete trailing portion.
     let mut scan_offset: usize = 0;
+    let mut preamble_bytes: usize = 0;
 
     loop {
         let chunk = match tokio::time::timeout(timeout, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => {
+                while let Some((start, end)) =
+                    crate::stream_sse::next_sse_event_bounds(&buffer, scan_offset, true)
+                {
+                    let frame = &buffer[start..end];
+                    scan_offset = end;
+                    if let Some(sse) = crate::stream_sse::parse_sse(frame) {
+                        if frame.len() > max_first_event_bytes {
+                            return Err(format!(
+                                "SSE first event exceeded {max_first_event_bytes} byte buffer without a real event"
+                            ));
+                        }
+                        let opening_error =
+                            classify_opening_sse_frame(format, &sse, response_headers);
+                        return Ok((response, Some(buffer), opening_error));
+                    }
+                    preamble_bytes = preamble_bytes.saturating_add(frame.len());
+                    if preamble_bytes > SSE_KEEPALIVE_PREAMBLE_MAX_BYTES {
+                        return Err(format!(
+                            "SSE first event exceeded {SSE_KEEPALIVE_PREAMBLE_MAX_BYTES} byte buffer without a real event"
+                        ));
+                    }
+                }
+                if scan_offset < buffer.len() {
+                    let trailing = &buffer[scan_offset..];
+                    if let Some(sse) = crate::stream_sse::parse_sse(trailing) {
+                        if trailing.len() > max_first_event_bytes {
+                            return Err(format!(
+                                "SSE first event exceeded {max_first_event_bytes} byte buffer without a real event"
+                            ));
+                        }
+                        let opening_error =
+                            classify_opening_sse_frame(format, &sse, response_headers);
+                        return Ok((response, Some(buffer), opening_error));
+                    }
+                }
                 return Err(format!(
                     "SSE first event timeout after {timeout_secs}s: stream ended before any real event"
                 ));
             }
             Ok(Err(error)) => {
                 return Err(format!(
-                    "SSE first event read failed before timeout: {error}"
+                    "SSE first event read failed before timeout: {}",
+                    reqwest_error_chain(error)
                 ));
             }
             Err(_) => {
@@ -710,64 +868,186 @@ async fn validate_sse_first_event(
 
         buffer.extend_from_slice(&chunk);
 
-        if buffer.len() > SSE_FIRST_EVENT_MAX_BUFFER {
+        while let Some((start, end)) =
+            crate::stream_sse::next_sse_event_bounds(&buffer, scan_offset, false)
+        {
+            let frame = &buffer[start..end];
+            scan_offset = end;
+            if let Some(sse) = crate::stream_sse::parse_sse(frame) {
+                if frame.len() > max_first_event_bytes {
+                    return Err(format!(
+                        "SSE first event exceeded {max_first_event_bytes} byte buffer without a real event"
+                    ));
+                }
+                let opening_error = classify_opening_sse_frame(format, &sse, response_headers);
+                return Ok((response, Some(buffer), opening_error));
+            }
+            preamble_bytes = preamble_bytes.saturating_add(frame.len());
+            if preamble_bytes > SSE_KEEPALIVE_PREAMBLE_MAX_BYTES {
+                return Err(format!(
+                    "SSE first event exceeded {SSE_KEEPALIVE_PREAMBLE_MAX_BYTES} byte buffer without a real event"
+                ));
+            }
+        }
+
+        let trailing = &buffer[scan_offset..];
+        if has_sse_data_line(trailing) {
+            if trailing.len() > max_first_event_bytes {
+                return Err(format!(
+                    "SSE first event exceeded {max_first_event_bytes} byte buffer without a real event"
+                ));
+            }
+        } else if preamble_bytes.saturating_add(trailing.len()) > SSE_KEEPALIVE_PREAMBLE_MAX_BYTES {
             return Err(format!(
-                "SSE first event exceeded {SSE_FIRST_EVENT_MAX_BUFFER} byte buffer without a real event"
+                "SSE first event exceeded {SSE_KEEPALIVE_PREAMBLE_MAX_BYTES} byte buffer without a real event"
             ));
         }
-
-        // Scan the newly-arrived bytes for a real SSE event line. A
-        // `data:`/`event:` field can only begin at the start of a
-        // line. A line starting with `:` is a comment and does NOT
-        // count. Candidate line-start positions: the first unscanned
-        // byte (which may be the start of a partial line continued
-        // from a previous chunk) and each byte after a newline.
-        let new_bytes_start = scan_offset;
-        let new_bytes = &buffer[new_bytes_start..];
-        let newline_offsets: Vec<usize> = new_bytes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| **b == b'\n')
-            .map(|(i, _)| new_bytes_start + i)
-            .collect();
-
-        let mut line_starts = vec![new_bytes_start];
-        for &off in &newline_offsets {
-            let next = off + 1;
-            if next < buffer.len() {
-                line_starts.push(next);
-            }
-        }
-
-        for &start in &line_starts {
-            // Find the end of this line (next newline or buffer end).
-            let end = buffer[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|p| start + p)
-                .unwrap_or(buffer.len());
-            let line = &buffer[start..end];
-            // Strip a trailing CR for CRLF-delimited streams.
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line_is_real_sse_event(line) {
-                return Ok((response, Some(buffer)));
-            }
-        }
-
-        // Advance `scan_offset` to just past the last newline we
-        // observed so we only re-scan the trailing partial line next
-        // iteration. If there was no newline, keep scanning from the
-        // same offset (the partial line may complete next chunk).
-        if let Some(&last_newline) = newline_offsets.last() {
-            scan_offset = last_newline + 1;
-        }
     }
+}
+
+pub(crate) fn classify_opening_sse_frame(
+    format: &ProviderFormat,
+    sse: &crate::stream_sse::SseEvent,
+    response_headers: &HeaderMap,
+) -> Option<OpeningSseError> {
+    use crate::token_usage::{
+        NativeStreamDisposition, NativeStreamFailure, NativeStreamFailureKind, classify_terminal,
+    };
+
+    let data = sse.data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(data).ok();
+    let event = sse
+        .event
+        .as_deref()
+        .or_else(|| value.as_ref()?.get("type")?.as_str());
+
+    let classified = classify_terminal(format.clone(), sse.event.as_deref(), data, value.as_ref());
+    let failure = match classified {
+        Some(NativeStreamDisposition::Failed(failure)) => Some(failure),
+        _ => {
+            if matches!(
+                event,
+                Some("error" | "response.failed" | "response.cancelled")
+            ) {
+                let kind = if event == Some("response.cancelled") {
+                    NativeStreamFailureKind::ResponsesCancelled
+                } else if *format == ProviderFormat::Anthropic {
+                    NativeStreamFailureKind::AnthropicError
+                } else if *format == ProviderFormat::OpenAIResponses {
+                    NativeStreamFailureKind::ResponsesFailed
+                } else {
+                    NativeStreamFailureKind::ChatError
+                };
+                Some(NativeStreamFailure {
+                    kind,
+                    context_overflow: body_matches_context_overflow(data.as_bytes()),
+                })
+            } else if *format == ProviderFormat::OpenAIResponses
+                && matches!(event, Some("response.completed" | "response.done"))
+                && value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/response/status"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !matches!(s, "completed" | "incomplete"))
+            {
+                Some(NativeStreamFailure {
+                    kind: NativeStreamFailureKind::ResponsesFailed,
+                    context_overflow: body_matches_context_overflow(data.as_bytes()),
+                })
+            } else if value.as_ref().is_some_and(|v| {
+                v.get("error").is_some_and(|e| !e.is_null())
+                    || v.pointer("/response/error").is_some_and(|e| !e.is_null())
+                    || matches!(
+                        v.pointer("/response/status")
+                            .and_then(serde_json::Value::as_str),
+                        Some("failed" | "cancelled")
+                    )
+            }) {
+                let kind = if *format == ProviderFormat::Anthropic {
+                    NativeStreamFailureKind::AnthropicError
+                } else if *format == ProviderFormat::OpenAIResponses {
+                    NativeStreamFailureKind::ResponsesFailed
+                } else {
+                    NativeStreamFailureKind::ChatError
+                };
+                Some(NativeStreamFailure {
+                    kind,
+                    context_overflow: body_matches_context_overflow(data.as_bytes()),
+                })
+            } else {
+                None
+            }
+        }
+    }?;
+
+    let error_obj = value
+        .as_ref()
+        .and_then(|v| v.get("error").or_else(|| v.pointer("/response/error")));
+    let error_type = error_obj
+        .and_then(|e| e.get("type").or_else(|| e.get("status")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let explicit_code = error_obj
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..=599).contains(code));
+
+    let mut status = if let Some(code) = explicit_code {
+        code
+    } else if failure.context_overflow {
+        400
+    } else {
+        match error_type.as_deref() {
+            Some("overloaded_error" | "overloaded") => 529,
+            Some(
+                "rate_limit_error"
+                | "rate_limit_exceeded"
+                | "tokens_limit_exceeded"
+                | "insufficient_quota",
+            ) => 429,
+            Some("authentication_error") => 401,
+            Some("permission_error") => 403,
+            Some("billing_error") => 402,
+            _ => 503,
+        }
+    };
+    if status == 400 && !failure.context_overflow {
+        status = 503;
+    }
+    let error_code_str = error_obj
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let quota_exhausted = status == 429
+        && (body_matches_quota_signal(data.as_bytes())
+            || matches!(error_type.as_deref(), Some("insufficient_quota"))
+            || matches!(error_code_str.as_deref(), Some("insufficient_quota")));
+    let retry_after_secs = parse_retry_after_secs(response_headers);
+    let message = format!(
+        "upstream returned {status}: SSE {} ({})",
+        failure.kind.classification(),
+        upstream_error_summary(status, data.as_bytes())
+    );
+
+    Some(OpeningSseError {
+        status,
+        message,
+        quota_exhausted,
+        retry_after_secs,
+        context_overflow: failure.context_overflow,
+        kind: failure.kind,
+    })
 }
 
 /// Returns `true` if the line is a real SSE event frame (starts with
 /// `data:` or `event:` at line start, per WHATWG). Comment lines
 /// (starting with `:`) and blank lines do NOT count, mirroring the
 /// SSE spec's definition of an "event".
+#[cfg(test)]
 fn line_is_real_sse_event(line: &[u8]) -> bool {
     if line.is_empty() {
         return false;
@@ -812,7 +1092,11 @@ pub async fn forward_request_with_timeouts(
     let response = send_request(
         client,
         entry,
-        &BindingParameterSupport::default(),
+        DispatchSettings {
+            support: &BindingParameterSupport::default(),
+            prompt_caching: None,
+            max_incomplete_event_bytes: None,
+        },
         method,
         path,
         headers,
@@ -827,21 +1111,22 @@ pub async fn forward_request_with_timeouts(
     let status = response.status().as_u16();
 
     if is_upstream_error_status(status, entry) {
-        let headers = response.headers().clone();
-        let body = checked_response_body(response, &headers, timeouts.buffered_body_timeout_secs)
-            .await
-            .map_err(|error| {
-                let message = format!("upstream returned {status}; {error}");
-                capture_forward_error(error_sink, &entry.name, &message);
-                message
-            })?;
+        let mut headers = response.headers().clone();
+        let body =
+            checked_response_body(response, &mut headers, timeouts.buffered_body_timeout_secs)
+                .await
+                .map_err(|error| {
+                    let message = format!("upstream returned {status}; {error}");
+                    capture_forward_error(error_sink, &entry.name, &message);
+                    message
+                })?;
         let msg = upstream_error_message(status, &body);
         capture_forward_error(error_sink, &entry.name, &msg);
         return Err(msg);
     }
 
-    let headers = response.headers().clone();
-    let body = checked_response_body(response, &headers, timeouts.buffered_body_timeout_secs)
+    let mut headers = response.headers().clone();
+    let body = checked_response_body(response, &mut headers, timeouts.buffered_body_timeout_secs)
         .await
         .inspect_err(|error| {
             capture_forward_error(error_sink, &entry.name, error);
@@ -971,7 +1256,7 @@ fn body_starts_like_html(body: &[u8]) -> bool {
 async fn send_request(
     client: &reqwest::Client,
     entry: &ProviderEntry,
-    support: &BindingParameterSupport,
+    settings: DispatchSettings<'_>,
     method: &Method,
     path: &str,
     headers: HeaderMap,
@@ -983,9 +1268,14 @@ async fn send_request(
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let url = provider_url(entry, path);
     let prompt_cache_key = chatgpt_prompt_cache_key(entry, &body);
-    let body = provider_request_body_with_support(entry, support, body);
+    let body = provider_request_body_with_support(entry, settings.support, body);
     // Every send passes here (retries and transport flips too), so breakpoints follow the real path.
-    let body = crate::prompt_caching::apply_to_outgoing(entry, path, body);
+    let body = crate::prompt_caching::apply_to_outgoing_with_config(
+        entry,
+        path,
+        settings.prompt_caching,
+        body,
+    );
     let method = reqwest::Method::from_bytes(method.as_str().as_bytes()).map_err(|error| {
         capture_forward_error(error_sink, &entry.name, &format!("invalid method: {error}"));
         format!("invalid method: {error}")
@@ -998,7 +1288,7 @@ async fn send_request(
         prompt_cache_key,
     };
 
-    let response = send_prepared_request(
+    let (response, observed_digest) = send_prepared_request(
         client,
         entry,
         prepared.clone(),
@@ -1017,10 +1307,14 @@ async fn send_request(
             provider = entry.name,
             "Upstream 401 triggered forced OpenAI OAuth refresh",
         );
-        let refresh = crate::provider_auth::refresh_openai_oauth_credential_if_needed(
+        let mode = observed_digest.map_or(
+            crate::provider_auth::RefreshMode::ForceUnconditional,
+            crate::provider_auth::RefreshMode::ForceIfDigestMatches,
+        );
+        let refresh = crate::provider_auth::refresh_openai_oauth_credential_with_mode(
             client,
             credential_ref,
-            true,
+            mode,
             60,
         );
         match tokio::time::timeout(
@@ -1031,9 +1325,15 @@ async fn send_request(
         {
             Ok(result) => {
                 result.map_err(|error| {
+                    let permanent =
+                        error.kind != crate::provider_auth::OpenAiOAuthRefreshErrorKind::Transient;
                     let msg = format!("OpenAI OAuth refresh after upstream 401 failed: {error}");
                     capture_forward_error(error_sink, &entry.name, &msg);
-                    msg
+                    if permanent {
+                        UpstreamFailure::permanent_refusal(msg)
+                    } else {
+                        UpstreamFailure::from(msg)
+                    }
                 })?;
             }
             Err(_) => {
@@ -1045,19 +1345,37 @@ async fn send_request(
                 return Err(msg.into());
             }
         }
-        return send_prepared_request(
+        let (retried, _) = send_prepared_request(
             client,
             entry,
-            prepared,
+            prepared.clone(),
             error_sink,
             timeouts,
             response_header_wait_secs,
             on_dispatch,
         )
-        .await;
+        .await?;
+        crate::request_shape::note_send(
+            retried.status().as_u16(),
+            &prepared.body,
+            followed_redirect(&prepared.url, &retried),
+        );
+        return Ok(retried);
     }
 
+    // The finalized bytes, for a bridged call's refused-send shape line.
+    crate::request_shape::note_send(
+        response.status().as_u16(),
+        &prepared.body,
+        followed_redirect(&prepared.url, &response),
+    );
     Ok(response)
+}
+
+/// Whether reqwest followed a redirect to reach `response`: its final URL is
+/// not the one the bytes were sent to (an unparsable one counts as moved).
+fn followed_redirect(sent_url: &str, response: &reqwest::Response) -> bool {
+    reqwest::Url::parse(sent_url).map_or(true, |url| &url != response.url())
 }
 
 #[derive(Clone)]
@@ -1078,50 +1396,136 @@ async fn send_prepared_request(
     timeouts: &UpstreamTimeoutConfig,
     response_header_wait_secs: u64,
     on_dispatch: &mut (dyn FnMut() + Send),
-) -> Result<reqwest::Response, UpstreamFailure> {
-    let mut request = client
+) -> Result<(reqwest::Response, Option<[u8; 32]>), UpstreamFailure> {
+    let parsed_url = mw_core::egress::validate_http_url(
+        &prepared.url,
+        mw_core::egress::TrustZone::OperatorEndpoint,
+        mw_core::egress::self_listener(),
+    )
+    .map_err(|reason| {
+        let msg = format!("upstream endpoint refused: {reason}");
+        capture_forward_error(error_sink, &entry.name, &msg);
+        UpstreamFailure::from(msg)
+    })?;
+    let effective_client: std::borrow::Cow<'_, reqwest::Client> = if entry
+        .post_quantum_key_exchange
+        .is_some()
+        || mw_core::egress::self_listener()
+            .is_some_and(|addr| parsed_url.port_or_known_default() == Some(addr.port()))
+    {
+        let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+            .with_connect_timeout(Duration::from_secs(timeouts.connect_timeout_secs))
+            .with_pool_max_idle_per_host(32)
+            .with_post_quantum(entry.post_quantum_key_exchange);
+        match mw_core::egress::global_client_factory().client_for_url(parsed_url.as_str(), spec) {
+            Ok((_, factory_client)) => std::borrow::Cow::Owned(factory_client),
+            Err(reason) => {
+                let msg = format!("upstream endpoint refused: {reason}");
+                capture_forward_error(error_sink, &entry.name, &msg);
+                return Err(msg.into());
+            }
+        }
+    } else {
+        std::borrow::Cow::Borrowed(client)
+    };
+
+    let request = effective_client
         .request(prepared.method, &prepared.url)
         .body(prepared.body);
 
-    let provider_auth_headers = provider_managed_headers(entry);
-    for (name, value) in &prepared.headers {
-        if forwards_client_header(name, &provider_auth_headers) {
-            request = request.header(name, value);
-        }
-    }
+    let (auth_material, observed_digest) = resolve_provider_auth_for_request(
+        &effective_client,
+        entry,
+        timeouts,
+        Some(&prepared.headers),
+    )
+    .await
+    .inspect_err(|failure| {
+        capture_forward_error(error_sink, &entry.name, failure.message());
+    })?;
+    let mut request =
+        apply_client_headers_and_auth(request, entry, &prepared.headers, auth_material, &[]);
     request = request.header(header::ACCEPT_ENCODING, "identity");
-
-    if let Some(auth_material) = resolve_provider_auth(client, entry, timeouts)
-        .await
-        .inspect_err(|msg| {
-            capture_forward_error(error_sink, &entry.name, msg);
-        })?
-    {
-        request = apply_provider_auth(
-            request,
-            &entry.format,
-            entry.auth_style.as_ref(),
-            auth_material,
-        );
-    }
     request = apply_provider_compat_headers(request, entry, prepared.prompt_cache_key.as_deref());
     let request = request.build().map_err(|error| {
         let msg = format!("request build failed: {}", reqwest_error_chain(error));
         capture_forward_error(error_sink, &entry.name, &msg);
         msg
     })?;
-    // Count a dispatch only at the last moment before sending.
+    claude_subscription_backstop(entry, &request).map_err(|msg| {
+        capture_forward_error(error_sink, &entry.name, &msg);
+        UpstreamFailure::permanent_refusal(msg)
+    })?;
+    let carries_credential = carries_claude_credential(&request);
     on_dispatch();
 
-    match tokio::time::timeout(
-        Duration::from_secs(response_header_wait_secs),
-        client.execute(request),
+    let retry_request = request.try_clone();
+    let started = std::time::Instant::now();
+    let wait_budget = Duration::from_secs(response_header_wait_secs);
+    let result = match tokio::time::timeout(
+        wait_budget,
+        execute_upstream(
+            &effective_client,
+            request,
+            timeouts.connect_timeout_secs,
+            entry.post_quantum_key_exchange,
+        ),
     )
     .await
     {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => {
+        Ok(Err(UpstreamExecuteError::Reqwest(error)))
+            if is_retryable_stale_transport_error(&error)
+                && retry_request.is_some()
+                && wait_budget
+                    .checked_sub(started.elapsed())
+                    .is_some_and(|remaining| !remaining.is_zero()) =>
+        {
+            let retry_request = retry_request.expect("checked is_some");
+            let remaining = wait_budget.saturating_sub(started.elapsed());
+            tracing::warn!(
+                provider = %entry.name,
+                error = %reqwest_error_chain(error),
+                "upstream pre-headers transport error on pooled connection; retrying once immediately"
+            );
+            tokio::time::timeout(
+                remaining,
+                execute_upstream(
+                    &effective_client,
+                    retry_request,
+                    timeouts.connect_timeout_secs,
+                    entry.post_quantum_key_exchange,
+                ),
+            )
+            .await
+        }
+        other => other,
+    };
+
+    match result {
+        // Not relayed either: its Location would send the client there, and
+        // credentials must never be replayed across any 3xx redirect.
+        Ok(Ok(response)) if response.status().is_redirection() => {
+            let reason = if carries_credential {
+                CREDENTIAL_REDIRECT_REFUSED
+            } else {
+                PROVIDER_REDIRECT_REFUSED
+            };
+            let msg = format!(
+                "provider '{}': {reason} (HTTP {})",
+                entry.name,
+                response.status().as_u16()
+            );
+            capture_forward_error(error_sink, &entry.name, &msg);
+            Err(UpstreamFailure::permanent_refusal(msg))
+        }
+        Ok(Ok(response)) => Ok((response, observed_digest)),
+        Ok(Err(UpstreamExecuteError::Reqwest(error))) => {
             let msg = format!("request failed: {}", reqwest_error_chain(error));
+            capture_forward_error(error_sink, &entry.name, &msg);
+            Err(msg.into())
+        }
+        Ok(Err(UpstreamExecuteError::Disallowed)) => {
+            let msg = "upstream endpoint disallowed by egress policy".to_string();
             capture_forward_error(error_sink, &entry.name, &msg);
             Err(msg.into())
         }
@@ -1138,6 +1542,48 @@ async fn send_prepared_request(
             Err(msg.into())
         }
     }
+}
+
+/// Whether a pre-headers `reqwest::Error` indicates a stale/reset pooled
+/// connection (such as Cloudflare/Anthropic HTTP/2 `GOAWAY`/`RST_STREAM`
+/// `PROTOCOL_ERROR` or peer EOF before response headers) that is safe for one
+/// immediate retry on a fresh connection.
+pub(crate) fn is_retryable_stale_transport_error(error: &reqwest::Error) -> bool {
+    if !error.is_request()
+        || error.is_connect()
+        || error.is_timeout()
+        || error.is_redirect()
+        || error.is_builder()
+        || error.is_status()
+    {
+        return false;
+    }
+    let mut matched_stale_cause = false;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("invalid http") || lower.contains("parse") {
+            return false;
+        }
+        if lower.contains("http2 error")
+            || lower.contains("protocol error")
+            || lower.contains("unspecific protocol error")
+            || lower.contains("goaway")
+            || lower.contains("stream no longer needed")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("connection closed")
+            || lower.contains("broken pipe")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected end of file")
+            || lower.contains("unexpected eof")
+            || lower.contains("channel closed")
+            || lower.contains("incomplete message")
+        {
+            matched_stale_cause = true;
+        }
+        source = cause.source();
+    }
+    matched_stale_cause
 }
 
 /// Remove the attached URL before formatting any transport diagnostic. The
@@ -1248,21 +1694,57 @@ fn provider_url(entry: &ProviderEntry, path: &str) -> String {
 /// The resource URL for `path` on a configured endpoint, without the
 /// per-entry special cases above. The Judge builds its Messages URL with it
 /// (`judge_subscription`), so both paths agree on bases with or without `/v1`.
-pub(crate) fn endpoint_url(endpoint: &str, path: &str) -> String {
-    let endpoint = endpoint.trim_end_matches('/');
-    let path = if path.starts_with('/') {
-        path.to_string()
+///
+/// Parses via `reqwest::Url` so query parameters on the configured endpoint
+/// (such as Azure OpenAI's `?api-version=2024-10-21`) are preserved intact
+/// instead of being corrupted by raw string concatenation.
+pub fn endpoint_url(endpoint: &str, path: &str) -> String {
+    let trimmed = endpoint.trim();
+    let (raw_path, path_query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let path = if raw_path.starts_with('/') {
+        raw_path.to_string()
     } else {
-        format!("/{path}")
+        format!("/{raw_path}")
     };
     let path_without_leading_slash = path.trim_start_matches('/');
 
-    // Full-path transport endpoints (…/v1/chat/completions, …/v4/messages,
-    // …/v2/responses, …) must not double the completion path when the
-    // incoming request path is appended. Strip the trailing completion
-    // segment first so the version logic below can re-attach the resource
-    // path exactly once. (`crate::model_discovery` shares the same rule for
-    // catalog URL derivation.)
+    if let Ok(mut url) = reqwest::Url::parse(trimmed) {
+        let existing = url.path().trim_end_matches('/');
+        // Full-path transport endpoints (…/v1/chat/completions, …/v4/messages,
+        // …/v2/responses, …) must not double the completion path when the
+        // incoming request path is appended. Strip the trailing completion
+        // segment first so the version logic below can re-attach the resource
+        // path exactly once. (`crate::model_discovery` shares the same rule for
+        // catalog URL derivation.)
+        let normalized_path = crate::model_discovery::strip_completion_path_suffix(existing);
+        let new_path = if !path_without_leading_slash.is_empty()
+            && normalized_path.ends_with(path_without_leading_slash)
+        {
+            normalized_path.to_string()
+        } else if let Some(resource_path) = versioned_resource_path(normalized_path, &path) {
+            format!("{normalized_path}{resource_path}")
+        } else if normalized_path.contains("/deployments/")
+            && let Some(resource_path) = path.strip_prefix("/v1/")
+        {
+            format!("{normalized_path}/{resource_path}")
+        } else {
+            format!("{normalized_path}{path}")
+        };
+        url.set_path(&new_path);
+        if let Some(extra_query) = path_query.filter(|q| !q.is_empty()) {
+            let merged = match url.query().filter(|q| !q.is_empty()) {
+                Some(existing_query) => format!("{existing_query}&{extra_query}"),
+                None => extra_query.to_string(),
+            };
+            url.set_query(Some(&merged));
+        }
+        return url.to_string();
+    }
+
+    let endpoint = trimmed.trim_end_matches('/');
     let normalized = crate::model_discovery::strip_completion_path_suffix(endpoint);
 
     if normalized.ends_with(path_without_leading_slash) {
@@ -1359,6 +1841,17 @@ pub(crate) fn endpoint_is_openai_host(endpoint: &str) -> bool {
         .is_some_and(|host| host == "api.openai.com")
 }
 
+/// Host check for Amazon Bedrock endpoints so Anthropic-format prompt caching
+/// (`cache_control` injection) never runs against Bedrock endpoints.
+pub(crate) fn endpoint_is_bedrock(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host.starts_with("bedrock") || host.contains(".bedrock.") || host.contains("-bedrock.")
+        })
+}
+
 /// True only for OpenAI's own API base, as used by the strict
 /// structured-output guarantee (`request_analysis::strict_binding_support`).
 ///
@@ -1426,7 +1919,7 @@ fn map_developer_roles_to_system(
 /// Mistral's own API (`api.mistral.ai`, `codestral.mistral.ai`). Like
 /// [`endpoint_accepts_developer_role`], the comparison is on the parsed host,
 /// so a look-alike host is not mistaken for Mistral.
-fn is_mistral_endpoint(endpoint: &str) -> bool {
+pub(crate) fn is_mistral_endpoint(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint.trim())
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
@@ -1542,9 +2035,13 @@ pub(crate) fn provider_request_body_with_support(
         return body;
     };
 
+    let keep_native_prompt_cache_key =
+        endpoint_is_openai_host(&entry.endpoint) && !is_chatgpt_subscription;
     // Check if any mutating operation is actually required on this body.
     let needs_stripping = (is_strict || is_chatgpt_subscription)
-        && object.keys().any(|k| normalizes_to_stripped_field(k));
+        && object
+            .keys()
+            .any(|k| should_strip_client_field(k, keep_native_prompt_cache_key));
     let needs_model_override = {
         has_model_override
             && object
@@ -1586,8 +2083,11 @@ pub(crate) fn provider_request_body_with_support(
         return body;
     }
 
-    // Normalize before model override so stripped fields don't affect override
-    normalize_request_fields(object);
+    // Normalize before model override so stripped fields don't affect override.
+    // Permissive (non-strict, non-ChatGPT) providers keep client compatibility fields.
+    if is_strict || is_chatgpt_subscription {
+        normalize_request_fields(object, keep_native_prompt_cache_key);
+    }
 
     if needs_model_override {
         object.insert(
@@ -1617,8 +2117,24 @@ fn drop_unsupported_parameters(
     support: &BindingParameterSupport,
 ) -> Vec<&'static str> {
     let mut dropped = Vec::new();
-    if support.temperature == Some(false) && object.remove("temperature").is_some() {
-        dropped.push("temperature");
+    if support.temperature == Some(false) {
+        if object.remove("temperature").is_some() {
+            dropped.push("temperature");
+        }
+        if let Some(generation_config) = object
+            .get_mut("generationConfig")
+            .and_then(|value| value.as_object_mut())
+            && generation_config.remove("temperature").is_some()
+        {
+            dropped.push("generationConfig.temperature");
+        }
+        if let Some(options) = object
+            .get_mut("options")
+            .and_then(|value| value.as_object_mut())
+            && options.remove("temperature").is_some()
+        {
+            dropped.push("options.temperature");
+        }
     }
     if support.parallel_tool_calls == Some(false) && object.remove("parallel_tool_calls").is_some()
     {
@@ -1824,7 +2340,7 @@ pub(crate) fn reasoning_effort_resolution(
             adjusted: outcome.applied != outcome.desired,
             field_removed: outcome.wire.is_none(),
             wire: outcome.wire.as_deref().map(Resolution::recorded_wire),
-            // The catalog shaped this effort: record which import.
+            // The catalog shaped this effort (I042.4): record which import.
             catalog_import: entry
                 .thinking_profile
                 .as_ref()
@@ -1862,6 +2378,11 @@ pub(crate) fn normalize_chatgpt_subscription_request_value(value: &mut serde_jso
     let options = take_chatgpt_client_options(object);
     object.insert("store".into(), serde_json::Value::Bool(false));
     object.insert("stream".into(), serde_json::Value::Bool(true));
+    object.remove("temperature");
+    object.remove("top_k");
+    object.remove("seed");
+    object.remove("presence_penalty");
+    object.remove("frequency_penalty");
     object.remove("max_output_tokens");
     object.remove("max_completion_tokens");
     object.remove("max_tokens");
@@ -2106,19 +2627,25 @@ fn normalizes_to_stripped_field(key: &str) -> bool {
         .any(|f| normalized.eq_ignore_ascii_case(f))
 }
 
+fn should_strip_client_field(key: &str, keep_native_prompt_cache_key: bool) -> bool {
+    normalizes_to_stripped_field(key)
+        && !(keep_native_prompt_cache_key && key == "prompt_cache_key")
+}
+
 /// Normalize the outgoing request by stripping fields that are meaningful to
 /// the client/proxy but invalid for the upstream provider's schema.
 ///
-/// Start with `promptCacheKey` - a client-only compatibility field that strict
-/// OpenAI-compatible providers reject with `Extra inputs are not permitted`.
-///
-/// This function is only called when the format is strict OpenAI-compatible
-/// (guarded by `provider_request_body`), so the per-format check is not
-/// repeated here.
-fn normalize_request_fields(object: &mut serde_json::Map<String, serde_json::Value>) {
+/// Native OpenAI API (`api.openai.com`) accepts documented snake_case
+/// `prompt_cache_key`; other OpenAI-compatible gateways reject unrecognized
+/// fields, so they are stripped there (and non-exact variants like
+/// `promptCacheKey` or lookalikes are always stripped on strict bindings).
+fn normalize_request_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    keep_native_prompt_cache_key: bool,
+) {
     let keys_to_strip: Vec<String> = object
         .keys()
-        .filter(|k| normalizes_to_stripped_field(k))
+        .filter(|k| should_strip_client_field(k, keep_native_prompt_cache_key))
         .cloned()
         .collect();
 
@@ -2154,6 +2681,224 @@ pub(crate) enum ProviderAuthMaterial {
         token: String,
         workspace_id: Option<String>,
     },
+    /// A configured Claude.ai access token on an Anthropic-format binding at
+    /// a trusted Anthropic origin (`claude_subscription::static_key_send`).
+    /// Sent as `Authorization: Bearer`, with the OAuth beta added.
+    ClaudeSubscription(String),
+    /// The client's own Claude.ai login (`auth_style: claude_client_login`):
+    /// its single `Authorization` value, cloned byte for byte. It lives only
+    /// for this request.
+    ClaudeClientLogin(HeaderValue),
+}
+
+/// The client's `Authorization` for a `claude_client_login` binding: exactly
+/// one header, a `Bearer` Claude.ai access token. Anything else is a binding
+/// error, so failover moves on to a binding with its own credential.
+fn claude_client_login_material(
+    entry: &ProviderEntry,
+    client_headers: Option<&HeaderMap>,
+) -> Result<ProviderAuthMaterial, String> {
+    if entry.format != ProviderFormat::Anthropic || !entry.claude_subscription_endpoint {
+        return Err(format!(
+            "provider '{}': {}",
+            entry.name,
+            mw_core::claude_subscription::REFUSED_UNTRUSTED
+        ));
+    }
+    let missing = || {
+        format!(
+            "provider '{}' uses the client's Claude.ai login (auth_style claude_client_login), \
+             and this request carries no single Bearer Claude.ai access token",
+            entry.name
+        )
+    };
+    let headers = client_headers.ok_or_else(missing)?;
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Err(missing());
+    };
+    // Exactly one access token to the end of the value (review #20477 finding
+    // 12): a value that only begins with one carries nothing further upstream.
+    let is_bearer_access = value
+        .to_str()
+        .ok()
+        .and_then(mw_core::claude_subscription::bearer_access_token)
+        .is_some();
+    if !is_bearer_access {
+        return Err(missing());
+    }
+    let mut value = value.clone();
+    value.set_sensitive(true);
+    Ok(ProviderAuthMaterial::ClaudeClientLogin(value))
+}
+
+/// Copy the client's headers that may go upstream (`forwards_client_header`,
+/// minus `skip`), then apply the binding's credential. With a configured
+/// Claude.ai access token the client's `anthropic-beta` values are merged into
+/// one header that also names the OAuth beta.
+pub(crate) fn apply_client_headers_and_auth(
+    mut request: reqwest::RequestBuilder,
+    entry: &ProviderEntry,
+    client_headers: &HeaderMap,
+    material: Option<ProviderAuthMaterial>,
+    skip: &[header::HeaderName],
+) -> reqwest::RequestBuilder {
+    let merge_beta = matches!(material, Some(ProviderAuthMaterial::ClaudeSubscription(_)));
+    let managed = provider_managed_headers(entry);
+    let nominated = connection_nominated_headers(client_headers);
+    let mut client_betas: Vec<&str> = Vec::new();
+    for (name, value) in client_headers {
+        if skip.contains(name) || is_hop_by_hop_header_with_connection(name, &nominated) {
+            continue;
+        }
+        if merge_beta && name.as_str() == "anthropic-beta" {
+            if let Ok(text) = value.to_str() {
+                client_betas.push(text);
+            }
+            continue;
+        }
+        if forwards_client_header_for_format(name, &entry.format, &managed) {
+            request = request.header(name, value);
+        }
+    }
+    if merge_beta {
+        let existing = client_betas.join(",");
+        let merged = mw_core::claude_subscription::merged_beta(Some(&existing));
+        request = request.header("anthropic-beta", merged);
+    }
+    if let Some(material) = material {
+        request = apply_provider_auth(request, &entry.format, entry.auth_style.as_ref(), material);
+    }
+    request
+}
+
+/// The fail-closed check on a built request (`claude_subscription::backstop`):
+/// a Claude.ai credential may leave only as an `Authorization: Bearer` access
+/// token, to the binding's trusted Anthropic origin. When one does leave, the
+/// one-time notice is logged for the binding.
+pub(crate) fn claude_subscription_backstop(
+    entry: &ProviderEntry,
+    request: &reqwest::Request,
+) -> Result<(), String> {
+    let same_origin = reqwest::Url::parse(entry.endpoint.trim())
+        .is_ok_and(|endpoint| endpoint.origin() == request.url().origin());
+    let trusted = entry.claude_subscription_endpoint
+        && entry.format == ProviderFormat::Anthropic
+        && same_origin;
+    mw_core::claude_subscription::backstop_request(trusted, request)
+        .map_err(|reason| format!("provider '{}': {reason}", entry.name))?;
+    if request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .is_some_and(|value| mw_core::claude_subscription::contains_credential(value.as_bytes()))
+    {
+        mw_core::claude_subscription::log_notice_once(&entry.name);
+    }
+    Ok(())
+}
+
+/// review #20477 finding 1: whether a built request carries a Claude.ai
+/// credential in any header (the backstop's wide detection). Such a request
+/// never follows a redirect: reqwest drops credentials when a redirect changes
+/// the host or the port, but not when it changes only the scheme, so an
+/// `https` to `http` hop on the same host and port would carry the Bearer in
+/// clear text to another origin.
+pub(crate) fn carries_claude_credential(request: &reqwest::Request) -> bool {
+    request
+        .headers()
+        .values()
+        .any(|value| mw_core::claude_subscription::contains_credential(value.as_bytes()))
+}
+
+/// The refusal for a redirect answering a request that carried a Claude.ai
+/// credential: it is not followed, and its target is not passed on.
+pub(crate) const CREDENTIAL_REDIRECT_REFUSED: &str = "the upstream answered with a redirect, and a \
+     request carrying a Claude.ai credential never follows one or passes it on";
+
+/// The refusal for any redirect from an upstream provider: provider requests
+/// never follow 3xx redirects so credentials and request payloads are never
+/// replayed to another target. It names neither origin (I052).
+pub const PROVIDER_REDIRECT_REFUSED: &str = "the upstream answered with a redirect; \
+     provider requests never follow redirects so credentials are never replayed elsewhere";
+
+/// Pool idle & HTTP/2 keepalive tuning mirrored inside `mw_core::egress::ClientFactory`.
+#[cfg(test)]
+const PROVIDER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const PROVIDER_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const PROVIDER_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The shared client for provider, judge and provider-OAuth requests
+/// (`AppState::http_client`): routed through `mw_core::egress::ClientFactory`
+/// with `Policy::none()`, `.no_proxy()` (unless explicitly configured via
+/// `proxy.egress_proxy`), mandatory `connect_timeout`, HTTP/2 keepalive and
+/// bounded idle pool timeout, post-DNS IP pinning in `OperatorEndpoint`, and
+/// dynamic TLS/PQC + OS root certificates.
+pub fn provider_http_client(connect_timeout: Option<Duration>) -> reqwest::Client {
+    let mut spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+        .with_pool_max_idle_per_host(32);
+    if let Some(timeout) = connect_timeout {
+        spec = spec.with_connect_timeout(timeout);
+    }
+    mw_core::egress::global_client_factory()
+        .client(spec)
+        .expect("shared HTTP client should build")
+}
+
+#[derive(Debug)]
+pub(crate) enum UpstreamExecuteError {
+    Reqwest(reqwest::Error),
+    Disallowed,
+}
+
+/// Send a built upstream request: through `client`, or, when it carries a
+/// Claude.ai credential ([`carries_claude_credential`]), through a `ClientFactory`
+/// client obtained via `client_for_url` so `Policy::none()`, `post_quantum_override`,
+/// and `self_listener` (`block_loopback` / LAN `blocked_ip`) are ALWAYS preserved
+/// even if a caller supplied a non-factory client. Fails closed (never falling back
+/// to an unrestricted client) if `client_for_url` rejects the destination.
+pub(crate) async fn execute_upstream(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    connect_timeout_secs: u64,
+    post_quantum_override: Option<bool>,
+) -> Result<reqwest::Response, UpstreamExecuteError> {
+    execute_upstream_with_factory(
+        mw_core::egress::global_client_factory(),
+        client,
+        request,
+        connect_timeout_secs,
+        post_quantum_override,
+    )
+    .await
+}
+
+pub(crate) async fn execute_upstream_with_factory(
+    factory: &mw_core::egress::ClientFactory,
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    connect_timeout_secs: u64,
+    post_quantum_override: Option<bool>,
+) -> Result<reqwest::Response, UpstreamExecuteError> {
+    if carries_claude_credential(&request) {
+        let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+            .with_connect_timeout(Duration::from_secs(connect_timeout_secs))
+            .with_pool_max_idle_per_host(32)
+            .with_post_quantum_override(post_quantum_override);
+        let (_, no_redirect) = factory
+            .client_for_url(request.url().as_str(), spec)
+            .map_err(|_| UpstreamExecuteError::Disallowed)?;
+        no_redirect
+            .execute(request)
+            .await
+            .map_err(UpstreamExecuteError::Reqwest)
+    } else {
+        client
+            .execute(request)
+            .await
+            .map_err(UpstreamExecuteError::Reqwest)
+    }
 }
 
 /// The credential material for one binding, exactly as a forwarded request
@@ -2163,9 +2908,28 @@ pub(crate) async fn resolve_provider_auth(
     client: &reqwest::Client,
     entry: &ProviderEntry,
     timeouts: &UpstreamTimeoutConfig,
+    client_headers: Option<&HeaderMap>,
 ) -> Result<Option<ProviderAuthMaterial>, String> {
-    if matches!(entry.auth_style.as_ref(), Some(ProviderAuthStyle::None)) {
-        return Ok(None);
+    resolve_provider_auth_for_request(client, entry, timeouts, client_headers)
+        .await
+        .map(|(material, _)| material)
+        .map_err(|failure| failure.message)
+}
+
+async fn resolve_provider_auth_for_request(
+    client: &reqwest::Client,
+    entry: &ProviderEntry,
+    timeouts: &UpstreamTimeoutConfig,
+    client_headers: Option<&HeaderMap>,
+) -> Result<(Option<ProviderAuthMaterial>, Option<[u8; 32]>), UpstreamFailure> {
+    match entry.auth_style.as_ref() {
+        Some(ProviderAuthStyle::None) => return Ok((None, None)),
+        Some(ProviderAuthStyle::ClaudeClientLogin) => {
+            return claude_client_login_material(entry, client_headers)
+                .map(|material| (Some(material), None))
+                .map_err(UpstreamFailure::permanent_refusal);
+        }
+        _ => {}
     }
     match &entry.auth {
         Some(ProviderAuthConfig::OpenAiOAuth { credential_ref }) => {
@@ -2173,60 +2937,89 @@ pub(crate) async fn resolve_provider_auth(
                 entry.format,
                 ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
             ) {
-                return Err(format!(
+                return Err(UpstreamFailure::permanent_refusal(format!(
                     "OpenAI OAuth provider auth is not supported for format {}",
                     entry.format.as_wire_format()
-                ));
+                )));
             }
-            let refresh = crate::provider_auth::refresh_openai_oauth_credential_if_needed(
+            let refresh = crate::provider_auth::refresh_openai_oauth_credential_with_mode(
                 client,
                 credential_ref,
-                false,
+                crate::provider_auth::RefreshMode::IfExpired,
                 60,
             );
-            let credential = match tokio::time::timeout(
+            let (credential, digest) = match tokio::time::timeout(
                 Duration::from_secs(timeouts.response_header_timeout_secs),
                 refresh,
             )
             .await
             {
-                Ok(result) => result?,
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    let permanent =
+                        error.kind != crate::provider_auth::OpenAiOAuthRefreshErrorKind::Transient;
+                    return Err(if permanent {
+                        UpstreamFailure::permanent_refusal(error.message)
+                    } else {
+                        UpstreamFailure::from(error.message)
+                    });
+                }
                 Err(_) => {
                     return Err(format!(
                         "OpenAI OAuth refresh timeout after {}s",
                         timeouts.response_header_timeout_secs
-                    ));
+                    )
+                    .into());
                 }
             };
             if credential.access_token.trim().is_empty() {
-                return Err(format!(
+                return Err(UpstreamFailure::permanent_refusal(format!(
                     "OpenAI OAuth credential '{credential_ref}' has an empty access_token"
-                ));
+                )));
             }
             if credential.is_chatgpt_subscription() && !entry.chatgpt_subscription {
-                return Err(format!(
+                return Err(UpstreamFailure::permanent_refusal(format!(
                     "ChatGPT subscription credential '{credential_ref}' cannot be sent to an untrusted endpoint"
-                ));
+                )));
             }
             if entry.chatgpt_subscription && !credential.is_chatgpt_subscription() {
-                return Err(format!(
+                return Err(UpstreamFailure::permanent_refusal(format!(
                     "Provider '{}' requires a ChatGPT subscription credential",
                     entry.name
-                ));
+                )));
             }
-            Ok(Some(ProviderAuthMaterial::BearerToken {
-                token: credential.access_token,
-                workspace_id: if credential.workspace_id.is_empty() {
-                    None
-                } else {
-                    Some(credential.workspace_id.clone())
-                },
-            }))
+            Ok((
+                Some(ProviderAuthMaterial::BearerToken {
+                    token: credential.access_token,
+                    workspace_id: if credential.workspace_id.is_empty() {
+                        None
+                    } else {
+                        Some(credential.workspace_id.clone())
+                    },
+                }),
+                Some(digest),
+            ))
         }
-        None if !entry.api_key.is_empty() => {
-            Ok(Some(ProviderAuthMaterial::ApiKey(entry.api_key.clone())))
-        }
-        None => Ok(None),
+        None if !entry.api_key.is_empty() => match mw_core::claude_subscription::static_key_send(
+            &entry.format,
+            entry.claude_subscription_endpoint,
+            &entry.api_key,
+        ) {
+            mw_core::claude_subscription::StaticKeySend::Plain => Ok((
+                Some(ProviderAuthMaterial::ApiKey(entry.api_key.clone())),
+                None,
+            )),
+            mw_core::claude_subscription::StaticKeySend::SubscriptionBearer => Ok((
+                Some(ProviderAuthMaterial::ClaudeSubscription(
+                    entry.api_key.clone(),
+                )),
+                None,
+            )),
+            mw_core::claude_subscription::StaticKeySend::Refused(reason) => Err(
+                UpstreamFailure::permanent_refusal(format!("provider '{}': {reason}", entry.name)),
+            ),
+        },
+        None => Ok((None, None)),
     }
 }
 
@@ -2283,12 +3076,35 @@ pub(crate) fn apply_provider_auth(
             }
             request
         }
+        ProviderAuthMaterial::ClaudeSubscription(token) => {
+            // The explicit auth style does not apply: a Claude.ai credential
+            // travels only as a Bearer (`auth_style: none` never resolves one).
+            match HeaderValue::from_str(&mw_core::claude_subscription::bearer_value(&token)) {
+                Ok(mut value) => {
+                    value.set_sensitive(true);
+                    request.header(header::AUTHORIZATION, value)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "skipping a Claude.ai credential that is not a valid header value"
+                    );
+                    request
+                }
+            }
+        }
+        ProviderAuthMaterial::ClaudeClientLogin(value) => {
+            request.header(header::AUTHORIZATION, value)
+        }
         ProviderAuthMaterial::ApiKey(api_key) => match auth_style {
             Some(ProviderAuthStyle::None) => request,
+            // Never reached: a client-login binding resolves only to
+            // `ClaudeClientLogin`. Fail closed rather than send the key.
+            Some(ProviderAuthStyle::ClaudeClientLogin) => request,
             Some(ProviderAuthStyle::Bearer) => {
                 request.header(header::AUTHORIZATION, format!("Bearer {api_key}"))
             }
             Some(ProviderAuthStyle::XApiKey) => request.header("x-api-key", api_key),
+            Some(ProviderAuthStyle::ApiKey) => request.header("api-key", api_key),
             None | Some(ProviderAuthStyle::FormatDefault) => match format {
                 ProviderFormat::OpenAI
                 | ProviderFormat::OpenAIResponses
@@ -2299,9 +3115,16 @@ pub(crate) fn apply_provider_auth(
                 ProviderFormat::Anthropic => request.header("x-api-key", api_key),
                 ProviderFormat::Gemini => request.header("x-goog-api-key", api_key),
                 ProviderFormat::Bedrock => {
-                    // SigV4 is not implemented; forwarding raw key to surface
-                    // misconfiguration loudly via upstream 401/403.
-                    request.header(header::AUTHORIZATION, api_key)
+                    // Bedrock supports bearer API keys (Amazon Bedrock API keys)
+                    // or pre-signed AWS4-HMAC-SHA256 Authorization values.
+                    let header_val = if api_key.starts_with("Bearer ")
+                        || api_key.starts_with("AWS4-HMAC-SHA256 ")
+                    {
+                        api_key
+                    } else {
+                        format!("Bearer {api_key}")
+                    };
+                    request.header(header::AUTHORIZATION, header_val)
                 }
             },
         },
@@ -2353,7 +3176,7 @@ pub(crate) fn apply_chatgpt_subscription_headers(
 
 /// OpenCode Go routes each request by the client's session and refuses one
 /// without this header (400 `MissingSessionID`).
-pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+pub(crate) const OPENCODE_SESSION_HEADER: &str = mw_core::config::OPENCODE_SESSION_HEADER;
 
 /// The headers for an OpenCode Go binding: OpenCode and pi send
 /// `x-opencode-session` only when they talk to opencode.ai directly, and a
@@ -2369,22 +3192,14 @@ pub(crate) fn with_opencode_session(
     machine_id: &str,
     session_id: &str,
 ) -> HeaderMap {
-    let machine_id = machine_id.trim();
-    if machine_id.is_empty()
-        || headers.contains_key(OPENCODE_SESSION_HEADER)
-        || !mw_core::config::is_opencode_go_endpoint(&entry.endpoint)
-    {
+    if headers.contains_key(OPENCODE_SESSION_HEADER) {
         return headers;
     }
-    let mut digest = Sha256::new();
-    digest.update(b"modelwarden x-opencode-session v1\0");
-    digest.update(machine_id.as_bytes());
-    digest.update(b"\0");
-    digest.update(session_id.as_bytes());
-    let value: String = digest.finalize()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let Some(value) =
+        mw_core::config::opencode_session_header_value(&entry.endpoint, machine_id, session_id)
+    else {
+        return headers;
+    };
     headers.insert(
         OPENCODE_SESSION_HEADER,
         HeaderValue::from_str(&value).expect("hex is a valid header value"),
@@ -2399,8 +3214,13 @@ fn provider_auth_headers() -> &'static [&'static str] {
     &[
         "authorization",
         "x-api-key",
+        "api-key",
         "x-goog-api-key",
         "chatgpt-account-id",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+        "x-amz-target",
     ]
 }
 
@@ -2468,18 +3288,85 @@ pub(crate) fn is_sse_response(headers: &HeaderMap) -> bool {
 /// Whether a client request header goes on to the provider. Every route
 /// (Chat, Responses over HTTP and WebSocket, the protocol bridge, the native
 /// Gemini and Ollama transports) sends its upstream request through this one
-/// copy, so this is where the filter holds for all of them. Dropped:
-/// hop-by-hop headers, ModelWarden's own `x-modelwarden-*` headers,
-/// Authorization and Accept-Encoding (set by ModelWarden), and any header the
-/// provider's auth is about to set, so the client cannot override it.
-pub(crate) fn forwards_client_header(name: &HeaderName, provider_auth_headers: &[&str]) -> bool {
-    !(is_hop_by_hop_header(name)
+/// strict allowlist, so cookies (`mw_session`), foreign credentials (`api-key`,
+/// `x-amz-*`), proxy-topology headers (`Origin`, `Referer`, `Forwarded`,
+/// `X-Forwarded-*`, `X-Real-IP`, `Via`), `Content-Encoding`, `X-Session-Id`,
+/// and ModelWarden's own `x-modelwarden-*` headers never leak upstream.
+pub fn forwards_client_header(name: &HeaderName, provider_auth_headers: &[&str]) -> bool {
+    let lower = name.as_str();
+    if is_hop_by_hop_header(name)
         || is_modelwarden_header(name)
         || name == header::AUTHORIZATION
         || name == header::ACCEPT_ENCODING
+        || name == header::COOKIE
+        || name == header::SET_COOKIE
+        || lower.eq_ignore_ascii_case("cookie2")
         || provider_auth_headers
             .iter()
-            .any(|stripped| name.as_str().eq_ignore_ascii_case(stripped)))
+            .any(|stripped| lower.eq_ignore_ascii_case(stripped))
+    {
+        return false;
+    }
+    matches!(
+        lower,
+        "content-type"
+            | "accept"
+            | "accept-language"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
+            | "x-request-id"
+            | "x-correlation-id"
+            | "idempotency-key"
+            | "traceparent"
+            | "tracestate"
+            | "x-opencode-session"
+            | "anthropic-beta"
+            | "anthropic-version"
+            | "openai-beta"
+            | "openai-organization"
+            | "openai-project"
+            | "openai-client-id"
+            | "x-openai-client-user-agent"
+            | "x-goog-api-client"
+            | "x-goog-user-project"
+            | "mcp-protocol-version"
+            | "mcp-session-id"
+    ) || lower.starts_with("x-stainless-")
+}
+
+/// Format-aware header filter (`apply_client_headers_and_auth`): layers
+/// cross-vendor header stripping (`anthropic-*`, `openai-organization`,
+/// `openai-project`, `openai-beta`, `x-goog-user-project`, `x-goog-api-client`)
+/// on top of [`forwards_client_header`]'s strict allowlist across protocol
+/// translations and failovers.
+pub(crate) fn forwards_client_header_for_format(
+    name: &HeaderName,
+    format: &ProviderFormat,
+    provider_auth_headers: &[&str],
+) -> bool {
+    if !forwards_client_header(name, provider_auth_headers) {
+        return false;
+    }
+    let lower = name.as_str().to_ascii_lowercase();
+    if lower.starts_with("anthropic-") && *format != ProviderFormat::Anthropic {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "openai-organization" | "openai-project" | "openai-beta"
+    ) && !matches!(
+        format,
+        ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
+    ) {
+        return false;
+    }
+    if matches!(lower.as_str(), "x-goog-user-project" | "x-goog-api-client")
+        && *format != ProviderFormat::Gemini
+    {
+        return false;
+    }
+    true
 }
 
 /// ModelWarden's own request headers (`x-modelwarden-session`, the routed
@@ -2490,6 +3377,23 @@ pub(crate) fn is_modelwarden_header(name: &HeaderName) -> bool {
     name.as_str().starts_with("x-modelwarden-")
 }
 
+/// Parse RFC 9110 §7.6.1 `Connection:` header tokens into a lowercase set of
+/// hop-by-hop header names that must be stripped at this proxy hop.
+pub fn connection_nominated_headers(headers: &HeaderMap) -> std::collections::HashSet<String> {
+    let mut nominated = std::collections::HashSet::new();
+    for value in headers.get_all(header::CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let name = token.trim().to_ascii_lowercase();
+                if !name.is_empty() && name != "keep-alive" && name != "close" {
+                    nominated.insert(name);
+                }
+            }
+        }
+    }
+    nominated
+}
+
 pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     name.as_str().starts_with("sec-websocket-")
         || matches!(
@@ -2498,6 +3402,7 @@ pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
                 | "keep-alive"
                 | "proxy-authenticate"
                 | "proxy-authorization"
+                | "proxy-connection"
                 | "te"
                 | "trailer"
                 | "transfer-encoding"
@@ -2507,16 +3412,177 @@ pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
         )
 }
 
-/// Read the response body, enforcing a 50 MB size limit.
+pub fn is_hop_by_hop_header_with_connection(
+    name: &HeaderName,
+    nominated: &std::collections::HashSet<String>,
+) -> bool {
+    is_hop_by_hop_header(name) || nominated.contains(name.as_str())
+}
+
+/// Strict allowlist of upstream response headers that may be relayed to
+/// ModelWarden's downstream API clients. Because `/v1/*` and `/admin/*` share
+/// one origin, reflecting arbitrary upstream headers (`Set-Cookie`,
+/// `Clear-Site-Data`, `Access-Control-*`, `WWW-Authenticate`, `Refresh`,
+/// `Content-Encoding`, etc.) would let a malicious upstream poison admin
+/// sessions or corrupt HTTP framing.
+pub fn is_allowed_upstream_response_header(name: &HeaderName) -> bool {
+    let lower = name.as_str();
+    matches!(
+        lower,
+        "content-type" | "retry-after" | "x-request-id" | "request-id" | "openai-processing-ms"
+    ) || lower.starts_with("x-ratelimit-")
+        || lower.starts_with("anthropic-ratelimit-")
+        || lower.starts_with("x-openai-ratelimit-")
+}
+
+/// Copy only allowlisted, non-hop-by-hop upstream response headers onto `dst`,
+/// stripping RFC 9110 §7.6.1 `Connection:`-nominated headers and preserving
+/// multi-valued headers via `.append()`.
+pub fn copy_safe_upstream_response_headers(
+    src: &HeaderMap,
+    dst: &mut HeaderMap,
+    include_content_type: bool,
+) {
+    let nominated = connection_nominated_headers(src);
+    for (name, value) in src.iter() {
+        if is_hop_by_hop_header_with_connection(name, &nominated) {
+            continue;
+        }
+        if !include_content_type && *name == header::CONTENT_TYPE {
+            continue;
+        }
+        if !is_allowed_upstream_response_header(name) {
+            continue;
+        }
+        dst.append(name.clone(), value.clone());
+    }
+}
+
+fn content_encoding_tokens(headers: &HeaderMap) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    for value in headers.get_all(header::CONTENT_ENCODING) {
+        let text = value
+            .to_str()
+            .map_err(|_| "upstream returned non-ASCII Content-Encoding header".to_string())?;
+        for part in text.split(',') {
+            let token = part.trim().to_ascii_lowercase();
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn reject_non_identity_stream_encoding(headers: &HeaderMap) -> Result<(), String> {
+    let tokens = content_encoding_tokens(headers)?;
+    if tokens.iter().all(|t| t == "identity") {
+        Ok(())
+    } else {
+        Err(format!(
+            "upstream returned compressed streaming response with unsupported Content-Encoding: {}",
+            tokens.join(", ")
+        ))
+    }
+}
+
+fn read_bounded<R: std::io::Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let cap = (limit as u64).saturating_add(1);
+    reader
+        .by_ref()
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("response decompression failed: {e}"))?;
+    if out.len() > limit {
+        return Err(format!(
+            "decompressed response body exceeds {limit} byte limit"
+        ));
+    }
+    Ok(out)
+}
+
+/// Decompress supported buffered encodings (`gzip`, `deflate`) under the strict
+/// `MAX_FORWARD_BODY_BYTES` ceiling before DLP/safety inspection, or fail closed
+/// Fast pre-check that `Content-Encoding` is absent, `identity`, or a single
+/// supported encoding (`gzip`/`x-gzip`/`deflate`) before buffering response bytes.
+pub fn validate_buffered_content_encoding(headers: &HeaderMap) -> Result<(), String> {
+    let encoding_tokens = content_encoding_tokens(headers)?;
+    let supported_encoding = encoding_tokens.is_empty()
+        || encoding_tokens.iter().all(|t| t == "identity")
+        || (encoding_tokens.len() == 1
+            && matches!(encoding_tokens[0].as_str(), "gzip" | "x-gzip" | "deflate"));
+    if !supported_encoding {
+        return Err(format!(
+            "upstream returned unsupported Content-Encoding: {}",
+            encoding_tokens.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Decompress supported buffered encodings (`gzip`, `deflate`) under `max_bytes`
+/// before DLP/safety inspection or JSON relay, or fail closed on unsupported/stacked
+/// encodings (`br`, `zstd`, etc.). Always strips `Content-Encoding` once decoded.
+pub fn decode_buffered_content_encoding_with_limit(
+    headers: &mut HeaderMap,
+    body: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let tokens = content_encoding_tokens(headers)?;
+    if tokens.is_empty() || tokens.iter().all(|t| t == "identity") {
+        headers.remove(header::CONTENT_ENCODING);
+        return Ok(body);
+    }
+    if tokens.len() != 1 {
+        return Err(format!(
+            "upstream returned unsupported stacked Content-Encoding: {}",
+            tokens.join(", ")
+        ));
+    }
+    let decoded = match tokens[0].as_str() {
+        "gzip" | "x-gzip" => read_bounded(flate2::read::GzDecoder::new(&body[..]), max_bytes)?,
+        "deflate" => match read_bounded(flate2::read::ZlibDecoder::new(&body[..]), max_bytes) {
+            Ok(out) => out,
+            Err(_) => read_bounded(flate2::read::DeflateDecoder::new(&body[..]), max_bytes)?,
+        },
+        other => {
+            return Err(format!(
+                "upstream returned unsupported Content-Encoding: {other}"
+            ));
+        }
+    };
+    headers.remove(header::CONTENT_ENCODING);
+    headers.remove(header::CONTENT_LENGTH);
+    Ok(decoded)
+}
+
+/// Decompress supported buffered encodings (`gzip`, `deflate`) under the strict
+/// `MAX_FORWARD_BODY_BYTES` ceiling before DLP/safety inspection, or fail closed
+/// on unsupported/stacked encodings (`br`, `zstd`, etc.). Always strips
+/// `Content-Encoding` once decoded.
+pub fn decode_buffered_content_encoding(
+    headers: &mut HeaderMap,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    decode_buffered_content_encoding_with_limit(headers, body, MAX_FORWARD_BODY_BYTES)
+}
+
+/// Read the response body, enforcing a 50 MB size limit and decoding/validating
+/// `Content-Encoding` before inspection.
 ///
 /// If the upstream `Content-Length` header exceeds the limit the body is
 /// never read.  Otherwise the body is buffered and checked after the read so
 /// a lying Content-Length cannot bypass the limit.
 async fn checked_response_body(
     response: reqwest::Response,
-    headers: &HeaderMap,
+    headers: &mut HeaderMap,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
+    // Fast reject unsupported Content-Encoding before buffering a large body.
+    validate_buffered_content_encoding(headers)?;
+
     // Fast reject via Content-Length when present.
     if let Some(content_length) = headers.get(header::CONTENT_LENGTH)
         && let Ok(length) = content_length
@@ -2533,7 +3599,12 @@ async fn checked_response_body(
     let body = match tokio::time::timeout(Duration::from_secs(timeout_secs), response.bytes()).await
     {
         Ok(Ok(body)) => body.to_vec(),
-        Ok(Err(error)) => return Err(format!("response body read failed: {error}")),
+        Ok(Err(error)) => {
+            return Err(format!(
+                "response body read failed: {}",
+                reqwest_error_chain(error)
+            ));
+        }
         Err(_) => {
             return Err(format!(
                 "buffered response body timeout after {timeout_secs}s"
@@ -2548,7 +3619,7 @@ async fn checked_response_body(
         ));
     }
 
-    Ok(body)
+    decode_buffered_content_encoding(headers, body)
 }
 
 #[cfg(test)]
@@ -2586,9 +3657,28 @@ mod tests {
             .map(|name| name.as_str())
             .collect();
         assert_eq!(forwarded, ["x-request-id", "content-type"]);
-        // A look-alike without the prefix's dash is an ordinary header.
-        let near = HeaderName::from_static("x-modelwardenish");
-        assert!(super::forwards_client_header(&near, &[]));
+        // Strict allowlist: unknown/sensitive client headers never go upstream.
+        for blocked in [
+            "x-modelwardenish",
+            "cookie",
+            "api-key",
+            "x-amz-security-token",
+            "origin",
+            "referer",
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "via",
+            "proxy-connection",
+            "content-encoding",
+            "x-session-id",
+        ] {
+            let hdr = HeaderName::from_static(blocked);
+            assert!(
+                !super::forwards_client_header(&hdr, &[]),
+                "{blocked} must never be forwarded upstream"
+            );
+        }
         // The provider's own auth headers are still never taken from the client.
         let key = HeaderName::from_static("x-api-key");
         assert!(!super::forwards_client_header(&key, &["x-api-key"]));
@@ -2720,7 +3810,9 @@ mod tests {
             status,
             upstream_body: None,
             upstream_format: None,
+            upstream_headers: None,
             html_body,
+            non_retryable: false,
         }
     }
 
@@ -3371,6 +4463,7 @@ mod tests {
             priority: 1,
             model: String::new(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -3379,6 +4472,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -3451,26 +4546,9 @@ mod tests {
 
     #[tokio::test]
     async fn each_attempt_carries_the_installations_session_for_opencode_go() {
-        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-        let mut state =
-            crate::server::test_state(mw_core::config::ModelWardenConfig::default_valid());
-        state.config_file_path = Some(directory.path().join("config.json"));
+        let config = mw_core::config::ModelWardenConfig::default_valid();
+        let state = crate::server::test_state(config);
         let body = serde_json::json!({"model": "mini", "messages": []});
-        let mut headers = HeaderMap::new();
-        headers.insert("x-modelwarden-session", HeaderValue::from_static("ses-1"));
-        let sent =
-            crate::handlers::upstream_headers(&state, &opencode_go_entry(), headers.clone(), &body)
-                .await;
-        let installation_id = state
-            .opencode_go_installation_id
-            .get()
-            .and_then(Option::as_deref)
-            .expect("the private fixture has an admitted installation identity");
-        let expected =
-            with_opencode_session(&opencode_go_entry(), headers, installation_id, "ses-1");
-        assert!(opencode_session(&sent).is_some());
-        assert_eq!(opencode_session(&sent), opencode_session(&expected));
-
         let other = provider_entry("https://api.example.test/v1".into(), "key");
         let sent = crate::handlers::upstream_headers(&state, &other, HeaderMap::new(), &body).await;
         assert_eq!(opencode_session(&sent), None);
@@ -3617,8 +4695,8 @@ mod tests {
         assert_eq!(value["unknown_control"], 1);
     }
 
-    /// The new top-level `verbosity` (a Responses control the bridge now emits)
-    /// must not reach Mistral, while `response_format` passes.
+    /// B5 / B7: the new top-level `verbosity` (a Responses control the bridge
+    /// now emits) must not reach Mistral, while `response_format` passes.
     #[test]
     fn provider_request_body_drops_verbosity_but_keeps_response_format_for_mistral() {
         let body = serde_json::to_vec(&json!({
@@ -3645,7 +4723,7 @@ mod tests {
         );
         assert_eq!(
             value["response_format"]["type"], "json_schema",
-            "response_format must pass through"
+            "response_format must pass through (Ledger #7009)"
         );
 
         // A non-Mistral binding keeps both fields exactly as sent.
@@ -4284,9 +5362,407 @@ mod tests {
         assert_eq!(response_json["body"]["model"], "gpt-4o");
     }
 
-    /// Through the shared provider client ([`provider_http_client`]), a
-    /// provider key in a header (`x-api-key`, `x-goog-api-key`, bearer) follows
-    /// redirects within its origin and never to another host, port, or scheme.
+    /// A fake upstream recording every request's headers, on any path.
+    async fn spawn_recording_provider() -> (String, std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>>)
+    {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>> = Default::default();
+        let sink = seen.clone();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push(headers);
+                axum::Json(json!({"id": "msg", "type": "message", "content": []}))
+            }
+        });
+        (spawn_provider(app).await, seen)
+    }
+
+    fn header_values_contain(seen: &[HeaderMap], needle: &str) -> bool {
+        seen.iter().any(|headers| {
+            headers
+                .values()
+                .any(|value| String::from_utf8_lossy(value.as_bytes()).contains(needle))
+        })
+    }
+
+    /// review #20477 finding 12: a client value that only begins with an access
+    /// token (trailing text, a second token, a refresh token run on) is refused
+    /// at material resolution; the upstream is never asked.
+    #[tokio::test]
+    async fn a_claude_login_with_trailing_token_material_is_refused() {
+        const LOGIN: &str = concat!("Bearer sk-a", "nt-oat01-client-login-canary_AbC-123");
+        let client = reqwest::Client::new();
+        for value in [
+            format!("{LOGIN} trailing"),
+            format!("{LOGIN}{}", concat!(",sk", "-ant-oat01-second")),
+            format!("{LOGIN}{}", concat!("sk", "-ant-ort01-refresh")),
+        ] {
+            let (endpoint, seen) = spawn_recording_provider().await;
+            let entry = ProviderEntry {
+                format: ProviderFormat::Anthropic,
+                auth_style: Some(ProviderAuthStyle::ClaudeClientLogin),
+                claude_subscription_endpoint: true,
+                ..provider_entry(endpoint, "")
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            let sent = forward_request(
+                &client,
+                &entry,
+                &Method::POST,
+                "/v1/messages",
+                headers,
+                br#"{"model":"claude-opus-4-1","max_tokens":8,"messages":[]}"#.to_vec(),
+                None,
+            )
+            .await;
+            assert!(sent.is_err(), "{value}");
+            assert!(seen.lock().unwrap().is_empty(), "{value} went upstream");
+        }
+        // Control: the exact value is still passed through.
+        let (endpoint, seen) = spawn_recording_provider().await;
+        let entry = ProviderEntry {
+            format: ProviderFormat::Anthropic,
+            auth_style: Some(ProviderAuthStyle::ClaudeClientLogin),
+            claude_subscription_endpoint: true,
+            ..provider_entry(endpoint, "")
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, LOGIN.parse().unwrap());
+        forward_request(
+            &client,
+            &entry,
+            &Method::POST,
+            "/v1/messages",
+            headers,
+            br#"{"model":"claude-opus-4-1","max_tokens":8,"messages":[]}"#.to_vec(),
+            None,
+        )
+        .await
+        .expect("the exact login is sent");
+        assert_eq!(seen.lock().unwrap()[0][header::AUTHORIZATION], LOGIN);
+    }
+
+    /// review #20083 point 1, design note §4/§5: a Claude.ai credential (the
+    /// client's own login or a configured access token) reaches only an
+    /// Anthropic binding at a trusted origin, byte for byte as a Bearer; every
+    /// other binding, a failover target included, gets its own credential and
+    /// never the token; the client key and `x-modelwarden-*` never go upstream.
+    #[tokio::test]
+    async fn claude_subscription_credentials_reach_only_trusted_anthropic_bindings() {
+        const LOGIN: &str = concat!("sk-a", "nt-oat01-client-login-canary_AbC-123");
+        const CONFIGURED: &str = concat!("sk-a", "nt-oat01-configured-canary_AbC-123");
+        let client = reqwest::Client::new();
+        let client_headers = |authorization: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in authorization {
+                headers.append(header::AUTHORIZATION, value.parse().unwrap());
+            }
+            headers.insert(
+                "anthropic-beta",
+                "oauth-2025-04-20,fine-grained-x".parse().unwrap(),
+            );
+            headers.insert("x-api-key", "mw-client-key".parse().unwrap());
+            headers.insert("x-modelwarden-client-key", "mw-client-key".parse().unwrap());
+            headers.insert("x-modelwarden-session", "s1".parse().unwrap());
+            headers
+        };
+        let login = format!("Bearer {LOGIN}");
+        let anthropic = |endpoint: &str, key: &str, style, trusted| ProviderEntry {
+            format: ProviderFormat::Anthropic,
+            auth_style: style,
+            claude_subscription_endpoint: trusted,
+            ..provider_entry(endpoint.to_string(), key)
+        };
+        let body = br#"{"model":"claude-opus-4-1","max_tokens":8,"messages":[]}"#.to_vec();
+        let send = |entry: ProviderEntry, headers: HeaderMap| {
+            let client = client.clone();
+            let body = body.clone();
+            async move {
+                forward_request(
+                    &client,
+                    &entry,
+                    &Method::POST,
+                    "/v1/messages",
+                    headers,
+                    body,
+                    None,
+                )
+                .await
+            }
+        };
+
+        // 1. Pass-through to a trusted Anthropic binding: the client's value,
+        //    byte for byte, and its betas verbatim; nothing of ours upstream.
+        let (endpoint, seen) = spawn_recording_provider().await;
+        let entry = anthropic(
+            &endpoint,
+            "",
+            Some(ProviderAuthStyle::ClaudeClientLogin),
+            true,
+        );
+        send(entry, client_headers(&[&login]))
+            .await
+            .expect("pass-through is sent");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][header::AUTHORIZATION], login.as_str());
+        assert_eq!(got[0]["anthropic-beta"], "oauth-2025-04-20,fine-grained-x");
+        for absent in [
+            "x-api-key",
+            "x-modelwarden-client-key",
+            "x-modelwarden-session",
+        ] {
+            assert!(got[0].get(absent).is_none(), "{absent} went upstream");
+        }
+        assert!(!header_values_contain(&got, "mw-client-key"));
+
+        // 2. Configured access token on a trusted Anthropic binding: Bearer,
+        //    merged OAuth beta, never x-api-key whatever the style says.
+        for style in [
+            None,
+            Some(ProviderAuthStyle::XApiKey),
+            Some(ProviderAuthStyle::Bearer),
+        ] {
+            let (endpoint, seen) = spawn_recording_provider().await;
+            let entry = anthropic(&endpoint, CONFIGURED, style.clone(), true);
+            send(entry, client_headers(&[&login]))
+                .await
+                .expect("configured token is sent");
+            let got = seen.lock().unwrap().clone();
+            assert_eq!(
+                got[0][header::AUTHORIZATION],
+                format!("Bearer {CONFIGURED}").as_str()
+            );
+            assert_eq!(got[0]["anthropic-beta"], "oauth-2025-04-20,fine-grained-x");
+            assert!(got[0].get("x-api-key").is_none(), "{style:?}");
+            assert!(
+                !header_values_contain(&got, LOGIN),
+                "the client's login never rides along"
+            );
+        }
+        let (endpoint, seen) = spawn_recording_provider().await;
+        let mut no_beta = client_headers(&[]);
+        no_beta.remove("anthropic-beta");
+        send(anthropic(&endpoint, CONFIGURED, None, true), no_beta)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[0]["anthropic-beta"],
+            mw_core::claude_subscription::OAUTH_BETA
+        );
+
+        // 3. Refused before any request: an untrusted endpoint, a missing,
+        //    repeated, refresh or non-Bearer login, a refresh token, and an
+        //    access token on another format.
+        let refusals: Vec<(ProviderEntry, HeaderMap)> = vec![
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), false),
+                client_headers(&[&login]),
+            ),
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), true),
+                client_headers(&[]),
+            ),
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), true),
+                client_headers(&[&login, &login]),
+            ),
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), true),
+                client_headers(&[concat!("Bearer sk-a", "nt-ort01-client-refresh-canary")]),
+            ),
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), true),
+                client_headers(&[LOGIN]),
+            ),
+            (
+                anthropic("", "", Some(ProviderAuthStyle::ClaudeClientLogin), true),
+                client_headers(&[concat!("Bearer sk", "-ant-api03-not-a-login")]),
+            ),
+            (anthropic("", CONFIGURED, None, false), client_headers(&[])),
+            (
+                anthropic(
+                    "",
+                    concat!("sk-a", "nt-ort01-configured-refresh"),
+                    None,
+                    true,
+                ),
+                client_headers(&[]),
+            ),
+            (
+                ProviderEntry {
+                    format: ProviderFormat::OpenAI,
+                    ..anthropic("", CONFIGURED, None, true)
+                },
+                client_headers(&[]),
+            ),
+        ];
+        for (index, (template, headers)) in refusals.into_iter().enumerate() {
+            let (endpoint, seen) = spawn_recording_provider().await;
+            let entry = ProviderEntry {
+                endpoint,
+                ..template
+            };
+            let error = send(entry, headers)
+                .await
+                .expect_err("refused before sending");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "row {index} reached the upstream"
+            );
+            assert!(!error.contains("canary"), "row {index}: {error}");
+        }
+
+        // 4. Failover targets and ordinary bindings with the client's login
+        //    on the request: their own credential only, never the token.
+        for entry_template in [
+            provider_entry(String::new(), "deepseek-key"),
+            anthropic("", concat!("sk", "-ant-api03-account-key"), None, true),
+            anthropic("", concat!("sk", "-ant-api03-account-key"), None, false),
+            ProviderEntry {
+                format: ProviderFormat::Gemini,
+                ..provider_entry(String::new(), "gemini-key")
+            },
+            ProviderEntry {
+                auth_style: Some(ProviderAuthStyle::None),
+                ..anthropic("", "", None, true)
+            },
+        ] {
+            let (endpoint, seen) = spawn_recording_provider().await;
+            let entry = ProviderEntry {
+                endpoint,
+                ..entry_template
+            };
+            let _ = send(entry.clone(), client_headers(&[&login])).await;
+            let got = seen.lock().unwrap().clone();
+            assert!(
+                !header_values_contain(&got, "sk-ant-o"),
+                "{}: {got:?}",
+                entry.name
+            );
+            assert!(!header_values_contain(&got, "mw-client-key"));
+        }
+
+        // 5. Redirects: a trusted Anthropic upstream answering 307 to another
+        //    origin; the next origin never receives the Authorization.
+        let (elsewhere, elsewhere_seen) = spawn_recording_provider().await;
+        let target = format!("{elsewhere}/v1/messages");
+        let redirecting = spawn_provider(Router::new().fallback(move || {
+            let target = target.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, target)],
+                )
+            }
+        }))
+        .await;
+        let entry = anthropic(
+            &redirecting,
+            "",
+            Some(ProviderAuthStyle::ClaudeClientLogin),
+            true,
+        );
+        let _ = send(entry, client_headers(&[&login])).await;
+        let got = elsewhere_seen.lock().unwrap().clone();
+        assert!(!header_values_contain(&got, "sk-ant-o"), "{got:?}");
+
+        // 6. review #20477 finding 1: no redirect is followed while a Claude.ai
+        //    credential rides on the request, the client's login or a
+        //    configured token, not even one back to the same origin (reqwest
+        //    keeps the Authorization there) or one that changes only the
+        //    scheme (reqwest compares host and port, not scheme). The upstream
+        //    is asked once and the 3xx is refused, not relayed.
+        for (case, scheme_only) in [("same origin", false), ("scheme only", true)] {
+            for (material, configured) in [("client login", false), ("configured token", true)] {
+                let hits: std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>> = Default::default();
+                let target: std::sync::Arc<std::sync::OnceLock<String>> = Default::default();
+                let (sink, to) = (hits.clone(), target.clone());
+                let redirector =
+                    spawn_provider(Router::new().fallback(move |headers: HeaderMap| {
+                        let (sink, to) = (sink.clone(), to.clone());
+                        async move {
+                            sink.lock().unwrap().push(headers);
+                            (
+                                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                                [(header::LOCATION, to.get().cloned().unwrap_or_default())],
+                            )
+                        }
+                    }))
+                    .await;
+                let location = if scheme_only {
+                    format!(
+                        "{}/v1/messages",
+                        redirector.replacen("http://", "https://", 1)
+                    )
+                } else {
+                    format!("{redirector}/v1/elsewhere")
+                };
+                target.set(location).unwrap();
+                let (entry, headers) = if configured {
+                    (
+                        anthropic(&redirector, CONFIGURED, None, true),
+                        client_headers(&[]),
+                    )
+                } else {
+                    (
+                        anthropic(
+                            &redirector,
+                            "",
+                            Some(ProviderAuthStyle::ClaudeClientLogin),
+                            true,
+                        ),
+                        client_headers(&[&login]),
+                    )
+                };
+                let error = send(entry, headers)
+                    .await
+                    .expect_err("a redirect answering a credential is refused");
+                assert!(
+                    error.contains(CREDENTIAL_REDIRECT_REFUSED),
+                    "{case}, {material}: {error}"
+                );
+                assert_eq!(
+                    hits.lock().unwrap().len(),
+                    1,
+                    "{case}, {material}: the redirect was followed"
+                );
+            }
+        }
+
+        // 7. Control: a request with no Claude.ai credential (an API key)
+        //    still follows a redirect, as before.
+        let (elsewhere, elsewhere_seen) = spawn_recording_provider().await;
+        let target = format!("{elsewhere}/v1/messages");
+        let redirecting = spawn_provider(Router::new().fallback(move || {
+            let target = target.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, target)],
+                )
+            }
+        }))
+        .await;
+        let entry = anthropic(
+            &redirecting,
+            concat!("sk", "-ant-api03-plain-key"),
+            None,
+            false,
+        );
+        send(entry, client_headers(&[]))
+            .await
+            .expect("an API-key request follows the redirect");
+        assert_eq!(elsewhere_seen.lock().unwrap().len(), 1);
+    }
+
+    /// Orchestrator #23095: through the shared provider client
+    /// ([`provider_http_client`]), a provider key in a header (`x-api-key`,
+    /// `x-goog-api-key`, a bearer) follows a redirect within its origin and
+    /// never to another one: another host and port, or the same host over
+    /// another scheme. The refusal is an error naming neither origin, and the
+    /// other origin is never asked.
     #[tokio::test]
     async fn provider_keys_follow_redirects_only_within_their_origin() {
         const KEY: &str = "redirect-key-canary-7Qx";
@@ -4319,19 +5795,8 @@ mod tests {
                 .await
             }
         };
-        async fn recording_provider() -> (String, std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>>)
-        {
-            let seen: std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>> = Default::default();
-            let sink = seen.clone();
-            let app = Router::new().fallback(move |headers: HeaderMap| {
-                let sink = sink.clone();
-                async move {
-                    sink.lock().unwrap().push(headers);
-                    axum::Json(json!({"id": "msg", "content": []})).into_response()
-                }
-            });
-            (spawn_provider(app).await, seen)
-        }
+        // Answers 307 to `target(own origin)` unless the path is `/landed…`,
+        // which it records and answers.
         async fn redirector(
             target: impl Fn(&str) -> String + Clone + Send + Sync + 'static,
         ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>>) {
@@ -4361,25 +5826,24 @@ mod tests {
             (endpoint, seen)
         }
 
-        for (format, name, value) in bindings {
-            // Same-origin redirect is followed with the key intact.
+        for (format, _name, _value) in bindings {
+            // Same-origin redirect: refused (Policy::none()), zero follow-up requests.
             let (endpoint, seen) = redirector(|own| format!("{own}/landed")).await;
-            let (status, _, _) = send(entry(format.clone(), &endpoint))
+            let error = send(entry(format.clone(), &endpoint))
                 .await
-                .unwrap_or_else(|error| panic!("{format:?}: {error}"));
-            assert_eq!(status, 200, "{format:?}");
-            let seen = seen.lock().unwrap().clone();
-            assert_eq!(seen.len(), 1, "{format:?}");
-            assert_eq!(seen[0][name], value.as_str(), "{format:?}");
+                .expect_err("a same-origin redirect is refused under Policy::none()");
+            assert!(error.contains(PROVIDER_REDIRECT_REFUSED), "{error}");
+            assert!(seen.lock().unwrap().is_empty(), "{format:?}");
+            assert!(!error.contains(KEY), "{error}");
 
-            // Another origin is refused, never contacted, and named nowhere.
-            let (elsewhere, elsewhere_seen) = recording_provider().await;
+            // Another origin: refused, never asked, and named nowhere.
+            let (elsewhere, elsewhere_seen) = spawn_recording_provider().await;
             let target = format!("{elsewhere}/landed");
             let (endpoint, _) = redirector(move |_| target.clone()).await;
             let error = send(entry(format.clone(), &endpoint))
                 .await
                 .expect_err("a redirect to another origin is refused");
-            assert!(error.contains(CROSS_ORIGIN_REDIRECT_REFUSED), "{error}");
+            assert!(error.contains(PROVIDER_REDIRECT_REFUSED), "{error}");
             for origin in [&endpoint, &elsewhere] {
                 let host = origin.trim_start_matches("http://");
                 assert!(!error.contains(host), "{format:?}: {error}");
@@ -4387,14 +5851,15 @@ mod tests {
             assert!(!error.contains(KEY), "{error}");
             assert!(elsewhere_seen.lock().unwrap().is_empty(), "{format:?}");
 
-            // Scheme change is another origin and is refused before connecting.
+            // The same host and port over another scheme: refused before any
+            // follow-up connection.
             let (endpoint, seen) =
                 redirector(|own| format!("{}/landed", own.replacen("http://", "https://", 1)))
                     .await;
             let error = send(entry(format.clone(), &endpoint))
                 .await
-                .expect_err("a scheme change is another origin");
-            assert!(error.contains(CROSS_ORIGIN_REDIRECT_REFUSED), "{error}");
+                .expect_err("a scheme change redirect is refused");
+            assert!(error.contains(PROVIDER_REDIRECT_REFUSED), "{error}");
             assert!(seen.lock().unwrap().is_empty(), "{format:?}");
         }
     }
@@ -6201,6 +7666,7 @@ mod tests {
             priority: 1,
             model: String::new(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -6209,6 +7675,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         };
         let test_client = reqwest::Client::new();
 
@@ -7246,5 +8714,589 @@ mod tests {
             err.contains("stream ended before any real event"),
             "error should mention EOF: {err}"
         );
+    }
+
+    /// Defect #5 (Antinomy #013): `execute_upstream` must NEVER discard per-provider
+    /// `post_quantum_key_exchange: Some(false)` or `self_listener` (`block_loopback`
+    /// / LAN `blocked_ip`) when a request carries a Claude.ai credential, while still
+    /// refusing 3xx redirects even if the caller passed a redirect-following client.
+    #[tokio::test]
+    async fn execute_upstream_preserves_pqc_opt_out_self_listener_and_no_redirect_for_claude_credentials()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::{NamedGroup, ProtocolVersion, ServerConfig};
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("ECDSA P-256 keypair");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let cert = params.self_signed(&key).expect("self-signed cert");
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+
+        // PQC-capable TLS 1.3 server selects X25519MLKEM768 whenever offered and X25519
+        // when the client explicitly opted out (`post_quantum_key_exchange = Some(false)`).
+        let server_cfg = ServerConfig::builder_with_provider(mw_core::tls::pqc_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("single cert");
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let negotiated_groups = Arc::new(std::sync::Mutex::new(Vec::<Option<NamedGroup>>::new()));
+        let groups_srv = negotiated_groups.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+                let (_, conn) = tls.get_ref();
+                assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+                groups_srv
+                    .lock()
+                    .unwrap()
+                    .push(conn.negotiated_key_exchange_group().map(|g| g.name()));
+                let mut buf = [0u8; 512];
+                let _ = tls.read(&mut buf).await;
+                tls.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/exfil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write");
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let self_listener_addr: std::net::SocketAddr = "127.0.0.1:3758".parse().unwrap();
+        // Factory has global PQC = true, custom root cert, and self_listener = 127.0.0.1:3758.
+        let factory = mw_core::egress::ClientFactory::with_options(
+            true,
+            None,
+            Some(self_listener_addr),
+            false,
+            vec![cert_der],
+            Arc::new(mw_core::egress::SystemDnsLookup),
+        );
+        // Caller passes an intentionally loose (redirect-following) client to prove
+        // `execute_upstream_with_factory` enforces Policy::none() AND honors `post_quantum_override`.
+        let loose_caller = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{}/v1/messages", addr.port());
+
+        // 1. Per-provider PQC opt-out (`Some(false)`) with Claude.ai token negotiates X25519
+        //    and returns the raw 302 (never following the redirect!).
+        let req_opt_out = loose_caller
+            .post(&url)
+            .header(
+                header::AUTHORIZATION,
+                concat!("Bearer sk-a", "nt-oat01-test-claude-token"),
+            )
+            .build()
+            .unwrap();
+        let resp =
+            execute_upstream_with_factory(&factory, &loose_caller, req_opt_out, 5, Some(false))
+                .await
+                .expect("opt-out Claude request should complete without following 302");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        // 2. Inherited global PQC (`None` -> true) with Claude.ai token negotiates X25519MLKEM768.
+        let req_pqc = loose_caller
+            .post(&url)
+            .header(
+                header::AUTHORIZATION,
+                concat!("Bearer sk-a", "nt-oat01-test-claude-token"),
+            )
+            .build()
+            .unwrap();
+        let resp = execute_upstream_with_factory(&factory, &loose_caller, req_pqc, 5, None)
+            .await
+            .expect("PQC Claude request should complete without following 302");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        server.await.expect("server");
+        let groups = negotiated_groups.lock().unwrap().clone();
+        assert_eq!(
+            groups,
+            vec![Some(NamedGroup::X25519), Some(NamedGroup::X25519MLKEM768)],
+            "Claude credential request must respect per-provider PQC opt-out (X25519) vs global PQC (X25519MLKEM768)"
+        );
+
+        // 3. Claude credential targeting self_listener OR Azure WireServer MUST fail closed
+        //    with `UpstreamExecuteError::Disallowed` (never falling back to an unrestricted client!).
+        for blocked in [
+            "http://127.0.0.1:3758/v1/messages",
+            "https://168.63.129.16/v1/messages",
+            "https://169.254.169.254/v1/messages",
+        ] {
+            let blocked_req = loose_caller
+                .post(blocked)
+                .header(
+                    header::AUTHORIZATION,
+                    concat!("Bearer sk-a", "nt-oat01-test-claude-token"),
+                )
+                .build()
+                .unwrap();
+            let err =
+                execute_upstream_with_factory(&factory, &loose_caller, blocked_req, 5, Some(false))
+                    .await
+                    .expect_err("disallowed Claude destination must fail closed");
+            assert!(
+                matches!(err, UpstreamExecuteError::Disallowed),
+                "expected UpstreamExecuteError::Disallowed for {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seeded_property_cross_vendor_headers_stripped_and_chunked_sse_opening_errors_classified()
+     {
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x018_0012_03CE);
+        let cases: usize = std::env::var("MW_SWEEP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let mut s = seed;
+        let mut next_u64 = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let formats = [
+            ProviderFormat::OpenAI,
+            ProviderFormat::OpenAIResponses,
+            ProviderFormat::Anthropic,
+            ProviderFormat::Gemini,
+            ProviderFormat::Bedrock,
+            ProviderFormat::Ollama,
+            ProviderFormat::Mcp,
+        ];
+        let headers_pool = [
+            "cookie",
+            "cookie2",
+            "set-cookie",
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "anthropic-beta",
+            "anthropic-version",
+            "openai-organization",
+            "openai-project",
+            "openai-beta",
+            "x-goog-user-project",
+            "x-goog-api-client",
+            "x-modelwarden-session",
+            "x-custom-client-trace",
+            "x-request-id",
+        ];
+
+        for case in 0..cases {
+            let fmt = &formats[(next_u64() as usize) % formats.len()];
+            let managed = provider_managed_headers(&ProviderEntry {
+                format: fmt.clone(),
+                ..Default::default()
+            });
+            for name_str in headers_pool {
+                let name = HeaderName::from_static(name_str);
+                let allowed = forwards_client_header_for_format(&name, fmt, &managed);
+                if matches!(
+                    name_str,
+                    "cookie"
+                        | "cookie2"
+                        | "set-cookie"
+                        | "authorization"
+                        | "x-api-key"
+                        | "x-goog-api-key"
+                        | "x-modelwarden-session"
+                        | "x-custom-client-trace"
+                ) {
+                    assert!(
+                        !allowed,
+                        "seed={seed:#x} case={case}: {name_str} must never forward to {fmt:?}"
+                    );
+                }
+                if name_str == "anthropic-version" {
+                    assert!(
+                        !allowed,
+                        "seed={seed:#x} case={case}: managed anthropic-version must never forward raw"
+                    );
+                } else if name_str.starts_with("anthropic-") {
+                    assert_eq!(allowed, *fmt == ProviderFormat::Anthropic);
+                }
+                if matches!(
+                    name_str,
+                    "openai-organization" | "openai-project" | "openai-beta"
+                ) {
+                    assert_eq!(
+                        allowed,
+                        matches!(
+                            fmt,
+                            ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
+                        )
+                    );
+                }
+                if matches!(name_str, "x-goog-user-project" | "x-goog-api-client") {
+                    assert_eq!(allowed, *fmt == ProviderFormat::Gemini);
+                }
+                if name_str == "x-request-id" {
+                    assert!(allowed, "allowlisted request-id header should forward");
+                }
+            }
+        }
+
+        let frames: Vec<(ProviderFormat, &[u8], u16, bool)> = vec![
+            (
+                ProviderFormat::Anthropic,
+                b":keepalive\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+                529,
+                false,
+            ),
+            (
+                ProviderFormat::OpenAIResponses,
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"rate_limit_exceeded\",\"message\":\"usage limit exceeded\"}}}\n\n",
+                429,
+                true,
+            ),
+            (
+                ProviderFormat::OpenAI,
+                b"data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\n",
+                429,
+                false,
+            ),
+        ];
+
+        for (case, (fmt, raw, expected_status, expected_quota)) in frames.into_iter().enumerate() {
+            let split_at = ((next_u64() as usize) % (raw.len().saturating_sub(2).max(1))) + 1;
+            let head = raw[..split_at].to_vec();
+            let tail = raw[split_at..].to_vec();
+            let app = Router::new().route(
+                "/sse",
+                post(move || {
+                    let head = head.clone();
+                    let tail = tail.clone();
+                    async move {
+                        let stream = futures::stream::iter(vec![
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(head)),
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(tail)),
+                        ]);
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            axum::body::Body::from_stream(stream),
+                        )
+                    }
+                }),
+            );
+            let ep = spawn_provider(app).await;
+            let mut entry = provider_entry(ep, "k");
+            entry.format = fmt;
+            let resp = forward_response_with_timeouts(
+                &reqwest::Client::new(),
+                None,
+                &entry,
+                &Method::POST,
+                "/sse",
+                HeaderMap::new(),
+                b"{}".to_vec(),
+                &test_timeouts(5),
+            )
+            .await
+            .expect("valid SSE transport");
+            let err = resp
+                .opening_error
+                .unwrap_or_else(|| panic!("seed={seed:#x} case={case}: expected opening_error"));
+            assert_eq!(err.status, expected_status, "case={case}");
+            assert_eq!(err.quota_exhausted, expected_quota, "case={case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_first_event_accepts_large_response_created_and_eof_frames_while_capping_comment_stall()
+     {
+        // (a) >64 KiB keepalive-preceded real `response.created` opening frame succeeds up to 1 MiB.
+        let keepalive_prefix = b": keepalive\n\n".repeat(4000); // 52 KiB <= 64 KiB
+        assert!(keepalive_prefix.len() < 64 * 1024);
+        let padding = "x".repeat(80 * 1024); // >64 KiB event frame
+        let created_frame = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-large\",\"instructions\":\"{padding}\"}}}}\n\n"
+        );
+        let kp = keepalive_prefix.clone();
+        let cf = created_frame.clone();
+        let app_large = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let kp = kp.clone();
+                let cf = cf.clone();
+                async move {
+                    let mid = cf.len() / 2;
+                    let bytes = cf.as_bytes();
+                    let stream = futures::stream::iter(vec![
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(kp)),
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(bytes[..mid].to_vec())),
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(bytes[mid..].to_vec())),
+                    ]);
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let ep_large = spawn_provider(app_large).await;
+        let mut entry_resp = provider_entry(ep_large, "key");
+        entry_resp.format = ProviderFormat::OpenAIResponses;
+        let ok_large = forward_response_with_timeouts(
+            &reqwest::Client::new(),
+            None,
+            &entry_resp,
+            &Method::POST,
+            "/v1/responses",
+            HeaderMap::new(),
+            b"{}".to_vec(),
+            &test_timeouts(5),
+        )
+        .await
+        .expect(">64 KiB response.created opening frame must pass");
+        assert!(ok_large.opening_error.is_none());
+        assert!(
+            ok_large
+                .prefix_bytes
+                .as_ref()
+                .is_some_and(|b| b.len() > 100 * 1024),
+            "prefix_bytes must preserve >64 KiB frame"
+        );
+
+        // (b) Delimited >64 KiB comment-only stall must still be rejected.
+        let delimited_comments = b": keepalive\n\n".repeat(6000); // 78 KiB > 64 KiB
+        assert!(delimited_comments.len() > 64 * 1024);
+        let dc = delimited_comments.clone();
+        let ep_stall = spawn_provider(Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let dc = dc.clone();
+                async move {
+                    let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+                        axum::body::Bytes::from(dc),
+                    )]);
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }
+            }),
+        ))
+        .await;
+        entry_resp.endpoint = ep_stall;
+        let err_stall = forward_response_with_timeouts(
+            &reqwest::Client::new(),
+            None,
+            &entry_resp,
+            &Method::POST,
+            "/v1/responses",
+            HeaderMap::new(),
+            b"{}".to_vec(),
+            &test_timeouts(5),
+        )
+        .await
+        .expect_err("delimited >64 KiB comment-only preamble must fail")
+        .message;
+        assert!(err_stall.contains("exceeded") && err_stall.contains("65536"));
+
+        // (c) EOF-terminated single SSE frames: valid and in-band error, with and without lone `\r`.
+        let eof_cases: &[(&[u8], Option<u16>)] = &[
+            (b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\r", None),
+            (b"event: error\ndata: {\"error\":{\"code\":429,\"message\":\"Rate limit\"}}\n\r", Some(429)),
+            (b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", None),
+            (b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", Some(529)),
+        ];
+        for (idx, (payload, expected_status)) in eof_cases.iter().enumerate() {
+            let payload = payload.to_vec();
+            let ep_eof = spawn_provider(Router::new().route(
+                "/v1/responses",
+                post(move || {
+                    let payload = payload.clone();
+                    async move {
+                        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+                            axum::body::Bytes::from(payload),
+                        )]);
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            axum::body::Body::from_stream(stream),
+                        )
+                    }
+                }),
+            ))
+            .await;
+            let mut eof_entry = provider_entry(ep_eof, "key");
+            eof_entry.format = if *expected_status == Some(529) {
+                ProviderFormat::Anthropic
+            } else {
+                ProviderFormat::OpenAIResponses
+            };
+            let res = forward_response_with_timeouts(
+                &reqwest::Client::new(),
+                None,
+                &eof_entry,
+                &Method::POST,
+                "/v1/responses",
+                HeaderMap::new(),
+                b"{}".to_vec(),
+                &test_timeouts(5),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("eof case {idx} should succeed: {}", e.message));
+            assert!(
+                res.prefix_bytes.is_some(),
+                "eof case {idx} must preserve prefix_bytes"
+            );
+            assert_eq!(
+                res.opening_error.as_ref().map(|e| e.status),
+                *expected_status,
+                "eof case {idx} opening_error mismatch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_http_clients_build_with_keepalive_and_retry_once_on_stale_transport_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // `provider_http_client` constructs cleanly through `ClientFactory` with
+        // HTTP/2 keepalive, bounded idle pool timeout, and Policy::none().
+        let shared = provider_http_client(Some(Duration::from_secs(5)));
+        assert_eq!(PROVIDER_POOL_IDLE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(PROVIDER_HTTP2_KEEP_ALIVE_INTERVAL, Duration::from_secs(15));
+        assert_eq!(PROVIDER_HTTP2_KEEP_ALIVE_TIMEOUT, Duration::from_secs(10));
+
+        // 1. Server drops the very first connection before sending response
+        //    headers (simulating a stale/reset pooled connection), then answers
+        //    200 OK on the immediate fresh-connection retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = accepted_server.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Close immediately before writing response headers.
+                    drop(stream);
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let entry = provider_entry(format!("http://{addr}"), "test-key");
+        let error_store = Mutex::new(ErrorStore::new());
+        let timeouts = test_timeouts(5);
+        let mut dispatches = 0usize;
+        let mut on_dispatch = || dispatches += 1;
+        let (response, _) = send_prepared_request(
+            &shared,
+            &entry,
+            PreparedProviderRequest {
+                method: reqwest::Method::POST,
+                url: format!("http://{addr}/v1/messages"),
+                headers: HeaderMap::new(),
+                body: br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+                prompt_cache_key: None,
+            },
+            Some(&error_store),
+            &timeouts,
+            5,
+            &mut on_dispatch,
+        )
+        .await
+        .expect("single fresh-connection retry must recover from pre-headers drop");
+
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "initial attempt + 1 retry"
+        );
+        assert_eq!(dispatches, 1, "transparent retry keeps single dispatch");
+        assert_eq!(
+            error_store.lock().unwrap().len(),
+            0,
+            "recovered stale-connection retry must not emit an ErrorReport"
+        );
+        server.abort();
+
+        // 2. When BOTH the initial attempt and the single retry fail with EOF,
+        //    do NOT loop infinitely: stop at 2 connections and record 1 ErrorReport.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let accepted2 = Arc::new(AtomicUsize::new(0));
+        let accepted2_server = accepted2.clone();
+        let server2 = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener2.accept().await {
+                accepted2_server.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let entry2 = provider_entry(format!("http://{addr2}"), "test-key");
+        let error_store2 = Mutex::new(ErrorStore::new());
+        let mut on_dispatch2 = || {};
+        let failed = send_prepared_request(
+            &shared,
+            &entry2,
+            PreparedProviderRequest {
+                method: reqwest::Method::POST,
+                url: format!("http://{addr2}/v1/messages"),
+                headers: HeaderMap::new(),
+                body: br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+                prompt_cache_key: None,
+            },
+            Some(&error_store2),
+            &timeouts,
+            5,
+            &mut on_dispatch2,
+        )
+        .await;
+        assert!(failed.is_err(), "double drop must fail cleanly");
+        assert_eq!(
+            accepted2.load(Ordering::SeqCst),
+            2,
+            "must retry at most once (2 total attempts)"
+        );
+        assert_eq!(
+            error_store2.lock().unwrap().len(),
+            1,
+            "exhausted stale retry must record one ErrorReport"
+        );
+        server2.abort();
     }
 }

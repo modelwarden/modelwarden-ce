@@ -70,7 +70,7 @@ pub enum Payload {
         joined: bool,
         context: ExecContext,
     },
-    /// argv from `start` up to the terminator word (`find -exec …;`).
+    /// argv from `start` up to the terminator word (`find -exec … ;`).
     ExecUntil { start: usize, terminator: usize },
     /// An `env -S` payload: the literal word at `index`, from byte `offset`
     /// (non-zero for the attached forms). `env` splits it into words by its
@@ -123,7 +123,7 @@ pub enum Rule {
     Xargs,
     /// `watch`: a joined shell string, or argv with `-x`.
     Watch,
-    /// `find`: `-exec`/`-execdir`/`-ok`/`-okdir …;|+`.
+    /// `find`: `-exec`/`-execdir`/`-ok`/`-okdir … ;|+`.
     Find,
     /// `trap HANDLER SIGNAL…`.
     Trap,
@@ -1054,7 +1054,7 @@ pub const REGISTRY: &[WrapperSpec] = &[
         &[],
         "",
     ),
-    // zsh's precommand modifiers: each
+    // zsh's precommand modifiers (reviewer's hop probes, review #17520): each
     // runs the next word, with no options of its own.
     row(
         "noglob",
@@ -1611,6 +1611,26 @@ pub const REGISTRY: &[WrapperSpec] = &[
         "",
     ),
     row(
+        "tsx",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
+        "ts-node",
+        "D4 (InterpreterSource)",
+        Interpreter,
+        Rule::Interpreter,
+        &[],
+        &[],
+        &[],
+        "",
+    ),
+    row(
         "perl",
         "D4 (InterpreterSource)",
         Interpreter,
@@ -1899,9 +1919,32 @@ pub(crate) fn rtk_action(words: &[WordView], at: usize) -> RtkAction {
     RtkAction::Program { program: index }
 }
 
-/// The registry row for a program name (basename, case-insensitive).
+/// A program word without zsh's `=`: zsh runs `=name` as the program `name`
+/// resolves to (option EQUALS, on by default); in bash it is a command not
+/// found. Reading it as `name` either way keeps every name rule on it (Reviewer,
+/// review #28325: `=sudo id`, `=bash -c "$X"`). `=` alone and `==…` stay.
+/// Public so the proxy's configured-run proof reads an argument word by the
+/// same rule (`npm run =node`; Reviewer F4 3c, review #28341).
+pub fn without_zsh_equals(name: &str) -> &str {
+    match name.strip_prefix('=') {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('=') => rest,
+        _ => name,
+    }
+}
+
+/// The registry row for a program name (zsh `=name` normalized, basename across
+/// `/` and `\`, optional ASCII `.exe` suffix stripped, case-insensitive; Bug 10).
 pub fn lookup(name: &str) -> Option<&'static WrapperSpec> {
-    let base = name.rsplit('/').next().unwrap_or(name);
+    let name = without_zsh_equals(name);
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base = if base.len() >= 4
+        && base.is_char_boundary(base.len() - 4)
+        && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
     REGISTRY
         .iter()
         .find(|spec| spec.name.eq_ignore_ascii_case(base))
@@ -2198,33 +2241,107 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
             Err(step) => step,
         },
         Rule::Env => {
-            for (index, word) in words.iter().enumerate().skip(start) {
+            // Advance properly across `ENV_VALUES` operands (`-u FOO`, `-C dir`,
+            // `--unset FOO`, etc.) and short option clusters (`-iS`, `-0S`,
+            // `-iu FOO -S`) so `-S`/`--split-string` is never bypassed (Bug 10).
+            let mut index = start;
+            while let Some(word) = words.get(index) {
                 let value = word.value;
-                let attached = if value.starts_with("--split-string=") {
-                    Some("--split-string=".len())
-                } else if value.starts_with("-S") && value.len() > 2 {
-                    Some(2)
-                } else {
-                    None
-                };
-                if attached.is_some() || matches!(value, "-S" | "--split-string") {
-                    if !word.literal {
-                        return incomplete(index);
-                    }
-                    return match attached {
-                        Some(offset) => done(Payload::SplitArgv { index, offset }),
-                        None => match words.get(index + 1) {
-                            Some(payload) if payload.literal => done(Payload::SplitArgv {
-                                index: index + 1,
-                                offset: 0,
-                            }),
-                            _ => incomplete(index),
-                        },
-                    };
-                }
-                if !word.literal || value == "--" || !value.starts_with('-') {
+                if value == "--" {
                     break;
                 }
+                if !word.literal {
+                    if value.starts_with("-S") || value.starts_with("--split-string") {
+                        return incomplete(index);
+                    }
+                    break;
+                }
+                if value == "-" {
+                    // GNU `env -` is shorthand for `-i` and options may follow.
+                    index += 1;
+                    continue;
+                }
+                if let Some(rest) = value.strip_prefix("--split-string=") {
+                    let _ = rest;
+                    return done(Payload::SplitArgv {
+                        index,
+                        offset: "--split-string=".len(),
+                    });
+                }
+                if value == "--split-string" {
+                    return match words.get(index + 1) {
+                        Some(payload) if payload.literal => done(Payload::SplitArgv {
+                            index: index + 1,
+                            offset: 0,
+                        }),
+                        _ => incomplete(index),
+                    };
+                }
+                if !value.starts_with('-') {
+                    break;
+                }
+                if spec.value_options.contains(&value) {
+                    if index + 1 >= words.len() {
+                        return incomplete(index + 1);
+                    }
+                    index += 2;
+                    continue;
+                }
+                if spec.flag_options.contains(&value) {
+                    index += 1;
+                    continue;
+                }
+                if let Some((name, _)) = value.split_once('=')
+                    && name.starts_with("--")
+                {
+                    if spec.value_options.contains(&name) || spec.flag_options.contains(&name) {
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if !value.starts_with("--") && value.len() > 1 {
+                    let mut advance = 1usize;
+                    let mut recognized = true;
+                    for (offset, flag) in value[1..].char_indices() {
+                        let after = 1 + offset + flag.len_utf8();
+                        if flag == 'S' {
+                            if after < value.len() {
+                                return done(Payload::SplitArgv {
+                                    index,
+                                    offset: after,
+                                });
+                            }
+                            return match words.get(index + 1) {
+                                Some(payload) if payload.literal => done(Payload::SplitArgv {
+                                    index: index + 1,
+                                    offset: 0,
+                                }),
+                                _ => incomplete(index),
+                            };
+                        }
+                        let short = format!("-{flag}");
+                        if spec.value_options.contains(&short.as_str()) {
+                            if after == value.len() {
+                                if index + 1 >= words.len() {
+                                    return incomplete(index + 1);
+                                }
+                                advance = 2;
+                            }
+                            break;
+                        }
+                        if spec.flag_options.contains(&short.as_str()) {
+                            continue;
+                        }
+                        recognized = false;
+                        break;
+                    }
+                    if recognized {
+                        index += advance;
+                        continue;
+                    }
+                }
+                break;
             }
             match scan(spec, words, start, 0, true, false) {
                 Ok(scan) => argv(&scan, words),
@@ -2617,7 +2734,7 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
         Rule::Interpreter => done(Payload::InterpreterSource),
         Rule::Informational | Rule::NoExecution => done(Payload::NoExecution),
         Rule::Repeat => {
-            // exactly one count word, whatever
+            // review #17520, review #17522: exactly one count word, whatever
             // it is (`repeat $n`), then an optional `do` or `{`.
             let mut next = start + 1;
             if words
@@ -2627,7 +2744,7 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
                 next += 1;
             }
             // No program after the count (`repeat 1 do` before a newline
-            // body, a bare `repeat 3`): not modelled.
+            // body, a bare `repeat 3`): not modelled (review #17610).
             if next < words.len() {
                 Step::Next(next)
             } else {

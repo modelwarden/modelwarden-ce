@@ -108,6 +108,8 @@ fn over_cap(dialect: Dialect, text: &str) -> CommandFacts {
         completeness,
         only_cd_targets: None,
         dynamic_program_bases: Vec::new(),
+        stdin_scripts: Vec::new(),
+        interpreter_sources: Vec::new(),
         work_units: 0,
     }
 }

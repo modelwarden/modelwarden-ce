@@ -14,9 +14,7 @@ use mw_core::config::{
 use mw_core::observability::error_monitoring::{ErrorCategory, ErrorReport, ErrorSeverity};
 use serde_json::json;
 
-use crate::auth::{sha256_hex, validate_anthropic_api_key, validate_api_key};
-use crate::dashboard_catalog::BindingCatalogMetadata;
-use crate::model_discovery::{RouteDiscoveryLimit, first_generation_metadata};
+use crate::auth::sha256_hex;
 use crate::operator_api::auth::{
     AuthenticationRequired, require_retained_bearer, require_retained_bearer_mutation,
 };
@@ -36,13 +34,11 @@ pub async fn handle_list_models(State(state): State<AppState>, headers: HeaderMa
         let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        let presented =
-            headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key");
+        let presented = headers.contains_key(header::AUTHORIZATION)
+            || headers.contains_key("x-api-key")
+            || headers.contains_key(crate::auth::CLIENT_KEY_HEADER);
         let key_required = !matches!(client_key.key_for_config(&config), Ok(None));
-        if presented
-            && !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if presented && !crate::auth::validate_catalog_client_key(&headers, &config, &client_key) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(CLIENT_AUTH_HEADER, "required")],
@@ -59,18 +55,30 @@ pub async fn handle_list_models(State(state): State<AppState>, headers: HeaderMa
 
 pub(crate) async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.config.read().await;
-    // Select the raw first entry before resolving any metadata. An invalid or
+    // Community Edition only uses each route's raw first binding. An invalid or
     // unavailable first entry cannot borrow a successor's catalog identity.
     let resolved_route = config
         .route
-        .keys()
-        .filter_map(|route_name| {
-            first_generation_metadata(&config, route_name)
-                .map(|provider| (route_name.clone(), provider))
+        .iter()
+        .map(|(route_name, providers)| {
+            (
+                route_name.clone(),
+                providers
+                    .first()
+                    .and_then(|provider| config.resolve_provider_metadata(provider).ok())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
         })
         .collect::<HashMap<_, _>>();
-    // Exact route keys shadow globs even when their selected metadata is invalid.
-    let routable = |route: &str| resolved_route.contains_key(route);
+    // A route with no usable binding cannot serve a request (the route key
+    // matches exactly, so no glob takes over): a client that picked it from
+    // this list only got a routing failure.
+    let routable = |route: &str| {
+        resolved_route
+            .get(route)
+            .is_some_and(|providers| !providers.is_empty())
+    };
     let mut models: Vec<String> = config
         .route
         .keys()
@@ -123,21 +131,31 @@ pub(crate) async fn list_models(State(state): State<AppState>) -> Json<serde_jso
                 .get(model)
                 .map(String::as_str)
                 .unwrap_or(model.as_str());
-            let provider = resolved_route
-                .get(lookup_key)
-                .expect("listed route has selected metadata");
-            let metadata = state.dashboard_catalogs.binding_metadata(
+            let scoped_metadata = state.dashboard_catalogs.route_metadata(
                 &config.provider_security,
-                provider,
+                resolved_route
+                    .get(lookup_key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
                 &model_discovered,
             );
-            let mut entry = model_metadata_with_vocabulary(
+            let allow_subscription_fallback = resolved_route
+                .get(lookup_key)
+                .and_then(|providers| providers.first())
+                .is_some_and(|provider| {
+                    state
+                        .dashboard_catalogs
+                        .allows_subscription_fallback(&config.provider_security, provider)
+                });
+            let mut entry = model_metadata_with_vocabulary_and_fallback(
                 lookup_key,
                 &configured,
                 &route_discovered,
-                &metadata,
+                &scoped_metadata,
                 &resolved_route,
+                &config.provider_security,
                 config.proxy.thinking_vocabulary,
+                allow_subscription_fallback,
             );
             if lookup_key != model.as_str() {
                 entry["id"] = serde_json::json!(model);
@@ -410,7 +428,7 @@ fn reasoning_effort_description(effort: &str) -> &'static str {
     }
 }
 
-/// Test-facing convenience wrapper around real selected discovery fixtures.
+/// Test-facing convenience wrapper: the shipped default vocabulary.
 #[cfg(test)]
 fn model_metadata(
     model: &str,
@@ -420,65 +438,7 @@ fn model_metadata(
     route: &HashMap<String, Vec<ProviderConfig>>,
     provider_security: &mw_core::config::ProviderSecurityConfig,
 ) -> serde_json::Value {
-    let vocabulary = mw_core::thinking::ThinkingVocabulary::default();
-    let (selected, discovered) =
-        selected_metadata_fixture(route, route_discovered, provider_security, vocabulary);
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let metadata = selected
-        .get(model)
-        .map(|provider| catalogs.binding_metadata(provider_security, provider, model_discovered))
-        .unwrap_or_else(|| BindingCatalogMetadata::public_only(model_discovered));
     model_metadata_with_vocabulary(
-        model,
-        configured,
-        &discovered,
-        &metadata,
-        &selected,
-        vocabulary,
-    )
-}
-
-fn model_metadata_with_vocabulary(
-    model: &str,
-    configured: &HashMap<String, ModelLimitConfig>,
-    route_discovered: &HashMap<String, RouteDiscoveryLimit>,
-    metadata: &BindingCatalogMetadata<'_>,
-    route: &HashMap<String, ProviderConfig>,
-    vocabulary: mw_core::thinking::ThinkingVocabulary,
-) -> serde_json::Value {
-    let mut entry = serde_json::json!({
-        "id": model,
-        "object": "model",
-        "created": 0,
-        "owned_by": "modelwarden",
-        // Route labels stay unique even when multiple routes share a model.
-        "name": model
-    });
-    if let Some(limit) = resolve_model_limit_with_vocabulary(
-        model,
-        configured,
-        route_discovered,
-        metadata,
-        route,
-        vocabulary,
-    ) {
-        apply_limit(&mut entry, &limit);
-    }
-    entry
-}
-
-/// Preserve the old fixture-facing call shape for model-discovery unit tests.
-/// Production accepts only a scalar route and owner-paired metadata view.
-#[cfg(test)]
-pub(crate) fn resolve_model_limit(
-    model: &str,
-    configured: &HashMap<String, ModelLimitConfig>,
-    route_discovered: &HashMap<String, ModelLimitConfig>,
-    model_discovered: &HashMap<String, ModelLimitConfig>,
-    route: &HashMap<String, Vec<ProviderConfig>>,
-    provider_security: &mw_core::config::ProviderSecurityConfig,
-) -> Option<ModelLimitConfig> {
-    resolve_test_model_limit_with_vocabulary(
         model,
         configured,
         route_discovered,
@@ -489,62 +449,89 @@ pub(crate) fn resolve_model_limit(
     )
 }
 
-/// Fixtures enter through the real keyed production factory. No test can
-/// construct an opaque route record or a signed owner-admission stamp here.
 #[cfg(test)]
-fn selected_metadata_fixture(
+fn model_metadata_with_vocabulary(
+    model: &str,
+    configured: &HashMap<String, ModelLimitConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
     route: &HashMap<String, Vec<ProviderConfig>>,
-    observations: &HashMap<String, ModelLimitConfig>,
     provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
-) -> (
-    HashMap<String, ProviderConfig>,
-    HashMap<String, RouteDiscoveryLimit>,
-) {
-    let mut config: ModelWardenConfig = serde_json::from_value(json!({
-        "version": "admin-selected-metadata-fixture",
-        "route": route,
-        "provider_security": provider_security,
-        "judge": mw_core::config::JudgeConfig::default(),
-        "audit": { "enabled": false }
-    }))
-    .expect("selected fixture config");
-    config.proxy.thinking_vocabulary = vocabulary;
-    let selected = config
-        .route
-        .keys()
-        .filter_map(|name| {
-            first_generation_metadata(&config, name).map(|provider| (name.clone(), provider))
-        })
-        .collect();
-    // An empty discovery tier is a deliberate lower-tier fixture, not proof
-    // of a probe or synthetic owner authority. Nonempty observations must
-    // pass through the real keyed selected-source computation.
-    let discovered = if observations.is_empty() {
-        HashMap::new()
-    } else {
-        let credentials = std::sync::Arc::new(
-            mw_core::provider_credentials::PreparedProviderCredentials::prepare_sync(&config)
-                .expect("inline fixture credentials"),
-        );
-        let observations = observations
-            .iter()
-            .map(|(name, limit)| {
-                (
-                    name.clone(),
-                    crate::model_discovery::ProviderObservation::Known(Box::new(limit.clone())),
-                )
-            })
-            .collect();
-        crate::model_discovery::selected_fixture_run(&config, credentials, observations)
-            .expect("own selected source fixture")
-            .limits
-    };
-    (selected, discovered)
+) -> serde_json::Value {
+    model_metadata_with_vocabulary_and_fallback(
+        model,
+        configured,
+        route_discovered,
+        model_discovered,
+        route,
+        provider_security,
+        vocabulary,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_metadata_with_vocabulary_and_fallback(
+    model: &str,
+    configured: &HashMap<String, ModelLimitConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
+    vocabulary: mw_core::thinking::ThinkingVocabulary,
+    allow_subscription_fallback: bool,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "id": model,
+        "object": "model",
+        "created": 0,
+        "owned_by": "modelwarden",
+        // Default display name to the route key so `/v1/models` exposes unique
+        // labels. Upstream and configured model display names are intentionally
+        // not applied to route entries because multiple routes can share a model.
+        "name": model
+    });
+
+    if let Some(limit) = resolve_model_limit_with_vocabulary_and_fallback(
+        model,
+        configured,
+        route_discovered,
+        model_discovered,
+        route,
+        provider_security,
+        vocabulary,
+        allow_subscription_fallback,
+    ) {
+        apply_limit(&mut entry, &limit);
+    }
+
+    entry
+}
+
+/// Test-facing convenience wrapper: the shipped default vocabulary.
+#[cfg(test)]
+pub(crate) fn resolve_model_limit(
+    model: &str,
+    configured: &HashMap<String, ModelLimitConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
+) -> Option<ModelLimitConfig> {
+    resolve_model_limit_with_vocabulary(
+        model,
+        configured,
+        route_discovered,
+        model_discovered,
+        route,
+        provider_security,
+        mw_core::thinking::ThinkingVocabulary::default(),
+    )
 }
 
 #[cfg(test)]
-fn resolve_test_model_limit_with_vocabulary(
+pub(crate) fn resolve_model_limit_with_vocabulary(
     model: &str,
     configured: &HashMap<String, ModelLimitConfig>,
     route_discovered: &HashMap<String, ModelLimitConfig>,
@@ -553,51 +540,48 @@ fn resolve_test_model_limit_with_vocabulary(
     provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
 ) -> Option<ModelLimitConfig> {
-    let (selected, discovered) =
-        selected_metadata_fixture(route, route_discovered, provider_security, vocabulary);
-    let catalogs = crate::dashboard_catalog::CatalogStore::default();
-    let metadata = selected
-        .get(model)
-        .map(|provider| catalogs.binding_metadata(provider_security, provider, model_discovered))
-        .unwrap_or_else(|| BindingCatalogMetadata::public_only(model_discovered));
-    resolve_model_limit_with_vocabulary(
+    resolve_model_limit_with_vocabulary_and_fallback(
         model,
         configured,
-        &discovered,
-        &metadata,
-        &selected,
+        route_discovered,
+        model_discovered,
+        route,
+        provider_security,
         vocabulary,
+        true,
     )
 }
 
-pub(crate) fn resolve_model_limit_with_vocabulary(
+#[allow(clippy::too_many_arguments)]
+fn resolve_model_limit_with_vocabulary_and_fallback(
     model: &str,
     configured: &HashMap<String, ModelLimitConfig>,
-    route_discovered: &HashMap<String, RouteDiscoveryLimit>,
-    metadata: &BindingCatalogMetadata<'_>,
-    route: &HashMap<String, ProviderConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
+    allow_subscription_fallback: bool,
 ) -> Option<ModelLimitConfig> {
-    let provider = route.get(model);
-    let route_limit = || {
-        route_discovered
-            .get(model)
-            .and_then(|record| record.advertisement(metadata, vocabulary))
-    };
-    // Explicit route fields win. Missing metadata and context-only reasoning
-    // inherit only from this same current owner-paired view.
+    // Explicit route-keyed config wins for the fields it states. An entry that
+    // states no variants (and does not declare `reasoning: false`) is a
+    // limits-only override, so reasoning/options/variants fall through to the
+    // lower tiers instead of silently erasing the provider's efforts.
     if let Some((key, entry)) = find_limit_entry_for_model(model, configured) {
         let mut limit = entry.clone();
-        let scoped = provider
-            .filter(|provider| provider.model.trim() == model)
-            .and_then(|provider| metadata.owner_limit_for(provider));
-        inherit_missing_metadata(
-            &mut limit,
-            scoped.or_else(|| metadata.public_limits().get(model)),
-        );
-        inherit_missing_metadata(&mut limit, route_limit().as_ref());
+        inherit_missing_metadata(&mut limit, model_discovered.get(model));
+        let route_source = route_discovered.get(model).filter(|candidate| {
+            allow_subscription_fallback
+                || capability_bool(
+                    candidate.capabilities.as_ref(),
+                    &["codex", "discovery_fallback"],
+                ) != Some(true)
+        });
+        inherit_missing_metadata(&mut limit, route_source);
         if limit.variants.is_none() && limit.reasoning != Some(false) {
-            // A same-named upstream model must not rediscover this override.
+            // Resolve the lower tiers without the explicit entry itself so a
+            // route named like its upstream model cannot shadow the discovered
+            // metadata it is meant to inherit.
             let lower_configured = configured
                 .iter()
                 .filter(|(candidate, _)| candidate.as_str() != key)
@@ -607,14 +591,19 @@ pub(crate) fn resolve_model_limit_with_vocabulary(
                 model,
                 &lower_configured,
                 route_discovered,
-                metadata,
+                model_discovered,
                 route,
+                provider_security,
                 vocabulary,
+                allow_subscription_fallback,
             ) && inherited.variants.is_some()
             {
                 if limit.reasoning.is_none() {
                     limit.reasoning = inherited.reasoning;
                 }
+                // An explicit default effort that the inherited variants do
+                // not offer (hand-edited config) must not survive: fall back
+                // to the inherited default instead.
                 let stale_default = limit
                     .options
                     .as_ref()
@@ -644,43 +633,128 @@ pub(crate) fn resolve_model_limit_with_vocabulary(
         }
         return Some(limit);
     }
+
     resolve_lower_tier_limit(
         model,
         configured,
         route_discovered,
-        metadata,
+        model_discovered,
         route,
+        provider_security,
         vocabulary,
+        allow_subscription_fallback,
     )
 }
 
-/// Selected-binding discovery, configured/public model metadata, then fallbacks.
+/// Normalize a route-discovered limit for Community Edition: unknown context
+/// cannot advertise output-only token counts, and reasoning variants expand to
+/// the configured thinking vocabulary with a valid canonical default.
+fn normalize_route_discovered_limit(
+    mut limit: ModelLimitConfig,
+    vocabulary: mw_core::thinking::ThinkingVocabulary,
+) -> Option<ModelLimitConfig> {
+    if limit.context == 0 {
+        limit.output = 0;
+    }
+    if let Some(variants) = limit
+        .variants
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    {
+        let levels = variants
+            .keys()
+            .filter(|name| !name.eq_ignore_ascii_case("ultra"))
+            .filter_map(|name| mw_core::thinking::ThinkingLevel::parse(name))
+            .collect::<std::collections::BTreeSet<_>>();
+        if !levels.is_empty() {
+            let advertised: std::collections::BTreeSet<_> = if vocabulary.presents_user_vocabulary()
+            {
+                mw_core::thinking::ThinkingLevel::ALL.into_iter().collect()
+            } else {
+                levels
+            };
+            let default = limit
+                .options
+                .as_ref()
+                .and_then(|options| {
+                    options
+                        .get("reasoningEffort")
+                        .or_else(|| options.get("reasoning_effort"))
+                })
+                .and_then(serde_json::Value::as_str)
+                .and_then(mw_core::thinking::ThinkingLevel::parse)
+                .filter(|level| advertised.contains(level))
+                .or_else(|| {
+                    advertised
+                        .contains(&mw_core::thinking::ThinkingLevel::Medium)
+                        .then_some(mw_core::thinking::ThinkingLevel::Medium)
+                })
+                .or_else(|| advertised.iter().next().copied());
+            let canonical_variants = advertised
+                .iter()
+                .map(|level| {
+                    (
+                        level.as_str().to_string(),
+                        serde_json::json!({
+                            "reasoningEffort": level.as_str(),
+                            "reasoning_effort": level.as_str()
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            limit.variants = Some(serde_json::Value::Object(canonical_variants));
+            limit.options = default.map(|level| {
+                serde_json::json!({
+                    "reasoningEffort": level.as_str(),
+                    "reasoning_effort": level.as_str()
+                })
+            });
+        }
+    }
+    let has_content = limit.context > 0
+        || limit.output > 0
+        || limit.input.is_some()
+        || limit.reasoning.is_some()
+        || limit.options.is_some()
+        || limit.variants.is_some()
+        || limit.capabilities.is_some()
+        || limit.description.is_some();
+    has_content.then_some(limit)
+}
+
+/// Route-aggregate discovery, then primary-binding configured/discovered
+/// metadata, then fallbacks. Everything below an explicit route-keyed entry.
+#[allow(clippy::too_many_arguments)]
 fn resolve_lower_tier_limit(
     model: &str,
     configured: &HashMap<String, ModelLimitConfig>,
-    route_discovered: &HashMap<String, RouteDiscoveryLimit>,
-    metadata: &BindingCatalogMetadata<'_>,
-    route: &HashMap<String, ProviderConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
+    allow_subscription_fallback: bool,
 ) -> Option<ModelLimitConfig> {
     let mut limit = resolve_lower_tier_limit_inner(
         model,
         configured,
         route_discovered,
-        metadata,
+        model_discovered,
         route,
+        provider_security,
         vocabulary,
+        allow_subscription_fallback,
     )?;
-    // Community capabilities fill only an unstated capability field.
     if limit.capabilities.is_none()
-        && let Some(provider) = route.get(model)
+        && let Some(primary) = primary_route_provider(model, route)
     {
-        limit.capabilities = models_dev_catalog_capabilities(provider, &provider.model);
+        limit.capabilities = models_dev_catalog_capabilities(primary, &primary.model);
     }
     Some(limit)
 }
 
-/// Community hints for exactly the configured binding's model.
+/// The models.dev catalog's capability hints for a route's primary binding,
+/// when the loaded catalog lists usable ones.
 fn models_dev_catalog_capabilities(
     primary: &ProviderConfig,
     primary_model: &str,
@@ -700,62 +774,94 @@ fn models_dev_catalog_capabilities(
     (!object.is_empty()).then_some(capabilities)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_lower_tier_limit_inner(
     model: &str,
     configured: &HashMap<String, ModelLimitConfig>,
-    route_discovered: &HashMap<String, RouteDiscoveryLimit>,
-    metadata: &BindingCatalogMetadata<'_>,
-    route: &HashMap<String, ProviderConfig>,
+    route_discovered: &HashMap<String, ModelLimitConfig>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
+    allow_subscription_fallback: bool,
 ) -> Option<ModelLimitConfig> {
-    // Typed projection handles current-owner upgrades of synthetic records and
-    // authority loss. Payload markers never choose a provenance or permission.
-    if let Some(limit) = route_discovered
-        .get(model)
-        .and_then(|record| record.advertisement(metadata, vocabulary))
-    {
-        return Some(limit);
+    if let Some(limit) = route_discovered.get(model).cloned() {
+        let is_synthetic_fallback = capability_bool(
+            limit.capabilities.as_ref(),
+            &["codex", "discovery_fallback"],
+        ) == Some(true);
+        if is_synthetic_fallback {
+            if allow_subscription_fallback {
+                if let Some(current) =
+                    scoped_chatgpt_route_limit(model, model_discovered, route, provider_security)
+                {
+                    return normalize_route_discovered_limit(current, vocabulary);
+                }
+                return normalize_route_discovered_limit(limit, vocabulary);
+            }
+            // Authority revoked/removed: ignore cached synthetic fallback and
+            // fall through to public model discovery / explicit overrides.
+        } else {
+            return normalize_route_discovered_limit(limit, vocabulary);
+        }
     }
-    let provider = route.get(model)?;
-    let provider_model = provider.model.trim();
-    let source = scoped_chatgpt_binding_limit(provider, metadata)
-        .or_else(|| metadata.public_limits().get(provider_model).cloned());
-    if !provider_model.is_empty() {
-        if let Some(mut limit) = find_limit_for_model(provider_model, configured).cloned() {
-            inherit_missing_metadata(&mut limit, source.as_ref());
-            constrain_binding_fallback_reasoning(
+
+    let primary = primary_route_provider(model, route)?;
+    let primary_model = primary.model.trim();
+    let single_binding = std::slice::from_ref(primary);
+
+    if !primary_model.is_empty() {
+        if let Some(mut limit) = find_limit_for_model(primary_model, configured).cloned() {
+            inherit_missing_metadata(&mut limit, model_discovered.get(primary_model));
+            let route_source = route_discovered.get(model).filter(|candidate| {
+                allow_subscription_fallback
+                    || capability_bool(
+                        candidate.capabilities.as_ref(),
+                        &["codex", "discovery_fallback"],
+                    ) != Some(true)
+            });
+            inherit_missing_metadata(&mut limit, route_source);
+            constrain_fallback_reasoning(
                 &mut limit,
-                Some(provider),
+                Some(single_binding),
                 configured,
-                metadata,
+                model_discovered,
+                provider_security,
                 vocabulary,
+                allow_subscription_fallback,
             );
             return Some(limit);
         }
-        if let Some(mut limit) = source {
-            constrain_binding_fallback_reasoning(
+        if let Some(mut limit) = model_discovered.get(primary_model).cloned() {
+            constrain_fallback_reasoning(
                 &mut limit,
-                Some(provider),
+                Some(single_binding),
                 configured,
-                metadata,
+                model_discovered,
+                provider_security,
                 vocabulary,
+                allow_subscription_fallback,
             );
             return Some(limit);
         }
     }
-    if metadata.allows_synthetic_for_provider(provider) {
+
+    if allow_subscription_fallback && is_chatgpt_subscription_provider(primary, provider_security) {
         let mut limit = chatgpt_subscription_limit();
-        constrain_binding_fallback_reasoning(
+        constrain_fallback_reasoning(
             &mut limit,
-            Some(provider),
+            Some(single_binding),
             configured,
-            metadata,
+            model_discovered,
+            provider_security,
             vocabulary,
+            allow_subscription_fallback,
         );
         return Some(limit);
     }
-    if let Some(mut limit) = explicit_binding_thinking_limit(Some(provider), vocabulary) {
-        if let Some(catalog) = models_dev_advertisement_limit(provider, provider_model) {
+
+    if let Some(mut limit) = explicit_route_thinking_limit(Some(single_binding), vocabulary) {
+        if let Some(catalog) = models_dev_advertisement_limit(primary, primary_model) {
             if limit.context == 0 {
                 limit.context = catalog.context;
             }
@@ -765,24 +871,24 @@ fn resolve_lower_tier_limit_inner(
         }
         return Some(limit);
     }
-    if let Some(mut limit) = models_dev_advertisement_limit(provider, provider_model) {
-        constrain_binding_fallback_reasoning(
+
+    if let Some(mut limit) = models_dev_advertisement_limit(primary, primary_model) {
+        constrain_fallback_reasoning(
             &mut limit,
-            Some(provider),
+            Some(single_binding),
             configured,
-            metadata,
+            model_discovered,
+            provider_security,
             vocabulary,
+            allow_subscription_fallback,
         );
         return Some(limit);
     }
+
     None
 }
 
 /// Advertisement-only models.dev consumption (display tier).
-///
-/// Returns display limits for a primary binding that matches the process-wide
-/// catalog. Community reasoning claims are not route-wide proof; reasoning is
-/// added later only from the selected binding's own verified contract.
 fn models_dev_advertisement_limit(
     primary: &ProviderConfig,
     primary_model: &str,
@@ -802,8 +908,6 @@ fn models_dev_advertisement_limit(
         .capabilities
         .as_ref()
         .map(|hints| hints.to_capabilities_json());
-    // A capability-only entry still contributes: the hints are the last
-    // fallback for the advertisement (point 5, C8).
     let usable_capabilities = capabilities
         .as_ref()
         .and_then(|capabilities| capabilities.as_object())
@@ -826,116 +930,135 @@ fn models_dev_provider_id(provider: &ProviderConfig) -> Option<String> {
     mw_core::models_dev::provider_id_for(provider)
 }
 
-/// The static endpoint-host → models.dev provider-id map now lives in
-/// mw_core::models_dev (shared with the dashboard's catalog metadata);
-/// this name keeps the map's pinning tests below.
 #[cfg(test)]
 fn models_dev_provider_for_endpoint(endpoint: &str) -> Option<&'static str> {
     mw_core::models_dev::provider_for_endpoint(endpoint)
 }
 
-/// An explicit profile on the selected binding proves its reasoning contract.
-/// The user vocabulary is rounded by that binding; Intersection advertises
-/// exactly the canonical levels this profile names.
-fn explicit_binding_thinking_limit(
-    provider: Option<&ProviderConfig>,
+/// Build reasoning metadata only from an explicit canonical-to-wire profile
+/// on every binding. Learned and seed profiles are not provider-scoped proof.
+fn explicit_route_thinking_limit(
+    bindings: Option<&[ProviderConfig]>,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
 ) -> Option<ModelLimitConfig> {
-    let profile = provider?.thinking.as_ref()?.to_profile().ok()?;
-    if profile.is_empty() {
-        return None;
-    }
-    let levels = if vocabulary.presents_user_vocabulary() {
-        mw_core::thinking::ThinkingLevel::ALL.into_iter().collect()
-    } else {
-        profile
+    let bindings = bindings?;
+    let mut common: Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>> = None;
+    for provider in bindings {
+        let profile = provider.thinking.as_ref()?.to_profile().ok()?;
+        if profile.is_empty() {
+            return None;
+        }
+        let levels = profile
             .supported
             .keys()
             .copied()
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<std::collections::BTreeSet<_>>();
+        common = Some(match common {
+            None => levels,
+            Some(previous) => previous.intersection(&levels).copied().collect(),
+        });
+    }
+    let common = common.filter(|levels| !levels.is_empty())?;
+    let common = if vocabulary.presents_user_vocabulary() {
+        mw_core::thinking::ThinkingLevel::ALL.into_iter().collect()
+    } else {
+        common
     };
-    let variants = levels
+    let variants = common
         .iter()
         .map(|level| {
             (
                 level.as_str().to_string(),
                 json!({
-                    "reasoningEffort": level.as_str(), "reasoning_effort": level.as_str()
+                    "reasoningEffort": level.as_str(),
+                    "reasoning_effort": level.as_str()
                 }),
             )
         })
         .collect::<serde_json::Map<_, _>>();
-    let default = levels
+    let default = common
         .contains(&mw_core::thinking::ThinkingLevel::Medium)
         .then_some(mw_core::thinking::ThinkingLevel::Medium)
-        .or_else(|| levels.iter().next().copied())?;
+        .or_else(|| common.iter().next().copied())?;
     Some(ModelLimitConfig {
         reasoning: Some(true),
         options: Some(json!({
-            "reasoningEffort": default.as_str(), "reasoning_effort": default.as_str()
+            "reasoningEffort": default.as_str(),
+            "reasoning_effort": default.as_str()
         })),
         variants: Some(serde_json::Value::Object(variants)),
         ..Default::default()
     })
 }
 
-/// Constrain lower-tier reasoning to this one binding's explicit or currently
-/// authorized contract. Independent config and public metadata remain usable.
-fn constrain_binding_fallback_reasoning(
+/// Constrain fallback reasoning levels to the common set every failover
+/// binding can honor.
+#[allow(clippy::too_many_arguments)]
+fn constrain_fallback_reasoning(
     limit: &mut ModelLimitConfig,
-    provider: Option<&ProviderConfig>,
+    bindings: Option<&[ProviderConfig]>,
     configured: &HashMap<String, ModelLimitConfig>,
-    metadata: &BindingCatalogMetadata<'_>,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
+    allow_subscription_fallback: bool,
 ) {
-    let Some(provider) = provider else {
+    let Some(bindings) = bindings else {
         disable_reasoning_advertisement(limit);
         return;
     };
-    let binding_model = provider.model.trim();
-    if binding_model.is_empty() {
-        disable_reasoning_advertisement(limit);
-        return;
-    }
-    let profile = provider
-        .thinking
-        .as_ref()
-        .and_then(|thinking| thinking.to_profile().ok());
-    let discovered = find_limit_for_model(binding_model, configured)
-        .or_else(|| metadata.owner_limit_for(provider))
-        .or_else(|| metadata.public_limits().get(binding_model));
-    let levels = if let Some(profile) = profile {
-        let levels = profile
-            .supported
-            .keys()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        (!levels.is_empty()).then_some(levels)
-    } else if let Some(binding_limit) = discovered {
-        if binding_limit.reasoning != Some(true) {
+    let mut per_binding: Vec<Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>>> =
+        Vec::with_capacity(bindings.len());
+    for provider in bindings {
+        let binding_model = provider.model.trim();
+        if binding_model.is_empty() {
             disable_reasoning_advertisement(limit);
             return;
         }
-        binding_limit
-            .variants
+        let chatgpt = is_chatgpt_subscription_provider(provider, provider_security);
+        let profile = provider
+            .thinking
             .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .and_then(|variants| {
+            .and_then(|thinking| thinking.to_profile().ok());
+        let discovered = find_limit_for_model(binding_model, configured)
+            .or_else(|| model_discovered.get(binding_model));
+        let levels = if let Some(profile) = profile {
+            let levels = profile
+                .supported
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            (!levels.is_empty()).then_some(levels)
+        } else if let Some(binding_limit) = discovered {
+            if binding_limit.reasoning != Some(true) {
+                disable_reasoning_advertisement(limit);
+                return;
+            }
+            if let Some(variants) = binding_limit
+                .variants
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+            {
                 let levels = variants
                     .keys()
                     .filter(|name| !name.eq_ignore_ascii_case("ultra"))
                     .filter_map(|name| mw_core::thinking::ThinkingLevel::parse(name))
                     .collect::<std::collections::BTreeSet<_>>();
                 (!levels.is_empty()).then_some(levels)
-            })
-    } else if metadata.allows_synthetic_for_provider(provider) {
-        Some(mw_core::thinking::ThinkingLevel::ALL.into_iter().collect())
-    } else {
-        disable_reasoning_advertisement(limit);
-        return;
-    };
+            } else {
+                None
+            }
+        } else if chatgpt && allow_subscription_fallback {
+            Some(mw_core::thinking::ThinkingLevel::ALL.into_iter().collect())
+        } else {
+            disable_reasoning_advertisement(limit);
+            return;
+        };
+        per_binding.push(levels);
+    }
+    let any_levels = per_binding.iter().any(Option::is_some);
     let advertised = if vocabulary.presents_user_vocabulary() {
-        if levels.is_some() {
+        if any_levels {
             mw_core::thinking::ThinkingLevel::ALL.into_iter().collect()
         } else {
             limit.reasoning = Some(true);
@@ -944,11 +1067,23 @@ fn constrain_binding_fallback_reasoning(
             return;
         }
     } else {
-        let Some(levels) = levels else {
+        let mut common: Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>> = None;
+        for levels in per_binding {
+            let Some(levels) = levels else {
+                disable_reasoning_advertisement(limit);
+                return;
+            };
+            common = Some(match common {
+                None => levels,
+                Some(previous) => previous.intersection(&levels).copied().collect(),
+            });
+        }
+        let common = common.unwrap_or_default();
+        if common.is_empty() {
             disable_reasoning_advertisement(limit);
             return;
-        };
-        levels
+        }
+        common
     };
     let default = limit
         .options
@@ -999,28 +1134,40 @@ fn inherit_missing_metadata(limit: &mut ModelLimitConfig, source: Option<&ModelL
     let Some(source) = source else {
         return;
     };
-    // NOTE: `name` is intentionally NOT propagated from source. Route entries
-    // fall back to the route key via `model_metadata`'s default `name` field
-    // so `/v1/models` exposes unique route-key labels instead of inherited
-    // upstream display names (which produced duplicate rows across routes
-    // sharing the same upstream model).
     if limit.description.is_none() && source.description.is_some() {
         limit.description = source.description.clone();
     }
     if limit.capabilities.is_none() && source.capabilities.is_some() {
-        // This inherits capabilities from discovered source metadata only.
-        // Config-declared capabilities (`ProviderModelConfig.capabilities`)
-        // take precedence and are applied per-binding in `model_discovery`
-        // before the selected projection is normalized.
         limit.capabilities = source.capabilities.clone();
     }
 }
 
-fn scoped_chatgpt_binding_limit(
-    provider: &ProviderConfig,
-    metadata: &BindingCatalogMetadata<'_>,
+fn primary_route_provider<'a>(
+    model: &str,
+    route: &'a HashMap<String, Vec<ProviderConfig>>,
+) -> Option<&'a ProviderConfig> {
+    route.get(model)?.first()
+}
+
+fn scoped_chatgpt_route_limit(
+    model: &str,
+    model_discovered: &HashMap<String, ModelLimitConfig>,
+    route: &HashMap<String, Vec<ProviderConfig>>,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
 ) -> Option<ModelLimitConfig> {
-    metadata.owner_limit_for(provider).cloned()
+    let provider = route.get(model)?.first()?;
+    let first_model = provider.model.trim();
+    if first_model.is_empty() || !is_chatgpt_subscription_provider(provider, provider_security) {
+        return None;
+    }
+    model_discovered.get(first_model).cloned()
+}
+
+fn is_chatgpt_subscription_provider(
+    provider: &ProviderConfig,
+    provider_security: &mw_core::config::ProviderSecurityConfig,
+) -> bool {
+    crate::dashboard_catalog::is_trusted_chatgpt_provider(provider_security, provider)
 }
 
 fn chatgpt_subscription_limit() -> ModelLimitConfig {
@@ -1324,7 +1471,8 @@ pub async fn handle_models_dev_import(
             "config_path",
             "models.dev catalog path is unavailable because no config file path is active",
             None,
-        );
+        )
+        .await;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "config_path_unavailable"})),
@@ -1403,7 +1551,7 @@ pub async fn handle_models_dev_status(
     .into_response()
 }
 
-fn record_models_dev_import_failure(
+async fn record_models_dev_import_failure(
     logger: &mw_core::ComponentLogger,
     stage: &'static str,
     error: &str,
@@ -1420,8 +1568,11 @@ fn record_models_dev_import_failure(
     }
     // ComponentLogger writes the component Log and, through its production
     // ErrorStore attachment, one redacted structured Error with the stable
-    // `component:models_dev.import.failed` fingerprint.
-    logger.log_event("models_dev.import.failed", &data);
+    // `component:models_dev.import.failed` fingerprint; await delivery so
+    // immediate post-failure inspection sees the durable JSONL row.
+    logger
+        .log_event_with_delivery("models_dev.import.failed", &data)
+        .await;
 }
 
 /// Externalized import-result → persist → swap step. The import result is
@@ -1436,7 +1587,7 @@ async fn perform_models_dev_import(
     let catalog = match fetched {
         Ok(catalog) => catalog,
         Err(error) => {
-            record_models_dev_import_failure(logger, "fetch", &error.to_string(), None);
+            record_models_dev_import_failure(logger, "fetch", &error.to_string(), None).await;
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
@@ -1453,7 +1604,8 @@ async fn perform_models_dev_import(
             "persist",
             &error.to_string(),
             Some(&catalog_path),
-        );
+        )
+        .await;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -1913,7 +2065,7 @@ pub(crate) mod tests {
             ]))
         );
         // The opt-in keeps the older contract: only what both sources share.
-        let intersected = resolve_test_model_limit_with_vocabulary(
+        let intersected = resolve_model_limit_with_vocabulary(
             "same",
             &configured,
             &HashMap::new(),
@@ -1947,7 +2099,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
             );
-            resolve_test_model_limit_with_vocabulary(
+            resolve_model_limit_with_vocabulary(
                 "r",
                 &configured,
                 &route_discovered,
@@ -2017,7 +2169,7 @@ pub(crate) mod tests {
         );
         // Intersection advertises the selected first model's own levels.
         // The second entry cannot remove medium from that contract.
-        let intersected = resolve_test_model_limit_with_vocabulary(
+        let intersected = resolve_model_limit_with_vocabulary(
             "r",
             &configured,
             &HashMap::new(),
@@ -2446,7 +2598,7 @@ pub(crate) mod tests {
 
         // The first entry wins even though the second has lower priority.
         // Intersection keeps only the first entry's named levels.
-        let intersected = resolve_test_model_limit_with_vocabulary(
+        let intersected = resolve_model_limit_with_vocabulary(
             "primary-route",
             &configured,
             &route_discovered,
@@ -2538,7 +2690,7 @@ pub(crate) mod tests {
         }
         // The operator map still wins as the rounding target: `intersection`
         // narrows the route to exactly what every map lists.
-        let intersected = resolve_test_model_limit_with_vocabulary(
+        let intersected = resolve_model_limit_with_vocabulary(
             "mini",
             &HashMap::new(),
             &HashMap::new(),
@@ -3511,7 +3663,7 @@ pub(crate) mod tests {
             vec!["off", "low", "medium", "high", "xhigh", "max"]
         );
         // The opt-in keeps the older contract: only the mapped levels.
-        let intersected = resolve_test_model_limit_with_vocabulary(
+        let intersected = resolve_model_limit_with_vocabulary(
             "config-override-test",
             &configured,
             &route_discovered,
@@ -3636,6 +3788,7 @@ pub(crate) mod tests {
             context,
             output,
             capabilities: None,
+            cost: None,
         }
     }
 
@@ -4570,8 +4723,15 @@ pub(crate) mod tests {
 
         let mut config = ModelWardenConfig::default_valid();
         config.proxy.models_dev_refresh_hours = 24;
+        config.dashboard.password = "models-dev-status-operator-password".into();
+        let bearer = sha256_hex(config.dashboard.password.as_bytes());
         let state = crate::server::test_state(config);
-        let response = handle_models_dev_status(State(state), axum::http::HeaderMap::new()).await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {bearer}").parse().unwrap(),
+        );
+        let response = handle_models_dev_status(State(state), headers).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(response.into_body(), 8192)
@@ -4996,8 +5156,11 @@ pub(crate) mod tests {
     }
 }
 
-pub async fn handle_health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "ok"}))
+pub async fn handle_health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "hook_budget_ms": crate::hook_gateway::current_hook_budget_ms(&state).await,
+    }))
 }
 
 pub async fn handle_config_write(
@@ -5049,6 +5212,18 @@ pub async fn handle_config_write(
             );
         }
     };
+    // The operator credential lives only in its protected store: a body that
+    // carries `dashboard.authentication` is refused rather than silently
+    // dropped during deserialization.
+    if serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|document| mw_core::dashboard_auth_store::has_authentication_key(&document))
+    {
+        return config_write_error(
+            StatusCode::BAD_REQUEST,
+            "dedicated_credential_operation_required",
+            vec!["Change the operator sign-in with the dedicated credential controls.".into()],
+        );
+    }
     let (status, error, details) = match apply_config_candidate(
         &state,
         &mut candidate,
@@ -5261,7 +5436,7 @@ async fn apply_config_candidate_inner(
         .is_some()
         .then(|| serde_json::to_value(&*candidate).ok())
         .flatten();
-    let mut gate_errors = if pending_persistence.is_some() {
+    let gate_errors = if pending_persistence.is_some() {
         let Some(admitted) = state.last_admitted_raw_config().await else {
             return Err(config_admission_refusal(
                 state,
@@ -5272,16 +5447,6 @@ async fn apply_config_candidate_inner(
     } else {
         crate::free_config::reload_errors(&saved_baseline, candidate)
     };
-    // Pending bytes are the candidate, never authority for their own mutation.
-    for error in active_config
-        .judge
-        .compatibility_metadata()
-        .mutation_errors(candidate.judge.compatibility_metadata())
-    {
-        if !gate_errors.contains(&error) {
-            gate_errors.push(error);
-        }
-    }
     if !gate_errors.is_empty() {
         return Err(config_admission_refusal(state, gate_errors));
     }
@@ -5365,23 +5530,21 @@ async fn apply_config_candidate_inner(
             ));
         }
     };
-    let prepared_auth =
-        match crate::operator_auth::OperatorAuthState::prepare_config_with_client_key(
-            candidate,
-            &prepared_client_key,
-        )
+    let prepared_auth = match state
+        .authentication
+        .prepare_config_with_client_key(candidate, &prepared_client_key)
         .await
-        {
-            Ok(prepared) => prepared,
-            Err(_) => {
-                record_config_write_error(state, "credential_prepare_failed", "Dashboard authentication could not be prepared; the saved configuration is unchanged.".into());
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "credential_prepare_failed",
-                    vec!["The configured credential source could not be loaded.".into()],
-                ));
-            }
-        };
+    {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            record_config_write_error(state, "credential_prepare_failed", "Dashboard authentication could not be prepared; the saved configuration is unchanged.".into());
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "credential_prepare_failed",
+                vec!["The configured credential source could not be loaded.".into()],
+            ));
+        }
+    };
 
     let prepared_allocations = match state
         .allocations_runtime
@@ -5428,13 +5591,7 @@ async fn apply_config_candidate_inner(
         // preparing runtime state (`pending_document`).
         let persisted_value = serde_json::from_slice::<serde_json::Value>(persisted_bytes)
             .expect("a pending ModelWardenConfig is valid JSON");
-        if pending_document
-            .as_ref()
-            .map(mw_core::config::retired_judge::normalized_pending_document)
-            != Some(mw_core::config::retired_judge::normalized_pending_document(
-                &persisted_value,
-            ))
-        {
+        if pending_document.as_ref() != Some(&persisted_value) {
             record_config_write_error(
                 state,
                 "pending_content_changed",
@@ -5450,35 +5607,6 @@ async fn apply_config_candidate_inner(
     } else {
         sha256_hex(content.as_bytes())
     };
-    let accepted_compatibility = if pending_persistence.is_some() {
-        // saved_baseline is the exact pending bytes already fully typed/validated above.
-        saved_baseline.judge.compatibility_metadata().clone()
-    } else {
-        let persisted: ModelWardenConfig = match serde_json::from_str(&content) {
-            Ok(config) => config,
-            Err(_) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "serialization_failed",
-                    vec!["The serialized configuration is invalid.".into()],
-                ));
-            }
-        };
-        persisted.judge.compatibility_metadata().clone()
-    };
-    // The exact accepted bytes may carry compatibility metadata that the
-    // normalized candidate intentionally omits. Check that final authority
-    // against the active configuration before adopting or publishing it.
-    let accepted_errors = active_config
-        .judge
-        .compatibility_metadata()
-        .mutation_errors(&accepted_compatibility);
-    if !accepted_errors.is_empty() {
-        return Err(config_admission_refusal(state, accepted_errors));
-    }
-    candidate
-        .judge
-        .set_compatibility_metadata(accepted_compatibility);
     let pending_receipt = pending_persistence.map(|(receipt, _persisted_bytes)| receipt);
 
     use futures::FutureExt;
@@ -5551,7 +5679,8 @@ async fn apply_config_candidate_inner(
                 };
 
             let effective_candidate = {
-                let effective = crate::free_config::effective_config(&candidate);
+                let mut effective = crate::free_config::effective_config(&candidate);
+                apply_state.authentication.mirror_credential(&mut effective);
                 let mut config = apply_state.config.write().await;
                 // Only engine changes replace the compiled pipeline.
                 let rebuild_pipeline =
@@ -5584,6 +5713,7 @@ async fn apply_config_candidate_inner(
                 apply_state.component_logger.publish_config(&effective);
                 apply_state.behavioral.apply_config(&effective);
                 apply_state.output_leakage.apply_config(&effective);
+                apply_state.extension_runner.apply_config(&effective);
                 *config = effective.clone();
                 if rebuild_pipeline {
                     crate::config_application::replace_pipeline_for_config(&apply_state, &effective);
@@ -5617,7 +5747,6 @@ async fn apply_config_candidate_inner(
                 ));
             }
             mw_core::sensitive_file::complete_sensitive_file_write(&config_write_receipt);
-            apply_state.component_logger.publish_retired_judge_warnings(candidate.judge.compatibility_metadata(),Some(apply_state.alert_store.as_ref()));
 
             Ok(Some(hash))
         })
@@ -5988,16 +6117,30 @@ mod secure_write_tests {
             },
             legacy_admin_bearer: false,
         });
+        initial.audit.persist_enabled = false;
         initial.audit.log_dir = directory.path().join("audit").display().to_string();
         initial.logging.folder = directory.path().join("logs").display().to_string();
-        let before = serde_json::to_vec_pretty(&initial).unwrap();
-        std::fs::write(&path, &before).unwrap();
+        // An install from before the store: startup migrates the credential
+        // into the protected auth store.
+        mw_core::sensitive_file::write_sensitive_file_sync(
+            &path,
+            &serde_json::to_vec_pretty(&mw_core::dashboard_auth_store::legacy_document(&initial))
+                .unwrap(),
+        )
+        .unwrap();
         let shared = Arc::new(RwLock::new(initial.clone()));
         let state = config_write_state(shared.clone(), path.clone());
+        let before = std::fs::read(&path).unwrap();
+        let store = mw_core::dashboard_auth_store::StorePaths::for_config(&path).unwrap();
+        let stored = || match mw_core::dashboard_auth_store::load(&store) {
+            mw_core::dashboard_auth_store::StoredAuth::Protected(authentication) => authentication,
+            other => panic!("the store holds no credential: {other:?}"),
+        };
+        assert_eq!(Some(stored()), initial.dashboard.authentication);
 
+        // A body that carries dashboard.authentication is refused, changed or
+        // not; it is never silently dropped.
         for candidate in {
-            let mut removed = initial.clone();
-            removed.dashboard.authentication = None;
             let mut changed = initial.clone();
             changed
                 .dashboard
@@ -6005,15 +6148,19 @@ mod secure_write_tests {
                 .as_mut()
                 .unwrap()
                 .legacy_admin_bearer = true;
-            [removed, changed]
+            [changed, initial.clone()]
         } {
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(
                 axum::http::header::AUTHORIZATION,
                 "Bearer raw-protected-admin-a".parse().unwrap(),
             );
-            let (status, body) =
-                send_config_write(&state, headers, serde_json::to_value(candidate).unwrap()).await;
+            let (status, body) = send_config_write(
+                &state,
+                headers,
+                mw_core::dashboard_auth_store::legacy_document(&candidate),
+            )
+            .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(
                 body["error"],
@@ -6039,12 +6186,14 @@ mod secure_write_tests {
         let (status, body) =
             send_config_write(&state, headers, serde_json::to_value(&candidate).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let saved: ModelWardenConfig =
+        // The save keeps the credential in its store, unchanged, and writes
+        // none into the configuration.
+        let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved.dashboard.authentication,
-            initial.dashboard.authentication
-        );
+        assert!(!mw_core::dashboard_auth_store::has_authentication_key(
+            &saved
+        ));
+        assert_eq!(Some(stored()), initial.dashboard.authentication);
         let mut old_headers = axum::http::HeaderMap::new();
         old_headers.insert(
             axum::http::header::AUTHORIZATION,
@@ -6663,6 +6812,7 @@ mod secure_write_tests {
         let in_flight = admitted.request_pipeline(
             state.behavioral.snapshot(),
             crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
         );
         let mut candidate = test_config_value("engine-change-while-judging");
         candidate["enabled"] = serde_json::json!(false);
@@ -6686,7 +6836,11 @@ mod secure_write_tests {
         assert_ne!(
             in_flight.judge_budget_ptr(),
             published
-                .request_pipeline(None, crate::pipeline::capacity::CapacityPolicy::fail_fast())
+                .request_pipeline(
+                    None,
+                    crate::pipeline::capacity::CapacityPolicy::fail_fast(),
+                    crate::pipeline::EndpointCeiling::Unknown,
+                )
                 .judge_budget_ptr()
         );
     }

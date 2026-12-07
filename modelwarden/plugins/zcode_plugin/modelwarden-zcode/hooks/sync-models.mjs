@@ -1,12 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden → ZCode model sync. SessionStart hook script.
 //
-// standalone copy at modelwarden/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs
-// equals the template rendered with the literal default base below (byte-synced,
-// enforced by the golden tests in routing.rs). Edit the template first, then
-// regenerate the golden and the zip.
-//
-// Contract (from docs/plans/zcode-model-sync-plugin.md):
+// Contract:
 // - Zero bytes on stdout, always (hook stdout is parsed as strict JSON by ZCode).
 // - Exit 0 always. Diagnostics → stderr + ~/.cache/modelwarden-zcode/last-run.log.
 // - Never write anything when the config doesn't parse or `provider` is missing:

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{
@@ -14,12 +15,15 @@ use mw_core::observability::error_monitoring::{
     ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore,
 };
 use mw_core::{
+    audit::AuditLogger,
     audit::InMemoryAuditStore,
-    config::{ModelWardenConfig, WrapperRuntimeConfig},
-    observability::ObservabilityStore,
-    observability::current_unix_ms,
+    config::{ModelWardenConfig, WrapperMode, WrapperRuntimeConfig},
+    observability::trace::{SpanStatus, Trace, TraceSpan, TraceStage, TraceStore, current_unix_ms},
+    observability::{
+        ObservabilityStore, ReplayDecision, ReplayEntry, ReplayToolCall, SessionReplayStore,
+    },
     rate_limit::RateLimitDecision,
-    types::{Evaluation, FinalAction, ProviderFormat},
+    types::{Evaluation, FinalAction, HeuristicVerdict, ProviderFormat},
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
@@ -28,11 +32,11 @@ use uuid::Uuid;
 use crate::bridge_streaming::{BridgeStreamingContext, bridge_streaming_body};
 use crate::forward::{ForwardedBody, ForwardedResponse, upstream_request_model};
 use crate::judge_concurrency::JudgeConcurrencyLimiter;
-use crate::pipeline::trace_timing::StreamStatus as SpanStatus;
 use crate::stream_sse::{drain_complete_sse_events, parse_sse};
-use crate::streaming::StreamPipeline;
+use crate::streaming::{StreamPipeline, TraceStorageReceipt};
 use crate::token_usage::{
-    NativeStreamDisposition, NativeStreamFailure, NativeStreamFailureKind, NativeStreamMonitor,
+    NativeStreamDisposition, NativeStreamFailure, NativeStreamFailureKind, StreamTokenUsage,
+    TokenUsageAttribution,
 };
 use crate::wrapper_client::{LoopbackWrapper, WrapperClient, WrapperConfig};
 
@@ -56,8 +60,8 @@ const BRIDGE_ERROR_RETRY_AFTER_SECS: u64 = 5;
 pub const TIME_EXCLUSION_RETRY_AFTER_SECS: u64 = 30;
 
 /// Seconds advertised in `Retry-After` when every candidate binding of a
-/// resolved route was gated pre-flight by the context-aware failover gate.
-/// Static like the time-exclusion horizon: the estimate
+/// resolved route was gated pre-flight by the context-aware failover gate
+/// (megaplan W5.1). Static like the time-exclusion horizon: the estimate
 /// is per request, so the client's natural retry cadence governs.
 pub const CONTEXT_EXCLUSION_RETRY_AFTER_SECS: u64 = 30;
 
@@ -67,7 +71,7 @@ pub const CONTEXT_EXCLUSION_RETRY_AFTER_SECS: u64 = 30;
 // Claude Code, AI SDKs, official OpenAI SDKs, ...). Every failure response is
 // therefore emitted in the canonical error envelope of the wire protocol the
 // client is speaking: OpenAI error JSON for ChatCompletions/Responses,
-// Anthropic error JSON for Messages. See `docs/plans/universal-retryable-error-responses.md`.
+// Anthropic error JSON for Messages. See `.internal/plans/universal-retryable-error-responses.md`.
 
 fn openai_error_body(message: &str, error_type: &str, code: &str) -> String {
     serde_json::to_string(&json!({
@@ -289,14 +293,14 @@ pub(crate) fn session_denial_dropped_response() -> Response {
 }
 
 /// Upper bound on client-facing `Retry-After` values produced by internal
-/// helpers. The upstream-Retry-After clamp
+/// helpers (P4, reconciliation plan Wave 2). The upstream-Retry-After clamp
 /// (`upstream_retry_after_cap_secs`) is a separate mechanism for *honored
 /// upstream hints*; this caps what WE advertise so a misconfigured limiter
 /// cannot park a harness for hours. Never emits retry-after-ms (harness
 /// contract, universal-retryable-error-responses plan).
 const RETRY_AFTER_CAP_SECS: u64 = 120;
 
-/// Kill-switch denial envelope: converts the
+/// Kill-switch denial envelope (P2, reconciliation plan Wave 2): converts the
 /// four plaintext `[Proxy blocked]` 503s into the canonical wire error shape
 /// (chat/messages/responses protocols; OpenAI + Anthropic envelopes), so
 /// harness error classifiers can recognize the failure.
@@ -402,9 +406,10 @@ fn find_scheme(lowercased: &str) -> Option<usize> {
 ///
 /// `No provider for model {model} supports image input: [{stage}] [image-routing:bypass] chain`
 ///
-/// The leading sentence is a STABLE alert-consumer contract and must remain
-/// byte-identical; everything after the colon is enrichment. The bypass marker
-/// is appended only when the plan came from the single cooldown-bypass retry.
+/// The leading sentence is a STABLE alert-consumer contract (Metis M7) and
+/// must remain byte-identical; everything after the colon is enrichment.
+/// The bypass marker is appended only when the plan came from the single
+/// cooldown-bypass retry.
 pub(crate) fn image_route_exhausted_message(
     model: &str,
     stage_marker: &str,
@@ -450,12 +455,11 @@ pub(crate) fn image_route_all_failed_message(
     )
 }
 
-/// Message for a SUPPRESSED bypass engagement (follow-up throttle): the route
-/// is starved and the probe was viable, but the per-window budget was already
-/// consumed — zero upstream contacts are made. Truthful envelope text: names
-/// the starvation, marks the throttle, never claims a provider rejection that
-/// did not happen.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Message for a SUPPRESSED bypass engagement (follow-up throttle): the
+/// route is starved and the probe was viable, but the per-window budget
+/// was already consumed — zero upstream contacts are made. Truthful
+/// envelope text (Metis F10): names the starvation, marks the throttle,
+/// never claims a provider rejection that did not happen.
 pub(crate) fn image_route_throttled_message(model: &str) -> String {
     format!(
         "No provider for model {model} supports image input: \
@@ -466,14 +470,237 @@ pub(crate) fn image_route_throttled_message(model: &str) -> String {
 
 // ── Wrapper helpers ──
 
+#[cfg(test)]
+pub(crate) fn wrapper_from_config(
+    config: &Arc<RwLock<ModelWardenConfig>>,
+    credentials: &mw_core::wrapper_credentials::PreparedWrapperCredentials,
+) -> Arc<dyn WrapperClient + Send + Sync> {
+    let (runtime, blocked_prefixes) = config
+        .try_read()
+        .map(|config| {
+            let config = crate::free_config::effective_config(&config);
+            (
+                config.wrapper_runtime.clone(),
+                wrapper_blocked(&config.judge),
+            )
+        })
+        .unwrap_or_default();
+    runtime_wrapper(runtime, blocked_prefixes, Some(credentials))
+}
+
+/// Optional request header selecting a named peer from `wrapper_runtime.peers`.
+pub const HEADER_WRAPPER_PEER: &str = "x-modelwarden-wrapper-peer";
+
+/// Per-request remote wrapper peer selection and TCP caller IP (Wave H2).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WrapperPeerContext {
+    pub(crate) peer_id: Option<String>,
+    pub(crate) remote_ip: Option<std::net::IpAddr>,
+    /// Resolved per-request wrapper runtime from `runtime_wrapper_for_request`
+    /// (Antinomy #003 Bug #5), preserved across buffered HTTP responses so
+    /// `WrapperMode::Remote` and peer `client_os` are enforced identically to
+    /// `evaluate_inner`.
+    pub(crate) effective_runtime: Option<WrapperRuntimeConfig>,
+    pub(crate) pinned_client_os: Option<mw_core::config::ClientOs>,
+    pub(crate) selected_peer_id: Option<String>,
+}
+
+impl WrapperPeerContext {
+    pub(crate) fn with_resolved(mut self, resolved: &ResolvedRequestWrapper) -> Self {
+        self.effective_runtime = Some(resolved.effective_runtime.clone());
+        self.pinned_client_os = resolved.pinned_client_os;
+        self.selected_peer_id = resolved.selected_peer_id.clone();
+        self
+    }
+}
+
+/// Parse and sanitize an optional `x-modelwarden-wrapper-peer` header value.
+pub(crate) fn wrapper_peer_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(HEADER_WRAPPER_PEER)?.to_str().ok()?.trim();
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Local wrapper around `SocketAddr` so both `TcpListener` and `TlsListener`
+/// can supply Axum `ConnectInfo` without violating orphan rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerConnectAddr(pub std::net::SocketAddr);
+
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for PeerConnectAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+/// Extract the canonical TCP peer IP from an optional Axum `ConnectInfo` extension.
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` -> `127.0.0.1`) so
+/// dual-stack `::` listeners preserve loopback and IPv4 peer matching.
+pub(crate) fn remote_peer_ip_from_connect_info(
+    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<PeerConnectAddr>>>,
+) -> Option<std::net::IpAddr> {
+    connect_info.map(
+        |axum::Extension(axum::extract::ConnectInfo(PeerConnectAddr(addr)))| {
+            addr.ip().to_canonical()
+        },
+    )
+}
+
+/// Outcome of resolving the wrapper client for a single incoming request.
+pub struct ResolvedRequestWrapper {
+    pub wrapper: Arc<dyn WrapperClient + Send + Sync>,
+    pub effective_runtime: WrapperRuntimeConfig,
+    pub pinned_client_os: Option<mw_core::config::ClientOs>,
+    pub selected_peer_id: Option<String>,
+}
+
+/// Resolve the wrapper client for one request (Wave H2 multi-peer registry).
+///
+/// Security invariant: when `remote_ip` is non-loopback, NEVER fall back to
+/// `LoopbackWrapper` (the proxy's own local disk). If no remote peer matches
+/// and `wrapper_runtime.mode` is not `Remote`, return `UnavailableWrapper` with
+/// `WrapperMode::Remote` so `RemoteFileGuard` is enforced and local proxy files
+/// remain completely unreachable.
+pub fn runtime_wrapper_for_request(
+    config: &ModelWardenConfig,
+    default_client_os: mw_core::config::ClientOs,
+    credentials: Option<&mw_core::wrapper_credentials::PreparedWrapperCredentials>,
+    requested_peer: Option<&str>,
+    client_host: Option<&str>,
+    remote_ip: Option<std::net::IpAddr>,
+) -> ResolvedRequestWrapper {
+    let remote_ip = remote_ip.map(|ip| ip.to_canonical());
+    let is_remote_ip = remote_ip.is_some_and(|ip| !ip.is_loopback());
+    let requested_peer = requested_peer.map(str::trim).filter(|s| !s.is_empty());
+    let _ = client_host;
+
+    // Community Edition only runs the local loopback wrapper; remote peers fail closed.
+    if let Some(peer) = remote_ip.and_then(|ip| config.wrapper_runtime.peer_by_ip(ip)) {
+        let _ = (requested_peer, default_client_os, credentials);
+        return ResolvedRequestWrapper {
+            wrapper: Arc::new(crate::wrapper_client::UnavailableWrapper),
+            effective_runtime: peer.to_remote_runtime(),
+            pinned_client_os: peer.client_os,
+            selected_peer_id: Some(peer.wrapper_id.clone()),
+        };
+    }
+
+    if is_remote_ip && !matches!(config.wrapper_runtime.mode, WrapperMode::Remote) {
+        tracing::warn!(
+            remote_ip = ?remote_ip,
+            "non-loopback request with no matching remote wrapper peer; refusing proxy loopback disk access"
+        );
+        let mut runtime = config.wrapper_runtime.clone();
+        runtime.mode = WrapperMode::Remote;
+        return ResolvedRequestWrapper {
+            wrapper: Arc::new(crate::wrapper_client::UnavailableWrapper),
+            effective_runtime: runtime,
+            pinned_client_os: None,
+            selected_peer_id: None,
+        };
+    }
+
+    let remote_mode = matches!(config.wrapper_runtime.mode, WrapperMode::Remote);
+    let blocked_prefixes = wrapper_blocked_for(&config.judge, default_client_os, remote_mode);
+    let runtime = config.wrapper_runtime.clone();
+    let wrapper = runtime_wrapper(runtime.clone(), blocked_prefixes, credentials);
+    ResolvedRequestWrapper {
+        wrapper,
+        effective_runtime: runtime,
+        pinned_client_os: None,
+        selected_peer_id: remote_mode.then(|| config.wrapper_runtime.wrapper_id.clone()),
+    }
+}
+
 pub(crate) fn runtime_wrapper(
     runtime: WrapperRuntimeConfig,
     blocked_prefixes: Vec<String>,
+    _credentials: Option<&mw_core::wrapper_credentials::PreparedWrapperCredentials>,
 ) -> Arc<dyn WrapperClient + Send + Sync> {
-    Arc::new(LoopbackWrapper::with_config(wrapper_config(
-        &runtime.workspace_root,
-        blocked_prefixes,
-    )))
+    match runtime.mode {
+        WrapperMode::Loopback => Arc::new(LoopbackWrapper::with_config(wrapper_config(
+            &runtime.workspace_root,
+            blocked_prefixes,
+        ))),
+        WrapperMode::Remote => Arc::new(crate::wrapper_client::UnavailableWrapper),
+    }
+}
+
+/// The wrapper's own block list for this judge config (review #16316,
+/// #16317): the built-in defaults, never replaced by the user's list, minus a
+/// default an allow names something inside; plus the listed blocks no allow
+/// overlaps. The judge file guard decides those per file.
+pub(crate) fn wrapper_blocked(judge: &mw_core::config::JudgeConfig) -> Vec<String> {
+    wrapper_blocked_for(judge, mw_core::config::ClientOs::host(), false)
+}
+
+/// [`wrapper_blocked`] for a call from `client` (owner #20126, Reviewer
+/// #20196, #20281): the host section's blocks always. A reported other OS
+/// of the host's path family adds its blocks, and its allows lift only
+/// those: the built-in defaults and the host section's blocks keep every
+/// user allow out. An OS of the other family (review #20477 item 5) adds its
+/// blocks only for a `remote` wrapper, which compares them as text with the
+/// client machine's paths; the loopback wrapper's native matcher on this
+/// machine never sees them.
+pub(crate) fn wrapper_blocked_for(
+    judge: &mw_core::config::JudgeConfig,
+    client: mw_core::config::ClientOs,
+    remote: bool,
+) -> Vec<String> {
+    #[cfg(not(test))]
+    let admin = mw_core::judge_paths::admin_layer();
+    #[cfg(test)]
+    let admin = mw_core::judge_paths::AdminLayer::Absent;
+    let home = mw_core::judge_paths::process_home();
+    let lists = judge.read_lists_for(client);
+    if lists.same_os() {
+        return mw_core::judge_paths::wrapper_blocked_prefixes(
+            &mw_wrapper::default_blocked_prefixes(),
+            &lists.blocked,
+            &lists.allowed,
+            &admin,
+            home.as_deref(),
+        );
+    }
+    let (host_blocks, own_blocks) = lists.blocked.split_at(lists.fixed_blocks());
+    // Built-ins, the host's blocks and the admin's: no user allow.
+    let mut blocked = mw_core::judge_paths::wrapper_blocked_prefixes(
+        &mw_wrapper::default_blocked_prefixes(),
+        host_blocks,
+        &[],
+        &admin,
+        home.as_deref(),
+    );
+    // The reported OS's own blocks: its allows may lift them.
+    for entry in mw_core::judge_paths::wrapper_blocked_prefixes(
+        &[],
+        own_blocks,
+        &lists.allowed,
+        &admin,
+        home.as_deref(),
+    ) {
+        if !blocked.contains(&entry) {
+            blocked.push(entry);
+        }
+    }
+    if remote {
+        for entry in &lists.other_family_blocked {
+            if !blocked.contains(entry) {
+                blocked.push(entry.clone());
+            }
+        }
+    }
+    blocked
 }
 
 fn wrapper_config(workspace_root: &str, blocked_prefixes: Vec<String>) -> WrapperConfig {
@@ -492,15 +719,241 @@ pub(crate) fn current_unix_time() -> i64 {
         .unwrap_or(0)
 }
 
+fn current_unix_time_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+struct TransparentTraceFinalizer {
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    trace_id: Uuid,
+    provider_name: String,
+    started_at: i64,
+    drop_status: SpanStatus,
+    completed: bool,
+}
+
+impl TransparentTraceFinalizer {
+    fn new(
+        trace_store: Option<Arc<RwLock<TraceStore>>>,
+        trace_id: Uuid,
+        provider_name: &str,
+        observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    ) -> Self {
+        Self {
+            trace_store,
+            observability_store,
+            trace_id,
+            provider_name: provider_name.to_string(),
+            started_at: current_unix_ms(),
+            drop_status: SpanStatus::Skipped,
+            completed: false,
+        }
+    }
+
+    fn set_drop_status(&mut self, status: SpanStatus) {
+        self.drop_status = status;
+    }
+
+    fn take_trace(&mut self, status: SpanStatus) -> Option<(Arc<RwLock<TraceStore>>, Trace)> {
+        if self.completed {
+            return None;
+        }
+        self.completed = true;
+        if self.trace_id.is_nil() || self.trace_store.is_none() {
+            if let Some(obs) = &self.observability_store
+                && let Ok(obs_store) = obs.try_read()
+            {
+                obs_store.increment_trace_suppressed();
+            }
+            return None;
+        }
+
+        let store = self.trace_store.as_ref()?.clone();
+        let now_ms = current_unix_ms();
+        let duration_ms = now_ms.saturating_sub(self.started_at).max(0) as u64;
+        let span = TraceSpan {
+            span_id: uuid::Uuid::new_v4(),
+            trace_id: self.trace_id,
+            parent_span_id: None,
+            stage: TraceStage::ResponseStream,
+            started_at: self.started_at,
+            duration_ms,
+            status,
+        };
+        let trace = Trace {
+            reasoning_effort: None,
+            context_fit: None,
+            trace_id: self.trace_id,
+            spans: vec![span],
+            started_at: self.started_at,
+            completed_at: Some(now_ms),
+            tool_call_count: 0,
+            wire_format: String::new(),
+            upstream_provider_name: self.provider_name.clone(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+        };
+        Some((store, trace))
+    }
+
+    async fn finish(&mut self, status: SpanStatus) {
+        if let Some((store, trace)) = self.take_trace(status) {
+            let task = tokio::spawn(async move {
+                store.write().await.push(trace);
+            });
+            if let Err(error) = task.await {
+                tracing::error!(%error, "transparent trace finalizer task failed");
+            }
+        }
+    }
+}
+
+impl Drop for TransparentTraceFinalizer {
+    fn drop(&mut self) {
+        let Some((store, trace)) = self.take_trace(self.drop_status) else {
+            return;
+        };
+        if let Ok(mut guard) = store.try_write() {
+            guard.push(trace);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                store.write().await.push(trace);
+            });
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(async move {
+                        store.write().await.push(trace);
+                    });
+                }
+            });
+        }
+    }
+}
+
 struct TransparentStreamState {
     upstream: UpstreamByteStream,
     finished: bool,
-    usage: Option<TransparentStreamMonitor>,
+    trace: TransparentTraceFinalizer,
+    usage: Option<TransparentUsageCapture>,
+    health_outcome: Option<BindingHealthOutcomeTracker>,
+    heal_on_clean_end: bool,
 }
 
-struct TransparentStreamMonitor {
+/// Settles cross-request binding health only after an upstream answer has
+/// proven itself clean (closing buffered JSON, finishing a stream cleanly, or
+/// hitting an authoritative mid-stream failure/timeout).
+#[derive(Clone)]
+pub(crate) struct BindingHealthOutcomeTracker {
+    provider_health: crate::route::ProviderHealthStore,
+    quota_strikes: crate::route::QuotaStrikeStore,
+    timeouts: mw_core::config::UpstreamTimeoutConfig,
+    retry_policy: crate::retry::RetryPolicy,
+    entry: mw_core::types::ProviderEntry,
+    record_health: bool,
+    settled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BindingHealthOutcomeTracker {
+    pub(crate) fn new(
+        state: &crate::server::AppState,
+        timeouts: &mw_core::config::UpstreamTimeoutConfig,
+        retry_policy: &crate::retry::RetryPolicy,
+        entry: &mw_core::types::ProviderEntry,
+        record_health: bool,
+    ) -> Self {
+        Self {
+            provider_health: state.provider_health.clone(),
+            quota_strikes: state.quota_strikes.clone(),
+            timeouts: timeouts.clone(),
+            retry_policy: retry_policy.clone(),
+            entry: entry.clone(),
+            record_health,
+            settled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.settled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn heal(&self) {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.provider_health
+            .clear_entry(&self.entry.name, self.entry.account_ref.as_deref());
+        self.quota_strikes
+            .clear(&self.entry.name, self.entry.account_ref.as_deref());
+    }
+
+    pub(crate) fn cool_failure(&self, failure: &crate::forward::UpstreamFailure) {
+        if self.settled.swap(true, Ordering::AcqRel) || !self.record_health {
+            return;
+        }
+        crate::handlers::cool_failed_binding_stores(
+            &self.provider_health,
+            &self.quota_strikes,
+            &self.timeouts,
+            &self.retry_policy,
+            &self.entry,
+            failure,
+            std::time::Instant::now(),
+        );
+    }
+
+    pub(crate) fn cool_stream_error(
+        &self,
+        status: u16,
+        message: impl Into<String>,
+        quota_exhausted: bool,
+    ) {
+        let failure = crate::forward::UpstreamFailure {
+            message: message.into(),
+            retry_after_secs: None,
+            quota_exhausted,
+            status,
+            upstream_body: None,
+            upstream_format: None,
+            upstream_headers: None,
+            html_body: false,
+            non_retryable: false,
+        };
+        self.cool_failure(&failure);
+    }
+
+    pub(crate) fn cool_native_stream_failure(&self, failure: NativeStreamFailure) {
+        if failure.context_overflow {
+            self.disarm();
+            return;
+        }
+        self.cool_stream_error(
+            503,
+            format!(
+                "upstream returned 503: SSE {}",
+                failure.kind.classification()
+            ),
+            false,
+        );
+    }
+}
+
+pub(crate) struct PrecollectFailure {
+    pub(crate) upstream: crate::forward::UpstreamFailure,
+    pub(crate) context_overflow: bool,
+}
+
+struct TransparentUsageCapture {
     format: mw_core::types::ProviderFormat,
-    accumulator: NativeStreamMonitor,
+    accumulator: StreamTokenUsage,
+    attribution: TokenUsageAttribution,
     max_incomplete_event_bytes: usize,
     diagnostics: NativeStreamDiagnosticContext,
     native_terminal_closes_source: bool,
@@ -511,16 +964,17 @@ struct NativeStreamDiagnosticContext {
     provider_model: String,
     route_model: String,
     session_id: String,
+    trace_id: Uuid,
     started_at: std::time::Instant,
     bytes_received: usize,
 }
 
-impl TransparentStreamMonitor {
+impl TransparentUsageCapture {
     fn native_source_is_complete(&self) -> bool {
         self.native_terminal_closes_source
             && matches!(
                 self.accumulator.terminal_disposition(),
-                Some(NativeStreamDisposition::Completed)
+                Some(NativeStreamDisposition::Completed | NativeStreamDisposition::Incomplete(_))
             )
     }
 
@@ -535,7 +989,7 @@ impl TransparentStreamMonitor {
         self.accumulator.take_unreported_failure()
     }
 
-    /// The upstream ended: the monitor reads what it still holds as closed
+    /// The upstream ended: the capture reads what it still holds as closed
     /// input, so a last event whose blank line ends in a lone CR still counts.
     fn observe_end(&mut self) -> Option<NativeStreamFailure> {
         self.accumulator.observe_sse_end(self.format.clone());
@@ -547,6 +1001,23 @@ impl TransparentStreamMonitor {
             self.accumulator.terminal_disposition(),
             Some(NativeStreamDisposition::Failed(_))
         )
+    }
+
+    async fn finish_success(&mut self) {
+        let Some(write) = self.accumulator.prepare_success_write(&self.attribution) else {
+            return;
+        };
+        let (finished, completion) = tokio::sync::oneshot::channel();
+        // Native clients may close while the completed usage waits for the
+        // store. Keep the once-only claim in the capture and let the owned
+        // write survive that close; normal completion still waits for it.
+        spawn_detached(async move {
+            write.record().await;
+            let _ = finished.send(());
+        });
+        completion
+            .await
+            .expect("streaming token usage writer must complete");
     }
 }
 
@@ -562,6 +1033,335 @@ pub(crate) fn spawn_detached(future: impl Future<Output = ()> + Send + 'static) 
                 runtime.block_on(future);
             }
         });
+    }
+}
+
+struct CancellationReplayBuffer {
+    bytes: Vec<u8>,
+    received_bytes: usize,
+    capture_bytes: bool,
+    store: Option<Arc<RwLock<SessionReplayStore>>>,
+    entry: mw_core::types::ProviderEntry,
+    config: ModelWardenConfig,
+    request_body: Option<Value>,
+    session_id: String,
+    trace_id: Uuid,
+    trace_storage_receipt: Option<TraceStorageReceipt>,
+    status: StatusCode,
+    evaluations: Vec<Evaluation>,
+    started_at: std::time::Instant,
+    route_canonical: Option<String>,
+    completed: bool,
+    terminal_status: Option<StatusCode>,
+}
+
+struct OwnedReplayRecord {
+    store: Option<Arc<RwLock<SessionReplayStore>>>,
+    entry: mw_core::types::ProviderEntry,
+    config: ModelWardenConfig,
+    request_body: Option<Value>,
+    response_body: Vec<u8>,
+    session_id: String,
+    trace_id: Uuid,
+    trace_storage_receipt: Option<TraceStorageReceipt>,
+    status: StatusCode,
+    evaluations: Vec<Evaluation>,
+    latency_ms: u64,
+    route_canonical: Option<String>,
+}
+
+impl OwnedReplayRecord {
+    async fn write(self) {
+        let Self {
+            store,
+            entry,
+            config,
+            request_body,
+            response_body,
+            session_id,
+            trace_id,
+            trace_storage_receipt,
+            status,
+            evaluations,
+            latency_ms,
+            route_canonical,
+        } = self;
+        let trace_id = match trace_storage_receipt {
+            Some(receipt) => receipt
+                .resolved_trace_id(trace_id)
+                .await
+                .unwrap_or_else(Uuid::nil),
+            None => trace_id,
+        };
+        record_session_replay(ReplayRecordContext {
+            store: &store,
+            entry: &entry,
+            config: &config,
+            request_body: request_body.as_ref(),
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: &session_id,
+            trace_id,
+            status,
+            evaluations: &evaluations,
+            latency_ms,
+            bypassed: false,
+            route_canonical,
+        })
+        .await;
+    }
+}
+
+/// Own a cancellation outcome before client headers exist, during upstream
+/// buffering or safety evaluation. Uninspected bytes never enter this record.
+struct BufferedBridgeCancellation {
+    record: Option<OwnedReplayRecord>,
+    progress: Option<crate::pipeline::trace_timing::SharedCancellationProgress>,
+    trace: Option<Trace>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    observability_store: Option<Arc<RwLock<mw_core::observability::ObservabilityStore>>>,
+    started_at: std::time::Instant,
+}
+
+impl BufferedBridgeCancellation {
+    fn disarm(&mut self) {
+        self.record = None;
+        self.progress = None;
+        self.trace = None;
+    }
+}
+
+impl Drop for BufferedBridgeCancellation {
+    fn drop(&mut self) {
+        let Some(mut record) = self.record.take() else {
+            return;
+        };
+        record.latency_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut trace = self.trace.take();
+        if let Some(progress) = self.progress.take() {
+            let progress = std::mem::take(&mut *progress.lock().unwrap_or_else(|e| e.into_inner()));
+            // Observation failure is already reported by the allocation
+            // runtime. If cancellation interrupts its trace write, retain the
+            // actual operational outcome without reporting that error twice.
+            if progress.allocation_failed {
+                record.status = StatusCode::SERVICE_UNAVAILABLE;
+                if let Some(trace) = &mut trace {
+                    trace.spans[0].status = SpanStatus::Error;
+                }
+            }
+            let (evaluations, stages): (Vec<_>, Vec<_>) = progress
+                .decisions
+                .into_iter()
+                .map(|timed| (timed.evaluation, timed.stages))
+                .unzip();
+            record.evaluations = cancellation_safe_evaluations(evaluations);
+            if let Some(trace) = &mut trace {
+                trace.tool_call_count = record.evaluations.len().min(u32::MAX as usize) as u32;
+                let parent = trace.spans[0].span_id;
+                trace.spans.extend(
+                    stages
+                        .into_iter()
+                        .flatten()
+                        .map(|stage| stage.into_span(trace.trace_id, Some(parent))),
+                );
+            }
+        }
+        let trace_store = self.trace_store.take();
+        let observability_store = self.observability_store.take();
+        spawn_detached(async move {
+            let mut retained = Uuid::nil();
+            if let (Some(mut trace), Some(store)) = (trace, trace_store) {
+                let completed_at = current_unix_ms();
+                trace.completed_at = Some(completed_at);
+                trace.spans[0].duration_ms =
+                    completed_at.saturating_sub(trace.started_at).max(0) as u64;
+                let trace_id = trace.trace_id;
+                let mut store = store.write().await;
+                store.push(trace);
+                if store.get(trace_id).is_some() {
+                    retained = trace_id;
+                }
+            }
+            if retained.is_nil()
+                && let Some(store) = observability_store
+            {
+                store.read().await.increment_trace_suppressed();
+            }
+            // Correlate only with a trace that was actually retained. The
+            // finalizer owns both writes and survives client future teardown.
+            record.trace_id = retained;
+            record.write().await;
+        });
+    }
+}
+
+/// After safety completes, the request still owns asynchronous trace/Replay
+/// bookkeeping. Transfer that ownership on cancellation without re-running
+/// safety or claiming the buffered body reached the client.
+struct BufferedFinalizationCancellation {
+    record: Option<OwnedReplayRecord>,
+    trace_id: Uuid,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    started_at: std::time::Instant,
+    finalization_started_at: i64,
+}
+
+impl Drop for BufferedFinalizationCancellation {
+    fn drop(&mut self) {
+        let Some(mut record) = self.record.take() else {
+            return;
+        };
+        record.latency_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let completed_at = current_unix_ms();
+        let trace_id = self.trace_id;
+        let started_at = self.finalization_started_at;
+        let trace_store = self.trace_store.take();
+        spawn_detached(async move {
+            record.trace_id = Uuid::nil();
+            if let Some(store) = trace_store {
+                let mut store = store.write().await;
+                store.mark_response_finalization_cancelled(trace_id, started_at, completed_at);
+                if store.get(trace_id).is_some() {
+                    record.trace_id = trace_id;
+                }
+            }
+            record.write().await;
+        });
+    }
+}
+
+impl CancellationReplayBuffer {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        store: Option<Arc<RwLock<SessionReplayStore>>>,
+        entry: mw_core::types::ProviderEntry,
+        config: ModelWardenConfig,
+        request_body: Option<Value>,
+        session_id: String,
+        trace_id: Uuid,
+        trace_storage_receipt: Option<TraceStorageReceipt>,
+        status: StatusCode,
+        started_at: std::time::Instant,
+        route_canonical: Option<String>,
+    ) -> Self {
+        let capture_bytes = !store
+            .as_ref()
+            .is_some_and(|store| store.try_read().is_ok_and(|store| store.is_handoff()));
+        Self {
+            bytes: Vec::new(),
+            received_bytes: 0,
+            capture_bytes,
+            store,
+            entry,
+            config,
+            request_body,
+            session_id,
+            trace_id,
+            trace_storage_receipt,
+            status,
+            evaluations: Vec::new(),
+            started_at,
+            route_canonical,
+            completed: false,
+            terminal_status: None,
+        }
+    }
+
+    fn sync_evaluations(&mut self, evaluations: &[Evaluation]) {
+        self.evaluations = evaluations.to_vec();
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.received_bytes = self.received_bytes.saturating_add(bytes.len());
+        if self.capture_bytes {
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.received_bytes
+    }
+
+    fn begin_terminal_finalization(&mut self, status: StatusCode) {
+        self.terminal_status = Some(status);
+    }
+
+    fn take_record(&mut self, status: StatusCode) -> Option<OwnedReplayRecord> {
+        if self.completed {
+            return None;
+        }
+        self.completed = true;
+        self.store.as_ref()?;
+        let evaluations = if status.as_u16() == 499 {
+            cancellation_safe_evaluations(self.evaluations.clone())
+        } else {
+            self.evaluations.clone()
+        };
+        Some(OwnedReplayRecord {
+            store: self.store.take(),
+            entry: self.entry.clone(),
+            config: self.config.clone(),
+            request_body: self.request_body.clone(),
+            response_body: self.bytes.clone(),
+            session_id: self.session_id.clone(),
+            trace_id: self.trace_id,
+            trace_storage_receipt: self.trace_storage_receipt.clone(),
+            status,
+            evaluations,
+            latency_ms: self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            route_canonical: self.route_canonical.clone(),
+        })
+    }
+
+    async fn finish_recording(&mut self, status: StatusCode) {
+        let status = self.terminal_status.unwrap_or(status);
+        let Some(record) = self.take_record(status) else {
+            return;
+        };
+        // The owned task survives cancellation of the body poll that initiated
+        // terminal finalization. Marking the buffer complete before awaiting
+        // also prevents its Drop fallback from writing a second replay.
+        let task = tokio::spawn(record.write());
+        if let Err(error) = task.await {
+            tracing::error!(%error, "session replay finalizer task failed");
+        }
+    }
+}
+
+pub(crate) fn cancellation_safe_evaluations(mut evaluations: Vec<Evaluation>) -> Vec<Evaluation> {
+    for evaluation in &mut evaluations {
+        if !matches!(&evaluation.final_action, FinalAction::Allow) {
+            evaluation.tool_call.arguments = Value::String("<withheld>".to_string());
+        }
+    }
+    evaluations
+}
+
+impl Deref for CancellationReplayBuffer {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl DerefMut for CancellationReplayBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bytes
+    }
+}
+
+impl Drop for CancellationReplayBuffer {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let status = self
+            .terminal_status
+            .unwrap_or_else(|| StatusCode::from_u16(499).unwrap_or(self.status));
+        if let Some(record) = self.take_record(status) {
+            spawn_detached(record.write());
+        }
     }
 }
 
@@ -603,33 +1403,60 @@ pub(crate) struct ProviderResponseContext<'a> {
     /// Matched canonical route key from handler-side route resolution
     /// (`Some` for exact-key/alias matches, `None` for glob matches).
     pub(crate) route_canonical: Option<String>,
+    /// Matched route key in `config.route` (including globs like `"claude-*"`),
+    /// used to prevent `<unlisted>` collapse in the persistent usage journal.
+    pub(crate) route_key: Option<String>,
     pub(crate) session_id: String,
     pub(crate) trace_id: Uuid,
-    /// The pipeline template admitted with this request's config.
+    /// The pipeline template admitted with this request's config (S6).
     pub(crate) pipeline: Arc<crate::pipeline::template::PipelineTemplate>,
+    /// The output cap the bridge lowered so this request's prompt estimate plus
+    /// the cap fits the binding's window (Worker/Routing #6081); copied onto the
+    /// request's trace, never read back.
+    pub(crate) context_fit: Option<mw_core::observability::ContextFit>,
     pub(crate) behavioral_detector: Option<crate::pipeline::SharedBehavioralDetector>,
     pub(crate) wrapper: Arc<dyn WrapperClient + Send + Sync>,
     pub(crate) judge_concurrency: JudgeConcurrencyLimiter,
     pub(crate) audit_store: Arc<InMemoryAuditStore>,
     pub(crate) observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    pub(crate) trace_store: Option<Arc<RwLock<TraceStore>>>,
+    pub(crate) session_replay_store: Option<Arc<RwLock<SessionReplayStore>>>,
     pub(crate) error_store:
         Option<Arc<std::sync::Mutex<mw_core::observability::error_monitoring::ErrorStore>>>,
     pub(crate) total_blocks: Option<Arc<AtomicU64>>,
+    /// Approvals runtime for the streaming hold path (moat-expansion W11-12).
+    /// `None` = Ask stays on the folded-removal path (tests/legacy sites).
+    pub(crate) approvals_runtime: Option<Arc<crate::streaming::ApprovalsRuntime>>,
+    /// License policy snapshot for the approval_flow gate.
+    /// The request's Judge lease (§10.7.1); `None` keeps the template's gate.
     pub(crate) provider_credentials:
         Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    pub(crate) wrapper_credentials:
+        Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     pub(crate) logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
-    /// Shared kill switch for streamed Judge calls.
-    pub(crate) capacity_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
+    /// Kill-switch handle (active switch forces Ask to deny-fold).
+    pub(crate) approvals_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
+    /// Request-scoped approvals entitlement snapshot.
+    pub(crate) approvals_entitled: Option<Arc<RwLock<bool>>>,
     pub(crate) session_denial_tracker: Option<Arc<mw_core::SessionDenialTracker>>,
     pub(crate) session_is_explicit: bool,
     /// Agent working directory for judge file reads (header or request).
     pub(crate) judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
-    /// The request's terminal identity: display only, stamped on
+    /// The request's terminal identity (user04): display only, stamped on
     /// its audit rows. Never a judge input; never changes the judge root.
     pub(crate) client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
-    /// The session/global mode that shaped this request's enforcement: display
-    /// only, stamped on its audit rows.
+    /// Optional redacted correlation context for out-of-process extensions.
+    pub(crate) client_context: Option<mw_core::types::ClientContext>,
+    /// Wave H2: per-request remote wrapper peer selection and caller IP.
+    pub(crate) wrapper_peer: WrapperPeerContext,
+    pub(crate) approval_scope: mw_core::approvals::ApprovalScope,
+    /// The session/global mode that shaped this request's enforcement (U1):
+    /// display only, stamped on its audit rows.
     pub(crate) enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
+    /// The endpoint the client called, for its danger-tier ceiling (14.8).
+    pub(crate) served_endpoint: mw_core::policy_rules::ServedEndpoint,
+    /// Deferred health/strike settlement tracker (never healed before body outcome).
+    pub(crate) health_outcome: Option<BindingHealthOutcomeTracker>,
 }
 
 pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) -> Response {
@@ -652,6 +1479,7 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
         request_body,
         dlp_notice,
         route_canonical,
+        route_key,
         session_id,
         trace_id,
         pipeline,
@@ -659,28 +1487,47 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
         judge_concurrency,
         audit_store,
         observability_store,
+        trace_store,
+        session_replay_store,
         error_store,
         total_blocks,
+        approvals_runtime,
         provider_credentials,
+        wrapper_credentials,
         logging_snapshot,
-        capacity_kill_switch,
+        approvals_kill_switch,
+        approvals_entitled,
         session_denial_tracker,
         session_is_explicit,
         judge_client_root,
         client_identity,
+        client_context,
+        wrapper_peer,
+        approval_scope,
         enforcement_mode,
+        served_endpoint,
+        context_fit,
+        health_outcome,
     } = context;
+    let _ = (
+        &approvals_runtime,
+        &approvals_kill_switch,
+        &approvals_entitled,
+    );
     let ForwardedResponse {
         status,
         headers,
         body,
         prefix_bytes,
+        opening_error: _,
+        precollected_bridged_sse: _,
     } = response;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = match body {
         ForwardedBody::Bytes(body) => {
             record_context_validation(&error_store, status, &body, &entry.name, trace_id);
-            let buffered_result = provider_buffered_body(BufferedProviderResponse {
+            let buffered_started_at = current_unix_time_millis();
+            let buffered_result = Box::pin(provider_buffered_body(BufferedProviderResponse {
                 allocation_view,
                 parser_format: parser_format.clone(),
                 leakage,
@@ -691,90 +1538,198 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                 request_body,
                 dlp_notice: dlp_notice.clone(),
                 route_canonical: route_canonical.clone(),
+                route_key: route_key.clone(),
                 session_id: &session_id,
                 trace_id,
                 pipeline,
+                context_fit: context_fit.clone(),
                 wrapper,
                 observability_store: observability_store.clone(),
+                trace_store: trace_store.clone(),
+                session_replay_store: session_replay_store.clone(),
                 total_blocks,
+                approvals_runtime,
                 provider_credentials,
+                wrapper_credentials,
                 logging_snapshot,
+                approvals_kill_switch,
+                approvals_entitled,
                 session_denial_tracker: session_denial_tracker.clone(),
                 session_is_explicit,
                 judge_client_root,
                 client_identity,
+                client_context,
+                wrapper_peer,
+                approval_scope,
                 enforcement_mode,
+                served_endpoint,
                 status,
-            })
+            }))
             .await;
             let (body_bytes, limit_exceeded) = match buffered_result {
                 Ok(result) => result,
                 Err(failure) => {
-                    return allocation_failure::buffered_response(
+                    return Box::pin(allocation_failure::buffered_response(
                         allocation_failure::BufferedFailureContext {
                             failure,
                             protocol: client_protocol,
+                            entry,
+                            config,
+                            request_body,
+                            route_canonical,
                             session_id: &session_id,
                             trace_id,
+                            started_at: buffered_started_at,
                             error_store: &error_store,
+                            trace_store: &trace_store,
+                            replay_store: &session_replay_store,
                         },
-                    )
+                    ))
                     .await;
                 }
             };
             if limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit {
                 return session_denial_dropped_response();
             }
+            if let Some(tracker) = &health_outcome {
+                if status.is_success() {
+                    tracker.heal();
+                } else {
+                    tracker.disarm();
+                }
+            }
             Body::from(body_bytes)
         }
-        ForwardedBody::Stream(upstream) => provider_streaming_body(StreamingProviderResponse {
-            allocation_view,
-            parser_format,
-            leakage,
-            behavioral_detector,
-            upstream,
-            prefix_bytes,
-            entry,
-            config,
-            request_body,
-            dlp_notice: dlp_notice.clone(),
-            route_canonical,
-            session_id,
-            trace_id,
-            error_store,
-            judge_concurrency: judge_concurrency.clone(),
-            audit_store,
-            status,
-            observability_store: observability_store.clone(),
-            total_blocks,
-            provider_credentials,
-            logging_snapshot,
-            capacity_kill_switch,
-            session_denial_tracker,
-            session_is_explicit,
-            judge_client_root,
-            client_identity,
-            enforcement_mode,
-            pipeline,
-        }),
+        ForwardedBody::Stream(upstream) => provider_streaming_body_with_health(
+            StreamingProviderResponse {
+                allocation_view,
+                parser_format,
+                leakage,
+                behavioral_detector,
+                upstream,
+                prefix_bytes,
+                entry,
+                config,
+                request_body,
+                dlp_notice: dlp_notice.clone(),
+                route_canonical,
+                route_key,
+                session_id,
+                trace_id,
+                trace_store,
+                context_fit,
+                session_replay_store,
+                error_store,
+                judge_concurrency: judge_concurrency.clone(),
+                audit_store,
+                status,
+                observability_store: observability_store.clone(),
+                total_blocks,
+                approvals_runtime,
+                provider_credentials,
+                wrapper_credentials,
+                logging_snapshot,
+                approvals_kill_switch,
+                approvals_entitled,
+                session_denial_tracker,
+                session_is_explicit,
+                judge_client_root,
+                client_identity,
+                client_context,
+                wrapper_peer,
+                approval_scope,
+                enforcement_mode,
+                served_endpoint,
+                pipeline,
+            },
+            health_outcome,
+        ),
     };
     let mut response = Response::builder()
         .status(status)
         .body(body)
         .expect("response with byte body should build");
 
-    for (name, value) in headers.iter() {
-        if crate::forward::is_hop_by_hop_header(name) || name.as_str().starts_with("x-modelwarden-")
-        {
-            continue;
-        }
-        response.headers_mut().insert(name.clone(), value.clone());
-    }
+    crate::forward::copy_safe_upstream_response_headers(&headers, response.headers_mut(), true);
 
     response
 }
 
 pub(crate) const MAX_BRIDGED_STREAM_BYTES: usize = 50 * 1024 * 1024;
+
+/// Total time a buffered bridge collects a streamed upstream response
+/// (after-0.2.0 item 5). The client gets nothing until the bridge completes,
+/// so a long answer that is still streaming must not end at
+/// `buffered_body_timeout_secs`, the budget for reading a body that is not
+/// streamed; a higher `buffered_body_timeout_secs` still wins. A stall ends
+/// sooner, at `stream_idle_timeout_secs`.
+pub(crate) const MAX_BRIDGED_STREAM_SECS: u64 = 600;
+
+/// Size and time bounds of one buffered bridged stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BridgedStreamBounds {
+    max_bytes: usize,
+    /// Time for the whole collection, never reset per chunk.
+    total: Duration,
+    /// Longest wait for the next chunk, or `None` for the total alone.
+    idle: Option<Duration>,
+}
+
+impl BridgedStreamBounds {
+    /// The production bounds of a streamed upstream body. `forward.rs` streams
+    /// only an SSE response, ChatGPT SSE sent without its header, Gemini SSE
+    /// and Ollama NDJSON (review #25588); any other body arrives already read,
+    /// under `buffered_body_timeout_secs`. So every stream here gets
+    /// [`MAX_BRIDGED_STREAM_SECS`] (or `buffered_body_timeout_secs` if higher)
+    /// in total and `stream_idle_timeout_secs` between chunks.
+    fn for_stream(buffered_body_timeout_secs: u64, stream_idle_timeout_secs: u64) -> Self {
+        Self {
+            max_bytes: MAX_BRIDGED_STREAM_BYTES,
+            total: Duration::from_secs(buffered_body_timeout_secs.max(MAX_BRIDGED_STREAM_SECS)),
+            idle: Some(Duration::from_secs(stream_idle_timeout_secs)),
+        }
+    }
+}
+
+/// After-0.2.0 item 5 (review #25598, review #25600): one count-only report
+/// when the client goes away while the buffered bridge still collects the
+/// upstream stream, before the client has received anything. The provider,
+/// the two wire protocols, the seconds waited and the bytes received; never
+/// content. Armed only around the collector.
+struct BridgeClientGoneReport {
+    error_store:
+        Option<Arc<std::sync::Mutex<mw_core::observability::error_monitoring::ErrorStore>>>,
+    provider: String,
+    source: crate::protocol_bridge::WireProtocol,
+    target: crate::protocol_bridge::WireProtocol,
+    /// The collector's count of bytes received.
+    received: AtomicUsize,
+    started_at: std::time::Instant,
+    trace_id: Uuid,
+    armed: bool,
+}
+
+impl Drop for BridgeClientGoneReport {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        record_bridge_report(
+            &self.error_store,
+            ErrorSeverity::Info,
+            "buffered_stream_client_gone",
+            format!(
+                "Protocol bridge for {}: the client went away after {}s while the bridge buffered the stream ({} bytes received; {:?} to {:?})",
+                self.provider,
+                self.started_at.elapsed().as_secs(),
+                self.received.load(Ordering::Relaxed),
+                self.source,
+                self.target,
+            ),
+            self.trace_id,
+        );
+    }
+}
 
 enum BridgedStreamOutcome {
     Completed {
@@ -787,15 +1742,219 @@ enum BridgedStreamOutcome {
         failure: NativeStreamFailureKind,
         bytes_received: usize,
     },
+    /// The total bound passed with the stream still open.
+    TotalTimeout {
+        after: Duration,
+        bytes_received: usize,
+    },
+    /// No chunk arrived within the idle bound.
+    IdleTimeout {
+        idle: Duration,
+        bytes_received: usize,
+    },
+}
+
+/// [`collect_bridged_stream_counted`] with its own byte counter.
+#[cfg(test)]
+async fn collect_bridged_stream(
+    upstream: reqwest::Response,
+    prefix_bytes: Option<Vec<u8>>,
+    source_protocol: crate::protocol_bridge::WireProtocol,
+    parser_format: &ProviderFormat,
+    bounds: BridgedStreamBounds,
+    leakage: Option<&mut crate::output_leakage::runtime::LeakageObserver>,
+) -> BridgedStreamOutcome {
+    collect_bridged_stream_counted(
+        upstream,
+        prefix_bytes,
+        source_protocol,
+        parser_format,
+        bounds,
+        &AtomicUsize::new(0),
+        leakage,
+        true,
+        true,
+    )
+    .await
+}
+
+/// [`collect_bridged_stream_within`] under `bounds.total`, which is never
+/// reset per chunk; when it passes, a `TotalTimeout` with the bytes received
+/// so far. `received` keeps that count, for the caller's report too.
+#[allow(clippy::too_many_arguments)]
+async fn collect_bridged_stream_counted(
+    upstream: reqwest::Response,
+    prefix_bytes: Option<Vec<u8>>,
+    source_protocol: crate::protocol_bridge::WireProtocol,
+    parser_format: &ProviderFormat,
+    bounds: BridgedStreamBounds,
+    received: &AtomicUsize,
+    leakage: Option<&mut crate::output_leakage::runtime::LeakageObserver>,
+    enforce_eof_integrity: bool,
+    require_terminal_marker: bool,
+) -> BridgedStreamOutcome {
+    collect_bridged_stream_counted_with_detail(
+        upstream,
+        prefix_bytes,
+        source_protocol,
+        parser_format,
+        bounds,
+        received,
+        leakage,
+        enforce_eof_integrity,
+        require_terminal_marker,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_bridged_stream_counted_with_detail(
+    upstream: reqwest::Response,
+    prefix_bytes: Option<Vec<u8>>,
+    source_protocol: crate::protocol_bridge::WireProtocol,
+    parser_format: &ProviderFormat,
+    bounds: BridgedStreamBounds,
+    received: &AtomicUsize,
+    leakage: Option<&mut crate::output_leakage::runtime::LeakageObserver>,
+    enforce_eof_integrity: bool,
+    require_terminal_marker: bool,
+    in_band_error_detail: Option<&mut Option<crate::forward::OpeningSseError>>,
+) -> BridgedStreamOutcome {
+    match tokio::time::timeout(
+        bounds.total,
+        collect_bridged_stream_within(
+            upstream,
+            prefix_bytes,
+            source_protocol,
+            parser_format,
+            bounds,
+            received,
+            leakage,
+            enforce_eof_integrity,
+            require_terminal_marker,
+            in_band_error_detail,
+        ),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => BridgedStreamOutcome::TotalTimeout {
+            after: bounds.total,
+            bytes_received: received.load(Ordering::Relaxed),
+        },
+    }
+}
+
+pub(crate) async fn precollect_bridged_stream_for_failover(
+    response: &mut ForwardedResponse,
+    source_protocol: crate::protocol_bridge::WireProtocol,
+    target_protocol: crate::protocol_bridge::WireProtocol,
+    parser_format: &ProviderFormat,
+    timeouts: &mw_core::config::UpstreamTimeoutConfig,
+    safety_enabled: bool,
+) -> Result<(), PrecollectFailure> {
+    if matches!(response.body, ForwardedBody::Bytes(_)) {
+        return Ok(());
+    }
+    let prefix_bytes = response.prefix_bytes.take();
+    let body = std::mem::replace(&mut response.body, ForwardedBody::Bytes(Vec::new()));
+    let ForwardedBody::Stream(upstream) = body else {
+        response.body = body;
+        return Ok(());
+    };
+    let bounds = BridgedStreamBounds::for_stream(
+        timeouts.buffered_body_timeout_secs,
+        timeouts.stream_idle_timeout_secs,
+    );
+    let enforce_eof_integrity = safety_enabled;
+    let require_terminal_marker = safety_enabled
+        && !(source_protocol == crate::protocol_bridge::WireProtocol::Responses
+            && target_protocol == crate::protocol_bridge::WireProtocol::Responses);
+    let mut detail: Option<crate::forward::OpeningSseError> = None;
+    let outcome = collect_bridged_stream_counted_with_detail(
+        upstream,
+        prefix_bytes,
+        source_protocol,
+        parser_format,
+        bounds,
+        &AtomicUsize::new(0),
+        None,
+        enforce_eof_integrity,
+        require_terminal_marker,
+        Some(&mut detail),
+    )
+    .await;
+    match outcome {
+        BridgedStreamOutcome::Completed {
+            body,
+            buffered_stream,
+        } => {
+            response.body = ForwardedBody::Bytes(body);
+            response.precollected_bridged_sse = Some(buffered_stream);
+            Ok(())
+        }
+        BridgedStreamOutcome::InBandError { failure, .. } => {
+            if let Some(opening) = detail {
+                Err(PrecollectFailure {
+                    context_overflow: opening.context_overflow,
+                    upstream: crate::forward::UpstreamFailure {
+                        message: opening.message,
+                        retry_after_secs: opening.retry_after_secs,
+                        quota_exhausted: opening.quota_exhausted,
+                        status: opening.status,
+                        ..crate::forward::UpstreamFailure::from(String::new())
+                    },
+                })
+            } else {
+                Err(PrecollectFailure {
+                    context_overflow: false,
+                    upstream: crate::forward::UpstreamFailure {
+                        status: 503,
+                        ..crate::forward::UpstreamFailure::from(format!(
+                            "upstream returned 503: SSE {}",
+                            failure.classification()
+                        ))
+                    },
+                })
+            }
+        }
+        BridgedStreamOutcome::ReadError(message) | BridgedStreamOutcome::CapExceeded(message) => {
+            Err(PrecollectFailure {
+                context_overflow: false,
+                upstream: crate::forward::UpstreamFailure::from(message),
+            })
+        }
+        BridgedStreamOutcome::TotalTimeout {
+            after,
+            bytes_received,
+        } => Err(PrecollectFailure {
+            context_overflow: false,
+            upstream: crate::forward::UpstreamFailure::from(format!(
+                "upstream buffered stream timeout after {}s ({bytes_received} bytes received)",
+                after.as_secs()
+            )),
+        }),
+        BridgedStreamOutcome::IdleTimeout {
+            idle,
+            bytes_received,
+        } => Err(PrecollectFailure {
+            context_overflow: false,
+            upstream: crate::forward::UpstreamFailure::from(format!(
+                "upstream buffered stream idle timeout: no data for {}s ({bytes_received} bytes received)",
+                idle.as_secs()
+            )),
+        }),
+    }
 }
 
 /// Incrementally collect a bridged upstream stream, detecting SSE terminal
 /// events to stop early without waiting for EOF.
 ///
 /// Uses a `pending` SSE buffer for incremental frame parsing and a `collected`
-/// output buffer. The absolute `timeout_secs` deadline is enforced by the
-/// caller via `tokio::time::timeout` around this function; this function does
-/// not reset the timer per chunk.
+/// output buffer. The total bound is enforced by [`collect_bridged_stream`]
+/// around this function; `received` keeps the bytes received for its report.
+/// With `bounds.idle`, each wait for the next chunk is bounded too.
 ///
 /// Terminal rules (only complete parsed frames):
 /// - Responses: completed/done and non-operational incomplete terminal events
@@ -807,22 +1966,31 @@ enum BridgedStreamOutcome {
 /// On EOF: classify the pending suffix, then return collected non-error bytes.
 /// On read error: return `ReadError` with `upstream stream read failed` message.
 /// On cap: return `CapExceeded` before append.
-async fn collect_bridged_stream(
+/// On no chunk within `bounds.idle`: return `IdleTimeout`.
+#[allow(clippy::too_many_arguments)]
+async fn collect_bridged_stream_within(
     upstream: reqwest::Response,
     prefix_bytes: Option<Vec<u8>>,
     source_protocol: crate::protocol_bridge::WireProtocol,
     parser_format: &ProviderFormat,
-    max_bytes: usize,
+    bounds: BridgedStreamBounds,
+    received: &AtomicUsize,
     mut leakage: Option<&mut crate::output_leakage::runtime::LeakageObserver>,
+    enforce_eof_integrity: bool,
+    require_terminal_marker: bool,
+    mut in_band_error_detail: Option<&mut Option<crate::forward::OpeningSseError>>,
 ) -> BridgedStreamOutcome {
     use futures::StreamExt as _;
 
-    let upstream_declared_sse = crate::forward::is_sse_response(upstream.headers());
+    let max_bytes = bounds.max_bytes;
+    let upstream_headers = upstream.headers().clone();
+    let upstream_declared_sse = crate::forward::is_sse_response(&upstream_headers);
     let inspect_errors = upstream.status().is_success();
     let mut bytes_received = 0usize;
 
     let mut collected: Vec<u8> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
+    let mut saw_chat_finish_reason = false;
 
     // Process prefix bytes: cap-check before any append, then drain frames.
     if let Some(ref prefix) = prefix_bytes {
@@ -837,11 +2005,26 @@ async fn collect_bridged_stream(
             }
         }
         bytes_received = prefix.len();
+        received.store(bytes_received, Ordering::Relaxed);
         pending.extend_from_slice(prefix);
         let frames = drain_complete_sse_events(&mut pending);
         for frame in &frames {
+            if crate::stream_sse::parse_sse_strict(frame).is_err() {
+                return BridgedStreamOutcome::ReadError(
+                    "upstream SSE frame contained invalid UTF-8 bytes".to_string(),
+                );
+            }
             let disposition = stream_failure::classify_frame(frame, source_protocol, parser_format);
             if inspect_errors && let Some(NativeStreamDisposition::Failed(failure)) = disposition {
+                if let Some(detail_slot) = in_band_error_detail.as_deref_mut()
+                    && let Some(sse) = parse_sse(frame)
+                {
+                    *detail_slot = crate::forward::classify_opening_sse_frame(
+                        parser_format,
+                        &sse,
+                        &upstream_headers,
+                    );
+                }
                 return BridgedStreamOutcome::InBandError {
                     failure: failure.kind,
                     bytes_received,
@@ -849,6 +2032,11 @@ async fn collect_bridged_stream(
             }
             if let Some(observer) = leakage.as_mut() {
                 observer.observe_sse(frame).await;
+            }
+            if source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
+                && chat_sse_frame_has_finish_reason(frame)
+            {
+                saw_chat_finish_reason = true;
             }
             if is_terminal_sse_event(frame, source_protocol)
                 || matches!(
@@ -874,7 +2062,19 @@ async fn collect_bridged_stream(
 
     let mut stream = upstream.bytes_stream();
     loop {
-        match stream.next().await {
+        let next = match bounds.idle {
+            Some(idle) => match tokio::time::timeout(idle, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return BridgedStreamOutcome::IdleTimeout {
+                        idle,
+                        bytes_received,
+                    };
+                }
+            },
+            None => stream.next().await,
+        };
+        match next {
             Some(Ok(chunk)) => {
                 let total = collected
                     .len()
@@ -891,14 +2091,29 @@ async fn collect_bridged_stream(
                 }
 
                 bytes_received = bytes_received.saturating_add(chunk.len());
+                received.store(bytes_received, Ordering::Relaxed);
                 pending.extend_from_slice(&chunk);
                 let frames = drain_complete_sse_events(&mut pending);
                 for frame in &frames {
+                    if crate::stream_sse::parse_sse_strict(frame).is_err() {
+                        return BridgedStreamOutcome::ReadError(
+                            "upstream SSE frame contained invalid UTF-8 bytes".to_string(),
+                        );
+                    }
                     let disposition =
                         stream_failure::classify_frame(frame, source_protocol, parser_format);
                     if inspect_errors
                         && let Some(NativeStreamDisposition::Failed(failure)) = disposition
                     {
+                        if let Some(detail_slot) = in_band_error_detail.as_deref_mut()
+                            && let Some(sse) = parse_sse(frame)
+                        {
+                            *detail_slot = crate::forward::classify_opening_sse_frame(
+                                parser_format,
+                                &sse,
+                                &upstream_headers,
+                            );
+                        }
                         return BridgedStreamOutcome::InBandError {
                             failure: failure.kind,
                             bytes_received,
@@ -906,6 +2121,11 @@ async fn collect_bridged_stream(
                     }
                     if let Some(observer) = leakage.as_mut() {
                         observer.observe_sse(frame).await;
+                    }
+                    if source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
+                        && chat_sse_frame_has_finish_reason(frame)
+                    {
+                        saw_chat_finish_reason = true;
                     }
                     if is_terminal_sse_event(frame, source_protocol)
                         || matches!(
@@ -936,23 +2156,125 @@ async fn collect_bridged_stream(
                 ));
             }
             None => {
-                // EOF may carry a final SSE frame without a blank-line delimiter.
-                if inspect_errors
-                    && let Some(NativeStreamDisposition::Failed(failure)) =
-                        stream_failure::classify_frame(&pending, source_protocol, parser_format)
-                {
-                    return BridgedStreamOutcome::InBandError {
-                        failure: failure.kind,
-                        bytes_received,
-                    };
+                // Drain any complete final event (e.g., blank line ending in lone CR)
+                // or EOF-terminated frame without a trailing blank line.
+                let mut saw_terminal_at_eof = false;
+                let mut truncated_trailing_sse = false;
+                if !pending.is_empty() {
+                    if crate::stream_sse::is_one_complete_sse_event(&pending) {
+                        if crate::stream_sse::parse_sse_strict(&pending).is_err() {
+                            return BridgedStreamOutcome::ReadError(
+                                "upstream SSE frame contained invalid UTF-8 bytes".to_string(),
+                            );
+                        }
+                        let disposition = stream_failure::classify_frame(
+                            &pending,
+                            source_protocol,
+                            parser_format,
+                        );
+                        if inspect_errors
+                            && let Some(NativeStreamDisposition::Failed(failure)) = disposition
+                        {
+                            if let Some(detail_slot) = in_band_error_detail.as_deref_mut()
+                                && let Some(sse) = parse_sse(&pending)
+                            {
+                                *detail_slot = crate::forward::classify_opening_sse_frame(
+                                    parser_format,
+                                    &sse,
+                                    &upstream_headers,
+                                );
+                            }
+                            return BridgedStreamOutcome::InBandError {
+                                failure: failure.kind,
+                                bytes_received,
+                            };
+                        }
+                        if let Some(observer) = leakage.as_mut() {
+                            observer.observe_sse(&pending).await;
+                        }
+                        if source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
+                            && chat_sse_frame_has_finish_reason(&pending)
+                        {
+                            saw_chat_finish_reason = true;
+                        }
+                        if is_terminal_sse_event(&pending, source_protocol)
+                            || matches!(
+                                disposition,
+                                Some(
+                                    NativeStreamDisposition::Completed
+                                        | NativeStreamDisposition::Incomplete(_)
+                                )
+                            )
+                        {
+                            saw_terminal_at_eof = true;
+                        }
+                        collected.extend_from_slice(&pending);
+                    } else {
+                        if (upstream_declared_sse || pending.contains(&b':'))
+                            && crate::stream_sse::parse_sse_strict(&pending).is_err()
+                        {
+                            return BridgedStreamOutcome::ReadError(
+                                "upstream SSE frame contained invalid UTF-8 bytes".to_string(),
+                            );
+                        }
+                        if inspect_errors
+                            && let Some(NativeStreamDisposition::Failed(failure)) =
+                                stream_failure::classify_frame(
+                                    &pending,
+                                    source_protocol,
+                                    parser_format,
+                                )
+                        {
+                            if let Some(detail_slot) = in_band_error_detail.as_deref_mut()
+                                && let Some(sse) = parse_sse(&pending)
+                            {
+                                *detail_slot = crate::forward::classify_opening_sse_frame(
+                                    parser_format,
+                                    &sse,
+                                    &upstream_headers,
+                                );
+                            }
+                            return BridgedStreamOutcome::InBandError {
+                                failure: failure.kind,
+                                bytes_received,
+                            };
+                        }
+                        if let Some(observer) = leakage.as_mut() {
+                            observer.observe_sse(&pending).await;
+                        }
+                        collected.extend_from_slice(&pending);
+                        if upstream_declared_sse
+                            || (serde_json::from_slice::<Value>(&collected).is_err()
+                                && String::from_utf8_lossy(&collected).contains("data:"))
+                        {
+                            truncated_trailing_sse = true;
+                        }
+                    }
                 }
-                if let Some(observer) = leakage.as_mut() {
-                    observer.observe_sse(&pending).await;
-                }
-                collected.extend_from_slice(&pending);
                 let buffered_stream = !upstream_declared_sse
                     && serde_json::from_slice::<Value>(&collected).is_err()
                     && String::from_utf8_lossy(&collected).contains("data:");
+                let is_sse_stream = upstream_declared_sse || buffered_stream;
+                let requires_terminal_marker = matches!(
+                    parser_format,
+                    ProviderFormat::OpenAI
+                        | ProviderFormat::Anthropic
+                        | ProviderFormat::OpenAIResponses
+                );
+                let has_terminal_marker = saw_terminal_at_eof
+                    || (source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
+                        && saw_chat_finish_reason);
+                if inspect_errors
+                    && enforce_eof_integrity
+                    && is_sse_stream
+                    && requires_terminal_marker
+                    && (truncated_trailing_sse || (require_terminal_marker && !has_terminal_marker))
+                {
+                    return BridgedStreamOutcome::ReadError(
+                        "upstream SSE stream ended prematurely without a terminal event"
+                            .to_string(),
+                    );
+                }
                 return BridgedStreamOutcome::Completed {
                     body: collected,
                     buffered_stream,
@@ -962,48 +2284,65 @@ async fn collect_bridged_stream(
     }
 }
 
-/// Check if a complete SSE event frame is a terminal event for the given
-/// protocol.
-fn is_terminal_sse_event(raw_event: &[u8], protocol: crate::protocol_bridge::WireProtocol) -> bool {
-    let Some(sse) = parse_sse(raw_event) else {
+fn chat_sse_frame_has_finish_reason(raw_event: &[u8]) -> bool {
+    let Ok(Some(sse)) = crate::stream_sse::parse_sse_strict(raw_event) else {
         return false;
     };
+    let data = sse.data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    value
+        .pointer("/choices/0/finish_reason")
+        .or_else(|| value.pointer("/choices/0/finishReason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !matches!(reason, "network_error" | "error"))
+}
+
+/// Check if a complete SSE event frame is a terminal event for the given
+/// protocol. JSON `data.type` is strictly authoritative over `sse.event` (Bug 4).
+fn is_terminal_sse_event(raw_event: &[u8], protocol: crate::protocol_bridge::WireProtocol) -> bool {
+    let Ok(Some(sse)) = crate::stream_sse::parse_sse_strict(raw_event) else {
+        return false;
+    };
+    let data = sse.data.trim();
     match protocol {
         crate::protocol_bridge::WireProtocol::Responses => {
-            if let Some(ref event) = sse.event
-                && (event == "response.completed" || event == "response.done")
-            {
-                return true;
+            if !data.is_empty() && data != "[DONE]" {
+                if let Ok(value) = serde_json::from_str::<Value>(data) {
+                    let event_type = value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .or(sse.event.as_deref());
+                    return matches!(
+                        event_type,
+                        Some("response.completed" | "response.done" | "response.incomplete")
+                    );
+                }
+                return false;
             }
-            let data = sse.data.trim();
-            if !data.is_empty()
-                && data != "[DONE]"
-                && let Ok(value) = serde_json::from_str::<Value>(data)
-                && let Some(ty) = value.get("type").and_then(Value::as_str)
-                && (ty == "response.completed" || ty == "response.done")
-            {
-                return true;
-            }
-            false
+            matches!(
+                sse.event.as_deref(),
+                Some("response.completed" | "response.done" | "response.incomplete")
+            )
         }
         crate::protocol_bridge::WireProtocol::Messages => {
-            if let Some(ref event) = sse.event
-                && event == "message_stop"
-            {
-                return true;
+            if !data.is_empty() && data != "[DONE]" {
+                if let Ok(value) = serde_json::from_str::<Value>(data) {
+                    let event_type = value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .or(sse.event.as_deref());
+                    return event_type == Some("message_stop");
+                }
+                return false;
             }
-            let data = sse.data.trim();
-            if !data.is_empty()
-                && data != "[DONE]"
-                && let Ok(value) = serde_json::from_str::<Value>(data)
-                && let Some(ty) = value.get("type").and_then(Value::as_str)
-                && ty == "message_stop"
-            {
-                return true;
-            }
-            false
+            sse.event.as_deref() == Some("message_stop")
         }
-        crate::protocol_bridge::WireProtocol::ChatCompletions => sse.data.trim() == "[DONE]",
+        crate::protocol_bridge::WireProtocol::ChatCompletions => data == "[DONE]",
     }
 }
 
@@ -1014,7 +2353,7 @@ pub(crate) async fn provider_response_bridged(
     requested_model: &str,
     stream_response: bool,
 ) -> Response {
-    provider_response_bridged_with_request(
+    Box::pin(provider_response_bridged_with_request(
         context,
         source_protocol,
         target_protocol,
@@ -1022,488 +2361,741 @@ pub(crate) async fn provider_response_bridged(
         stream_response,
         None,
         false,
-    )
+    ))
     .await
 }
 
-/// `allow_streaming_bridge` is true only for an HTTP Responses client. It comes
-/// from the handler's route, never from the request, so a WebSocket client
-/// keeps the buffered bridge.
-pub(crate) async fn provider_response_bridged_with_request(
-    mut context: ProviderResponseContext<'_>,
+/// `allow_streaming_bridge` is true only for an HTTP Responses client. It
+/// comes from the handler's route, never from the request, so a WebSocket
+/// client keeps the buffered bridge (plan B1).
+pub(crate) fn provider_response_bridged_with_request<'a>(
+    mut context: ProviderResponseContext<'a>,
     source_protocol: crate::protocol_bridge::WireProtocol,
     target_protocol: crate::protocol_bridge::WireProtocol,
-    requested_model: &str,
+    requested_model: &'a str,
     stream_response: bool,
-    client_request_body: Option<&Value>,
+    client_request_body: Option<&'a Value>,
     allow_streaming_bridge: bool,
-) -> Response {
-    context.parser_format = source_protocol.response_parser_format(context.entry);
-    if let Some(error) = buffered_format::prepare(&mut context, target_protocol) {
-        return error;
-    }
-    if native_terminal_closes_source(context.entry)
-        && source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
-        && stream_response
-        && (200..300).contains(&context.response.status)
-        && matches!(&context.response.body, ForwardedBody::Stream(_))
-    {
-        let limit = context.config.streaming.max_incomplete_event_bytes;
-        let errors = context.error_store.clone();
-        let trace_id = context.trace_id;
-        let source_format = context.entry.format.clone();
-        let response = provider_response(context).await;
-        if source_format == ProviderFormat::Ollama {
-            return crate::native_ollama::client_stream::encode(
+) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+    Box::pin(async move {
+        context.parser_format = source_protocol.response_parser_format(context.entry);
+        if let Some(error) = buffered_format::prepare(&mut context, target_protocol) {
+            return error;
+        }
+        if native_terminal_closes_source(context.entry)
+            && source_protocol == crate::protocol_bridge::WireProtocol::ChatCompletions
+            && stream_response
+            && (200..300).contains(&context.response.status)
+            && matches!(&context.response.body, ForwardedBody::Stream(_))
+        {
+            let limit = context.config.streaming.max_incomplete_event_bytes;
+            let errors = context.error_store.clone();
+            let trace_id = context.trace_id;
+            let source_format = context.entry.format.clone();
+            let response = Box::pin(provider_response(context)).await;
+            if source_format == ProviderFormat::Ollama {
+                return crate::native_ollama::client_stream::encode(
+                    response,
+                    target_protocol,
+                    requested_model,
+                    limit,
+                    errors,
+                    trace_id,
+                );
+            }
+            return crate::native_ollama::client_stream::encode_with_source(
                 response,
                 target_protocol,
                 requested_model,
                 limit,
                 errors,
                 trace_id,
+                source_format,
             );
         }
-        return crate::native_ollama::client_stream::encode_with_source(
-            response,
-            target_protocol,
-            requested_model,
-            limit,
-            errors,
-            trace_id,
-            source_format,
-        );
-    }
-    if matches!(&context.response.body, ForwardedBody::Stream(_))
-        && should_stream_responses_bridge(
-            allow_streaming_bridge,
-            stream_response,
-            StatusCode::from_u16(context.response.status).unwrap_or(StatusCode::BAD_GATEWAY),
-            source_protocol,
-            target_protocol,
-            context.entry,
-            &context.parser_format,
-        )
-    {
-        // The native Chat pipeline keeps every safety decision (evaluation,
-        // holds, audit, trace, usage, replay). The encoder only re-frames its
-        // safety-processed output as Responses events.
-        let encoder_context = crate::bridge_responses_encoder::EncoderContext {
-            requested_model: requested_model.to_string(),
-            contiguous_tools: context.config.enabled,
-            max_incomplete_event_bytes: context.config.streaming.max_incomplete_event_bytes,
-            error_store: context.error_store.clone(),
-            trace_id: context.trace_id,
-            session_id: context.session_id.clone(),
-            provider_name: context.entry.name.clone(),
-            provider_model: upstream_request_model(context.entry, requested_model).to_string(),
-            route_model: requested_model.to_string(),
-            tool_names: crate::protocol_bridge::ResponsesToolNames::from_request(
-                client_request_body,
-            ),
-        };
-        let (mut parts, body) = provider_response(context).await.into_parts();
-        // The body is re-encoded: upstream length, type and encoding no
-        // longer describe it.
-        let upstream_headers = std::mem::take(&mut parts.headers);
-        let mut response = Response::from_parts(parts, body);
-        copy_bridged_headers(&upstream_headers, &mut response, true);
-        return crate::bridge_responses_encoder::encode(response, encoder_context);
-    }
-    let ProviderResponseContext {
-        allocation_view,
-        parser_format,
-        mut leakage,
-        behavioral_detector,
-        response,
-        entry,
-        config,
-        request_body,
-        dlp_notice,
-        route_canonical,
-        session_id,
-        trace_id,
-        pipeline,
-        wrapper,
-        judge_concurrency,
-        audit_store,
-        observability_store,
-        error_store,
-        total_blocks,
-        provider_credentials,
-        logging_snapshot,
-        capacity_kill_switch,
-        session_denial_tracker,
-        session_is_explicit,
-        judge_client_root,
-        client_identity,
-        enforcement_mode,
-    } = context;
-    let ForwardedResponse {
-        status,
-        headers,
-        body,
-        prefix_bytes,
-    } = response;
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let bridge_started_at = current_unix_ms();
-    let outcome = match body {
-        ForwardedBody::Bytes(body) => {
-            let buffered_stream = serde_json::from_slice::<Value>(&body).is_err()
-                && String::from_utf8_lossy(&body).contains("data:");
-            if status.is_success()
-                && buffered_stream
-                && let Some(failure) =
-                    stream_failure::first_failure(&body, source_protocol, &parser_format)
-            {
-                BridgedStreamOutcome::InBandError {
-                    failure,
-                    bytes_received: body.len(),
-                }
-            } else {
-                BridgedStreamOutcome::Completed {
-                    body,
-                    buffered_stream,
-                }
-            }
+        if matches!(&context.response.body, ForwardedBody::Stream(_))
+            && should_stream_responses_bridge(
+                allow_streaming_bridge,
+                stream_response,
+                StatusCode::from_u16(context.response.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                source_protocol,
+                target_protocol,
+                context.entry,
+                &context.parser_format,
+            )
+        {
+            // The native Chat pipeline keeps every safety decision (evaluation,
+            // holds, audit, trace, usage, replay). The encoder only re-frames its
+            // safety-processed output as Responses events.
+            let encoder_context = crate::bridge_responses_encoder::EncoderContext {
+                requested_model: requested_model.to_string(),
+                contiguous_tools: context.config.enabled && !context.config.audit_only,
+                max_incomplete_event_bytes: context.config.streaming.max_incomplete_event_bytes,
+                error_store: context.error_store.clone(),
+                trace_id: context.trace_id,
+                session_id: context.session_id.clone(),
+                provider_name: context.entry.name.clone(),
+                provider_model: upstream_request_model(context.entry, requested_model).to_string(),
+                route_model: requested_model.to_string(),
+                tool_names: crate::protocol_bridge::ResponsesToolNames::from_request(
+                    client_request_body,
+                ),
+            };
+            let (mut parts, body) = Box::pin(provider_response(context)).await.into_parts();
+            // The body is re-encoded: upstream length, type and encoding no
+            // longer describe it.
+            let upstream_headers = std::mem::take(&mut parts.headers);
+            let mut response = Response::from_parts(parts, body);
+            copy_bridged_headers(&upstream_headers, &mut response, true);
+            return crate::bridge_responses_encoder::encode(response, encoder_context);
         }
-        ForwardedBody::Stream(upstream) => {
-            if should_stream_bridge(stream_response, status, source_protocol, target_protocol) {
-                let bridge_context = BridgeStreamingContext {
-                    allocation_view,
-                    leakage,
-                    behavioral_detector,
-                    upstream,
-                    prefix_bytes,
-                    entry,
-                    config,
-                    request_body,
-                    route_canonical,
-                    dlp_notice: dlp_notice.clone(),
-                    session_id,
-                    trace_id,
-                    judge_concurrency,
-                    audit_store,
-                    status,
-                    observability_store,
-                    error_store,
-                    total_blocks,
-                    provider_credentials,
-                    logging_snapshot,
-                    // Remediation M3: the bridge Ask arm gets the kill-switch
-                    // gate (deny-fold) exactly like the native path.
-                    capacity_kill_switch,
-                    // Match native streaming assembly: a missing mirror is
-                    // fail-closed once an approvals runtime is attached.
-                    session_denial_tracker,
-                    session_is_explicit,
-                    judge_client_root,
-                    client_identity,
-                    enforcement_mode,
-                    // S9b: the bridge evaluates on the admitted template.
-                    pipeline,
-                };
-                let body = bridge_streaming_body(bridge_context);
-                let mut response = Response::builder()
-                    .status(status)
-                    .body(body)
-                    .expect("bridge streaming response should build");
-                copy_bridged_headers(&headers, &mut response, true);
-                return response;
+        if matches!(&context.response.body, ForwardedBody::Stream(_))
+            && should_stream_messages_bridge(
+                stream_response,
+                StatusCode::from_u16(context.response.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                source_protocol,
+                target_protocol,
+                context.entry,
+                &context.parser_format,
+            )
+        {
+            // Bug 13d: stream Chat/Responses <-> Messages incrementally through
+            // the native safety pipeline, then re-encode frame-by-frame.
+            let encoder_context = crate::bridge_messages_encoder::MessagesBridgeEncoderContext {
+                source_protocol,
+                target_protocol,
+                requested_model: requested_model.to_string(),
+                enforce_canonical_json: context.config.enabled && !context.config.audit_only,
+                max_incomplete_event_bytes: context.config.streaming.max_incomplete_event_bytes,
+                error_store: context.error_store.clone(),
+                trace_id: context.trace_id,
+                session_id: context.session_id.clone(),
+                provider_name: context.entry.name.clone(),
+                provider_model: upstream_request_model(context.entry, requested_model).to_string(),
+            };
+            let (mut parts, body) = Box::pin(provider_response(context)).await.into_parts();
+            let upstream_headers = std::mem::take(&mut parts.headers);
+            let mut response = Response::from_parts(parts, body);
+            copy_bridged_headers(&upstream_headers, &mut response, true);
+            return crate::bridge_messages_encoder::encode(response, encoder_context);
+        }
+        let ProviderResponseContext {
+            allocation_view,
+            parser_format,
+            mut leakage,
+            behavioral_detector,
+            response,
+            entry,
+            config,
+            request_body,
+            dlp_notice,
+            route_canonical,
+            route_key,
+            session_id,
+            trace_id,
+            pipeline,
+            wrapper,
+            judge_concurrency,
+            audit_store,
+            observability_store,
+            trace_store,
+            session_replay_store,
+            error_store,
+            total_blocks,
+            approvals_runtime,
+            provider_credentials,
+            wrapper_credentials,
+            logging_snapshot,
+            approvals_kill_switch,
+            approvals_entitled,
+            session_denial_tracker,
+            session_is_explicit,
+            judge_client_root,
+            client_identity,
+            client_context,
+            wrapper_peer,
+            approval_scope,
+            enforcement_mode,
+            served_endpoint,
+            context_fit,
+            health_outcome,
+        } = context;
+        let _ = (&approvals_runtime, &approvals_entitled);
+        let ForwardedResponse {
+            status,
+            headers,
+            body,
+            prefix_bytes,
+            opening_error: _,
+            precollected_bridged_sse,
+        } = response;
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        let bridge_started_at = current_unix_ms();
+        let outcome = match body {
+            ForwardedBody::Bytes(body) => {
+                let buffered_stream = precollected_bridged_sse.unwrap_or_else(|| {
+                    serde_json::from_slice::<Value>(&body).is_err()
+                        && String::from_utf8_lossy(&body).contains("data:")
+                });
+                if status.is_success()
+                    && precollected_bridged_sse.is_some()
+                    && let Some(observer) = leakage.as_mut()
+                {
+                    let mut offset = 0usize;
+                    while let Some((start, end)) =
+                        crate::stream_sse::next_sse_event_bounds(&body, offset, true)
+                    {
+                        observer.observe_sse(&body[start..end]).await;
+                        offset = end;
+                    }
+                }
+                if status.is_success()
+                    && buffered_stream
+                    && let Some(failure) =
+                        stream_failure::first_failure(&body, source_protocol, &parser_format)
+                {
+                    BridgedStreamOutcome::InBandError {
+                        failure,
+                        bytes_received: body.len(),
+                    }
+                } else {
+                    BridgedStreamOutcome::Completed {
+                        body,
+                        buffered_stream,
+                    }
+                }
             }
-            let timeout_secs = config.upstream_timeouts.buffered_body_timeout_secs;
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(timeout_secs),
-                collect_bridged_stream(
+            ForwardedBody::Stream(upstream) => {
+                if should_stream_bridge(stream_response, status, source_protocol, target_protocol) {
+                    let bridge_context = BridgeStreamingContext {
+                        allocation_view,
+                        leakage,
+                        behavioral_detector,
+                        upstream,
+                        prefix_bytes,
+                        entry,
+                        config,
+                        request_body,
+                        route_canonical: route_canonical.clone(),
+                        route_key: route_key.clone(),
+                        dlp_notice: dlp_notice.clone(),
+                        session_id,
+                        trace_id,
+                        judge_concurrency,
+                        audit_store,
+                        status,
+                        observability_store,
+                        trace_store,
+                        session_replay_store,
+                        error_store,
+                        total_blocks,
+                        approvals_runtime,
+                        provider_credentials,
+                        wrapper_credentials,
+                        logging_snapshot,
+                        // Remediation M3: the bridge Ask arm gets the kill-switch
+                        // gate (deny-fold) exactly like the native path.
+                        approvals_kill_switch,
+                        // Match native streaming assembly: a missing mirror is
+                        // fail-closed once an approvals runtime is attached.
+                        approvals_entitled: Some(
+                            approvals_entitled.unwrap_or_else(|| Arc::new(RwLock::new(false))),
+                        ),
+                        session_denial_tracker,
+                        session_is_explicit,
+                        judge_client_root,
+                        client_identity,
+                        client_context,
+                        wrapper_peer,
+                        approval_scope,
+                        enforcement_mode,
+                        served_endpoint,
+                        // S9b: the bridge evaluates on the admitted template.
+                        pipeline,
+                        health_outcome,
+                    };
+                    let body = bridge_streaming_body(bridge_context);
+                    let mut response = Response::builder()
+                        .status(status)
+                        .body(body)
+                        .expect("bridge streaming response should build");
+                    copy_bridged_headers(&headers, &mut response, true);
+                    return response;
+                }
+                let started_at = current_unix_ms();
+                let mut cancellation = BufferedBridgeCancellation {
+                    progress: None,
+                    record: config.enabled.then(|| {
+                        OwnedReplayRecord {
+                            store: session_replay_store.clone(),
+                            entry: entry.clone(),
+                            config: config.clone(),
+                            request_body: request_body.cloned(),
+                            // No response has been handed to the client, and upstream
+                            // fragments have not yet passed through safety evaluation.
+                            response_body: Vec::new(),
+                            session_id: session_id.clone(),
+                            trace_id: Uuid::nil(),
+                            trace_storage_receipt: None,
+                            status: StatusCode::from_u16(499).expect("499 is a valid status"),
+                            evaluations: Vec::new(),
+                            latency_ms: 0,
+                            route_canonical: route_canonical.clone(),
+                        }
+                    }),
+                    trace: (!trace_id.is_nil()).then(|| Trace {
+                        reasoning_effort: crate::forward::reasoning_effort_resolution(
+                            entry,
+                            request_body,
+                        ),
+                        // The fit belongs to the attempt that was served; this
+                        // salvage trace records that no answer was delivered.
+                        context_fit: None,
+                        trace_id,
+                        spans: vec![TraceSpan {
+                            span_id: Uuid::new_v4(),
+                            trace_id,
+                            parent_span_id: None,
+                            stage: TraceStage::ResponseStream,
+                            started_at,
+                            duration_ms: 0,
+                            status: SpanStatus::Skipped,
+                        }],
+                        started_at,
+                        completed_at: None,
+                        tool_call_count: 0,
+                        wire_format: entry.format.as_wire_format().to_string(),
+                        upstream_provider_name: entry.name.clone(),
+                        upstream_model: upstream_request_model(entry, requested_model).into(),
+                        route_model: route_canonical
+                            .clone()
+                            .unwrap_or_else(|| requested_model.to_string()),
+                    }),
+                    trace_store: trace_store.clone(),
+                    observability_store: observability_store.clone(),
+                    started_at: std::time::Instant::now(),
+                };
+                let bounds = BridgedStreamBounds::for_stream(
+                    config.upstream_timeouts.buffered_body_timeout_secs,
+                    config.upstream_timeouts.stream_idle_timeout_secs,
+                );
+                let mut client_gone = BridgeClientGoneReport {
+                    error_store: error_store.clone(),
+                    provider: entry.name.clone(),
+                    source: source_protocol,
+                    target: target_protocol,
+                    received: AtomicUsize::new(0),
+                    started_at: std::time::Instant::now(),
+                    trace_id,
+                    armed: true,
+                };
+                let enforce_eof_integrity = config.enabled;
+                let require_terminal_marker = config.enabled
+                    && !(source_protocol == crate::protocol_bridge::WireProtocol::Responses
+                        && target_protocol == crate::protocol_bridge::WireProtocol::Responses);
+                let outcome = Box::pin(collect_bridged_stream_counted(
                     upstream,
                     prefix_bytes,
                     source_protocol,
                     &parser_format,
-                    MAX_BRIDGED_STREAM_BYTES,
+                    bounds,
+                    &client_gone.received,
                     if status.is_success() {
                         leakage.as_mut()
                     } else {
                         None
                     },
+                    enforce_eof_integrity,
+                    require_terminal_marker,
+                ))
+                .await;
+                client_gone.armed = false;
+                // A received terminal outcome belongs to the normal/error path;
+                // only cancellation while awaiting the collector owns a 499 record.
+                cancellation.disarm();
+                outcome
+            }
+        };
+        let (raw_body, buffered_stream) = match outcome {
+            BridgedStreamOutcome::Completed {
+                body,
+                buffered_stream,
+            } => (body, buffered_stream),
+            BridgedStreamOutcome::ReadError(message) => {
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(503, &message, false);
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "stream_read",
+                    format!("Protocol bridge failed for {}: {message}", entry.name),
+                    trace_id,
+                );
+                return bridge_error_response(message, target_protocol);
+            }
+            BridgedStreamOutcome::CapExceeded(message) => {
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(503, &message, false);
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "stream_size_limit",
+                    format!("Protocol bridge failed for {}: {message}", entry.name),
+                    trace_id,
+                );
+                return bridge_error_response(message, target_protocol);
+            }
+            BridgedStreamOutcome::TotalTimeout {
+                after,
+                bytes_received,
+            } => {
+                let message = format!(
+                    "upstream buffered stream timeout after {}s ({bytes_received} bytes received)",
+                    after.as_secs()
+                );
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(503, &message, false);
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "buffered_stream_timeout",
+                    format!("Protocol bridge failed for {}: {message}", entry.name),
+                    trace_id,
+                );
+                return bridge_error_response(message, target_protocol);
+            }
+            BridgedStreamOutcome::IdleTimeout {
+                idle,
+                bytes_received,
+            } => {
+                let message = format!(
+                    "upstream buffered stream idle timeout: no data for {}s ({bytes_received} bytes received)",
+                    idle.as_secs()
+                );
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(503, &message, false);
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "buffered_stream_idle",
+                    format!("Protocol bridge failed for {}: {message}", entry.name),
+                    trace_id,
+                );
+                return bridge_error_response(message, target_protocol);
+            }
+            BridgedStreamOutcome::InBandError {
+                failure,
+                bytes_received,
+            } => {
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_native_stream_failure(NativeStreamFailure {
+                        kind: failure,
+                        context_overflow: false,
+                    });
+                }
+                return stream_failure::response(stream_failure::FailureContext {
+                    failure,
+                    bytes_received,
+                    source: source_protocol,
+                    target: target_protocol,
+                    entry,
+                    config,
+                    request_body,
+                    requested_model,
+                    route_canonical,
+                    session_id: &session_id,
+                    trace_id,
+                    started_at: bridge_started_at,
+                    error_store: &error_store,
+                    trace_store: &trace_store,
+                    replay_store: &session_replay_store,
+                })
+                .await;
+            }
+        };
+        let collapsed = if !config.enabled
+            && source_protocol == crate::protocol_bridge::WireProtocol::Responses
+        {
+            responses_sse_to_final_body_with_policy(&raw_body, false)
+        } else {
+            crate::protocol_bridge::collapse_stream(source_protocol, &raw_body)
+        };
+        let collapsed = match collapsed {
+            Ok(body) => body,
+            Err(error) => {
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(
+                        503,
+                        format!("upstream stream conversion failed: {error}"),
+                        false,
+                    );
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "stream_collapse",
+                    format!(
+                        "Protocol bridge failed to collapse {} response for {}: {error}",
+                        source_protocol.label(),
+                        entry.name
+                    ),
+                    trace_id,
+                );
+                return bridge_error_response(
+                    format!("upstream stream conversion failed: {error}"),
+                    target_protocol,
+                );
+            }
+        };
+        if buffered_stream {
+            record_bridge_report(
+                &error_store,
+                ErrorSeverity::Warning,
+                "buffered_stream_fallback",
+                format!(
+                    "{} bridge received buffered {} SSE for {}; converted before returning to {} client",
+                    bridge_direction(source_protocol, target_protocol),
+                    source_protocol.label(),
+                    entry.name,
+                    target_protocol.label()
                 ),
+                trace_id,
+            );
+        }
+
+        if !status.is_success() {
+            if !record_context_validation(&error_store, status, &collapsed, &entry.name, trace_id) {
+                let message = crate::forward::upstream_error_message(status.as_u16(), &collapsed);
+                let severity = if matches!(status.as_u16(), 400 | 404 | 409 | 422) {
+                    ErrorSeverity::Warning
+                } else {
+                    ErrorSeverity::Error
+                };
+                let classification = if severity == ErrorSeverity::Warning {
+                    "upstream_validation"
+                } else {
+                    "upstream_terminal"
+                };
+                record_bridge_report(
+                    &error_store,
+                    severity,
+                    classification,
+                    format!(
+                        "{} bridge upstream error for {}: {message}",
+                        bridge_direction(source_protocol, target_protocol),
+                        entry.name
+                    ),
+                    trace_id,
+                );
+            }
+            let mut response = Response::builder()
+                .status(status)
+                .body(Body::from(collapsed))
+                .expect("protocol bridge error response should build");
+            copy_bridged_headers(&headers, &mut response, false);
+            if let Some(tracker) = &health_outcome {
+                tracker.disarm();
+            }
+            return response;
+        }
+
+        let buffered_started_at = current_unix_time_millis();
+        let buffered_result = Box::pin(provider_buffered_body(BufferedProviderResponse {
+            allocation_view,
+            parser_format,
+            leakage,
+            behavioral_detector,
+            body: collapsed,
+            entry,
+            config,
+            request_body,
+            dlp_notice: dlp_notice.clone(),
+            route_canonical: route_canonical.clone(),
+            route_key: route_key.clone(),
+            session_id: &session_id,
+            trace_id,
+            pipeline,
+            context_fit: context_fit.clone(),
+            wrapper,
+            observability_store: observability_store.clone(),
+            trace_store: trace_store.clone(),
+            session_replay_store: session_replay_store.clone(),
+            total_blocks,
+            // The buffered bridge is a buffered response: like the native buffered
+            // path it never holds, but an Ask must still reach the approvals
+            // runtime (queue fallback, receipt, consume-once pre-approval) instead
+            // of folding silently with no pending entry.
+            approvals_runtime,
+            provider_credentials,
+            wrapper_credentials,
+            logging_snapshot,
+            approvals_kill_switch,
+            approvals_entitled,
+            session_denial_tracker,
+            session_is_explicit,
+            judge_client_root,
+            client_identity,
+            client_context,
+            wrapper_peer,
+            approval_scope,
+            enforcement_mode,
+            served_endpoint,
+            status,
+        }))
+        .await;
+        let (processed, limit_exceeded) = match buffered_result {
+            Ok(result) => result,
+            Err(failure) => {
+                return Box::pin(allocation_failure::buffered_response(
+                    allocation_failure::BufferedFailureContext {
+                        failure,
+                        protocol: target_protocol,
+                        entry,
+                        config,
+                        request_body,
+                        route_canonical,
+                        session_id: &session_id,
+                        trace_id,
+                        started_at: buffered_started_at,
+                        error_store: &error_store,
+                        trace_store: &trace_store,
+                        replay_store: &session_replay_store,
+                    },
+                ))
+                .await;
+            }
+        };
+        if limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit {
+            return session_denial_dropped_response();
+        }
+        let source_value = match serde_json::from_slice::<Value>(&processed) {
+            Ok(value) => value,
+            Err(error) => {
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "processed_response_json",
+                    format!(
+                        "Protocol bridge received invalid {} JSON from {} after safety processing: {error}",
+                        source_protocol.label(),
+                        entry.name
+                    ),
+                    trace_id,
+                );
+                return bridge_error_response(
+                    format!("processed upstream response was not valid JSON: {error}"),
+                    target_protocol,
+                );
+            }
+        };
+        let converted = if client_request_body.is_some() {
+            crate::protocol_bridge::convert_response_with_request(
+                source_protocol,
+                target_protocol,
+                source_value,
+                requested_model,
+                client_request_body,
             )
-            .await;
-            // A received terminal outcome belongs to the normal/error path;
-            // only cancellation while awaiting the collector owns a 499 record.
-            match outcome {
-                Err(_) => {
-                    let message = format!("upstream buffered stream timeout after {timeout_secs}s");
+        } else {
+            crate::protocol_bridge::convert_response(
+                source_protocol,
+                target_protocol,
+                source_value,
+                requested_model,
+            )
+        };
+        let target_value = match converted {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(tracker) = &health_outcome {
+                    tracker.cool_stream_error(
+                        503,
+                        format!("response conversion failed: {error}"),
+                        false,
+                    );
+                }
+                record_bridge_report(
+                    &error_store,
+                    ErrorSeverity::Error,
+                    "response_conversion",
+                    format!(
+                        "Protocol bridge failed to convert {} to {} for {}: {error}",
+                        source_protocol.label(),
+                        target_protocol.label(),
+                        entry.name
+                    ),
+                    trace_id,
+                );
+                return bridge_error_response(
+                    format!("response conversion failed: {error}"),
+                    target_protocol,
+                );
+            }
+        };
+        let final_body = if stream_response {
+            match crate::protocol_bridge::encode_stream(target_protocol, &target_value) {
+                Ok(body) => body,
+                Err(error) => {
+                    if let Some(tracker) = &health_outcome {
+                        tracker.cool_stream_error(
+                            503,
+                            format!("stream encoding failed: {error}"),
+                            false,
+                        );
+                    }
                     record_bridge_report(
                         &error_store,
                         ErrorSeverity::Error,
-                        "buffered_stream_timeout",
-                        format!("Protocol bridge failed for {}: {message}", entry.name),
+                        "stream_encoding",
+                        format!("Protocol bridge stream encoding failed: {error}"),
                         trace_id,
                     );
-                    return bridge_error_response(message, target_protocol);
+                    return bridge_error_response(
+                        format!("stream encoding failed: {error}"),
+                        target_protocol,
+                    );
                 }
-                Ok(outcome) => outcome,
             }
-        }
-    };
-    let (raw_body, buffered_stream) = match outcome {
-        BridgedStreamOutcome::Completed {
-            body,
-            buffered_stream,
-        } => (body, buffered_stream),
-        BridgedStreamOutcome::ReadError(message) => {
-            record_bridge_report(
-                &error_store,
-                ErrorSeverity::Error,
-                "stream_read",
-                format!("Protocol bridge failed for {}: {message}", entry.name),
-                trace_id,
-            );
-            return bridge_error_response(message, target_protocol);
-        }
-        BridgedStreamOutcome::CapExceeded(message) => {
-            record_bridge_report(
-                &error_store,
-                ErrorSeverity::Error,
-                "stream_size_limit",
-                format!("Protocol bridge failed for {}: {message}", entry.name),
-                trace_id,
-            );
-            return bridge_error_response(message, target_protocol);
-        }
-        BridgedStreamOutcome::InBandError {
-            failure,
-            bytes_received,
-        } => {
-            return stream_failure::response(stream_failure::FailureContext {
-                failure,
-                bytes_received,
-                source: source_protocol,
-                target: target_protocol,
-                entry,
-                config,
-                request_body,
-                requested_model,
-                route_canonical,
-                session_id: &session_id,
-                trace_id,
-                started_at: bridge_started_at,
-                error_store: &error_store,
-            })
-            .await;
-        }
-    };
-    let collapsed = match crate::protocol_bridge::collapse_stream(source_protocol, &raw_body) {
-        Ok(body) => body,
-        Err(error) => {
-            record_bridge_report(
-                &error_store,
-                ErrorSeverity::Error,
-                "stream_collapse",
-                format!(
-                    "Protocol bridge failed to collapse {} response for {}: {error}",
-                    source_protocol.label(),
-                    entry.name
-                ),
-                trace_id,
-            );
-            return bridge_error_response(
-                format!("upstream stream conversion failed: {error}"),
-                target_protocol,
-            );
-        }
-    };
-    if buffered_stream {
-        record_bridge_report(
-            &error_store,
-            ErrorSeverity::Warning,
-            "buffered_stream_fallback",
-            format!(
-                "{} bridge received buffered {} SSE for {}; converted before returning to {} client",
-                bridge_direction(source_protocol, target_protocol),
-                source_protocol.label(),
-                entry.name,
-                target_protocol.label()
-            ),
-            trace_id,
-        );
-    }
+        } else {
+            match serde_json::to_vec(&target_value) {
+                Ok(body) => body,
+                Err(error) => {
+                    if let Some(tracker) = &health_outcome {
+                        tracker.cool_stream_error(
+                            503,
+                            format!("response encoding failed: {error}"),
+                            false,
+                        );
+                    }
+                    record_bridge_report(
+                        &error_store,
+                        ErrorSeverity::Error,
+                        "response_encoding",
+                        format!("Protocol bridge response encoding failed: {error}"),
+                        trace_id,
+                    );
+                    return bridge_error_response(
+                        format!("response encoding failed: {error}"),
+                        target_protocol,
+                    );
+                }
+            }
+        };
 
-    if !status.is_success() {
-        if !record_context_validation(&error_store, status, &collapsed, &entry.name, trace_id) {
-            let message = crate::forward::upstream_error_message(status.as_u16(), &collapsed);
-            let severity = if matches!(status.as_u16(), 400 | 404 | 409 | 422) {
-                ErrorSeverity::Warning
-            } else {
-                ErrorSeverity::Error
-            };
-            let classification = if severity == ErrorSeverity::Warning {
-                "upstream_validation"
-            } else {
-                "upstream_terminal"
-            };
-            record_bridge_report(
-                &error_store,
-                severity,
-                classification,
-                format!(
-                    "{} bridge upstream error for {}: {message}",
-                    bridge_direction(source_protocol, target_protocol),
-                    entry.name
-                ),
-                trace_id,
-            );
-        }
         let mut response = Response::builder()
             .status(status)
-            .body(Body::from(collapsed))
-            .expect("protocol bridge error response should build");
-        copy_bridged_headers(&headers, &mut response, false);
-        return response;
-    }
-    let buffered_result = provider_buffered_body(BufferedProviderResponse {
-        allocation_view,
-        parser_format,
-        leakage,
-        behavioral_detector,
-        body: collapsed,
-        entry,
-        config,
-        request_body,
-        dlp_notice: dlp_notice.clone(),
-        route_canonical: route_canonical.clone(),
-        session_id: &session_id,
-        trace_id,
-        pipeline,
-        wrapper,
-        observability_store: observability_store.clone(),
-        total_blocks,
-        provider_credentials,
-        logging_snapshot,
-        session_denial_tracker,
-        session_is_explicit,
-        judge_client_root,
-        client_identity,
-        enforcement_mode,
-        status,
+            .body(Body::from(final_body))
+            .expect("protocol bridge response should build");
+        copy_bridged_headers(&headers, &mut response, stream_response);
+        if let Some(tracker) = &health_outcome {
+            tracker.heal();
+        }
+        response
     })
-    .await;
-    let (processed, limit_exceeded) = match buffered_result {
-        Ok(result) => result,
-        Err(failure) => {
-            return allocation_failure::buffered_response(
-                allocation_failure::BufferedFailureContext {
-                    failure,
-                    protocol: target_protocol,
-                    session_id: &session_id,
-                    trace_id,
-                    error_store: &error_store,
-                },
-            )
-            .await;
-        }
-    };
-    if limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit {
-        return session_denial_dropped_response();
-    }
-    let source_value = match serde_json::from_slice::<Value>(&processed) {
-        Ok(value) => value,
-        Err(error) => {
-            record_bridge_report(
-                &error_store,
-                ErrorSeverity::Error,
-                "processed_response_json",
-                format!(
-                    "Protocol bridge received invalid {} JSON from {} after safety processing: {error}",
-                    source_protocol.label(),
-                    entry.name
-                ),
-                trace_id,
-            );
-            return bridge_error_response(
-                format!("processed upstream response was not valid JSON: {error}"),
-                target_protocol,
-            );
-        }
-    };
-    let converted = if client_request_body.is_some() {
-        crate::protocol_bridge::convert_response_with_request(
-            source_protocol,
-            target_protocol,
-            source_value,
-            requested_model,
-            client_request_body,
-        )
-    } else {
-        crate::protocol_bridge::convert_response(
-            source_protocol,
-            target_protocol,
-            source_value,
-            requested_model,
-        )
-    };
-    let target_value = match converted {
-        Ok(value) => value,
-        Err(error) => {
-            record_bridge_report(
-                &error_store,
-                ErrorSeverity::Error,
-                "response_conversion",
-                format!(
-                    "Protocol bridge failed to convert {} to {} for {}: {error}",
-                    source_protocol.label(),
-                    target_protocol.label(),
-                    entry.name
-                ),
-                trace_id,
-            );
-            return bridge_error_response(
-                format!("response conversion failed: {error}"),
-                target_protocol,
-            );
-        }
-    };
-    let final_body = if stream_response {
-        match crate::protocol_bridge::encode_stream(target_protocol, &target_value) {
-            Ok(body) => body,
-            Err(error) => {
-                record_bridge_report(
-                    &error_store,
-                    ErrorSeverity::Error,
-                    "stream_encoding",
-                    format!("Protocol bridge stream encoding failed: {error}"),
-                    trace_id,
-                );
-                return bridge_error_response(
-                    format!("stream encoding failed: {error}"),
-                    target_protocol,
-                );
-            }
-        }
-    } else {
-        match serde_json::to_vec(&target_value) {
-            Ok(body) => body,
-            Err(error) => {
-                record_bridge_report(
-                    &error_store,
-                    ErrorSeverity::Error,
-                    "response_encoding",
-                    format!("Protocol bridge response encoding failed: {error}"),
-                    trace_id,
-                );
-                return bridge_error_response(
-                    format!("response encoding failed: {error}"),
-                    target_protocol,
-                );
-            }
-        }
-    };
-
-    let mut response = Response::builder()
-        .status(status)
-        .body(Body::from(final_body))
-        .expect("protocol bridge response should build");
-    copy_bridged_headers(&headers, &mut response, stream_response);
-    response
 }
 
 fn bridge_direction(
@@ -1553,6 +3145,35 @@ fn should_stream_responses_bridge(
         && target == crate::protocol_bridge::WireProtocol::Responses
         && *parser_format == ProviderFormat::OpenAI
         && !native_terminal_closes_source(entry)
+}
+
+/// Incremental streaming bridge for `ChatCompletions <-> Messages` and
+/// `Responses <-> Messages` (Antinomy #010 Bug 13d).
+fn should_stream_messages_bridge(
+    stream_response: bool,
+    status: StatusCode,
+    source: crate::protocol_bridge::WireProtocol,
+    target: crate::protocol_bridge::WireProtocol,
+    entry: &mw_core::types::ProviderEntry,
+    parser_format: &ProviderFormat,
+) -> bool {
+    if !stream_response || !status.is_success() || native_terminal_closes_source(entry) {
+        return false;
+    }
+    if !crate::bridge_messages_encoder::supports_incremental_pair(source, target) {
+        return false;
+    }
+    match source {
+        crate::protocol_bridge::WireProtocol::ChatCompletions => {
+            *parser_format == ProviderFormat::OpenAI
+        }
+        crate::protocol_bridge::WireProtocol::Messages => {
+            *parser_format == ProviderFormat::Anthropic
+        }
+        crate::protocol_bridge::WireProtocol::Responses => {
+            *parser_format == ProviderFormat::OpenAIResponses
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1616,7 +3237,7 @@ mod responses_bridge_predicate_tests {
         };
         assert!(check(base), "HTTP Responses client on a Chat upstream");
 
-        // `allow` is false for WebSocket clients.
+        // `allow` is false for WebSocket clients (B1).
         for (allow, stream, expected) in [(false, true, false), (true, false, false)] {
             let mut case = base;
             case.allow = allow;
@@ -1655,17 +3276,7 @@ mod responses_bridge_predicate_tests {
 }
 
 fn copy_bridged_headers(headers: &HeaderMap, response: &mut Response, stream_response: bool) {
-    for (name, value) in headers.iter() {
-        if crate::forward::is_hop_by_hop_header(name)
-            || name.as_str().starts_with("x-modelwarden-")
-            || *name == header::CONTENT_LENGTH
-            || *name == header::CONTENT_TYPE
-            || *name == header::CONTENT_ENCODING
-        {
-            continue;
-        }
-        response.headers_mut().insert(name.clone(), value.clone());
-    }
+    crate::forward::copy_safe_upstream_response_headers(headers, response.headers_mut(), false);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(if stream_response {
@@ -1771,6 +3382,13 @@ fn bridge_error_response(
 }
 
 pub(crate) fn responses_sse_to_final_body(body: &[u8]) -> Result<Vec<u8>, String> {
+    responses_sse_to_final_body_with_policy(body, true)
+}
+
+fn responses_sse_to_final_body_with_policy(
+    body: &[u8],
+    enforce_completion: bool,
+) -> Result<Vec<u8>, String> {
     let mut buffer = body.to_vec();
     let mut events = drain_complete_sse_events(&mut buffer);
     if !buffer.is_empty() {
@@ -1780,20 +3398,23 @@ pub(crate) fn responses_sse_to_final_body(body: &[u8]) -> Result<Vec<u8>, String
     let mut accumulator = ResponsesSseAccumulator::default();
     let mut saw_sse = false;
     for raw_event in events {
-        let Some(sse) = parse_sse(&raw_event) else {
-            continue;
+        let sse = match crate::stream_sse::parse_sse_strict(&raw_event) {
+            Ok(Some(sse)) => sse,
+            Ok(None) => continue,
+            Err(error) => return Err(format!("invalid UTF-8 in Responses SSE: {error}")),
         };
         saw_sse = true;
         let data = sse.data.trim();
         if data.is_empty() || data == "[DONE]" {
             continue;
         }
-        let value = serde_json::from_str::<Value>(data)
+        let value = crate::providers::parse_json_value_checking_tool_dups(data)
             .map_err(|error| format!("invalid Responses SSE JSON: {error}"))?;
-        let event_type = sse
-            .event
-            .as_deref()
-            .or_else(|| value.get("type").and_then(Value::as_str));
+        // Bug 4: JSON `data.type` is strictly authoritative over `sse.event`.
+        let event_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(sse.event.as_deref());
         accumulator.apply(event_type, &value);
         if accumulator.final_response.is_some() {
             break;
@@ -1803,13 +3424,15 @@ pub(crate) fn responses_sse_to_final_body(body: &[u8]) -> Result<Vec<u8>, String
     if !saw_sse {
         return Ok(body.to_vec());
     }
-    accumulator.finish()
+    accumulator.finish(enforce_completion)
 }
 
 #[derive(Default)]
 struct ResponsesSseAccumulator {
     final_response: Option<Value>,
     output: BTreeMap<usize, Value>,
+    done_indices: std::collections::HashSet<usize>,
+    conflict_indices: std::collections::HashSet<usize>,
 }
 
 impl ResponsesSseAccumulator {
@@ -1820,10 +3443,17 @@ impl ResponsesSseAccumulator {
                     self.final_response = Some(response.clone());
                 }
             }
-            Some("response.output_item.added") | Some("response.output_item.done") => {
+            Some("response.output_item.added") => {
                 if let Some(item) = value.get("item") {
                     self.output
                         .insert(responses_output_index(value), item.clone());
+                }
+            }
+            Some("response.output_item.done") => {
+                if let Some(item) = value.get("item") {
+                    let index = responses_output_index(value);
+                    self.output.insert(index, item.clone());
+                    self.done_indices.insert(index);
                 }
             }
             Some("response.output_text.delta") => {
@@ -1950,6 +3580,7 @@ impl ResponsesSseAccumulator {
     }
 
     fn set_custom_input_done(&mut self, value: &Value) {
+        let index = responses_output_index(value);
         let input = value
             .get("input")
             .or_else(|| value.get("arguments"))
@@ -1957,27 +3588,57 @@ impl ResponsesSseAccumulator {
             .unwrap_or_else(|| json!(""));
         let item = self
             .output
-            .entry(responses_output_index(value))
+            .entry(index)
             .or_insert_with(responses_custom_item);
         ensure_custom_item_identity(item, value);
         if let Some(object) = item.as_object_mut() {
-            // The done payload is the complete input and replaces all
-            // previously accumulated deltas. Preserve valid raw strings as
-            // strings rather than parsing them as function arguments.
+            // Defect #3: do NOT silently overwrite conflicting deltas and do
+            // NOT mark `done_indices` here — only `response.output_item.done`
+            // closes the item (uncompleted items are dropped on truncated EOF).
+            let existing_nonempty = object
+                .get("input")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let (Some(existing), Some(done_str)) = (existing_nonempty, input.as_str())
+                && existing != done_str
+            {
+                self.conflict_indices.insert(index);
+            }
             object.insert("input".into(), input);
         }
     }
 
-    fn finish(self) -> Result<Vec<u8>, String> {
+    fn finish(self, enforce_completion: bool) -> Result<Vec<u8>, String> {
+        let truncated = self.final_response.is_none();
         let mut response = self.final_response.unwrap_or_else(|| {
+            // Bug 8: never mask a truncated SSE stream (missing response.completed/done)
+            // as `"status": "completed"`.
             json!({
                 "id": "resp-modelwarden-bridge",
                 "object": "response",
                 "created_at": current_unix_time(),
-                "status": "completed"
+                "status": "incomplete",
+                "incomplete_details": {"reason": "stream_truncated"}
             })
         });
-        let output = self.output.into_values().collect::<Vec<_>>();
+        let output = self
+            .output
+            .into_iter()
+            .filter(|(idx, item)| {
+                if !enforce_completion {
+                    return true;
+                }
+                if self.conflict_indices.contains(idx) {
+                    return false;
+                }
+                if truncated && crate::builtin_items::is_client_executed_item(item) {
+                    self.done_indices.contains(idx)
+                } else {
+                    true
+                }
+            })
+            .map(|(_, item)| item)
+            .collect::<Vec<_>>();
         if !output.is_empty()
             && response
                 .get("output")
@@ -2096,25 +3757,121 @@ struct BufferedProviderResponse<'a> {
     request_body: Option<&'a serde_json::Value>,
     dlp_notice: Option<String>,
     route_canonical: Option<String>,
+    route_key: Option<String>,
     session_id: &'a str,
     trace_id: Uuid,
     pipeline: Arc<crate::pipeline::template::PipelineTemplate>,
+    /// The output cap the bridge lowered for this request, when it did.
+    context_fit: Option<mw_core::observability::ContextFit>,
     behavioral_detector: Option<crate::pipeline::SharedBehavioralDetector>,
     wrapper: Arc<dyn WrapperClient + Send + Sync>,
+    #[allow(dead_code)]
     status: StatusCode,
     observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    session_replay_store: Option<Arc<RwLock<SessionReplayStore>>>,
     total_blocks: Option<Arc<AtomicU64>>,
+    /// Approvals runtime. The buffered path itself never holds (plan T12.2
+    /// — process_response is atomic, in-band URL would be a receipt at
+    /// best); the runtime is consulted for the pre-approval cache and queue
+    /// receipt in `provider_buffered_body`.
+    approvals_runtime: Option<Arc<crate::streaming::ApprovalsRuntime>>,
+    /// Immutable request policy for licensed judge credentials.
+    /// The request's Judge lease (§10.7.1); `None` keeps the template's gate.
     provider_credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
+    #[expect(dead_code, reason = "buffered path never holds (plan T12.2)")]
+    approvals_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
+    #[expect(dead_code, reason = "buffered path never holds (plan T12.2)")]
+    approvals_entitled: Option<Arc<RwLock<bool>>>,
     pub(crate) session_denial_tracker: Option<Arc<mw_core::SessionDenialTracker>>,
     pub(crate) session_is_explicit: bool,
     /// Agent working directory for judge file reads (header or request).
     pub(crate) judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
-    /// The request's terminal identity, display only.
+    /// The request's terminal identity (user04), display only.
     pub(crate) client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
-    /// The session/global mode that shaped this request's enforcement, display
-    /// only.
+    /// Optional redacted correlation context for out-of-process extensions.
+    pub(crate) client_context: Option<mw_core::types::ClientContext>,
+    /// Wave H2: per-request remote wrapper peer selection and caller IP.
+    pub(crate) wrapper_peer: WrapperPeerContext,
+    pub(crate) approval_scope: mw_core::approvals::ApprovalScope,
+    /// The session/global mode that shaped this request's enforcement (U1),
+    /// display only.
     pub(crate) enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
+    /// The endpoint the client called, for its danger-tier ceiling (14.8).
+    pub(crate) served_endpoint: mw_core::policy_rules::ServedEndpoint,
+}
+
+async fn retained_trace_id(trace_store: &Option<Arc<RwLock<TraceStore>>>, requested: Uuid) -> Uuid {
+    if requested.is_nil() {
+        return Uuid::nil();
+    }
+    let Some(store) = trace_store else {
+        return Uuid::nil();
+    };
+    if store.read().await.get(requested).is_some() {
+        requested
+    } else {
+        Uuid::nil()
+    }
+}
+
+/// The trace a tool-less answer gets when its output cap was fitted.
+///
+/// Deliberately outside the pipeline: `apply_pipeline`'s empty-call shortcut
+/// returns the response without taking the per-session gate lock, a Judge
+/// licence slot, the allocation and credential scopes or any evaluator, and a
+/// fit only lowers an output cap, so nothing may be evaluated for it. The shape
+/// is what `record_pipeline_trace` writes for a request that arrives with no
+/// calls — one root safety span, no stage spans — with `context_fit` set. The
+/// trace is written only when tracing is on (`trace_id` non-nil) and a store is
+/// attached, exactly like the pipeline's own write.
+///
+/// Nothing here can fail or change the answer (Reviewer, r3): the function returns
+/// `()`, holds no `Result`, unwraps nothing, and `TraceStore::push` neither
+/// returns an error nor panics — the store logs its own persistence failures.
+/// The response bytes returned by the shortcut are the upstream's, untouched.
+async fn record_fitted_shortcut_trace(
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    trace_id: Uuid,
+    entry: &mw_core::types::ProviderEntry,
+    parser_format: &ProviderFormat,
+    request_body: Option<&serde_json::Value>,
+    route_canonical: Option<&str>,
+    context_fit: &mw_core::observability::ContextFit,
+) {
+    let Some(trace_store) = trace_store else {
+        return;
+    };
+    if trace_id.is_nil() {
+        return;
+    }
+    let started_at = current_unix_ms();
+    let route_model = request_model(request_body).unwrap_or(&entry.model);
+    let span = mw_core::observability::trace::make_span(
+        trace_id,
+        None,
+        TraceStage::SafetyPipeline,
+        started_at,
+        0,
+        SpanStatus::Success,
+    );
+    trace_store.write().await.push(Trace {
+        reasoning_effort: crate::forward::reasoning_effort_resolution(entry, request_body),
+        context_fit: Some(context_fit.clone()),
+        trace_id,
+        spans: vec![span],
+        started_at,
+        completed_at: Some(started_at),
+        tool_call_count: 0,
+        wire_format: audit_response_format(entry, parser_format)
+            .as_wire_format()
+            .to_string(),
+        upstream_provider_name: entry.name.clone(),
+        upstream_model: upstream_request_model(entry, route_model).into(),
+        route_model: route_canonical.unwrap_or(route_model).to_string(),
+    });
 }
 
 async fn provider_buffered_body(
@@ -2131,62 +3888,210 @@ async fn provider_buffered_body(
         request_body,
         dlp_notice,
         route_canonical,
+        route_key,
         session_id,
         trace_id,
         pipeline,
         wrapper,
         status,
-        observability_store: _observability_store,
+        observability_store,
+        trace_store,
+        session_replay_store,
         total_blocks,
+        approvals_runtime: approvals_runtime_ref,
         provider_credentials,
+        wrapper_credentials,
         logging_snapshot,
+        approvals_kill_switch: _,
+        approvals_entitled: _,
         session_denial_tracker,
         session_is_explicit,
         judge_client_root,
         client_identity,
+        client_context,
+        wrapper_peer,
+        approval_scope,
         enforcement_mode,
+        served_endpoint,
+        context_fit,
     } = context;
 
     Ok(if config.enabled && status.is_success() {
-        // Inspect leakage before the same admitted safety pipeline. Its
-        // allocation/credential scopes retain their cancellation behavior.
+        // Own a truthful cancellation outcome before the first asynchronous
+        // bookkeeping write. The completed upstream bytes have not yet passed
+        // through safety and must never be copied into a cancelled Replay.
+        let started_at = std::time::Instant::now();
+        let preprocessing_started_at = current_unix_ms();
+        let mut replay_entry = entry.clone();
+        replay_entry.format = audit_response_format(entry, &parser_format);
+        let mut cancellation = BufferedBridgeCancellation {
+            record: Some(OwnedReplayRecord {
+                store: session_replay_store.clone(),
+                entry: replay_entry.clone(),
+                config: config.clone(),
+                request_body: request_body.cloned(),
+                response_body: Vec::new(),
+                session_id: session_id.to_string(),
+                trace_id: Uuid::nil(),
+                trace_storage_receipt: None,
+                status: StatusCode::from_u16(499).expect("499 is a valid status"),
+                evaluations: Vec::new(),
+                latency_ms: 0,
+                route_canonical: route_canonical.clone(),
+            }),
+            progress: None,
+            trace: (!trace_id.is_nil()).then(|| Trace {
+                reasoning_effort: crate::forward::reasoning_effort_resolution(entry, request_body),
+                context_fit: context_fit.clone(),
+                trace_id,
+                spans: vec![mw_core::observability::trace::make_span(
+                    trace_id,
+                    None,
+                    TraceStage::ResponsePreprocessing,
+                    preprocessing_started_at,
+                    0,
+                    SpanStatus::Skipped,
+                )],
+                started_at: preprocessing_started_at,
+                completed_at: None,
+                tool_call_count: 0,
+                wire_format: replay_entry.format.as_wire_format().into(),
+                upstream_provider_name: entry.name.clone(),
+                upstream_model: upstream_request_model(
+                    entry,
+                    request_model(request_body).unwrap_or(&entry.model),
+                )
+                .into(),
+                route_model: route_canonical
+                    .clone()
+                    .unwrap_or_else(|| request_model(request_body).unwrap_or(&entry.model).into()),
+            }),
+            trace_store: trace_store.clone(),
+            observability_store: observability_store.clone(),
+            started_at,
+        };
         if let Some(observer) = leakage.as_mut()
             && let Ok(value) = serde_json::from_slice::<Value>(&body)
         {
             observer.observe_json(&value, false).await;
         }
-
-        let progress = Arc::new(std::sync::Mutex::new(
-            crate::pipeline::trace_timing::CancellationProgress::default(),
-        ));
-        let (mut body, evaluations, _builtin_items) = apply_pipeline(
-            body,
+        let cache_summary = record_token_usage_from_body_with_journal_route(
+            &body,
             entry,
-            &parser_format,
-            config,
             request_body,
-            route_canonical.clone(),
-            session_id,
-            session_is_explicit,
-            judge_client_root.clone(),
-            client_identity.clone(),
-            enforcement_mode,
-            trace_id,
-            pipeline,
-            wrapper,
-            total_blocks,
-            provider_credentials,
-            logging_snapshot,
-            behavioral_detector,
-            allocation_view,
-            progress,
+            route_canonical.as_deref(),
+            route_canonical.as_deref().or(route_key.as_deref()),
+            &observability_store,
         )
-        .await?;
+        .await;
+
+        let original_response_body = body.clone();
+        let (mut body, evaluations, builtin_items, legacy_call) = {
+            let progress = Arc::new(std::sync::Mutex::new(
+                crate::pipeline::trace_timing::CancellationProgress::default(),
+            ));
+            let pipeline_started_at = current_unix_ms();
+            cancellation.progress = Some(progress.clone());
+            if let Some(trace) = cancellation.trace.as_mut() {
+                trace.started_at = pipeline_started_at;
+                trace.spans[0].stage = TraceStage::SafetyPipeline;
+                trace.spans[0].started_at = pipeline_started_at;
+            }
+            let result = Box::pin(apply_pipeline(
+                body,
+                entry,
+                &parser_format,
+                config,
+                request_body,
+                route_canonical.clone(),
+                session_id,
+                session_is_explicit,
+                judge_client_root.clone(),
+                client_identity.clone(),
+                client_context.clone(),
+                wrapper_peer.clone(),
+                enforcement_mode,
+                served_endpoint,
+                trace_id,
+                pipeline.clone(),
+                wrapper,
+                total_blocks,
+                &cache_summary,
+                provider_credentials,
+                wrapper_credentials,
+                logging_snapshot.clone(),
+                behavioral_detector,
+                allocation_view,
+                progress,
+                context_fit,
+            ))
+            .await;
+            cancellation.disarm();
+            result?
+        };
+        // BUG-014-06: outbound model-response DLP (`dlp_egress`) runs AFTER
+        // `apply_pipeline` so safety evaluation sees raw tool calls while
+        // emitted model responses never leak configured secrets/PII.
+        if config.dlp.enabled
+            && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
+        {
+            let engine = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+            let scan = crate::dlp_inspect::inspect_outbound_response(
+                engine.as_ref(),
+                &config.dlp,
+                &mut value,
+            );
+            if scan.redacted_span_count > 0
+                && let Ok(serialized) = serde_json::to_vec(&value)
+            {
+                body = serialized;
+            }
+            if !scan.result.is_clear()
+                && let Some(ref logging) = logging_snapshot
+            {
+                let categories: Vec<String> =
+                    scan.category_strs().into_iter().map(String::from).collect();
+                let event = mw_core::types::AuditEvent {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    event_id: Uuid::new_v4(),
+                    trace_id: Some(trace_id),
+                    session_id: session_id.to_string(),
+                    provider: entry.name.clone(),
+                    model: route_canonical
+                        .clone()
+                        .unwrap_or_else(|| entry.model.clone()),
+                    tool_name: "response".into(),
+                    tool_args_redacted: serde_json::json!({
+                        "truncated": scan.result.truncated,
+                        "matched_fields": scan.matched_pointers,
+                    }),
+                    heuristic_result: format!("dlp_{}", scan.verdict_str()),
+                    final_action: "Allow".into(),
+                    risk_level: "low".into(),
+                    wire_format: format!("{:?}", parser_format),
+                    decision_source: "dlp_egress".into(),
+                    dlp_verdict: Some(scan.verdict_str().to_string()),
+                    dlp_categories: categories,
+                    dlp_action: Some(scan.action_str().to_string()),
+                    dlp_redacted_span_count: scan.redacted_span_count,
+                    client_identity: client_identity.as_ref().map(|id| Box::new((**id).clone())),
+                    ..Default::default()
+                };
+                let _ = crate::audit_runtime::record_with_error_sink(
+                    config,
+                    &event,
+                    None,
+                    "dlp_egress",
+                    logging.as_ref(),
+                )
+                .await;
+            }
+        }
 
         let mut limit_exceeded = false;
         if let Some(tracker) = session_denial_tracker.as_ref() {
-            // A private turn ID deduplicates the denial batch independently
-            // of the selected-response audit/error correlation ID.
+            // Free requests deliberately have no trace ID. A private turn ID
+            // still deduplicates a batch without merging separate responses.
             let denial_turn_id = Uuid::new_v4().to_string();
             let scope_key = if session_is_explicit {
                 session_id.to_string()
@@ -2197,7 +4102,7 @@ async fn provider_buffered_body(
             // Decide once for the complete batch: an earlier allowed tool must
             // not clear a preceding turn's strike if this turn also denies.
             // Capacity, kill-switch and deadline outcomes neither strike nor
-            // reset the streak.
+            // reset the streak (S-8).
             let counted = || {
                 evaluations
                     .iter()
@@ -2217,20 +4122,419 @@ async fn provider_buffered_body(
             }
         }
 
+        // Buffered approvals handoff (moat-expansion T12.2, remediation C3):
+        // the buffered path NEVER holds (process_response is atomic —
+        // in-band flush-early is impossible). EVERY non-Off approvals mode
+        // auto-falls-back to queue — a hold-mode config with a buffered
+        // client previously skipped registration entirely (no receipt, no
+        // dashboard entry). Register a queue entry (dashboard visibility +
+        // pre-approve cache for the retry) and make the removal explanation
+        // a RECEIPT carrying the approval URL.
+        if config.enabled
+            && !config.audit_only
+            && config.approvals.mode != mw_core::config::ApprovalsMode::Off
+            && evaluations
+                .iter()
+                .any(|e| matches!(e.final_action, mw_core::types::FinalAction::Ask))
+            && let Some(approvals_runtime) = approvals_runtime_ref.as_ref()
+        {
+            let mut body_value = match serde_json::from_slice::<Value>(&body) {
+                Ok(value) => value,
+                Err(_) => Value::Null,
+            };
+            if !body_value.is_null() {
+                // Built-in items (plan §7, S1b): the Ask views of one item
+                // share one item-level approval, keyed by the item.
+                let mut builtin_handled = std::collections::HashSet::new();
+                for evaluation in &evaluations {
+                    if !matches!(evaluation.final_action, mw_core::types::FinalAction::Ask) {
+                        continue;
+                    }
+                    let builtin = evaluation.tool_call.index.and_then(|index| {
+                        builtin_items.get(&(index, evaluation.tool_call.call_id.clone()))
+                    });
+                    // The item's approval carries the item-level call and the
+                    // first asking view's verdict (judge reasoning, context).
+                    let item_evaluation;
+                    let evaluation = match builtin {
+                        Some(record) => {
+                            // At most one registration per item. An item that
+                            // was refused or removed stays as it is.
+                            if !builtin_handled.insert(record.key()) {
+                                continue;
+                            }
+                            let Some(call) = record.awaiting_approval_call(&evaluations) else {
+                                continue;
+                            };
+                            item_evaluation = Evaluation {
+                                repeat_floor: None,
+                                tool_call: call,
+                                ..evaluation.clone()
+                            };
+                            &item_evaluation
+                        }
+                        None => evaluation,
+                    };
+                    let tool_call = &evaluation.tool_call;
+                    // The repeat floor outcomes this card covers: the call's,
+                    // or every view's of a built-in item (r7).
+                    let floors: Vec<&mw_core::repeat_floor::RepeatFloorOutcome> = match builtin {
+                        Some(record) => record.view_floors(&evaluations).collect(),
+                        None => evaluation.repeat_floor.iter().collect(),
+                    };
+                    // Pre-approve cache hit → silently allow: restore the removed
+                    // tool call, or a built-in item's original item
+                    // (consume-once carry-forward exception).
+                    // U10: with no explicit session id the digest is bound
+                    // to the client's facts, here and at registration below.
+                    let call_digest = approval_scope.bind(mw_core::approvals::call_digest(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                    ));
+                    // This call's approval audit context: the consumption row
+                    // of a taken grant, else the card's registration.
+                    let mut context = stamped_approval_context(
+                        crate::pipeline::approval_audit_context(
+                            &trace_id.to_string(),
+                            session_id,
+                            evaluation,
+                            config,
+                        ),
+                        client_identity.as_deref(),
+                    );
+                    context.client_context = client_context.clone();
+                    if approvals_runtime.approval_admitted()
+                        && approvals_runtime.registry.take_pre_approval_for(
+                            session_id,
+                            call_digest,
+                            &crate::approvals::floor_keys(floors.iter().copied()),
+                            &context,
+                        )
+                    {
+                        body_value = match builtin {
+                            Some(record) => crate::block::restore_builtin_item(
+                                body_value,
+                                record.index,
+                                &record.call_id,
+                                &record.original_item,
+                            ),
+                            None => crate::block::restore_removed_tool_call(
+                                body_value,
+                                parser_format.clone(),
+                                tool_call,
+                            ),
+                        };
+                        continue;
+                    }
+                    let redacted_judge_reasoning =
+                        crate::approvals::approval_hold_reasoning_with_keys(
+                            evaluation,
+                            &config.redact_keys,
+                            "Flagged; requires operator confirmation",
+                        );
+                    let registered = crate::approvals::register_or_refuse_repeat(
+                        &approvals_runtime.registry,
+                        mw_core::approvals::RegisterRequest {
+                            session_id: session_id.to_string(),
+                            trace_id: Some(trace_id.to_string()),
+                            tool_name: tool_call.name.clone(),
+                            call_id: tool_call.call_id.clone(),
+                            args_redacted: AuditLogger::redact_value(
+                                tool_call.arguments.clone(),
+                                &config.redact_keys,
+                            ),
+                            judge_reasoning: redacted_judge_reasoning.clone(),
+                            ttl_secs: config.approvals.hold_ttl_secs,
+                            expiry_action: config.approvals.expiry_action,
+                            want_hold: false,
+                            max_concurrent_holds: config.approvals.max_concurrent_holds,
+                            // C2: hash over the ORIGINAL pre-DLP args —
+                            // the SAME (bound) digest the retry's cache
+                            // lookup uses, so the queued-approve grant keys up.
+                            call_digest,
+                        },
+                        mw_core::approvals::HoldClass::Shared,
+                        context,
+                        floors.iter().copied(),
+                    );
+                    // A repeat while its card is pending gets no second card.
+                    // U10: with `held_call: end_turn` a registered card ends
+                    // the turn: its stub is removed and ModelWarden's text
+                    // takes its place (stop when no other call is left).
+                    let ends_turn =
+                        crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope)
+                            .ends_turn
+                            && registered.is_ok();
+                    let receipt = match registered {
+                        Ok(registered) if ends_turn => crate::approvals::held_turn_notice(
+                            &approvals_runtime.registry,
+                            &registered.token,
+                            &crate::approvals::HeldTurnCall {
+                                tool_name: &tool_call.name,
+                                call_id: &tool_call.call_id,
+                                reason: &redacted_judge_reasoning,
+                            },
+                            &config.approvals,
+                        ),
+                        Ok(registered) => crate::approvals::approval_notice(
+                            &approvals_runtime.registry,
+                            &registered.token,
+                            config.approvals.hold_ttl_secs,
+                            config.approvals.developer_urls,
+                            true,
+                        ),
+                        Err(pending) => crate::approvals::pending_repeat_reason(&pending),
+                    };
+                    body_value = match builtin {
+                        Some(record) => crate::block::replace_builtin_receipt(
+                            body_value,
+                            record.index,
+                            &record.call_id,
+                            &receipt,
+                        ),
+                        None if ends_turn => crate::block::end_turn_on_held_call(
+                            body_value,
+                            parser_format.clone(),
+                            tool_call,
+                            &receipt,
+                        ),
+                        None => crate::block::replace_removed_call_explanation(
+                            body_value,
+                            parser_format.clone(),
+                            tool_call,
+                            &receipt,
+                        ),
+                    };
+                }
+                body = serde_json::to_vec(&body_value).unwrap_or(body);
+            }
+        }
+        // Bug 11: lower a lifted legacy Chat `function_call` AFTER buffered
+        // approvals have restored or updated its stub in `tool_calls`.
+        if let Some(lifted) = legacy_call.as_ref()
+            && let Ok(mut body_value) = serde_json::from_slice::<Value>(&body)
+        {
+            lower_legacy_function_call(&mut body_value, lifted);
+            body = serde_json::to_vec(&body_value).unwrap_or(body);
+        }
         let policy_dropped =
             limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit;
         if policy_dropped {
             // Capture the actual buffered response returned by the caller.
             body = session_denial_dropped_body();
         }
-        // Only the request-side DLP notice is appended here.
+        let mut replay_entry = entry.clone();
+        replay_entry.format = audit_response_format(entry, &parser_format);
+        let mut cancellation = BufferedFinalizationCancellation {
+            record: Some(OwnedReplayRecord {
+                store: session_replay_store.clone(),
+                entry: replay_entry.clone(),
+                config: config.clone(),
+                request_body: request_body.cloned(),
+                response_body: Vec::new(),
+                session_id: session_id.to_string(),
+                trace_id: Uuid::nil(),
+                trace_storage_receipt: None,
+                status: if policy_dropped {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::from_u16(499).expect("499 is a valid status")
+                },
+                evaluations: cancellation_safe_evaluations(evaluations.clone()),
+                latency_ms: 0,
+                route_canonical: route_canonical.clone(),
+            }),
+            trace_id,
+            trace_store: trace_store.clone(),
+            started_at,
+            finalization_started_at: current_unix_ms(),
+        };
+        let (body, ext_web_notice, ext_web_audits) =
+            if !policy_dropped && let Some(runner) = pipeline.extension_runner() {
+                crate::extensions::post_tool::apply_post_tool_to_buffered_web_search_audited(
+                    runner,
+                    session_id,
+                    body,
+                    config.audit_only,
+                )
+                .await
+            } else if !policy_dropped
+                && config.extensions.enabled
+                && config.extensions.hooks.iter().any(|h| {
+                    h.enabled && h.point == mw_core::config::ExtensionPoint::PostToolResult
+                })
+            {
+                let ephemeral = crate::extensions::ExtensionRunner::ephemeral_with_error_store(
+                    config,
+                    pipeline.error_store().cloned(),
+                );
+                crate::extensions::post_tool::apply_post_tool_to_buffered_web_search_audited(
+                    &ephemeral,
+                    session_id,
+                    body,
+                    config.audit_only,
+                )
+                .await
+            } else {
+                (body, None, Vec::new())
+            };
+        if !ext_web_audits.is_empty() {
+            let wire_label = format!("{:?}", parser_format).to_ascii_lowercase();
+            let model_label = request_body
+                .and_then(|rb| rb.get("model").and_then(Value::as_str))
+                .unwrap_or(&entry.model);
+            let fallback_logging = logging_snapshot
+                .is_none()
+                .then(|| mw_core::logging_runtime::PreparedLogging::from_config(config));
+            let logging_ref = logging_snapshot.as_deref().or(fallback_logging.as_ref());
+            for audited in &ext_web_audits {
+                let event = crate::extensions::post_tool::build_post_tool_audit_event(
+                    &wire_label,
+                    session_id,
+                    model_label,
+                    client_identity.as_deref(),
+                    client_context.as_ref(),
+                    &audited.tool_name,
+                    audited.call_id.as_deref(),
+                    &audited.outcome,
+                );
+                if let Some(logging) = logging_ref
+                    && let Err(error) = crate::audit_runtime::record_with_error_sink(
+                        config,
+                        &event,
+                        pipeline.error_store().map(Arc::as_ref),
+                        "extension_post_tool_buffered",
+                        logging,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        "failed to persist buffered post_tool_result audit event"
+                    );
+                }
+                if let Some(audit_store) = pipeline.audit_store() {
+                    audit_store.record_event(event.clone());
+                }
+                if let Some(runner) = pipeline.extension_runner() {
+                    runner.try_enqueue_audit_event(&event, &config.redact_keys);
+                }
+            }
+        }
+        let replay_trace_id = retained_trace_id(&trace_store, trace_id).await;
+        record_session_replay(ReplayRecordContext {
+            store: &session_replay_store,
+            entry: &replay_entry,
+            config,
+            request_body,
+            original_response_body: &original_response_body,
+            final_response_body: &body,
+            session_id,
+            trace_id: replay_trace_id,
+            status: if policy_dropped {
+                StatusCode::FORBIDDEN
+            } else {
+                status
+            },
+            evaluations: &evaluations,
+            latency_ms: started_at.elapsed().as_millis() as u64,
+            bypassed: false,
+            route_canonical,
+        })
+        .await;
+        // Replay append has no suspension point after publication. Disarming
+        // here keeps the normal and cancelled owners mutually exclusive.
+        cancellation.record = None;
+        let combined_notice =
+            crate::extensions::post_tool::merge_notices(dlp_notice, ext_web_notice);
         (
-            append_response_notice(body, parser_format.clone(), dlp_notice.as_deref()),
+            append_response_notice(body, parser_format.clone(), combined_notice.as_deref()),
             limit_exceeded,
         )
+    } else if status.is_success() {
+        record_token_usage_from_body_with_journal_route(
+            &body,
+            entry,
+            request_body,
+            route_canonical.as_deref(),
+            route_canonical.as_deref().or(route_key.as_deref()),
+            &observability_store,
+        )
+        .await;
+        (body, false)
     } else {
         (body, false)
     })
+}
+
+/// Cache usage extracted from a provider response `usage` object.
+/// Used to enrich both the observability store and audit events.
+#[derive(Debug, Clone, Default)]
+struct CacheUsageSummary {
+    cache_creation_input_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn record_token_usage_from_body(
+    body: &[u8],
+    entry: &mw_core::types::ProviderEntry,
+    request_body: Option<&serde_json::Value>,
+    route_canonical: Option<&str>,
+    observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
+) -> CacheUsageSummary {
+    record_token_usage_from_body_with_journal_route(
+        body,
+        entry,
+        request_body,
+        route_canonical,
+        None,
+        observability_store,
+    )
+    .await
+}
+
+async fn record_token_usage_from_body_with_journal_route(
+    body: &[u8],
+    entry: &mw_core::types::ProviderEntry,
+    request_body: Option<&serde_json::Value>,
+    route_canonical: Option<&str>,
+    journal_route: Option<&str>,
+    observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
+) -> CacheUsageSummary {
+    if observability_store.is_none() {
+        return CacheUsageSummary::default();
+    }
+    let mut capture = StreamTokenUsage::from_json_body(body);
+    let summary = CacheUsageSummary {
+        cache_creation_input_tokens: capture.cache_creation_input_tokens(),
+        cache_read_input_tokens: capture.cache_read_input_tokens(),
+    };
+    let model = route_canonical
+        .map(str::to_string)
+        .or_else(|| request_model(request_body).map(str::to_string))
+        .unwrap_or_else(|| entry.model.clone());
+    let upstream_model =
+        upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model));
+    let attribution = TokenUsageAttribution::new(
+        observability_store.clone(),
+        entry.name.clone(),
+        model,
+        upstream_model,
+    )
+    .with_journal_route(journal_route.map(str::to_string));
+    // A complete upstream response has already consumed these tokens. Keep
+    // the accounting owner alive when the client drops during the store wait,
+    // while preserving write-before-return ordering on normal completion.
+    let (done, recorded) = tokio::sync::oneshot::channel();
+    spawn_detached(async move {
+        capture.record_success_once(&attribution).await;
+        let _ = done.send(());
+    });
+    recorded
+        .await
+        .expect("buffered token usage writer must complete");
+    summary
 }
 
 fn usage_token_value(usage: &serde_json::Value, keys: &[&str]) -> Option<u32> {
@@ -2271,7 +4575,7 @@ pub(crate) fn responses_value_to_chat_completion(value: &Value, requested_model:
         .or_else(|| value.get("created"))
         .and_then(Value::as_i64)
         .unwrap_or_else(current_unix_time);
-    let (content, tool_calls) = responses_output_to_chat_message_parts(value);
+    let (content, reasoning, tool_calls) = responses_output_to_chat_message_parts(value);
     let finish_reason = responses_chat_finish_reason(value, !tool_calls.is_empty());
 
     let mut message = Map::new();
@@ -2280,6 +4584,9 @@ pub(crate) fn responses_value_to_chat_completion(value: &Value, requested_model:
         message.insert("content".into(), Value::Null);
     } else {
         message.insert("content".into(), json!(content));
+    }
+    if !reasoning.is_empty() {
+        message.insert("reasoning_content".into(), json!(reasoning));
     }
     if !tool_calls.is_empty() {
         message.insert("tool_calls".into(), Value::Array(tool_calls));
@@ -2304,15 +4611,36 @@ pub(crate) fn responses_value_to_chat_completion(value: &Value, requested_model:
     chat
 }
 
-fn responses_output_to_chat_message_parts(value: &Value) -> (String, Vec<Value>) {
+fn responses_output_to_chat_message_parts(value: &Value) -> (String, String, Vec<Value>) {
     let Some(output) = value.get("output").and_then(Value::as_array) else {
-        return (String::new(), Vec::new());
+        return (String::new(), String::new(), Vec::new());
     };
     let mut text_parts = Vec::new();
+    let mut reasoning_parts = Vec::new();
     let mut tool_calls = Vec::new();
     for (index, item) in output.iter().enumerate() {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => collect_responses_message_text(item, &mut text_parts),
+            Some("reasoning") => {
+                if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+                    for part in summary {
+                        if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            reasoning_parts.push(text.to_string());
+                        }
+                    }
+                }
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            reasoning_parts.push(text.to_string());
+                        }
+                    }
+                }
+            }
             Some("function_call") => {
                 let id = item
                     .get("call_id")
@@ -2322,19 +4650,120 @@ fn responses_output_to_chat_message_parts(value: &Value) -> (String, Vec<Value>)
                     .unwrap_or_else(|| format!("call_{index}"));
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = responses_arguments_as_string(item.get("arguments"));
-                tool_calls.push(json!({
+                let mut call = json!({
                     "id": id,
                     "type": "function",
                     "function": {
                         "name": name,
                         "arguments": arguments
                     }
-                }));
+                });
+                if let Some(sig) = item
+                    .pointer("/extra_content/google/thought_signature")
+                    .and_then(Value::as_str)
+                {
+                    call["extra_content"] = json!({"google": {"thought_signature": sig}});
+                }
+                tool_calls.push(call);
+            }
+            _ if crate::builtin_items::is_client_executed_item(item) => {
+                // Bug 10: lower `custom_tool_call` and client-executed built-in
+                // items cleanly into Chat `tool_calls` instead of silently dropping them.
+                let (id, name, arguments) =
+                    crate::bridge_streaming::lower_builtin_item_to_chat_tool(index, item);
+                let mut call = json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                });
+                if let Some(sig) = item
+                    .pointer("/extra_content/google/thought_signature")
+                    .and_then(Value::as_str)
+                {
+                    call["extra_content"] = json!({"google": {"thought_signature": sig}});
+                }
+                tool_calls.push(call);
             }
             _ => {}
         }
     }
-    (text_parts.join("\n"), tool_calls)
+    (
+        text_parts.join("\n"),
+        reasoning_parts.join("\n"),
+        tool_calls,
+    )
+}
+
+/// doc(hidden) test-support wrapper around [`strip_keep_alive_pings`].
+#[doc(hidden)]
+pub fn strip_keep_alive_pings_public(
+    format: &mw_core::types::ProviderFormat,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    strip_keep_alive_pings(format, bytes)
+}
+
+/// Strip approvals keep-alive pings from bytes selected for replay.
+/// OpenAI-family pings are SSE comment lines (`: keepalive`); Anthropic pings
+/// are `event: ping` frames. Both are boundary-complete SSE events, so a
+/// simple event-slice filter is exact. The approval NOTICE bytes are NOT
+/// pings and pass through untouched (notice KEPT per T12.1).
+pub(crate) fn strip_keep_alive_pings(
+    format: &mw_core::types::ProviderFormat,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    match format {
+        mw_core::types::ProviderFormat::Anthropic => {
+            filter_sse_events(&bytes, |event| !is_keep_alive_ping_event(event, true))
+        }
+        mw_core::types::ProviderFormat::OpenAI
+        | mw_core::types::ProviderFormat::Ollama
+        | mw_core::types::ProviderFormat::OpenAIResponses => {
+            filter_sse_events(&bytes, |event| !is_keep_alive_ping_event(event, false))
+        }
+        _ => bytes,
+    }
+}
+
+fn is_keep_alive_ping_event(event: &[u8], strip_anthropic_ping: bool) -> bool {
+    let Ok(text) = std::str::from_utf8(event) else {
+        return false;
+    };
+    let mut non_empty_lines = text.split(['\n', '\r']).filter(|line| !line.is_empty());
+    let Some(first) = non_empty_lines.next() else {
+        return false;
+    };
+    if first == ": keepalive" && non_empty_lines.next().is_none() {
+        return true;
+    }
+    if strip_anthropic_ping && first == "event: ping" {
+        return true;
+    }
+    false
+}
+
+/// Re-emit only the SSE events for which `keep` returns true, using the canonical
+/// `stream_sse` framing scanner (handles `\n\n`, `\r\n\r\n`, and lone `\r\r`).
+fn filter_sse_events(bytes: &[u8], keep: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    if bytes.is_empty() {
+        return bytes.to_vec();
+    }
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut offset = 0;
+    while let Some((start, end)) = crate::stream_sse::next_closed_sse_event_bounds(bytes, offset) {
+        let event = &bytes[start..end];
+        if keep(event) {
+            result.extend_from_slice(event);
+        }
+        offset = end;
+    }
+    if offset < bytes.len() {
+        result.extend_from_slice(&bytes[offset..]);
+    }
+    result
 }
 
 fn collect_responses_message_text(item: &Value, text_parts: &mut Vec<String>) {
@@ -2377,13 +4806,21 @@ pub(crate) fn responses_usage_to_chat_usage(usage: Option<&Value>) -> Option<Val
     // `input_tokens_details`; Chat keeps it there too and names it in
     // `prompt_tokens_details`. Carry an integer count across instead of
     // dropping it, clamped to the prompt so a client never sees a cached part
-    // larger than the whole prompt.
+    // larger than the whole prompt (defect 8, Worker 2026-11-01; review fix B,
+    // Worker r2 — review #5633's edge on this hop too).
     if let Some(cached) = usage
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
     {
         mapped["prompt_tokens_details"] =
             json!({"cached_tokens": cached.min(u64::from(prompt_tokens))});
+    }
+    if let Some(reasoning) = usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+    {
+        mapped["completion_tokens_details"] =
+            json!({"reasoning_tokens": reasoning.min(u64::from(completion_tokens))});
     }
     Some(mapped)
 }
@@ -2406,39 +4843,59 @@ struct StreamingProviderResponse<'a> {
     request_body: Option<&'a serde_json::Value>,
     dlp_notice: Option<String>,
     route_canonical: Option<String>,
+    route_key: Option<String>,
     session_id: String,
     trace_id: Uuid,
     judge_concurrency: JudgeConcurrencyLimiter,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    session_replay_store: Option<Arc<RwLock<SessionReplayStore>>>,
     error_store:
         Option<Arc<std::sync::Mutex<mw_core::observability::error_monitoring::ErrorStore>>>,
     audit_store: Arc<InMemoryAuditStore>,
+    #[allow(dead_code)]
     status: StatusCode,
     observability_store: Option<Arc<RwLock<ObservabilityStore>>>,
     total_blocks: Option<Arc<AtomicU64>>,
+    /// Approvals runtime (moat-expansion W11-12): None keeps Ask on the
+    /// folded-removal path (tests, legacy call sites).
+    approvals_runtime: Option<Arc<crate::streaming::ApprovalsRuntime>>,
+    /// License policy snapshot for the approval_flow gate.
+    /// The request's Judge lease (§10.7.1); `None` keeps the template's gate.
     provider_credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
-    /// Shared kill switch for streamed Judge calls.
-    capacity_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
+    /// Kill-switch handle (active switch forces Ask to deny-fold).
+    approvals_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
+    /// Request-scoped approvals entitlement snapshot.
+    approvals_entitled: Option<Arc<RwLock<bool>>>,
     pub(crate) session_denial_tracker: Option<Arc<mw_core::SessionDenialTracker>>,
     pub(crate) session_is_explicit: bool,
     /// Agent working directory for judge file reads (header or request).
     pub(crate) judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
-    /// The request's terminal identity, display only.
+    /// The request's terminal identity (user04), display only.
     pub(crate) client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
-    /// The session/global mode that shaped this request's enforcement, display
-    /// only.
+    /// Optional redacted correlation context for out-of-process extensions.
+    pub(crate) client_context: Option<mw_core::types::ClientContext>,
+    /// Wave H2: per-request remote wrapper peer selection and caller IP.
+    pub(crate) wrapper_peer: WrapperPeerContext,
+    pub(crate) approval_scope: mw_core::approvals::ApprovalScope,
+    /// The session/global mode that shaped this request's enforcement (U1),
+    /// display only.
     pub(crate) enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
     /// The endpoint the client called, for its danger-tier ceiling (14.8).
-    /// The pipeline template admitted with this request's config.
+    pub(crate) served_endpoint: mw_core::policy_rules::ServedEndpoint,
+    /// The pipeline template admitted with this request's config (S9b).
     pipeline: Arc<crate::pipeline::template::PipelineTemplate>,
+    /// The output cap the bridge lowered so this request fits the binding's
+    /// window; copied onto this stream's trace (Worker/Routing #6081).
+    context_fit: Option<mw_core::observability::ContextFit>,
 }
 
-/// A pass-through stream's in-band failure, as its monitor saw it.
+/// A pass-through stream's in-band failure, as its usage capture saw it.
 fn record_capture_failure(
     error_store: &Option<Arc<std::sync::Mutex<ErrorStore>>>,
     failure: NativeStreamFailure,
     provider: &str,
-    trace_id: Uuid,
     diagnostics: &NativeStreamDiagnosticContext,
 ) {
     record_native_stream_failure(
@@ -2448,7 +4905,7 @@ fn record_capture_failure(
         &diagnostics.provider_model,
         &diagnostics.route_model,
         &diagnostics.session_id,
-        trace_id,
+        diagnostics.trace_id,
         diagnostics
             .started_at
             .elapsed()
@@ -2536,7 +4993,54 @@ fn record_native_stream_failure(
     );
 }
 
+// The stream body's pipeline calls, each started in its own short frame and
+// awaited through a pointer. An unoptimised build gives every future an
+// `async` block awaits inline its own slot in that block's poll frame, so the
+// unfold step below, awaiting these at nine places, took 769 KiB of a 2 MiB
+// thread and `response::salvaged_call_tests` overflowed it (Reviewer, 2026-12-03,
+// on master `ed3d28cb0`). The shape of
+// `SafetyPipeline::record_audit_event_with_effective_decision`.
+fn stream_process_chunk<'a>(
+    pipeline: &'a mut StreamPipeline,
+    chunk: &'a [u8],
+    config: &'a ModelWardenConfig,
+    request_body: Option<&'a Value>,
+) -> std::pin::Pin<Box<impl Future<Output = Vec<u8>> + 'a>> {
+    Box::pin(pipeline.process_chunk_with_context(chunk, config, request_body))
+}
+
+fn stream_resume_after_hold<'a>(
+    pipeline: &'a mut StreamPipeline,
+    config: &'a ModelWardenConfig,
+    request_body: Option<&'a Value>,
+) -> std::pin::Pin<Box<impl Future<Output = Vec<u8>> + 'a>> {
+    Box::pin(pipeline.resume_after_hold_with_context(config, request_body))
+}
+
+fn stream_pump_hold(
+    pipeline: &mut StreamPipeline,
+) -> std::pin::Pin<Box<impl Future<Output = Vec<u8>> + '_>> {
+    Box::pin(pipeline.pump_hold())
+}
+
+fn stream_finish<'a>(
+    pipeline: &'a mut StreamPipeline,
+    config: &'a ModelWardenConfig,
+    request_body: Option<&'a Value>,
+    status: SpanStatus,
+) -> std::pin::Pin<Box<impl Future<Output = Vec<u8>> + 'a>> {
+    Box::pin(pipeline.finish_with_context(config, request_body, status))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
+    provider_streaming_body_with_health(context, None)
+}
+
+fn provider_streaming_body_with_health(
+    context: StreamingProviderResponse<'_>,
+    health_outcome: Option<BindingHealthOutcomeTracker>,
+) -> Body {
     let StreamingProviderResponse {
         allocation_view,
         parser_format,
@@ -2549,49 +5053,121 @@ fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
         request_body,
         dlp_notice,
         route_canonical,
+        route_key,
         session_id,
         trace_id,
         judge_concurrency,
+        trace_store,
+        session_replay_store,
         error_store,
         audit_store,
         status,
         observability_store,
         total_blocks,
+        approvals_runtime,
         provider_credentials,
+        wrapper_credentials,
         logging_snapshot,
-        capacity_kill_switch,
+        approvals_kill_switch,
+        approvals_entitled,
         session_denial_tracker,
         session_is_explicit,
         judge_client_root,
         client_identity,
+        client_context,
+        wrapper_peer,
+        approval_scope,
         enforcement_mode,
+        served_endpoint,
+        context_fit,
         pipeline: template,
     } = context;
+    let _ = (
+        &approvals_runtime,
+        &approvals_kill_switch,
+        &approvals_entitled,
+    );
 
-    if !config.enabled || !status.is_success() {
-        return transparent_stream_body(
+    if !status.is_success() {
+        return transparent_stream_body_with_health(
             upstream,
             prefix_bytes,
             error_store,
+            trace_store,
             trace_id,
             &entry.name,
             &observability_store,
             Duration::from_secs(config.upstream_timeouts.stream_idle_timeout_secs),
+            None,
+            health_outcome,
+            false,
+        );
+    }
+    if !config.enabled {
+        let bypass_route_model = request_model(request_body)
+            .unwrap_or(&entry.model)
+            .to_string();
+        let bypass_provider_model = upstream_request_model(entry, &bypass_route_model).to_owned();
+        let diagnostics = NativeStreamDiagnosticContext {
+            provider_model: bypass_provider_model,
+            route_model: bypass_route_model,
+            session_id: session_id.clone(),
+            trace_id,
+            started_at: std::time::Instant::now(),
+            bytes_received: 0,
+        };
+        let usage_model = route_canonical
+            .clone()
+            .or_else(|| request_model(request_body).map(str::to_string))
+            .unwrap_or_else(|| entry.model.clone());
+        let usage_attribution = TokenUsageAttribution::new(
+            observability_store.clone(),
+            entry.name.clone(),
+            usage_model,
+            upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model)),
+        )
+        .with_journal_route(route_canonical.clone().or(route_key.clone()));
+        return transparent_stream_body_with_health(
+            upstream,
+            prefix_bytes,
+            error_store,
+            trace_store,
+            trace_id,
+            &entry.name,
+            &observability_store,
+            Duration::from_secs(config.upstream_timeouts.stream_idle_timeout_secs),
+            Some(TransparentUsageCapture {
+                format: parser_format.clone(),
+                accumulator: StreamTokenUsage::default(),
+                attribution: usage_attribution,
+                max_incomplete_event_bytes: config.streaming.max_incomplete_event_bytes,
+                diagnostics,
+                native_terminal_closes_source: native_terminal_closes_source(entry),
+            }),
+            health_outcome,
+            true,
         );
     }
     let stream_config = config.clone();
     let stream_request_body = request_body.cloned();
+    // Licence state never enters model output (§10.7.1, owner D4).
     let mut pending_notice = dlp_notice.clone();
     let trace_id_str = trace_id.to_string();
     let error_store_clone = error_store.clone();
+    let replay_store_clone = session_replay_store.clone();
     let session_id_clone = session_id.clone();
     let provider_name = entry.name.clone();
+    let endpoint = entry.endpoint.clone();
     let route_model = request_model(request_body)
         .unwrap_or(&entry.model)
         .to_string();
     let provider_model = upstream_request_model(entry, &route_model).to_owned();
     let audit_format = audit_response_format(entry, &parser_format);
-    let stream_started_at_ms = mw_core::observability::current_unix_ms();
+    let mut entry_for_replay = entry.clone();
+    entry_for_replay.format = audit_format.clone();
+    let route_canonical_for_replay = route_canonical.clone();
+    let stream_started_at_ms = mw_core::observability::trace::current_unix_ms();
+    let trace_storage_receipt = TraceStorageReceipt::default();
     let mut pipeline = StreamPipeline::new(
         parser_format.clone(),
         session_id.clone(),
@@ -2604,29 +5180,52 @@ fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
     // and judge budget, shared with this session's other responses, hooks
     // and buffered bodies) and the request's behavioral snapshot; each
     // finalized item takes the session gate.
-    .with_pipeline_template(&template, behavioral_detector, config, session_is_explicit)
+    .with_pipeline_template(
+        &template,
+        behavioral_detector,
+        config,
+        session_is_explicit,
+        crate::pipeline::EndpointCeiling::Served(served_endpoint),
+    )
     .with_request_body_tools(request_body)
     .with_allocation_view(allocation_view)
     .with_allocation_session(session_is_explicit)
     .with_judge_client_root(judge_client_root.clone())
     .with_client_identity(client_identity.clone())
+    .with_client_context(client_context.clone())
+    .with_wrapper_peer_context(wrapper_peer)
+    .with_approval_scope(approval_scope.clone())
     .with_enforcement_mode(enforcement_mode)
     .with_audit_store(audit_store)
     .with_judge_concurrency(judge_concurrency)
+    .with_trace_store_option(trace_store)
+    .with_trace_storage_receipt(trace_storage_receipt.clone())
     .with_error_store(error_store)
     .with_total_blocks(total_blocks)
     .with_stream_started_at(stream_started_at_ms)
     .with_enabled(config.enabled)
     .with_streaming_config(config.streaming.clone())
     .with_output_leakage(leakage)
+    .with_outbound_dlp(if config.dlp.enabled {
+        let engine = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+        crate::dlp_inspect::OutboundDlpStreamFilter::new(
+            engine,
+            config.dlp.clone(),
+            parser_format.clone(),
+        )
+    } else {
+        None
+    })
     .with_behavioral_scope(if session_is_explicit {
         session_id.clone()
     } else {
-        // A private grouping key isolates unrelated headerless requests.
+        // Tracing can be unlicensed, in which case trace_id is nil. A fresh
+        // private grouping key must still isolate unrelated requests.
         Uuid::new_v4().to_string()
     })
     .with_conversation_scope(!session_is_explicit)
     .with_provider_credentials(provider_credentials)
+    .with_wrapper_credentials(wrapper_credentials)
     .with_logging_snapshot(logging_snapshot)
     .with_upstream_context(
         &entry.format,
@@ -2636,12 +5235,15 @@ fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
         &route_model,
         route_canonical.as_deref(),
     )
+    .with_journal_route(route_canonical.as_deref().or(route_key.as_deref()))
     .with_reasoning_effort(crate::forward::reasoning_effort_resolution(
         entry,
         request_body,
     ))
+    .with_context_fit(context_fit)
     .with_audit_wire_format(&audit_format)
-    .with_capacity_kill_switch(capacity_kill_switch.clone());
+    .with_capacity_kill_switch(approvals_kill_switch.clone())
+    .with_health_outcome(health_outcome);
     if parser_format == ProviderFormat::OpenAIResponses {
         // Queue before the first provider byte, including empty prewarm
         // completions. A bare delta after processing a terminal is invalid
@@ -2650,6 +5252,18 @@ fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
     }
     if let Some(obs) = observability_store {
         pipeline = pipeline.with_observability_store(obs);
+    }
+    if let Some(runtime) = approvals_runtime {
+        pipeline = pipeline
+            .with_approvals(runtime)
+            .with_kill_switch(approvals_kill_switch.unwrap_or_else(|| {
+                Arc::new(mw_core::kill_switch::KillSwitchState::new(
+                    &mw_core::config::KillSwitchConfig::default(),
+                ))
+            }))
+            .with_approvals_entitled(
+                approvals_entitled.unwrap_or_else(|| Arc::new(RwLock::new(false))),
+            );
     }
     if let Some(tracker) = session_denial_tracker {
         let scope_key = if session_is_explicit {
@@ -2666,505 +5280,597 @@ fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
     }
     let upstream_stream = upstream_stream_with_prefix(upstream, prefix_bytes);
     let stream_started_at = std::time::Instant::now();
+    let mut cancellation_entry = entry_for_replay.clone();
+    cancellation_entry.endpoint = endpoint.clone();
+    let cancellation_replay = CancellationReplayBuffer::new(
+        replay_store_clone.clone(),
+        cancellation_entry,
+        stream_config.clone(),
+        stream_request_body.clone(),
+        session_id_clone.clone(),
+        trace_id,
+        Some(trace_storage_receipt),
+        status,
+        stream_started_at,
+        route_canonical_for_replay.clone(),
+    );
+    // Provider format snapshot for the replay ping-filter (owned clone; the
+    // unfold closure must be 'static and `entry` borrows the caller's ctx).
+    let stream_entry_format = parser_format.clone();
     let native_source = native_terminal_closes_source(entry);
-    let stream = futures::stream::unfold(
-        (
-            upstream_stream,
-            stream_config,
-            stream_request_body,
-            pipeline,
-            pending_notice,
-            stream_started_at,
-            false,
-            None::<String>,
-        ),
-        move |(
-            mut upstream,
-            config,
-            request_body,
-            mut pipeline,
-            mut pending_notice,
-            stream_started_at,
-            finished,
-            mut pending_error,
-        )| {
-            let es = error_store_clone.clone();
-            let sid = session_id_clone.clone();
-            let pn = provider_name.clone();
-            let pm = provider_model.clone();
-            let rm = route_model.clone();
-            async move {
-                if let Some(message) = pending_error.take() {
-                    return Some((
-                        Err(std::io::Error::other(message)),
-                        (
-                            upstream,
-                            config,
-                            request_body,
-                            pipeline,
-                            pending_notice,
-                            stream_started_at,
-                            true,
-                            None,
-                        ),
-                    ));
-                }
-                if finished {
-                    return None;
-                }
+    fn stream_finish_recording<'a>(
+        replay_bytes: &'a mut CancellationReplayBuffer,
+        status: StatusCode,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(replay_bytes.finish_recording(status))
+    }
 
-                // Approvals hold pump (remediation C1): while a hold parks
-                // the stream, upstream is NOT read (conversation held
-                // both-sides); each iteration yields one keep-alive ping or
-                // — once the decision lands — the release/block delta.
-                // Pings are excluded from replay bytes (notice kept).
+    struct ProviderStreamingState {
+        upstream: UpstreamByteStream,
+        config: ModelWardenConfig,
+        request_body: Option<serde_json::Value>,
+        pipeline: StreamPipeline,
+        pending_notice: Option<String>,
+        replay_bytes: CancellationReplayBuffer,
+        stream_started_at: std::time::Instant,
+        finished: bool,
+        pending_error: Option<String>,
+        es: Option<Arc<std::sync::Mutex<ErrorStore>>>,
+        sid: String,
+        pn: String,
+        pm: String,
+        rm: String,
+        entry_format: ProviderFormat,
+        trace_id: Uuid,
+        native_source: bool,
+        status: StatusCode,
+    }
 
-                loop {
-                    let next = tokio::time::timeout(
-                        Duration::from_secs(config.upstream_timeouts.stream_idle_timeout_secs),
-                        upstream.next(),
-                    )
-                    .await;
-                    match next {
-                        Ok(Some(Ok(chunk))) => {
-                            let mut safe = pipeline
-                                .process_chunk_with_context(&chunk, &config, request_body.as_ref())
-                                .await;
-                            if let Some(failure) = pipeline.take_unreported_native_failure() {
-                                record_native_stream_failure(
-                                    &es,
-                                    failure,
-                                    &pn,
-                                    &pm,
-                                    &rm,
-                                    &sid,
-                                    trace_id,
-                                    stream_started_at
-                                        .elapsed()
-                                        .as_millis()
-                                        .min(u64::MAX as u128)
-                                        as u64,
-                                    pipeline.received_bytes().saturating_add(safe.len()),
-                                );
-                                // The client has already received HTTP 200 and
-                                // the provider's own error frame remains on the
-                                // wire. Replay uses the established effective
-                                // terminal status convention for body failures.
-                            }
-                            // Approvals keep-alive pings reach the CLIENT but
-                            // are EXCLUDED from replay bytes (,
-                            // notice KEPT).
-                            if pipeline.is_terminated_for_denials()
-                                && config.loop_prevention.drop_connection_on_denial_limit
-                                && !pipeline.is_terminated_for_limit()
-                                && pipeline.allocation_failure().is_none()
-                                && !matches!(
-                                    pipeline.native_stream_disposition(),
-                                    Some(NativeStreamDisposition::Failed(_))
-                                )
-                            {
-                                drop(upstream);
-                                upstream = Box::pin(futures::stream::empty());
-                                pending_notice = None;
-                                pipeline
-                                    .finish_with_context(
-                                        &config,
-                                        request_body.as_ref(),
-                                        SpanStatus::Blocked,
-                                    )
-                                    .await;
-                                return Some((
-                                    Err(std::io::Error::other(
-                                        "session_consecutive_denial_limit_exceeded",
-                                    )),
-                                    (
-                                        upstream,
-                                        config,
-                                        request_body,
-                                        pipeline,
-                                        pending_notice,
-                                        stream_started_at,
-                                        true,
-                                        None,
-                                    ),
-                                ));
-                            }
-                            if pipeline.is_terminated_for_limit()
-                                || pipeline.allocation_failure().is_some()
-                            {
-                                if let Some(failure) = pipeline.allocation_failure() {
-                                    failure.report(es.as_ref(), &sid, trace_id);
-                                }
-                                let message = if pipeline.allocation_failure().is_some() {
-                                    crate::allocations_runtime::ALLOCATION_UNAVAILABLE_MESSAGE
-                                } else {
-                                    pipeline
-                                        .limit_termination_reason()
-                                        .unwrap_or("stream_tool_buffer_limit_exceeded")
-                                }
-                                .to_string();
+    type ProviderStepOutput =
+        Option<(Result<Vec<u8>, std::io::Error>, Box<ProviderStreamingState>)>;
+    type BoxedProviderStepFuture =
+        std::pin::Pin<Box<dyn Future<Output = ProviderStepOutput> + Send>>;
 
-                                // The pipeline has already recorded the single structured
-                                // InternalError and cleared all pending tool bytes. Stop polling
-                                // the provider immediately, then finalize observability exactly
-                                // once before surfacing a body error to the client.
-                                drop(upstream);
-                                upstream = Box::pin(futures::stream::empty());
-                                pending_notice = None;
-                                pipeline
-                                    .finish_with_context(
-                                        &config,
-                                        request_body.as_ref(),
-                                        SpanStatus::Error,
-                                    )
-                                    .await;
+    fn provider_streaming_step(state: Box<ProviderStreamingState>) -> BoxedProviderStepFuture {
+        Box::pin(provider_streaming_step_inner(state))
+    }
 
-                                if safe.is_empty() {
-                                    return Some((
-                                        Err(std::io::Error::other(message)),
-                                        (
-                                            upstream,
-                                            config,
-                                            request_body,
-                                            pipeline,
-                                            pending_notice,
-                                            stream_started_at,
-                                            true,
-                                            None,
-                                        ),
-                                    ));
-                                }
-                                return Some((
-                                    Ok::<Vec<u8>, std::io::Error>(std::mem::take(&mut safe)),
-                                    (
-                                        upstream,
-                                        config,
-                                        request_body,
-                                        pipeline,
-                                        pending_notice,
-                                        stream_started_at,
-                                        false,
-                                        Some(message),
-                                    ),
-                                ));
-                            }
-                            if let Some(notice) = pending_notice.take() {
-                                let notice = pipeline.synthesize_notice_delta(&notice);
-                                if native_source {
-                                    let mut frames = std::mem::take(&mut safe);
-                                    let mut inserted = false;
-                                    for frame in drain_complete_sse_events(&mut frames) {
-                                        if !inserted && is_terminal_sse_event(&frame, crate::protocol_bridge::WireProtocol::ChatCompletions) {
-                                            safe.extend_from_slice(&notice);
-                                            inserted = true;
-                                        }
-                                        safe.extend(frame);
-                                    }
-                                    safe.extend(frames);
-                                    if !inserted {
-                                        safe.extend(notice);
-                                    }
-                                } else {
-                                    safe.extend(notice);
-                                }
-                            }
-                            // The native adapter's done frame also ends its
-                            // source. Finalize before exposing the client
-                            // terminal event: SDKs may stop polling there.
-                            let native_complete = native_source
-                                && matches!(
-                                    pipeline.native_stream_disposition(),
-                                    Some(NativeStreamDisposition::Completed)
-                                );
-                            if native_complete {
-                                safe.extend(
-                                    pipeline
-                                        .finish_with_context(
-                                            &config,
-                                            request_body.as_ref(),
-                                            SpanStatus::Success,
-                                        )
-                                        .await,
-                                );
-                            }
-                            if safe.is_empty() {
-                                continue;
-                            }
-                            return Some((
-                                Ok::<Vec<u8>, std::io::Error>(safe),
-                                (
-                                    upstream,
-                                    config,
-                                    request_body,
-                                    pipeline,
-                                    pending_notice,
-                                    stream_started_at,
-                                    native_complete,
-                                    pending_error,
-                                ),
-                            ));
+    async fn provider_streaming_step_inner(
+        mut state: Box<ProviderStreamingState>,
+    ) -> Option<(Result<Vec<u8>, std::io::Error>, Box<ProviderStreamingState>)> {
+        if let Some(message) = state.pending_error.take() {
+            state.finished = true;
+            return Some((Err(std::io::Error::other(message)), state));
+        }
+        if state.finished {
+            return None;
+        }
+
+        // Approvals hold pump (remediation C1): while a hold parks
+        // the stream, upstream is NOT read (conversation held
+        // both-sides); each iteration yields one keep-alive ping or
+        // — once the decision lands — the release/block delta.
+        // Pings are excluded from replay bytes (notice kept).
+        while state.pipeline.has_pending_hold() {
+            let held_output = stream_pump_hold(&mut state.pipeline).await;
+            let replay_safe = strip_keep_alive_pings(&state.entry_format, held_output.clone());
+            state.replay_bytes.extend_from_slice(&replay_safe);
+            if held_output.is_empty() {
+                continue;
+            }
+            return Some((Ok::<Vec<u8>, std::io::Error>(held_output), state));
+        }
+
+        loop {
+            let resume_after_hold = state.pipeline.has_post_hold_resume();
+            let next = if resume_after_hold {
+                Ok(Some(Ok(axum::body::Bytes::new())))
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(state.config.upstream_timeouts.stream_idle_timeout_secs),
+                    state.upstream.next(),
+                )
+                .await
+            };
+            match next {
+                Ok(Some(Ok(chunk))) => {
+                    let mut safe = if resume_after_hold {
+                        stream_resume_after_hold(
+                            &mut state.pipeline,
+                            &state.config,
+                            state.request_body.as_ref(),
+                        )
+                        .await
+                    } else {
+                        stream_process_chunk(
+                            &mut state.pipeline,
+                            &chunk,
+                            &state.config,
+                            state.request_body.as_ref(),
+                        )
+                        .await
+                    };
+                    state
+                        .replay_bytes
+                        .sync_evaluations(state.pipeline.completed_evaluations());
+                    if let Some(failure) = state.pipeline.take_unreported_native_failure() {
+                        record_native_stream_failure(
+                            &state.es,
+                            failure,
+                            &state.pn,
+                            &state.pm,
+                            &state.rm,
+                            &state.sid,
+                            state.trace_id,
+                            state
+                                .stream_started_at
+                                .elapsed()
+                                .as_millis()
+                                .min(u64::MAX as u128) as u64,
+                            state.replay_bytes.len().saturating_add(safe.len()),
+                        );
+                        // The client has already received HTTP 200 and
+                        // the provider's own error frame remains on the
+                        // wire. Replay uses the established effective
+                        // terminal status convention for body failures.
+                        state
+                            .replay_bytes
+                            .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    // Approvals keep-alive pings reach the CLIENT but are
+                    // EXCLUDED from replay bytes (moat-expansion T12.1:
+                    // pings empty-heartbeat only, notice KEPT).
+                    safe = strip_keep_alive_pings(&state.entry_format, safe);
+                    if state.pipeline.is_terminated_for_denials()
+                        && state.config.loop_prevention.drop_connection_on_denial_limit
+                        && !state.pipeline.is_terminated_for_limit()
+                        && state.pipeline.allocation_failure().is_none()
+                        && !matches!(
+                            state.pipeline.native_stream_disposition(),
+                            Some(NativeStreamDisposition::Failed(_))
+                        )
+                    {
+                        state.upstream = Box::pin(futures::stream::empty());
+                        state.pending_notice = None;
+                        state
+                            .replay_bytes
+                            .begin_terminal_finalization(StatusCode::FORBIDDEN);
+                        stream_finish(
+                            &mut state.pipeline,
+                            &state.config,
+                            state.request_body.as_ref(),
+                            SpanStatus::Blocked,
+                        )
+                        .await;
+                        state
+                            .replay_bytes
+                            .sync_evaluations(state.pipeline.completed_evaluations());
+                        stream_finish_recording(&mut state.replay_bytes, StatusCode::FORBIDDEN)
+                            .await;
+                        state.finished = true;
+                        return Some((
+                            Err(std::io::Error::other(
+                                "session_consecutive_denial_limit_exceeded",
+                            )),
+                            state,
+                        ));
+                    }
+                    if state.pipeline.is_terminated_for_limit()
+                        || state.pipeline.is_terminated_for_protocol_error()
+                        || state.pipeline.allocation_failure().is_some()
+                    {
+                        if let Some(failure) = state.pipeline.allocation_failure() {
+                            failure.report(state.es.as_ref(), &state.sid, state.trace_id);
                         }
-                        Ok(Some(Err(error))) => {
-                            let error = crate::forward::reqwest_error_chain(error);
-                            if !pipeline.is_terminated_for_limit()
-                                && pipeline.allocation_failure().is_none()
-                                && !matches!(
-                                    pipeline.native_stream_disposition(),
-                                    Some(NativeStreamDisposition::Failed(_))
-                                )
-                                && let Some(s) = &es
-                            {
-                                let mut store = s.lock().unwrap_or_else(|e| e.into_inner());
-                                crate::error_capture::push_with_request_stack(
-                                    &mut store,
-                                    ErrorReport::new(
-                                        ErrorCategory::UpstreamError,
-                                        ErrorSeverity::Error,
-                                        format!(
-                                            "Provider '{pn}' ({pm}) stream read failed: {error}",
-                                        ),
-                                        String::new(),
-                                    )
-                                    .with_fingerprint(format!(
-                                        "upstream_stream_read:{pn}:{pm}"
-                                    ))
-                                    .with_metadata(json!({
-                                        "provider": pn,
-                                        "provider_model": pm,
-                                        "route_model": rm,
-                                        "session_id": sid.clone(),
-                                        "trace_id": trace_id,
-                                        "classification": "stream_read_error",
-                                        "elapsed_ms": stream_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                                        "bytes_received": pipeline.received_bytes(),
-                                    })),
-                                );
-                            }
-                            // Finalize pipeline to record TraceStore entry before error return.
-                            // Discard synthesized bytes — they were never sent to the client
-                            // and would be incorrect to include in replay.
-                            pipeline
-                                .finish_with_context(
-                                    &config,
-                                    request_body.as_ref(),
-                                    SpanStatus::Error,
-                                )
-                                .await;
-                            return Some((
-                                Err(std::io::Error::other(format!(
-                                    "upstream stream read failed: {error}"
-                                ))),
-                                (
-                                    upstream,
-                                    config,
-                                    request_body,
-                                    pipeline,
-                                    pending_notice,
-                                    stream_started_at,
-                                    true,
-                                    pending_error,
-                                ),
-                            ));
+                        let message = if state.pipeline.allocation_failure().is_some() {
+                            crate::allocations_runtime::ALLOCATION_UNAVAILABLE_MESSAGE
+                        } else if state.pipeline.is_terminated_for_protocol_error() {
+                            state
+                                .pipeline
+                                .protocol_termination_reason()
+                                .unwrap_or("stream_protocol_error")
+                        } else {
+                            state
+                                .pipeline
+                                .limit_termination_reason()
+                                .unwrap_or("stream_tool_buffer_limit_exceeded")
                         }
-                        Ok(None) => {
-                            let final_status = if matches!(
-                                pipeline.native_stream_disposition(),
-                                Some(NativeStreamDisposition::Failed(_))
-                            ) {
-                                SpanStatus::Error
-                            } else {
-                                SpanStatus::Success
-                            };
-                            let mut safe = pipeline
-                                .finish_with_context(&config, request_body.as_ref(), final_status)
-                                .await;
-                            // The last event can complete only at the end (its blank
-                            // line ends in a lone CR): a native failure there is
-                            // reported as the same failure seen mid-stream.
-                            let final_status = match pipeline.take_unreported_native_failure() {
-                                Some(failure) => {
-                                    record_native_stream_failure(
-                                        &es,
-                                        failure,
-                                        &pn,
-                                        &pm,
-                                        &rm,
-                                        &sid,
-                                        trace_id,
-                                        stream_started_at
-                                            .elapsed()
-                                            .as_millis()
-                                            .min(u64::MAX as u128)
-                                            as u64,
-                                        pipeline.received_bytes().saturating_add(safe.len()),
-                                    );
-                                    SpanStatus::Error
-                                }
-                                None => final_status,
-                            };
-                            if pipeline.is_terminated_for_limit()
-                                || pipeline.allocation_failure().is_some()
-                            {
-                                if let Some(failure) = pipeline.allocation_failure() {
-                                    failure.report(es.as_ref(), &sid, trace_id);
-                                }
-                                let message = if pipeline.allocation_failure().is_some() {
-                                    crate::allocations_runtime::ALLOCATION_UNAVAILABLE_MESSAGE
-                                } else {
-                                    pipeline
-                                        .limit_termination_reason()
-                                        .unwrap_or("stream_tool_buffer_limit_exceeded")
-                                }
-                                .to_string();
+                        .to_string();
 
-                                // EOF salvage can encounter an allocation or buffer failure.
-                                // finish_with_context has already finalized its Error trace;
-                                // retain the failed body/replay outcome before emitting bytes.
-                                drop(upstream);
-                                upstream = Box::pin(futures::stream::empty());
-                                pending_notice = None;
+                        // The pipeline has already recorded the single structured
+                        // InternalError and cleared all pending tool bytes. Stop polling
+                        // the provider immediately, then finalize observability exactly
+                        // once before surfacing a body error to the client.
+                        state.upstream = Box::pin(futures::stream::empty());
+                        state.pending_notice = None;
+                        state.replay_bytes.extend_from_slice(&safe);
+                        state
+                            .replay_bytes
+                            .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                        stream_finish(
+                            &mut state.pipeline,
+                            &state.config,
+                            state.request_body.as_ref(),
+                            SpanStatus::Error,
+                        )
+                        .await;
+                        state
+                            .replay_bytes
+                            .sync_evaluations(state.pipeline.completed_evaluations());
+                        stream_finish_recording(
+                            &mut state.replay_bytes,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        )
+                        .await;
 
-                                if safe.is_empty() {
-                                    return Some((
-                                        Err(std::io::Error::other(message)),
-                                        (
-                                            upstream,
-                                            config,
-                                            request_body,
-                                            pipeline,
-                                            pending_notice,
-                                            stream_started_at,
-                                            true,
-                                            None,
-                                        ),
-                                    ));
-                                }
-                                return Some((
-                                    Ok::<Vec<u8>, std::io::Error>(std::mem::take(&mut safe)),
-                                    (
-                                        upstream,
-                                        config,
-                                        request_body,
-                                        pipeline,
-                                        pending_notice,
-                                        stream_started_at,
-                                        false,
-                                        Some(message),
-                                    ),
-                                ));
-                            }
-                            // EOF can finalize a previously incomplete tool and
-                            // reach the policy ceiling for the first time.
-                            if pipeline.is_terminated_for_denials()
-                                && config.loop_prevention.drop_connection_on_denial_limit
-                                && !pipeline.is_terminated_for_limit()
-                                && pipeline.allocation_failure().is_none()
-                                && final_status != SpanStatus::Error
-                            {
-                                return Some((
-                                    Err(std::io::Error::other(
-                                        "session_consecutive_denial_limit_exceeded",
-                                    )),
-                                    (
-                                        upstream,
-                                        config,
-                                        request_body,
-                                        pipeline,
-                                        None,
-                                        stream_started_at,
-                                        true,
-                                        None,
-                                    ),
-                                ));
-                            }
-                            if let Some(notice) = pending_notice.take() {
-                                safe.extend(pipeline.synthesize_notice_delta(&notice));
-                            }
-
-                            if safe.is_empty() {
-                                return None;
-                            }
-                            return Some((
-                                Ok(safe),
-                                (
-                                    upstream,
-                                    config,
-                                    request_body,
-                                    pipeline,
-                                    pending_notice,
-                                    stream_started_at,
-                                    true,
-                                    pending_error,
-                                ),
-                            ));
+                        if safe.is_empty() {
+                            state.finished = true;
+                            state.pending_error = None;
+                            return Some((Err(std::io::Error::other(message)), state));
                         }
-                        Err(_) => {
-                            if !pipeline.is_terminated_for_limit()
-                                && pipeline.allocation_failure().is_none()
-                                && !matches!(
-                                    pipeline.native_stream_disposition(),
-                                    Some(NativeStreamDisposition::Failed(_))
-                                )
-                                && let Some(s) = &es
-                            {
-                                let timeout_secs =
-                                    config.upstream_timeouts.stream_idle_timeout_secs;
-                                let mut store = s.lock().unwrap_or_else(|e| e.into_inner());
-                                crate::error_capture::push_with_request_stack(
-                                    &mut store,
-                                    ErrorReport::new(
-                                        ErrorCategory::UpstreamError,
-                                        ErrorSeverity::Error,
-                                        format!(
-                                            "Provider '{pn}' ({pm}) stream idle timeout after {timeout_secs}s",
-                                        ),
-                                        String::new(),
-                                    )
-                                    .with_fingerprint(format!(
-                                        "upstream_stream_idle_timeout:{pn}:{pm}"
-                                    ))
-                                    .with_metadata(json!({
-                                        "provider": pn,
-                                        "provider_model": pm,
-                                        "route_model": rm,
-                                        "session_id": sid.clone(),
-                                        "trace_id": trace_id,
-                                        "classification": "stream_idle_timeout",
-                                        "timeout_secs": timeout_secs,
-                                        "elapsed_ms": stream_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                                        "bytes_received": pipeline.received_bytes(),
-                                    })),
-                                );
+                        state.finished = false;
+                        state.pending_error = Some(message);
+                        return Some((Ok::<Vec<u8>, std::io::Error>(safe), state));
+                    }
+                    if let Some(notice) = state.pending_notice.take() {
+                        let notice = state.pipeline.synthesize_notice_delta(&notice);
+                        // Bug 13c: never emit a notice AFTER a terminal SSE event
+                        // on any wire protocol (Chat, Responses, or Messages).
+                        let notice_protocol = match state.entry_format {
+                            ProviderFormat::OpenAIResponses => {
+                                crate::protocol_bridge::WireProtocol::Responses
                             }
-                            pipeline
-                                .finish_with_context(
-                                    &config,
-                                    request_body.as_ref(),
-                                    SpanStatus::Error,
-                                )
-                                .await;
-                            let timeout_secs = config.upstream_timeouts.stream_idle_timeout_secs;
-                            return Some((
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    format!("upstream stream idle timeout after {timeout_secs}s"),
-                                )),
-                                (
-                                    upstream,
-                                    config,
-                                    request_body,
-                                    pipeline,
-                                    pending_notice,
-                                    stream_started_at,
-                                    true,
-                                    pending_error,
-                                ),
-                            ));
+                            ProviderFormat::Anthropic => {
+                                crate::protocol_bridge::WireProtocol::Messages
+                            }
+                            _ => crate::protocol_bridge::WireProtocol::ChatCompletions,
+                        };
+                        let mut frames = std::mem::take(&mut safe);
+                        let mut inserted = false;
+                        for frame in drain_complete_sse_events(&mut frames) {
+                            if !inserted && is_terminal_sse_event(&frame, notice_protocol) {
+                                safe.extend_from_slice(&notice);
+                                inserted = true;
+                            }
+                            safe.extend(frame);
+                        }
+                        safe.extend(frames);
+                        if !inserted {
+                            safe.extend(notice);
                         }
                     }
+                    // The native adapter's done frame also ends its
+                    // source. Finalize before exposing the client
+                    // terminal event: SDKs may stop polling there.
+                    let native_complete = state.native_source
+                        && !state.pipeline.has_pending_hold()
+                        && !state.pipeline.has_post_hold_resume()
+                        && matches!(
+                            state.pipeline.native_stream_disposition(),
+                            Some(
+                                NativeStreamDisposition::Completed
+                                    | NativeStreamDisposition::Incomplete(_)
+                            )
+                        );
+                    if native_complete {
+                        state.replay_bytes.begin_terminal_finalization(state.status);
+                        safe.extend(
+                            stream_finish(
+                                &mut state.pipeline,
+                                &state.config,
+                                state.request_body.as_ref(),
+                                SpanStatus::Success,
+                            )
+                            .await,
+                        );
+                        state
+                            .replay_bytes
+                            .sync_evaluations(state.pipeline.completed_evaluations());
+                    }
+                    if safe.is_empty() {
+                        continue;
+                    }
+                    state.replay_bytes.extend_from_slice(&safe);
+                    if native_complete {
+                        let st = state.status;
+                        stream_finish_recording(&mut state.replay_bytes, st).await;
+                    }
+                    state.finished = native_complete;
+                    return Some((Ok::<Vec<u8>, std::io::Error>(safe), state));
+                }
+                Ok(Some(Err(error))) => {
+                    let error = crate::forward::reqwest_error_chain(error);
+                    if !state.pipeline.is_terminated_for_limit()
+                        && state.pipeline.allocation_failure().is_none()
+                        && !matches!(
+                            state.pipeline.native_stream_disposition(),
+                            Some(NativeStreamDisposition::Failed(_))
+                        )
+                        && let Some(s) = &state.es
+                    {
+                        let mut store = s.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::error_capture::push_with_request_stack(
+                        &mut store,
+                        ErrorReport::new(
+                            ErrorCategory::UpstreamError,
+                            ErrorSeverity::Error,
+                            format!(
+                                "Provider '{}' ({}) stream read failed: {error}",
+                                state.pn, state.pm
+                            ),
+                            String::new(),
+                        )
+                        .with_fingerprint(format!(
+                            "upstream_stream_read:{}:{}",
+                            state.pn, state.pm
+                        ))
+                        .with_metadata(json!({
+                            "provider": state.pn,
+                            "provider_model": state.pm,
+                            "route_model": state.rm,
+                            "session_id": state.sid.clone(),
+                            "trace_id": state.trace_id,
+                            "classification": "stream_read_error",
+                            "elapsed_ms": state.stream_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                            "bytes_received": state.replay_bytes.len(),
+                        })),
+                    );
+                    }
+                    // Finalize pipeline to record TraceStore entry before error return.
+                    // Discard synthesized bytes — they were never sent to the client
+                    // and would be incorrect to include in replay.
+                    state
+                        .replay_bytes
+                        .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                    stream_finish(
+                        &mut state.pipeline,
+                        &state.config,
+                        state.request_body.as_ref(),
+                        SpanStatus::Error,
+                    )
+                    .await;
+                    state
+                        .replay_bytes
+                        .sync_evaluations(state.pipeline.completed_evaluations());
+                    let st = state.status;
+                    stream_finish_recording(&mut state.replay_bytes, st).await;
+                    state.finished = true;
+                    return Some((
+                        Err(std::io::Error::other(format!(
+                            "upstream stream read failed: {error}"
+                        ))),
+                        state,
+                    ));
+                }
+                Ok(None) => {
+                    let final_status = if matches!(
+                        state.pipeline.native_stream_disposition(),
+                        Some(NativeStreamDisposition::Failed(_))
+                    ) {
+                        SpanStatus::Error
+                    } else {
+                        SpanStatus::Success
+                    };
+                    let mut safe = stream_finish(
+                        &mut state.pipeline,
+                        &state.config,
+                        state.request_body.as_ref(),
+                        final_status,
+                    )
+                    .await;
+                    state
+                        .replay_bytes
+                        .sync_evaluations(state.pipeline.completed_evaluations());
+                    // The last event can complete only at the end (its blank
+                    // line ends in a lone CR): a native failure there is
+                    // reported as the same failure seen mid-stream (Batch A).
+                    let final_status = match state.pipeline.take_unreported_native_failure() {
+                        Some(failure) => {
+                            record_native_stream_failure(
+                                &state.es,
+                                failure,
+                                &state.pn,
+                                &state.pm,
+                                &state.rm,
+                                &state.sid,
+                                state.trace_id,
+                                state
+                                    .stream_started_at
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u64::MAX as u128) as u64,
+                                state.replay_bytes.len().saturating_add(safe.len()),
+                            );
+                            state
+                                .replay_bytes
+                                .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                            SpanStatus::Error
+                        }
+                        None => final_status,
+                    };
+                    if state.pipeline.is_terminated_for_limit()
+                        || state.pipeline.is_terminated_for_protocol_error()
+                        || state.pipeline.allocation_failure().is_some()
+                    {
+                        if let Some(failure) = state.pipeline.allocation_failure() {
+                            failure.report(state.es.as_ref(), &state.sid, state.trace_id);
+                        }
+                        let message = if state.pipeline.allocation_failure().is_some() {
+                            crate::allocations_runtime::ALLOCATION_UNAVAILABLE_MESSAGE
+                        } else if state.pipeline.is_terminated_for_protocol_error() {
+                            state
+                                .pipeline
+                                .protocol_termination_reason()
+                                .unwrap_or("stream_protocol_error")
+                        } else {
+                            state
+                                .pipeline
+                                .limit_termination_reason()
+                                .unwrap_or("stream_tool_buffer_limit_exceeded")
+                        }
+                        .to_string();
+
+                        // EOF salvage can encounter an allocation or buffer failure.
+                        // finish_with_context has already finalized its Error trace;
+                        // retain the failed body/replay outcome before emitting bytes.
+                        state.upstream = Box::pin(futures::stream::empty());
+                        state.pending_notice = None;
+                        state.replay_bytes.extend_from_slice(&safe);
+                        state
+                            .replay_bytes
+                            .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                        stream_finish_recording(
+                            &mut state.replay_bytes,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        )
+                        .await;
+
+                        if safe.is_empty() {
+                            state.finished = true;
+                            state.pending_error = None;
+                            return Some((Err(std::io::Error::other(message)), state));
+                        }
+                        state.finished = false;
+                        state.pending_error = Some(message);
+                        return Some((Ok::<Vec<u8>, std::io::Error>(safe), state));
+                    }
+                    // EOF can finalize a previously incomplete tool and
+                    // reach the policy ceiling for the first time.
+                    if state.pipeline.is_terminated_for_denials()
+                        && state.config.loop_prevention.drop_connection_on_denial_limit
+                        && !state.pipeline.is_terminated_for_limit()
+                        && state.pipeline.allocation_failure().is_none()
+                        && final_status != SpanStatus::Error
+                    {
+                        state
+                            .replay_bytes
+                            .begin_terminal_finalization(StatusCode::FORBIDDEN);
+                        stream_finish_recording(&mut state.replay_bytes, StatusCode::FORBIDDEN)
+                            .await;
+                        state.pending_notice = None;
+                        state.finished = true;
+                        state.pending_error = None;
+                        return Some((
+                            Err(std::io::Error::other(
+                                "session_consecutive_denial_limit_exceeded",
+                            )),
+                            state,
+                        ));
+                    }
+                    if let Some(notice) = state.pending_notice.take() {
+                        safe.extend(state.pipeline.synthesize_notice_delta(&notice));
+                    }
+                    state.replay_bytes.extend_from_slice(&safe);
+                    if state.pipeline.has_pending_hold() {
+                        // EOF salvage may finalize an otherwise
+                        // unterminated tool delta into an approval
+                        // hold. Yield its notice and keep the body
+                        // alive for the normal decision pump. Replace
+                        // the already-ended upstream with a fused
+                        // empty stream so the post-decision finish
+                        // cannot repoll a terminated response body.
+                        state.upstream = Box::pin(futures::stream::empty());
+                        state.finished = false;
+                        return Some((Ok::<Vec<u8>, std::io::Error>(safe), state));
+                    }
+                    let st = state.status;
+                    stream_finish_recording(&mut state.replay_bytes, st).await;
+                    if safe.is_empty() {
+                        return None;
+                    }
+                    state.finished = true;
+                    return Some((Ok(safe), state));
+                }
+                Err(_) => {
+                    if !state.pipeline.is_terminated_for_limit()
+                        && state.pipeline.allocation_failure().is_none()
+                        && !matches!(
+                            state.pipeline.native_stream_disposition(),
+                            Some(NativeStreamDisposition::Failed(_))
+                        )
+                        && let Some(s) = &state.es
+                    {
+                        let timeout_secs = state.config.upstream_timeouts.stream_idle_timeout_secs;
+                        let mut store = s.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::error_capture::push_with_request_stack(
+                        &mut store,
+                        ErrorReport::new(
+                            ErrorCategory::UpstreamError,
+                            ErrorSeverity::Error,
+                            format!(
+                                "Provider '{}' ({}) stream idle timeout after {timeout_secs}s",
+                                state.pn, state.pm
+                            ),
+                            String::new(),
+                        )
+                        .with_fingerprint(format!(
+                            "upstream_stream_idle_timeout:{}:{}",
+                            state.pn, state.pm
+                        ))
+                        .with_metadata(json!({
+                            "provider": state.pn,
+                            "provider_model": state.pm,
+                            "route_model": state.rm,
+                            "session_id": state.sid.clone(),
+                            "trace_id": state.trace_id,
+                            "classification": "stream_idle_timeout",
+                            "timeout_secs": timeout_secs,
+                            "elapsed_ms": state.stream_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                            "bytes_received": state.replay_bytes.len(),
+                        })),
+                    );
+                    }
+                    state
+                        .replay_bytes
+                        .begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+                    stream_finish(
+                        &mut state.pipeline,
+                        &state.config,
+                        state.request_body.as_ref(),
+                        SpanStatus::Error,
+                    )
+                    .await;
+                    state
+                        .replay_bytes
+                        .sync_evaluations(state.pipeline.completed_evaluations());
+                    let st = state.status;
+                    stream_finish_recording(&mut state.replay_bytes, st).await;
+                    let timeout_secs = state.config.upstream_timeouts.stream_idle_timeout_secs;
+                    state.finished = true;
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("upstream stream idle timeout after {timeout_secs}s"),
+                        )),
+                        state,
+                    ));
                 }
             }
-        },
+        }
+    }
+
+    let stream = futures::stream::unfold(
+        Box::new(ProviderStreamingState {
+            upstream: upstream_stream,
+            config: stream_config,
+            request_body: stream_request_body,
+            pipeline,
+            pending_notice,
+            replay_bytes: cancellation_replay,
+            stream_started_at,
+            finished: false,
+            pending_error: None,
+            es: error_store_clone,
+            sid: session_id_clone,
+            pn: provider_name,
+            pm: provider_model,
+            rm: route_model,
+            entry_format: stream_entry_format,
+            trace_id,
+            native_source,
+            status,
+        }),
+        provider_streaming_step,
     );
 
     Body::from_stream(stream)
@@ -3176,7 +5882,7 @@ type UpstreamByteStream = std::pin::Pin<
 
 /// Re-inject bytes consumed by SSE first-event validation exactly once before
 /// yielding the unread upstream body. Every streaming path must use this
-/// helper, including transparent responses.
+/// helper, including transparent and license-bypass paths.
 fn upstream_stream_with_prefix(
     upstream: reqwest::Response,
     prefix_bytes: Option<Vec<u8>>,
@@ -3193,21 +5899,25 @@ fn upstream_stream_with_prefix(
 
 /// Wraps an upstream response body into a transparent pass-through stream.
 /// Captures bytes_stream read errors as `UpstreamError` in the optional error_store.
-/// The basic wrapper records transport errors with the request UUID.
+/// The basic wrapper records only transport errors and trace timing. Eligible
+/// successful license-bypass calls use the companion usage-aware wrapper.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn transparent_stream_body(
     upstream: reqwest::Response,
     prefix_bytes: Option<Vec<u8>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
     trace_id: Uuid,
     provider_name: &str,
     observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
     stream_idle_timeout: Duration,
 ) -> Body {
-    transparent_stream_body_with_diagnostics(
+    transparent_stream_body_with_usage(
         upstream,
         prefix_bytes,
         error_store,
+        trace_store,
         trace_id,
         provider_name,
         observability_store,
@@ -3217,22 +5927,60 @@ fn transparent_stream_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transparent_stream_body_with_diagnostics(
+fn transparent_stream_body_with_usage(
     upstream: reqwest::Response,
     prefix_bytes: Option<Vec<u8>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
     trace_id: Uuid,
     provider_name: &str,
-    _observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
+    observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
     stream_idle_timeout: Duration,
-    usage: Option<TransparentStreamMonitor>,
+    usage: Option<TransparentUsageCapture>,
+) -> Body {
+    transparent_stream_body_with_health(
+        upstream,
+        prefix_bytes,
+        error_store,
+        trace_store,
+        trace_id,
+        provider_name,
+        observability_store,
+        stream_idle_timeout,
+        usage,
+        None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transparent_stream_body_with_health(
+    upstream: reqwest::Response,
+    prefix_bytes: Option<Vec<u8>>,
+    error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
+    trace_store: Option<Arc<RwLock<TraceStore>>>,
+    trace_id: Uuid,
+    provider_name: &str,
+    observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
+    stream_idle_timeout: Duration,
+    usage: Option<TransparentUsageCapture>,
+    health_outcome: Option<BindingHealthOutcomeTracker>,
+    heal_on_clean_end: bool,
 ) -> Body {
     let provider = provider_name.to_string();
     Body::from_stream(futures::stream::unfold(
         TransparentStreamState {
             upstream: upstream_stream_with_prefix(upstream, prefix_bytes),
             finished: false,
+            trace: TransparentTraceFinalizer::new(
+                trace_store,
+                trace_id,
+                &provider,
+                observability_store.clone(),
+            ),
             usage,
+            health_outcome,
+            heal_on_clean_end,
         },
         move |mut state| {
             let error_store = error_store.clone();
@@ -3249,17 +5997,24 @@ fn transparent_stream_body_with_diagnostics(
                                 .map(|failure| (failure, usage.diagnostics.clone()))
                         });
                         if let Some((failure, diagnostics)) = observed {
-                            record_capture_failure(
-                                &error_store,
-                                failure,
-                                &provider,
-                                trace_id,
-                                &diagnostics,
-                            );
+                            state.trace.set_drop_status(SpanStatus::Error);
+                            if let Some(tracker) = &state.health_outcome {
+                                tracker.cool_native_stream_failure(failure);
+                            }
+                            record_capture_failure(&error_store, failure, &provider, &diagnostics);
                         }
                         if let Some(usage) = state.usage.as_mut()
                             && usage.native_source_is_complete()
                         {
+                            usage.finish_success().await;
+                            state.trace.finish(SpanStatus::Success).await;
+                            if let Some(tracker) = &state.health_outcome {
+                                if state.heal_on_clean_end {
+                                    tracker.heal();
+                                } else {
+                                    tracker.disarm();
+                                }
+                            }
                             state.finished = true;
                         }
                         Some((Ok::<_, std::io::Error>(chunk), state))
@@ -3269,9 +6024,16 @@ fn transparent_stream_body_with_diagnostics(
                         let native_failed = state
                             .usage
                             .as_ref()
-                            .is_some_and(TransparentStreamMonitor::failed);
+                            .is_some_and(TransparentUsageCapture::failed);
                         if let Some(usage) = state.usage.as_mut() {
                             usage.accumulator.invalidate();
+                        }
+                        if let Some(tracker) = &state.health_outcome {
+                            tracker.cool_stream_error(
+                                503,
+                                format!("upstream stream read failed: {error}"),
+                                false,
+                            );
                         }
                         if !native_failed && let Some(es) = &error_store {
                             let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
@@ -3293,6 +6055,7 @@ fn transparent_stream_body_with_diagnostics(
                                 })),
                             );
                         }
+                        state.trace.finish(SpanStatus::Error).await;
                         state.finished = true;
                         Some((
                             Err(std::io::Error::other(format!(
@@ -3308,23 +6071,53 @@ fn transparent_stream_body_with_diagnostics(
                                 .map(|failure| (failure, usage.diagnostics.clone()))
                         });
                         if let Some((failure, diagnostics)) = ended {
-                            record_capture_failure(
-                                &error_store,
-                                failure,
-                                &provider,
-                                trace_id,
-                                &diagnostics,
-                            );
+                            state.trace.set_drop_status(SpanStatus::Error);
+                            if let Some(tracker) = &state.health_outcome {
+                                tracker.cool_native_stream_failure(failure);
+                            }
+                            record_capture_failure(&error_store, failure, &provider, &diagnostics);
                         }
+                        let native_failed = state
+                            .usage
+                            .as_ref()
+                            .is_some_and(TransparentUsageCapture::failed);
+                        if !native_failed && let Some(usage) = state.usage.as_mut() {
+                            usage.finish_success().await;
+                        }
+                        if let Some(tracker) = &state.health_outcome {
+                            if !native_failed && state.heal_on_clean_end {
+                                tracker.heal();
+                            } else {
+                                tracker.disarm();
+                            }
+                        }
+                        state
+                            .trace
+                            .finish(if native_failed {
+                                SpanStatus::Error
+                            } else {
+                                SpanStatus::Success
+                            })
+                            .await;
                         None
                     }
                     Err(_) => {
                         let native_failed = state
                             .usage
                             .as_ref()
-                            .is_some_and(TransparentStreamMonitor::failed);
+                            .is_some_and(TransparentUsageCapture::failed);
                         if let Some(usage) = state.usage.as_mut() {
                             usage.accumulator.invalidate();
+                        }
+                        if let Some(tracker) = &state.health_outcome {
+                            tracker.cool_stream_error(
+                                503,
+                                format!(
+                                    "upstream stream idle timeout after {}s",
+                                    stream_idle_timeout.as_secs()
+                                ),
+                                false,
+                            );
                         }
                         if !native_failed && let Some(es) = &error_store {
                             let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
@@ -3350,6 +6143,7 @@ fn transparent_stream_body_with_diagnostics(
                                 })),
                             );
                         }
+                        state.trace.finish(SpanStatus::Error).await;
                         state.finished = true;
                         Some((
                             Err(std::io::Error::new(
@@ -3380,19 +6174,37 @@ async fn apply_pipeline(
     session_is_explicit: bool,
     judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
     client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
+    client_context: Option<mw_core::types::ClientContext>,
+    wrapper_peer: WrapperPeerContext,
     enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
+    served_endpoint: mw_core::policy_rules::ServedEndpoint,
     trace_id: Uuid,
     pipeline: Arc<crate::pipeline::template::PipelineTemplate>,
     wrapper: Arc<dyn WrapperClient + Send + Sync>,
     total_blocks: Option<Arc<AtomicU64>>,
+    cache_summary: &CacheUsageSummary,
     provider_credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
+    wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     behavioral_detector: Option<crate::pipeline::SharedBehavioralDetector>,
     allocation_view: Option<crate::allocations_runtime::AllocationRequestView>,
     cancellation_progress: crate::pipeline::trace_timing::SharedCancellationProgress,
-) -> Result<(Vec<u8>, Vec<Evaluation>, BuiltinItems), allocation_failure::BufferedFailure> {
-    let Ok(mut body_value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return Ok((body, Vec::new(), BuiltinItems::new()));
+    context_fit: Option<mw_core::observability::ContextFit>,
+) -> Result<
+    (
+        Vec<u8>,
+        Vec<Evaluation>,
+        BuiltinItems,
+        Option<LiftedLegacyFunctionCall>,
+    ),
+    allocation_failure::BufferedFailure,
+> {
+    let Ok(mut body_value) = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|s| crate::providers::parse_json_value_checking_tool_dups(s).ok())
+        .ok_or(())
+    else {
+        return Ok((body, Vec::new(), BuiltinItems::new(), None));
     };
     let mut body = body;
     let mut legacy_call = None;
@@ -3441,11 +6253,25 @@ async fn apply_pipeline(
     let parsed =
         crate::intercept::parse_provider_response(parser_format.clone(), body_value.clone());
     // Master's shortcut, unchanged: a response with no calls is handed back
-    // without the per-session gate lock, the Judge slot, or the allocation
-    // and credential scopes or any evaluator. With no calls there is no
-    // per-tool evaluation; the original response bytes are returned.
+    // without the per-session gate lock, a Judge licence slot, the allocation
+    // and credential scopes or any evaluator. A fitted request still gets its
+    // trace, written here rather than by the pipeline, because the fit is a
+    // per-request fact and the trace is where it is shown (Worker/Routing
+    // #6081). Nothing is evaluated either way.
     if parsed.tool_calls.is_empty() && builtin_records.is_empty() {
-        return Ok((body, Vec::new(), BuiltinItems::new()));
+        if let Some(fit) = context_fit.as_ref() {
+            record_fitted_shortcut_trace(
+                pipeline.trace_store(),
+                trace_id,
+                entry,
+                parser_format,
+                request_body,
+                route_canonical.as_deref(),
+                fit,
+            )
+            .await;
+        }
+        return Ok((body, Vec::new(), BuiltinItems::new(), None));
     }
     let builtin_items = builtin_records
         .iter()
@@ -3461,29 +6287,38 @@ async fn apply_pipeline(
         Some(view) => Some(view.begin_evaluation().await.map_err(|error| {
             allocation_failure::BufferedFailure {
                 cause: crate::allocations_runtime::AllocationFailure::Admission(error),
+                evaluations: Vec::new(),
             }
         })?),
         None => None,
     };
-    // One body is one request unit of its session: an explicit session
-    // on its id, a headerless request on its fallback id. Taken after the
-    // allocation permit (lock order) and released when this function returns,
-    // before the approvals step.
+    // One body is one request unit of its session (plan S-6): an explicit
+    // session on its id, a headerless request on its fallback id (Oracle
+    // MINOR 4). Taken after the allocation permit (lock order S-7) and
+    // released when this function returns, before the approvals step.
     let _session_unit = pipeline.session_gates().gate(session_id).lock_owned().await;
     // This body's pipeline from the admitted template: shared breaker, chain
-    // and judge-budget history; it waits for the shared Judge slot for at
+    // and judge-budget history; it waits for a licence slot as Live for at
     // most `judge.timeout_ms`.
     let mut locked_pipeline = pipeline.request_pipeline(
         behavioral_detector.clone(),
-        crate::pipeline::capacity::CapacityPolicy::non_hook(config),
+        crate::pipeline::capacity::CapacityPolicy::non_hook(
+            crate::judge_concurrency::JudgePriority::Live,
+            config,
+        ),
+        crate::pipeline::EndpointCeiling::Served(served_endpoint),
     );
+    locked_pipeline.mark_response_boundary();
     let mut allocation_scope = locked_pipeline.scope_allocations(
         allocation_view.as_ref().map(|view| view.snapshot()),
         permit,
         session_is_explicit,
     );
-    let mut pipeline_guard =
-        allocation_scope.scope_credentials(provider_credentials, logging_snapshot);
+    let mut pipeline_guard = allocation_scope.scope_credentials(
+        provider_credentials,
+        wrapper_credentials,
+        logging_snapshot,
+    );
     pipeline_guard.observe_cancellation(cancellation_progress);
     pipeline_guard.set_shared_behavioral_detector(behavioral_detector);
     pipeline_guard.set_behavioral_scope(Some(if session_is_explicit {
@@ -3492,7 +6327,7 @@ async fn apply_pipeline(
         Uuid::new_v4().to_string()
     }));
     // Header-less: chains and the circuit breaker see this conversation only
-    // (contract); the scope ends with this request's evaluation.
+    // (contract #4308/#4318); the scope ends with this request's evaluation.
     if !session_is_explicit {
         pipeline_guard.begin_conversation_scope();
     }
@@ -3500,9 +6335,39 @@ async fn apply_pipeline(
     if let Some(root) = judge_client_root {
         pipeline_guard.set_judge_client_root(root);
     }
-    // Display only: stamped on this body's audit rows; the
+    // Display only (user04 S7): stamped on this body's audit rows; the
     // request pipeline started without one and drops it with the scope.
     pipeline_guard.set_client_identity(client_identity);
+    pipeline_guard.set_client_context(client_context);
+    pipeline_guard.set_wrapper_peer_context(wrapper_peer.peer_id, wrapper_peer.remote_ip);
+    // Antinomy #003 Bug #5: preserve `effective_runtime` (`WrapperMode::Remote`)
+    // and `pinned_client_os` from `runtime_wrapper_for_request` across buffered
+    // HTTP responses so `configured_tool_review`
+    // never inspect the proxy host's local filesystem for remote peers.
+    let effective_config_owned;
+    let effective_config = if let Some(effective_runtime) = wrapper_peer.effective_runtime
+        && matches!(effective_runtime.mode, WrapperMode::Remote)
+        && (!matches!(config.wrapper_runtime.mode, WrapperMode::Remote)
+            || wrapper_peer.selected_peer_id.as_deref()
+                != Some(config.wrapper_runtime.wrapper_id.as_str()))
+    {
+        let mut cloned = config.clone();
+        let preserved_peers = cloned.wrapper_runtime.peers;
+        cloned.wrapper_runtime = effective_runtime;
+        if cloned.wrapper_runtime.peers.is_empty() {
+            cloned.wrapper_runtime.peers = preserved_peers;
+        }
+        effective_config_owned = cloned;
+        &effective_config_owned
+    } else {
+        config
+    };
+    if let Some(pinned_os) = wrapper_peer.pinned_client_os {
+        pipeline_guard.set_judge_client_os(mw_core::config::ClientOsReport {
+            os: pinned_os,
+            source: mw_core::config::ClientOsSource::Reported,
+        });
+    }
     pipeline_guard.set_enforcement_mode(enforcement_mode);
     let route_model = request_model(request_body).unwrap_or(&entry.model);
     let upstream_model = upstream_request_model(entry, route_model);
@@ -3518,24 +6383,26 @@ async fn apply_pipeline(
         entry,
         request_body,
     ));
+    // Why this request's answer cap is lower than the one it asked for.
+    pipeline_guard.set_context_fit(context_fit);
     pipeline_guard.set_audit_wire_format(&audit_response_format(entry, parser_format));
+    pipeline_guard.set_cache_usage(
+        cache_summary.cache_creation_input_tokens,
+        cache_summary.cache_read_input_tokens,
+    );
     // The directives (prechecks, grouped outcomes, deferred audit rows) live
     // for this evaluation only; the scope restores the shared pipeline.
     let mut builtin_scope = pipeline_guard.scope_builtin_items(builtin_directives);
-    let mut result = builtin_scope
-        .process_response_with_wrapper(
-            &trace_id_str,
-            session_id,
-            parsed,
-            config,
-            request_body,
-            wrapper.as_ref(),
-        )
-        .await;
+    let result = Box::pin(builtin_scope.process_response_with_wrapper(
+        &trace_id_str,
+        session_id,
+        parsed,
+        effective_config,
+        request_body,
+        wrapper.as_ref(),
+    ))
+    .await;
     drop(builtin_scope);
-    if let Some(lifted) = legacy_call.as_ref() {
-        lower_legacy_function_call(&mut result.body, lifted);
-    }
     drop(pipeline_guard);
     let failure = allocation_scope.allocation_failure();
     drop(allocation_scope);
@@ -3543,6 +6410,7 @@ async fn apply_pipeline(
     if failure.is_some() {
         return Err(allocation_failure::BufferedFailure {
             cause: crate::allocations_runtime::AllocationFailure::Observation,
+            evaluations: result.evaluations,
         });
     }
 
@@ -3561,11 +6429,12 @@ async fn apply_pipeline(
         serde_json::to_vec(&result.body).unwrap_or(body),
         result.evaluations,
         builtin_items,
+        legacy_call,
     ))
 }
 
 /// A buffered body's built-in items by wire key `(index, call_id)`, handed to
-/// the approvals step.
+/// the approvals step (plan §5, §7).
 type BuiltinItems = std::collections::HashMap<(usize, String), crate::builtin_items::BuiltinRecord>;
 
 /// A buffered Chat legacy `function_call`, moved into `tool_calls` under an
@@ -3668,6 +6537,223 @@ pub(crate) fn request_model(request_body: Option<&serde_json::Value>) -> Option<
         .and_then(|body| body.get("model"))
         .and_then(|model| model.as_str())
         .filter(|model| !model.trim().is_empty())
+}
+
+pub(crate) struct ReplayRecordContext<'a> {
+    pub(crate) store: &'a Option<Arc<RwLock<SessionReplayStore>>>,
+    pub(crate) entry: &'a mw_core::types::ProviderEntry,
+    pub(crate) config: &'a ModelWardenConfig,
+    pub(crate) request_body: Option<&'a serde_json::Value>,
+    pub(crate) original_response_body: &'a [u8],
+    pub(crate) final_response_body: &'a [u8],
+    pub(crate) session_id: &'a str,
+    pub(crate) trace_id: Uuid,
+    pub(crate) status: StatusCode,
+    pub(crate) evaluations: &'a [Evaluation],
+    pub(crate) latency_ms: u64,
+    pub(crate) bypassed: bool,
+    /// Matched canonical route key (`None` for glob matches, bridge paths,
+    /// and tests without resolution context — raw model is kept then).
+    pub(crate) route_canonical: Option<String>,
+}
+
+pub(crate) async fn record_session_replay(context: ReplayRecordContext<'_>) {
+    let ReplayRecordContext {
+        store,
+        entry,
+        config,
+        request_body,
+        original_response_body,
+        final_response_body,
+        session_id,
+        trace_id,
+        status,
+        evaluations,
+        latency_ms,
+        bypassed,
+        route_canonical,
+    } = context;
+    let Some(store) = store else {
+        return;
+    };
+
+    let effective_keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
+    let request_body_redacted = request_body
+        .cloned()
+        .map(|value| redact_replay_value_with_effective(value, &effective_keys))
+        .unwrap_or(serde_json::Value::Null);
+    let response_body = if bypassed {
+        original_response_body
+    } else {
+        final_response_body
+    };
+    let response_body_redacted =
+        redact_replay_body_with_effective(response_body, &config.redact_keys, &effective_keys);
+    let model = request_body
+        .and_then(|body| body.get("model"))
+        .and_then(|model| model.as_str())
+        .unwrap_or(&entry.model)
+        .to_string();
+    let tool_calls = if bypassed {
+        Vec::new()
+    } else {
+        evaluations
+            .iter()
+            .map(|evaluation| replay_tool_call_with_effective(evaluation, config, &effective_keys))
+            .collect()
+    };
+
+    SessionReplayStore::append_async(
+        store,
+        ReplayEntry {
+            reasoning_effort: crate::forward::reasoning_effort_resolution(entry, request_body),
+            id: Uuid::new_v4(),
+            session_id: session_id.to_string(),
+            trace_id: if trace_id.is_nil() {
+                None
+            } else {
+                Some(trace_id)
+            },
+            timestamp_ms: current_unix_time_millis(),
+            endpoint: entry.endpoint.clone(),
+            provider: entry.name.clone(),
+            model: model.clone(),
+            client_capture: None,
+            request_body_redacted,
+            response_body_redacted,
+            tool_calls,
+            status: status.as_u16().to_string(),
+            latency_ms,
+            wire_format: entry.format.as_wire_format().to_string(),
+            upstream_provider_name: entry.name.clone(),
+            upstream_model: upstream_request_model(entry, &model).to_owned(),
+            // Alias-normalized route dimension; `.model` above stays raw for
+            // forensic fidelity of what the client actually requested.
+            route_model: route_canonical.unwrap_or_else(|| model.clone()),
+        },
+        &effective_keys,
+    )
+    .await;
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn replay_tool_call(evaluation: &Evaluation, config: &ModelWardenConfig) -> ReplayToolCall {
+    let effective_keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
+    replay_tool_call_with_effective(evaluation, config, &effective_keys)
+}
+
+fn replay_tool_call_with_effective(
+    evaluation: &Evaluation,
+    config: &ModelWardenConfig,
+    effective_keys: &[String],
+) -> ReplayToolCall {
+    ReplayToolCall {
+        name: evaluation.tool_call.name.clone(),
+        arguments_redacted: redact_replay_value_with_effective(
+            evaluation.tool_call.arguments.clone(),
+            effective_keys,
+        ),
+        decision: replay_decision(evaluation, config),
+        reason: replay_reason(evaluation)
+            .map(|reason| redact_replay_text_with_effective(reason, effective_keys)),
+        latency_ms: evaluation.latency_ms,
+    }
+}
+
+fn replay_decision(evaluation: &Evaluation, config: &ModelWardenConfig) -> ReplayDecision {
+    if replay_is_fail_open_judge_unavailable(evaluation, config) {
+        return ReplayDecision::JudgeUnavailable;
+    }
+    match &evaluation.final_action {
+        FinalAction::Allow => ReplayDecision::Allow,
+        FinalAction::Deny(_) => ReplayDecision::Deny,
+        FinalAction::Ask => ReplayDecision::Modified,
+    }
+}
+
+fn replay_is_fail_open_judge_unavailable(
+    evaluation: &Evaluation,
+    config: &ModelWardenConfig,
+) -> bool {
+    !evaluation.judge_intentionally_skipped
+        // A capacity outcome's replay decision follows its final action.
+        && !evaluation.judge_stopped_by_capacity_guard()
+        && matches!(evaluation.heuristic_verdict, HeuristicVerdict::Flag(_))
+        && evaluation.judge_verdict.is_none()
+        && evaluation.final_action == FinalAction::Allow
+        && !config.heuristics_only
+        && config.judge.has_configured_providers()
+        && config.on_error == "allow"
+}
+
+fn replay_reason(evaluation: &Evaluation) -> Option<String> {
+    match &evaluation.final_action {
+        FinalAction::Deny(reason) => Some(reason.clone()),
+        FinalAction::Ask => Some("confirmation_required".to_string()),
+        FinalAction::Allow => evaluation
+            .judge_verdict
+            .as_ref()
+            .map(|verdict| verdict.reasoning.clone()),
+    }
+}
+
+/// Redacts a value before it is stored for replay. The built-in names and secret patterns apply even when no
+/// keys are configured (the default), so a default install never stores them raw (review #19400).
+///
+/// `redact_keys` are the configured keys; a capture is stored with the same list every dashboard view masks with
+/// (`redaction::effective_redact_keys`: the configured keys plus the built-in Logs names, review #19725), so a value
+/// the page masks never reaches disk raw, and the text field rules always run (`password=…` in free text).
+#[cfg(test)]
+pub(crate) fn redact_replay_value(
+    value: serde_json::Value,
+    redact_keys: &[String],
+) -> serde_json::Value {
+    let effective_keys = mw_core::redaction::effective_redact_keys_cow(redact_keys);
+    redact_replay_value_with_effective(value, &effective_keys)
+}
+
+fn redact_replay_value_with_effective(
+    value: serde_json::Value,
+    effective_keys: &[String],
+) -> serde_json::Value {
+    AuditLogger::redact_value(value, effective_keys)
+}
+
+/// Text stored for replay (a deny reason, the judge's reasoning, an SSE event label), masked by the text rules with
+/// the same key list as every capture (review #19741). The audit row keeps its own copy, written by the audit writer.
+fn redact_replay_text_with_effective(text: String, effective_keys: &[String]) -> String {
+    match redact_replay_value_with_effective(serde_json::Value::String(text), effective_keys) {
+        serde_json::Value::String(masked) => masked,
+        // Unreachable: the string branch always returns a string.
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn redact_replay_body(
+    response_body: &[u8],
+    redact_keys: &[String],
+) -> serde_json::Value {
+    let effective_keys = mw_core::redaction::effective_redact_keys_cow(redact_keys);
+    redact_replay_body_with_effective(response_body, redact_keys, &effective_keys)
+}
+
+fn redact_replay_body_with_effective(
+    response_body: &[u8],
+    _redact_keys: &[String],
+    effective_keys: &[String],
+) -> serde_json::Value {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(response_body) {
+        return redact_replay_value_with_effective(value, effective_keys);
+    }
+    // BUG-014-13: route ALL non-single-JSON bodies (SSE, Ollama NDJSON, plain
+    // text) uniformly through `replay_mask::mask_stream(..., effective_keys)`
+    // whether `redact_keys` is empty or non-empty, preserving NDJSON/SSE
+    // structure while masking every built-in and configured secret.
+    serde_json::Value::String(mw_core::observability::replay_mask::mask_stream(
+        &String::from_utf8_lossy(response_body),
+        effective_keys,
+    ))
 }
 
 // ── Response notice appending ──
@@ -3807,13 +6893,17 @@ pub(crate) struct SessionScope {
     pub(crate) judge_client_root: Option<crate::judge_files::JudgeClientRoot>,
     /// Where an explicit session id came from (user04 identity source).
     pub(crate) session_source: mw_core::client_identity::IdentitySource,
-    /// The terminal identity of this request: display only, built
+    /// The terminal identity of this request (user04): display only, built
     /// next to (never from) the judge root. See [`routed_client_identity`].
     pub(crate) client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
+    /// Wave H2: per-request remote wrapper peer selection and caller IP.
+    pub(crate) wrapper_peer: WrapperPeerContext,
+    /// Whose an approval grant is (U10): explicit session, bound to the client's facts, or unbound.
+    pub(crate) approval_scope: mw_core::approvals::ApprovalScope,
 }
 
 /// Display-only request headers a routed client may send for its terminal
-/// identity. The judge never reads them, and they never touch
+/// identity (user04 S7). The judge never reads them, and they never touch
 /// `x-modelwarden-cwd` or the judge's file root (M-3).
 pub(crate) const CLIENT_LABEL_HEADER: &str = "x-modelwarden-client";
 pub(crate) const CLIENT_VERSION_HEADER: &str = "x-modelwarden-client-version";
@@ -3824,11 +6914,13 @@ pub(crate) const CLIENT_HOST_HEADER: &str = "x-modelwarden-host";
 pub(crate) const CLIENT_TERMINAL_NAME_HEADER: &str = "x-modelwarden-terminal-name";
 pub(crate) const CLIENT_TERMINAL_NAME_SOURCE_HEADER: &str = "x-modelwarden-terminal-name-source";
 
-/// The terminal identity of a routed request. It exists only for
-/// an explicit session id of at most 256 bytes; otherwise the row shows
-/// "unknown". The client label, display working directory and host come
-/// from the display-only headers; with no display cwd header, the directory
-/// the client states in its instructions is shown, marked `instructions`.
+/// The terminal identity of a routed request (user04 S7). Full terminal
+/// metadata (`cwd`, `host`, `terminal_name`, `client_version`) exists only for
+/// an explicit session id of at most 256 bytes. When `!scope.is_explicit`,
+/// display-only `client` attribution is still populated from
+/// `x-modelwarden-client` or `User-Agent` (e.g. `claude-cli` -> `claude-code`)
+/// with `cwd = None`, `project_dir = None`, and `source = UserAgent` so traces
+/// show the client name without ever widening judge/ACL trust boundaries.
 /// Every value passes through the one sanitizer. `x-modelwarden-cwd` is never
 /// read here, and the judge root is built separately.
 pub(crate) fn routed_client_identity(
@@ -3836,8 +6928,8 @@ pub(crate) fn routed_client_identity(
     body: &serde_json::Value,
     scope: &SessionScope,
 ) -> Option<mw_core::client_identity::ClientIdentity> {
-    use mw_core::client_identity::{ClientIdentity, CwdSource};
-    if !scope.is_explicit || scope.session_id.len() > MAX_NATIVE_SESSION_ID_BYTES {
+    use mw_core::client_identity::{ClientIdentity, CwdSource, IdentitySource};
+    if scope.session_id.len() > MAX_NATIVE_SESSION_ID_BYTES {
         return None;
     }
     let header = |name: &str| {
@@ -3847,9 +6939,19 @@ pub(crate) fn routed_client_identity(
             .map(str::trim)
             .filter(|value| !value.is_empty())
     };
-    let client = header(CLIENT_LABEL_HEADER)
+    let display_client = header(CLIENT_LABEL_HEADER)
         .filter(|label| crate::hook_gateway::is_client_label(label))
-        .unwrap_or("unknown");
+        .map(str::to_owned)
+        .or_else(|| {
+            header("user-agent")
+                .and_then(client_from_user_agent)
+                .filter(|label| !label.is_empty())
+        });
+    if !scope.is_explicit {
+        let client = display_client?;
+        return Some(ClientIdentity::new(&client, IdentitySource::UserAgent));
+    }
+    let client = display_client.as_deref().unwrap_or("unknown");
     let mut identity = ClientIdentity::new(client, scope.session_source);
     match header(CLIENT_DISPLAY_CWD_HEADER) {
         Some(cwd) => identity.set_cwd(cwd, CwdSource::Reported),
@@ -3876,6 +6978,17 @@ pub(crate) fn routed_client_identity(
         identity.set_terminal_name(&name, header(CLIENT_TERMINAL_NAME_SOURCE_HEADER));
     }
     Some(identity)
+}
+
+/// A routed approval's audit context with the request's terminal identity
+/// (user04 S7), so its pending and decision rows inherit it. The approvals
+/// registry redacts the context, identity included, when it stores it.
+pub(crate) fn stamped_approval_context(
+    mut context: mw_core::types::AuditEvent,
+    identity: Option<&mw_core::client_identity::ClientIdentity>,
+) -> mw_core::types::AuditEvent {
+    context.client_identity = identity.map(|identity| Box::new(identity.clone()));
+    context
 }
 
 /// Mistral Vibe sends no session header, but every provider request it makes
@@ -3915,7 +7028,87 @@ pub(crate) fn session_scope_from_headers(
     let mut scope = session_identity_from_headers(headers, model, body);
     scope.judge_client_root = judge_client_root;
     scope.client_identity = routed_client_identity(headers, body, &scope).map(Arc::new);
+    scope.wrapper_peer.peer_id = wrapper_peer_from_headers(headers);
+    scope.approval_scope = mw_core::approvals::ApprovalScope::for_request(
+        scope.is_explicit,
+        mw_core::approvals::protocol_identity(body),
+        &request_client(headers, body),
+    );
     scope
+}
+
+/// The requesting client's facts from the request itself (U10): its label
+/// header, else the client its User-Agent names, else the User-Agent's first
+/// product token; the User-Agent; and the folder it states (its display
+/// header, else its instructions). Display and grant binding only: the judge
+/// never reads them. Each is one line of inert text, capped.
+pub(crate) fn request_client(
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+) -> mw_core::approvals::RequestClient {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| one_line_fact(value, 200))
+            .filter(|value| !value.is_empty())
+    };
+    let user_agent = header("user-agent").unwrap_or_default();
+    let client = header(CLIENT_LABEL_HEADER)
+        .filter(|label| crate::hook_gateway::is_client_label(label))
+        .or_else(|| client_from_user_agent(&user_agent))
+        .unwrap_or_default();
+    let cwd = header(CLIENT_DISPLAY_CWD_HEADER)
+        .or_else(|| {
+            crate::judge_files::stated_client_directory(body)
+                .map(|stated| one_line_fact(&stated, 300))
+                .filter(|stated| !stated.is_empty())
+        })
+        .unwrap_or_default();
+    mw_core::approvals::RequestClient {
+        client,
+        user_agent,
+        cwd,
+    }
+}
+
+/// The client a User-Agent names: a known agent's label, else its first
+/// product token (`python-httpx/0.27.0` → `python-httpx`).
+fn client_from_user_agent(user_agent: &str) -> Option<String> {
+    let lower = user_agent.to_ascii_lowercase();
+    let known = [
+        ("claude-cli", "claude-code"),
+        ("claude-code", "claude-code"),
+        ("codex", "codex"),
+        ("opencode", "opencode"),
+        ("zcode", "zcode"),
+        ("mistral-vibe", "vibe"),
+        ("vibe", "vibe"),
+        ("pi-coding-agent", "pi"),
+        ("antigravity", "antigravity"),
+    ];
+    if let Some((_, label)) = known.iter().find(|(needle, _)| lower.contains(needle)) {
+        return Some((*label).to_string());
+    }
+    user_agent
+        .split(['/', ' '])
+        .next()
+        .map(|token| one_line_fact(token, 60))
+        .filter(|token| !token.is_empty())
+}
+
+/// One line of at most `max` characters, control characters removed.
+fn one_line_fact(text: &str, max: usize) -> String {
+    let flat = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    flat.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
 }
 
 fn session_identity_from_headers(
@@ -3934,6 +7127,8 @@ fn session_identity_from_headers(
                 is_explicit: true,
                 judge_client_root: None,
                 client_identity: None,
+                wrapper_peer: Default::default(),
+                approval_scope: Default::default(),
                 session_source: mw_core::client_identity::IdentitySource::SessionHeader,
             };
         }
@@ -3949,6 +7144,8 @@ fn session_identity_from_headers(
             is_explicit: true,
             judge_client_root: None,
             client_identity: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             session_source: mw_core::client_identity::IdentitySource::AffinityHeader,
         };
     }
@@ -3968,6 +7165,8 @@ fn session_identity_from_headers(
             is_explicit: true,
             judge_client_root: None,
             client_identity: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             session_source: mw_core::client_identity::IdentitySource::ClientMetadata,
         };
     }
@@ -3987,6 +7186,8 @@ fn session_identity_from_headers(
         is_explicit: false,
         judge_client_root: None,
         client_identity: None,
+        wrapper_peer: Default::default(),
+        approval_scope: Default::default(),
         session_source: mw_core::client_identity::IdentitySource::Unknown,
     }
 }
@@ -4002,9 +7203,10 @@ pub(crate) fn session_id_from_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::streaming::MAX_PENDING_TOOL_CALLS;
 
-    /// The Responses-to-Chat usage mapping keeps the cached part of
-    /// `input_tokens` instead of dropping it.
+    /// Worker defect 8, pin 8: the Responses-to-Chat usage mapping keeps the
+    /// cached part of `input_tokens` instead of dropping it (review #5735).
     #[test]
     fn responses_usage_to_chat_usage_keeps_cached_tokens() {
         let mapped = responses_usage_to_chat_usage(Some(&json!({
@@ -4034,8 +7236,8 @@ mod tests {
             json!({"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25})
         );
 
-        // The cached count is clamped to the prompt, and a non-integer one is
-        // dropped rather than copied through.
+        // Worker defect 8 review fix B (r2): the cached count is clamped to the
+        // prompt, and a non-integer one is dropped rather than copied through.
         let mapped = responses_usage_to_chat_usage(Some(&json!({
             "input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
             "input_tokens_details": {"cached_tokens": 150}
@@ -4059,6 +7261,49 @@ mod tests {
         assert_eq!(
             mapped,
             json!({"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105})
+        );
+    }
+
+    #[tokio::test]
+    async fn unprepared_remote_wrapper_never_falls_back_to_local_inspection() {
+        use mw_core::credentials::SecretReference;
+        use mw_core::wrapper_credentials::PreparedWrapperCredentials;
+        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        std::fs::write(directory.path().join("local-canary"), "private local bytes").unwrap();
+        let runtime = WrapperRuntimeConfig {
+            mode: WrapperMode::Remote,
+            endpoint: "ws://127.0.0.1:1".into(),
+            workspace_root: directory.path().display().to_string(),
+            auth_token_ref: Some(SecretReference::File {
+                path: directory.path().join("missing-source"),
+            }),
+            ..Default::default()
+        };
+        let locked = PreparedWrapperCredentials::locked();
+        for credentials in [None, Some(&locked)] {
+            let wrapper = runtime_wrapper(runtime.clone(), Vec::new(), credentials);
+            for result in [
+                wrapper.read_file("local-canary").await,
+                wrapper.list_directory(".").await,
+                wrapper.get_workspace_listing().await,
+                wrapper.get_git_status().await,
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Remote wrapper credentials are unavailable."));
+                assert!(
+                    !error.contains("private local bytes") && !error.contains("missing-source")
+                );
+            }
+            assert!(wrapper.get_env_vars().await.is_err());
+        }
+        // The policy-selected local mode still works with a dormant missing reference.
+        let mut config = ModelWardenConfig::default_valid();
+        config.wrapper_runtime = runtime;
+        let config = Arc::new(RwLock::new(config));
+        let wrapper = wrapper_from_config(&config, &locked);
+        assert_eq!(
+            wrapper.read_file("local-canary").await.unwrap().content,
+            "private local bytes"
         );
     }
 
@@ -4178,6 +7423,8 @@ mod tests {
 
     use futures::StreamExt;
     use mw_core::config::ModelWardenConfig;
+    use mw_core::observability::SessionReplayStore;
+    use mw_core::observability::trace::TraceStore;
     use mw_core::types::ProviderEntry;
     use mw_core::types::ProviderFormat;
     use std::sync::Mutex as StdMutex;
@@ -4408,13 +7655,13 @@ mod tests {
         let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
         let client = reqwest::Client::new();
         let response = client.get(format!("http://{addr}")).send().await.unwrap();
-        let trace_id = Uuid::new_v4();
 
         let body = transparent_stream_body(
             response,
             None,
             Some(error_store.clone()),
-            trace_id,
+            None,
+            Uuid::nil(),
             "test-provider",
             &None,
             Duration::from_secs(30),
@@ -4430,11 +7677,6 @@ mod tests {
         );
         let errors = guard.all(0, 10);
         assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
-        assert_eq!(
-            errors[0].metadata.as_ref().unwrap()["trace_id"],
-            json!(trace_id),
-            "transport errors without usage diagnostics retain the request UUID"
-        );
         assert!(
             errors[0].message.contains("test-provider"),
             "Error message should contain provider name: {}",
@@ -4448,6 +7690,164 @@ mod tests {
             "Error should mention transparent stream: {}",
             errors[0].message
         );
+    }
+
+    #[tokio::test]
+    async fn transparent_trace_is_published_after_successful_body_consumption() {
+        static BODY: &[u8] = b"data: hello\n\n";
+        let addr = spawn_stream_server(BODY).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let trace_id = Uuid::new_v4();
+        let body = transparent_stream_body(
+            upstream,
+            None,
+            None,
+            Some(trace_store.clone()),
+            trace_id,
+            "transparent-provider",
+            &None,
+            Duration::from_secs(30),
+        );
+
+        assert!(
+            trace_store.read().await.is_empty(),
+            "constructing the body must not publish a completed trace"
+        );
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("terminal trace must be stored");
+        assert_eq!(trace.spans.len(), 1);
+        assert_eq!(trace.spans[0].stage, TraceStage::ResponseStream);
+        assert_eq!(trace.spans[0].status, SpanStatus::Success);
+        assert_eq!(trace.upstream_provider_name, "transparent-provider");
+        assert_eq!(
+            trace.spans[0]
+                .started_at
+                .saturating_add(trace.spans[0].duration_ms as i64),
+            trace.completed_at.expect("completed trace")
+        );
+    }
+
+    #[tokio::test]
+    async fn transparent_trace_records_terminal_body_read_error() {
+        let addr = spawn_broken_stream_server().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let trace_id = Uuid::new_v4();
+        let body = transparent_stream_body(
+            upstream,
+            None,
+            None,
+            Some(trace_store.clone()),
+            trace_id,
+            "transparent-provider",
+            &None,
+            Duration::from_secs(30),
+        );
+
+        assert!(trace_store.read().await.is_empty());
+        let mut stream = body.into_data_stream();
+        let mut saw_error = false;
+        while let Some(item) = stream.next().await {
+            saw_error |= item.is_err();
+        }
+        assert!(saw_error);
+
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("failed trace must be stored");
+        assert_eq!(trace.spans[0].stage, TraceStage::ResponseStream);
+        assert_eq!(trace.spans[0].status, SpanStatus::Error);
+        assert!(trace.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn transparent_trace_marks_body_cancellation_skipped() {
+        static BODY: &[u8] = b"data: safe-text\n\n";
+        let addr = spawn_stream_server(BODY).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let trace_id = Uuid::new_v4();
+        let body = transparent_stream_body(
+            upstream,
+            None,
+            None,
+            Some(trace_store.clone()),
+            trace_id,
+            "transparent-provider",
+            &None,
+            Duration::from_secs(30),
+        );
+
+        let mut stream = body.into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), BODY);
+        drop(stream);
+        tokio::task::yield_now().await;
+
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("cancellation trace");
+        assert_eq!(trace.spans.len(), 1);
+        assert_eq!(trace.spans[0].stage, TraceStage::ResponseStream);
+        assert_eq!(trace.spans[0].status, SpanStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn transparent_native_failure_then_downstream_drop_stays_error() {
+        static ERROR: &[u8] =
+            b"event: error\ndata: {\"error\":{\"message\":\"private-upstream-marker\"}}\n\n";
+        static EMPTY: &[u8] = b"";
+        let addr = spawn_stream_server(EMPTY).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
+        let usage_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let trace_id = Uuid::new_v4();
+        let body = transparent_stream_body_with_usage(
+            upstream,
+            Some(ERROR.to_vec()),
+            Some(error_store.clone()),
+            Some(trace_store.clone()),
+            trace_id,
+            "transparent-provider",
+            &Some(usage_store.clone()),
+            Duration::from_secs(30),
+            Some(transparent_usage_capture(usage_store)),
+        );
+
+        let mut stream = body.into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), ERROR);
+        drop(stream);
+        tokio::task::yield_now().await;
+
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("failed cancellation trace");
+        assert_eq!(trace.spans[0].status, SpanStatus::Error);
+        let error_guard = error_store.lock().unwrap();
+        let errors = error_guard.all(0, 10);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
+        assert!(!errors[0].message.contains("private-upstream-marker"));
     }
 
     #[tokio::test]
@@ -4466,6 +7866,7 @@ mod tests {
                 upstream,
                 None,
                 Some(error_store.clone()),
+                None,
                 Uuid::nil(),
                 "transparent-provider",
                 &None,
@@ -4480,16 +7881,25 @@ mod tests {
         assert!(error_store.lock().unwrap().is_empty());
     }
 
-    fn transparent_stream_monitor() -> TransparentStreamMonitor {
-        TransparentStreamMonitor {
+    fn transparent_usage_capture(
+        store: Arc<RwLock<ObservabilityStore>>,
+    ) -> TransparentUsageCapture {
+        TransparentUsageCapture {
             format: ProviderFormat::OpenAI,
-            accumulator: NativeStreamMonitor::default(),
+            accumulator: StreamTokenUsage::default(),
+            attribution: TokenUsageAttribution::new(
+                Some(store),
+                "bypass-provider",
+                "canonical-alias",
+                "bypass-upstream-model",
+            ),
             max_incomplete_event_bytes: 4096,
             native_terminal_closes_source: false,
             diagnostics: NativeStreamDiagnosticContext {
                 provider_model: "bypass-model".into(),
                 route_model: "canonical-alias".into(),
                 session_id: "bypass-session".into(),
+                trace_id: Uuid::new_v4(),
                 started_at: std::time::Instant::now(),
                 bytes_received: 0,
             },
@@ -4497,7 +7907,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transparent_bypass_preserves_raw_usage_bytes() {
+    async fn transparent_usage_completion_survives_caller_drop_while_store_locked() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let mut capture = transparent_usage_capture(store.clone());
+        let body = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":7,\"total_tokens\":20}}\n\ndata: [DONE]\n\n";
+        assert!(capture.observe(body).is_none());
+        assert_eq!(
+            capture.accumulator.terminal_disposition(),
+            Some(NativeStreamDisposition::Completed)
+        );
+
+        let locked = store.write().await;
+        let mut recording = Box::pin(capture.finish_success());
+        assert!(futures::poll!(recording.as_mut()).is_pending());
+        drop(recording);
+        drop(capture);
+        drop(locked);
+
+        let rows = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let rows = store.read().await.get_token_usage_by_model(60);
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("completed streaming usage must outlive the cancelled response body");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "canonical-alias");
+        assert_eq!(rows[0].prompt_tokens, 13);
+        assert_eq!(rows[0].completion_tokens, 7);
+        assert_eq!(rows[0].total_tokens, 20);
+    }
+
+    #[tokio::test]
+    async fn transparent_bypass_usage_records_only_after_clean_eof_without_changing_bytes() {
         static BODY: &[u8] = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\ndata: [DONE]\n\n";
         let addr = spawn_stream_server(BODY).await;
         let upstream = reqwest::Client::new()
@@ -4505,72 +7951,449 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let body = transparent_stream_body_with_diagnostics(
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = transparent_stream_body_with_usage(
             upstream,
+            None,
             None,
             None,
             Uuid::new_v4(),
             "bypass-provider",
-            &None,
+            &Some(store.clone()),
             Duration::from_secs(30),
-            Some(transparent_stream_monitor()),
+            Some(transparent_usage_capture(store.clone())),
         );
-        assert_eq!(
-            axum::body::to_bytes(body, 4096).await.unwrap().as_ref(),
-            BODY
-        );
+
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        assert_eq!(bytes.as_ref(), BODY);
+        let rows = store.read().await.get_token_usage_by_model(60);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "canonical-alias");
+        assert_eq!(rows[0].total_tokens, 18);
+    }
+
+    /// Batch A (review #26709): a pass-through stream whose last event's blank line
+    /// ends in a lone CR records what its LF form records. Only the upstream's end
+    /// completes that event, so the end is what counts its usage, or its failure.
+    #[tokio::test]
+    async fn transparent_last_event_ending_in_a_lone_cr_counts_at_eof() {
+        const USAGE: &str = r#"data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#;
+        const FAILURE: &str = r#"data: {"error":{"message":"private-upstream-marker"}}"#;
+        async fn upstream(body: &str) -> reqwest::Response {
+            let chunk = axum::body::Bytes::from(body.as_bytes().to_vec());
+            let addr = spawn_success_stream_fixture(vec![chunk]).await.0;
+            reqwest::Client::new()
+                .get(format!("http://{addr}"))
+                .send()
+                .await
+                .unwrap()
+        }
+        for blank in ["\n\n", "\n\r", "\r\n\r", "\r\r"] {
+            let line_end = if blank.starts_with("\r\n") {
+                "\r\n"
+            } else {
+                &blank[..1]
+            };
+
+            let usage_body = format!("{USAGE}{blank}data: [DONE]{blank}");
+            let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let body = transparent_stream_body_with_usage(
+                upstream(&usage_body).await,
+                None,
+                None,
+                None,
+                Uuid::new_v4(),
+                "bypass-provider",
+                &Some(store.clone()),
+                Duration::from_secs(30),
+                Some(transparent_usage_capture(store.clone())),
+            );
+            let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+            assert_eq!(bytes.as_ref(), usage_body.as_bytes(), "{blank:?}: bytes");
+            let rows = store.read().await.get_token_usage_by_model(60);
+            assert_eq!(rows.len(), 1, "{blank:?}: usage rows");
+            assert_eq!(rows[0].total_tokens, 18, "{blank:?}: total tokens");
+
+            let failure_body = format!("event: error{line_end}{FAILURE}{blank}");
+            let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
+            let usage_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let body = transparent_stream_body_with_usage(
+                upstream(&failure_body).await,
+                None,
+                Some(error_store.clone()),
+                None,
+                Uuid::new_v4(),
+                "transparent-provider",
+                &Some(usage_store.clone()),
+                Duration::from_secs(30),
+                Some(transparent_usage_capture(usage_store.clone())),
+            );
+            let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+            assert_eq!(bytes.as_ref(), failure_body.as_bytes(), "{blank:?}: bytes");
+            let error_guard = error_store.lock().unwrap();
+            let errors = error_guard.all(0, 10);
+            assert_eq!(errors.len(), 1, "{blank:?}: failures recorded");
+            assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
+            assert!(!errors[0].message.contains("private-upstream-marker"));
+        }
     }
 
     #[tokio::test]
-    async fn transparent_bypass_error_and_cancellation_keep_distinct_outcomes() {
+    async fn transparent_bypass_error_and_cancellation_record_no_usage() {
         static BODY: &[u8] = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+
         let error_addr = spawn_stream_then_broken_server(BODY).await;
-        let upstream = reqwest::Client::new()
+        let error_upstream = reqwest::Client::new()
             .get(format!("http://{error_addr}"))
             .send()
             .await
             .unwrap();
-        let errors = Arc::new(StdMutex::new(ErrorStore::new()));
-        let request_id = Uuid::new_v4();
-        let body = transparent_stream_body_with_diagnostics(
-            upstream,
+        let error_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let error_body = transparent_stream_body_with_usage(
+            error_upstream,
             None,
-            Some(errors.clone()),
-            request_id,
+            None,
+            None,
+            Uuid::new_v4(),
             "bypass-provider",
-            &None,
+            &Some(error_store.clone()),
             Duration::from_secs(30),
-            Some(transparent_stream_monitor()),
+            Some(transparent_usage_capture(error_store.clone())),
         );
-        let mut stream = body.into_data_stream();
-        let mut failed = false;
-        while let Some(chunk) = stream.next().await {
-            failed |= chunk.is_err();
-        }
-        assert!(failed);
-        assert_eq!(errors.lock().unwrap().len(), 1);
+        let mut error_stream = error_body.into_data_stream();
+        while error_stream.next().await.is_some() {}
+        assert!(
+            error_store
+                .read()
+                .await
+                .get_token_usage_by_model(60)
+                .is_empty()
+        );
+
         let cancel_addr = spawn_stream_server(BODY).await;
-        let upstream = reqwest::Client::new()
+        let cancel_upstream = reqwest::Client::new()
             .get(format!("http://{cancel_addr}"))
             .send()
             .await
             .unwrap();
-        let errors = Arc::new(StdMutex::new(ErrorStore::new()));
-        let body = transparent_stream_body_with_diagnostics(
-            upstream,
+        let cancel_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let cancel_body = transparent_stream_body_with_usage(
+            cancel_upstream,
             None,
-            Some(errors.clone()),
+            None,
+            None,
             Uuid::new_v4(),
             "bypass-provider",
-            &None,
+            &Some(cancel_store.clone()),
             Duration::from_secs(30),
-            Some(transparent_stream_monitor()),
+            Some(transparent_usage_capture(cancel_store.clone())),
         );
-        let mut stream = body.into_data_stream();
-        assert!(stream.next().await.is_some());
-        drop(stream);
+        let mut cancel_stream = cancel_body.into_data_stream();
+        assert!(cancel_stream.next().await.is_some());
+        drop(cancel_stream);
         tokio::task::yield_now().await;
-        assert!(errors.lock().unwrap().is_empty());
+        assert!(
+            cancel_store
+                .read()
+                .await
+                .get_token_usage_by_model(60)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn transparent_terminal_trace_survives_body_poll_cancellation() {
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let trace_id = Uuid::new_v4();
+        let write_guard = trace_store.write().await;
+        let mut finalizer = TransparentTraceFinalizer::new(
+            Some(trace_store.clone()),
+            trace_id,
+            "transparent-provider",
+            None,
+        );
+        let task = tokio::spawn(async move {
+            finalizer.finish(SpanStatus::Success).await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !task.is_finished(),
+            "finalizer should be waiting on the store"
+        );
+        task.abort();
+        let _ = task.await;
+        drop(write_guard);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if trace_store.read().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("terminal transparent trace");
+        let guard = trace_store.read().await;
+        let trace = guard.get(trace_id).expect("terminal transparent trace");
+        assert_eq!(trace.spans[0].status, SpanStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn native_text_stream_cancellation_records_skipped_trace_and_partial_replay() {
+        static BODY: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe text\"},\"finish_reason\":null}]}\n\n";
+        let addr = spawn_stream_server(BODY).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "native-cancel-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "cancel-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let trace_id = Uuid::new_v4();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            dlp_notice: None,
+            route_canonical: Some("cancel-route".into()),
+            route_key: None,
+            session_id: "native-cancel-session".into(),
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            audit_store: Arc::new(InMemoryAuditStore::new(10)),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: true,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let mut stream = provider_streaming_body(context).into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), BODY);
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if trace_store.read().await.len() == 1 && replay_store.read().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("native cancellation observability");
+
+        let traces = trace_store.read().await;
+        let trace = traces.get(trace_id).expect("native cancellation trace");
+        assert_eq!(trace.tool_call_count, 0);
+        assert_eq!(trace.spans[0].status, SpanStatus::Skipped);
+        drop(traces);
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "499");
+        assert_eq!(replays[0].trace_id, Some(trace_id));
+        assert!(
+            replays[0]
+                .response_body_redacted
+                .as_str()
+                .unwrap_or_default()
+                .contains("safe text")
+        );
+        assert!(replays[0].tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_success_finalization_cancellation_stays_skipped_and_withholds_tools() {
+        static BODY: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-held","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /\",\"marker\":\"held-secret\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_server(BODY).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "native-finalize-cancel-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "cancel-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let trace_id = Uuid::new_v4();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            dlp_notice: None,
+            route_canonical: Some("finalize-cancel-route".into()),
+            route_key: None,
+            session_id: "native-finalize-cancel-session".into(),
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            audit_store: Arc::new(InMemoryAuditStore::new(10)),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: true,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let mut stream = provider_streaming_body(context).into_data_stream();
+        let first = stream
+            .next()
+            .await
+            .expect("evaluated stream frame")
+            .unwrap();
+        assert!(!first.is_empty());
+        assert!(!String::from_utf8_lossy(&first).contains("held-secret"));
+
+        let trace_guard = trace_store.write().await;
+        let task = tokio::spawn(async move { stream.next().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !task.is_finished(),
+            "EOF finalization should be waiting on the trace store"
+        );
+        task.abort();
+        let _ = task.await;
+        drop(trace_guard);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if trace_store.read().await.len() == 1 && replay_store.read().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("interrupted success finalization observability");
+
+        let traces = trace_store.read().await;
+        let trace = traces
+            .get(trace_id)
+            .expect("interrupted finalization trace");
+        assert_eq!(trace.tool_call_count, 1);
+        assert_eq!(trace.spans[0].status, SpanStatus::Skipped);
+        drop(traces);
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "499");
+        assert_eq!(replays[0].trace_id, Some(trace_id));
+        assert_eq!(replays[0].tool_calls.len(), 1);
+        assert_eq!(replays[0].tool_calls[0].decision, ReplayDecision::Deny);
+        assert!(
+            !replays[0]
+                .response_body_redacted
+                .to_string()
+                .contains("held-secret")
+        );
+        assert_eq!(
+            replays[0].tool_calls[0].arguments_redacted,
+            serde_json::json!("<withheld>")
+        );
     }
 
     const ADMISSION_PREWARM: &[u8] = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-admission-prewarm\",\"status\":\"in_progress\",\"output\":[]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-admission-prewarm\",\"status\":\"completed\",\"output\":[],\"vendor\":\"preserved\"}}\n\n";
@@ -4594,6 +8417,8 @@ mod tests {
         let mut config = ModelWardenConfig::default_valid();
         config.heuristics_only = true;
         config.audit.enabled = false;
+        config.audit.persist_enabled = false;
+        config.session_replay.persist_enabled = false;
         let entry = ProviderEntry {
             auth_style: None,
             transport_inferred: false,
@@ -4608,6 +8433,7 @@ mod tests {
             priority: 1,
             model: "admission-notice-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -4616,9 +8442,12 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         };
         let errors = Arc::new(StdMutex::new(ErrorStore::new()));
         let context = StreamingProviderResponse {
+            context_fit: None,
             allocation_view: None,
             parser_format: format,
             behavioral_detector: None,
@@ -4630,22 +8459,32 @@ mod tests {
             request_body: None,
             dlp_notice: dlp_notice.map(str::to_owned),
             route_canonical: None,
+            route_key: None,
             session_id: "admission-notice-session".into(),
             trace_id: Uuid::new_v4(),
+            trace_store: None,
+            session_replay_store: None,
             error_store: Some(errors.clone()),
             audit_store: Arc::new(InMemoryAuditStore::new(10)),
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             status: StatusCode::OK,
             observability_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: true,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
             pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
         };
         let output = tokio::time::timeout(
@@ -4729,7 +8568,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_admission_without_dlp_notice_keeps_empty_output() {
+    async fn responses_admission_license_notice_never_reaches_model_output() {
+        // §10.7.1 (owner D4): the fixture's licence decision carries a
+        // notice, and without a DLP notice nothing is added.
         let mut output = collect_admission_provider_stream(
             ProviderFormat::OpenAIResponses,
             ADMISSION_PREWARM,
@@ -4768,6 +8609,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_admission_notice_carries_only_the_dlp_text() {
+        // The licence decision's notice is never merged in (§10.7.1).
         let output = collect_admission_provider_stream(
             ProviderFormat::OpenAIResponses,
             ADMISSION_PREWARM,
@@ -4775,8 +8617,7 @@ mod tests {
             Some(ADMISSION_DLP),
         )
         .await;
-        let text = String::from_utf8_lossy(&output).into_owned();
-        assert!(text.contains(ADMISSION_DLP));
+        let _text = String::from_utf8_lossy(&output).into_owned();
         assert_admission_prewarm_lifecycle(output, ADMISSION_DLP);
     }
 
@@ -4823,6 +8664,7 @@ mod tests {
             priority: 1,
             model: "prefix-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -4831,8 +8673,11 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         };
         let context = StreamingProviderResponse {
+            context_fit: None,
             allocation_view: None,
             parser_format: crate::native_ollama::response_format(&entry),
             behavioral_detector: None,
@@ -4844,22 +8689,32 @@ mod tests {
             request_body: None,
             dlp_notice: None,
             route_canonical: None,
+            route_key: None,
             session_id: "prefix-session".into(),
             trace_id: Uuid::new_v4(),
+            trace_store: None,
+            session_replay_store: None,
             error_store: None,
             audit_store: Arc::new(InMemoryAuditStore::new(10)),
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             status,
             observability_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: false,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
             pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
         };
 
@@ -4893,29 +8748,3205 @@ mod tests {
             non_success, expected,
             "non-success path must preserve the prefix"
         );
+    }
 
-        let addr = spawn_stream_server(SUFFIX).await;
+    #[tokio::test]
+    async fn test_provider_streaming_body_captures_upstream_error() {
+        let addr = spawn_broken_stream_server().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{}", addr),
+            api_key: "".into(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "  test-model \t".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "raw-route-model", "messages": [{"role": "user", "content": "hello"}]});
+        let session_id = "test-session".into();
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id,
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: None,
+            error_store: Some(error_store.clone()),
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: reqwest::StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(_item) = stream.next().await {}
+
+        let guard = error_store.lock().unwrap();
+        assert!(
+            !guard.is_empty(),
+            "ErrorStore should capture provider streaming upstream error"
+        );
+        let errors = guard.all(0, 10);
+        assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
+        let metadata = errors[0]
+            .metadata
+            .as_ref()
+            .expect("stream failure metadata");
+        assert_eq!(metadata["provider_model"], "test-model");
+        assert_eq!(metadata["route_model"], "raw-route-model");
+        assert!(
+            errors[0].message.contains("test-provider"),
+            "Error message should contain provider name: {}",
+            errors[0].message
+        );
+        assert!(
+            errors[0].message.contains("stream read failed"),
+            "Error should mention stream read: {}",
+            errors[0].message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_limit_termination_does_not_double_push_error_store() {
+        let mut body = br#"data: {"choices":[{"index":0,"delta":{"content":"before-limit"},"finish_reason":null}]}
+
+"#
+        .to_vec();
+        for i in 0..=MAX_PENDING_TOOL_CALLS {
+            let event = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"id":format!("call_{i}"),"function":{"name":"t","arguments":"{}"}}]},"finish_reason":null}]})
+            );
+            body.extend_from_slice(event.as_bytes());
+        }
+        let body_static: &'static [u8] = Box::leak(body.into_boxed_slice());
+        let addr = spawn_stream_then_broken_server(body_static).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: "".into(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}]});
+        let session_id = "limit-error-session".into();
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id,
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: Some(error_store.clone()),
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: reqwest::StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        let mut forwarded = Vec::new();
+        let mut body_errors = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(bytes) => forwarded.extend_from_slice(&bytes),
+                Err(error) => body_errors.push(error.to_string()),
+            }
+        }
+
+        assert_eq!(body_errors.len(), 1, "limit must produce one body error");
+        assert!(body_errors[0].contains("max_pending_tool_calls"));
+        let forwarded = String::from_utf8(forwarded).unwrap();
+        assert!(forwarded.contains("before-limit"));
+        assert!(!forwarded.contains("[Tool call BLOCKED]"));
+        assert!(!forwarded.contains("\"name\":\"t\""));
+        assert!(!forwarded.contains("[DONE]"));
+
+        {
+            let traces = trace_store.read().await;
+            assert_eq!(traces.len(), 1, "limit must finalize one failed trace");
+            let trace = traces.get(trace_id).expect("limit trace should exist");
+            assert_eq!(trace.tool_call_count, 0);
+            assert_eq!(trace.spans[0].status, SpanStatus::Error);
+        }
+        {
+            let replays = replay_store.read().await.list_sessions_owned(0, 10);
+            assert_eq!(replays.len(), 1, "limit must record one replay");
+            assert_eq!(replays[0].status, "500");
+            assert!(
+                replays[0]
+                    .response_body_redacted
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("before-limit")
+            );
+            assert!(replays[0].tool_calls.is_empty());
+        }
+
+        let guard = error_store.lock().unwrap();
+        assert_eq!(
+            guard.len(),
+            1,
+            "limit termination + upstream error should produce exactly 1 error entry (InternalError, not InternalError + UpstreamError)"
+        );
+        let errors = guard.all(0, 10);
+        assert_eq!(
+            errors[0].category,
+            ErrorCategory::InternalError,
+            "the single error entry should be InternalError from terminate_for_limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_provider_streaming_error_before_tool_call_fills_error_store_and_skips_trace() {
+        let addr = spawn_broken_stream_server().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: "".into(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}]});
+        let session_id = "test-session".into();
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id,
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: None,
+            error_store: Some(error_store.clone()),
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: reqwest::StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(_item) = stream.next().await {}
+
+        {
+            let guard = error_store.lock().unwrap();
+            assert!(
+                !guard.is_empty(),
+                "ErrorStore should capture upstream error"
+            );
+            let errors = guard.all(0, 10);
+            assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
+            assert!(
+                errors[0].message.contains("test-provider"),
+                "Error message should contain provider name"
+            );
+        }
+
+        assert!(
+            trace_store.read().await.is_empty(),
+            "TraceStore should be empty when stream errors before any tool call"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_the_served_bindings_reasoning_effort_resolution() {
+        use mw_core::thinking::{ThinkingLevel, ThinkingProfile, WireLevel};
+
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "mapped-binding".into(),
+            endpoint: "/v1/responses".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAIResponses,
+            priority: 1,
+            model: "fixture-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: Some(ThinkingProfile::new(
+                [
+                    (ThinkingLevel::Low, WireLevel::Str("mw-low".into())),
+                    (ThinkingLevel::High, WireLevel::Str("mw-high".into())),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({
+            "model": "general",
+            "reasoning": {"effort": "medium"},
+            "input": "hello"
+        });
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            original_response_body: b"{}",
+            final_response_body: b"{}",
+            session_id: "session-effort",
+            trace_id: Uuid::from_u64_pair(0, 7),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 3,
+            bypassed: false,
+            route_canonical: Some("general".into()),
+        })
+        .await;
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        let resolution = sessions[0]
+            .reasoning_effort
+            .clone()
+            .expect("the served binding's resolution is recorded");
+        assert_eq!(resolution.requested, "medium");
+        assert_eq!(resolution.applied.as_deref(), Some("high"));
+        assert_eq!(resolution.wire.as_deref(), Some("mw-high"));
+        assert!(resolution.adjusted && !resolution.field_removed);
+        // No effort in the request: nothing recorded.
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let plain_body = serde_json::json!({"model": "general", "input": "hello"});
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&plain_body),
+            original_response_body: b"{}",
+            final_response_body: b"{}",
+            session_id: "session-plain",
+            trace_id: Uuid::from_u64_pair(0, 8),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 3,
+            bypassed: false,
+            route_canonical: None,
+        })
+        .await;
+        assert_eq!(
+            store.read().await.list_sessions_owned(0, 10)[0].reasoning_effort,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_redacted_request_response_and_decision() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let mut config = ModelWardenConfig::default_valid();
+        config.redact_keys = vec!["secret".into()];
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "local-openai".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "configured-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({
+            "model": "request-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "secret": "token"
+        });
+        let response_body = serde_json::to_vec(&serde_json::json!({
+            "choices": [{"message": {"tool_calls": []}}],
+            "secret": "response-token"
+        }))
+        .unwrap();
+        let evaluation = Evaluation {
+            repeat_floor: None,
+            allocation_decision: None,
+            judge_observation: None,
+            tool_call: mw_core::types::ToolCall {
+                provider: "openai".into(),
+                call_id: "call_1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "rm -rf /tmp/x", "secret": "arg-token"}),
+                index: Some(0),
+            },
+            heuristic_verdict: HeuristicVerdict::Block("dangerous command".into()),
+            judge_verdict: None,
+            judge_intentionally_skipped: false,
+            chain_match: None,
+            final_action: FinalAction::Deny("dangerous command".into()),
+            latency_ms: 7,
+            risk_score: 1.0,
+            wire_format: String::new(),
+            upstream_provider_name: String::new(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+            judge_provider_name: None,
+            judge_model: None,
+            judge_attempt_count: 0,
+            self_consistency_attempt_count: 0,
+            judge_latency_ms: None,
+            judge_timeout_ms: None,
+            judge_provider_count: None,
+            judge_routing_reason: None,
+            judge_skip_reason: None,
+            judge_prompt_digest: None,
+            judge_verdict_source: None,
+            judge_capacity: None,
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+            hard_protection: None,
+        };
+
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: "session-a",
+            trace_id: Uuid::from_u64_pair(0, 42),
+            status: StatusCode::OK,
+            evaluations: &[evaluation],
+            latency_ms: 11,
+            bypassed: false,
+            route_canonical: None,
+        })
+        .await;
+
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1);
+        let replay = &sessions[0];
+        assert_eq!(replay.session_id, "session-a");
+        assert_eq!(replay.model, "request-model");
+        assert_eq!(replay.trace_id, Some(Uuid::from_u64_pair(0, 42)));
+        assert_eq!(replay.request_body_redacted["secret"], "<redacted>");
+        assert_eq!(replay.response_body_redacted["secret"], "<redacted>");
+        assert_eq!(
+            replay.tool_calls[0].arguments_redacted["secret"],
+            "<redacted>"
+        );
+        assert_eq!(replay.tool_calls[0].decision, ReplayDecision::Deny);
+    }
+
+    #[tokio::test]
+    async fn cancellation_replay_records_only_safe_partial_bytes_once() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "cancel-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "cancel-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        {
+            let mut replay = CancellationReplayBuffer::new(
+                Some(store.clone()),
+                entry,
+                config,
+                None,
+                "cancel-session".into(),
+                Uuid::new_v4(),
+                None,
+                StatusCode::OK,
+                std::time::Instant::now(),
+                Some("cancel-route".into()),
+            );
+            replay.extend_from_slice(b"data: safe partial text\n\n");
+            replay.sync_evaluations(&[Evaluation {
+                repeat_floor: None,
+                allocation_decision: None,
+                judge_observation: None,
+                tool_call: mw_core::types::ToolCall {
+                    provider: "openai".into(),
+                    call_id: "held-call".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": "rm -rf /held-secret"}),
+                    index: Some(0),
+                },
+                heuristic_verdict: HeuristicVerdict::Flag("requires approval".into()),
+                judge_verdict: None,
+                judge_intentionally_skipped: false,
+                chain_match: None,
+                final_action: FinalAction::Ask,
+                latency_ms: 1,
+                risk_score: 0.5,
+                wire_format: String::new(),
+                upstream_provider_name: String::new(),
+                upstream_model: String::new(),
+                route_model: String::new(),
+                judge_provider_name: None,
+                judge_model: None,
+                judge_attempt_count: 0,
+                self_consistency_attempt_count: 0,
+                judge_latency_ms: None,
+                judge_timeout_ms: None,
+                judge_provider_count: None,
+                judge_routing_reason: None,
+                judge_skip_reason: None,
+                judge_prompt_digest: None,
+                judge_verdict_source: None,
+                judge_capacity: None,
+                extension_annotations: Vec::new(),
+                extension_tightened_by: None,
+                hard_protection: None,
+            }]);
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if store.read().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("cancellation replay write");
+        let replays = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "499");
+        assert_eq!(replays[0].route_model, "cancel-route");
+        assert!(
+            replays[0]
+                .response_body_redacted
+                .as_str()
+                .unwrap_or_default()
+                .contains("safe partial text")
+        );
+        assert_eq!(replays[0].tool_calls.len(), 1);
+        assert_eq!(
+            replays[0].tool_calls[0].arguments_redacted,
+            serde_json::json!("<withheld>")
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_replay_buffer_drop_does_not_duplicate_terminal_record() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "complete-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "complete-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let record_store = store.clone();
+        let write_guard = store.write().await;
+        let task = tokio::spawn(async move {
+            let mut replay = CancellationReplayBuffer::new(
+                Some(record_store),
+                entry,
+                config,
+                None,
+                "complete-session".into(),
+                Uuid::new_v4(),
+                None,
+                StatusCode::OK,
+                std::time::Instant::now(),
+                None,
+            );
+            replay.extend_from_slice(b"terminal");
+            replay.begin_terminal_finalization(StatusCode::INTERNAL_SERVER_ERROR);
+            // The upstream response began as 200. A known terminal stream
+            // error must override that original status in the replay.
+            replay.finish_recording(StatusCode::OK).await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !task.is_finished(),
+            "finalizer should be waiting on the store"
+        );
+        task.abort();
+        let _ = task.await;
+        drop(write_guard);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if store.read().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("terminal replay write");
+        tokio::task::yield_now().await;
+        let replays = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "500");
+    }
+
+    #[tokio::test]
+    async fn session_replay_route_model_prefers_canonical_while_model_stays_raw() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "alias-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "configured-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "explore"});
+        let response_body =
+            serde_json::to_vec(&serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+                .unwrap();
+        let evaluation = Evaluation {
+            repeat_floor: None,
+            allocation_decision: None,
+            judge_observation: None,
+            tool_call: mw_core::types::ToolCall {
+                call_id: "call-1".into(),
+                index: Some(0),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+                provider: "openai".into(),
+            },
+            heuristic_verdict: HeuristicVerdict::Allow,
+            judge_verdict: None,
+            judge_intentionally_skipped: false,
+            chain_match: None,
+            final_action: FinalAction::Allow,
+            latency_ms: 5,
+            risk_score: 0.0,
+            wire_format: String::new(),
+            upstream_provider_name: String::new(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+            judge_provider_name: None,
+            judge_model: None,
+            judge_attempt_count: 0,
+            self_consistency_attempt_count: 0,
+            judge_latency_ms: None,
+            judge_timeout_ms: None,
+            judge_provider_count: None,
+            judge_routing_reason: None,
+            judge_skip_reason: None,
+            judge_prompt_digest: None,
+            judge_verdict_source: None,
+            judge_capacity: None,
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+            hard_protection: None,
+        };
+
+        // Aliased resolution: route_model rolls up under the canonical target
+        // while `.model` keeps the raw requested string for forensics.
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: "alias-session",
+            trace_id: Uuid::nil(),
+            status: StatusCode::OK,
+            evaluations: &[evaluation],
+            latency_ms: 3,
+            bypassed: false,
+            route_canonical: Some("surveyor".to_string()),
+        })
+        .await;
+
+        // A glob match keeps the client/route dimensions raw; the upstream
+        // dimension still identifies the selected provider's actual model.
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: "glob-session",
+            trace_id: Uuid::nil(),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 1,
+            bypassed: false,
+            route_canonical: None,
+        })
+        .await;
+
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 2);
+        let aliased = sessions
+            .iter()
+            .find(|s| s.session_id == "alias-session")
+            .unwrap();
+        assert_eq!(aliased.model, "explore", ".model must stay raw");
+        assert_eq!(aliased.route_model, "surveyor");
+        assert_eq!(aliased.upstream_model, "configured-model");
+        let glob = sessions
+            .iter()
+            .find(|s| s.session_id == "glob-session")
+            .unwrap();
+        assert_eq!(glob.model, "explore");
+        assert_eq!(glob.upstream_model, "configured-model");
+        assert_eq!(
+            glob.route_model, "explore",
+            "glob match keeps the raw route dimension"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_replay_upstream_model_matches_override_and_passthrough() {
+        for (configured, requested, expected) in [
+            ("configured-model", "raw-client-alias", "configured-model"),
+            (
+                "  configured-model \t",
+                "raw-client-alias",
+                "configured-model",
+            ),
+            ("", "raw-client-model", "raw-client-model"),
+            (" \t", " raw-client-model ", " raw-client-model "),
+        ] {
+            let mut entry = make_test_entry();
+            entry.format = ProviderFormat::OpenAI;
+            entry.model = configured.into();
+            let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+            let config = ModelWardenConfig::default_valid();
+            let request = serde_json::json!({"model": requested});
+            let response = br#"{"model":"untrusted-response-model","choices":[]}"#;
+            record_session_replay(ReplayRecordContext {
+                store: &Some(store.clone()),
+                entry: &entry,
+                config: &config,
+                request_body: Some(&request),
+                original_response_body: response,
+                final_response_body: response,
+                session_id: "model-attribution",
+                trace_id: Uuid::nil(),
+                status: StatusCode::OK,
+                evaluations: &[],
+                latency_ms: 1,
+                bypassed: false,
+                route_canonical: Some("canonical-route".into()),
+            })
+            .await;
+            let entries = store.read().await.list_sessions_owned(0, 10);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].model, requested);
+            assert_eq!(entries[0].route_model, "canonical-route");
+            assert_eq!(entries[0].upstream_model, expected);
+        }
+    }
+
+    #[test]
+    fn replay_sse_without_redact_keys_preserves_the_existing_string_representation() {
+        let response_body = b"data: {\"choices\":[]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        assert_eq!(
+            redact_replay_body(response_body, &[]),
+            serde_json::Value::String(String::from_utf8_lossy(response_body).into_owned())
+        );
+    }
+
+    /// An inert value shaped like a provider key, built at run time so no key-shaped literal sits in the source.
+    fn inert_replay_key() -> String {
+        ["sk", "-proj-", "inertfixture", "0000"].concat()
+    }
+
+    #[tokio::test]
+    async fn a_default_install_never_stores_built_in_names_or_secret_patterns_raw() {
+        // review #19400 (row C1): no configured keys, the default.
+        let key = inert_replay_key();
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        assert!(config.redact_keys.is_empty());
+        let entry = ProviderEntry {
+            name: "local-openai".into(),
+            endpoint: "/v1/chat/completions".into(),
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            ..Default::default()
+        };
+        let request_body = serde_json::json!({
+            "model": "request-model",
+            "messages": [{"role": "user", "content": format!("deploy with {key}")}],
+            "api_key": "plain-request-value"
+        });
+        for response_body in [
+            serde_json::to_vec(&serde_json::json!({
+                "choices": [{"message": {"content": format!("used {key}")}}],
+                "password": "plain-reply-value"
+            }))
+            .unwrap(),
+            format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"used {key}\"}}}}]}}\n\ndata: [DONE]\n\n")
+                .into_bytes(),
+        ] {
+            record_session_replay(ReplayRecordContext {
+                store: &Some(store.clone()),
+                entry: &entry,
+                config: &config,
+                request_body: Some(&request_body),
+                original_response_body: &response_body,
+                final_response_body: &response_body,
+                session_id: "session-default-keys",
+                trace_id: Uuid::nil(),
+                status: StatusCode::OK,
+                evaluations: &[],
+                latency_ms: 1,
+                bypassed: false,
+                route_canonical: None,
+            })
+            .await;
+        }
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 2);
+        for replay in &sessions {
+            // The disk line is this entry serialized (or cut), so neither holds the values.
+            let stored = serde_json::to_string(replay).unwrap();
+            for raw in [key.as_str(), "plain-request-value", "plain-reply-value"] {
+                assert!(!stored.contains(raw), "{raw} stored raw: {stored}");
+            }
+            assert!(stored.contains("deploy with"));
+        }
+        let arguments = redact_replay_value(
+            serde_json::json!({"command": format!("curl -H 'x: {key}' https://example.test"), "access_token": "t"}),
+            &[],
+        );
+        assert!(!arguments.to_string().contains(&key), "{arguments}");
+        assert_eq!(arguments["access_token"], "<redacted>");
+    }
+
+    #[test]
+    fn a_default_install_rewrites_only_the_masked_stream_event() {
+        // Rows C3 and C5: neighbours stay byte-exact; a secret in a comment or `id:` line never survives.
+        let key = inert_replay_key();
+        let clean = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n";
+        let body = format!(
+            "{clean}data: {{\"choices\":[{{\"delta\":{{\"content\":\"{key}\"}}}}]}}\r\n\r\n: note {key}\n\nid: {key}\ndata: {{\"x\":1}}\n\n{clean}"
+        );
+        let stored = redact_replay_body(body.as_bytes(), &[]);
+        let stored = stored.as_str().unwrap();
+        assert!(!stored.contains(&key), "{stored}");
+        assert!(
+            stored.starts_with(clean) && stored.ends_with(clean),
+            "{stored}"
+        );
+        assert!(stored.contains("data: {\"x\":1}\n\n"), "{stored}");
+    }
+
+    #[test]
+    fn a_default_install_masks_plain_text_replies_by_the_patterns() {
+        // Row C4.
+        let key = inert_replay_key();
+        let stored = redact_replay_body(format!("upstream said {key}\n").as_bytes(), &[]);
+        assert!(!stored.as_str().unwrap().contains(&key), "{stored}");
+    }
+
+    #[test]
+    fn a_default_install_masks_built_in_names_written_as_text() {
+        // Row C4b: `name=value` text with a built-in name, in a plain-text reply, an SSE comment and a JSON string.
+        let plain = redact_replay_body(b"login with password=fixture-pass-1 then go\n", &[]);
+        assert!(!plain.to_string().contains("fixture-pass-1"), "{plain}");
+        let clean = "data: {\"x\":1}\n\n";
+        let stream = format!(": password=fixture-pass-2\n\n{clean}");
+        let stored = redact_replay_body(stream.as_bytes(), &[]);
+        assert!(!stored.to_string().contains("fixture-pass-2"), "{stored}");
+        assert_eq!(
+            stored.as_str(),
+            Some(clean),
+            "the clean event keeps its bytes"
+        );
+        let value = redact_replay_value(serde_json::json!({"note": "secret=fixture-pass-3"}), &[]);
+        assert!(!value.to_string().contains("fixture-pass-3"), "{value}");
+    }
+
+    #[tokio::test]
+    async fn a_capture_is_stored_with_the_key_list_the_pages_mask_with() {
+        // review #19725 item 1: the dashboard's default names (`token`, ...) apply to what is stored, on a default
+        // install as on one with other keys configured; `max_tokens` stays visible.
+        for configured in [Vec::new(), vec!["launch_code".to_owned()]] {
+            let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+            let mut config = ModelWardenConfig::default_valid();
+            config.redact_keys = configured.clone();
+            let entry = ProviderEntry {
+                name: "local-openai".into(),
+                endpoint: "/v1/chat/completions".into(),
+                format: ProviderFormat::OpenAI,
+                priority: 1,
+                ..Default::default()
+            };
+            let request_body = serde_json::json!({
+                "model": "request-model",
+                "max_tokens": 64,
+                "github_token": "fixture-token-value-1",
+                "messages": [{"role": "user", "content": "go"}]
+            });
+            let response_body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices": [{"delta": {"content": "use auth_token=fixture-token-value-2 now"}}]})
+            )
+            .into_bytes();
+            record_session_replay(ReplayRecordContext {
+                store: &Some(store.clone()),
+                entry: &entry,
+                config: &config,
+                request_body: Some(&request_body),
+                original_response_body: &response_body,
+                final_response_body: &response_body,
+                session_id: "session-one-key-list",
+                trace_id: Uuid::nil(),
+                status: StatusCode::OK,
+                evaluations: &[],
+                latency_ms: 1,
+                bypassed: false,
+                route_canonical: None,
+            })
+            .await;
+            let replay = store.read().await.list_sessions_owned(0, 1).remove(0);
+            // The disk line is this entry serialized (or cut).
+            let stored = serde_json::to_string(&replay).unwrap();
+            assert!(
+                !stored.contains("fixture-token-value"),
+                "{configured:?}: {stored}"
+            );
+            assert_eq!(
+                replay.request_body_redacted["max_tokens"], 64,
+                "{configured:?}"
+            );
+        }
+    }
+
+    fn reason_evaluation(final_action: FinalAction, judge_reasoning: Option<&str>) -> Evaluation {
+        Evaluation {
+            repeat_floor: None,
+            allocation_decision: None,
+            judge_observation: None,
+            tool_call: mw_core::types::ToolCall {
+                provider: "openai".into(),
+                call_id: "call_reason".into(),
+                name: "write_note".into(),
+                arguments: serde_json::json!({"path": "notes.txt"}),
+                index: Some(0),
+            },
+            heuristic_verdict: HeuristicVerdict::Allow,
+            judge_verdict: judge_reasoning.map(|reasoning| {
+                serde_json::from_value(serde_json::json!({
+                    "action": "Allow", "confidence": 0.9, "risk_level": "Low", "reasoning": reasoning,
+                    "concerns": [], "suggestions": [], "tier": "fixture", "judge_model": null
+                }))
+                .unwrap()
+            }),
+            judge_intentionally_skipped: false,
+            chain_match: None,
+            final_action,
+            latency_ms: 3,
+            risk_score: 0.0,
+            wire_format: String::new(),
+            upstream_provider_name: String::new(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+            judge_provider_name: None,
+            judge_model: None,
+            judge_attempt_count: 0,
+            self_consistency_attempt_count: 0,
+            judge_latency_ms: None,
+            judge_timeout_ms: None,
+            judge_provider_count: None,
+            judge_routing_reason: None,
+            judge_skip_reason: None,
+            judge_prompt_digest: None,
+            judge_verdict_source: None,
+            judge_capacity: None,
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+            hard_protection: None,
+        }
+    }
+
+    #[test]
+    fn replay_reasons_are_masked_at_capture_and_clean_ones_kept() {
+        // review #19741 C1: a deny reason and the judge's reasoning, on a default install and a keyed one.
+        let key = inert_replay_key();
+        let secret = format!("the call sent auth_token=fixture-token-value-4 and {key}");
+        for configured in [Vec::new(), vec!["launch_code".to_owned()]] {
+            let mut config = ModelWardenConfig::default_valid();
+            config.redact_keys = configured.clone();
+            for evaluation in [
+                reason_evaluation(FinalAction::Deny(secret.clone()), None),
+                reason_evaluation(FinalAction::Allow, Some(&secret)),
+            ] {
+                let call = replay_tool_call(&evaluation, &config);
+                let stored = serde_json::to_string(&call).unwrap();
+                assert!(
+                    !stored.contains("fixture-token-value-4"),
+                    "{configured:?}: {stored}"
+                );
+                assert!(!stored.contains(&key), "{configured:?}: {stored}");
+                assert!(
+                    call.reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with("the call sent"))
+                );
+            }
+            let clean = "writes notes.txt inside the project: allowed";
+            for evaluation in [
+                reason_evaluation(FinalAction::Deny(clean.to_owned()), None),
+                reason_evaluation(FinalAction::Allow, Some(clean)),
+            ] {
+                assert_eq!(
+                    replay_tool_call(&evaluation, &config).reason.as_deref(),
+                    Some(clean)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_replay_streams_mask_event_labels_and_keep_clean_ones() {
+        // review #19741 C1: the keyed writer re-serializes every event; its `event:` label is masked like its data.
+        let key = inert_replay_key();
+        let body = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\"}}\n\n\
+             event: auth_token=fixture-token-value-5 {key}\ndata: {{\"type\":\"ping\"}}\n\n\
+             event: done\ndata: [DONE]\n\n"
+        );
+        for configured in [
+            vec!["launch_code".to_owned()],
+            vec!["vault_word".to_owned()],
+        ] {
+            let stored = redact_replay_body(body.as_bytes(), &configured);
+            let text = stored.as_str().unwrap();
+            assert!(!text.contains("fixture-token-value-5"), "{text}");
+            assert!(!text.contains(&key), "{text}");
+            assert!(text.starts_with("event: message_start\n"), "{text}");
+            assert!(text.contains("event: done\ndata: [DONE]\n"), "{text}");
+        }
+        // The default install's byte-preserving path masked labels already; the same body there.
+        let stored = redact_replay_body(body.as_bytes(), &[]);
+        assert!(
+            !stored.to_string().contains("fixture-token-value-5"),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn replay_redaction_masks_ndjson_opaque_and_invalid_sse_bodies_preserving_structure() {
+        // BUG-014-13: non-empty `redact_keys` routes uniformly through
+        // `replay_mask::mask_stream`, masking secrets without destroying Ollama
+        // NDJSON or plain-text/invalid-SSE bodies.
+        let redact_keys = vec!["secret".to_string(), "tenant_key".to_string()];
+        let opaque = b"opaque secret=do-not-store tenant_key=top-secret-42";
+        let invalid_sse = b" data: {\"secret\":\"do-not-store\",\"safe\":\"visible\"}\n\n";
+        let ollama_ndjson = concat!(
+            "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"secret\":\"do-not-store\"},\"done\":false}\n",
+            "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"world\"},\"token_count\":42,\"done\":true}\n"
+        )
+        .as_bytes();
+
+        for body in [opaque.as_slice(), invalid_sse.as_slice(), ollama_ndjson] {
+            let redacted = redact_replay_body(body, &redact_keys);
+            let stored = redacted
+                .as_str()
+                .expect("non-single-JSON replay body must remain represented as a string");
+            assert!(
+                !stored.contains("omitted during replay redaction"),
+                "structure must not be destroyed: {stored}"
+            );
+            assert!(!stored.contains("do-not-store"), "{stored}");
+            assert!(!stored.contains("top-secret-42"), "{stored}");
+            assert!(stored.contains("<redacted>"), "{stored}");
+        }
+
+        // Verify Ollama NDJSON stays valid line-by-line JSON with telemetry preserved.
+        let ndjson_stored = redact_replay_body(ollama_ndjson, &redact_keys);
+        let lines: Vec<&str> = ndjson_stored.as_str().unwrap().lines().collect();
+        assert_eq!(lines.len(), 2, "{ndjson_stored}");
+        let line0: Value = serde_json::from_str(lines[0]).expect("line 0 valid JSON");
+        let line1: Value = serde_json::from_str(lines[1]).expect("line 1 valid JSON");
+        assert_eq!(line0["message"]["content"], "hello");
+        assert_eq!(line0["message"]["secret"], "<redacted>");
+        assert_eq!(line1["token_count"], 42);
+    }
+
+    #[tokio::test]
+    async fn session_replay_redacts_json_nested_in_chat_sse_argument_strings() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let mut config = ModelWardenConfig::default_valid();
+        config.redact_keys = vec!["secret".into()];
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "chat-bridge".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "configured-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let arguments = serde_json::to_string(&serde_json::json!({
+            "safe": "visible",
+            "secret": "do-not-store"
+        }))
+        .unwrap();
+        let event = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"name": "run", "arguments": arguments}
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let response_body = format!("data: {event}\n\ndata: [DONE]\n\n").into_bytes();
+        let original_response_body = response_body.clone();
+
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: "redacted-sse",
+            trace_id: Uuid::new_v4(),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 1,
+            bypassed: true,
+            route_canonical: None,
+        })
+        .await;
+
+        assert_eq!(response_body, original_response_body);
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1);
+        let replay_body = sessions[0]
+            .response_body_redacted
+            .as_str()
+            .expect("redacted SSE replay must remain a string");
+        assert!(replay_body.contains("[DONE]"));
+        assert!(replay_body.contains("<redacted>"));
+        assert!(replay_body.contains("visible"));
+        assert!(!replay_body.contains("do-not-store"));
+
+        let mut replay_events = replay_body.as_bytes().to_vec();
+        let replay_events = drain_complete_sse_events(&mut replay_events);
+        let first = parse_sse(&replay_events[0]).expect("first replay frame must be SSE");
+        let first: serde_json::Value = serde_json::from_str(&first.data).unwrap();
+        let encoded_arguments = first
+            .pointer("/choices/0/delta/tool_calls/0/function/arguments")
+            .and_then(serde_json::Value::as_str)
+            .expect("tool arguments must remain JSON encoded in a string");
+        let redacted_arguments: serde_json::Value =
+            serde_json::from_str(encoded_arguments).unwrap();
+        assert_eq!(redacted_arguments["safe"], "visible");
+        assert_eq!(redacted_arguments["secret"], "<redacted>");
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_bypassed_response_without_tool_calls() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model"});
+        let response_body =
+            serde_json::to_vec(&serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+                .unwrap();
+
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            original_response_body: &response_body,
+            final_response_body: &response_body,
+            session_id: "bypass-session",
+            trace_id: Uuid::nil(),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 4,
+            bypassed: true,
+            route_canonical: None,
+        })
+        .await;
+
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].tool_calls.is_empty());
+        assert!(sessions[0].trace_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_text_only_non_bypassed() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            original_response_body: b"{}",
+            final_response_body: b"{}",
+            session_id: "text-only-stream",
+            trace_id: Uuid::nil(),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 1,
+            bypassed: false,
+            route_canonical: None,
+        })
+        .await;
+
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1, "text-only stream should be recorded");
+        assert!(sessions[0].tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn buffered_replay_correlates_only_when_pipeline_stores_a_trace() {
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "buffered-correlation".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = json!({"model": "test-model", "messages": []});
+        let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
+            WrapperConfig::for_workspace(""),
+        ));
+        let no_tool_trace_id = Uuid::new_v4();
+        let parse_failure_trace_id = Uuid::new_v4();
+        let tool_trace_id = Uuid::new_v4();
+        let cases = [
+            (
+                "no-tool",
+                no_tool_trace_id,
+                serde_json::to_vec(
+                    &json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}),
+                )
+                .unwrap(),
+            ),
+            (
+                "parse-failure",
+                parse_failure_trace_id,
+                b"not a provider response".to_vec(),
+            ),
+            (
+                "with-tool",
+                tool_trace_id,
+                serde_json::to_vec(&json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call-safe", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf safe\"}"}}]}, "finish_reason": "tool_calls"}]})).unwrap(),
+            ),
+        ];
+
+        for (session_id, trace_id, body) in cases {
+            let pipeline = crate::pipeline::template::template_for_test(
+                &config,
+                crate::pipeline::template::TemplateParts {
+                    trace_store: Some(trace_store.clone()),
+                    ..Default::default()
+                },
+            );
+            let _ = provider_buffered_body(BufferedProviderResponse {
+                context_fit: None,
+                allocation_view: None,
+                parser_format: crate::native_ollama::response_format(&entry),
+                behavioral_detector: None,
+                leakage: None,
+                body,
+                entry: &entry,
+                config: &config,
+                request_body: Some(&request_body),
+                dlp_notice: None,
+                route_canonical: None,
+                route_key: None,
+                session_id,
+                trace_id,
+                pipeline,
+                wrapper: wrapper.clone(),
+                status: StatusCode::OK,
+                observability_store: None,
+                trace_store: Some(trace_store.clone()),
+                session_replay_store: Some(replay_store.clone()),
+                total_blocks: None,
+                approvals_runtime: None,
+                provider_credentials: None,
+                wrapper_credentials: None,
+                logging_snapshot: None,
+                approvals_kill_switch: None,
+                approvals_entitled: None,
+                session_denial_tracker: None,
+                session_is_explicit: false,
+                judge_client_root: None,
+                client_identity: None,
+                client_context: None,
+                wrapper_peer: Default::default(),
+                approval_scope: Default::default(),
+                enforcement_mode: None,
+                served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            })
+            .await
+            .unwrap();
+        }
+
+        let disabled_trace_id = Uuid::new_v4();
+        let mut disabled_config = config.clone();
+        disabled_config.enabled = false;
+        let _ = provider_buffered_body(BufferedProviderResponse {
+        context_fit: None,
+        allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            body: serde_json::to_vec(&json!({"choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "disabled", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"printf disabled\"}"}}]}}]})).unwrap(),
+            entry: &entry,
+            config: &disabled_config,
+            request_body: Some(&request_body),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "bypassed",
+            trace_id: disabled_trace_id,
+            pipeline: crate::pipeline::template::template_for_test(
+                &disabled_config,
+                crate::pipeline::template::TemplateParts {
+                    trace_store: Some(trace_store.clone()),
+                    ..Default::default()
+                },
+            ),
+            wrapper: wrapper.clone(),
+            status: StatusCode::OK,
+            observability_store: None,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+        })
+        .await.unwrap();
+
+        assert!(trace_store.read().await.get(no_tool_trace_id).is_none());
+        assert!(
+            trace_store
+                .read()
+                .await
+                .get(parse_failure_trace_id)
+                .is_none()
+        );
+        assert!(trace_store.read().await.get(disabled_trace_id).is_none());
+        assert!(trace_store.read().await.get(tool_trace_id).is_some());
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        let no_tool = replays
+            .iter()
+            .find(|entry| entry.session_id == "no-tool")
+            .unwrap();
+        let with_tool = replays
+            .iter()
+            .find(|entry| entry.session_id == "with-tool")
+            .unwrap();
+        assert_eq!(no_tool.trace_id, None);
+        let parse_failure = replays
+            .iter()
+            .find(|entry| entry.session_id == "parse-failure")
+            .unwrap();
+        assert_eq!(parse_failure.trace_id, None);
+        assert!(
+            replays.iter().all(|entry| entry.session_id != "bypassed"),
+            "disabled config must not record a replay entry"
+        );
+        assert_eq!(with_tool.trace_id, Some(tool_trace_id));
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_empty_bypassed_capture() {
+        let store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+
+        record_session_replay(ReplayRecordContext {
+            store: &Some(store.clone()),
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            original_response_body: b"{}",
+            final_response_body: b"{}",
+            session_id: "empty-bypassed",
+            trace_id: Uuid::nil(),
+            status: StatusCode::OK,
+            evaluations: &[],
+            latency_ms: 1,
+            bypassed: true,
+            route_canonical: None,
+        })
+        .await;
+
+        let sessions = store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(
+            sessions.len(),
+            1,
+            "bypassed empty stream should be recorded"
+        );
+        assert!(sessions[0].tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_streaming_completion_summary() {
+        static STREAM: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-danger","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "stream-session".into(),
+            trace_id: Uuid::from_u64_pair(0, 7),
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store: Arc::new(InMemoryAuditStore::new(100)),
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let sessions = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1);
+        let replay = &sessions[0];
+        assert_eq!(replay.session_id, "stream-session");
+        assert_eq!(replay.tool_calls.len(), 1);
+        assert_eq!(replay.tool_calls[0].name, "bash");
+        assert_eq!(replay.tool_calls[0].decision, ReplayDecision::Deny);
+        assert!(
+            replay
+                .response_body_redacted
+                .as_str()
+                .unwrap_or_default()
+                .contains("[Tool call BLOCKED by ModelWarden]")
+        );
+    }
+
+    /// End-to-end regression for the bailucode malformed terminal chunk
+    /// (opencode AI_TypeValidationError). The exact upstream bytes — benign
+    /// pinned tool chunk (`read_file`, args `{"path":"x"}`) + the incident
+    /// frame — must reach the client with `"delta":{}`; the raw
+    /// `"delta":[]` frame must never appear in the streamed output.
+    #[tokio::test]
+    async fn streamed_openai_incident_delta_array_frame_is_normalized_e2e() {
+        // Benign pinned tool chunk (read_file, args {"path":"x"}) + the exact
+        // bailucode incident frame (byte-equal, gateway-injected `provider`
+        // field included) + [DONE]. See plan openai-stream-delta-normalization.
+        static STREAM: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6ee2b0e5-e993-467a-b425-8430f5fc8548\",\"object\":\"chat.completion.chunk\",\"created\":1788101653,\"model\":\"bailu-2.8-nvfp8\",\"provider\":\"BAILU AI\",\"choices\":[{\"index\":0,\"delta\":[],\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+
+        let addr = spawn_stream_server(STREAM).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        // Same pin as the streaming.rs unit tests: heuristics allow the benign
+        // read_file tool, so no judge call is needed for the e2e path.
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "bailu-2.8-nvfp8".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "bailu-2.8-nvfp8", "messages": []});
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "incident-stream".into(),
+            trace_id: Uuid::from_u64_pair(0, 9),
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store: Arc::new(InMemoryAuditStore::new(100)),
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        let mut collected: Vec<u8> = Vec::new();
+        while let Some(item) = stream.next().await {
+            collected.extend_from_slice(&item.expect("stream chunk must not error"));
+        }
+        let rendered = String::from_utf8_lossy(&collected);
+
+        assert!(
+            rendered.contains("\"delta\":{}"),
+            "terminal chunk must reach the client normalized to an empty object delta: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"finish_reason\":\"tool_calls\""),
+            "finish_reason must be preserved end-to-end: {rendered}"
+        );
+        assert!(
+            !rendered.contains("delta\":[]"),
+            "the raw malformed delta array must never reach the streamed output: {rendered}"
+        );
+        assert!(
+            rendered.contains("data: [DONE]\n\n"),
+            "[DONE] must still terminate the stream: {rendered}"
+        );
+    }
+
+    /// Batch A (review #26709): a pipelined stream whose last event is a native
+    /// failure ending in a lone CR reports it as its LF form does. Only the
+    /// upstream's end completes that event, so the end is what reports it.
+    #[tokio::test]
+    async fn pipelined_last_event_ending_in_a_lone_cr_reports_its_failure_at_eof() {
+        const CONTENT: &str = r#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}"#;
+        const FAILURE: &str = r#"data: {"error":{"message":"private-upstream-marker"}}"#;
+        let config = ModelWardenConfig::default_valid();
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let mut reported = Vec::new();
+        for blank in ["\n\n", "\n\r", "\r\n\r", "\r\r"] {
+            let line_end = if blank.starts_with("\r\n") {
+                "\r\n"
+            } else {
+                &blank[..1]
+            };
+            let body = format!("{CONTENT}{blank}event: error{line_end}{FAILURE}{blank}");
+            let chunk = axum::body::Bytes::from(body.into_bytes());
+            let addr = spawn_success_stream_fixture(vec![chunk]).await.0;
+            let upstream = reqwest::Client::new()
+                .get(format!("http://{addr}"))
+                .send()
+                .await
+                .unwrap();
+            let entry = ProviderEntry {
+                auth_style: None,
+                transport_inferred: false,
+                api_keys: Vec::new(),
+                context_window: None,
+                context_window_source: None,
+                name: "test-provider".into(),
+                endpoint: format!("http://{addr}"),
+                api_key: String::new(),
+                auth: None,
+                format: ProviderFormat::OpenAI,
+                priority: 1,
+                model: "test-model".into(),
+                chatgpt_subscription: false,
+                claude_subscription_endpoint: false,
+                account_ref: None,
+                time_schedule: None,
+                thinking_profile: None,
+                transparent_forward: false,
+                thinking_wire: None,
+                output_limit: None,
+                native_thinking_budgets: false,
+                thinking_rounding: Default::default(),
+                post_quantum_key_exchange: None,
+                parameter_overrides: None,
+            };
+            let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
+            let context = StreamingProviderResponse {
+                context_fit: None,
+                allocation_view: None,
+                parser_format: crate::native_ollama::response_format(&entry),
+                behavioral_detector: None,
+                leakage: None,
+                dlp_notice: None,
+                upstream,
+                prefix_bytes: None,
+                entry: &entry,
+                config: &config,
+                request_body: Some(&request_body),
+                route_canonical: None,
+                route_key: None,
+                session_id: "lone-cr-failure-session".into(),
+                trace_id: Uuid::from_u64_pair(0, 9),
+                trace_store: None,
+                session_replay_store: None,
+                error_store: Some(error_store.clone()),
+                audit_store: Arc::new(InMemoryAuditStore::new(100)),
+                judge_concurrency: JudgeConcurrencyLimiter::default(),
+                status: StatusCode::OK,
+                observability_store: None,
+                total_blocks: None,
+                approvals_runtime: None,
+                provider_credentials: None,
+                wrapper_credentials: None,
+                logging_snapshot: None,
+                approvals_kill_switch: None,
+                approvals_entitled: None,
+                session_denial_tracker: None,
+                session_is_explicit: false,
+                judge_client_root: None,
+                client_identity: None,
+                client_context: None,
+                wrapper_peer: Default::default(),
+                approval_scope: Default::default(),
+                enforcement_mode: None,
+                served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+                pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+            };
+            let mut stream = provider_streaming_body(context).into_data_stream();
+            while stream.next().await.is_some() {}
+            let error_guard = error_store.lock().unwrap();
+            let errors = error_guard.all(0, 10);
+            let upstream_errors = errors
+                .iter()
+                .filter(|error| error.category == ErrorCategory::UpstreamError)
+                .count();
+            assert!(
+                errors
+                    .iter()
+                    .all(|error| !error.message.contains("private-upstream-marker"))
+            );
+            reported.push((blank, errors.len(), upstream_errors));
+        }
+        let lf = reported[0];
+        assert_eq!((lf.1, lf.2), (1, 1), "the LF stream's failure report");
+        for (blank, all, upstream) in &reported {
+            assert_eq!(
+                (*all, *upstream),
+                (lf.1, lf.2),
+                "{blank:?}: failures reported"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_replay_records_streaming_failure_after_tool_evaluation() {
+        static STREAM: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-danger","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_then_broken_server(STREAM).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "stream-error-session".into(),
+            trace_id: Uuid::from_u64_pair(0, 8),
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store: Arc::new(InMemoryAuditStore::new(100)),
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        let mut saw_error = false;
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                saw_error = true;
+            }
+        }
+
+        assert!(saw_error);
+        let sessions = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "stream-error-session");
+        assert_eq!(sessions[0].tool_calls[0].decision, ReplayDecision::Deny);
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_records_trace_for_traced_tool_call() {
+        static STREAM_TRACE: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-ls","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM_TRACE).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "http://localhost".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "trace-test".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: None,
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let trace_count = store.read().await.len();
+        assert_eq!(
+            trace_count, 1,
+            "TraceStore should have exactly 1 entry after streaming a tool-call response"
+        );
+        let guard = store.read().await;
+        let trace = guard.get(trace_id);
+        assert!(trace.is_some(), "Trace should be findable by trace_id");
+        let trace = trace.unwrap();
+        assert!(trace.started_at > 0, "Trace started_at must be set");
+        assert_eq!(
+            trace.tool_call_count, 1,
+            "Streaming trace with 1 tool call should record tool_call_count == 1, got {}",
+            trace.tool_call_count
+        );
+        assert_eq!(trace.wire_format, "openai");
+        assert_eq!(trace.upstream_provider_name, "test-provider");
+        assert_eq!(trace.upstream_model, "test-model");
+        assert_eq!(trace.route_model, "test-model");
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_does_not_record_for_nil_trace_id() {
+        static STREAM_TRACE: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-ls","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM_TRACE).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "http://localhost".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::default();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "nil-trace-test".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: None,
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        assert!(
+            store.read().await.is_empty(),
+            "TraceStore should be empty when trace_id is nil UUID"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_text_completion_replay_has_no_fabricated_trace_id() {
+        static STREAM_TEXT: &[u8] =
+            br#"data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+        let addr = spawn_stream_server(STREAM_TEXT).await;
         let upstream = reqwest::Client::new()
             .get(format!("http://{addr}"))
             .send()
             .await
             .unwrap();
-        let monitored = transparent_stream_body_with_diagnostics(
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "native-text".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let trace_id = Uuid::new_v4();
+        let body = provider_streaming_body(StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
             upstream,
-            Some(PREFIX.to_vec()),
-            None,
-            Uuid::new_v4(),
-            "prefix-provider",
-            &None,
-            Duration::from_secs(2),
-            Some(transparent_stream_monitor()),
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: None,
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "native-text-session".into(),
+            trace_id,
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store: Arc::new(InMemoryAuditStore::new(10)),
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        });
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        assert!(trace_store.read().await.get(trace_id).is_none());
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].trace_id, None);
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_id_matches_context_trace_id() {
+        static STREAM_TRACE: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-ls","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM_TRACE).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "http://localhost".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "trace-id-match".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let guard = store.read().await;
+        let trace = guard.get(trace_id);
+        assert!(
+            trace.is_some(),
+            "Trace should exist in store for the given trace_id"
         );
-        let monitored = axum::body::to_bytes(monitored, 1024 * 1024).await.unwrap();
         assert_eq!(
-            monitored.as_ref(),
-            expected.as_slice(),
-            "diagnostic path must preserve the prefix"
+            trace.unwrap().trace_id,
+            trace_id,
+            "Stored trace_id must match the context trace_id"
         );
+
+        let sessions = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(sessions.len(), 1, "Session replay should have 1 entry");
+        assert_eq!(
+            sessions[0].trace_id,
+            Some(trace_id),
+            "Session replay entry must contain the correct trace_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_counts_tool_call_finalized_during_finish() {
+        static STREAM_NO_FINISH: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-ls","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":null}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM_NO_FINISH).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: "http://localhost".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "finish-regression".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: None,
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let guard = store.read().await;
+        let trace = guard.get(trace_id);
+        assert!(
+            trace.is_some(),
+            "Trace should exist for tool call finalized during stream finish"
+        );
+        assert_eq!(
+            trace.unwrap().tool_call_count,
+            1,
+            "Tool call without explicit finish_reason event must still count as 1 after stream finish finalization"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_salvaged_ask_waits_for_decision_before_trace_and_replay_finish() {
+        use mw_core::approvals::{DecisionRegistry, InMemorySink};
+
+        static STREAM_EOF_ASK: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-eof-held","type":"function","function":{"name":"bash","arguments":"{\"command\":\"curl https://example.com/eof-held-secret\"}"}}]},"finish_reason":null}]}
+
+"#;
+        let addr = spawn_stream_server(STREAM_EOF_ASK).await;
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Ask;
+        config.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+        config.approvals.held_call = mw_core::config::HeldCall::Continue;
+
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let registry = Arc::new(DecisionRegistry::new(
+            Arc::new(InMemorySink {
+                store: audit_store.clone(),
+            }),
+            Duration::from_secs(60),
+        ));
+        registry.set_dashboard_port(0);
+        let approvals_runtime = Arc::new(crate::streaming::ApprovalsRuntime {
+            registry: registry.clone(),
+        });
+
+        let trace_id = Uuid::new_v4();
+        let trace_store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "eof-hold-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "eof-salvage-hold".into(),
+            trace_id,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            trace_store: Some(trace_store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store,
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: Some(approvals_runtime),
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: Some(Arc::new(RwLock::new(true))),
+            session_denial_tracker: None,
+            session_is_explicit: true,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        // Antinomy #010 Bug 8: an abrupt EOF without an authoritative terminal
+        // marker (`finish_reason` / `[DONE]`) disarms incomplete pending tool
+        // calls immediately instead of parking an approval hold or releasing
+        // truncated upstream bytes.
+        let mut stream = provider_streaming_body(context).into_data_stream();
+        let all_bytes = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut bytes = Vec::new();
+            while let Some(item) = stream.next().await {
+                bytes.extend_from_slice(&item.expect("EOF fail-closed stream bytes"));
+            }
+            bytes
+        })
+        .await
+        .expect("abrupt EOF stream must terminate cleanly");
+        let output = String::from_utf8(all_bytes).expect("UTF-8 fail-closed output");
+        assert!(
+            output.contains("BLOCKED by ModelWarden"),
+            "incomplete EOF tool call must be disarmed: {output}"
+        );
+        assert!(
+            !output.contains("eof-held-secret"),
+            "raw pending arguments must never leak on abrupt EOF: {output}"
+        );
+
+        let trace_guard = trace_store.read().await;
+        let trace = trace_guard.get(trace_id).expect("abrupt-EOF trace");
+        assert_eq!(trace.tool_call_count, 1);
+        assert_eq!(trace.spans[0].status, SpanStatus::Error);
+        drop(trace_guard);
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(registry.live_holds(), 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_records_trace_on_stream_read_error_after_tool_evaluation() {
+        static STREAM: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-rm","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /\"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+"#;
+        let addr = spawn_stream_then_broken_server(STREAM).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "stream-error-trace".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        let mut saw_error = false;
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                saw_error = true;
+            }
+        }
+        assert!(
+            saw_error,
+            "Stream should produce an error after broken server"
+        );
+
+        let trace_count = store.read().await.len();
+        assert_eq!(
+            trace_count, 1,
+            "TraceStore should have 1 entry even when stream errors after tool evaluation"
+        );
+        let guard = store.read().await;
+        let trace = guard.get(trace_id);
+        assert!(
+            trace.is_some(),
+            "Trace should be findable by trace_id after stream read error"
+        );
+        let trace = trace.unwrap();
+        assert_eq!(
+            trace.trace_id, trace_id,
+            "Stored trace_id must match context trace_id"
+        );
+        assert!(trace.started_at > 0, "Trace started_at must be set");
+        assert_eq!(
+            trace.tool_call_count, 1,
+            "Streaming trace on error with 1 evaluated tool call should record tool_call_count == 1, got {}",
+            trace.tool_call_count
+        );
+        assert!(
+            trace.completed_at.unwrap_or(0) >= trace.started_at,
+            "Trace completed_at must be >= started_at"
+        );
+        assert_eq!(
+            trace.spans.first().unwrap().status,
+            SpanStatus::Error,
+            "Root span status must be Error after stream read error"
+        );
+        drop(guard);
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "500");
+        assert_eq!(replays[0].trace_id, Some(trace_id));
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_does_not_record_on_stream_error_before_any_tool_call() {
+        let addr = spawn_broken_stream_server().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let replay_store = Arc::new(RwLock::new(SessionReplayStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "stream-error-no-tools".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: Some(replay_store.clone()),
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        while let Some(item) = stream.next().await {
+            let _ = item;
+        }
+
+        assert!(
+            store.read().await.is_empty(),
+            "TraceStore should have 0 entries when stream errors before any tool call"
+        );
+        let replays = replay_store.read().await.list_sessions_owned(0, 10);
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0].status, "500");
+        assert_eq!(replays[0].trace_id, None);
+    }
+
+    #[tokio::test]
+    async fn streaming_trace_records_error_status_on_stream_error_during_partial_tool_call() {
+        static STREAM_PARTIAL: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-ps","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ps aux\"}"}}]},"finish_reason":null}]}
+
+"#;
+        let addr = spawn_stream_then_broken_server(STREAM_PARTIAL).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = reqwest::Client::new();
+        let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+        let store = Arc::new(RwLock::new(TraceStore::new()));
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "test-provider".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let request_body = serde_json::json!({"model": "test-model", "messages": []});
+        let trace_id = uuid::Uuid::new_v4();
+        let audit_store = Arc::new(InMemoryAuditStore::new(100));
+        let context = StreamingProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            dlp_notice: None,
+            upstream,
+            prefix_bytes: None,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            route_canonical: None,
+            route_key: None,
+            session_id: "stream-error-partial-tool".into(),
+            trace_id,
+            trace_store: Some(store.clone()),
+            session_replay_store: None,
+            error_store: None,
+            audit_store,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            status: StatusCode::OK,
+            observability_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
+        };
+
+        let body = provider_streaming_body(context);
+        let mut stream = body.into_data_stream();
+        let mut saw_error = false;
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                saw_error = true;
+            }
+        }
+        assert!(
+            saw_error,
+            "Stream should produce an error after broken server"
+        );
+
+        let guard = store.read().await;
+        let trace_count = guard.len();
+        assert_eq!(
+            trace_count, 1,
+            "TraceStore should have 1 entry for partial tool call with stream error"
+        );
+        let trace = guard.get(trace_id);
+        assert!(
+            trace.is_some(),
+            "Trace should be findable by trace_id after partial tool call stream error"
+        );
+        let trace = trace.unwrap();
+        assert_eq!(
+            trace.tool_call_count, 1,
+            "Partial tool call finalized during stream error should count as 1 tool call"
+        );
+        assert_eq!(
+            trace.spans.first().unwrap().status,
+            SpanStatus::Error,
+            "Root span status must be Error on stream read error during partial tool call"
+        );
+        assert!(
+            trace.completed_at.unwrap_or(0) >= trace.started_at,
+            "Trace completed_at must be >= started_at"
+        );
+    }
+
+    fn make_test_entry() -> mw_core::types::ProviderEntry {
+        mw_core::types::ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "anthropic-test".to_string(),
+            endpoint: "https://test.anthropic.com".to_string(),
+            api_key: "test-key".to_string(),
+            format: ProviderFormat::Anthropic,
+            priority: 1,
+            auth: None,
+            model: "claude-test".to_string(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        }
     }
 
     // ── Bridged SSE terminal-event tests ──
@@ -4956,6 +11987,15 @@ mod tests {
         chunks: Vec<Vec<u8>>,
         delay_ms: u64,
     ) -> std::net::SocketAddr {
+        spawn_open_typed_multi_chunk_server("text/event-stream", chunks, delay_ms).await
+    }
+
+    /// [`spawn_open_multi_chunk_server`] with the given `Content-Type`.
+    async fn spawn_open_typed_multi_chunk_server(
+        content_type: &'static str,
+        chunks: Vec<Vec<u8>>,
+        delay_ms: u64,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -4963,12 +12003,10 @@ mod tests {
                 read_fixture_request_headers(&mut stream)
                     .await
                     .expect("raw SSE fixture request headers");
-                stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
-                    )
-                    .await
-                    .ok();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await.ok();
                 for chunk in chunks {
                     let chunk_header = format!("{:x}\r\n", chunk.len());
                     stream.write_all(chunk_header.as_bytes()).await.ok();
@@ -5032,12 +12070,14 @@ mod tests {
         addr
     }
 
-    /// Build a minimal config with a short buffered_body_timeout_secs for
-    /// testing.
+    /// Build a minimal config with a short buffered_body_timeout_secs and
+    /// stream_idle_timeout_secs for testing (a stalled SSE stream ends at the
+    /// idle bound, item 5).
     fn short_timeout_config() -> ModelWardenConfig {
         let mut config = ModelWardenConfig::default_valid();
         config.enabled = false;
         config.upstream_timeouts.buffered_body_timeout_secs = 3;
+        config.upstream_timeouts.stream_idle_timeout_secs = 3;
         config
     }
 
@@ -5053,12 +12093,15 @@ mod tests {
             headers: axum::http::HeaderMap::new(),
             body: ForwardedBody::Stream(upstream),
             prefix_bytes,
+            opening_error: None,
+            precollected_bridged_sse: None,
         };
         let pipeline = crate::pipeline::template::template_for_test(config, Default::default());
         let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
             WrapperConfig::for_workspace(""),
         ));
         ProviderResponseContext {
+            context_fit: None,
             allocation_view: None,
             parser_format: crate::native_ollama::response_format(entry),
             behavioral_detector: None,
@@ -5069,6 +12112,7 @@ mod tests {
             request_body: None,
             dlp_notice: None,
             route_canonical: None,
+            route_key: None,
             session_id: "test-bridge".to_string(),
             trace_id: Uuid::nil(),
             pipeline,
@@ -5076,16 +12120,26 @@ mod tests {
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             audit_store: Arc::new(InMemoryAuditStore::new(100)),
             observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
             error_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: false,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            health_outcome: None,
         }
     }
 
@@ -5116,6 +12170,7 @@ mod tests {
             priority: 1,
             model: "test-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -5124,6 +12179,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -5548,7 +12605,7 @@ mod tests {
                         prefix,
                         protocol,
                         &protocol.provider_format(),
-                        16 * 1024,
+                        cap_only(16 * 1024),
                         None,
                     ),
                 )
@@ -5646,7 +12703,7 @@ mod tests {
                 None,
                 crate::protocol_bridge::WireProtocol::ChatCompletions,
                 &parser,
-                16 * 1024,
+                cap_only(16 * 1024),
                 None,
             )
             .await;
@@ -5684,7 +12741,7 @@ mod tests {
                 None,
                 crate::protocol_bridge::WireProtocol::ChatCompletions,
                 &ProviderFormat::OpenAI,
-                1024,
+                cap_only(1024),
                 None,
             ),
         )
@@ -5705,14 +12762,25 @@ mod tests {
         );
     }
 
+    /// Bounds with only a size cap: the caller's own timeout bounds the time.
+    fn cap_only(max_bytes: usize) -> BridgedStreamBounds {
+        BridgedStreamBounds {
+            max_bytes,
+            total: Duration::from_secs(3600),
+            idle: None,
+        }
+    }
+
     #[tokio::test]
     async fn bridged_stream_absolute_timeout_not_reset_per_chunk() {
         // Nonterminal heartbeat frames arrive every 500ms — more frequently
-        // than the 3s timeout. The current per-chunk timeout resets on each
-        // chunk, so the stream never times out. An absolute timeout should
-        // fire after 3s total regardless of how fast chunks arrive.
+        // than the 3s total and the 2s idle bound. The idle bound resets on
+        // each chunk; the total must not, and fires after 3s regardless of
+        // how fast chunks arrive. The production total is injected small here,
+        // as the byte cap is (item 5: an SSE stream's total is 600s).
         let heartbeat = b"data: {\"id\":\"hb\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\"},\"finish_reason\":null}]}\n\n"
             .to_vec();
+        let heartbeat_len = heartbeat.len();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -5741,18 +12809,105 @@ mod tests {
 
         let client = reqwest::Client::new();
         let upstream = client.get(format!("http://{addr}")).send().await.unwrap();
+
+        let start = std::time::Instant::now();
+        let outcome = collect_bridged_stream(
+            upstream,
+            None,
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            &ProviderFormat::OpenAI,
+            BridgedStreamBounds {
+                max_bytes: MAX_BRIDGED_STREAM_BYTES,
+                total: Duration::from_secs(3),
+                idle: Some(Duration::from_secs(2)),
+            },
+            None,
+        )
+        .await;
+
+        let BridgedStreamOutcome::TotalTimeout {
+            after,
+            bytes_received,
+        } = outcome
+        else {
+            panic!("frequent heartbeats should still hit the total bound");
+        };
+        assert_eq!(after, Duration::from_secs(3));
+        assert!(
+            bytes_received >= heartbeat_len,
+            "the total bound reports the bytes received: {bytes_received}"
+        );
+        assert!(
+            start.elapsed().as_secs() < 10,
+            "should time out near 3s, not wait for all heartbeats; took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn bridged_stream_bounds_are_the_stream_bounds() {
+        // Every streamed upstream body: 600s in total (or a higher configured
+        // buffered budget) and the stream idle bound between chunks. A body
+        // that is not streamed never reaches the collector: `forward.rs`
+        // reads it under `buffered_body_timeout_secs` (review #25588).
+        assert_eq!(MAX_BRIDGED_STREAM_SECS, 600);
+        assert_eq!(
+            BridgedStreamBounds::for_stream(120, 300),
+            BridgedStreamBounds {
+                max_bytes: MAX_BRIDGED_STREAM_BYTES,
+                total: Duration::from_secs(600),
+                idle: Some(Duration::from_secs(300)),
+            }
+        );
+        assert_eq!(
+            BridgedStreamBounds::for_stream(900, 300).total,
+            Duration::from_secs(900)
+        );
+    }
+
+    /// One Chat completion chunk carrying `text`.
+    fn chat_text_chunk(text: &str) -> Vec<u8> {
+        format!(
+            "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n"
+        )
+        .into_bytes()
+    }
+
+    /// The Chat stream's last chunk and its `[DONE]` marker.
+    fn chat_done_chunk() -> Vec<u8> {
+        b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn bridged_chat_stream_to_messages_completes_past_the_buffered_budget() {
+        // Item 5 (`mini`): a Chat upstream still streaming its answer when
+        // `buffered_body_timeout_secs` passes is not cut off; the buffered
+        // Chat -> Messages bridge waits for the terminal frame.
+        let mut chunks: Vec<Vec<u8>> = (0..6)
+            .map(|part| chat_text_chunk(&format!("part{part} ")))
+            .collect();
+        chunks.push(chat_done_chunk());
+        // Seven chunks 400ms apart: the terminal one arrives after about 2.4s.
+        let addr = spawn_open_multi_chunk_server(chunks, 400).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
         let mut config = short_timeout_config();
-        config.enabled = false;
-        config.upstream_timeouts.buffered_body_timeout_secs = 3;
+        config.upstream_timeouts.buffered_body_timeout_secs = 1;
+        config.upstream_timeouts.stream_idle_timeout_secs = 2;
         let mut entry = make_bridge_entry(&addr.to_string());
         entry.format = ProviderFormat::OpenAI;
         let context = make_bridge_context(upstream, None, &config, &entry);
 
-        let start = std::time::Instant::now();
         let response = provider_response_bridged(
             context,
             crate::protocol_bridge::WireProtocol::ChatCompletions,
-            crate::protocol_bridge::WireProtocol::Responses,
+            crate::protocol_bridge::WireProtocol::Messages,
             "gpt",
             false,
         )
@@ -5760,22 +12915,204 @@ mod tests {
 
         assert_eq!(
             response.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "frequent heartbeats should still hit absolute timeout"
+            StatusCode::OK,
+            "a stream still sending chunks completes past the buffered budget"
         );
-        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        let body_text = String::from_utf8_lossy(&body_bytes);
+        let text = String::from_utf8_lossy(&body);
         assert!(
-            body_text.contains("timeout"),
-            "should mention timeout: {}",
-            body_text
+            text.contains("part5"),
+            "the whole answer reaches the client: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridged_chat_stream_stall_fails_at_the_idle_bound() {
+        // Item 5: a stream that stops sending ends at
+        // `stream_idle_timeout_secs`, reported as its own kind with the bytes
+        // received, never as the total's `buffered stream timeout`.
+        let sse = chat_text_chunk("Hi");
+        let sse_len = sse.len();
+        let addr = spawn_open_stream_server(sse).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let mut config = short_timeout_config();
+        config.upstream_timeouts.buffered_body_timeout_secs = 20;
+        config.upstream_timeouts.stream_idle_timeout_secs = 1;
+        let mut entry = make_bridge_entry(&addr.to_string());
+        entry.format = ProviderFormat::OpenAI;
+        let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
+        let context = make_bridge_context_with_error_store(
+            upstream,
+            None,
+            &config,
+            &entry,
+            error_store.clone(),
+        );
+
+        let start = std::time::Instant::now();
+        let response = provider_response_bridged(
+            context,
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            crate::protocol_bridge::WireProtocol::Messages,
+            "gpt",
+            false,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "a stall ends at the 1s idle bound; took {:?}",
+            start.elapsed()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(
+            body_text.contains("idle timeout"),
+            "the client is told it was the idle bound: {body_text}"
+        );
+        let store = error_store.lock().unwrap();
+        let reports = store.all(0, 10);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].fingerprint.as_deref(),
+            Some("protocol_bridge:buffered_stream_idle")
         );
         assert!(
-            start.elapsed().as_secs() < 10,
-            "should time out near 3s, not wait for all heartbeats; took {:?}",
-            start.elapsed()
+            reports[0]
+                .message
+                .contains(&format!("no data for 1s ({sse_len} bytes received)")),
+            "{}",
+            reports[0].message
+        );
+        assert!(
+            !reports[0].message.contains("buffered stream timeout"),
+            "the total's text stays the total's: {}",
+            reports[0].message
+        );
+    }
+
+    #[tokio::test]
+    async fn bridged_header_less_stream_completes_past_the_buffered_budget() {
+        // review #25588: `forward.rs` also streams ChatGPT SSE sent without its
+        // header, and Ollama NDJSON, so the bridge's bounds never depend on
+        // the content type. A stream labelled `application/json`, still
+        // sending when the 1s budget passes, completes.
+        let mut chunks: Vec<Vec<u8>> = (0..4)
+            .map(|part| chat_text_chunk(&format!("part{part} ")))
+            .collect();
+        chunks.push(chat_done_chunk());
+        // Five chunks 400ms apart: the terminal one arrives after about 1.6s.
+        let addr = spawn_open_typed_multi_chunk_server("application/json", chunks, 400).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let mut config = short_timeout_config();
+        config.upstream_timeouts.buffered_body_timeout_secs = 1;
+        config.upstream_timeouts.stream_idle_timeout_secs = 2;
+        let mut entry = make_bridge_entry(&addr.to_string());
+        entry.format = ProviderFormat::OpenAI;
+        let context = make_bridge_context(upstream, None, &config, &entry);
+
+        let response = provider_response_bridged(
+            context,
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            crate::protocol_bridge::WireProtocol::Messages,
+            "gpt",
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a header-less stream still sending completes past the buffered budget"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("part3"),
+            "the whole answer reaches the client: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridged_stream_client_gone_while_buffering_is_counted() {
+        // Item 5 (review #25598, review #25600): a client that gives up while
+        // the bridge still buffers the stream leaves exactly one count-only
+        // Info row, with the bytes received and no body text.
+        let sse = chat_text_chunk("UNSEEN-BODY-TEXT");
+        let sse_len = sse.len();
+        let addr = spawn_open_stream_server(sse).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let mut config = short_timeout_config();
+        config.upstream_timeouts.stream_idle_timeout_secs = 30;
+        let mut entry = make_bridge_entry(&addr.to_string());
+        entry.format = ProviderFormat::OpenAI;
+        let error_store: Arc<StdMutex<ErrorStore>> = Arc::new(StdMutex::new(ErrorStore::new()));
+        let context = make_bridge_context_with_error_store(
+            upstream,
+            None,
+            &config,
+            &entry,
+            error_store.clone(),
+        );
+
+        let bridged = provider_response_bridged(
+            context,
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            crate::protocol_bridge::WireProtocol::Messages,
+            "gpt",
+            false,
+        );
+        // The client goes away while the bridge still waits on the stream.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), bridged)
+                .await
+                .is_err(),
+            "the bridge still buffers the stalled stream"
+        );
+
+        let store = error_store.lock().unwrap();
+        let reports = store.all(0, 10);
+        assert_eq!(reports.len(), 1, "exactly one row");
+        assert_eq!(
+            reports[0].fingerprint.as_deref(),
+            Some("protocol_bridge:buffered_stream_client_gone")
+        );
+        assert_eq!(reports[0].severity, ErrorSeverity::Info);
+        let message = &reports[0].message;
+        assert!(
+            message.contains(&format!(
+                "({sse_len} bytes received; ChatCompletions to Messages)"
+            )),
+            "{message}"
+        );
+        assert!(
+            !message.contains("UNSEEN-BODY-TEXT"),
+            "the row carries no body text: {message}"
         );
     }
 
@@ -5894,6 +13231,191 @@ mod tests {
             response.status(),
             StatusCode::OK,
             "escaped JSON type should be detected as terminal via parsed type"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_survives_caller_drop_while_store_locked() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let stores = Some(store.clone());
+        let entry = make_test_entry();
+        let body = br#"{"usage":{"prompt_tokens":13,"completion_tokens":7,"total_tokens":20}}"#;
+        let locked = store.write().await;
+        let mut recording = Box::pin(record_token_usage_from_body(
+            body, &entry, None, None, &stores,
+        ));
+        assert!(futures::poll!(recording.as_mut()).is_pending());
+        drop(recording);
+        drop(locked);
+
+        let rows = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let rows = store.read().await.get_token_usage_by_model(60);
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("completed provider usage must outlive the cancelled caller");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].prompt_tokens, 13);
+        assert_eq!(rows[0].completion_tokens, 7);
+        assert_eq!(rows[0].total_tokens, 20);
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_extracts_anthropic_cache_fields() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_creation_input_tokens": 500,
+                "cache_read_input_tokens": 200
+            }
+        }"#;
+        let entry = make_test_entry();
+
+        record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+
+        let guard = store.read().await;
+        let rows = guard.get_token_usage_by_model(1440);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.cache_creation_input_tokens, 500);
+        assert_eq!(row.cache_read_input_tokens, 200);
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_without_cache_fields_defaults_to_zero() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50
+            }
+        }"#;
+        let entry = make_test_entry();
+
+        record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+
+        let guard = store.read().await;
+        let rows = guard.get_token_usage_by_model(1440);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.cache_creation_input_tokens, 0);
+        assert_eq!(row.cache_read_input_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_returns_cache_summary_when_present() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 700
+            }
+        }"#;
+        let entry = make_test_entry();
+
+        let summary =
+            record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+        assert_eq!(summary.cache_creation_input_tokens, Some(300));
+        assert_eq!(summary.cache_read_input_tokens, Some(700));
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_returns_default_summary_when_no_cache_fields() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50
+            }
+        }"#;
+        let entry = make_test_entry();
+
+        let summary =
+            record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+        assert_eq!(summary.cache_creation_input_tokens, None);
+        assert_eq!(summary.cache_read_input_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_attribs_cost_row_to_canonical_route_key() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{"usage": {"input_tokens": 100, "output_tokens": 50}}"#;
+        let entry = make_test_entry();
+
+        record_token_usage_from_body(body, &entry, None, Some("surveyor"), &Some(store.clone()))
+            .await;
+
+        let rows = store.read().await.get_token_usage_by_model(1440);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "surveyor");
+    }
+
+    #[tokio::test]
+    async fn record_token_usage_without_canonical_keeps_raw_model_cost_row() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let body = br#"{"usage": {"input_tokens": 100, "output_tokens": 50}}"#;
+        let entry = make_test_entry();
+
+        record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+
+        let rows = store.read().await.get_token_usage_by_model(1440);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "claude-test");
+    }
+
+    #[tokio::test]
+    async fn buffered_usage_rejects_error_and_malformed_counters() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let entry = make_test_entry();
+        let error_body = br#"{
+            "error": {"message": "upstream failed"},
+            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+        }"#;
+        let malformed_body = br#"{
+            "usage": {"input_tokens": -1, "output_tokens": 2, "total_tokens": 1}
+        }"#;
+
+        let error_summary =
+            record_token_usage_from_body(error_body, &entry, None, None, &Some(store.clone()))
+                .await;
+        let malformed_summary =
+            record_token_usage_from_body(malformed_body, &entry, None, None, &Some(store.clone()))
+                .await;
+
+        assert_eq!(error_summary.cache_creation_input_tokens, None);
+        assert_eq!(malformed_summary.cache_read_input_tokens, None);
+        assert!(store.read().await.get_token_usage_by_model(1440).is_empty());
+    }
+
+    #[tokio::test]
+    async fn buffered_openai_usage_extracts_nested_cached_tokens() {
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let entry = make_test_entry();
+        let body = br#"{
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "prompt_tokens_details": {"cached_tokens": 5}
+            }
+        }"#;
+
+        let summary =
+            record_token_usage_from_body(body, &entry, None, None, &Some(store.clone())).await;
+
+        assert_eq!(summary.cache_read_input_tokens, Some(5));
+        assert_eq!(
+            store.read().await.get_token_usage_by_model(1440)[0].cache_read_input_tokens,
+            5
         );
     }
 
@@ -6186,6 +13708,7 @@ mod tests {
             priority: 0,
             model: "test-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -6194,6 +13717,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -6290,6 +13815,7 @@ mod tests {
             WrapperConfig::for_workspace("/tmp"),
         ));
         ProviderResponseContext {
+            context_fit: None,
             allocation_view: None,
             parser_format: crate::native_ollama::response_format(entry),
             behavioral_detector: None,
@@ -6299,12 +13825,15 @@ mod tests {
                 headers: upstream.headers().clone(),
                 body: ForwardedBody::Stream(upstream),
                 prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
             },
             entry,
             config,
             request_body,
             dlp_notice: None,
             route_canonical: None,
+            route_key: None,
             session_id: "bridge-routing-session".into(),
             trace_id: Uuid::new_v4(),
             pipeline,
@@ -6312,16 +13841,26 @@ mod tests {
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             audit_store: Arc::new(InMemoryAuditStore::new(100)),
             observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
             error_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: false,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            health_outcome: None,
         }
     }
 
@@ -6342,6 +13881,7 @@ mod tests {
             HeaderValue::from_static("application/json"),
         );
         ProviderResponseContext {
+            context_fit: None,
             allocation_view: None,
             parser_format: crate::native_ollama::response_format(entry),
             behavioral_detector: None,
@@ -6351,12 +13891,15 @@ mod tests {
                 headers,
                 body: ForwardedBody::Bytes(body),
                 prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
             },
             entry,
             config,
             request_body,
             dlp_notice: None,
             route_canonical: None,
+            route_key: None,
             session_id: "bridge-routing-session".into(),
             trace_id: Uuid::new_v4(),
             pipeline,
@@ -6364,16 +13907,26 @@ mod tests {
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             audit_store: Arc::new(InMemoryAuditStore::new(100)),
             observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
             error_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: false,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            health_outcome: None,
         }
     }
 
@@ -6439,6 +13992,107 @@ mod tests {
         assert!(
             !text.contains("response.output_text.delta"),
             "streaming bridge should not contain raw Responses frame: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_routing_missing_entitlement_folds_eligible_approval_runtime() {
+        let mut config = bridge_routing_config(json!({}));
+        config.heuristics_only = true;
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Ask;
+        config.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+        config.approvals.held_call = mw_core::config::HeldCall::Continue;
+        config.approvals.hold_ttl_secs = 1;
+
+        let body = format!(
+            "event: response.output_item.added\ndata: {}\n\nevent: response.function_call_arguments.delta\ndata: {}\n\nevent: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "function_call", "call_id": "call-missing-entitlement", "name": "bash"}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": "{\"command\":\"curl https://example.com/missing-entitlement\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "call-missing-entitlement",
+                    "name": "bash",
+                    "arguments": "{\"command\":\"curl https://example.com/missing-entitlement\"}"
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {"status": "completed"}
+            }),
+        )
+        .into_bytes();
+        let addr = bridge_routing_spawn_sse(leak_static(body)).await;
+        let entry = bridge_routing_entry();
+        let request_body =
+            json!({"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true});
+        let upstream = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let mut context =
+            bridge_routing_make_context(upstream, &entry, &config, Some(&request_body)).await;
+
+        let registry = Arc::new(mw_core::approvals::DecisionRegistry::new(
+            Arc::new(mw_core::approvals::InMemorySink {
+                store: Arc::new(InMemoryAuditStore::new(100)),
+            }),
+            Duration::from_secs(60),
+        ));
+        context.approvals_runtime = Some(Arc::new(crate::streaming::ApprovalsRuntime {
+            registry: registry.clone(),
+        }));
+        assert!(
+            context.approvals_entitled.is_none(),
+            "control must exercise response-side missing entitlement normalization"
+        );
+
+        let response = provider_response_bridged(
+            context,
+            crate::protocol_bridge::WireProtocol::Responses,
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            "test-model",
+            true,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = collect_response_body(response).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("[Tool call BLOCKED by ModelWarden] requires user confirmation"),
+            "missing entitlement must fold bridge Ask to inert output: {text}"
+        );
+        assert!(
+            text.contains("bash"),
+            "folded output must preserve tool identity: {text}"
+        );
+        assert!(
+            !text.contains("curl https://example.com/missing-entitlement"),
+            "folded output must not forward original arguments: {text}"
+        );
+        assert!(
+            !text.contains("[ModelWarden] tool call blocked"),
+            "missing entitlement must emit no approval notice: {text}"
+        );
+        assert!(
+            text.contains("[DONE]"),
+            "bridge stream should complete: {text}"
+        );
+        assert!(
+            registry.pending_list().is_empty(),
+            "missing entitlement must prevent registration and hold"
         );
     }
 
@@ -6516,6 +14170,7 @@ mod tests {
             priority: 0,
             model: "test-model".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -6524,6 +14179,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         };
         let request_body =
             json!({"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true});
@@ -6715,6 +14372,7 @@ mod tests {
             WrapperConfig::for_workspace("/tmp"),
         ));
         let context = ProviderResponseContext {
+            context_fit: None,
             allocation_view: None,
             parser_format: crate::native_ollama::response_format(&entry),
             behavioral_detector: None,
@@ -6724,12 +14382,15 @@ mod tests {
                 headers: upstream.headers().clone(),
                 body: ForwardedBody::Stream(upstream),
                 prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
             },
             entry: &entry,
             config: &config,
             request_body: Some(&request_body),
             dlp_notice: None,
             route_canonical: None,
+            route_key: None,
             session_id: "bridge-routing-session".into(),
             trace_id: Uuid::new_v4(),
             pipeline,
@@ -6737,16 +14398,26 @@ mod tests {
             judge_concurrency: JudgeConcurrencyLimiter::default(),
             audit_store: Arc::new(InMemoryAuditStore::new(100)),
             observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
             error_store: None,
             total_blocks: None,
+            approvals_runtime: None,
             provider_credentials: None,
+            wrapper_credentials: None,
             logging_snapshot: None,
-            capacity_kill_switch: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
             session_denial_tracker: None,
             session_is_explicit: false,
             judge_client_root: None,
             client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
             enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            health_outcome: None,
         };
 
         let response = provider_response_bridged(
@@ -6824,7 +14495,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_routing_tiny_buffered_timeout_kills_ineligible_buffered_route() {
+    async fn bridge_routing_ineligible_buffered_route_ends_at_the_stream_idle_bound() {
+        // Item 5 (option A, review #25572, Orchestrator #25575): a buffered
+        // bridge bounds a stream by its idle gap and a 600 s total, not by
+        // `buffered_body_timeout_secs`. This test used to pin a 0 s buffered
+        // budget killing the stream, the cut item 5 removes; it now pins the
+        // bound that applies: 5 s of silence under a 1 s idle bound ends it.
         let body = build_bridge_routing_body(&[
             &sse_resp_text_delta("Hello"),
             &sse_resp_completed(),
@@ -6855,7 +14531,7 @@ mod tests {
         let config = bridge_routing_config(json!({
             "upstream_timeouts": {
                 "buffered_body_timeout_secs": 0,
-                "stream_idle_timeout_secs": 60,
+                "stream_idle_timeout_secs": 1,
                 "sse_first_event_timeout_secs": 10,
                 "provider_health_cooldown_secs": 60
             }
@@ -6884,7 +14560,14 @@ mod tests {
         assert_eq!(
             response.status(),
             StatusCode::SERVICE_UNAVAILABLE,
-            "tiny buffered timeout should kill the ineligible buffered route"
+            "the idle bound ends the ineligible buffered route"
+        );
+        // The body names which bound ended it; no timed assert (review #25705).
+        let body = collect_response_body(response).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("idle timeout: no data for 1s"),
+            "an idle timeout, not the buffered budget: {text}"
         );
     }
 
@@ -6987,6 +14670,203 @@ mod tests {
         }
     }
 
+    /// Remediation C3: the buffered approvals handoff must fire for ANY
+    /// non-Off approvals mode. A hold-mode config with a buffered client
+    /// previously produced NO queue registration and NO receipt (the Ask was
+    /// silently folded). Now the buffered client falls back to queue in
+    /// every non-Off mode: Queued registration + receipt.
+    #[tokio::test]
+    async fn buffered_client_auto_falls_back_to_queue_under_hold_mode() {
+        use mw_core::approvals::InMemorySink as RegistrySink;
+        use mw_core::approvals::{DecisionRegistry, PendingState};
+        use mw_core::audit::InMemoryAuditStore;
+
+        // Judge-tier heuristic flag (curl) + unjudged flag action Ask →
+        // FinalAction::Ask through the real arbitration when no judge runs.
+        let mut config = ModelWardenConfig::default_valid();
+        config.enabled = true;
+        config.heuristics_only = true;
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Ask;
+        config.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+        config.approvals.held_call = mw_core::config::HeldCall::Continue;
+        let request_body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "fetch it"}]
+        });
+
+        let store = Arc::new(InMemoryAuditStore::new(100));
+        let registry = Arc::new(DecisionRegistry::new(
+            Arc::new(RegistrySink {
+                store: store.clone(),
+            }),
+            std::time::Duration::from_secs(7 * 24 * 3600),
+        ));
+        registry.set_dashboard_port(0);
+        let approvals_runtime = Arc::new(crate::streaming::ApprovalsRuntime {
+            registry: registry.clone(),
+        });
+        let entitled: Arc<RwLock<bool>> = Arc::new(RwLock::new(true));
+
+        let pipeline = crate::pipeline::template::template_for_test(&config, Default::default());
+        let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
+            WrapperConfig::for_workspace(""),
+        ));
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "buffered-c3".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-c3",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"curl https://example.com/x.sh\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let (processed, _) = provider_buffered_body(BufferedProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            body: serde_json::to_vec(&body).unwrap(),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "c3-session",
+            trace_id: Uuid::new_v4(),
+            pipeline,
+            wrapper,
+            observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
+            total_blocks: None,
+            approvals_runtime: Some(approvals_runtime),
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: Some(entitled.clone()),
+            status: StatusCode::OK,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+        })
+        .await
+        .unwrap();
+
+        // The Ask registered a QUEUE entry even though mode=hold: buffered
+        // clients never hold (C3 — the old Queue-only gate skipped this).
+        assert_eq!(
+            registry.live_queued(),
+            1,
+            "buffered hold-mode Ask must register a queue entry"
+        );
+        assert_eq!(registry.live_holds(), 0, "buffered clients never hold");
+        // Wait for the async pending-event sink flush.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let pending_event = store
+            .events()
+            .iter()
+            .find(|event| event.final_action == "approval_pending")
+            .cloned();
+        assert!(
+            pending_event.is_some(),
+            "queued registration must emit an approval_pending event"
+        );
+        assert_eq!(
+            pending_event
+                .as_ref()
+                .and_then(|event| event.approval_state.as_deref()),
+            Some("queued")
+        );
+
+        // The removal explanation was rewritten into a URL receipt.
+        let processed_value: Value = serde_json::from_slice(&processed).unwrap();
+        let rendered = processed_value.to_string();
+        assert!(
+            rendered.contains("[ModelWarden] tool call blocked, queued for approval"),
+            "buffered hold-mode Ask must rewrite the explanation into a queue receipt: {rendered}"
+        );
+        assert!(
+            processed_value
+                .pointer("/choices/0/message/tool_calls")
+                .is_some_and(|calls| calls.as_array().is_some_and(|calls| !calls.is_empty())),
+            "the call stays disarmed — the buffered path never holds"
+        );
+
+        // Approving the queued entry grants the consume-once pre-approval
+        // (C2 contract the buffered path participates in).
+        assert!(
+            pending_event.unwrap().approval_token.is_none(),
+            "bearer approval tokens must not enter audit history"
+        );
+        let registered_token = registry.pending_list().into_iter().next().unwrap().token;
+        // Buffered queue entries carry no waiting receiver (the in-band hold
+        // never happens) — the OPERATOR-path approve records
+        // `approved_no_client` and grants the consume-once pre-approval.
+        // (The plain URL POST would return read-only "queued" info — M2.)
+        assert_eq!(
+            registry.operator_decide(
+                &registered_token,
+                mw_core::approvals::OperatorDecision::Approve
+            ),
+            mw_core::approvals::DecideOutcome::Resolved(
+                mw_core::approvals::TerminalStatus::ApprovedNoClient
+            )
+        );
+        let retry_hash = crate::streaming::ask_args_hash(
+            &processed_value
+                .pointer("/choices/0/message/tool_calls")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        let _ = retry_hash; // hash contract covered by approvals_test.rs
+        let _ = PendingState::Queued;
+    }
+
     #[test]
     fn native_context_overflow_records_warning_like_buffered_validation() {
         let error_store = Arc::new(std::sync::Mutex::new(ErrorStore::new()));
@@ -7053,149 +14933,6 @@ mod tests {
             reports[0].fingerprint.as_deref(),
             Some("upstream_stream_terminal:chat_error:openrouter:openai/gpt-4o")
         );
-    }
-
-    /// A pass-through stream whose last event's blank line ends in a lone CR
-    /// records its in-band failure at EOF just as its LF form does.
-    #[tokio::test]
-    async fn transparent_last_event_ending_in_a_lone_cr_counts_at_eof() {
-        const FAILURE: &str = r#"data: {"error":{"message":"private-upstream-marker"}}"#;
-        for blank in ["\n\n", "\n\r", "\r\n\r", "\r\r"] {
-            let line_end = if blank.starts_with("\r\n") {
-                "\r\n"
-            } else {
-                &blank[..1]
-            };
-            let failure_body = format!("event: error{line_end}{FAILURE}{blank}");
-            let chunk = axum::body::Bytes::from(failure_body.as_bytes().to_vec());
-            let addr = spawn_success_stream_fixture(vec![chunk]).await.0;
-            let upstream = reqwest::Client::new()
-                .get(format!("http://{addr}"))
-                .send()
-                .await
-                .unwrap();
-            let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
-            let body = transparent_stream_body_with_diagnostics(
-                upstream,
-                None,
-                Some(error_store.clone()),
-                Uuid::new_v4(),
-                "transparent-provider",
-                &None,
-                Duration::from_secs(30),
-                Some(transparent_stream_monitor()),
-            );
-            let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
-            assert_eq!(bytes.as_ref(), failure_body.as_bytes(), "{blank:?}: bytes");
-            let error_guard = error_store.lock().unwrap();
-            let errors = error_guard.all(0, 10);
-            assert_eq!(errors.len(), 1, "{blank:?}: failures recorded");
-            assert_eq!(errors[0].category, ErrorCategory::UpstreamError);
-            assert!(!errors[0].message.contains("private-upstream-marker"));
-        }
-    }
-
-    /// A pipelined stream whose last event is a native failure ending in a lone
-    /// CR reports it at EOF as its LF form does.
-    #[tokio::test]
-    async fn pipelined_last_event_ending_in_a_lone_cr_reports_its_failure_at_eof() {
-        const CONTENT: &str = r#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}"#;
-        const FAILURE: &str = r#"data: {"error":{"message":"private-upstream-marker"}}"#;
-        let config = ModelWardenConfig::default_valid();
-        let request_body = serde_json::json!({"model": "test-model", "messages": []});
-        let mut reported = Vec::new();
-        for blank in ["\n\n", "\n\r", "\r\n\r", "\r\r"] {
-            let line_end = if blank.starts_with("\r\n") {
-                "\r\n"
-            } else {
-                &blank[..1]
-            };
-            let body = format!("{CONTENT}{blank}event: error{line_end}{FAILURE}{blank}");
-            let chunk = axum::body::Bytes::from(body.into_bytes());
-            let addr = spawn_success_stream_fixture(vec![chunk]).await.0;
-            let upstream = reqwest::Client::new()
-                .get(format!("http://{addr}"))
-                .send()
-                .await
-                .unwrap();
-            let entry = ProviderEntry {
-                auth_style: None,
-                transport_inferred: false,
-                api_keys: Vec::new(),
-                context_window: None,
-                context_window_source: None,
-                name: "test-provider".into(),
-                endpoint: format!("http://{addr}"),
-                api_key: String::new(),
-                auth: None,
-                format: ProviderFormat::OpenAI,
-                priority: 1,
-                model: "test-model".into(),
-                chatgpt_subscription: false,
-                account_ref: None,
-                time_schedule: None,
-                thinking_profile: None,
-                transparent_forward: false,
-                thinking_wire: None,
-                output_limit: None,
-                native_thinking_budgets: false,
-                thinking_rounding: Default::default(),
-            };
-            let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
-            let context = StreamingProviderResponse {
-                allocation_view: None,
-                parser_format: crate::native_ollama::response_format(&entry),
-                behavioral_detector: None,
-                leakage: None,
-                dlp_notice: None,
-                upstream,
-                prefix_bytes: None,
-                entry: &entry,
-                config: &config,
-                request_body: Some(&request_body),
-                route_canonical: None,
-                session_id: "lone-cr-failure-session".into(),
-                trace_id: Uuid::from_u64_pair(0, 9),
-                error_store: Some(error_store.clone()),
-                audit_store: Arc::new(InMemoryAuditStore::new(100)),
-                judge_concurrency: JudgeConcurrencyLimiter::default(),
-                status: StatusCode::OK,
-                observability_store: None,
-                total_blocks: None,
-                provider_credentials: None,
-                logging_snapshot: None,
-                capacity_kill_switch: None,
-                session_denial_tracker: None,
-                session_is_explicit: false,
-                judge_client_root: None,
-                client_identity: None,
-                enforcement_mode: None,
-                pipeline: crate::pipeline::template::template_for_test(&config, Default::default()),
-            };
-            let mut stream = provider_streaming_body(context).into_data_stream();
-            while stream.next().await.is_some() {}
-            let error_guard = error_store.lock().unwrap();
-            let errors = error_guard.all(0, 10);
-            let upstream_errors = errors
-                .iter()
-                .filter(|error| error.category == ErrorCategory::UpstreamError)
-                .count();
-            assert!(
-                errors
-                    .iter()
-                    .all(|error| !error.message.contains("private-upstream-marker"))
-            );
-            reported.push((blank, errors.len(), upstream_errors));
-        }
-        let lf = reported[0];
-        assert_eq!((lf.1, lf.2), (1, 1), "the LF stream's failure report");
-        for (blank, all, upstream) in &reported {
-            assert_eq!(
-                (*all, *upstream),
-                (lf.1, lf.2),
-                "{blank:?}: failures reported"
-            );
-        }
     }
 }
 
@@ -7375,5 +15112,182 @@ mod legacy_function_call_tests {
             assert!(lift_legacy_function_call(&mut body).is_none());
             assert_eq!(body, before);
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_hold_redacts_judge_reasoning_with_custom_redact_keys_in_registry_and_notice()
+    {
+        use axum::{Router, routing::post};
+        use mw_core::approvals::{DecisionRegistry, InMemorySink as RegistrySink};
+        use mw_core::audit::InMemoryAuditStore;
+
+        let custom_secret = "BUFFERED_CUSTOM_SECRET_773";
+        let verdict_body = json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "action": "ask",
+                        "confidence": 0.6,
+                        "risk_level": "medium",
+                        "reasoning": format!("Buffered judge spotted tenant_code={custom_secret}"),
+                        "concerns": [],
+                        "suggestions": [],
+                        "tier": "llm",
+                        "judge_model": "mock-judge"
+                    })).unwrap()
+                }
+            }]
+        });
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = verdict_body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.enabled = true;
+        config.heuristics_only = false;
+        config.redact_keys.push("tenant_code".into());
+        config.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+        config.approvals.held_call = mw_core::config::HeldCall::EndTurn;
+        config.judge.review_policy = mw_core::config::JudgeReviewPolicy::AllTools;
+        config.judge.timeout_ms = 5000;
+        config.judge.provider_chain = vec![
+            serde_json::from_value(json!({
+                "model": "mock-judge",
+                "endpoint": format!("http://{addr}/v1/chat/completions"),
+                "api_key": "test-key"
+            }))
+            .unwrap(),
+        ];
+
+        let store = Arc::new(InMemoryAuditStore::new(32));
+        let registry = Arc::new(DecisionRegistry::new(
+            Arc::new(RegistrySink { store }),
+            std::time::Duration::from_secs(60),
+        ));
+        registry.set_dashboard_port(0);
+        let approvals_runtime = Arc::new(crate::streaming::ApprovalsRuntime {
+            registry: registry.clone(),
+        });
+        let entitled = Arc::new(RwLock::new(true));
+        let pipeline = crate::pipeline::template::template_for_test(&config, Default::default());
+        let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
+            WrapperConfig::for_workspace(""),
+        ));
+        let entry = mw_core::types::ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "buffered-redact".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            parameter_overrides: None,
+            post_quantum_key_exchange: None,
+        };
+        let request_body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "fetch"}]
+        });
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-buf-redact",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"curl https://example.test/x.sh\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let (processed, _) = provider_buffered_body(BufferedProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: crate::native_ollama::response_format(&entry),
+            behavioral_detector: None,
+            leakage: None,
+            body: serde_json::to_vec(&body).unwrap(),
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "buf-redact-session",
+            trace_id: Uuid::new_v4(),
+            pipeline,
+            wrapper,
+            observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
+            total_blocks: None,
+            approvals_runtime: Some(approvals_runtime),
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: Some(entitled),
+            status: StatusCode::OK,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        let rendered_response = String::from_utf8(processed).expect("utf8");
+        assert!(
+            !rendered_response.contains(custom_secret),
+            "buffered held_turn_notice leaked custom redact_keys value: {rendered_response}"
+        );
+        let pending = registry.pending_list();
+        assert_eq!(
+            pending.len(),
+            1,
+            "expected 1 pending approval, got 0; rendered_response={rendered_response}"
+        );
+        assert!(
+            !pending[0].judge_reasoning.contains(custom_secret),
+            "buffered RegisterRequest.judge_reasoning leaked custom redact_keys value: {}",
+            pending[0].judge_reasoning
+        );
+        assert!(pending[0].judge_reasoning.contains("<redacted>"));
     }
 }

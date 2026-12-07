@@ -1,1 +1,1 @@
-find /var/tmp -maxdepth 1 -mindepth 1 \( -iname '*build*' -o -name 'mw-live-check*' -o -name 'mw-wellformed*' \) -printf '%TY-%Tm-%Td %TH:%TM\t%p\n' | sort | while IFS="$(printf '\t')" read -r t p; do printf '%s\t%s\t%s\n' "$(du -sh "$p" 2>/dev/null | cut -f1)" "$t" "$p"; done
+find /var/tmp -maxdepth 1 -mindepth 1 \( -iname '*worker*' -o -name 'mw-live-check*' -o -name 'mw-wellformed*' \) -printf '%TY-%Tm-%Td %TH:%TM\t%p\n' | sort | while IFS="$(printf '\t')" read -r t p; do printf '%s\t%s\t%s\n' "$(du -sh "$p" 2>/dev/null | cut -f1)" "$t" "$p"; done

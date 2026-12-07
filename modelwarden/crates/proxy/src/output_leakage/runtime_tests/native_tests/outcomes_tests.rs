@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn output_leakage_native_outcomes_one_report_for_propagated_upstream_failure() {
-    let bypass = false;
-    {
+    for bypass in [false] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
             let world = World::new("ollama", |config| {
                 config.enabled = !bypass;

@@ -3,7 +3,7 @@
 //! Runs in its own integration test binary because `rustls::crypto::CryptoProvider::install_default`
 //! is process-global. Verifies that after `mw_wrapper::tls::install_default_provider(false)`:
 //! 1. `default_provider_has_pqc()` reports `Some(false)` and `active_crypto_provider()` omits
-//!    `NamedGroup::X25519MLKEM768`.
+//!    `NamedGroup::X25519MLKEM768` (covering both `reqwest` outbound HTTPS and remote wrapper `wss://`).
 //! 2. A real `reqwest::Client` connecting to a PQC-capable TLS 1.3 server (`pqc_crypto_provider()`,
 //!    which selects `X25519MLKEM768` whenever offered) negotiates classical `NamedGroup::X25519`,
 //!    proving the outbound ClientHello stopped offering the hybrid post-quantum share.

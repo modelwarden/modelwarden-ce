@@ -310,7 +310,7 @@ fn request(client: &reqwest::Client, base: &str, session: &str) -> reqwest::Requ
         .bearer_auth(KEY)
         .header("x-api-key", KEY)
         .header("x-modelwarden-session", session)
-        .json(&Wire::Messages.request())
+        .json(&Wire::Messages.buffered_request())
         .build()
         .unwrap()
 }
@@ -329,10 +329,12 @@ async fn run_cancellation(fixture: &Fixture) {
 
     wait_for_peer_ready(&fixture.built, &fixture.peer).await;
     assert_eq!(fixture.probe.started.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.peer.completed.load(Ordering::SeqCst), 0);
+    let observability_guard = fixture.built.observability_store.write().await;
+    fixture.peer.release.notify_one();
+    wait_for_peer_completed(&fixture.peer).await;
     assert!(
         !response_task.is_finished(),
-        "the buffered bridge waits for the upstream terminal before headers"
+        "usage recording must be suspended on the held observability lock before headers"
     );
 
     response_task.abort();
@@ -342,10 +344,10 @@ async fn run_cancellation(fixture: &Fixture) {
     wait_for_peer_drop(&fixture.peer).await;
     assert_eq!(fixture.probe.returned.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.probe.cancelled.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.peer.completed.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.peer.hits.load(Ordering::SeqCst), 1);
     assert!(fixture.built.audit_store.is_empty());
     assert!(fixture.built.error_store.lock().unwrap().is_empty());
+    drop(observability_guard);
     assert_routed_request(&fixture.built).await;
 }
 
@@ -393,35 +395,20 @@ async fn buffered_preprocessing_completion_emits_terminal_wire_usage() {
     let body = response.bytes().await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains(USAGE_MARKER));
-    let frames = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|payload| serde_json::from_str::<Value>(payload).expect("Messages SSE JSON"))
-        .collect::<Vec<_>>();
-    let terminal_usage = frames
-        .iter()
-        .filter(|frame| frame["type"] == "message_delta")
-        .collect::<Vec<_>>();
-    assert_eq!(terminal_usage.len(), 1, "one terminal usage frame");
-    let usage = &terminal_usage[0]["usage"];
+    let payload: Value = serde_json::from_slice(&body).expect("buffered Messages JSON");
+    let usage = &payload["usage"];
     assert_eq!(usage["input_tokens"], PROMPT_TOKENS);
     assert_eq!(usage["output_tokens"], COMPLETION_TOKENS);
     assert_eq!(
         usage["input_tokens"].as_u64().unwrap() + usage["output_tokens"].as_u64().unwrap(),
         u64::from(TOTAL_TOKENS)
     );
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| frame["type"] == "message_stop")
-            .count(),
-        1,
-        "one terminal stop"
-    );
     assert!(
-        frames
+        payload["content"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|frame| frame["content_block"]["type"] != "tool_use")
+            .all(|block| block["type"] != "tool_use")
     );
     wait_for_peer_completed(&fixture.peer).await;
     wait_for_peer_drop(&fixture.peer).await;

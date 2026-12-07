@@ -27,6 +27,7 @@ for line in sys.stdin:
         config.enabled = mode != "disabled";
         config.audit_only = mode == "audit";
         config.heuristics_only = true;
+        config.audit.persist_enabled = false;
         config.audit.log_allowed = true;
         config.kill_switch.enabled = false;
         let audit_dir = temp.path().join("audit");
@@ -39,6 +40,7 @@ for line in sys.stdin:
         config.tool_access=serde_json::from_value(json!({"deny_rules":[{"tool_name_pattern":"read_*","source_provider_pattern":"mcp:configured-untrusted"}]})).unwrap();
         let gateway = McpGatewayConfig {
             enabled: true,
+            scan_tool_descriptions: false,
             ..Default::default()
         };
         let server = McpServerConfig {
@@ -166,16 +168,28 @@ async fn genuine_client_io_failures_reach_errors_but_disconnects_do_not() {
             config.logging.folder = log_dir.to_string_lossy().into_owned();
             let mut gateway = config.mcp_gateway.clone();
             gateway.enabled = false;
-            let server: McpServerConfig =
-                serde_json::from_value(json!({"name":"fixture","command":["/bin/cat"]})).unwrap();
+            let server: McpServerConfig = serde_json::from_value(json!({
+                "name": "fixture",
+                "command": [
+                    "python3",
+                    "-u",
+                    "-c",
+                    "import json, sys\nfor raw in sys.stdin:\n    m = json.loads(raw)\n    if 'id' in m and m['id'] is not None:\n        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': True}}), flush=True)\n"
+                ]
+            }))
+            .unwrap();
             mw_core::sensitive_file::write_sensitive_file_sync(
                 &path,
                 &serde_json::to_vec(&config).unwrap(),
             )
             .unwrap();
             let store = Arc::new(Mutex::new(mw_core::observability::ErrorStore::new()));
-            let _router =
-                crate::mcp_diagnostics::attach(axum::Router::new(), Some(&path), store.clone());
+            let _router = crate::mcp_diagnostics::attach(
+                axum::Router::new(),
+                Some(&path),
+                store.clone(),
+                Arc::new(tokio::sync::RwLock::new(config.clone())),
+            );
             let mut session = McpSession::new(
                 config,
                 gateway,
@@ -185,7 +199,7 @@ async fn genuine_client_io_failures_reach_errors_but_disconnects_do_not() {
                 )),
             )
             .unwrap();
-            session.diagnostics = Some(Reporter::new(path));
+            session.diagnostics = Some(Reporter::new(path, false));
             let result = if write {
                 let mut input = &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}\n"[..];
                 session.run(&mut input, &mut Fault(kind)).await
@@ -222,10 +236,10 @@ async fn genuine_client_io_failures_reach_errors_but_disconnects_do_not() {
     }
 }
 
-/// The stdio gateway built its kill-switch state once at startup and never
-/// polled, so a sentinel written after it started did not stop the next
-/// tools/call when it decided alone. It now reads the sentinel on every call; a
-/// disabled kill switch still ignores it.
+/// The stdio gateway previously built its kill-switch state once at startup
+/// and never polled, so a sentinel written after it started did not stop the
+/// next tools/call when it decided alone. It now reads the sentinel on every
+/// call; a disabled kill switch still ignores it.
 #[tokio::test]
 async fn a_kill_switch_set_after_startup_stops_the_next_call() {
     let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
@@ -240,6 +254,7 @@ async fn a_kill_switch_set_after_startup_stops_the_next_call() {
     let mut config = ModelWardenConfig::default_valid();
     config.enabled = true;
     config.heuristics_only = true;
+    config.audit.persist_enabled = false;
     config.kill_switch.enabled = true;
     config.kill_switch.sentinel_path = sentinel.display().to_string();
     let server = McpServerConfig {

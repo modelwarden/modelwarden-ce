@@ -67,6 +67,28 @@ impl Default for McpServerConfig {
     }
 }
 
+/// Action taken when `tools/list` description scanning detects a poisoned MCP
+/// tool definition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPoisonAction {
+    /// Drop poisoned tools from `tools/list` projections and refuse any direct
+    /// `tools/call` targeting them. Default (fail closed).
+    #[default]
+    DropAndBlock,
+    /// Strip suspicious invisible/bidi Unicode characters, prepend a visible
+    /// warning banner to the tool description, and force Judge review on
+    /// `tools/call`.
+    Flag,
+    /// Pass `tools/list` through unchanged and emit an audit event per
+    /// poisoned tool.
+    AuditOnly,
+}
+
+fn default_scan_tool_descriptions() -> bool {
+    true
+}
+
 /// MCP stdio gateway configuration.
 ///
 /// # Reload semantics
@@ -108,6 +130,17 @@ pub struct McpGatewayConfig {
     /// Per-request timeout for child round-trips (tools/list, tools/call,
     /// initialize forwarding). Default 60 seconds.
     pub request_timeout_secs: u64,
+
+    /// Scan child `tools/list` definitions for prompt-injection and
+    /// description-poisoning payloads. Default true (inert when the gateway or
+    /// proxy safety is disabled).
+    #[serde(default = "default_scan_tool_descriptions")]
+    pub scan_tool_descriptions: bool,
+
+    /// Action taken when a tool in `tools/list` matches poisoning detection.
+    /// Default `drop_and_block` (fail closed).
+    #[serde(default)]
+    pub on_poisoned_tool: McpPoisonAction,
 }
 
 impl Default for McpGatewayConfig {
@@ -117,6 +150,8 @@ impl Default for McpGatewayConfig {
             on_error: "deny".to_string(),
             servers: Vec::new(),
             request_timeout_secs: 60,
+            scan_tool_descriptions: default_scan_tool_descriptions(),
+            on_poisoned_tool: McpPoisonAction::default(),
         }
     }
 }
@@ -175,6 +210,8 @@ mod tests {
         assert_eq!(config.on_error, "deny");
         assert!(config.servers.is_empty());
         assert_eq!(config.request_timeout_secs, 60);
+        assert!(config.scan_tool_descriptions);
+        assert_eq!(config.on_poisoned_tool, McpPoisonAction::DropAndBlock);
     }
 
     #[test]
@@ -192,6 +229,27 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.on_error, "deny");
         assert_eq!(config.request_timeout_secs, 60);
+        assert!(config.scan_tool_descriptions);
+        assert_eq!(config.on_poisoned_tool, McpPoisonAction::DropAndBlock);
+    }
+
+    #[test]
+    fn poison_action_variants_deserialize_and_roundtrip() {
+        for (raw, expected) in [
+            ("drop_and_block", McpPoisonAction::DropAndBlock),
+            ("flag", McpPoisonAction::Flag),
+            ("audit_only", McpPoisonAction::AuditOnly),
+        ] {
+            let json_text = format!(
+                r#"{{"enabled":true,"scan_tool_descriptions":false,"on_poisoned_tool":"{raw}"}}"#
+            );
+            let parsed: McpGatewayConfig = serde_json::from_str(&json_text).unwrap();
+            assert!(!parsed.scan_tool_descriptions);
+            assert_eq!(parsed.on_poisoned_tool, expected);
+            let encoded = serde_json::to_string(&parsed).unwrap();
+            let reparsed: McpGatewayConfig = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed, parsed);
+        }
     }
 
     #[test]
@@ -238,6 +296,8 @@ mod tests {
                 ..Default::default()
             }],
             request_timeout_secs: 30,
+            scan_tool_descriptions: false,
+            on_poisoned_tool: McpPoisonAction::Flag,
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: McpGatewayConfig = serde_json::from_str(&serialized).unwrap();

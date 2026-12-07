@@ -1,13 +1,12 @@
 # modelwarden-pi — ModelWarden checks and models in pi, automatically
 
-A pi extension for ModelWarden Community Edition. Copy
-`./modelwarden/plugins/pi_plugin/modelwarden-pi.ts` into pi's extension directory
-and **ModelWarden checks every tool call pi makes before it runs, whichever
-provider pi uses** — the same check the Claude Code
+A pi extension shipped in `./modelwarden/plugins/pi_plugin/modelwarden-pi.ts`.
+Copy it into pi's extension directory and **ModelWarden checks every tool call pi
+makes before it runs, whichever provider pi uses** — the same check the Claude Code
 and OpenCode plugins make. It also gives pi a `modelwarden` provider that tracks your
 proxy's model catalog automatically, and attaches the current pi session ID as
-`x-modelwarden-session` to ModelWarden requests, keeping one conversation
-under one stable identity for checks and audit display.
+`x-modelwarden-session` to ModelWarden requests, giving Smart Judge learning the
+explicit conversation identity it requires.
 
 **Tool-call checks need no setup.** On any provider, pi sends each tool call to
 ModelWarden first and runs it only if ModelWarden lets it through (see
@@ -33,20 +32,22 @@ requires Node.js 22.19 or newer. Tool-call checks need pi's `tool_call`
 extension event, which can block a call; older pi versions and legacy package
 scopes have not been verified.
 
-1. Create the extension directory and copy `./modelwarden/plugins/pi_plugin/modelwarden-pi.ts`
-   from this repository to pi's global extension path:
+1. Copy `modelwarden-pi.ts` from `./modelwarden/plugins/pi_plugin/modelwarden-pi.ts`
+   in this repository.
+2. Create the extension directory and save the file at the documented global
+   extension path.
 
    ```sh
    mkdir -p ~/.pi/agent/extensions
    cp ./modelwarden/plugins/pi_plugin/modelwarden-pi.ts ~/.pi/agent/extensions/modelwarden-pi.ts
    ```
-2. If `~/.pi/agent/models.json` already defines a `modelwarden` provider,
+3. If `~/.pi/agent/models.json` already defines a `modelwarden` provider,
    remove duplicate static `models` entries so the extension owns the dynamic
    catalog. You may keep intentional `modelOverrides`; pi applies those after
    the extension's models.
-3. If your proxy requires a client key, provide `MODELWARDEN_API_KEY` to pi as
+4. If your proxy requires a client key, provide `MODELWARDEN_API_KEY` to pi as
    described under [Address and key](#address-and-key).
-4. Run `/reload` after replacing the file, or restart pi for a clean startup
+5. Run `/reload` after replacing the file, or restart pi for a clean startup
    check. `pi --list-models modelwarden` lists discovered routes. In pi, use
    `/model` and **select a route under `modelwarden`**. Run
    `/modelwarden-refresh` whenever you want to fetch the catalog again.
@@ -65,7 +66,7 @@ scopes have not been verified.
 Ask pi, on any provider, to perform one harmless tool call, such as printing the
 working directory. For this check, ModelWarden must have safety checking enabled
 and both `audit.enabled` and `audit.log_allowed` set to `true` to record allowed
-calls. Find the corresponding entry on its **Audit** page (client `pi`, provider
+calls. Find the corresponding entry in ModelWarden's audit log (`audit.log_dir`, client `pi`, provider
 `hook:pi`) and match the time, tool and session. On a `modelwarden` route the call
 is checked once, while it streams, and the entry shows that route instead. Catalog
 discovery and a successful chat reply do not by themselves prove that a tool call
@@ -82,14 +83,29 @@ ModelWarden's `POST /v1/hooks/tool-call`:
 - **Allowed:** the call runs under pi's own rules.
 - **Blocked:** pi does not run it, and the model reads `Blocked by ModelWarden:
   <reason> (details: <audit link>)` as the tool's result.
-- **Needs confirmation:** this Free build blocks the call. A check waits up to
-  295 s by default when Judge Timeout is 30 (240 s for the Judge plus 55 s
-  network grace), and follows the proxy's `hook_budget_ms` (reported with each
-  verdict and on `/health`) up to 3,590 s, sending `client_deadline_ms` with each
-  request; it shows a checking notice after 15 seconds.
+- **Needs confirmation:** as in Claude Code, pi shows its own dialog
+  ("ModelWarden asks before this tool call", with the reason, the rule, the Judge's
+  call and a link to the audit event) and ModelWarden lists the same call in the
+  local approvals CLI (`mw-proxy approvals`); **the first answer wins.** Yes in pi
+  runs the call and No blocks it, and ModelWarden records your answer; an operator
+  decision via `mw-proxy approve <token>` or `mw-proxy deny <token>` closes
+  the dialog. No answer before the hold expires, or a dialog or hold that fails,
+  blocks the call, whatever `MODELWARDEN_FAIL_OPEN` says; the model is then told
+  that the call cannot be approved later, so it does not retry it. Without pi's UI (print
+  mode), ModelWarden holds the call in the approvals CLI (`mw-proxy approvals`) alone and answers once you
+  decide or the hold expires; after 15 s pi prints a notice naming that page. A check
+  may take up to 600 s in all when your Judge Timeout is 30: 240 s for the Judge,
+  up to 300 s for the hold (the proxy's hold for pi), and 60 s to spare. With a
+  longer Timeout the Judge's part is ModelWarden's time for a call (twice the
+  Timeout plus 90 s, which the proxy reports with each verdict and on `/health`),
+  up to 3,590 s in all; each check tells the proxy that deadline. To make holds expire sooner, set
+  `MODELWARDEN_HOLD_SECS` (10–540 s; the same setting as the Claude Code plugin).
+  pi then sends it to the proxy, which holds the call no longer than that, and pi's
+  own confirmation dialog uses it too. Unset, the proxy's own hold applies.
 - **ModelWarden unreachable, a rejected key, an error or no answer in that time:**
   the call is blocked (fail-closed). Launch pi with `MODELWARDEN_FAIL_OPEN=1` to let
-  such calls run instead; a notice says so each time.
+  such calls run instead; a notice says so each time. A licence refusal always
+  blocks, whatever this setting, and its sentence reaches the model unchanged.
 - **You stop the turn while a check is pending:** the call does not run.
 
 Calls a tool makes itself (for example a codemode script) are checked the same way.
@@ -161,8 +177,9 @@ masks the secrets it recognises before the Judge reads it.
   it ends with `[cut at the plugin's 4 MiB read window]`, so the Judge knows it
   is not whole. A request that would pass 8 MiB leaves out older messages
   first, your newest words last, then cuts a long one with `[cut to fit the
-  hook request limit]`; the call itself is never changed. (Before 1.7.6, the
-  Free plugin sent the newest 8 messages up to 2,000 characters each.)
+  hook request limit]`; the call itself is never changed. (1.7.2 to 1.7.5 sent
+  the newest 64 messages, each other than your newest words up to 32,000
+  characters, and tool-call arguments up to 300.)
 - **The standing task is marked** `[first user words of this conversation, not
   the newest request]`, so the Judge never takes it for your newest request.
 - **Your newest request is marked as such.** The context says that it carries
@@ -187,18 +204,23 @@ grep PLUGIN_VERSION ~/.pi/agent/extensions/modelwarden-pi.ts
 ```
 
 Version 1.1.0 adds catalog-derived native reasoning-level selectors. Version 1.2.0
-adds the terminal identity headers described above. Version 1.3.0 adds support for
-proxy warning notices shown as a pi notice (at most hourly per session) without
-entering the conversation; Community Edition itself runs keyless with no license
-checks. Version 1.4.0 also sends the session's name, when you
+adds the terminal identity headers described above. Version 1.4.0 also sends the session's name, when you
 have named the session in pi, as `x-modelwarden-terminal-name` (UTF-8
-percent-encoded, at most 120 characters), so the Terminal column shows the name
+percent-encoded, at most 120 characters), so audit logs show the name
 instead of the session ID. `MODELWARDEN_SEND_HOST_IDENTITY=0` leaves it out
 together with the host name. Version 1.5.0 checks every tool call with ModelWarden
 before pi runs it, on any provider (see [Tool-call checks](#tool-call-checks)).
+Version 1.6.0 shows an ask in pi's own dialog as well as in the approvals CLI (`mw-proxy approvals`).
 Version 1.6.1 keeps your latest requests in view across a long run of tool steps.
-Version 1.6.3 forwards gateway refusal messages unchanged and sends the project
-folder with each tool call (the folder pi works in), so the audit rows
+Version 1.6.2 trusts a proxy approval only from a loopback HTTP or HTTPS
+proxy: a plain-HTTP proxy on another host gets no Approvals hold, pi's own
+dialog alone decides, and without a dialog the confirmation is refused.
+Version 1.6.3 gives a licence refusal the same treatment whatever its code
+(`license_required`, `update_required`, `license_api_locked`,
+`license_credential_unavailable`): it always blocks and its sentence reaches
+the model unchanged. It also tells the model that an unanswered confirmation
+cannot be approved later, so it does not retry the call, and it sends the
+project folder with each tool call (the folder pi works in), so the audit rows
 have the same shape as Claude Code's. `MODELWARDEN_SEND_HOST_IDENTITY=0` leaves
 the host name, the project folder and the session name out together.
 Version 1.6.7 tells ModelWarden that the context it sends carries your latest
@@ -207,16 +229,27 @@ conversation's first user words are marked, so they are never taken for it.
 Version 1.6.8 labels a subagent's task as written by the parent agent and does
 not claim the parent's latest request: a subagent's context holds only its own
 branch.
-Version 1.6.9 keeps terminal-workspace notices separate from your requests,
-so a run of notices cannot push your latest request out of its earlier slot.
+Version 1.6.9 never takes a terminal workspace's automated relay
+notification banner (its "New for …" line) for one of your requests, so a run
+of them cannot push your latest request out of its earlier slot.
+Version 1.7.1 does the same for the banner with the time it now carries
+("08:43 · New for …"), for its "#N from … is still waiting on
+you" and "was moved to" lines, its name ask and its "Your message
+…" delivery notices. Only the service's exact words count: anything after a
+notice's fixed end, on the same line or the next, stays your words, and a
+person's forwarded post stays the person's words. Since 1.7.4 a post relayed
+from another agent (a banner of the form `… · from NAME · …`, NAME not ending
+in `(person)`) is not your words either: it never takes the place of your
+newest words or of an earlier request, as ModelWarden itself reads it.
 
 Version 1.6.4 follows ModelWarden's single reasoning vocabulary (`off`, `low`,
 `medium`, `high`, `xhigh`, `max`) and the new `default` choice for a model that
 reports no levels. Version 1.6.5 adds the optional subagent variables in
-[Subagents](#subagents); without them nothing changes.
-Set `MODELWARDEN_BASE_URL` if your proxy runs on a non-default listener address.
-Pi package commands such as `pi update --extensions` update installed packages,
-not this loose extension file.
+[Subagents](#subagents); without them nothing changes. Version 1.6.6 reads
+`MODELWARDEN_HOLD_SECS` for the hold, as described above.
+Re-download after a listener address change unless `MODELWARDEN_BASE_URL`
+supplies the new address. Pi package commands such as `pi update --extensions`
+update installed packages, not this manually downloaded loose extension.
 
 ## Disable or uninstall
 
@@ -233,13 +266,8 @@ the extension does not change ModelWarden's routes or provider credentials.
 
 ## Rolling out to an organisation
 
-Run one ModelWarden proxy per device and install the downloaded extension
-for each developer using [Install](#install). Provide each process with the
-address and client key described in [Address and key](#address-and-key), then
-use `/modelwarden-status` and the harmless call in [Check that it is
-working](#check-that-it-is-working) to verify each installation. pi has no
-managed settings: installing the extension does not prevent a developer from
-disabling it, changing its environment or stopping the local proxy.
+pi has no managed settings, so a rollout can install the plugin for every
+developer but cannot force it on.
 
 ## Catalog updates
 
@@ -273,7 +301,7 @@ single `default` choice: the provider's own default, with no effort field sent.
 Pi has no such level, so the plugin leaves its map out for those models, which
 means the same thing: pi sends no effort and the provider applies its default.
 
-## Session identity
+## Session identity (Smart Judge learning)
 
 Every ModelWarden request carries `x-modelwarden-session` set to pi's current
 session ID. One conversation keeps one stable ID; separate conversations get
@@ -298,18 +326,18 @@ proven (any process can set the variable), so its grant does not extend to a sub
 session is checked, unless its own session has a grant.
 
 Every pi the plugin loads in also sets `MODELWARDEN_LAUNCHED_BY` for the processes it starts (its own session ID
-once it has one). A pi that inherited it and is not interactive (pi's print, json and RPC modes, such as
-subagent children started with `pi --mode json -p "Task: …"`) is treated as a subagent for its context: its
+once it has one). A pi that inherited it and is not interactive (pi's print, json and RPC modes, as the stock
+subagent extension's `pi --mode json -p "Task: …"` children run) is treated as a subagent for its context: its
 user-role messages are labelled as the parent agent's, and no request is declared. It changes nothing else: the
 session ID, `agent_id`, model requests and Offline stay the process's own. An interactive pi is not affected,
 even when it was started from a shell that inherited the marker. The marker is read only by this plugin: the Vibe
 plugin's grouping by `MODELWARDEN_PARENT_SESSION` does not change. A process that removes the variable before
 starting pi is not marked.
 
-## Terminal identity in Audit and Logs
+## Terminal identity in the audit log
 
 With the session ID, version 1.2.0 also sends three display-only headers, so
-local audit logs can tell terminals and machines apart:
+audit logs can tell terminals and machines apart:
 `x-modelwarden-client: pi`, `x-modelwarden-client-cwd` with pi's current working
 directory (`ctx.cwd`), and `x-modelwarden-host` with this machine's host name as the
 operating system reports it. The proxy only shows these values; they never change a
@@ -331,9 +359,8 @@ that file when another user could have written it or when the proxy that wrote
 it is no longer running.
 
 **Address**, first match wins: `MODELWARDEN_BASE_URL`, then the running proxy's
-`client.json`, then the built-in default listener address (`http://127.0.0.1:3758`).
-Tool checks, session modes, the catalog and the `modelwarden`
-provider all use it. The address is read when pi loads the extension for the
+`client.json`, then the built-in default (`http://127.0.0.1:3758/v1`).
+Tool checks, session modes, the catalog and the `modelwarden` provider all use it. The address is read when pi loads the extension for the
 provider, and before each request for everything else. To point pi at another
 proxy explicitly (the same syntax works in fish):
 
@@ -378,7 +405,7 @@ is never logged, shown or put into a message.
 ## Security and capability boundary
 
 Pi extensions run with the same permissions as pi, without a built-in extension
-sandbox. Review the extension TypeScript before installing it. The integration
+sandbox. Review the downloaded TypeScript before installing it. The integration
 registers ModelWarden's OpenAI-compatible chat API and advertises text or image
 input when a route supports it; it does not add other pi provider APIs or input
 modalities.
@@ -386,5 +413,4 @@ modalities.
 ## Older ModelWarden versions
 
 An older ModelWarden binary remains compatible only if it still serves the required
-`/v1/models` endpoint and OpenAI-compatible chat routes. Keep a trusted copy of
-`modelwarden-pi.ts` from this repository.
+`/v1/models` endpoint and OpenAI-compatible chat routes.

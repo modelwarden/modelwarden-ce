@@ -1,4 +1,4 @@
-// URL comparison and destination policy. No filesystem, DNS, credentials or transport.
+// K-72 URL comparison and policy. No filesystem, DNS, credentials or transport.
 // Explicit URL admission stays separate from narrower legacy inference.
 
 function authorityParts(value) {
@@ -82,7 +82,7 @@ export function inspectDestination(raw, parsedUrl) {
     && asciiHost && !numericAlias && validPort && safePath
     && !/[\u0000-\u001f\u007f]/.test(raw) && !/\s|\\/.test(value)
     && !parts.authority.includes("@") && !value.includes("?") && !value.includes("#");
-  // Remote-identity residual is not discovery authority. Unadmitted
+  // U1 is a remote-identity residual, not discovery authority. Unadmitted
   // Unicode/encoded hosts and numeric aliases do not receive that exemption.
   const remoteExempt = !local && parts !== null && asciiHost && !numericAlias
     && `${parts.scheme}:` === url.protocol;

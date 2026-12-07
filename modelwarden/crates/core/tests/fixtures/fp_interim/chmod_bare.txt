@@ -1,19 +1,19 @@
-cd /home/user/projects/workspace/worktrees/attention/src/autotests && python3 - <<'EOF'
-p='ViewManagerTest.cpp'
+cd /home/user/projects/example-app/src/autotests && python3 - <<'EOF'
+p='LayoutCheckTest.cpp'
 s=open(p).read()
-a=s[s.index('    AttentionAlarm::raise(view->window()->findChildren'):s.index('    QVERIFY(AttentionAlarm::isAlarming(other)); // not the focused')]
-n='''    TerminalDisplay *other = nullptr;
-    const auto views = mw.findChildren<TerminalDisplay *>();
-    for (TerminalDisplay *v : views) {
+a=s[s.index('    AlertHelper::raise(view->window()->findChildren'):s.index('    QVERIFY(AlertHelper::isActive(other)); // not the focused')]
+n='''    PanelWidget *other = nullptr;
+    const auto views = mw.findChildren<PanelWidget *>();
+    for (PanelWidget *v : views) {
         if (v != view) {
             other = v;
         }
     }
     QVERIFY(other != nullptr);
-    AttentionAlarm::raise(other);
+    AlertHelper::raise(other);
 '''
 s=s.replace(a,n,1)
 s=s.replace('#include <QFile>','#include <QElapsedTimer>\n#include <QFile>\n#include <QSet>',1)
 open(p,'w').write(s)
 EOF
-cd /home/user/projects/workspace/worktrees/attention && ninja -C /home/user/projects/workspace/build-workspace-attention -j6 ViewManagerTest 2>&1 | grep -E "error" | head; mkdir -p /home/user/.claude/jobs/dd0ea29a/tmp/at/ut/{h,c,d,s,r} && chmod 2>/dev/null; cd /home/user/.claude/jobs/dd0ea29a/tmp/at/ut && QT_QPA_PLATFORM=offscreen HOME=$PWD/h XDG_CONFIG_HOME=$PWD/c XDG_DATA_HOME=$PWD/d XDG_STATE_HOME=$PWD/s XDG_RUNTIME_DIR=$PWD/r timeout 120 dbus-run-session -- /home/user/projects/workspace/build-workspace-attention/bin/ViewManagerTest 2>&1 | tail -30
+cd /home/user/projects/example-app && ninja -C /home/user/projects/example-app/build -j6 LayoutCheckTest 2>&1 | grep -E "error" | head; mkdir -p /home/user/.cache/jobs/dd0ea29a/tmp/at/ut/{h,c,d,s,r} && chmod 2>/dev/null; cd /home/user/.cache/jobs/dd0ea29a/tmp/at/ut && QT_QPA_PLATFORM=offscreen HOME=$PWD/h XDG_CONFIG_HOME=$PWD/c XDG_DATA_HOME=$PWD/d XDG_STATE_HOME=$PWD/s XDG_RUNTIME_DIR=$PWD/r timeout 120 dbus-run-session -- /home/user/projects/example-app/build/bin/LayoutCheckTest 2>&1 | tail -30

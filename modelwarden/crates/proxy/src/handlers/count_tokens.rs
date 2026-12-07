@@ -1,25 +1,33 @@
-//! `POST /v1/messages/count_tokens` proxies Anthropic's token-count request
-//! through the route's sole admitted binding when it uses Anthropic format.
+//! `POST /v1/messages/count_tokens`: Anthropic's token-count endpoint,
+//! proxied to the route's first Anthropic binding (owner Worker/Routing
+//! #3688/#3692: "make anthropic work").
 //!
-//! Clients submit prompt fields such as `model`, `messages`, `system`, `tools`
-//! and `thinking`. Completion-only controls are removed before forwarding;
-//! the upstream counter answers with its input-token estimate.
+//! Claude Code with an API key, and other Anthropic SDK clients, call it to
+//! count a prompt's tokens. Anthropic's endpoint takes the same body as
+//! `/v1/messages` (`model`, `messages`, `system`, `tools`, `thinking`, …)
+//! without `max_tokens`, and answers `{"input_tokens": N}`.
 //!
-//! Request DLP runs before the upstream send, as on Messages. A blocked
-//! prompt makes no count request. Count audit metadata names `count_tokens`
-//! so the operation is distinguishable from a model-generation request.
+//! **Request DLP runs as on Messages** (Reviewer/review #4673/#4677): the prompt a
+//! count sends upstream is the prompt the request would send, so a secret
+//! Messages blocks is blocked here before any upstream call, and a redacting
+//! policy counts the redacted body. Its audit row says `endpoint:
+//! count_tokens`, so it is not taken for a model call.
 //!
-//! Scalar route resolution and time-window rules must admit the configured
-//! binding, and it must use Anthropic format. No match, an unavailable or
-//! schedule-excluded binding, or another format produces a client 400 response without
-//! a count send. Ordinary tool/document capability support remains advisory.
+//! **Only the binding that would serve the request now counts** (review #4673):
+//! the route's normal resolution (health cooldowns and time windows) and the
+//! request's capability filter (tools, documents), as on Messages, must put an
+//! Anthropic binding first. A route whose first binding is another
+//! provider answers a 400 instead of sending the prompt to a fallback the
+//! route would not use for it; the client then estimates on its own.
 //!
-//! Dispatch makes at most one counting request, with no key rotation or
-//! retry pass. A bounded readable response keeps the upstream status/body;
-//! transport, timeout and response-read failures use the count 502 envelope.
-//! Counting runs no generated-response pipeline and applies no request-rate
-//! bucket. Its prompt excludes the output-leakage verification token,
-//! tool-definition preamble and DLP notice added by the generation path.
+//! Counting generates nothing, so the response pipeline does not run, and
+//! there is no retry and no failover to the next binding: the upstream's
+//! status and body are passed through as they arrived. There is deliberately
+//! no rate limit: a count costs nothing upstream and generates no output.
+//! The count leaves out what the proxy adds on the real path (the
+//! output-leakage verification token when it is on, the tool-definition
+//! preamble and a DLP notice), so it can be a few dozen tokens under the
+//! request's real input.
 
 use std::time::Duration;
 
@@ -32,7 +40,7 @@ use axum::{
 use mw_core::types::{ProviderEntry, ProviderFormat};
 use serde_json::{Value, json};
 
-use crate::auth::{extract_model, validate_anthropic_api_key};
+use crate::auth::{extract_model, validate_model_client_key};
 use crate::protocol_bridge::WireProtocol;
 use crate::response::session_scope_from_headers;
 use crate::server::AppState;
@@ -66,15 +74,13 @@ pub async fn handle_count_tokens(
     }
 
     let (config, logging) = {
-        // Match the current client key to the running config snapshot. The
-        // read barrier is enough here; counting never waits for the writer.
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_anthropic_api_key(&headers, &config, &client_key) {
+        if !validate_model_client_key(&headers, &config, &client_key) {
             return (StatusCode::UNAUTHORIZED, "Invalid API key").into_response();
         }
         (
-            config.clone(),
+            crate::free_config::effective_config(&config),
             state.component_logger.logging_state().snapshot(),
         )
     };
@@ -114,42 +120,45 @@ pub async fn handle_count_tokens(
         }
     }
 
-    let invalid_binding = |route: &str| {
-        super::request_errors::invalid_request_response(
+    // The route's normal resolution (health cooldowns and time windows): its
+    // first binding is the one a request would go to now.
+    let Some(resolution) =
+        crate::route::resolve_route_cached_with_canonical_and_exclusions(&state, &model).await
+    else {
+        return super::request_errors::no_route_response(WireProtocol::Messages);
+    };
+    let route = resolution
+        .canonical
+        .clone()
+        .unwrap_or_else(|| model.clone());
+    // The capability filter Messages runs before its first binding (Reviewer
+    // #4780): a binding that explicitly cannot take this request's tools or
+    // documents is skipped, so the count goes where the request would.
+    let providers = crate::request_analysis::filter_bindings_for_request(
+        &config,
+        resolution.providers,
+        &resolution.capability_snapshots,
+        WireProtocol::Messages,
+        Some(&request_body),
+    )
+    .providers;
+
+    // Only that binding counts, and only when it is Anthropic: the prompt never
+    // goes to a fallback provider the route would not send it to now.
+    let Some(entry) = providers
+        .first()
+        .filter(|entry| entry.format == ProviderFormat::Anthropic)
+    else {
+        return super::request_errors::invalid_request_response(
             WireProtocol::Messages,
             &format!(
                 "token counting needs the binding serving route '{route}' now to be an Anthropic binding"
             ),
-        )
+        );
     };
-    let binding = match crate::route::resolve_single_route(&state, &model).await {
-        crate::route::SingleRouteResolution::NoMatch => {
-            return super::request_errors::no_route_response(WireProtocol::Messages);
-        }
-        crate::route::SingleRouteResolution::MatchedUnavailable { facts, .. }
-        | crate::route::SingleRouteResolution::ScheduleExcluded { facts, .. } => {
-            return invalid_binding(facts.identity.canonical.as_deref().unwrap_or(&model));
-        }
-        crate::route::SingleRouteResolution::Admitted(binding) => binding,
-    };
-    let route = binding
-        .facts()
-        .identity
-        .canonical
-        .clone()
-        .unwrap_or_else(|| model.clone());
-    let entry = binding.entry();
-    // Ordinary tools/document support is advisory for this sole admitted binding.
-    // Counting remains Anthropic-only and never selects a different binding.
-    if entry.format != ProviderFormat::Anthropic {
-        return invalid_binding(&route);
-    }
 
     let payload = count_tokens_payload(request_body, entry, &model);
-    Box::pin(forward_count_tokens(
-        &state, &config, &headers, entry, &route, payload,
-    ))
-    .await
+    forward_count_tokens(&state, &config, &headers, entry, &route, payload).await
 }
 
 /// The upstream body: the client's (after DLP), without the fields
@@ -168,7 +177,8 @@ fn count_tokens_payload(mut payload: Value, entry: &ProviderEntry, model: &str) 
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// The upstream call and the reply, as it arrived.
+/// The upstream call and the reply, as it arrived (with live pool-key selection
+/// and in-place key rotation on key-shaped failures).
 async fn forward_count_tokens(
     state: &AppState,
     config: &mw_core::config::ModelWardenConfig,
@@ -178,39 +188,70 @@ async fn forward_count_tokens(
     payload: Vec<u8>,
 ) -> Response {
     let url = crate::forward::endpoint_url(&entry.endpoint, COUNT_TOKENS_PATH);
-    let mut request = state.http_client.post(&url);
-    // The client's headers, as Messages forwards them: `anthropic-beta` goes
-    // upstream, the client's own credentials never do. The body is JSON, so
-    // the content type is ours.
-    let managed = crate::forward::provider_managed_headers(entry);
-    for (name, value) in headers.iter() {
-        if name == header::CONTENT_TYPE {
-            continue;
-        }
-        if crate::forward::forwards_client_header(name, &managed) {
-            request = request.header(name, value);
-        }
-    }
-    request = request.header(header::CONTENT_TYPE, "application/json");
-    request = request.header(header::ACCEPT_ENCODING, "identity");
     let timeouts = &config.upstream_timeouts;
-    // The binding's credential, resolved exactly as a forwarded Messages
-    // request resolves it: no auth header at all for `auth_style: none` or an
-    // empty key, and a refusal (never a call) for a credential the binding
-    // cannot use.
-    let auth_material =
-        match crate::forward::resolve_provider_auth(&state.http_client, entry, timeouts).await {
+    let client_spec =
+        mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+            .with_connect_timeout(Duration::from_secs(timeouts.connect_timeout_secs))
+            .with_pool_max_idle_per_host(32)
+            .with_post_quantum(entry.post_quantum_key_exchange);
+    let (_, http_client) =
+        match mw_core::egress::global_client_factory().client_for_url(&url, client_spec) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                return upstream_failure(&format!("upstream endpoint refused: {reason}"));
+            }
+        };
+    let retry_policy = crate::retry::RetryPolicy::from_config(&config.upstream_retry);
+    let pool: Vec<String> = if entry.api_keys.is_empty() {
+        vec![entry.api_key.clone()]
+    } else {
+        entry.api_keys.clone()
+    };
+    let key_scope = crate::key_rotation::scope_key(&entry.endpoint, &entry.name);
+    let start_now = std::time::Instant::now();
+    let mut key_index = state.key_cooldowns.next_live_key_index(
+        &key_scope,
+        entry.account_ref.as_deref(),
+        &pool,
+        0,
+        start_now,
+    );
+    if key_index >= pool.len() {
+        key_index = state.key_cooldowns.earliest_live_fallback_index(
+            &key_scope,
+            entry.account_ref.as_deref(),
+            &pool,
+            start_now,
+        );
+    }
+
+    loop {
+        let mut keyed = entry.clone();
+        keyed.api_key = pool[key_index].clone();
+        let request = http_client.post(&url);
+        // The binding's credential, resolved exactly as a forwarded Messages
+        // request resolves it: no auth header at all for `auth_style: none` or an
+        // empty key, the client's own Claude.ai login for `claude_client_login`,
+        // and a refusal (never a call) for a credential the binding cannot use.
+        let auth_material = match crate::forward::resolve_provider_auth(
+            &http_client,
+            &keyed,
+            timeouts,
+            Some(headers),
+        )
+        .await
+        {
             Ok(material) => material,
             Err(message) => {
                 tracing::warn!(
-                    binding = %entry.name,
+                    binding = %keyed.name,
                     error = %message,
                     "count_tokens authentication refused"
                 );
                 state.component_logger.log_event(
                     "proxy.count_tokens",
                     &json!({
-                        "binding": entry.name,
+                        "binding": keyed.name,
                         "route": route,
                         "status": 502
                     }),
@@ -218,96 +259,206 @@ async fn forward_count_tokens(
                 return upstream_failure(&message);
             }
         };
-    if let Some(material) = auth_material {
-        request = crate::forward::apply_provider_auth(
+        // The client's headers, as Messages forwards them: `anthropic-beta` goes
+        // upstream, the client's own credentials never do (a client-login binding
+        // sends only the client's Claude.ai Authorization). The body is JSON, so
+        // the content type is ours.
+        let mut request = crate::forward::apply_client_headers_and_auth(
             request,
-            &entry.format,
-            entry.auth_style.as_ref(),
-            material,
+            &keyed,
+            headers,
+            auth_material,
+            &[header::CONTENT_TYPE],
         );
-    }
-    request = crate::forward::apply_format_headers(request, &entry.format);
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        request = request.header(header::ACCEPT_ENCODING, "identity");
+        request = crate::forward::apply_format_headers(request, &keyed.format);
 
-    let request = request.body(payload);
-    // The upstream timeout's request value covers the headers and the body.
-    // The reply is read in chunks and bounded: a token count is a few bytes,
-    // so a reply larger than the cap is refused instead of being buffered.
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(timeouts.response_header_timeout_secs),
-        async {
-            let mut response = request.send().await.map_err(ReplyFailure::Transport)?;
-            let status = response.status().as_u16();
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(ReplyFailure::Transport)? {
-                if body.len().saturating_add(chunk.len()) > MAX_REPLY_BYTES {
-                    return Err(ReplyFailure::TooLarge);
-                }
-                body.extend_from_slice(&chunk);
+        let request = match request.body(payload.clone()).build() {
+            Ok(request) => request,
+            Err(error) => {
+                return upstream_failure(&format!(
+                    "request build failed: {}",
+                    crate::forward::reqwest_error_chain(error)
+                ));
             }
-            Ok((status, Bytes::from(body)))
-        },
-    )
-    .await;
+        };
+        if let Err(message) = crate::forward::claude_subscription_backstop(&keyed, &request) {
+            tracing::warn!(
+                binding = %keyed.name,
+                error = %message,
+                "count_tokens authentication refused"
+            );
+            return upstream_failure(&message);
+        }
+        let carries_credential = crate::forward::carries_claude_credential(&request);
+        // The upstream timeout's request value covers the headers and the body.
+        // The reply is read in chunks and bounded: a token count is a few bytes,
+        // so a reply larger than the cap is refused instead of being buffered.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(timeouts.response_header_timeout_secs),
+            async {
+                let mut response = crate::forward::execute_upstream(
+                    &http_client,
+                    request,
+                    timeouts.connect_timeout_secs,
+                    keyed.post_quantum_key_exchange,
+                )
+                .await
+                .map_err(|err| match err {
+                    crate::forward::UpstreamExecuteError::Reqwest(e) => ReplyFailure::Transport(e),
+                    crate::forward::UpstreamExecuteError::Disallowed => ReplyFailure::Disallowed,
+                })?;
+                let status = response.status().as_u16();
+                let mut resp_headers = response.headers().clone();
+                // Fast-reject unsupported Content-Encoding (`br`, `zstd`, stacked)
+                // before buffering any body bytes.
+                crate::forward::validate_buffered_content_encoding(&resp_headers)
+                    .map_err(ReplyFailure::InvalidEncoding)?;
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(ReplyFailure::Transport)? {
+                    if body.len().saturating_add(chunk.len()) > MAX_REPLY_BYTES {
+                        return Err(ReplyFailure::TooLarge);
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let decoded = crate::forward::decode_buffered_content_encoding_with_limit(
+                    &mut resp_headers,
+                    body,
+                    MAX_REPLY_BYTES,
+                )
+                .map_err(ReplyFailure::InvalidEncoding)?;
+                Ok((status, resp_headers, Bytes::from(decoded)))
+            },
+        )
+        .await;
 
-    let (status, body) = match outcome {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(ReplyFailure::TooLarge)) => {
-            tracing::warn!(binding = %entry.name, "count_tokens upstream reply too large");
+        let (status, resp_headers, body) = match outcome {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(ReplyFailure::TooLarge)) => {
+                tracing::warn!(binding = %keyed.name, "count_tokens upstream reply too large");
+                state.component_logger.log_event(
+                    "proxy.count_tokens",
+                    &json!({
+                        "binding": keyed.name,
+                        "route": route,
+                        "status": 502
+                    }),
+                );
+                return upstream_failure("upstream reply too large for a token count");
+            }
+            Ok(Err(ReplyFailure::InvalidEncoding(error))) => {
+                tracing::warn!(error = %error, binding = %keyed.name, "count_tokens upstream Content-Encoding refused");
+                state.component_logger.log_event(
+                    "proxy.count_tokens",
+                    &json!({
+                        "binding": keyed.name,
+                        "route": route,
+                        "status": 502
+                    }),
+                );
+                return upstream_failure(&error);
+            }
+            Ok(Err(ReplyFailure::Disallowed)) => {
+                tracing::warn!(binding = %keyed.name, "count_tokens upstream disallowed by egress policy");
+                state.component_logger.log_event(
+                    "proxy.count_tokens",
+                    &json!({
+                        "binding": keyed.name,
+                        "route": route,
+                        "status": 502
+                    }),
+                );
+                return upstream_failure("upstream endpoint disallowed by egress policy");
+            }
+            Ok(Err(ReplyFailure::Transport(error))) => {
+                // Never echo where the upstream lives: the same sanitiser as every
+                // forwarded request (I052) drops the URL and the endpoint's host
+                // from the error and its causes, for the client and the log alike.
+                let error = crate::forward::reqwest_error_chain(error);
+                tracing::warn!(error = %error, binding = %keyed.name, "count_tokens upstream failed");
+                state.component_logger.log_event(
+                    "proxy.count_tokens",
+                    &json!({
+                        "binding": keyed.name,
+                        "route": route,
+                        "status": 502
+                    }),
+                );
+                return upstream_failure(&format!("upstream request failed: {error}"));
+            }
+            Err(_) => {
+                tracing::warn!(binding = %keyed.name, "count_tokens upstream timed out");
+                state.component_logger.log_event(
+                    "proxy.count_tokens",
+                    &json!({
+                        "binding": keyed.name,
+                        "route": route,
+                        "status": 502
+                    }),
+                );
+                return upstream_failure("upstream request timed out");
+            }
+        };
+        if (300..400).contains(&status) {
+            tracing::warn!(binding = %keyed.name, status, "count_tokens upstream redirect refused");
             state.component_logger.log_event(
                 "proxy.count_tokens",
                 &json!({
-                    "binding": entry.name,
+                    "binding": keyed.name,
                     "route": route,
                     "status": 502
                 }),
             );
-            return upstream_failure("upstream reply too large for a token count");
+            let reason = if carries_credential {
+                crate::forward::CREDENTIAL_REDIRECT_REFUSED
+            } else {
+                crate::forward::PROVIDER_REDIRECT_REFUSED
+            };
+            return upstream_failure(&format!(
+                "provider '{}': {reason} (HTTP {status})",
+                keyed.name
+            ));
         }
-        Ok(Err(ReplyFailure::Transport(error))) => {
-            // Never echo where the upstream lives: the same sanitiser as every
-            // forwarded request drops the URL and the endpoint's host
-            // from the error and its causes, for the client and the log alike.
-            let error = crate::forward::reqwest_error_chain(error);
-            tracing::warn!(error = %error, binding = %entry.name, "count_tokens upstream failed");
-            state.component_logger.log_event(
-                "proxy.count_tokens",
-                &json!({
-                    "binding": entry.name,
-                    "route": route,
-                    "status": 502
-                }),
-            );
-            return upstream_failure(&format!("upstream request failed: {error}"));
-        }
-        Err(_) => {
-            tracing::warn!(binding = %entry.name, "count_tokens upstream timed out");
-            state.component_logger.log_event(
-                "proxy.count_tokens",
-                &json!({
-                    "binding": entry.name,
-                    "route": route,
-                    "status": 502
-                }),
-            );
-            return upstream_failure("upstream request timed out");
-        }
-    };
 
-    state.component_logger.log_event(
-        "proxy.count_tokens",
-        &json!({
-            "binding": entry.name,
-            "route": route,
-            "status": status
-        }),
-    );
+        // Rotate across untried pool keys on key-shaped rejections (401/403/429).
+        if matches!(status, 401 | 402 | 403 | 429) && pool.len() > 1 {
+            let now = std::time::Instant::now();
+            let failure = crate::forward::UpstreamFailure {
+                status,
+                retry_after_secs: crate::forward::parse_retry_after_secs(&resp_headers),
+                ..crate::forward::UpstreamFailure::from(format!("upstream returned {status}"))
+            };
+            let next_key = state.key_cooldowns.next_live_key_index(
+                &key_scope,
+                entry.account_ref.as_deref(),
+                &pool,
+                key_index + 1,
+                now,
+            );
+            crate::handlers::cool_failed_key(state, timeouts, &retry_policy, &keyed, &failure, now);
+            if next_key < pool.len() {
+                key_index = next_key;
+                continue;
+            }
+        }
 
-    (
-        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+        state.component_logger.log_event(
+            "proxy.count_tokens",
+            &json!({
+                "binding": keyed.name,
+                "route": route,
+                "status": status
+            }),
+        );
+
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
 }
 
 /// The largest upstream reply read for a token count. Anthropic answers
@@ -317,7 +468,9 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 /// Why the upstream's reply could not be read.
 enum ReplyFailure {
     Transport(reqwest::Error),
+    Disallowed,
     TooLarge,
+    InvalidEncoding(String),
 }
 
 /// A transport failure, in Anthropic's error shape.

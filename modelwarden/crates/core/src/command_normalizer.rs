@@ -12,16 +12,16 @@ use crate::wrapper_tools::first_command_token_strict;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_DECODE_DEPTH: usize = 8;
 const MAX_DECODED_BYTES: usize = 128 * 1024;
-/// `eval`s read through, one inside the other (or one after the other: each
-/// one's rest holds the next); past this the rest is not read and the command
-/// is flagged `MaxDepthReached`, which every heuristic carve-out treats as
-/// unproven (fail closed).
+/// U8 (PLAN judge-e2e; S-16 = W-15 = N-1): `eval`s read through, one inside
+/// the other (or one after the other: each one's rest holds the next); past
+/// this the rest is not read and the command is flagged `MaxDepthReached`,
+/// which every heuristic carve-out treats as unproven (fail closed).
 const MAX_EVAL_DEPTH: usize = 8;
-/// `eval`s whose rest is scanned for a `$(… | base64 -d)` payload in one pass;
-/// past this the rest are skipped and the command is flagged.
+/// U8 (N-12): `eval`s whose rest is scanned for a `$(… | base64 -d)` payload
+/// in one pass; past this the rest are skipped and the command is flagged.
 const MAX_EVAL_PAYLOAD_SCANS: usize = 16;
-/// Brace groups examined per pass may cost this many characters per input
-/// character (plus a floor); past it the rest is kept as written and the
+/// U8 (N-12): brace groups examined per pass may cost this many characters per
+/// input character (plus a floor); past it the rest is kept as written and the
 /// command is flagged.
 const BRACE_WORK_PER_CHAR: usize = 4;
 const BRACE_WORK_FLOOR: usize = 4096;
@@ -211,7 +211,7 @@ fn decode_ansi_c_quoted(input: &str) -> (String, bool) {
             && let Some(end) = find_ansi_quote_end(&chars, i + 2)
         {
             let inner: String = chars[i + 2..end].iter().collect();
-            let (decoded, _) = decode_backslash_escapes(&inner);
+            let (decoded, _) = decode_backslash_escapes_mode(&inner, true);
             out.push_str(&decoded);
             changed = true;
             i = end + 1;
@@ -244,6 +244,10 @@ fn find_ansi_quote_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 fn decode_backslash_escapes(input: &str) -> (String, bool) {
+    decode_backslash_escapes_mode(input, false)
+}
+
+fn decode_backslash_escapes_mode(input: &str, ansi_c: bool) -> (String, bool) {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::new();
     let mut changed = false;
@@ -282,7 +286,7 @@ fn decode_backslash_escapes(input: &str) -> (String, bool) {
                 i += 2;
             }
             Some('r') => {
-                out.push('r');
+                out.push(if ansi_c { '\r' } else { 'r' });
                 changed = true;
                 i += 2;
             }
@@ -393,17 +397,12 @@ fn normalize_base64_contexts(
             });
         }
 
-        // Resolve payload position via str::find to avoid multi-byte boundary issues
-        // and overlapping replacement ranges from pointer arithmetic.
-        // Use the *first* occurrence in the current input to stay valid across iterations.
-        let Some(pos) = input.find(candidate.payload) else {
+        // Resolve the exact matched byte span directly from the subslice into `input`
+        // rather than `input.find(...)` so earlier comment occurrences are never rewritten
+        // instead of the active payload span (Bug 12).
+        let Some((start, end)) = subslice_span(input, candidate.payload) else {
             continue;
         };
-        let start = pos;
-        let end = start + candidate.payload.len();
-        if !input.is_char_boundary(start) || !input.is_char_boundary(end) {
-            continue;
-        }
         replacements.push((start, end, decoded));
     }
 
@@ -431,15 +430,26 @@ struct Base64Candidate<'a> {
     decode_type: DecodeType,
 }
 
-/// Find a substring in the original input and return a reference into it.
-/// This is needed when we construct intermediate strings during pattern
-/// matching and need to reference the original lifetime.
-fn find_in_input<'a>(input: &'a str, needle: &str) -> Option<&'a str> {
-    if let Some(pos) = input.find(needle) {
-        Some(&input[pos..pos + needle.len()])
-    } else {
-        None
+/// Exact byte span `(start, end)` of a `&str` subslice that borrows from `haystack`.
+fn subslice_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let base = haystack.as_ptr() as usize;
+    let ptr = needle.as_ptr() as usize;
+    let start = ptr.checked_sub(base)?;
+    let end = start.checked_add(needle.len())?;
+    (end <= haystack.len() && haystack.is_char_boundary(start) && haystack.is_char_boundary(end))
+        .then_some((start, end))
+}
+
+/// Find a substring in the original input starting at or after `from` and return
+/// a reference into it, avoiding false matches in earlier comments.
+fn find_in_input_from<'a>(input: &'a str, from: usize, needle: &str) -> Option<&'a str> {
+    let from = from.min(input.len());
+    if !input.is_char_boundary(from) {
+        return None;
     }
+    let rel = input[from..].find(needle)?;
+    let pos = from + rel;
+    Some(&input[pos..pos + needle.len()])
 }
 
 fn find_base64_candidates<'a>(
@@ -683,7 +693,11 @@ fn find_base64_candidates<'a>(
                         && let Some(payload_str) = inner_tokens
                             .get(i2 + 1)
                             .and_then(|t| clean_payload_token(t))
-                        && let Some(payload) = find_in_input(input, payload_str)
+                        && let Some(payload) = find_in_input_from(
+                            input,
+                            subslice_span(input, token).map_or(0, |(s, _)| s),
+                            payload_str,
+                        )
                     {
                         candidates.push(Base64Candidate {
                             payload,
@@ -704,8 +718,8 @@ fn find_base64_candidates<'a>(
     // For the octal printf case, the normalizer processes octals before variable expansion
     // so it should work through the normalization pipeline.
 
-    // The next `base64`, `<<<` and `$` at or after each token, found in one
-    // backward pass, so no `eval` rescans the rest of the command.
+    // U8 (N-12): the next `base64`, `<<<` and `$` at or after each token, found
+    // in one backward pass, so no `eval` rescans the rest of the command.
     let mut next_base64 = vec![None; tokens.len() + 1];
     let mut next_herestring = vec![None; tokens.len() + 1];
     let mut next_dollar = vec![None; tokens.len() + 1];
@@ -743,10 +757,10 @@ fn find_base64_candidates<'a>(
         // Detect this by finding eval followed by a token containing "$("
         // and then scanning for base64 -d inside the rest.
         if *token == "eval" && next_base64[idx + 1].is_some() && next_dollar[idx + 1].is_some() {
-            // Only an `eval` whose rest holds both `base64` and `$` is scanned
-            // (the joined rest holds them exactly when a token does), and at
-            // most MAX_EVAL_PAYLOAD_SCANS of them; past that the command is
-            // flagged and the rest are not scanned.
+            // U8: only an `eval` whose rest holds both `base64` and `$` is
+            // scanned (the joined rest holds them exactly when a token does),
+            // and at most MAX_EVAL_PAYLOAD_SCANS of them; past that the
+            // command is flagged and the rest are not scanned.
             if payload_scans_left == 0 {
                 push_flag(flags, NormalizationFlag::MaxDepthReached);
                 continue;
@@ -781,7 +795,11 @@ fn find_base64_candidates<'a>(
                         && let Some(payload_str) = inner_tokens
                             .get(i2 + 1)
                             .and_then(|t| clean_payload_token(t))
-                        && let Some(payload) = find_in_input(input, payload_str)
+                        && let Some(payload) = find_in_input_from(
+                            input,
+                            subslice_span(input, token).map_or(0, |(s, _)| s),
+                            payload_str,
+                        )
                     {
                         candidates.push(Base64Candidate {
                             payload,
@@ -1536,8 +1554,8 @@ fn is_dangerous_token(token: &str) -> bool {
 fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
     let mut result = String::new();
     let chars: Vec<char> = input.chars().collect();
-    // Each `{`'s matching `}` in one pass (the same pairing the old per-`{`
-    // depth scan found), so unclosed braces cost nothing extra.
+    // U8 (N-12): each `{`'s matching `}` in one pass (the same pairing the old
+    // per-`{` depth scan found), so unclosed braces cost nothing extra.
     let mut matching = vec![None; chars.len()];
     let mut open = Vec::new();
     for (index, ch) in chars.iter().enumerate() {
@@ -1572,8 +1590,55 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
             let inner: String = chars[i + 1..end].iter().collect();
             let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
             if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
-                result.push_str(&parts.join(" "));
-                i = end + 1;
+                // Distribute any immediately attached word prefix and suffix
+                // across the brace alternatives (`r{m,s}` -> `rm rs`,
+                // `a{b,c}d` -> `abd acd`; Bug 12).
+                let is_delim = |c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'')
+                };
+                let prefix_byte_start = result
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| is_delim(c))
+                    .map_or(0, |(idx, c)| idx + c.len_utf8());
+                let prefix = result.split_off(prefix_byte_start);
+                let mut suffix_end = end + 1;
+                let mut suffix_brace_depth = 0usize;
+                while suffix_end < chars.len() && !is_delim(chars[suffix_end]) {
+                    match chars[suffix_end] {
+                        '{' => suffix_brace_depth += 1,
+                        '}' => {
+                            if suffix_brace_depth == 0 {
+                                break;
+                            }
+                            suffix_brace_depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    suffix_end += 1;
+                }
+                let suffix: String = chars[end + 1..suffix_end].iter().collect();
+                let max_output = input.len().saturating_mul(8).max(4096);
+                let expanded_len = parts
+                    .iter()
+                    .map(|part| prefix.len() + part.len() + suffix.len() + 1)
+                    .sum::<usize>();
+                if parts.len() > 32 || result.len().saturating_add(expanded_len) > max_output {
+                    push_flag(flags, NormalizationFlag::MaxDepthReached);
+                    result.push_str(&prefix);
+                    result.extend(&chars[i..]);
+                    return result;
+                }
+                for (idx, part) in parts.iter().enumerate() {
+                    if idx > 0 {
+                        result.push(' ');
+                    }
+                    result.push_str(&prefix);
+                    result.push_str(part);
+                    result.push_str(&suffix);
+                }
+                i = suffix_end;
                 continue;
             }
         }
@@ -1953,18 +2018,13 @@ fn expand_ifs(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
     if !input.contains("$IFS") && !input.contains("${IFS") {
         return input.to_string();
     }
-    let mut expanded = input.to_string();
     let mut changed = false;
 
-    // Replace bare $IFS
-    if expanded.contains("$IFS") && !expanded.contains("${IFS") {
-        expanded = expanded.replace("$IFS", " ");
-        changed = true;
-    }
-
-    // Replace ${IFS...} with modifiers: ${IFS}, ${IFS:0:1}, ${IFS:- }, ${IFS//?/ }, etc.
+    // Replace ${IFS...} first (modifiers like ${IFS}, ${IFS:0:1}, ${IFS:- }, ${IFS:+a})
+    // so bare $IFS replacement afterwards never collides with braced forms or gets
+    // skipped when both appear in the same command (Bug 12).
     let mut result = String::new();
-    let chars: Vec<char> = expanded.chars().collect();
+    let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '$' && chars.get(i + 1) == Some(&'{') {
@@ -1980,6 +2040,30 @@ fn expand_ifs(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
         }
         result.push(chars[i]);
         i += 1;
+    }
+
+    // Replace bare $IFS (when not followed by an identifier character).
+    if result.contains("$IFS") {
+        let mut out = String::with_capacity(result.len());
+        let mut cursor = 0;
+        while let Some(rel) = result[cursor..].find("$IFS") {
+            let pos = cursor + rel;
+            out.push_str(&result[cursor..pos]);
+            let after = pos + "$IFS".len();
+            let next_is_ident = result[after..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if next_is_ident {
+                out.push_str("$IFS");
+            } else {
+                out.push(' ');
+                changed = true;
+            }
+            cursor = after;
+        }
+        out.push_str(&result[cursor..]);
+        result = out;
     }
 
     if changed {
@@ -2136,15 +2220,16 @@ fn skip_echo_flags(tokens: &[&str], idx: usize) -> (usize, bool) {
     (idx + offset, has_e)
 }
 
-/// In `read A B <<< "$spec"` the here-string is data that `read` assigns, and
-/// one expansion has no literal text to decode. As a variant, `"$spec"` read as
-/// a command with a dynamic program (`unresolved_dynamic_execution`), so every
-/// such loop went to the judge. A later use of A or B as a command is still
-/// checked on the command itself. Returns the expansion (`$NAME` or `${NAME}`)
-/// only when the simple command holding the first `<<<` starts with `read`
-/// after assignment words and group/loop keywords, the here-string word is
-/// exactly that expansion (optionally in one pair of double quotes), and the
-/// text before it has balanced quotes and no backslash or backtick.
+/// R41 (2026-10-18, owner-reported ask flood): in `read A B <<< "$spec"` the
+/// here-string is data that `read` assigns, and one expansion has no literal
+/// text to decode. As a variant, `"$spec"` read as a command with a dynamic
+/// program (`unresolved_dynamic_execution`), so every such loop went to the
+/// judge. A later use of A or B as a command is still checked on the command
+/// itself. Returns the expansion (`$NAME` or `${NAME}`) only when the simple
+/// command holding the first `<<<` starts with `read` after assignment words
+/// and group/loop keywords, the here-string word is exactly that expansion
+/// (optionally in one pair of double quotes), and the text before it has
+/// balanced quotes and no backslash or backtick.
 fn herestring_read_expansion(input: &str, heredoc_start: usize) -> Option<&str> {
     let before = &input[..heredoc_start];
     if !before.matches('\'').count().is_multiple_of(2)
@@ -2364,10 +2449,10 @@ fn normalize_heredoc_and_pipe(
         // Handle eval: extract inner command, strip outer quotes, recursively
         // check for echo/printf pipe-to-shell patterns.
         if *token == "eval" && idx + 1 < tokens.len() {
-            // One recursive call reads the rest of the command, later `eval`s
-            // included, so stop here instead of recursing again for each later
-            // `eval` (that fan-out was exponential). Past MAX_EVAL_DEPTH the
-            // rest is not read and the command is flagged.
+            // U8 (S-16): one recursive call reads the rest of the command,
+            // later `eval`s included, so stop here instead of recursing again
+            // for each later `eval` (that fan-out was exponential). Past
+            // MAX_EVAL_DEPTH the rest is not read and the command is flagged.
             if depth >= MAX_EVAL_DEPTH {
                 push_flag(flags, NormalizationFlag::MaxDepthReached);
                 break;
@@ -2969,7 +3054,7 @@ fn r23_sudo_read_heredoc() {
     eprintln!("SUDO+READ: {:?}", verdict);
 }
 
-// Flags that consume arguments (-p, -d, -u, -n, -t)
+// Round 24 fix: flags that consume arguments (-p, -d, -u, -n, -t)
 #[test]
 fn r24_read_p_flag_skips_prompt_arg() {
     let n = CommandNormalizer::new();
@@ -3025,7 +3110,7 @@ fn r24_read_u_flag_skips_fd_arg() {
     );
 }
 
-// Piped input into read not tracked
+// Round 24 fix: piped input into read not tracked
 #[test]
 fn r24_pipe_to_read_tracks_variable() {
     let n = CommandNormalizer::new();

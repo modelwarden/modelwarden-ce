@@ -5,3 +5,75 @@ members = [
     "crates/proxy",
     "crates/wrapper",
 ]
+
+# Debug-build speed for the third-party regex, crypto, hashing, and archive
+# crates that dominate `cargo test` time, while keeping workspace crates at
+# `opt-level = 0` for fast incremental rebuilds.
+[profile.dev.package."regex"]
+opt-level = 2
+
+[profile.dev.package."regex-automata"]
+opt-level = 2
+
+[profile.dev.package."aho-corasick"]
+opt-level = 2
+
+[profile.dev.package."ring"]
+opt-level = 2
+
+[profile.dev.package."fips203"]
+opt-level = 2
+
+[profile.dev.package."sha2"]
+opt-level = 2
+
+[profile.dev.package."sha3"]
+opt-level = 2
+
+[profile.dev.package."argon2"]
+opt-level = 2
+
+[profile.dev.package."ed25519-dalek"]
+opt-level = 2
+
+[profile.dev.package."curve25519-dalek"]
+opt-level = 2
+
+[profile.dev.package."flate2"]
+opt-level = 2
+
+[profile.dev.package."serde_json"]
+opt-level = 2
+
+[profile.dev.package."rustls"]
+opt-level = 2
+
+[profile.dev.package."rustls-webpki"]
+opt-level = 2
+
+[profile.dev.package."rustls-pki-types"]
+opt-level = 2
+
+[profile.dev.package."webpki-roots"]
+opt-level = 2
+
+[profile.dev.package."rustls-native-certs"]
+opt-level = 2
+
+[profile.dev.package."libsqlite3-sys"]
+opt-level = 2
+
+[profile.dev.package."unicode-normalization"]
+opt-level = 2
+
+[profile.dev.package."blake2"]
+opt-level = 2
+
+[profile.dev.package."hmac"]
+opt-level = 2
+
+[profile.dev.package."subtle"]
+opt-level = 2
+
+[profile.dev.package."memchr"]
+opt-level = 2

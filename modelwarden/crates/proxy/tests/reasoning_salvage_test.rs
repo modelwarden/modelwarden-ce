@@ -99,7 +99,7 @@ async fn salvage_recovers_verdict_from_reasoning_channel_and_tags_source() {
     let (endpoint, _requests) = spawn_reasoning_judge(vec![Some(FULL_VERDICT.to_string())]).await;
     let config = config(endpoint);
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
 
     let evaluation = pipeline
         .evaluate(
@@ -131,7 +131,7 @@ async fn malformed_reasoning_yields_no_verdict_and_no_tag() {
         spawn_reasoning_judge(vec![Some("partial {\"action\": then prose…".to_string())]).await;
     let config = config(endpoint);
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
 
     let evaluation = pipeline
         .evaluate(
@@ -229,7 +229,7 @@ async fn sequential_evaluations_each_get_their_own_salvage_tag() {
         spawn_sequential_judge(vec![salvaged_reasoning_message(0.95), content_verdict(0.9)]).await;
     let config = config(endpoint);
     let mut pipeline =
-        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        SafetyPipeline::new(4).with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
 
     let first = pipeline
         .evaluate(

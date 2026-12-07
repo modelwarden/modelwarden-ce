@@ -166,6 +166,9 @@ pub enum RequestDeadCause {
     QuotaExhausted,
     RetryAfterBeyondBudget,
     ContextOverflow,
+    /// A 429 on the client's own Claude.ai login (U7): that account's usage
+    /// limit, so the same login is not tried again in this request.
+    AccountRateLimited,
 }
 
 impl SkipReason {
@@ -227,6 +230,9 @@ impl SkipReason {
                     RequestDeadCause::ContextOverflow => {
                         "request exceeds the upstream context limit"
                     }
+                    RequestDeadCause::AccountRateLimited => {
+                        "the client's own Claude.ai login is rate-limited"
+                    }
                 };
                 format!(
                     "skipped: earlier upstream {status} ruled out this binding for this request ({cause})"
@@ -242,10 +248,58 @@ pub(crate) struct DeferredSkip {
     pub binding_name: String,
     pub binding_priority: u32,
     pub binding_model: String,
-    #[allow(dead_code)]
     pub account_ref: Option<String>,
     pub reason: SkipReason,
     pub pass: u32,
+}
+
+/// Route-chain bindings that were excluded from a request BEFORE any
+/// attempt (time-window rules, health cooldown). Built once per request,
+/// immediately after route resolution: cooldown reasons are classified
+/// and their remaining seconds frozen at that instant, so emission is a
+/// pure write with no store reads. Carried to the terminal failure path
+/// of the forwarding loops so a terminal failure can record one skip
+/// record per never-attempted binding. `Default` is the empty set.
+#[derive(Debug, Clone, Default)]
+pub struct ExcludedBindings {
+    /// Dropped by `provider_schedules` evaluation (whole request).
+    pub time_window: Vec<mw_core::types::ProviderEntry>,
+    /// Dropped by the health-cooldown filter, with the resolution-time
+    /// reason attached. The last-resort entry never lands here (the
+    /// filter always retains it).
+    pub cooldown: Vec<(mw_core::types::ProviderEntry, SkipReason)>,
+    /// Dropped by the context-aware pre-flight gate (megaplan W5.1): the
+    /// binding's effective context window cannot hold the request.
+    /// Classified handler-side after route resolution because admission uses
+    /// the parsed, post-preprocessing request, which resolution never sees.
+    pub context: Vec<(mw_core::types::ProviderEntry, SkipReason)>,
+    /// Dropped because the request needs a capability (tools, documents)
+    /// that this binding explicitly reports it cannot serve, or because a
+    /// strict structured-output request needs a guarantee this binding does not
+    /// prove ([`SkipReason::StrictResponseFormatUnproven`]). Capability
+    /// exclusions are skipped only while another binding could serve the
+    /// request; strict exclusions hold unconditionally (fail-closed).
+    pub capability: Vec<(mw_core::types::ProviderEntry, SkipReason)>,
+}
+
+impl ExcludedBindings {
+    pub fn is_empty(&self) -> bool {
+        self.time_window.is_empty()
+            && self.cooldown.is_empty()
+            && self.context.is_empty()
+            && self.capability.is_empty()
+    }
+
+    /// D3 cooldown-bypass correction: when the image plan gate engages the
+    /// bypass, the executed plan restores health-cooled bindings only. Their
+    /// skip rows would contradict the attempt rows written for those bindings,
+    /// while quota-cooled bindings remain excluded and retain truthful skips.
+    /// Time-window exclusions still hold (time evaluation runs on the bypass
+    /// path too).
+    pub fn suppress_cooldown_skips_for_bypass(&mut self) {
+        self.cooldown
+            .retain(|(_, reason)| matches!(reason, SkipReason::QuotaCooldown { .. }));
+    }
 }
 
 impl FailoverOutcome {
@@ -285,8 +339,8 @@ pub struct FailoverRecord {
     /// JSONL lines (written before the field existed) hydrating.
     #[serde(default)]
     pub pass_index: u32,
-    /// 0-based index into the binding's `api_keys` pool for this attempt.
-    /// `None` = pre-rotation record or a single-key binding —
+    /// 0-based index into the binding's `api_keys` pool for THIS attempt
+    /// (megaplan W4). `None` = pre-rotation record or a single-key binding —
     /// `#[serde(default)]` keeps historical JSONL hydrating unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_index: Option<u32>,
@@ -556,12 +610,13 @@ impl FailoverLog {
         );
     }
 
-    /// Record a learned-transport flip: the upstream's
+    /// Record a learned-transport flip (megaplan W6.1): the upstream's
     /// error body proved the resolved wire family wrong and the bridge
     /// re-sent the request once with the flipped family. The detail names
     /// families and statuses only — never body content (no key material,
     /// no prompt text). The row is the audit surface for the flip; a NEW
-    /// learned entry is called out in the detail for audit visibility.
+    /// learned entry is called out in the detail per megaplan W6.1's
+    /// audit-event requirement.
     #[allow(
         clippy::too_many_arguments,
         reason = "record fields are flat primitives; a params struct would obscure call sites"
@@ -656,6 +711,44 @@ impl FailoverLog {
         );
     }
 
+    /// Record which binding ultimately served a multi-binding request with
+    /// a successful (2xx) upstream response. Non-2xx statuses that ride the
+    /// Ok path as pass-through errors are deliberately NOT recorded here —
+    /// they are not serves, and mislabeling them would corrupt Served.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "record fields are flat primitives; a params struct would obscure call sites"
+    )]
+    pub fn record_served(
+        &self,
+        route_model: &str,
+        binding_name: &str,
+        binding_priority: u32,
+        binding_model: &str,
+        status: u16,
+        duration_ms: u64,
+        key_index: Option<u32>,
+        pass_index: u32,
+    ) {
+        if !(200..300).contains(&status) {
+            return;
+        }
+        let detail = format!("served with upstream status {status}");
+        self.record(
+            route_model,
+            binding_name,
+            binding_priority,
+            binding_model,
+            FailoverOutcome::Upstream { status },
+            &detail,
+            duration_ms,
+            FollowedBy::Served,
+            key_index,
+            pass_index,
+        );
+    }
+
+    /// Newest-first snapshot of up to `limit` records.
     pub fn recent(&self, limit: usize) -> Vec<FailoverRecord> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -806,6 +899,7 @@ mod tests {
             priority: 7,
             model: "gpt-5.6-sol".into(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: Some("chatgpt".into()),
             time_schedule: None,
             thinking_profile: None,
@@ -814,16 +908,18 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         };
         log.record_skip(
-            "primary-route",
+            "orchestrator",
             &entry,
             SkipReason::TimeWindow,
             FollowedBy::Exhausted,
             1,
         );
         log.record_skip(
-            "primary-route",
+            "orchestrator",
             &entry,
             SkipReason::QuotaCooldown {
                 remaining_secs: 540,
@@ -853,6 +949,68 @@ mod tests {
             recent[1].detail
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bypass_suppression_clears_only_health_cooldown_skips() {
+        let entry = mw_core::types::ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "b".into(),
+            endpoint: "https://x".into(),
+            api_key: String::new(),
+            auth: None,
+            format: mw_core::types::ProviderFormat::OpenAI,
+            priority: 2,
+            model: "m".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
+        };
+        let mut excluded = ExcludedBindings {
+            context: Vec::new(),
+            capability: Vec::new(),
+            time_window: vec![entry.clone()],
+            cooldown: vec![
+                (
+                    entry.clone(),
+                    SkipReason::HealthCooldown { remaining_secs: 17 },
+                ),
+                (
+                    entry,
+                    SkipReason::QuotaCooldown {
+                        remaining_secs: 540,
+                    },
+                ),
+            ],
+        };
+        excluded.suppress_cooldown_skips_for_bypass();
+        assert_eq!(excluded.cooldown.len(), 1, "only quota cooldown survives");
+        assert!(matches!(
+            excluded.cooldown[0].1,
+            SkipReason::QuotaCooldown {
+                remaining_secs: 540
+            }
+        ));
+        assert_eq!(excluded.time_window.len(), 1, "time-window skips survive");
+        assert!(!excluded.is_empty());
+        assert_eq!(
+            excluded.context.len(),
+            0,
+            "context skips untouched by bypass"
+        );
     }
 
     #[test]

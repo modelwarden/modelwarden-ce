@@ -12,6 +12,7 @@ import path from "node:path";
 
 const VERSION = 2;
 const MAX_BYTES = 16_384;
+export const MAX_DURATION_SECS = 86_400;
 const CLIENT = "antigravity";
 const RECORD_FIELDS = new Set([
   "version", "authority", "client", "session_id", "enrollment_id", "sequence",
@@ -239,6 +240,7 @@ function validRecord(document, enrollment, client, sessionId) {
     && Number.isSafeInteger(document.last_seen_at) && document.last_seen_at >= document.created_at
     && Number.isSafeInteger(document.expires_at)
     && (document.mode === "on" ? document.expires_at === 0 : document.expires_at > document.created_at
+      && document.expires_at - document.created_at <= MAX_DURATION_SECS
       && Number.isSafeInteger(document.expires_at * 1000)
       && Number.isFinite(new Date(document.expires_at * 1000).getTime()))
     && writer && Object.keys(writer).length === 3 && writer.client === client
@@ -404,6 +406,7 @@ export function writeOwnerMode(directory, client, sessionId, mode, durationSecs,
   if (!["offline", "on"].includes(mode)) throw new Error("unknown local mode");
   const expires = mode === "on" ? 0 : seconds + durationSecs;
   if (mode === "offline" && (!Number.isSafeInteger(durationSecs) || durationSecs < 60
+      || durationSecs > MAX_DURATION_SECS
       || !Number.isSafeInteger(expires) || !Number.isSafeInteger(expires * 1000)
       || !Number.isFinite(new Date(expires * 1000).getTime()))) {
     throw new Error("duration or expiry is not representable");

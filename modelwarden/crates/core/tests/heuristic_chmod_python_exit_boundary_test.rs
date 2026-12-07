@@ -1,9 +1,9 @@
-//! U25 boundaries for admitting a literal `sys.exit` in R7's no-process proof
-//! (rule Deny `b4d82a4f`; (a)–(c), ). A body that exits through `sys.exit` and
-//! names `chmod` only as string data may clear R7's data-program proof; every
-//! shape below must not, because the heredoc is not the program, something runs
-//! what the body produces, or the body reaches a name the proof refuses. Each
-//! keeps today's chmod Block.
+//! U25 boundaries for admitting a literal `sys.exit` in R7's no-process
+//! proof (rule Deny `b4d82a4f`; review #13434 (a)–(c), review #13453). A body
+//! that exits through `sys.exit` and names `chmod` only as string data may
+//! clear R7's data-program proof; every shape below must not, because the
+//! heredoc is not the program, something runs what the body produces, or the
+//! body reaches a name the proof refuses. Each keeps today's chmod Block.
 //!
 //! Every command is inert data with marker paths; nothing is executed.
 use mw_core::heuristic::HeuristicEngine;

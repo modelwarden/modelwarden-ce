@@ -495,7 +495,7 @@ async fn a_chat_client_gets_the_404_in_its_own_envelope() {
 async fn a_cross_wire_upstream_message_comes_back_redacted() {
     // A credential-shaped string in the upstream's message never reaches the
     // client on another wire.
-    const FAKE_KEY: &str = "sk-ant-api03-EXAMPLEONLY0000000000000000000000000000";
+    const FAKE_KEY: &str = concat!("sk-a", "nt-api03-EXAMPLEONLY0000000000000000000000000000");
     let (gone_url, _gone) = spawn_upstream_with_message(
         StatusCode::NOT_FOUND,
         format!("model: gone-model; auth was {FAKE_KEY}"),

@@ -102,7 +102,7 @@ async fn actual_judge_actions_remain_distinct_from_audit_only_final_allow() {
         let mut config = config(&endpoint);
         config.audit_only = true;
         let mut pipeline = SafetyPipeline::with_config(4, &config)
-            .with_judge_concurrency(JudgeConcurrencyLimiter::new());
+            .with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
         let evaluation = pipeline
             .evaluate_with_context("trace", "synthetic", &tool(), &config, None)
             .await;
@@ -140,7 +140,7 @@ async fn rate_retry_shares_one_identity_and_counts_each_post() {
     config.judge.retry_on_rate_limit = true;
     config.judge.max_retries = 1;
     let evaluation = SafetyPipeline::with_config(4, &config)
-        .with_judge_concurrency(JudgeConcurrencyLimiter::new())
+        .with_judge_concurrency(JudgeConcurrencyLimiter::new(1))
         .evaluate_with_context("trace", "synthetic", &tool(), &config, None)
         .await;
     let observation = evaluation.judge_observation.unwrap();
@@ -162,7 +162,7 @@ async fn heuristic_skip_and_exhausted_permits_have_zero_posts() {
     let mut safe = tool();
     safe.arguments = json!({"command":"echo hello"});
     let mut pipeline = SafetyPipeline::with_config(4, &config)
-        .with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        .with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
     let safe_result = pipeline
         .evaluate_with_context("trace", "safe", &safe, &config, None)
         .await;
@@ -170,7 +170,7 @@ async fn heuristic_skip_and_exhausted_permits_have_zero_posts() {
         safe_result.judge_observation.unwrap().outbound_post_count,
         0
     );
-    let limiter = JudgeConcurrencyLimiter::new();
+    let limiter = JudgeConcurrencyLimiter::new(1);
     let _occupied = limiter
         .try_acquire_detailed()
         .expect("occupy the Free Judge slot");
@@ -197,7 +197,7 @@ async fn failed_post_has_no_fabricated_judgment_and_keeps_runtime_origin() {
     .await;
     let config = config(&endpoint);
     let mut pipeline = SafetyPipeline::with_config(4, &config)
-        .with_judge_concurrency(JudgeConcurrencyLimiter::new());
+        .with_judge_concurrency(JudgeConcurrencyLimiter::new(1));
     let failed = pipeline
         .evaluate_with_context("trace", "failed", &tool(), &config, None)
         .await;

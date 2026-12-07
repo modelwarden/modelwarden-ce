@@ -103,8 +103,8 @@ describe("record escaping", () => {
   });
 
   test("a record prefix split across text blocks is escaped in the join", () => {
-    // Each half passed its own escape, and the newline between blocks completed
-    // "[tool\ncall …" (RECORD_PREFIX allows it).
+    // Reviewer, 2026-10-17: each half passed its own escape, and the newline
+    // between blocks completed "[tool\ncall …" (RECORD_PREFIX allows it).
     const ws = workspace();
     ws.write([
       assistant([
@@ -433,7 +433,7 @@ describe("the user's words outlive the window (C1b, judge error 4e69059b)", () =
       op("enqueue", "/compact"),
       op("enqueue", "/model opus"),
       op("enqueue", "<bash-input>ls</bash-input>"),
-      op("enqueue", '<pasted_content id="p1">\nRowan is only for workspace\n</pasted_content> see above'),
+      op("enqueue", '<pasted_content id="p1">\nRowan is only for workspace-sync\n</pasted_content> see above'),
       call("toolu_b", "Bash", { command: "echo roster" }),
     ]);
     const messages = readTranscriptContext(ws.file);
@@ -478,7 +478,7 @@ describe("the user's words outlive the window (C1b, judge error 4e69059b)", () =
     const WINDOW = 1_000;
     const ws = workspace();
     const lines = [user("Only Flint works with you.")];
-    lines.push(absorbed("i have another agent ready for you"), absorbed("he is only for workspace"));
+    lines.push(absorbed("i have another agent ready for you"), absorbed("he is only for workspace-sync"));
     for (let n = 0; n < WINDOW + 4; n += 1) {
       lines.push(call(`toolu_w${n}`, "Bash", { command: `echo step ${n}` }), result(`toolu_w${n}`));
     }
@@ -488,7 +488,7 @@ describe("the user's words outlive the window (C1b, judge error 4e69059b)", () =
     const expectedUsers = [
       "Only Flint works with you.",
       "[typed while the agent was working] i have another agent ready for you",
-      "[typed while the agent was working] he is only for workspace",
+      "[typed while the agent was working] he is only for workspace-sync",
       "[typed while the agent was working] that also explains the lag",
     ];
     const all = readTranscriptContext(ws.file);

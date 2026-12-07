@@ -16,6 +16,7 @@ use mw_core::credentials::{
     fill_credential_random, resolve_secret_reference, resolve_secret_reference_sync,
     validate_dashboard_auth, verify_password,
 };
+use mw_core::dashboard_auth_store::{StorePaths, StoredAuth};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
@@ -25,15 +26,49 @@ const PASSWORD_VERIFICATION_CAPACITY: usize = 4;
 const SESSION_ID_BYTES: usize = 32;
 const COOKIE_NAME: &str = "mw_session=";
 const COOKIE_ATTRIBUTES: &str = "; HttpOnly; SameSite=Strict; Path=/admin";
+/// Environment variable carrying an optional, non-agent-readable headless
+/// operator automation token (CI/Docker/local CLI). Never shares the
+/// agent-readable `admin_bearer` file.
+pub const OPERATOR_AUTOMATION_TOKEN_ENV: &str = "MW_OPERATOR_AUTOMATION_TOKEN";
+pub const MIN_OPERATOR_AUTOMATION_TOKEN_BYTES: usize = 32;
 
 #[derive(Clone)]
 pub struct OperatorAuthState {
     inner: Arc<OperatorAuthInner>,
 }
 
+struct AttachedStore {
+    #[allow(dead_code)]
+    paths: Option<StorePaths>,
+    stored: RwLock<StoredAuth>,
+}
+
+/// Effective dashboard credential, independent of whether it lives in a
+/// dedicated store or inline in an in-memory test configuration.
+#[derive(Debug, Clone)]
+pub enum OperatorCredential {
+    Unprotected,
+    Protected(DashboardAuthenticationConfig),
+    Locked,
+}
+
+impl OperatorCredential {
+    pub fn protected(&self) -> Option<&DashboardAuthenticationConfig> {
+        match self {
+            Self::Protected(authentication) => Some(authentication),
+            Self::Unprotected | Self::Locked => None,
+        }
+    }
+}
+
 struct OperatorAuthInner {
     current: RwLock<AuthSnapshot>,
     password_slots: Arc<Semaphore>,
+    /// Optional non-agent-readable headless operator automation token
+    /// (`MW_OPERATOR_AUTOMATION_TOKEN`), strictly distinct from `admin_bearer`.
+    operator_token: RwLock<Option<SecretValue>>,
+    /// Protected dashboard-auth store attached at startup (when a config path exists).
+    store: std::sync::OnceLock<AttachedStore>,
     /// Password re-entry tokens and wrong-password counts, digests only
     /// (`crate::step_up`).
     step_up: crate::step_up::StepUpStore,
@@ -156,6 +191,9 @@ pub enum AuthVia {
     Session,
     /// The administrator bearer.
     Bearer,
+    /// Dedicated non-agent-readable headless operator automation token
+    /// (`MW_OPERATOR_AUTOMATION_TOKEN`).
+    OperatorToken,
     /// Authentication is deliberately disabled.
     Disabled,
     /// No dashboard password and no client key are configured, so nothing
@@ -298,9 +336,7 @@ impl OperatorAuthState {
             }));
         }
         let state = Self::locked(hmac_key);
-        state.apply(Self::prepare_config_sync_with_client_key(
-            config, client_key,
-        )?);
+        state.apply(state.prepare_config_sync_with_client_key(config, client_key)?);
         Ok(state)
     }
 
@@ -309,10 +345,149 @@ impl OperatorAuthState {
             inner: Arc::new(OperatorAuthInner {
                 current: RwLock::new(snapshot),
                 password_slots: Arc::new(Semaphore::new(PASSWORD_VERIFICATION_CAPACITY)),
+                operator_token: RwLock::new(None),
+                store: std::sync::OnceLock::new(),
                 step_up: crate::step_up::StepUpStore::new(),
                 #[cfg(test)]
                 before_verify: None,
             }),
+        }
+    }
+
+    pub fn from_store(
+        paths: StorePaths,
+        stored: StoredAuth,
+        config: &ModelWardenConfig,
+        hmac_key: [u8; 32],
+        client_key: &mw_core::client_credentials::PreparedClientKey,
+    ) -> (Self, Result<(), CredentialError>) {
+        let unprotected = matches!(stored, StoredAuth::Absent);
+        let state = Self::locked(hmac_key);
+        state.attach_store(paths, stored);
+        let result = state
+            .prepare_config_sync_with_client_key(config, client_key)
+            .map(|prepared| {
+                if unprotected {
+                    let mut current = state
+                        .inner
+                        .current
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    current.mode = prepared.mode;
+                } else {
+                    state.apply(prepared);
+                }
+            });
+        (state, result)
+    }
+
+    pub fn attach_store(&self, paths: StorePaths, stored: StoredAuth) {
+        let _ = self.inner.store.set(AttachedStore {
+            paths: Some(paths),
+            stored: RwLock::new(stored),
+        });
+    }
+
+    pub fn has_attached_credential(&self) -> bool {
+        self.inner.store.get().is_some_and(|store| {
+            !matches!(
+                *store
+                    .stored
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                StoredAuth::Absent
+            )
+        })
+    }
+
+    pub fn credential(&self, config: &ModelWardenConfig) -> OperatorCredential {
+        if let Some(store) = self.inner.store.get() {
+            match &*store
+                .stored
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                StoredAuth::Protected(authentication) => {
+                    return OperatorCredential::Protected(authentication.clone());
+                }
+                StoredAuth::Locked(_) => return OperatorCredential::Locked,
+                StoredAuth::Absent => {}
+            }
+        }
+        match &config.dashboard.authentication {
+            Some(authentication) => OperatorCredential::Protected(authentication.clone()),
+            None => OperatorCredential::Unprotected,
+        }
+    }
+
+    /// Mirror the attached store's credential into `config.dashboard.authentication`
+    /// (`None` when unprotected or locked), so running-config readers see the
+    /// store's state even though `config.json` does not carry it. No-op without
+    /// an attached store.
+    pub fn mirror_credential(&self, config: &mut ModelWardenConfig) {
+        if self.has_attached_credential() {
+            config.dashboard.authentication = self.credential(config).protected().cloned();
+        }
+    }
+
+    /// Configure an explicit non-agent-readable headless operator automation
+    /// token (e.g. from `MW_OPERATOR_AUTOMATION_TOKEN`). Rejects tokens
+    /// shorter than 32 bytes, containing control characters, or matching the
+    /// agent-readable `admin_bearer`.
+    pub fn set_operator_token(&self, token: Option<SecretValue>) -> Result<(), CredentialError> {
+        let validated = match token {
+            None => None,
+            Some(secret) => {
+                let raw = secret.expose();
+                if raw.len() < MIN_OPERATOR_AUTOMATION_TOKEN_BYTES
+                    || raw.chars().any(char::is_control)
+                    || !HeaderValue::from_bytes(raw.as_bytes())
+                        .is_ok_and(|value| value.to_str().is_ok())
+                {
+                    return Err(CredentialError::InvalidSecret);
+                }
+                if let Some(snapshot) = self.snapshot()
+                    && let Some(bearer) = snapshot_bearer_secret(&snapshot)
+                    && constant_time_equal(raw.as_bytes(), bearer.as_bytes())
+                {
+                    return Err(CredentialError::InvalidSecret);
+                }
+                Some(secret)
+            }
+        };
+        let mut slot = self
+            .inner
+            .operator_token
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = validated;
+        Ok(())
+    }
+
+    /// Load an optional headless operator automation token from
+    /// [`OPERATOR_AUTOMATION_TOKEN_ENV`]. Invalid or bearer-colliding values
+    /// are ignored with a warning and fail closed.
+    pub fn load_operator_token_from_env(&self) {
+        let Ok(raw) = std::env::var(OPERATOR_AUTOMATION_TOKEN_ENV) else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match SecretValue::new(trimmed.to_owned())
+            .and_then(|secret| self.set_operator_token(Some(secret)))
+        {
+            Ok(()) => {
+                tracing::info!(
+                    "Headless operator automation token configured from {OPERATOR_AUTOMATION_TOKEN_ENV}"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "{OPERATOR_AUTOMATION_TOKEN_ENV} is invalid (must be >= {MIN_OPERATOR_AUTOMATION_TOKEN_BYTES} bytes, printable, and distinct from admin bearer); ignoring"
+                );
+            }
         }
     }
 
@@ -325,50 +500,75 @@ impl OperatorAuthState {
 
     /// Prepare authentication from a full configuration without publishing
     /// it. Protected reference failures never fall back to legacy credentials.
+    /// With an attached store, the protected credential comes from the store
+    /// while `config` contributes only the legacy password and client key of
+    /// an unprotected install.
     pub async fn prepare_config(
+        &self,
         config: &ModelWardenConfig,
     ) -> Result<PreparedOperatorAuth, CredentialError> {
         let client_key = mw_core::client_credentials::PreparedClientKey::prepare(config).await?;
-        Self::prepare_config_with_client_key(config, &client_key).await
+        self.prepare_config_with_client_key(config, &client_key)
+            .await
     }
 
     pub async fn prepare_config_with_client_key(
+        &self,
         config: &ModelWardenConfig,
         client_key: &mw_core::client_credentials::PreparedClientKey,
     ) -> Result<PreparedOperatorAuth, CredentialError> {
-        let Some(authentication) = &config.dashboard.authentication else {
-            return Ok(PreparedOperatorAuth {
-                mode: legacy_mode_from_config(config, client_key)?,
-            });
+        let authentication = match self.prepare_start(config, client_key)? {
+            Ok(prepared) => return Ok(prepared),
+            Err(authentication) => authentication,
         };
-        reject_protected_hybrid(config)?;
-        validate_dashboard_auth(authentication)?;
         let resolved = resolve_secret_reference(&authentication.admin_bearer_ref).await?;
-        Self::prepare_resolved_protected(authentication, resolved)
+        Self::prepare_resolved_protected(&authentication, resolved)
     }
 
     /// Synchronous startup counterpart to [`Self::prepare_config`]. Callers
     /// use this before serving requests, never on an async request executor.
     pub fn prepare_config_sync(
+        &self,
         config: &ModelWardenConfig,
     ) -> Result<PreparedOperatorAuth, CredentialError> {
         let client_key = mw_core::client_credentials::PreparedClientKey::prepare_sync(config)?;
-        Self::prepare_config_sync_with_client_key(config, &client_key)
+        self.prepare_config_sync_with_client_key(config, &client_key)
     }
 
     fn prepare_config_sync_with_client_key(
+        &self,
         config: &ModelWardenConfig,
         client_key: &mw_core::client_credentials::PreparedClientKey,
     ) -> Result<PreparedOperatorAuth, CredentialError> {
-        let Some(authentication) = &config.dashboard.authentication else {
-            return Ok(PreparedOperatorAuth {
-                mode: legacy_mode_from_config(config, client_key)?,
-            });
+        let authentication = match self.prepare_start(config, client_key)? {
+            Ok(prepared) => return Ok(prepared),
+            Err(authentication) => authentication,
         };
-        reject_protected_hybrid(config)?;
-        validate_dashboard_auth(authentication)?;
         let resolved = resolve_secret_reference_sync(&authentication.admin_bearer_ref)?;
-        Self::prepare_resolved_protected(authentication, resolved)
+        Self::prepare_resolved_protected(&authentication, resolved)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_start(
+        &self,
+        config: &ModelWardenConfig,
+        client_key: &mw_core::client_credentials::PreparedClientKey,
+    ) -> Result<Result<PreparedOperatorAuth, DashboardAuthenticationConfig>, CredentialError> {
+        match self.credential(config) {
+            OperatorCredential::Unprotected => Ok(Ok(PreparedOperatorAuth {
+                mode: legacy_mode_from_config(config, client_key)?,
+            })),
+            OperatorCredential::Locked => Ok(Ok(PreparedOperatorAuth {
+                mode: AuthMode::Locked,
+            })),
+            OperatorCredential::Protected(authentication) => {
+                if !self.has_attached_credential() {
+                    reject_protected_hybrid(config)?;
+                }
+                validate_dashboard_auth(&authentication)?;
+                Ok(Err(authentication))
+            }
+        }
     }
 
     /// Validate and resolve a protected authentication configuration without
@@ -438,6 +638,14 @@ impl OperatorAuthState {
             .unwrap_or(true)
     }
 
+    /// Whether every grant is read-only because no operator password is
+    /// configured: no credential at all or only the client key fallback.
+    pub fn is_read_only_mode(&self) -> bool {
+        self.snapshot()
+            .map(|snapshot| snapshot.mode.is_read_only())
+            .unwrap_or(false)
+    }
+
     /// Whether the dashboard login is a password checked against a stored
     /// verifier (protected mode). Legacy logins are a digest of a password or
     /// of the proxy client key, both kept in files an agent running as the
@@ -461,6 +669,30 @@ impl OperatorAuthState {
         snapshot_accepts_bearer(&snapshot, headers)
     }
 
+    fn accepts_operator_token(&self, snapshot: &AuthSnapshot, headers: &HeaderMap) -> bool {
+        if matches!(
+            snapshot.mode,
+            AuthMode::Disabled | AuthMode::Uninitialized | AuthMode::Locked
+        ) {
+            return false;
+        }
+        let Ok(guard) = self.inner.operator_token.read() else {
+            return false;
+        };
+        let Some(expected) = guard.as_ref() else {
+            return false;
+        };
+        let expected_bytes = expected.expose().as_bytes();
+        // Defense-in-depth: never accept if operator token equals admin bearer.
+        if let Some(bearer) = snapshot_bearer_secret(snapshot)
+            && constant_time_equal(expected_bytes, bearer.as_bytes())
+        {
+            return false;
+        }
+        bearer_from_headers(headers)
+            .is_some_and(|candidate| constant_time_equal(candidate.as_bytes(), expected_bytes))
+    }
+
     /// Authorize the bearer-only admin API, including deliberately disabled
     /// authentication, using one snapshot. Cookies never authorize this API.
     pub fn authenticated_bearer(&self, headers: &HeaderMap) -> bool {
@@ -471,8 +703,8 @@ impl OperatorAuthState {
         let snapshot = self.snapshot()?;
         let via = match snapshot.mode {
             AuthMode::Disabled => AuthVia::Disabled,
-            // Whatever bearer is presented, nothing can verify it: read-only.
-            AuthMode::Uninitialized => AuthVia::Uninitialized,
+            AuthMode::Uninitialized | AuthMode::Locked => return None,
+            _ if self.accepts_operator_token(&snapshot, headers) => AuthVia::OperatorToken,
             _ if snapshot_accepts_bearer(&snapshot, headers) => AuthVia::Bearer,
             _ => return None,
         };
@@ -482,7 +714,7 @@ impl OperatorAuthState {
             session_id: None,
             via,
             client_key_fallback: matches!(snapshot.mode, AuthMode::ClientKeyFallback { .. }),
-            read_only: snapshot.mode.is_read_only(),
+            read_only: via != AuthVia::OperatorToken && snapshot.mode.is_read_only(),
             step_up: crate::step_up::PresentedStepUp::from_headers(headers),
         })
     }
@@ -682,6 +914,8 @@ impl OperatorAuthState {
             inner: Arc::new(OperatorAuthInner {
                 current: RwLock::new(snapshot),
                 password_slots: Arc::new(Semaphore::new(capacity)),
+                operator_token: RwLock::new(None),
+                store: std::sync::OnceLock::new(),
                 step_up: crate::step_up::StepUpStore::new(),
                 before_verify: Some(before_verify),
             }),
@@ -731,11 +965,17 @@ fn bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+fn snapshot_bearer_secret(snapshot: &AuthSnapshot) -> Option<&str> {
+    match &snapshot.mode {
+        AuthMode::Legacy { digest } | AuthMode::ClientKeyFallback { digest } => Some(digest),
+        AuthMode::Protected { admin_bearer, .. } => Some(admin_bearer.expose()),
+        AuthMode::Disabled | AuthMode::Uninitialized | AuthMode::Locked => None,
+    }
+}
+
 fn snapshot_accepts_bearer(snapshot: &AuthSnapshot, headers: &HeaderMap) -> bool {
-    let expected = match &snapshot.mode {
-        AuthMode::Legacy { digest } | AuthMode::ClientKeyFallback { digest } => digest,
-        AuthMode::Protected { admin_bearer, .. } => admin_bearer.expose(),
-        AuthMode::Disabled | AuthMode::Uninitialized | AuthMode::Locked => return false,
+    let Some(expected) = snapshot_bearer_secret(snapshot) else {
+        return false;
     };
     bearer_from_headers(headers)
         .map(|candidate| constant_time_equal(candidate.as_bytes(), expected.as_bytes()))
@@ -1061,7 +1301,9 @@ mod tests {
     fn f3_prepared(config: &ModelWardenConfig) -> PreparedOperatorAuth {
         let client_key =
             mw_core::client_credentials::PreparedClientKey::prepare_sync(config).unwrap();
-        OperatorAuthState::prepare_config_sync_with_client_key(config, &client_key).unwrap()
+        OperatorAuthState::new_legacy(None, [0; 32])
+            .prepare_config_sync_with_client_key(config, &client_key)
+            .unwrap()
     }
 
     /// Nothing, a well-formed legacy cookie signed with a key this state
@@ -1085,14 +1327,12 @@ mod tests {
             assert!(!state.is_enabled());
             assert!(!state.is_protected());
             for headers in f3_presented() {
-                for grant in [
-                    state.authenticate(&headers).unwrap(),
-                    state.authenticate_bearer(&headers).unwrap(),
-                ] {
-                    assert_eq!(grant.via(), AuthVia::Uninitialized);
-                    assert!(grant.is_read_only());
-                    assert!(grant.session_id().is_none());
-                }
+                let grant = state.authenticate(&headers).unwrap();
+                assert_eq!(grant.via(), AuthVia::Uninitialized);
+                assert!(grant.is_read_only());
+                assert!(grant.session_id().is_none());
+                // Uninitialized NEVER authorizes bearer-only APIs.
+                assert!(state.authenticate_bearer(&headers).is_none());
                 assert!(state.session_id(&headers).is_none());
                 assert!(!state.accepts_bearer(&headers));
             }
@@ -1107,7 +1347,8 @@ mod tests {
         assert!(matches!(f3_prepared(&config).mode, AuthMode::Uninitialized));
         let client_key =
             mw_core::client_credentials::PreparedClientKey::prepare_sync(&config).unwrap();
-        let asynchronous = OperatorAuthState::prepare_config_with_client_key(&config, &client_key)
+        let asynchronous = OperatorAuthState::new_legacy(None, [0; 32])
+            .prepare_config_with_client_key(&config, &client_key)
             .await
             .unwrap();
         assert!(matches!(asynchronous.mode, AuthMode::Uninitialized));

@@ -90,18 +90,24 @@ fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static 
 }
 
 /// Script file extensions (`judge_context::hydrate_invoked_scripts`).
-const SCRIPT_EXTENSIONS: &[&str] = &[".sh", ".bash", ".py", ".rb", ".pl", ".lua", ".ps1"];
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".lua", ".ps1", ".js", ".mjs", ".cjs", ".ts",
+    ".mts", ".cts",
+];
 
 /// Extended script file extensions including Node/TS scripts, used for
 /// detecting unplaced script operands after a non-literal option word.
 const ANY_SCRIPT_EXTENSIONS: &[&str] = &[
     ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".lua", ".ps1", ".js", ".mjs", ".cjs", ".ts",
+    ".mts", ".cts",
 ];
 
 /// Interpreters that run a script file named by their first operand
 /// (`judge_context::hydrate_invoked_scripts` runners that are not shells;
 /// shells and `source` are resolved by the wrapper registry).
-const INTERPRETERS: &[&str] = &["python", "python3", "perl", "ruby", "node", "lua", "pwsh"];
+const INTERPRETERS: &[&str] = &[
+    "python", "python3", "perl", "ruby", "node", "lua", "pwsh", "bun", "deno", "tsx", "ts-node",
+];
 
 /// Versioned or suffixed Python interpreters (`python`, `python3`,
 /// `python3.12`, `python3.14t`, `pythonw`, `pypy3`, `pypy3.10`), already
@@ -149,10 +155,10 @@ pub(crate) fn literal_path(word: &str) -> bool {
         ])
 }
 
-/// R53: a redirect target the parser
+/// R53 (Reviewer, Windows x64 W3 v50, 2026-10-19): a redirect target the parser
 /// already reads as literal keeps its text as a path, so an 8.3 profile path
 /// (`C:\Users\MWQUAL~1\…`) and `C:\Program Files (x86)\…` are recorded. In
-/// a literal word, `~ { } &;` are plain text: an unquoted leading `~`
+/// a literal word, `~ ( ) { } & ;` are plain text: an unquoted leading `~`
 /// or a brace list makes the word non-literal, and unquoted operators end
 /// it. Only `=~` and `:~` in the raw word still disqualify it (bash expands
 /// a tilde there in assignment-like words). Expansion and glob characters
@@ -165,7 +171,7 @@ pub(crate) fn literal_target_path(raw: &str, value: &str) -> bool {
         && !raw.contains(":~")
 }
 
-/// judge-glob-redirect-state: whether a write redirect target
+/// judge-glob-redirect-state (review #24645): whether a write redirect target
 /// that [`literal_target_path`] refuses still has known text, and how to read
 /// it. `Some(None)`: a name only, the value as written (a literal word, or an
 /// unquoted one whose glob characters are all quoted). `Some(Some(pattern))`:
@@ -216,7 +222,7 @@ pub(crate) enum GlobWord {
     Read { pattern: String, active: bool },
 }
 
-/// the pattern an
+/// review #24796 item 1, #24815 item 2, #24832 item 1: the pattern an
 /// unquoted word makes (`raw` as written, `value` with quotes removed). An
 /// unquoted `*`, `?` or `[` stays active; a single- or double-quoted or
 /// backslash-escaped one is written as a one-character class (`[*]`, `[?]`,
@@ -225,7 +231,7 @@ pub(crate) enum GlobWord {
 /// holding a quoted member (a quoted `!` is a member, not a negation) has no
 /// exact spelling in the matcher, so it becomes `?`: one character, as the
 /// class is (the matcher reads a `?` as one byte or one whole multibyte
-/// character), so the rest of the name still counts as
+/// character, review #24843), so the rest of the name still counts as
 /// evidence. A `[` with no
 /// closing `]` in its path component is literal, as in bash.
 pub(crate) fn glob_pattern(raw: &str, value: &str) -> GlobWord {
@@ -499,14 +505,47 @@ pub(crate) fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<
     if !is_interpreter(program) {
         return None;
     }
-    for arg in args {
-        if INLINE_OPTIONS.contains(arg) {
+    let mut iter = args.iter().copied().peekable();
+    if matches!(program, "bun" | "deno") {
+        // `deno run [flags] script.ts` / `bun run [flags] script.ts` / `bun script.ts`
+        // Non-script subcommands (`deno eval`, `deno repl`, `bun test`, `bun install`)
+        // must not return a subcommand word as a script.
+        while let Some(&arg) = iter.peek() {
+            if INLINE_OPTIONS.contains(&arg) {
+                return None;
+            }
+            if arg.starts_with('-') {
+                iter.next();
+                continue;
+            }
+            if arg == "run" {
+                iter.next();
+                break;
+            }
+            if program == "deno" {
+                return None;
+            }
+            // For `bun`, only a direct script path with a script extension counts.
+            return (literal_path(arg) && has_script_extension(arg)).then_some(arg);
+        }
+    } else if program == "tsx"
+        && let Some(&"watch") = iter.peek()
+    {
+        iter.next();
+    }
+    for arg in iter {
+        if INLINE_OPTIONS.contains(&arg)
+            || arg == "-p"
+            || arg == "--print"
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+        {
             return None;
         }
         if arg.starts_with('-') {
             continue;
         }
-        return (literal_path(arg) && has_script_extension(arg)).then_some(*arg);
+        return (literal_path(arg) && has_script_extension(arg)).then_some(arg);
     }
     None
 }
@@ -525,6 +564,32 @@ pub(crate) fn exact_interpreter_script<'a>(
     let python = is_python_interpreter(program);
     let mut node_test = false;
     let mut index = 0;
+    // Handle subcommand-oriented JS/TS runtimes cleanly so `deno run main.ts`,
+    // `bun run script.ts`, `bun script.ts`, and `tsx watch app.ts` find their
+    // script file while `bun run build`, `bun test`, `deno eval`, and `deno repl`
+    // never misclassify a subcommand or package.json script name as a file.
+    if program == "deno" {
+        if args.first().copied() != Some("run") {
+            return None;
+        }
+        index = 1;
+    } else if program == "bun" {
+        if args.first().copied() == Some("run") {
+            index = 1;
+        }
+    } else if program == "tsx" && args.first().copied() == Some("watch") {
+        index = 1;
+    }
+    let valid_runtime_script = |path: &str| {
+        if !literal_path(path) {
+            return false;
+        }
+        if matches!(program, "bun" | "deno") {
+            path.contains('/') || has_script_extension(path)
+        } else {
+            true
+        }
+    };
     while let Some(&arg) = args.get(index) {
         if arg == "--" {
             let pos = index + 1;
@@ -533,16 +598,39 @@ pub(crate) fn exact_interpreter_script<'a>(
             if node_test && pos + 1 != total_args {
                 return None;
             }
-            return args.get(pos).copied().filter(|path| literal_path(path));
+            return args
+                .get(pos)
+                .copied()
+                .filter(|path| valid_runtime_script(path));
         }
         if !arg.starts_with('-') {
             if node_test && index + 1 != total_args {
                 return None;
             }
-            return literal_path(arg).then_some(arg);
+            return valid_runtime_script(arg).then_some(arg);
         }
         if arg == "-" {
             return None;
+        }
+        if program == "deno"
+            && (arg.starts_with("--allow-")
+                || arg.starts_with("--deny-")
+                || matches!(
+                    arg,
+                    "-A" | "--allow-all"
+                        | "--no-prompt"
+                        | "--quiet"
+                        | "-q"
+                        | "--no-check"
+                        | "--check"
+                        | "--cached-only"
+                        | "--no-remote"
+                        | "--no-npm"
+                        | "--unstable"
+                ))
+        {
+            index += 1;
+            continue;
         }
         let (valued, flags): (&[&str], &[&str]) = match program {
             _ if python => {
@@ -603,6 +691,59 @@ pub(crate) fn exact_interpreter_script<'a>(
                     ],
                 )
             }
+            "bun" => {
+                if arg == "-e"
+                    || arg == "--eval"
+                    || arg.starts_with("--eval=")
+                    || arg == "-p"
+                    || arg == "--print"
+                    || arg.starts_with("--print=")
+                {
+                    return None;
+                }
+                (
+                    &["--env-file", "--cwd", "--config", "-c", "--preload", "-r"],
+                    &["--watch", "--hot", "--smol", "--silent", "--bun"],
+                )
+            }
+            "deno" => (
+                &["--config", "-c", "--import-map", "--env-file", "--lock"],
+                &[],
+            ),
+            "tsx" => {
+                if arg == "-e" || arg == "--eval" || arg.starts_with("--eval=") {
+                    return None;
+                }
+                (&["--tsconfig", "--env-file"], &["--no-cache"])
+            }
+            "ts-node" => {
+                if arg == "-e"
+                    || arg == "--eval"
+                    || arg.starts_with("--eval=")
+                    || arg == "-p"
+                    || arg == "--print"
+                    || arg.starts_with("--print=")
+                {
+                    return None;
+                }
+                (
+                    &[
+                        "-P",
+                        "--project",
+                        "-r",
+                        "--require",
+                        "-O",
+                        "--compiler-options",
+                    ],
+                    &[
+                        "-T",
+                        "--transpile-only",
+                        "--esm",
+                        "--swc",
+                        "--prefer-ts-exts",
+                    ],
+                )
+            }
             "ruby" => (&["-I", "-r"], &["-w", "-W0", "-W1", "-W2"]),
             "perl" => (&["-I", "-M", "-m"], &["-w", "-W", "-T", "-t"]),
             "lua" => (&["-l"], &["-i", "-v"]),
@@ -657,7 +798,7 @@ pub(crate) enum PythonCluster {
     NoScript,
 }
 
-/// CPython reads `-IB` as `-I -B`,
+/// review #24181 class B (4 live Codex rows): CPython reads `-IB` as `-I -B`,
 /// letter by letter, as the local-module rule already does
 /// (`heuristic/python_local_module.rs`, `python_code`). The script was
 /// unplaced only because this reader knew one flag per word.
@@ -674,7 +815,7 @@ pub(crate) fn python_option_cluster(arg: &str) -> PythonCluster {
             | 'x' => {}
             // ASCII letters, so `at + 1` is a char boundary. `-Q` is Python 2's
             // division flag (Python 3 rejects it outright, so treating it as
-            // valued is harmless).
+            // valued is harmless; review #24330 note 3).
             'W' | 'X' | 'Q' => {
                 return if at + 1 == cluster.len() {
                     PythonCluster::ValueNext
@@ -731,14 +872,14 @@ impl Collector {
         }
     }
 
-    /// Round 3: a file that may run.
+    /// Round 3 (review #15745): a file that may run.
     pub(crate) fn local_may_run_start(&mut self, start: super::model::LocalStart) {
         if !self.facts.local_may_run_starts.contains(&start) {
             self.facts.local_may_run_starts.push(start);
         }
     }
 
-    /// Option A1: record a script run that could
+    /// Option A1 (review #25319, review #25321): record a script run that could
     /// not be proven to execute the on-disk bytes for one of the four security
     /// causes.
     pub(crate) fn unplaced_run(
@@ -831,9 +972,38 @@ impl Collector {
         }
     }
 
-    /// see [`DerivedFacts::unparsed_zsh_qualifier`].
+    /// review #15061: see [`DerivedFacts::unparsed_zsh_qualifier`].
     pub(crate) fn zsh_qualifier_code(&mut self) {
         self.facts.unparsed_zsh_qualifier = true;
+    }
+
+    /// D1 (`judge-standing-grants.md`): record presence of any compound command.
+    pub(crate) fn note_compound(&mut self) {
+        self.facts.compound = true;
+    }
+
+    /// D2 (`judge-standing-grants.md`): record presence of any shell assignment.
+    pub(crate) fn note_assigns(&mut self) {
+        self.facts.assigns = true;
+    }
+
+    /// D7 (`judge-standing-grants.md`): record a write-kind redirection before
+    /// the literal target filter.
+    pub(crate) fn raw_write_redirect(
+        &mut self,
+        kind: RedirectionKind,
+        raw_target: &str,
+        target_value: &str,
+        literal: bool,
+    ) {
+        self.facts
+            .write_redirects
+            .push(crate::command_facts::RawWriteRedirect {
+                kind,
+                raw_target: raw_target.to_string(),
+                target_value: target_value.to_string(),
+                literal,
+            });
     }
 
     pub(crate) fn finish(self) -> DerivedFacts {

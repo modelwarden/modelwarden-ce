@@ -50,7 +50,8 @@ fn assert_any_chmod_block(command: &str) {
     }
 }
 
-/// The verdict is exactly `Block(row)`: no prefix and no `Flag` (r4 addendum).
+/// The verdict is exactly `Block(row)`: no prefix and no `Flag` (r4 addendum,
+/// Coordinator item 3).
 fn assert_block_exact(command: &str, row: &str) {
     let got = verdict(command);
     assert_eq!(got, HeuristicVerdict::Block(row.to_string()), "{command}");

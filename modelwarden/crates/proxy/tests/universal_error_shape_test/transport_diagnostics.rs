@@ -276,8 +276,8 @@ async fn i052_transport_preheader_failure_is_safe_across_all_protocols_and_strea
             );
             assert_eq!(
                 peer.calls.load(AtomicOrdering::SeqCst),
-                3,
-                "pre-header peer must receive the original {} request plus reqwest's two protocol-NACK retries",
+                4,
+                "pre-header peer must receive the original {} request, one stale-transport retry in forward, and reqwest's protocol-NACK retries",
                 format.name
             );
             assert_failed_transport_projections(&proxy_url, &route_name, &endpoint, &log_dir).await;

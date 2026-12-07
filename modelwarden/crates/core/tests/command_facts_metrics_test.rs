@@ -1,6 +1,6 @@
 //! Incomplete-rate and union projection over the in-repo corpora
-//! . Aggregates only: the report names sources, gap
-//! kinds and rule names, never command text.
+//! (shared-command-parser T4.1). Aggregates only: the report names sources,
+//! gap kinds and rule names, never command text.
 //!
 //! Per corpus source, over `PosixShell` inputs (all of them are analysed as
 //! a `bash` tool's command):

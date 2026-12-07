@@ -501,6 +501,7 @@ mod tests {
                             endpoint: "https://example.test/v1".into(),
                             format: ProviderFormat::OpenAI,
                             auth_style: Default::default(),
+                            post_quantum_key_exchange: None,
                         },
                     ),
                     (
@@ -509,6 +510,7 @@ mod tests {
                             endpoint: "https://example.test/v1".into(),
                             format: ProviderFormat::Anthropic,
                             auth_style: Default::default(),
+                            post_quantum_key_exchange: None,
                         },
                     ),
                 ]),
@@ -525,6 +527,7 @@ mod tests {
                     capabilities: None,
                     context_window: None,
                     catalog_filled: false,
+                    default_parameters: None,
                 },
             );
         }
@@ -1255,6 +1258,7 @@ mod tests {
                 capabilities: None,
                 context_window: None,
                 catalog_filled: false,
+                default_parameters: None,
             },
         );
         persist_config_atomic(&path, &new_config, &revision)

@@ -14,7 +14,7 @@ pub(super) enum BuiltinIndexFrame {
     Drop,
     /// Withhold the frame inside the pending item (step 2): its bytes count
     /// against the budgets and are never forwarded.
-    Withhold(StreamToolUpdate),
+    Withhold(Box<StreamToolUpdate>),
 }
 
 /// One item to evaluate through its views: its wire identity, its views,
@@ -30,7 +30,12 @@ struct ItemUnderEvaluation<'a> {
 /// One item's evaluation, combined (see [`StreamPipeline::evaluate_item_views`]).
 struct EvaluatedItem {
     disposition: ItemDisposition,
+    view_count: usize,
     /// The first asking view's evaluation: an approval carries its verdict.
+    asking_evaluation: Option<Evaluation>,
+    /// Every view's repeat floor outcome: the item's one card registers with
+    /// all of them (judge-repeat-floor.md r7).
+    view_floors: Vec<mw_core::repeat_floor::RepeatFloorOutcome>,
     /// An allowed view passed on a fail-open judge outage.
     fail_open: bool,
 }
@@ -59,7 +64,7 @@ impl StreamPipeline {
             return None;
         }
         let sse = parse_sse(raw_event)?;
-        let value = serde_json::from_str::<Value>(sse.data.trim()).ok()?;
+        let value = crate::providers::parse_json_value_checking_tool_dups(sse.data.trim()).ok()?;
         let index = crate::stream_events::responses_event_output_index(&value)?;
         if failed {
             return self
@@ -87,11 +92,11 @@ impl StreamPipeline {
             Some(item) => Some(builtin::item_type(item).to_string()),
             None => None,
         };
-        Some(BuiltinIndexFrame::Withhold(StreamToolUpdate {
+        Some(BuiltinIndexFrame::Withhold(Box::new(StreamToolUpdate {
             index,
             item_type,
             ..Default::default()
-        }))
+        })))
     }
 
     /// Evaluate one item's views under its directive (§4 step 5, S1a-S2):
@@ -132,6 +137,10 @@ impl StreamPipeline {
             None => (None, None),
         };
         // Decided before the rows are persisted: their stamps depend on it.
+        let approvals_active = self.ask_blocking_enabled(config)
+            && self.approvals.is_some()
+            && crate::approvals::approvals_snapshot(config).mode
+                != mw_core::config::ApprovalsMode::Off;
         let key = (index, call_id.to_string());
         let mut directives = crate::pipeline::BuiltinDirectives::new();
         directives.insert(
@@ -143,8 +152,8 @@ impl StreamPipeline {
             },
         );
         let mut timed_evaluations = Vec::with_capacity(views.calls.len());
-        // The item with all its views is one request unit of its session,
-        // taken after the allocation permit.
+        // The item with all its views is one request unit of its session
+        // (S9b, S-6), taken after the allocation permit (S-7).
         let session_unit = match self.session_gate() {
             Some(gate) => Some(gate.lock_owned().await),
             None => None,
@@ -189,35 +198,60 @@ impl StreamPipeline {
                 let disposition = if actions.len() < views.calls.len() {
                     ItemDisposition::Remove(builtin::NOT_EVALUATED.into())
                 } else {
-                    builtin::item_disposition(&views.parsed, &actions)
+                    builtin::item_disposition(&views.parsed, &actions, approvals_active)
                 };
-                scope.flush_builtin_audit(&key, Some(&disposition)).await;
-                Some(disposition)
+                if !matches!(disposition, ItemDisposition::Remove(_)) {
+                    for (call, timed) in views.calls.iter().zip(&timed_evaluations) {
+                        if !matches!(timed.evaluation.final_action, FinalAction::Deny(_)) {
+                            scope.record_batch_overlay_effect(call, config);
+                        }
+                    }
+                }
+                let stages = scope.flush_builtin_audit(&key, Some(&disposition)).await;
+                Some((disposition, stages))
             };
             (failure, outcome)
         };
         // Released once the item's rows are persisted, before any approval.
         drop(session_unit);
-        let (None, Some(disposition)) = (allocation_failure, outcome) else {
+        let (None, Some((disposition, mut audit_stages))) = (allocation_failure, outcome) else {
             self.terminate_for_allocation(AllocationFailure::Observation);
             return None;
         };
 
         let view_count = timed_evaluations.len();
         let mut denied_views = 0u64;
+        let mut strike_bearing_denied_views = 0u64;
         let mut fail_open = false;
-        // The approval carries the first asking view's verdict.
-        for timed in timed_evaluations {
+        // The approval carries the first asking view's verdict (§7).
+        let asking_evaluation = timed_evaluations
+            .iter()
+            .find(|timed| timed.evaluation.final_action == FinalAction::Ask)
+            .map(|timed| timed.evaluation.clone());
+        let view_floors = timed_evaluations
+            .iter()
+            .filter_map(|timed| timed.evaluation.repeat_floor.clone())
+            .collect();
+        for (position, timed) in timed_evaluations.into_iter().enumerate() {
             fail_open |= is_fail_open_judge_unavailable(&timed.evaluation, config);
             if matches!(timed.evaluation.final_action, FinalAction::Deny(_)) {
                 denied_views += 1;
+                if !timed.evaluation.is_denial_strike_neutral() {
+                    strike_bearing_denied_views += 1;
+                }
             }
+            let mut stages = timed.stages;
+            if position + 1 == view_count {
+                stages.append(&mut audit_stages);
+            }
+            self.completed_trace_stages.push(stages);
             self.completed_evaluations.push(timed.evaluation);
         }
         // Rows and counters count each view ("each command"); there is one
         // disarm per item. An item awaiting approval is counted when its
         // approval resolves.
         match disposition {
+            ItemDisposition::AwaitApproval => {}
             ItemDisposition::Deliver => {
                 self.tool_calls_attempted += view_count;
                 self.tool_calls_allowed += view_count;
@@ -232,7 +266,10 @@ impl StreamPipeline {
             if let Some(counter) = &self.total_blocks {
                 counter.fetch_add(denied_views, Ordering::Relaxed);
             }
-            if !self.denial_recorded
+            // Capacity, kill-switch, deadline, and external `judge_unavailable`
+            // denials are strike-neutral for `SessionDenialTracker` (Antinomy #002 Bug #8 / BUG-019-08).
+            if strike_bearing_denied_views > 0
+                && !self.denial_recorded
                 && let (Some(tracker), Some(scope_key)) =
                     (&self.session_denial_tracker, &self.denial_scope_key)
             {
@@ -251,16 +288,19 @@ impl StreamPipeline {
 
         Some(EvaluatedItem {
             disposition,
+            view_count,
+            asking_evaluation,
+            view_floors,
             fail_open,
         })
     }
 
     /// Finalize one built-in item (§4 step 5): evaluate every view under the
     /// item's directive with its audit rows deferred, combine the verdicts,
-    /// persist the rows with their stamps, and release only synthesized frames
-    /// of the evaluated item or its replacement. An Ask goes to `handle_ask`
-    /// with the item-level call when the approval flow is active,
-    /// else it folds like a function call's Ask.
+    /// persist the rows with their stamps, and release only synthesized
+    /// frames of the evaluated item or its replacement (B1.4). An Ask goes to
+    /// `handle_ask` with the item-level call when the approval flow is
+    /// active (§7, S1b), else it folds like a function call's Ask.
     pub(super) async fn finalize_builtin_item(
         &mut self,
         index: usize,
@@ -277,18 +317,23 @@ impl StreamPipeline {
             .call_id
             .clone()
             .unwrap_or_else(|| builtin::item_call_id(index, &item));
-        // The evaluation input is the terminal item, else the `done` item; an
-        // entry with neither, or whose identity changed, is removed through one
-        // malformed view.
+        // The evaluation input is the terminal item, else the `done` item
+        // (B1.3); an entry with neither, or whose identity changed, is
+        // removed through one malformed view.
         let views = match partial.builtin_kind {
-            _ if partial.identity_conflict => builtin::unparsable_views(
-                index,
-                &call_id,
-                &item_type,
-                &item,
-                builtin::IDENTITY_CONFLICT,
-                "the item changed type, kind or call ID while streaming",
-            ),
+            _ if partial.identity_conflict || partial.protocol_conflict.is_some() => {
+                builtin::unparsable_views(
+                    index,
+                    &call_id,
+                    &item_type,
+                    &item,
+                    builtin::IDENTITY_CONFLICT,
+                    partial
+                        .protocol_conflict
+                        .as_deref()
+                        .unwrap_or("the item changed type, kind or call ID while streaming"),
+                )
+            }
             _ if !partial.item_done => builtin::unparsable_views(
                 index,
                 &call_id,
@@ -315,6 +360,9 @@ impl StreamPipeline {
 
         let Some(EvaluatedItem {
             disposition,
+            view_count,
+            asking_evaluation,
+            view_floors,
             fail_open,
         }) = self
             .evaluate_item_views(
@@ -340,19 +388,73 @@ impl StreamPipeline {
                     self.responses_judge_unavailable_pending =
                         self.responses_judge_unavailable_notice.is_none();
                 }
+                let lifecycle = self.builtin_item_lifecycle_sequenced(index, &item);
                 (
                     item.clone(),
                     false,
-                    Self::builtin_item_lifecycle(index, &item),
+                    self.filter_complete_tool_bytes(lifecycle),
                 )
             }
             ItemDisposition::Disarm(reason) => {
-                self.emit_replacement(index, &item, &item_type, reason)
+                let mut prefix = self.flush_outbound_dlp();
+                let (delivered, removed, replacement) =
+                    self.emit_replacement(index, &item, &item_type, reason);
+                prefix.extend(replacement);
+                (delivered, removed, prefix)
             }
             ItemDisposition::FoldAsk => {
-                self.emit_replacement(index, &item, &item_type, ASK_BLOCK_REASON)
+                let mut prefix = self.flush_outbound_dlp();
+                let (delivered, removed, replacement) =
+                    self.emit_replacement(index, &item, &item_type, ASK_BLOCK_REASON);
+                prefix.extend(replacement);
+                (delivered, removed, prefix)
             }
-
+            ItemDisposition::AwaitApproval => {
+                let (Some(item_call), Some(evaluation)) =
+                    (builtin::item_level_call(&views), asking_evaluation)
+                else {
+                    // Unreachable for a parsed item with an asking view; fail
+                    // closed all the same.
+                    self.tool_calls_attempted += view_count;
+                    self.tool_calls_blocked += view_count;
+                    self.tool_calls_disarmed += 1;
+                    let mut prefix = self.flush_outbound_dlp();
+                    let (delivered, output) = self.builtin_removal_sequenced(index, &item_type);
+                    self.record_builtin_outcome(index, call_id, item_type, item, delivered, true);
+                    prefix.extend(output);
+                    return prefix;
+                };
+                // Until the approval resolves, the outcome is the Ask
+                // placeholder: a terminal snapshot never carries the item.
+                // Pure: no frames and no notice are emitted for it.
+                let (placeholder, removed, _, _) =
+                    self.builtin_replacement(index, &item, &item_type, ASK_BLOCK_REASON);
+                let held = PartialToolCall {
+                    arguments_are_text: false,
+                    raw_bytes: self.builtin_item_lifecycle_sequenced(index, &item),
+                    ..partial
+                };
+                self.record_builtin_outcome(index, call_id, item_type, item, placeholder, removed);
+                // The approval records the item-level call, as the buffered
+                // approvals step does; the verdict is the first asking view's.
+                let item_evaluation = Evaluation {
+                    repeat_floor: None,
+                    tool_call: item_call.clone(),
+                    ..evaluation
+                };
+                return self
+                    .handle_ask(
+                        index,
+                        &item_call,
+                        &item_evaluation,
+                        held,
+                        config,
+                        request_body,
+                        view_count,
+                        &view_floors,
+                    )
+                    .await;
+            }
             ItemDisposition::Remove(code) => {
                 tracing::warn!(
                     session_id = %self.session_id,
@@ -360,10 +462,13 @@ impl StreamPipeline {
                     reason = %code,
                     "removed a built-in item that could not be safety-checked"
                 );
-                let (delivered, output) = Self::builtin_removal(index, &item_type);
-                (delivered, true, output)
+                let mut prefix = self.flush_outbound_dlp();
+                let (delivered, output) = self.builtin_removal_sequenced(index, &item_type);
+                prefix.extend(output);
+                (delivered, true, prefix)
             }
         };
+        self.responses_finalized_indexes.insert(index);
         self.record_builtin_outcome(index, call_id, item_type, item, delivered, removed);
         output
     }
@@ -389,6 +494,9 @@ impl StreamPipeline {
         let views = builtin::codex_patch_views(index, &tool_call.call_id, &input);
         let Some(EvaluatedItem {
             disposition,
+            view_count,
+            asking_evaluation,
+            view_floors,
             fail_open,
         }) = self
             .evaluate_item_views(
@@ -410,11 +518,26 @@ impl StreamPipeline {
         let item_action = match &disposition {
             ItemDisposition::Deliver => FinalAction::Allow,
             ItemDisposition::Disarm(reason) => FinalAction::Deny(reason.clone()),
-            ItemDisposition::FoldAsk => FinalAction::Ask,
+            ItemDisposition::FoldAsk | ItemDisposition::AwaitApproval => FinalAction::Ask,
             ItemDisposition::Remove(code) => FinalAction::Deny(code.clone()),
         };
+        self.responses_finalized_indexes.insert(index);
         self.responses_item_actions
             .insert((index, tool_call.call_id.clone()), item_action);
+        if self.salvaging_at_stream_end && !partial.item_done && !self.terminal_marker_seen {
+            self.abrupt_eof_disarmed = true;
+            let reason = match &disposition {
+                ItemDisposition::Disarm(r) => r.clone(),
+                _ => "stream ended before tool call completed".to_string(),
+            };
+            return self.emit_disarmed_tool_delta(
+                index,
+                Some(&tool_call.call_id),
+                &tool_call.name,
+                &reason,
+                partial.arguments_are_text,
+            );
+        }
         match disposition {
             ItemDisposition::Deliver => {
                 if fail_open {
@@ -423,7 +546,8 @@ impl StreamPipeline {
                     self.responses_judge_unavailable_pending =
                         self.responses_judge_unavailable_notice.is_none();
                 }
-                partial.raw_bytes
+                let frames = self.synthesize_allowed_tool_frames(index, &tool_call, &partial);
+                self.filter_complete_tool_bytes(frames)
             }
             ItemDisposition::Disarm(reason) => self.emit_disarmed_tool_delta(
                 index,
@@ -439,7 +563,39 @@ impl StreamPipeline {
                 ASK_BLOCK_REASON,
                 partial.arguments_are_text,
             ),
-
+            ItemDisposition::AwaitApproval => {
+                let Some(evaluation) = asking_evaluation else {
+                    // Unreachable: an awaiting item has an asking view.
+                    self.tool_calls_attempted += view_count;
+                    self.tool_calls_blocked += view_count;
+                    self.tool_calls_disarmed += 1;
+                    return self.emit_disarmed_tool_delta(
+                        index,
+                        Some(&tool_call.call_id),
+                        &tool_call.name,
+                        ASK_BLOCK_REASON,
+                        partial.arguments_are_text,
+                    );
+                };
+                // The approval is the call itself (the patch text), as the
+                // hook path registers it; the verdict is the asking view's.
+                let item_evaluation = Evaluation {
+                    repeat_floor: None,
+                    tool_call: tool_call.clone(),
+                    ..evaluation
+                };
+                self.handle_ask(
+                    index,
+                    &tool_call,
+                    &item_evaluation,
+                    partial,
+                    config,
+                    request_body,
+                    view_count,
+                    &view_floors,
+                )
+                .await
+            }
             ItemDisposition::Remove(code) => {
                 let notice = builtin::removal_notice(builtin::CODEX_PATCH_TOOL);
                 tracing::warn!(
@@ -448,7 +604,7 @@ impl StreamPipeline {
                     reason = %code,
                     "removed a built-in item that could not be safety-checked"
                 );
-                let (output, message) = Self::responses_message_lifecycle(
+                let (output, message) = self.responses_message_lifecycle_sequenced(
                     index,
                     &format!("msg_mw_removed_{index}"),
                     &notice,
@@ -460,7 +616,7 @@ impl StreamPipeline {
         }
     }
 
-    /// The computer-use input of a streamed `computer_call`: the typed
+    /// The computer-use input of a streamed `computer_call` (§8): the typed
     /// buffer starts from the request history (or the session tracker) on
     /// the stream's first computer action and follows each action after.
     fn computer_input(
@@ -524,9 +680,22 @@ impl StreamPipeline {
             .is_some_and(|outcome| outcome.call_id == call_id)
     }
 
+    /// An approved built-in item (§7): the terminal snapshot carries the
+    /// evaluated item, whose synthesized frames were released.
+    pub(super) fn release_builtin_outcome(&mut self, index: usize, call_id: &str) {
+        if let Some(outcome) = self
+            .responses_builtin_outcomes
+            .get_mut(&index)
+            .filter(|outcome| outcome.call_id == call_id)
+        {
+            outcome.delivered = outcome.evaluated_item.clone();
+            outcome.removed = false;
+        }
+    }
+
     /// Refuse a finalized built-in item after its Ask (deny, expiry, queue
     /// receipt, fold): synthesized frames of its inert same-type replacement
-    /// carrying `reason`, recorded for the terminal snapshot.
+    /// carrying `reason`, recorded for the terminal snapshot (§6, §7).
     pub(super) fn emit_builtin_replacement(&mut self, index: usize, reason: &str) -> Vec<u8> {
         let Some(outcome) = self.responses_builtin_outcomes.get(&index).cloned() else {
             return Vec::new();
@@ -561,11 +730,11 @@ impl StreamPipeline {
         (delivered, removed, output)
     }
 
-    /// The inert same-type replacement, or a removal when the kind has
+    /// The inert same-type replacement (§6), or a removal when the kind has
     /// none. Pure: the notice text (if any) is returned for the caller to
     /// emit.
     fn builtin_replacement(
-        &self,
+        &mut self,
         index: usize,
         item: &Value,
         item_type: &str,
@@ -579,17 +748,17 @@ impl StreamPipeline {
             self.available_shell_tool.as_deref(),
         ) {
             Some(builtin::Replacement::Item(replacement)) => {
-                let output = Self::builtin_item_lifecycle(index, &replacement);
+                let output = self.builtin_item_lifecycle_sequenced(index, &replacement);
                 (replacement, false, output, None)
             }
             Some(builtin::Replacement::ItemWithNotice(replacement, text)) => {
-                let output = Self::builtin_item_lifecycle(index, &replacement);
+                let output = self.builtin_item_lifecycle_sequenced(index, &replacement);
                 (replacement, false, output, Some(text))
             }
             // No inert form and no declared shell (an `apply_patch_call`):
             // the reason as a completed message at the item's index.
             Some(builtin::Replacement::Message(text)) => {
-                let (output, message) = Self::responses_message_lifecycle(
+                let (output, message) = self.responses_message_lifecycle_sequenced(
                     index,
                     &format!("msg_mw_blocked_{index}"),
                     &text,
@@ -597,22 +766,33 @@ impl StreamPipeline {
                 (message, true, output, None)
             }
             None => {
-                let (delivered, output) = Self::builtin_removal(index, item_type);
+                let (delivered, output) = self.builtin_removal_sequenced(index, item_type);
                 (delivered, true, output, None)
             }
         }
     }
 
-    /// Synthesized `added` + `done` frames of one item (§4 step 5e). The
-    /// upstream bytes of the item are never forwarded.
-    fn builtin_item_lifecycle(index: usize, item: &Value) -> Vec<u8> {
+    /// Synthesized `added` + `done` frames of one item with monotonic
+    /// `sequence_number`s (§4 step 5e, Bug 13).
+    fn builtin_item_lifecycle_sequenced(&mut self, index: usize, item: &Value) -> Vec<u8> {
         let mut opening = item.clone();
         if let Some(object) = opening.as_object_mut() {
             object.insert("status".into(), json!("in_progress"));
         }
-        let added =
-            json!({"type":"response.output_item.added","output_index":index,"item":opening});
-        let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+        let seq_added = self.next_responses_sequence();
+        let seq_done = self.next_responses_sequence();
+        let added = json!({
+            "type": "response.output_item.added",
+            "sequence_number": seq_added,
+            "output_index": index,
+            "item": opening
+        });
+        let done = json!({
+            "type": "response.output_item.done",
+            "sequence_number": seq_done,
+            "output_index": index,
+            "item": item
+        });
         format!(
             "event: response.output_item.added\ndata: {added}\n\nevent: response.output_item.done\ndata: {done}\n\n"
         )
@@ -620,6 +800,16 @@ impl StreamPipeline {
     }
 
     /// A removed item is replaced by a completed notice message at its index.
+    fn builtin_removal_sequenced(&mut self, index: usize, item_type: &str) -> (Value, Vec<u8>) {
+        let (output, notice) = self.responses_message_lifecycle_sequenced(
+            index,
+            &format!("msg_mw_removed_{index}"),
+            &builtin::removal_notice(item_type),
+        );
+        (notice, output)
+    }
+
+    /// Pure removal message helper for terminal snapshot rewriting.
     fn builtin_removal(index: usize, item_type: &str) -> (Value, Vec<u8>) {
         let (output, notice) = Self::responses_message_lifecycle(
             index,

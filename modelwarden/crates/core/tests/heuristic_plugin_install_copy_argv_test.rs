@@ -1,5 +1,5 @@
-//! Array-form × M1C: Wave D merges
-//! argv reader (`array-command`, `e7c542526`) with the M1C
+//! Array-form × M1C (Orchestrator #23990, review #23978): Wave D merges
+//! reviewer's argv reader (`worker/array-command`, `e7c542526`) with the M1C
 //! install-copy rows. A shell call whose command is an argv array (Codex's
 //! `shell` function: `command: ["bash", "-lc", "…"]`, or a program word with an
 //! `args` array beside it) reaches the M1C rows as its string form does: a
@@ -34,7 +34,7 @@ const CC_COPY: &str = "/home/u/.claude/plugins/cache/modelwarden-cc-local/modelw
 const WIN_COPY: &str =
     r"C:\Users\u\.codex\plugins\cache\modelwarden-codex-local\modelwarden-codex\0.4.0";
 
-/// Each wire and client shape whose tool input carries an argv ('s
+/// Each wire and client shape whose tool input carries an argv (reviewer's
 /// `SHAPES` in `wrapper_argv_command_test.rs`): provider, tool name, command
 /// key.
 const SHAPES: &[(&str, &str, &str)] = &[
@@ -437,8 +437,9 @@ fn nested_powershell_and_cmd_argvs_are_read() {
 }
 
 /// An argv the reader can only coerce (a non-string or NUL element) still
-/// reaches the hard row: the rules read the coerced text. A program word whose
-/// `args` hold shell syntax is never Allowed, whichever row answers.
+/// reaches the hard row: the rules read the coerced text (Reviewer,
+/// `c95841c36`). A program word whose `args` hold shell syntax is never
+/// Allowed, whichever row answers.
 #[test]
 fn a_coerced_argv_still_blocks_and_shell_syntax_args_are_never_allowed() {
     let mcp = format!("{CUSTOM_COPY}/.mcp.json");
@@ -475,7 +476,7 @@ fn a_coerced_argv_still_blocks_and_shell_syntax_args_are_never_allowed() {
     }
 }
 
-/// M1C round 5: M1C's own syntax readings (a `cd`'s folder,
+/// M1C round 5 (review #24003): M1C's own syntax readings (a `cd`'s folder,
 /// a literal assignment, a redirect target under `~` or a variable, which the
 /// facts don't list as a file target, and a relative target in the call's
 /// `workdir`) reach into a nested `sh -c` / `bash -lc` script, as a string
@@ -604,7 +605,7 @@ fn line_misses(cases: &[(Expect, String)]) -> Vec<String> {
     out
 }
 
-/// R10 survived `m1c-r5c-g1`: a nested script's own reading
+/// R10 survived `m1c-r5c-g1` (review #24141): a nested script's own reading
 /// sees the bindings in the texts around it. `C` exported outside a
 /// single-quoted script ties its write target to a copy for M1C's judge
 /// reading itself; without that context only the engine's escaped variant
@@ -640,7 +641,7 @@ fn an_outer_binding_ties_a_nested_scripts_write_for_m1cs_own_reading() {
     assert_none(line_misses(&lines));
 }
 
-/// Round 5 follow-up: a double-quoted nested
+/// Round 5 follow-up (review #24083, advisor read): a double-quoted nested
 /// script is read as written, `$VAR` kept, as the same command given
 /// directly is; a variable bound outside it ties it to a copy for the judge;
 /// a login carrier (`sudo -i`, `su -`) starts in the target account's home,
@@ -716,7 +717,8 @@ fn round5_double_quotes_login_carriers_and_depth() {
     assert_none(all);
 }
 
-/// Round 6, each item pinned red first:
+/// Round 6 (review #24090, review #24096, review #24093), each item pinned red
+/// first:
 /// 1. A folder writer's own folder argument (`tar -C`, `--directory`,
 ///    `unzip -d`) is read in the folder the writer runs in, a copy or a
 ///    copy's parent included; its other words still aren't (a `git log` in
@@ -831,7 +833,7 @@ fn round6_folder_arguments_and_login_hops() {
     assert_none(line_misses(&lines));
 }
 
-/// Round 6 follow-ups, pinned red first:
+/// Round 6 follow-ups (review #24455), pinned red first:
 /// 1. After `--`, `su` reads no option: only a bare `-` right there is a
 ///    login (util-linux); `-- -l` is no login.
 /// 2. A nested script starts where each carrier puts it, by the facts

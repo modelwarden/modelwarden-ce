@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Claude Code plugin: SessionStart launch marker and health check.
 //
+//
 // Marks the processes this session starts (MODELWARDEN_LAUNCHED_BY through
 // CLAUDE_ENV_FILE, before anything else). Warns the user at session start when
 // the proxy is unreachable, because every tool call will then be blocked

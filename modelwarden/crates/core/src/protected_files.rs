@@ -1,10 +1,14 @@
-//! The files of this ModelWarden install that a tool call must not change (plan
-//! `session-modes.md` rev 4).
+//! The files of this ModelWarden install that a tool call must not change
+//! (plan `session-modes.md` rev 4, owner 2026-10-14: "has to be heuristic
+//! based dynamically. so if someone chooses an installation based on X the
+//! heuristics is updated live every time the proxy is started to include that
+//! specific file").
 //!
 //! The proxy registers the actual paths once at start: the active config file
 //! (as given and with symlinks resolved), its credentials store, the client
-//! discovery file, the session-mode ledger, policy and signing key, and the
-//! judge's user memory. The
+//! discovery file, the session-mode ledger, policy and signing key, the
+//! judge's user memory, the dashboard sign-ins and the plugins' hook-check
+//! reports. The
 //! built-in `modelwarden_protected_file` row reads the registration at
 //! evaluation time, so every engine of the process (pipeline, debug, replay)
 //! gives the same verdict.
@@ -18,10 +22,16 @@
 use std::path::{Component, Path};
 use std::sync::{Arc, RwLock};
 
-/// The judge's memory of each session's recent user messages, kept
+/// The judge's memory of each session's recent user messages (plan H2), kept
 /// beside the client discovery file so it survives a proxy restart (owner,
 /// 2026-10-19). The proxy's hook gateway reads and writes it.
 pub const JUDGE_USER_MEMORY_FILE: &str = "judge-user-memory.json";
+
+/// Dashboard sign-ins that survive a proxy restart (U1), kept beside the
+/// client discovery file. It holds only digests of the session tokens, never
+/// a cookie or a signing key, but an agent that could write it could add a
+/// session of its own, so it is read and written only by ModelWarden.
+pub const DASHBOARD_SESSIONS_FILE: &str = "dashboard-sessions.json";
 
 /// The registered paths, normalized for comparison.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,8 +42,18 @@ pub struct ProtectedFiles {
     dirs: Vec<String>,
     /// Files a tool call must not read either.
     secrets: Vec<String>,
+    /// Directories whose files a tool call must neither read nor modify.
+    secret_dirs: Vec<String>,
+    /// `(st_dev, st_ino)` for registered protected regular files (catches hardlinks).
+    #[cfg(unix)]
+    file_inodes: Vec<(u64, u64)>,
+    /// `(st_dev, st_ino)` for registered secret regular files (catches hardlinks).
+    #[cfg(unix)]
+    secret_inodes: Vec<(u64, u64)>,
     /// What `~/` and `$HOME/` expand to.
     home: Option<String>,
+    /// A base supplied by a validated entry point, never by a tool argument.
+    cwd: Option<String>,
     /// Compare case-insensitively (Windows, and macOS's default volumes).
     case_insensitive: bool,
     /// Read `\` as a path separator (Windows).
@@ -62,14 +82,12 @@ impl ProtectedFiles {
     }
 
     /// The files of one install: the active config file, its credentials
-    /// store, the client discovery file, and the session-mode and judge
-    /// user-memory files that sit beside the discovery file.
+    /// store, the client discovery file, and the session-mode, anchor,
+    /// secret, backup, license-state, and judge user-memory files.
     pub fn for_install(config_path: &Path, discovery_file: &Path, home: Option<&Path>) -> Self {
         let mut set = Self::new(home);
         set.add_file(config_path);
-        if let Some(store) = crate::credentials::credential_store_directory(config_path) {
-            set.add_dir(&store);
-        }
+        set.add_config_dir_protected_entries(config_path);
         set.add_file(discovery_file);
         let ledger_dir = discovery_file
             .parent()
@@ -78,16 +96,200 @@ impl ProtectedFiles {
         for file in crate::session_modes::protected_files(ledger_dir) {
             set.add_file(&file);
         }
-        // The local Offline notes' folder: a tool call must not plant or
-        // rewrite a note. The proxy's own in-process creation does not go
-        // through the heuristic.
+        // The local Offline notes' folder (Coordinator #9004, review #8983): a
+        // tool call must not plant or rewrite a note. The proxy's own
+        // in-process creation does not go through the heuristic.
         set.add_dir(&ledger_dir.join(crate::session_modes::LOCAL_DIR));
         set.add_secret(&ledger_dir.join(crate::session_modes::KEY_FILE));
         // The user's own words the judge sees after a restart: an agent that
         // could write it could plant owner lines, and it holds other
         // sessions' messages, so it is read and written only by ModelWarden.
         set.add_secret(&ledger_dir.join(JUDGE_USER_MEMORY_FILE));
+        set.add_secret(&ledger_dir.join(DASHBOARD_SESSIONS_FILE));
+        // The plugins' hook-check reports (Codex stale-trust B3): deleting it would silently clear
+        // red reports, so it is kept like the sessions file (review #23675).
+        set.add_secret(&ledger_dir.join(crate::client_status::STORE_FILE));
+        // Legacy anchor beside discovery_dir (if distinct from config_dir) remains protected.
+        set.add_secret(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_STATE_FILE));
+        set.add_secret(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_KEY_FILE));
+        set.add_file(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_LOCK_FILE));
         set
+    }
+
+    /// The minimum owner-mode boundary, independent of the optional broad
+    /// install protection. No config contents or secret values are read.
+    pub fn for_owner_modes(
+        discovery_file: &Path,
+        client_key: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Self {
+        let mut set = Self::new(home);
+        if let Some(directory) = discovery_file.parent() {
+            for path in crate::session_modes::protected_files(directory) {
+                set.add_file(&path);
+            }
+            set.add_dir(&directory.join(crate::session_modes::LOCAL_DIR));
+            set.add_secret(&directory.join(crate::session_modes::KEY_FILE));
+            // Judge user memory holds cross-session owner prompts (Bug #8).
+            set.add_secret(&directory.join(JUDGE_USER_MEMORY_FILE));
+            // Always on, unlike the broad install set: a written entry signs
+            // an agent in to the dashboard.
+            set.add_secret(&directory.join(DASHBOARD_SESSIONS_FILE));
+            // Always on too: its loss silently clears red hook-check reports (review #23675).
+            set.add_secret(&directory.join(crate::client_status::STORE_FILE));
+            // Always on from Minute 0: an agent must never delete, read, or backdate
+            // the graduated self-protection anchor or its MAC key.
+            set.add_secret(&directory.join(crate::self_protection::SELF_PROTECTION_STATE_FILE));
+            set.add_secret(&directory.join(crate::self_protection::SELF_PROTECTION_KEY_FILE));
+            set.add_file(&directory.join(crate::self_protection::SELF_PROTECTION_LOCK_FILE));
+            // Docker/install secrets and audit-chain signing key beside discovery dir.
+            set.add_secret(&directory.join("initial-credentials"));
+            set.add_secret_dir(&directory.join("secrets"));
+            set.add_secret(&directory.join("tls").join("key.pem"));
+            set.add_secret(&directory.join(".audit-chain-signing-key"));
+        }
+        // Discovery can contain an inline client key in legacy installs.
+        set.add_secret(discovery_file);
+        if let Some(path) = client_key {
+            set.add_secret(path);
+        }
+        set
+    }
+
+    /// Add config-anchored secret/state files (`credential_store_directory`,
+    /// self-protection anchor + MAC key beside `config_path`, Docker
+    /// `initial-credentials`, `secrets/*`, `tls/key.pem`, `.allocations.json`,
+    /// `license-state*.json`, `.audit-chain-signing-key`, `.bak` backups, and
+    /// all external `SecretReference::File` / TLS / audit key paths from
+    /// `config`) without adding `config_path` itself to the owner-mode set.
+    pub fn with_config_anchored_secrets(
+        mut self,
+        config_path: &Path,
+        config: &crate::config::ModelWardenConfig,
+    ) -> Self {
+        self.add_config_dir_protected_entries(config_path);
+        let config_dir = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !config.audit.log_dir.trim().is_empty() {
+            let log_dir = Path::new(&config.audit.log_dir);
+            let resolved_log_dir = if log_dir.is_absolute() {
+                log_dir.to_path_buf()
+            } else {
+                config_dir.join(log_dir)
+            };
+            self.add_secret(&resolved_log_dir.join(".audit-chain-signing-key"));
+        }
+        for secret_file in crate::credentials::config_secret_files(config) {
+            let resolved = if secret_file.is_absolute() {
+                secret_file
+            } else {
+                config_dir.join(secret_file)
+            };
+            self.add_secret(&resolved);
+        }
+        self
+    }
+
+    /// Register config-directory anchored secrets and state files (without
+    /// adding `config_path` itself, so `for_owner_modes` keeps `config.json`
+    /// governed by graduated `modelwarden_protected_file`).
+    fn add_config_dir_protected_entries(&mut self, config_path: &Path) {
+        if let Some(store) = crate::credentials::credential_store_directory(config_path) {
+            self.add_secret_dir(&store);
+        }
+        let config_dir = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        self.add_secret(&config_dir.join(crate::self_protection::SELF_PROTECTION_STATE_FILE));
+        self.add_secret(&config_dir.join(crate::self_protection::SELF_PROTECTION_KEY_FILE));
+        self.add_file(&config_dir.join(crate::self_protection::SELF_PROTECTION_LOCK_FILE));
+        self.add_secret(&config_dir.join("initial-credentials"));
+        self.add_secret_dir(&config_dir.join("secrets"));
+        self.add_secret(&config_dir.join("tls").join("key.pem"));
+        self.add_secret(&config_dir.join(".audit-chain-signing-key"));
+        self.add_file(&config_dir.join("license-state.json"));
+        self.add_file(&config_dir.join("license-state.last-good.json"));
+        self.add_file(&config_dir.join("license-state.corrupt.json"));
+
+        let mut allocations_sidecar = config_path.as_os_str().to_os_string();
+        allocations_sidecar.push(".allocations.json");
+        self.add_file(Path::new(&allocations_sidecar));
+
+        let mut default_bak = config_path.as_os_str().to_os_string();
+        default_bak.push(".bak");
+        self.add_secret(Path::new(&default_bak));
+
+        // Scan existing sibling `license-state*.json` and `*.bak` files in `config_dir`
+        // (bounded to 256 entries, non-recursive, best-effort).
+        if let Ok(entries) = std::fs::read_dir(config_dir) {
+            for entry in entries.take(256).flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with("license-state") && name_str.ends_with(".json") {
+                    self.add_file(&entry.path());
+                } else if name_str.ends_with(".bak") {
+                    self.add_secret(&entry.path());
+                }
+            }
+        }
+    }
+
+    /// Add the dashboard credential store and its migration copy (plan
+    /// `dashboard-auth-store.md`) as secrets: a tool call may neither read
+    /// nor change them. They are anchored at the configuration file, never at
+    /// a folder the configuration names.
+    pub fn with_dashboard_auth_store(
+        mut self,
+        paths: &crate::dashboard_auth_store::StorePaths,
+    ) -> Self {
+        self.add_secret(&paths.store);
+        self.add_secret(&paths.migration_copy);
+        if let Some(name) = paths.store.file_name().and_then(|value| value.to_str())
+            && let Some(prefix) = name.strip_suffix(crate::dashboard_auth_store::STORE_SUFFIX)
+            && let Some(parent) = paths.store.parent()
+        {
+            self.add_secret(&parent.join(format!(
+                "{prefix}{}",
+                crate::dashboard_auth_store::SETUP_TOKEN_SUFFIX
+            )));
+        }
+        self
+    }
+
+    /// Add the dashboard admin bearer's file as a file a
+    /// tool call may not change, move or re-permission. Reading it stays
+    /// allowed: local tools use the admin API with it, and it can't change
+    /// the dashboard sign-in.
+    pub fn with_admin_bearer_file(mut self, path: &Path) -> Self {
+        self.add_file(path);
+        self
+    }
+
+    /// Add the pinned discovery path's file (`crate::discovery_pin`): a tool
+    /// call may not change it, so the owner-mode folder can't be moved by
+    /// one. It holds a path, so reading it stays allowed.
+    pub fn with_discovery_pin(mut self, path: &Path) -> Self {
+        self.add_file(path);
+        self
+    }
+
+    /// Resolve relative operands only with a base the caller already validated.
+    /// This method never reads the process cwd or a tool's `cwd` argument.
+    pub fn with_cwd(&self, cwd: Option<&Path>) -> Self {
+        let mut set = self.clone();
+        set.cwd = cwd.and_then(|path| set.normalize_absolute(&path.to_string_lossy()));
+        set
+    }
+
+    /// Resolve a literal path using only registered home and validated cwd.
+    /// Directory-change protection consumes this syntax; no filesystem read.
+    pub(crate) fn literal_path(&self, word: &str) -> Option<String> {
+        self.normalize_word(word)
     }
 
     /// Protect `path` (as given and with symlinks resolved).
@@ -95,6 +297,8 @@ impl ProtectedFiles {
         for form in self.forms(path) {
             push_unique(&mut self.files, form);
         }
+        #[cfg(unix)]
+        self.record_file_inode(path, false);
     }
 
     /// Protect every file below `path`, and `path` itself.
@@ -110,6 +314,179 @@ impl ProtectedFiles {
         for form in self.forms(path) {
             push_unique(&mut self.secrets, form);
         }
+        #[cfg(unix)]
+        self.record_file_inode(path, true);
+    }
+
+    /// Protect every file below `path` from reads as well as changes.
+    pub fn add_secret_dir(&mut self, path: &Path) {
+        self.add_dir(path);
+        for form in self.forms(path) {
+            push_unique(&mut self.secret_dirs, form);
+        }
+    }
+
+    #[cfg(unix)]
+    fn record_file_inode(&mut self, path: &Path, secret: bool) {
+        if !self.matches_host_platform() {
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_file()
+        {
+            let id = (meta.dev(), meta.ino());
+            if !self.file_inodes.contains(&id) {
+                self.file_inodes.push(id);
+            }
+            if secret && !self.secret_inodes.contains(&id) {
+                self.secret_inodes.push(id);
+            }
+        }
+    }
+
+    fn matches_host_platform(&self) -> bool {
+        self.backslash_separators == cfg!(windows)
+    }
+
+    /// Resolve on-disk symlinks (including post-startup symlinks, dangling
+    /// symlinks, symlinked ancestor directories, and symlinked prefixes of
+    /// glob patterns such as `/tmp/cfg_link/*` or `/tmp/cfg_link/initial-*`)
+    /// for local evaluations.
+    fn canonical_candidates(&self, normalized: &str) -> Vec<String> {
+        if !self.matches_host_platform() {
+            return Vec::new();
+        }
+        if !normalized.contains(['*', '?', '[']) {
+            return self.canonical_concrete_forms(normalized);
+        }
+
+        // Glob pattern: split off the longest leading prefix containing no glob
+        // metacharacters, canonicalize that prefix (and its ancestors/dangling
+        // symlinks), then re-append the remaining glob suffix.
+        let segments: Vec<&str> = normalized.split('/').collect();
+        let Some(first_glob) = segments
+            .iter()
+            .position(|seg| seg.contains(['*', '?', '[']))
+        else {
+            return Vec::new();
+        };
+        if first_glob == 0 {
+            return Vec::new();
+        }
+        let prefix = segments[..first_glob].join("/");
+        let bare_drive = prefix.len() == 2 && prefix.ends_with(':');
+        if prefix.is_empty() || prefix == "/" || bare_drive {
+            return Vec::new();
+        }
+        let suffix = segments[first_glob..].join("/");
+        let mut out = Vec::new();
+        for resolved_prefix in self.canonical_concrete_forms(&prefix) {
+            let trimmed = resolved_prefix.trim_end_matches('/');
+            let combined = format!("{trimmed}/{suffix}");
+            if let Some(form) = self.normalize_absolute(&combined)
+                && form != normalized
+            {
+                push_unique(&mut out, form);
+            }
+        }
+        out
+    }
+
+    fn canonical_concrete_forms(&self, normalized: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let path = Path::new(normalized);
+        if let Ok(real) = std::fs::canonicalize(path)
+            && let Some(form) = self.normalize_absolute(&real.to_string_lossy())
+            && form != normalized
+        {
+            push_unique(&mut out, form);
+        }
+
+        // Follow dangling symlinks up to 8 hops so a symlink pointing to a
+        // not-yet-created protected file is still caught.
+        let mut cursor = path.to_path_buf();
+        for _ in 0..8 {
+            let Ok(target) = std::fs::read_link(&cursor) else {
+                break;
+            };
+            let next = if target.is_absolute() {
+                target
+            } else {
+                cursor
+                    .parent()
+                    .map(|parent| parent.join(&target))
+                    .unwrap_or(target)
+            };
+            if let Some(form) = self.normalize_absolute(&next.to_string_lossy())
+                && form != normalized
+            {
+                push_unique(&mut out, form);
+            }
+            if let Ok(real) = std::fs::canonicalize(&next)
+                && let Some(form) = self.normalize_absolute(&real.to_string_lossy())
+                && form != normalized
+            {
+                push_unique(&mut out, form);
+            }
+            cursor = next;
+        }
+
+        // Resolve nearest existing ancestor (catches `/tmp/dir_link/new_file`
+        // when `/tmp/dir_link -> ~/.config/modelwarden` was planted after start).
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut ancestor = path;
+        for _ in 0..8 {
+            let Some(name) = ancestor.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(mut real) = std::fs::canonicalize(parent) {
+                for comp in tail.iter().rev() {
+                    real.push(comp);
+                }
+                if let Some(form) = self.normalize_absolute(&real.to_string_lossy())
+                    && form != normalized
+                {
+                    push_unique(&mut out, form);
+                }
+                break;
+            }
+            ancestor = parent;
+        }
+
+        out
+    }
+
+    #[cfg(unix)]
+    fn matches_inode(&self, normalized: &str, secret: bool) -> bool {
+        if !self.matches_host_platform() || normalized.contains(['*', '?', '[']) {
+            return false;
+        }
+        let table = if secret {
+            &self.secret_inodes
+        } else {
+            &self.file_inodes
+        };
+        if table.is_empty() {
+            return false;
+        }
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(Path::new(normalized))
+            .ok()
+            .filter(|meta| meta.is_file())
+            .is_some_and(|meta| table.contains(&(meta.dev(), meta.ino())))
+    }
+
+    #[cfg(not(unix))]
+    fn matches_inode(&self, _normalized: &str, _secret: bool) -> bool {
+        false
     }
 
     /// The registered paths, for display: files, then directories with a
@@ -122,25 +499,61 @@ impl ProtectedFiles {
             .collect()
     }
 
+    /// All registered normalized paths (files, directories, and secrets) without
+    /// trailing slashes, for overlap checks such as standing-grant breadth floor.
+    pub fn protected_entries(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            self.files.len() + self.dirs.len() + self.secrets.len() + self.secret_dirs.len(),
+        );
+        for p in self
+            .files
+            .iter()
+            .chain(&self.dirs)
+            .chain(&self.secrets)
+            .chain(&self.secret_dirs)
+        {
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.dirs.is_empty()
+        self.files.is_empty()
+            && self.dirs.is_empty()
+            && self.secrets.is_empty()
+            && self.secret_dirs.is_empty()
     }
 
     /// Whether `word` names a protected file, a protected directory or a file
     /// below one. A word with glob characters counts when its pattern can
-    /// match one of them.
+    /// match one of them. Also resolves post-startup symlinks & hardlinks on
+    /// local paths.
     pub fn is_protected(&self, word: &str) -> bool {
-        self.normalize_word(word)
-            .is_some_and(|path| self.protected_by_pattern(&path))
+        self.normalize_word(word).is_some_and(|path| {
+            self.protected_by_pattern(&path)
+                || self
+                    .canonical_candidates(&path)
+                    .iter()
+                    .any(|candidate| self.protected_by_pattern(candidate))
+                || self.matches_inode(&path, false)
+        })
     }
 
-    /// Whether a shell glob pattern whose quoting is already settled (a quoted
-    /// glob character is a one-character class) can name a protected file or a
-    /// file below a protected directory. Resolved like
-    /// [`Self::is_protected_literal`].
+    /// judge-glob-redirect-state (review #24796): whether a shell glob pattern
+    /// whose quoting is already settled (a quoted glob character is a
+    /// one-character class) can name a protected file or a file below a
+    /// protected directory. Resolved like [`Self::is_protected_literal`].
     pub fn is_protected_pattern(&self, pattern: &str) -> bool {
-        self.normalize_literal(pattern)
-            .is_some_and(|path| self.protected_by_pattern(&path))
+        self.normalize_literal(pattern).is_some_and(|path| {
+            self.protected_by_pattern(&path)
+                || self
+                    .canonical_candidates(&path)
+                    .iter()
+                    .any(|candidate| self.protected_by_pattern(candidate))
+                || self.matches_inode(&path, false)
+        })
     }
 
     fn protected_by_pattern(&self, path: &str) -> bool {
@@ -154,21 +567,38 @@ impl ProtectedFiles {
             })
     }
 
-    /// Whether `word`, read as a plain name (a quoted redirect target: `*`,
-    /// `?` and `[` are ordinary characters), names a protected file or a file
-    /// below a protected directory. A protected folder whose own name holds
-    /// `[` is matched here and missed by the pattern reading of
-    /// [`Self::is_protected`].
-    pub fn is_protected_literal(&self, word: &str) -> bool {
-        let Some(path) = self.normalize_literal(word) else {
-            return false;
-        };
-        let parts = components(&path);
+    fn protected_literal_exact(&self, path: &str) -> bool {
+        let parts = components(path);
         self.files.iter().any(|file| components(file) == parts)
             || self.dirs.iter().any(|dir| {
                 let dir = components(dir);
                 parts.len() >= dir.len() && parts[..dir.len()] == dir[..]
             })
+    }
+
+    /// judge-glob-redirect-state (review #24597): whether `word`, read as a plain
+    /// name (a quoted redirect target: `*`, `?` and `[` are ordinary
+    /// characters), names a protected file or a file below a protected
+    /// directory. A protected folder whose own name holds `[` is matched here
+    /// and missed by the pattern reading of [`Self::is_protected`].
+    pub fn is_protected_literal(&self, word: &str) -> bool {
+        let Some(path) = self.normalize_literal(word) else {
+            return false;
+        };
+        self.protected_literal_exact(&path)
+            || self
+                .canonical_candidates(&path)
+                .iter()
+                .any(|candidate| self.protected_literal_exact(candidate))
+            || self.matches_inode(&path, false)
+    }
+
+    fn protected_or_ancestor_exact(&self, path: &str) -> bool {
+        let pattern = components(path);
+        self.files.iter().chain(&self.dirs).any(|protected| {
+            let protected = components(protected);
+            pattern.len() < protected.len() && glob_matches(&pattern, &protected[..pattern.len()])
+        })
     }
 
     /// Whether `word` names a protected path or a directory above one, so a
@@ -181,21 +611,58 @@ impl ProtectedFiles {
         let Some(path) = self.normalize_word(word) else {
             return false;
         };
-        let pattern = components(&path);
-        self.files.iter().chain(&self.dirs).any(|protected| {
-            let protected = components(protected);
-            pattern.len() < protected.len() && glob_matches(&pattern, &protected[..pattern.len()])
-        })
+        self.protected_or_ancestor_exact(&path)
+            || self.canonical_candidates(&path).iter().any(|candidate| {
+                self.protected_by_pattern(candidate) || self.protected_or_ancestor_exact(candidate)
+            })
+    }
+
+    fn secret_by_pattern(&self, path: &str) -> bool {
+        let pattern = components(path);
+        self.secrets
+            .iter()
+            .any(|secret| glob_matches(&pattern, &components(secret)))
+            || self.secret_dirs.iter().any(|dir| {
+                let dir = components(dir);
+                pattern.len() >= dir.len() && glob_matches(&pattern[..dir.len()], &dir)
+            })
     }
 
     /// Whether `word` names a file that must not be read (a glob counts when
-    /// it can match one).
+    /// it can match one). Also resolves post-startup symlinks & hardlinks.
     pub fn is_secret(&self, word: &str) -> bool {
         self.normalize_word(word).is_some_and(|path| {
-            let pattern = components(&path);
-            self.secrets
-                .iter()
-                .any(|secret| glob_matches(&pattern, &components(secret)))
+            self.secret_by_pattern(&path)
+                || self
+                    .canonical_candidates(&path)
+                    .iter()
+                    .any(|candidate| self.secret_by_pattern(candidate))
+                || self.matches_inode(&path, true)
+        })
+    }
+
+    fn secret_or_ancestor_exact(&self, path: &str) -> bool {
+        let pattern = components(path);
+        self.secrets.iter().any(|secret| {
+            let secret = components(secret);
+            pattern.len() <= secret.len() && glob_matches(&pattern, &secret[..pattern.len()])
+        }) || self.secret_dirs.iter().any(|dir| {
+            let dir = components(dir);
+            let prefix_len = pattern.len().min(dir.len());
+            glob_matches(&pattern[..prefix_len], &dir[..prefix_len])
+        })
+    }
+
+    /// A content copy of this directory can read a registered credential.
+    /// Metadata-only operations must keep using `is_secret` instead.
+    pub fn is_secret_or_ancestor(&self, word: &str) -> bool {
+        self.normalize_word(word).is_some_and(|path| {
+            self.secret_or_ancestor_exact(&path)
+                || self
+                    .canonical_candidates(&path)
+                    .iter()
+                    .any(|candidate| self.secret_or_ancestor_exact(candidate))
+                || self.matches_inode(&path, true)
         })
     }
 
@@ -239,8 +706,18 @@ impl ProtectedFiles {
         // host `std::path::absolute` would put the current drive in front
         // (`C:\home\u\…`), which these rules cannot read, so nothing was
         // registered (native W3 v48, 2026-10-19).
-        let unix_absolute = !self.backslash_separators && path.to_string_lossy().starts_with('/');
-        let absolute = if unix_absolute {
+        let path_str = path.to_string_lossy();
+        let unix_absolute = !self.backslash_separators && path_str.starts_with('/');
+        let windows_absolute = self.backslash_separators
+            && (path_str.starts_with(r"\\")
+                || path_str.starts_with("//")
+                || path_str.starts_with(r"\??\")
+                || path_str.starts_with("/??/")
+                || (path_str.len() >= 3
+                    && path_str.as_bytes()[0].is_ascii_alphabetic()
+                    && path_str.as_bytes()[1] == b':'
+                    && matches!(path_str.as_bytes()[2], b'\\' | b'/')));
+        let absolute = if unix_absolute || windows_absolute {
             path.to_path_buf()
         } else {
             std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -283,13 +760,21 @@ impl ProtectedFiles {
                 .unwrap_or(word),
             None => word,
         };
-        self.normalize_absolute(&expanded)
+        self.normalize_absolute(&expanded).or_else(|| {
+            let cwd = self.cwd.as_deref()?;
+            // Do not guess expansions or a foreign drive's relative paths.
+            if expanded.is_empty() || expanded.contains(['$', '~', '\0']) {
+                return None;
+            }
+            self.normalize_absolute(&format!("{cwd}/{expanded}"))
+        })
     }
 
-    /// A name whose shell expansion is already settled, resolved only
-    /// lexically: absolute as written. No `~` or `$HOME` expansion and no
-    /// refusal of `$` or `~` (a quoted `'~/x'` is a folder named `~`). `None`
-    /// for a relative name.
+    /// review #24796 item 2: a name whose shell expansion is already settled,
+    /// resolved only lexically: absolute as written, or joined to the
+    /// validated cwd. No `~` or `$HOME` expansion and no refusal of `$` or
+    /// `~` (a quoted `'~/x'` is a folder named `~`). `None` for a relative
+    /// name without a cwd.
     fn normalize_literal(&self, word: &str) -> Option<String> {
         let word = if self.backslash_separators {
             word.replace('\\', "/")
@@ -299,17 +784,49 @@ impl ProtectedFiles {
         if word.is_empty() || word.contains('\0') {
             return None;
         }
-        self.normalize_absolute(&word)
+        self.normalize_absolute(&word).or_else(|| {
+            let cwd = self.cwd.as_deref()?;
+            self.normalize_absolute(&format!("{cwd}/{word}"))
+        })
     }
 
-    /// Lexical normalization of an absolute path: separators, `.` and `..`,
-    /// case where the platform ignores it. `None` for a relative path.
+    /// Lexical normalization of an absolute path: separators, Windows
+    /// verbatim/device namespace prefixes (`\\?\`, `\\.\`, `\??\`,
+    /// `\\?\Global\`, `\\?\UNC\`), `.` and `..`, and case where the platform
+    /// ignores it. `None` for a relative path.
     fn normalize_absolute(&self, path: &str) -> Option<String> {
-        let path = if self.backslash_separators {
+        let mut path = if self.backslash_separators {
             path.replace('\\', "/")
         } else {
             path.to_string()
         };
+        if self.backslash_separators
+            && let Some(after) = path
+                .strip_prefix("//?/")
+                .or_else(|| path.strip_prefix("//./"))
+                .or_else(|| path.strip_prefix("/??/"))
+        {
+            let mut rest = after;
+            // Windows `\??\Global` / `\\?\Global\` is a symlink back to `\??`
+            // and can be chained; strip repeated `global/` hops (bounded).
+            for _ in 0..8 {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 7
+                    && bytes[..6].eq_ignore_ascii_case(b"global")
+                    && bytes[6] == b'/'
+                {
+                    rest = &rest[7..];
+                } else {
+                    break;
+                }
+            }
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"unc") && bytes[3] == b'/' {
+                path = format!("//{}", &rest[4..]);
+            } else {
+                path = rest.to_string();
+            }
+        }
         let (prefix, rest) = if let Some(rest) = path.strip_prefix('/') {
             (String::new(), rest)
         } else {
@@ -350,9 +867,8 @@ fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
 }
 
-/// One path component as a shell glob pattern against a name, with the matcher
-/// [`ProtectedFiles::is_protected`] uses.
-#[cfg(test)]
+/// judge-glob-redirect-state: one path component as a shell glob pattern
+/// against a name, with the matcher [`ProtectedFiles::is_protected`] uses.
 pub(crate) fn glob_component_matches(pattern: &str, name: &str) -> bool {
     WIDTHS
         .iter()
@@ -362,8 +878,8 @@ pub(crate) fn glob_component_matches(pattern: &str, name: &str) -> bool {
 /// Whether each component of `pattern` matches the component of `path` at
 /// the same depth (same count required), with shell glob characters.
 fn glob_matches(pattern: &[&str], path: &[&str]) -> bool {
-    // One width across the whole path, as one bash locale reads it; never a
-    // mix of the two within or between components.
+    // review #24860: one width across the whole path, as one bash locale reads
+    // it; never a mix of the two within or between components.
     pattern.len() == path.len()
         && WIDTHS.iter().any(|width| {
             pattern
@@ -417,7 +933,7 @@ impl GlobUnit for char {
 
 /// Shell glob for one path component in one [`Width`]: `*`, `?` and `[...]`
 /// (with `!` or `^` negation and ranges). An unterminated `[` is a literal
-/// character. A `?` or a class reads one unit of that width.
+/// character. A `?` or a class reads one unit of that width (review #24843).
 fn component_matches(pattern: &str, text: &str, width: Width) -> bool {
     match width {
         Width::Bytes => units_match(pattern.as_bytes(), text.as_bytes()),
@@ -439,8 +955,11 @@ fn units_match<T: GlobUnit>(pattern: &[T], text: &[T]) -> bool {
     {
         return pattern == text;
     }
-    // Bounded state-row DP avoids exponential backtracking on repeated `*`
-    // while preserving class and wildcard semantics.
+    // This matcher is on the default protection path. Recursive star
+    // backtracking allowed a short untrusted component to explore exponentially
+    // many paths. Keep the class semantics, but propagate a bounded state row.
+    // Collapse stars; after more than text.len() consuming atoms no match is
+    // possible. Thus at most 2*text.len()+1 state rows are needed.
     let mut states = vec![false; text.len() + 1];
     states[0] = true;
     let mut at = 0;
@@ -451,7 +970,8 @@ fn units_match<T: GlobUnit>(pattern: &[T], text: &[T]) -> bool {
                 at += 1;
             }
             for index in 1..states.len() {
-                states[index] |= states[index - 1];
+                let previous = states[index - 1];
+                states[index] |= previous;
             }
             continue;
         }
@@ -521,6 +1041,49 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 }
 
 static REGISTERED: RwLock<Option<Arc<ProtectedFiles>>> = RwLock::new(None);
+static OWNER_MODES: RwLock<Option<Arc<ProtectedFiles>>> = RwLock::new(None);
+
+/// Publish the minimum owner-mode paths separately from broad self protection.
+pub fn register_owner_modes(files: ProtectedFiles) {
+    if let Ok(mut slot) = OWNER_MODES.write() {
+        let mut files = files;
+        // An applied discovery/key change must not expose the still-live
+        // ledger or previously accepted signing material. Retire old path
+        // registrations only when the process restarts.
+        if let Some(previous) = slot.as_ref() {
+            for path in &previous.files {
+                push_unique(&mut files.files, path.clone());
+            }
+            for path in &previous.dirs {
+                push_unique(&mut files.dirs, path.clone());
+            }
+            for path in &previous.secrets {
+                push_unique(&mut files.secrets, path.clone());
+            }
+            for path in &previous.secret_dirs {
+                push_unique(&mut files.secret_dirs, path.clone());
+            }
+            #[cfg(unix)]
+            {
+                for id in &previous.file_inodes {
+                    if !files.file_inodes.contains(id) {
+                        files.file_inodes.push(*id);
+                    }
+                }
+                for id in &previous.secret_inodes {
+                    if !files.secret_inodes.contains(id) {
+                        files.secret_inodes.push(*id);
+                    }
+                }
+            }
+        }
+        *slot = Some(Arc::new(files));
+    }
+}
+
+pub fn registered_owner_modes() -> Option<Arc<ProtectedFiles>> {
+    OWNER_MODES.read().ok().and_then(|slot| slot.clone())
+}
 
 /// Register this process's protected files (the proxy, at start). A later
 /// call replaces the set.
@@ -538,6 +1101,75 @@ pub fn registered() -> Option<Arc<ProtectedFiles>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_globs_keep_semantics_without_recursive_star_explosion() {
+        for (pattern, text, expected) in [
+            ("a*?c", "abbc", true),
+            ("[a-c]", "b", true),
+            ("[!a-c]", "z", true),
+            ("[a-c]", "z", false),
+            ("[", "[", true),
+            ("[]", "[]", true),
+            ("*", "", true),
+            ("?", "", false),
+            ("a[b-d]e", "ace", true),
+        ] {
+            assert_eq!(
+                glob_component_matches(pattern, text),
+                expected,
+                "{pattern} {text}"
+            );
+        }
+        assert!(!glob_component_matches(
+            &format!("{}Z", "*".repeat(4096)),
+            "modelwarden"
+        ));
+        assert!(!glob_component_matches(&"*?".repeat(4096), "modelwarden"));
+        assert!(glob_component_matches(&"*".repeat(4096), "modelwarden"));
+    }
+
+    /// review #24843: a `?` or a class reads one byte or one whole character,
+    /// so a two-byte name (`é`) matches as bash matches it in either locale.
+    #[test]
+    fn a_wildcard_or_class_matches_one_byte_or_one_whole_character() {
+        for (pattern, text, expected) in [
+            ("caf?", "café", true),
+            ("caf??", "café", true),
+            ("caf[é]", "café", true),
+            ("caf[!e]", "café", true),
+            ("caf[^e]", "café", true),
+            ("caf[a-zé]", "café", true),
+            ("caf[!é]", "café", false),
+            ("caf[e]", "café", false),
+            ("caf?x", "café", false),
+            ("é*", "école", true),
+            ("e*", "école", false),
+            ("[ée]cole", "école", true),
+            ("x?y", "x€y", true),
+            // review #24860: never a mix of widths within a component.
+            ("???", "éé", false),
+            ("??", "éé", true),
+            ("????", "éé", true),
+        ] {
+            assert_eq!(
+                glob_component_matches(pattern, text),
+                expected,
+                "{pattern} {text}"
+            );
+        }
+    }
+
+    /// review #24860: one width across the whole path, never byte in one
+    /// component and character in another.
+    #[test]
+    fn a_path_glob_holds_one_width_across_its_components() {
+        let path = ["var", "tmp", "mw-k72-é", "é"];
+        assert!(glob_matches(&["var", "tmp", "mw-k72-?", "?"], &path));
+        assert!(glob_matches(&["var", "tmp", "mw-k72-??", "??"], &path));
+        assert!(!glob_matches(&["var", "tmp", "mw-k72-?", "??"], &path));
+        assert!(!glob_matches(&["var", "tmp", "mw-k72-??", "?"], &path));
+    }
 
     fn set() -> ProtectedFiles {
         let mut set = ProtectedFiles::with_platform(Some(Path::new("/home/u")), false, false);
@@ -606,6 +1238,7 @@ mod tests {
             "session-mode-policy.json",
             "session-mode.key",
             "judge-user-memory.json",
+            "dashboard-sessions.json",
         ] {
             let path = root.join(name);
             assert!(set.is_protected(&path.to_string_lossy()), "{name}");
@@ -631,50 +1264,148 @@ mod tests {
         );
         assert!(set.is_secret(&root.join("session-mode.key").to_string_lossy()));
         assert!(set.is_secret(&root.join("judge-user-memory.json").to_string_lossy()));
+        assert!(set.is_secret(&root.join("dashboard-sessions.json").to_string_lossy()));
         assert!(!set.is_secret(&root.join("config.json").to_string_lossy()));
     }
 
+    /// The owner-mode set is registered at every start, whether or not the
+    /// broad install protection is on, so the dashboard sign-ins file is
+    /// guarded by default (U1).
     #[test]
-    fn a_wildcard_or_class_matches_one_byte_or_one_whole_character() {
-        for (pattern, text, expected) in [
-            ("caf?", "café", true),
-            ("caf??", "café", true),
-            ("caf[é]", "café", true),
-            ("caf[!e]", "café", true),
-            ("caf[^e]", "café", true),
-            ("caf[a-zé]", "café", true),
-            ("caf[!é]", "café", false),
-            ("caf[e]", "café", false),
-            ("caf?x", "café", false),
-            ("é*", "école", true),
-            ("e*", "école", false),
-            ("[ée]cole", "école", true),
-            ("x?y", "x€y", true),
-            // Never a mix of widths within a component.
-            ("???", "éé", false),
-            ("??", "éé", true),
-            ("????", "éé", true),
-        ] {
-            assert_eq!(
-                glob_component_matches(pattern, text),
-                expected,
-                "{pattern} {text}"
-            );
+    fn the_always_on_set_keeps_the_dashboard_sessions_file_secret() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let set = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None);
+        let file = root.join(DASHBOARD_SESSIONS_FILE);
+        assert!(set.is_secret(&file.to_string_lossy()));
+        assert!(set.is_protected(&file.to_string_lossy()));
+        assert!(
+            set.paths()
+                .iter()
+                .any(|shown| shown.ends_with("dashboard-sessions.json"))
+        );
+    }
+
+    /// Codex stale-trust B3 (review #23675): the hook-check report store is kept in both sets, like the
+    /// sessions file; its loss would silently clear red reports.
+    #[test]
+    fn both_sets_keep_the_client_status_store() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = root.join(crate::client_status::STORE_FILE);
+        let install =
+            ProtectedFiles::for_install(&root.join("config.json"), &root.join("client.json"), None);
+        let owner = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None);
+        for set in [&install, &owner] {
+            assert!(set.is_secret(&store.to_string_lossy()));
+            assert!(set.is_protected(&store.to_string_lossy()));
+            assert!(!set.is_protected(&root.join("unrelated-notes.txt").to_string_lossy()));
         }
-        assert!(!glob_component_matches(
-            &format!("{}Z", "*".repeat(4096)),
-            "modelwarden"
-        ));
-        assert!(!glob_component_matches(&"*?".repeat(4096), "modelwarden"));
-        assert!(glob_component_matches(&"*".repeat(4096), "modelwarden"));
     }
 
     #[test]
-    fn a_path_glob_holds_one_width_across_its_components() {
-        let path = ["var", "tmp", "mw-k72-é", "é"];
-        assert!(glob_matches(&["var", "tmp", "mw-k72-?", "?"], &path));
-        assert!(glob_matches(&["var", "tmp", "mw-k72-??", "??"], &path));
-        assert!(!glob_matches(&["var", "tmp", "mw-k72-?", "??"], &path));
-        assert!(!glob_matches(&["var", "tmp", "mw-k72-??", "?"], &path));
+    fn windows_verbatim_and_device_prefixes_never_bypass_protection_seeded() {
+        let mut set = ProtectedFiles::with_platform(Some(Path::new(r"C:\Users\Alice")), true, true);
+        set.add_file(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\modelwarden\config.json",
+        ));
+        set.add_secret(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\modelwarden\session-mode.key",
+        ));
+        set.add_secret(Path::new(r"\\filesrv\mw\secrets\session-mode.key"));
+
+        // Deterministic seeded sweep across Windows verbatim/device prefixes,
+        // Global hops, case permutations, slash mixtures, and `..` traversals.
+        let seed: u64 = 0x5749_4E56_4552_4201;
+        let mut state = seed;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let prefixes = [
+            r"\\?\",
+            r"\\.\",
+            r"\??\",
+            "//?/",
+            "//./",
+            "/??/",
+            r"\\?\Global\",
+            r"\\.\GLOBAL\",
+            r"\\?\Global\Global\",
+            "",
+        ];
+        let drives = ["C:", "c:"];
+        let base_segs = ["Users", "Alice", "AppData", "Roaming", "modelwarden"];
+        let secret_file = "session-mode.key";
+        let protected_file = "config.json";
+
+        for iter in 0..256 {
+            let pfx = prefixes[(next_u64() as usize) % prefixes.len()];
+            let drv = drives[(next_u64() as usize) % drives.len()];
+            let sep = if (next_u64() & 1) == 0 { '\\' } else { '/' };
+            let insert_dotdot = (next_u64() & 3) == 0;
+
+            let mut segs: Vec<String> = base_segs
+                .iter()
+                .map(|s| {
+                    if (next_u64() & 1) == 0 {
+                        s.to_ascii_uppercase()
+                    } else {
+                        s.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            if insert_dotdot {
+                segs.insert(2, "decoy".to_string());
+                segs.insert(3, "..".to_string());
+            }
+
+            let mut make = |leaf: &str| {
+                let mut out = format!("{pfx}{drv}{sep}");
+                for seg in &segs {
+                    let s = if (next_u64() & 1) == 0 { '\\' } else { '/' };
+                    out.push_str(seg);
+                    out.push(s);
+                }
+                out.push_str(leaf);
+                out
+            };
+
+            let cand_prot = make(protected_file);
+            assert!(
+                set.is_protected(&cand_prot),
+                "seed={seed:#x} iter={iter}: Windows verbatim/device protected path bypassed: {cand_prot}"
+            );
+            let cand_sec = make(secret_file);
+            assert!(
+                set.is_secret(&cand_sec),
+                "seed={seed:#x} iter={iter}: Windows verbatim/device secret path bypassed: {cand_sec}"
+            );
+            let cand_benign = make("notes.txt");
+            assert!(
+                !set.is_protected(&cand_benign) && !set.is_secret(&cand_benign),
+                "seed={seed:#x} iter={iter}: benign sibling falsely matched: {cand_benign}"
+            );
+        }
+
+        // Extended UNC forms must match registered UNC secrets identically.
+        for unc in [
+            r"\\?\UNC\filesrv\mw\secrets\session-mode.key",
+            r"\\.\unc\FILESRV\mw\secrets\session-mode.key",
+            r"\\?\Global\UNC\filesrv\mw\secrets\session-mode.key",
+            "//?/UNC/filesrv/mw/secrets/session-mode.key",
+        ] {
+            assert!(
+                set.is_secret(unc),
+                "Windows verbatim UNC secret path bypassed: {unc}"
+            );
+        }
+
+        // Multi-byte UTF-8 paths after verbatim prefix must never panic on ASCII slicing.
+        assert!(!set.is_protected(r"\\?\éééééé\notes.txt"));
+        assert!(!set.is_protected(r"\\?\中文路径\notes.txt"));
     }
 }

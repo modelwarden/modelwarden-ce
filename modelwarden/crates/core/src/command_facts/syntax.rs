@@ -19,6 +19,8 @@
 //! bounded by [`Budget`] (D10): when it runs out, everything parsed before
 //! the cut is kept and a `Budget` gap covers the rest.
 
+use std::collections::HashMap;
+
 use crate::command_ast::{RedirectionKind, Span};
 use crate::command_facts::model::{CompoundKind, GapKind};
 
@@ -114,7 +116,7 @@ pub struct TolerantParse {
     /// A comment starts where a token would; a backslash-newline before it
     /// is a line continuation, so `a\` then `#b` on the next line is one
     /// word. Heredoc bodies and quoted text hold no comments. Only a parse
-    /// without gaps lists them all.
+    /// without gaps lists them all (`chmod_suid`, Reviewer 2026-11-15).
     pub comments: Vec<Span>,
 }
 
@@ -193,8 +195,8 @@ pub struct FactsCompound {
     pub words: Vec<FactsWord>,
     pub redirections: Vec<FactsRedirection>,
     /// The parse budget ran out inside the compound, so its bodies hold only
-    /// what was parsed (the walker reads a cut compound as one that may set
-    /// any variable).
+    /// what was parsed (batch item 2 (a): the walker reads a cut compound as
+    /// one that may set any variable).
     pub cut: bool,
 }
 
@@ -206,7 +208,7 @@ pub struct FactsWord {
     /// False when the word's runtime value depends on expansion.
     pub literal: bool,
     pub expansions: Vec<FactsExpansion>,
-    /// Round 3: the word starts with an unquoted `~/`
+    /// Round 3 (C1, review #15269): the word starts with an unquoted `~/`
     /// and nothing else in it expands, so its value is the home folder of
     /// the shell that expands it followed by the rest (`value` keeps the
     /// `~`). The word stays non-literal: only the walker decides where the
@@ -271,7 +273,7 @@ pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
     } else {
         (source.len(), false)
     };
-    let list = if budget.is_exhausted() {
+    let mut list = if budget.is_exhausted() {
         shared.cut = Some(0);
         empty_list(0)
     } else {
@@ -285,8 +287,9 @@ pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
             shared: &mut shared,
             lookahead: None,
             case_body: 0,
+            pending_heredocs: Vec::new(),
         };
-        match parser.parse_list(None) {
+        let list = match parser.parse_list(None) {
             Ok((list, _)) => list,
             Err(Fail::Gap { kind, span }) => {
                 parser.record_gap(
@@ -299,8 +302,11 @@ pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
                 empty_list(0)
             }
             Err(Fail::Budget) => empty_list(0),
-        }
+        };
+        parser.record_unterminated_heredocs();
+        list
     };
+    attach_heredocs_list(&mut list, &mut shared.resolved_heredocs);
     let budget_exhausted = budget.is_exhausted();
     if budget_exhausted {
         let cut = shared.cut.unwrap_or(end).min(source.len());
@@ -339,6 +345,22 @@ fn empty_list(at: usize) -> FactsList {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+    span: Span,
+}
+
+struct ResolvedHeredoc {
+    span: Span,
+    body: String,
+    body_span: Span,
+    substitutions: Vec<FactsList>,
+    substitution_spans: Vec<Span>,
+}
+
 #[derive(Default)]
 struct Shared {
     gaps: Vec<SyntaxGap>,
@@ -346,6 +368,8 @@ struct Shared {
     cut: Option<usize>,
     /// See [`TolerantParse::comments`].
     comments: Vec<Span>,
+    /// Consumed heredocs keyed by their redirection `span.start`.
+    resolved_heredocs: HashMap<usize, ResolvedHeredoc>,
 }
 
 enum Fail {
@@ -354,6 +378,21 @@ enum Fail {
 }
 
 type PResult<T> = Result<T, Fail>;
+
+/// Where the `$` at `pos` opens: `pos` itself, or, when backslash-newlines
+/// follow the `$`, the position just before the character after them, so the
+/// opener (`(`, `((`, `{`) is at the result plus one either way. bash and
+/// dash drop the continuations first, in double quotes, `${…}` data and
+/// heredoc bodies too, so `"$\<newline>(cmd)"` runs `cmd` (Reviewer, Reviewer
+/// ef66c36c via #28347; probed in bash 5.3, dash and zsh 5.9). zsh keeps that
+/// text in double quotes; reading it as a substitution only over-reports.
+fn dollar_base(source: &str, pos: usize, end: usize) -> usize {
+    let mut at = pos + 1;
+    while source[at..end].starts_with("\\\n") {
+        at += 2;
+    }
+    at - 1
+}
 
 fn malformed(start: usize, end: usize) -> Fail {
     Fail::Gap {
@@ -423,7 +462,6 @@ struct ListBuilder {
     pipelines: Vec<FactsPipeline>,
     operators: Vec<FactsListOp>,
     trailing_operator: Option<FactsListOp>,
-    pending_heredocs: Vec<(usize, usize, usize)>,
     pending_separator: Option<FactsListOp>,
     pending_separator_is_explicit: bool,
     /// Start of the item being parsed, for gap recovery.
@@ -449,6 +487,10 @@ struct Parser<'source, 'state> {
     lookahead: Option<Token>,
     /// Open `case` item bodies; inside one, `;;`, `;&` and `;;&` are tokens.
     case_body: usize,
+    /// Line-scoped FIFO queue of heredocs waiting for the next physical newline.
+    /// Shared across `( ... )`, `{ ...; }`, compound commands, and pipelines on
+    /// the same physical line (Bug 1).
+    pending_heredocs: Vec<PendingHeredoc>,
 }
 
 impl<'source> Parser<'source, '_> {
@@ -498,6 +540,7 @@ impl<'source> Parser<'source, '_> {
             shared: &mut *self.shared,
             lookahead: None,
             case_body: 0,
+            pending_heredocs: Vec::new(),
         })
     }
 
@@ -511,7 +554,6 @@ impl<'source> Parser<'source, '_> {
             pipelines: Vec::new(),
             operators: Vec::new(),
             trailing_operator: None,
-            pending_heredocs: Vec::new(),
             pending_separator: None,
             pending_separator_is_explicit: false,
             item_start: None,
@@ -645,15 +687,6 @@ impl<'source> Parser<'source, '_> {
         b.item_start = Some(item_start);
         let pipeline = self.parse_pipeline()?;
         b.item_start = None;
-        let pipeline_index = b.pipelines.len();
-        for (command_index, command) in pipeline.commands.iter().enumerate() {
-            for (redirection_index, redirection) in command.redirections().iter().enumerate() {
-                if redirection.heredoc.is_some() {
-                    b.pending_heredocs
-                        .push((pipeline_index, command_index, redirection_index));
-                }
-            }
-        }
         if !b.pipelines.is_empty() {
             b.operators
                 .push(b.pending_separator.take().unwrap_or(FactsListOp::Sequence));
@@ -688,23 +721,21 @@ impl<'source> Parser<'source, '_> {
             }
             Some(TokenKind::Newline) => {
                 self.next_token()?;
-                self.consume_heredocs(b)?;
                 b.pending_separator = Some(FactsListOp::Sequence);
                 b.pending_separator_is_explicit = false;
             }
-            None => {
-                self.unterminated_heredocs(b);
+            None if stop.is_none() => {
+                self.record_unterminated_heredocs();
             }
             _ => {}
         }
 
-        if b.pending_separator.is_some() && !b.pending_heredocs.is_empty() {
+        if b.pending_separator.is_some() && !self.pending_heredocs.is_empty() {
             match self.peek_kind()? {
                 Some(TokenKind::Newline) => {
                     self.next_token()?;
-                    self.consume_heredocs(b)?;
                 }
-                None => self.unterminated_heredocs(b),
+                None if stop.is_none() => self.record_unterminated_heredocs(),
                 _ => {}
             }
         }
@@ -720,14 +751,9 @@ impl<'source> Parser<'source, '_> {
         }
     }
 
-    fn unterminated_heredocs(&mut self, b: &mut ListBuilder) {
-        if let Some(&(pipeline_index, command_index, redirection_index)) =
-            b.pending_heredocs.first()
-        {
-            let start = b.pipelines[pipeline_index].commands[command_index].redirections()
-                [redirection_index]
-                .span
-                .start;
+    fn record_unterminated_heredocs(&mut self) {
+        if let Some(first) = self.pending_heredocs.first() {
+            let start = first.span.start;
             self.record_gap(
                 Span {
                     start,
@@ -735,7 +761,7 @@ impl<'source> Parser<'source, '_> {
                 },
                 GapKind::Malformed,
             );
-            b.pending_heredocs.clear();
+            self.pending_heredocs.clear();
         }
     }
 
@@ -832,6 +858,10 @@ impl<'source> Parser<'source, '_> {
                     stack.push(Frame::Backtick);
                     i += 1;
                 }
+                b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                    i = skip_ansi_c_quote(self.source, i, self.end)
+                        .map_or(self.end, |close| close + 1);
+                }
                 b'$' if bytes.get(i + 1) == Some(&b'(') => {
                     stack.push(Frame::Paren);
                     i += 2;
@@ -866,10 +896,21 @@ impl<'source> Parser<'source, '_> {
                 }
                 b';' | b'&' | b'|' if top_level => break i,
                 b'\n' if top_level => {
-                    if heredocs.is_empty() {
+                    if heredocs.is_empty() && self.pending_heredocs.is_empty() {
                         break i;
                     }
-                    break self.skip_heredoc_bodies(i + 1, &heredocs);
+                    if !heredocs.is_empty() {
+                        let mut combined: Vec<(String, bool)> = self
+                            .pending_heredocs
+                            .drain(..)
+                            .map(|h| (h.delimiter, h.strip_tabs))
+                            .collect();
+                        combined.extend(heredocs);
+                        break self.skip_heredoc_bodies(i + 1, &combined);
+                    }
+                    // Leave `\n` to be consumed by `next_token()`, which drains
+                    // `self.pending_heredocs` and parses any unquoted expansions.
+                    break i;
                 }
                 b'#' if top_level && (i == from || bytes[i - 1].is_ascii_whitespace()) => {
                     i = self.source[i..self.end]
@@ -1013,7 +1054,7 @@ impl<'source> Parser<'source, '_> {
                 return self.finish_data_compound(CompoundKind::Arith, first.span, vec![word]);
             }
             TokenKind::Word(word)
-                if word.raw == "[["
+                if is_unquoted_keyword_word(word, "[[")
                     && find_test_close(self.source, first.span.end, self.end).is_some_and(
                         |close| test_has_operators(self.source, first.span.end, close),
                     ) =>
@@ -1028,7 +1069,7 @@ impl<'source> Parser<'source, '_> {
                 return self.parse_keyword_compound();
             }
             TokenKind::Word(word)
-                if word.raw == "[["
+                if is_unquoted_keyword_word(word, "[[")
                     && find_test_close(self.source, first.span.end, self.end).is_none() =>
             {
                 // `[[` that never closes.
@@ -1043,7 +1084,7 @@ impl<'source> Parser<'source, '_> {
         let mut program: Option<FactsWord> = None;
         let mut args: Vec<FactsWord> = Vec::new();
         let mut redirections = Vec::new();
-        let mut group: Option<(CompoundKind, FactsList)> = None;
+        let mut group: Option<(CompoundKind, FactsList, bool)> = None;
 
         loop {
             let token = match self.peek_token() {
@@ -1092,9 +1133,9 @@ impl<'source> Parser<'source, '_> {
                     if program.is_none() && group.is_none() =>
                 {
                     match self.parse_group() {
-                        Ok((shape, list, span)) => {
+                        Ok((shape, list, span, cut)) => {
                             end = span.end;
-                            group = Some((shape, list));
+                            group = Some((shape, list, cut));
                         }
                         Err(fail) => return Err(fail),
                     }
@@ -1134,7 +1175,7 @@ impl<'source> Parser<'source, '_> {
                             let rest = self.source[token.span.end..self.end]
                                 .trim_start_matches([' ', '\t']);
                             if rest.starts_with(')') {
-                                // `name `: a function definition.
+                                // `name ()`: a function definition.
                                 let name = program.take().expect("program is set");
                                 return self.parse_function_def(name);
                             }
@@ -1194,14 +1235,14 @@ impl<'source> Parser<'source, '_> {
 
         let span = Span { start, end };
         Ok(match group {
-            Some((shape, list)) => FactsCommand::Compound(FactsCompound {
+            Some((shape, list, cut)) => FactsCommand::Compound(FactsCompound {
                 shape,
                 span,
                 assignments,
                 bodies: vec![list],
                 words: Vec::new(),
                 redirections,
-                cut: false,
+                cut,
             }),
             None => FactsCommand::Simple(FactsSimple {
                 span,
@@ -1286,7 +1327,10 @@ impl<'source> Parser<'source, '_> {
         })
     }
 
-    fn parse_group(&mut self) -> PResult<(CompoundKind, FactsList, Span)> {
+    /// A `( … )` or `{ … }` group: its shape, its list, its span, and whether
+    /// the parse budget cut it (batch item 2 (a), review #25515: the same
+    /// `FactsCompound::cut` as the keyword compounds).
+    fn parse_group(&mut self) -> PResult<(CompoundKind, FactsList, Span, bool)> {
         let open = self.next_token()?.expect("group token was peeked");
         let (shape, closing) = match open.kind {
             TokenKind::OpenParen => (CompoundKind::Subshell, Closing::Paren),
@@ -1307,7 +1351,7 @@ impl<'source> Parser<'source, '_> {
                 start: open.span.start,
                 end: list.span.end,
             };
-            return Ok((shape, list, span));
+            return Ok((shape, list, span, true));
         };
         if list.pipelines.is_empty() {
             return Err(malformed(open.span.start, close.end));
@@ -1330,6 +1374,7 @@ impl<'source> Parser<'source, '_> {
                 start: open.span.start,
                 end: close.end,
             },
+            false,
         ))
     }
 
@@ -1373,18 +1418,27 @@ impl<'source> Parser<'source, '_> {
             start: operator.span.start,
             end: target.span.end,
         };
-        let heredoc = matches!(kind, RedirectionKind::Heredoc).then(|| FactsHeredoc {
-            delimiter: target.value.clone(),
-            quoted: delimiter_is_quoted(&target.raw),
-            strip_tabs,
-            span,
-            body: String::new(),
-            body_span: Span {
-                start: span.end,
-                end: span.end,
-            },
-            substitutions: Vec::new(),
-            substitution_spans: Vec::new(),
+        let heredoc = matches!(kind, RedirectionKind::Heredoc).then(|| {
+            let quoted = delimiter_is_quoted(&target.raw);
+            self.pending_heredocs.push(PendingHeredoc {
+                delimiter: target.value.clone(),
+                strip_tabs,
+                quoted,
+                span,
+            });
+            FactsHeredoc {
+                delimiter: target.value.clone(),
+                quoted,
+                strip_tabs,
+                span,
+                body: String::new(),
+                body_span: Span {
+                    start: span.end,
+                    end: span.end,
+                },
+                substitutions: Vec::new(),
+                substitution_spans: Vec::new(),
+            }
         });
         Ok(FactsRedirection {
             span,
@@ -1395,26 +1449,19 @@ impl<'source> Parser<'source, '_> {
         })
     }
 
-    fn consume_heredocs(&mut self, b: &mut ListBuilder) -> PResult<()> {
-        if b.pending_heredocs.is_empty() {
+    fn consume_pending_heredocs(&mut self) -> PResult<()> {
+        if self.pending_heredocs.is_empty() {
             return Ok(());
         }
-        let pending = std::mem::take(&mut b.pending_heredocs);
-        for (pipeline_index, command_index, redirection_index) in pending {
-            let (delimiter, strip_tabs, quoted, start) = {
-                let heredoc = heredoc_of(
-                    &b.pipelines,
-                    pipeline_index,
-                    command_index,
-                    redirection_index,
-                );
-                (
-                    heredoc.delimiter.clone(),
-                    heredoc.strip_tabs,
-                    heredoc.quoted,
-                    heredoc.span.start,
-                )
-            };
+        let pending = std::mem::take(&mut self.pending_heredocs);
+        for item in pending {
+            let PendingHeredoc {
+                delimiter,
+                strip_tabs,
+                quoted,
+                span,
+            } = item;
+            let start = span.start;
             let body_start = self.pos;
             let mut cursor = self.pos;
             let terminator = loop {
@@ -1456,28 +1503,22 @@ impl<'source> Parser<'source, '_> {
                 self.parse_heredoc_expansions(body_start, body_end)?
             };
             let body = self.source[body_start..body_end].to_string();
-            let redirection = redirection_of_mut(
-                &mut b.pipelines,
-                pipeline_index,
-                command_index,
-                redirection_index,
-            );
-            redirection.span.end = terminator_end;
-            let heredoc = redirection
-                .heredoc
-                .as_mut()
-                .expect("pending heredoc has metadata");
-            heredoc.span = Span {
+            self.shared.resolved_heredocs.insert(
                 start,
-                end: terminator_end,
-            };
-            heredoc.body = body;
-            heredoc.body_span = Span {
-                start: body_start,
-                end: body_end,
-            };
-            heredoc.substitutions = substitutions;
-            heredoc.substitution_spans = substitution_spans;
+                ResolvedHeredoc {
+                    span: Span {
+                        start,
+                        end: terminator_end,
+                    },
+                    body,
+                    body_span: Span {
+                        start: body_start,
+                        end: body_end,
+                    },
+                    substitutions,
+                    substitution_spans,
+                },
+            );
             self.pos = terminator_end;
         }
         Ok(())
@@ -1521,6 +1562,10 @@ impl<'source> Parser<'source, '_> {
                 cursor = skip_escape(self.source, cursor, end);
                 continue;
             }
+            if quotes && !in_double && rest.starts_with("$'") {
+                cursor = skip_ansi_c_quote(self.source, cursor, end).map_or(end, |close| close + 1);
+                continue;
+            }
             if quotes && byte == b'\'' && !in_double {
                 cursor = rest[1..]
                     .find('\'')
@@ -1532,15 +1577,31 @@ impl<'source> Parser<'source, '_> {
                 cursor += 1;
                 continue;
             }
-            if rest.starts_with("$((") {
-                let Some(close) = find_arith_close(self.source, cursor + 3, end) else {
+            let base = if byte == b'$' {
+                dollar_base(self.source, cursor, end)
+            } else {
+                cursor
+            };
+            let opener = if byte == b'$' {
+                &self.source[base + 1..end]
+            } else {
+                ""
+            };
+            let (opens_paren, opens_arith, opens_brace) = (
+                opener.starts_with('('),
+                opener.starts_with("(("),
+                opener.starts_with('{'),
+            );
+            if opens_arith {
+                let Some(close) = find_arith_close(self.source, base + 3, end) else {
                     // The failed search read to the end: charge it, so a run
                     // of unclosed openers costs budget, not quadratic time
                     // (Wave F, final blind review).
                     self.charge(end.saturating_sub(cursor), cursor)?;
                     // `$((` that is not arithmetic: a substitution of a group.
-                    expansions.push(self.substitution(
+                    expansions.push(self.substitution_at(
                         cursor,
+                        base,
                         end,
                         FactsExpansionKind::CommandSubstitution,
                     )?);
@@ -1549,30 +1610,49 @@ impl<'source> Parser<'source, '_> {
                         .map_or(end, |expansion| expansion.span.end);
                     continue;
                 };
-                expansions.extend(self.scan_data(cursor + 3, close, quotes, depth + 1)?);
+                expansions.extend(self.scan_data(base + 3, close, quotes, depth + 1)?);
                 cursor = close + 2;
                 continue;
             }
-            if rest.starts_with("$(") {
-                let expansion =
-                    self.substitution(cursor, end, FactsExpansionKind::CommandSubstitution)?;
+            if opens_paren {
+                let expansion = self.substitution_at(
+                    cursor,
+                    base,
+                    end,
+                    FactsExpansionKind::CommandSubstitution,
+                )?;
                 cursor = expansion.span.end;
                 expansions.push(expansion);
                 continue;
             }
-            if rest.starts_with("${") {
+            if opens_brace {
                 // Landing-2 review L1: bash 5.3's `${ list; }` and
                 // `${| list; }` here (a heredoc body, a `${v:-…}` default) run
                 // `list` in the shell that expands them. Its commands are
                 // parsed like a substitution's, so every execution is seen.
-                let funsub = matches!(rest.as_bytes().get(2), Some(b' ' | b'\t' | b'\n' | b'|'));
+                let funsub = matches!(
+                    self.source.as_bytes().get(base + 2),
+                    Some(b' ' | b'\t' | b'\n' | b'|')
+                );
                 // An unclosed `${` is plain data here, as in the strict
                 // heredoc scan.
-                match find_brace_close(self.source, cursor + 2, end) {
+                match find_brace_close(self.source, base + 2, end) {
                     Some(close) if funsub => {
-                        let body_start = cursor + 2 + usize::from(rest.as_bytes()[2] == b'|');
+                        let body_start =
+                            base + 2 + usize::from(self.source.as_bytes()[base + 2] == b'|');
                         let mut nested = self.nested(body_start, close, false)?;
                         let (body, _) = nested.parse_list(None)?;
+                        let unconsumed = std::mem::take(&mut nested.pending_heredocs);
+                        if let Some(first) = unconsumed.first() {
+                            self.record_gap(
+                                Span {
+                                    start: first.span.start,
+                                    end: self.end,
+                                },
+                                GapKind::Malformed,
+                            );
+                            self.pending_heredocs.extend(unconsumed);
+                        }
                         expansions.push(FactsExpansion {
                             span: Span {
                                 start: cursor,
@@ -1584,7 +1664,7 @@ impl<'source> Parser<'source, '_> {
                         cursor = close + 1;
                     }
                     Some(close) => {
-                        expansions.extend(self.scan_data(cursor + 2, close, quotes, depth + 1)?);
+                        expansions.extend(self.scan_data(base + 2, close, quotes, depth + 1)?);
                         cursor = close + 1;
                     }
                     None => {
@@ -1592,7 +1672,7 @@ impl<'source> Parser<'source, '_> {
                         // run of unclosed `${` costs budget, not quadratic
                         // time (Wave F, final blind review).
                         self.charge(end.saturating_sub(cursor), cursor)?;
-                        cursor += 2;
+                        cursor = base + 2;
                     }
                 }
                 continue;
@@ -1633,9 +1713,36 @@ impl<'source> Parser<'source, '_> {
         end: usize,
         kind: FactsExpansionKind,
     ) -> PResult<FactsExpansion> {
+        self.substitution_at(start, start, end, kind)
+    }
+
+    /// A substitution whose opener is at `base + 1` ([`dollar_base`]); its
+    /// span starts at `start`.
+    fn substitution_at(
+        &mut self,
+        start: usize,
+        base: usize,
+        end: usize,
+        kind: FactsExpansionKind,
+    ) -> PResult<FactsExpansion> {
         let truncated = self.truncated && end == self.end;
-        let mut nested = self.nested(start + 2, end, truncated)?;
+        let mut nested = self.nested(base + 2, end, truncated)?;
         let (body, close) = nested.parse_list(Some(Closing::Paren))?;
+        let unconsumed = std::mem::take(&mut nested.pending_heredocs);
+        if let Some(first) = unconsumed.first() {
+            // Bash vs dash disagree when a heredoc crosses `)` out of `$(...)`:
+            // fail closed with a Malformed gap AND bubble the heredoc so the
+            // enclosing physical newline consumes its body instead of swallowing
+            // later commands into an unclosed quote inside the body (Bug 1).
+            self.record_gap(
+                Span {
+                    start: first.span.start,
+                    end: self.end,
+                },
+                GapKind::Malformed,
+            );
+            self.pending_heredocs.extend(unconsumed);
+        }
         // Without a close the budget ran out inside: keep what was parsed.
         let end = close.map_or(body.span.end, |close| close.end);
         Ok(FactsExpansion {
@@ -1661,6 +1768,7 @@ impl<'source> Parser<'source, '_> {
         }
         let mut nested = self.nested(start + 1, close, false)?;
         let (body, _) = nested.parse_list(None)?;
+        nested.record_unterminated_heredocs();
         Ok(Some(FactsExpansion {
             span: Span {
                 start,
@@ -1684,11 +1792,18 @@ impl<'source> Parser<'source, '_> {
     }
 
     fn next_token(&mut self) -> PResult<Option<Token>> {
-        if let Some(token) = self.lookahead.take() {
-            Ok(Some(token))
+        let token = if let Some(token) = self.lookahead.take() {
+            Some(token)
         } else {
-            self.lex_token()
+            self.lex_token()?
+        };
+        if let Some(ref tok) = token
+            && matches!(tok.kind, TokenKind::Newline)
+            && !self.pending_heredocs.is_empty()
+        {
+            self.consume_pending_heredocs()?;
         }
+        Ok(token)
     }
 
     fn lex_token(&mut self) -> PResult<Option<Token>> {
@@ -1857,8 +1972,12 @@ impl<'source> Parser<'source, '_> {
                     .chars()
                     .next()
                     .expect("checked remainder");
-                value.push(escaped);
-                self.pos += escaped.len_utf8();
+                if escaped == '\n' {
+                    self.pos += 1;
+                } else {
+                    value.push(escaped);
+                    self.pos += escaped.len_utf8();
+                }
             } else {
                 value.push(ch);
                 self.pos += ch.len_utf8();
@@ -1988,8 +2107,10 @@ impl<'source> Parser<'source, '_> {
                 break;
             }
 
-            if quote.is_none() && remaining.starts_with("$'") {
-                self.lex_ansi_c(&mut value)?;
+            if quote.is_none()
+                && let Some(ansi_body_start) = ansi_c_opener(self.source, self.pos, self.end)
+            {
+                self.lex_ansi_c(self.pos, ansi_body_start, &mut value, &mut literal)?;
                 continue;
             }
 
@@ -2101,6 +2222,14 @@ impl<'source> Parser<'source, '_> {
                             value.push(ch);
                             self.pos += 1;
                         }
+                        '~' if is_assignment_tilde_position(&self.source[start..self.pos]) => {
+                            // POSIX shells expand an unquoted `~` right after `=`
+                            // or `:` in an assignment-shaped word (`FOO=~/secret`,
+                            // `PATH=~/bin:~/other`), so the word is not literal.
+                            literal = false;
+                            value.push(ch);
+                            self.pos += 1;
+                        }
                         _ => {
                             value.push(ch);
                             self.pos += ch.len_utf8();
@@ -2167,9 +2296,14 @@ impl<'source> Parser<'source, '_> {
     }
 
     /// `$'…'`: ANSI-C quoting, decoded into the word's value.
-    fn lex_ansi_c(&mut self, value: &mut String) -> PResult<()> {
-        let start = self.pos;
-        let mut cursor = start + 2;
+    fn lex_ansi_c(
+        &mut self,
+        start: usize,
+        body_start: usize,
+        value: &mut String,
+        literal: &mut bool,
+    ) -> PResult<()> {
+        let mut cursor = body_start;
         loop {
             if cursor >= self.end {
                 return Err(malformed(start, self.end));
@@ -2186,8 +2320,22 @@ impl<'source> Parser<'source, '_> {
                 '\0' => return Err(malformed(cursor, cursor + 1)),
                 '\\' => {
                     let (decoded, after) = decode_ansi_c_escape(self.source, cursor + 1, self.end);
-                    if let Some(decoded) = decoded {
-                        value.push(decoded);
+                    match decoded {
+                        AnsiCDecoded::Char(ch) => value.push(ch),
+                        AnsiCDecoded::Nul => {
+                            // `execve` C-truncates arguments at NUL (`cmd$'\0'safe`
+                            // executes `cmd`): fail closed instead of keeping a
+                            // misleading literal string (Bug 11).
+                            return Err(malformed(cursor, after));
+                        }
+                        AnsiCDecoded::RawByteOrInvalid(maybe_char) => {
+                            // Raw non-ASCII bytes (`\x80..\xff`, octal >= 0o200) or
+                            // unrepresentable codepoints diverge from UTF-8 text.
+                            *literal = false;
+                            if let Some(ch) = maybe_char {
+                                value.push(ch);
+                            }
+                        }
                     }
                     cursor = after;
                 }
@@ -2206,21 +2354,35 @@ impl<'source> Parser<'source, '_> {
         expansions: &mut Vec<FactsExpansion>,
     ) -> PResult<bool> {
         let start = self.pos;
-        let remaining = &self.source[start..self.end];
-        if !remaining.starts_with("${") {
+        if !self.source[start..self.end].starts_with('$') {
+            return Ok(false);
+        }
+        let base = dollar_base(self.source, start, self.end);
+        if !self.source[base + 1..self.end].starts_with('{') {
             return Ok(false);
         }
         let close =
-            find_brace_close(self.source, start + 2, self.end).ok_or(malformed(start, self.end))?;
-        let name = &self.source[start + 2..close];
+            find_brace_close(self.source, base + 2, self.end).ok_or(malformed(start, self.end))?;
+        let name = &self.source[base + 2..close];
         if name.starts_with([' ', '\t', '\n', '|']) {
-            // bash 5.3's
+            // review #15050 (review of round 2 item 1, F4): bash 5.3's
             // `${ list; }` and `${| list; }` run `list` in this shell. Its
             // commands are parsed like a substitution's, so every execution
             // in it is seen (the walker also loses the folder for the word).
-            let body_start = start + 2 + usize::from(name.starts_with('|'));
+            let body_start = base + 2 + usize::from(name.starts_with('|'));
             let mut nested = self.nested(body_start, close, false)?;
             let (body, _) = nested.parse_list(None)?;
+            let unconsumed = std::mem::take(&mut nested.pending_heredocs);
+            if let Some(first) = unconsumed.first() {
+                self.record_gap(
+                    Span {
+                        start: first.span.start,
+                        end: self.end,
+                    },
+                    GapKind::Malformed,
+                );
+                self.pending_heredocs.extend(unconsumed);
+            }
             expansions.push(FactsExpansion {
                 span: Span {
                     start,
@@ -2231,7 +2393,7 @@ impl<'source> Parser<'source, '_> {
             });
         } else if !valid_env_name(name) {
             // `${v:-…}`, `${v//a/b}`, `${#v}`: data, with substitutions.
-            expansions.extend(self.scan_data(start + 2, close, true, 1)?);
+            expansions.extend(self.scan_data(base + 2, close, true, 1)?);
         }
         value.push_str(&self.source[start..close + 1]);
         *literal = false;
@@ -2248,16 +2410,32 @@ impl<'source> Parser<'source, '_> {
     ) -> PResult<bool> {
         let start = self.pos;
         let remaining = &self.source[start..self.end];
-        let expansion = if remaining.starts_with("$((")
-            && let Some(close) = find_arith_close(self.source, start + 3, self.end)
+        let dollar = remaining.starts_with('$');
+        let base = if dollar {
+            dollar_base(self.source, start, self.end)
+        } else {
+            start
+        };
+        let opener = if dollar {
+            &self.source[base + 1..self.end]
+        } else {
+            ""
+        };
+        let expansion = if opener.starts_with("((")
+            && let Some(close) = find_arith_close(self.source, base + 3, self.end)
         {
-            expansions.extend(self.scan_data(start + 3, close, true, 1)?);
+            expansions.extend(self.scan_data(base + 3, close, true, 1)?);
             value.push_str(&self.source[start..close + 2]);
             *literal = false;
             self.pos = close + 2;
             return Ok(true);
-        } else if remaining.starts_with("$(") {
-            self.substitution(start, self.end, FactsExpansionKind::CommandSubstitution)
+        } else if opener.starts_with('(') {
+            self.substitution_at(
+                start,
+                base,
+                self.end,
+                FactsExpansionKind::CommandSubstitution,
+            )
         } else if allow_process_substitution && remaining.starts_with("<(") {
             self.substitution(start, self.end, FactsExpansionKind::ProcessInput)
         } else if allow_process_substitution && remaining.starts_with(">(") {
@@ -2291,33 +2469,151 @@ impl<'source> Parser<'source, '_> {
     }
 }
 
-fn heredoc_of(
-    pipelines: &[FactsPipeline],
-    pipeline_index: usize,
-    command_index: usize,
-    redirection_index: usize,
-) -> &FactsHeredoc {
-    pipelines[pipeline_index].commands[command_index].redirections()[redirection_index]
-        .heredoc
-        .as_ref()
-        .expect("pending heredoc has metadata")
+fn attach_heredocs_list(list: &mut FactsList, resolved: &mut HashMap<usize, ResolvedHeredoc>) {
+    for pipeline in &mut list.pipelines {
+        for command in &mut pipeline.commands {
+            attach_heredocs_command(command, resolved);
+        }
+    }
 }
 
-fn redirection_of_mut(
-    pipelines: &mut [FactsPipeline],
-    pipeline_index: usize,
-    command_index: usize,
-    redirection_index: usize,
-) -> &mut FactsRedirection {
-    match &mut pipelines[pipeline_index].commands[command_index] {
-        FactsCommand::Simple(simple) => &mut simple.redirections[redirection_index],
-        FactsCommand::Compound(compound) => &mut compound.redirections[redirection_index],
+fn attach_heredocs_command(
+    command: &mut FactsCommand,
+    resolved: &mut HashMap<usize, ResolvedHeredoc>,
+) {
+    match command {
+        FactsCommand::Simple(simple) => {
+            for assignment in &mut simple.assignments {
+                attach_heredocs_word(&mut assignment.value, resolved);
+            }
+            if let Some(program) = &mut simple.program {
+                attach_heredocs_word(program, resolved);
+            }
+            for arg in &mut simple.args {
+                attach_heredocs_word(arg, resolved);
+            }
+            for redirection in &mut simple.redirections {
+                attach_heredocs_redirection(redirection, resolved);
+            }
+        }
+        FactsCommand::Compound(compound) => {
+            for assignment in &mut compound.assignments {
+                attach_heredocs_word(&mut assignment.value, resolved);
+            }
+            for word in &mut compound.words {
+                attach_heredocs_word(word, resolved);
+            }
+            for body in &mut compound.bodies {
+                attach_heredocs_list(body, resolved);
+            }
+            for redirection in &mut compound.redirections {
+                attach_heredocs_redirection(redirection, resolved);
+            }
+        }
     }
+}
+
+fn attach_heredocs_word(word: &mut FactsWord, resolved: &mut HashMap<usize, ResolvedHeredoc>) {
+    for expansion in &mut word.expansions {
+        attach_heredocs_list(&mut expansion.body, resolved);
+    }
+}
+
+fn attach_heredocs_redirection(
+    redirection: &mut FactsRedirection,
+    resolved: &mut HashMap<usize, ResolvedHeredoc>,
+) {
+    attach_heredocs_word(&mut redirection.target, resolved);
+    if let Some(heredoc) = redirection.heredoc.as_mut() {
+        if let Some(done) = resolved.remove(&heredoc.span.start) {
+            redirection.span.end = done.span.end;
+            heredoc.span = done.span;
+            heredoc.body = done.body;
+            heredoc.body_span = done.body_span;
+            heredoc.substitutions = done.substitutions;
+            heredoc.substitution_spans = done.substitution_spans;
+        }
+        for sub in &mut heredoc.substitutions {
+            attach_heredocs_list(sub, resolved);
+        }
+    }
+}
+
+/// Whether `raw` contains any shell quote (`'`, `"`, `$'`) or backslash escape
+/// other than an unquoted POSIX `\\\n` line continuation (Bug 2).
+pub(crate) fn raw_has_quotes_or_escapes(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => return true,
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Strips unquoted POSIX `\\\n` line continuations from a keyword/name span.
+pub(crate) fn strip_line_continuations(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 2;
+        } else {
+            let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_unquoted_keyword_word(word: &FactsWord, expected: &str) -> bool {
+    word.expansions.is_empty() && !raw_has_quotes_or_escapes(&word.raw) && word.value == expected
+}
+
+/// If `source[start..end]` opens an ANSI-C quote (`$'` or `$` + `\\\n` + `'`),
+/// returns the byte offset immediately after the opening `'`.
+fn ansi_c_opener(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while cursor + 1 < end && bytes[cursor] == b'\\' && bytes[cursor + 1] == b'\n' {
+        cursor += 2;
+    }
+    (cursor < end && bytes[cursor] == b'\'').then_some(cursor + 1)
+}
+
+/// Whether an unquoted `~` immediately following `prefix` sits in an assignment
+/// tilde-expansion position (`NAME=~...` or `NAME=...:~...`).
+pub(crate) fn is_assignment_tilde_position(prefix: &str) -> bool {
+    let Some(last) = prefix.as_bytes().last().copied() else {
+        return false;
+    };
+    if !matches!(last, b'=' | b':') {
+        return false;
+    }
+    let Some(eq) = prefix.find('=') else {
+        return false;
+    };
+    let name = strip_line_continuations(&prefix[..eq]);
+    valid_env_name(&name)
 }
 
 fn env_assignment(word: &FactsWord) -> Option<FactsAssignment> {
     let raw_equals = word.raw.find('=')?;
-    // Round 3, A ( finding 1, measured in bash, `bash --posix`,
+    // Round 3, A (review #15495 finding 1, measured in bash, `bash --posix`,
     // zsh and dash): the shell removes each backslash-newline before it reads
     // a word, so `D\<newline>D=/b` assigns `DD`. A name holds no quote, so
     // removing the pairs from its raw text is exact.
@@ -2353,7 +2649,7 @@ fn env_assignment(word: &FactsWord) -> Option<FactsAssignment> {
     })
 }
 
-pub(super) fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('_' | 'a'..='z' | 'A'..='Z'))
         && chars.all(|ch| matches!(ch, '_' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
@@ -2365,7 +2661,7 @@ pub(super) fn valid_env_name(name: &str) -> bool {
 /// `UnsupportedSyntax` gap.
 fn is_reserved_program(word: &FactsWord) -> bool {
     word.literal
-        && word.raw == word.value
+        && !raw_has_quotes_or_escapes(&word.raw)
         && matches!(
             word.value.as_str(),
             "if" | "then"
@@ -2388,7 +2684,7 @@ fn is_reserved_program(word: &FactsWord) -> bool {
 
 /// The unquoted reserved word `time`, which times a whole group.
 fn is_time_keyword(word: &FactsWord) -> bool {
-    word.literal && word.raw == "time"
+    is_unquoted_keyword_word(word, "time")
 }
 
 fn heredoc_logical_line(source: &str, start: usize, end: usize, quoted: bool) -> (String, usize) {
@@ -2423,7 +2719,7 @@ fn heredoc_logical_line(source: &str, start: usize, end: usize, quoted: bool) ->
 }
 
 fn delimiter_is_quoted(raw: &str) -> bool {
-    raw.contains(['\'', '"', '\\'])
+    raw_has_quotes_or_escapes(raw)
 }
 
 fn is_word_delimiter(source: &str, pos: usize, end: usize) -> bool {
@@ -2500,30 +2796,127 @@ fn find_backtick(source: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Index of the `)` matching an already opened `(`, scanning from `start`.
-fn find_matching_paren(source: &str, start: usize, end: usize) -> Option<usize> {
+const MAX_SCAN_DEPTH: usize = 64;
+
+/// Index of the closing `'` of an ANSI-C quote `$'…'` starting at `start`.
+pub(crate) fn skip_ansi_c_quote(source: &str, start: usize, end: usize) -> Option<usize> {
     let bytes = source.as_bytes();
-    let mut depth = 0usize;
+    let mut cursor = start + 2;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\'' => return Some(cursor),
+            b'\\' => {
+                if bytes.get(cursor + 1) == Some(&b'c') {
+                    if cursor + 3 < end && bytes[cursor + 2] == b'\\' && bytes[cursor + 3] == b'\\'
+                    {
+                        cursor += 4;
+                    } else if cursor + 2 < end && !matches!(bytes[cursor + 2], b'\'' | b'\\') {
+                        cursor = next_char_boundary(source, cursor + 2, end);
+                    } else {
+                        cursor += 2;
+                    }
+                } else {
+                    cursor = skip_escape(source, cursor, end);
+                }
+            }
+            _ => cursor = next_char_boundary(source, cursor, end),
+        }
+    }
+    None
+}
+
+/// Index of the closing `"` of a double-quoted span starting at `start`,
+/// recursively descending into `$(...)`, `${...}`, `$((...))` and backticks
+/// so nested quotes never invert quote parity (Bug 11).
+pub(crate) fn skip_double_quote(
+    source: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_SCAN_DEPTH {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut cursor = start + 1;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => cursor = skip_escape(source, cursor, end),
+            b'"' => return Some(cursor),
+            b'$' if source[cursor..end].starts_with("$((") => {
+                if let Some(close) =
+                    find_arith_close_depth(source, cursor + 3, end, depth + 1, false)
+                {
+                    cursor = close + 2;
+                } else {
+                    let close = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
+                    cursor = close + 1;
+                }
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
+                let close = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
+                cursor = close + 1;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                let close = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+                cursor = close + 1;
+            }
+            b'`' => {
+                let close = find_backtick(source, cursor + 1, end)?;
+                cursor = close + 1;
+            }
+            _ => cursor = next_char_boundary(source, cursor, end),
+        }
+    }
+    None
+}
+
+/// Index of the `)` matching an already opened `(`, scanning from `start`.
+pub(crate) fn find_matching_paren(source: &str, start: usize, end: usize) -> Option<usize> {
+    find_matching_paren_depth(source, start, end, 0)
+}
+
+fn find_matching_paren_depth(
+    source: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_SCAN_DEPTH {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut paren_depth = 0usize;
     let mut cursor = start;
-    let mut in_double = false;
     while cursor < end {
         match bytes[cursor] {
             b'\\' => {
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
-            b'\'' if !in_double => {
+            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+                cursor = skip_ansi_c_quote(source, cursor, end)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+            }
+            b'\'' => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map(|offset| cursor + 1 + offset)?;
             }
-            b'"' => in_double = !in_double,
-            b'(' if !in_double => depth += 1,
-            b')' if !in_double => {
-                if depth == 0 {
+            b'"' => {
+                cursor = skip_double_quote(source, cursor, end, depth + 1)?;
+            }
+            b'`' => {
+                cursor = find_backtick(source, cursor + 1, end)?;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
                     return Some(cursor);
                 }
-                depth -= 1;
+                paren_depth -= 1;
             }
             _ => {}
         }
@@ -2535,8 +2928,30 @@ fn find_matching_paren(source: &str, start: usize, end: usize) -> Option<usize> 
 /// For `((`/`$((` whose inner text starts at `start`: the index of the
 /// closing `))`, or `None` when the parentheses do not close as arithmetic.
 pub(crate) fn find_arith_close(source: &str, start: usize, end: usize) -> Option<usize> {
+    find_arith_close_depth(source, start, end, 0, false)
+}
+
+/// Like [`find_arith_close`], but allows `;` at top level (for `for ((a; b; c))`).
+pub(crate) fn find_arith_close_with_semicolons(
+    source: &str,
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    find_arith_close_depth(source, start, end, 0, true)
+}
+
+fn find_arith_close_depth(
+    source: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+    allow_semicolon: bool,
+) -> Option<usize> {
+    if depth > MAX_SCAN_DEPTH {
+        return None;
+    }
     let bytes = source.as_bytes();
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut cursor = start;
     while cursor < end {
         match bytes[cursor] {
@@ -2544,25 +2959,36 @@ pub(crate) fn find_arith_close(source: &str, start: usize, end: usize) -> Option
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
+            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+                cursor = skip_ansi_c_quote(source, cursor, end)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
+                cursor = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+            }
             b'\'' => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map(|offset| cursor + 1 + offset)?;
             }
             b'"' => {
-                cursor = source[cursor + 1..end]
-                    .find('"')
-                    .map(|offset| cursor + 1 + offset)?;
+                cursor = skip_double_quote(source, cursor, end, depth + 1)?;
             }
-            b'(' => depth += 1,
+            b'`' => {
+                cursor = find_backtick(source, cursor + 1, end)?;
+            }
+            b'(' => paren_depth += 1,
             b')' => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     return (bytes.get(cursor + 1) == Some(&b')') && cursor + 1 < end)
                         .then_some(cursor);
                 }
-                depth -= 1;
+                paren_depth -= 1;
             }
-            b'\n' | b';' if depth == 0 => return None,
+            b'\n' if paren_depth == 0 => return None,
+            b';' if !allow_semicolon && paren_depth == 0 => return None,
             _ => {}
         }
         cursor = next_char_boundary(source, cursor, end);
@@ -2570,7 +2996,7 @@ pub(crate) fn find_arith_close(source: &str, start: usize, end: usize) -> Option
     None
 }
 
-/// r9: whether the text after an
+/// r9 (Reviewer, 2026-11-11; review round b G3): whether the text after an
 /// unquoted `{` may make its word brace-expand. The first check is the old
 /// one (the text up to the first `}` holds a `,` or `..`). The second seeks
 /// the `}` that closes the group as the shell does, within the word: past
@@ -2621,28 +3047,54 @@ fn brace_may_expand(rest: &str) -> bool {
 
 /// For `${` whose body starts at `start`: the index of the matching `}`.
 pub(crate) fn find_brace_close(source: &str, start: usize, end: usize) -> Option<usize> {
+    find_brace_close_depth(source, start, end, 0)
+}
+
+fn find_brace_close_depth(source: &str, start: usize, end: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_SCAN_DEPTH {
+        return None;
+    }
     let bytes = source.as_bytes();
-    let mut depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut cursor = start;
-    let mut in_double = false;
     while cursor < end {
         match bytes[cursor] {
             b'\\' => {
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
-            b'\'' if !in_double => {
+            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+                cursor = skip_ansi_c_quote(source, cursor, end)?;
+            }
+            b'$' if source[cursor..end].starts_with("$((") => {
+                if let Some(close) =
+                    find_arith_close_depth(source, cursor + 3, end, depth + 1, false)
+                {
+                    cursor = close + 1;
+                } else {
+                    cursor = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
+                }
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
+                cursor = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
+            }
+            b'\'' => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map(|offset| cursor + 1 + offset)?;
             }
-            b'"' => in_double = !in_double,
-            b'{' => depth += 1,
+            b'"' => {
+                cursor = skip_double_quote(source, cursor, end, depth + 1)?;
+            }
+            b'`' => {
+                cursor = find_backtick(source, cursor + 1, end)?;
+            }
+            b'{' => brace_depth += 1,
             b'}' => {
-                if depth == 0 {
+                if brace_depth == 0 {
                     return Some(cursor);
                 }
-                depth -= 1;
+                brace_depth -= 1;
             }
             _ => {}
         }
@@ -2662,27 +3114,22 @@ fn find_test_close(source: &str, start: usize, end: usize) -> Option<usize> {
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
+            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+                cursor = skip_ansi_c_quote(source, cursor, end)?;
+            }
             b'\'' => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map(|offset| cursor + 1 + offset)?;
             }
             b'"' => {
-                let mut inner = cursor + 1;
-                loop {
-                    if inner >= end {
-                        return None;
-                    }
-                    match bytes[inner] {
-                        b'\\' => inner = skip_escape(source, inner, end),
-                        b'"' => break,
-                        _ => inner = next_char_boundary(source, inner, end),
-                    }
-                }
-                cursor = inner;
+                cursor = skip_double_quote(source, cursor, end, 1)?;
             }
             b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
                 cursor = find_matching_paren(source, cursor + 2, end)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                cursor = find_brace_close(source, cursor + 2, end)?;
             }
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
@@ -2713,21 +3160,16 @@ fn test_has_operators(source: &str, start: usize, end: usize) -> bool {
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
+            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+                cursor = skip_ansi_c_quote(source, cursor, end).unwrap_or(end);
+            }
             b'\'' => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map_or(end, |offset| cursor + 1 + offset);
             }
             b'"' => {
-                let mut inner = cursor + 1;
-                while inner < end && bytes[inner] != b'"' {
-                    inner = if bytes[inner] == b'\\' {
-                        skip_escape(source, inner, end)
-                    } else {
-                        next_char_boundary(source, inner, end)
-                    };
-                }
-                cursor = inner;
+                cursor = skip_double_quote(source, cursor, end, 1).unwrap_or(end);
             }
             b'$' if matches!(bytes.get(cursor + 1), Some(b'(' | b'{')) => {
                 let close = if bytes[cursor + 1] == b'(' {
@@ -2746,14 +3188,29 @@ fn test_has_operators(source: &str, start: usize, end: usize) -> bool {
     false
 }
 
+/// Result of decoding one ANSI-C escape sequence.
+pub(crate) enum AnsiCDecoded {
+    /// A valid non-NUL Unicode scalar that matches shell bytes directly.
+    Char(char),
+    /// A decoded NUL (`\0`, `\x00`, `\u0000`, `\c@`) that causes C-string truncation.
+    Nul,
+    /// A raw non-ASCII byte (`\x80..\xff`, octal >= 0o200) or invalid Unicode codepoint
+    /// where shell byte semantics diverge from UTF-8 scalar encoding.
+    RawByteOrInvalid(Option<char>),
+}
+
 /// Decodes one ANSI-C escape whose backslash precedes `start`; returns the
-/// character (if any) and the position after the escape.
-fn decode_ansi_c_escape(source: &str, start: usize, end: usize) -> (Option<char>, usize) {
+/// decoded classification and the position after the escape.
+pub(crate) fn decode_ansi_c_escape(
+    source: &str,
+    start: usize,
+    end: usize,
+) -> (AnsiCDecoded, usize) {
     if start >= end {
-        return (Some('\\'), end);
+        return (AnsiCDecoded::Char('\\'), end);
     }
     let Some(ch) = source[start..end].chars().next() else {
-        return (None, end);
+        return (AnsiCDecoded::RawByteOrInvalid(None), end);
     };
     let after = start + ch.len_utf8();
     let hex = |from: usize, max: usize| -> (u32, usize) {
@@ -2769,29 +3226,44 @@ fn decode_ansi_c_escape(source: &str, start: usize, end: usize) -> (Option<char>
         (value, cursor)
     };
     match ch {
-        'n' => (Some('\n'), after),
-        't' => (Some('\t'), after),
-        'r' => (Some('\r'), after),
-        'a' => (Some('\u{7}'), after),
-        'b' => (Some('\u{8}'), after),
-        'e' | 'E' => (Some('\u{1b}'), after),
-        'f' => (Some('\u{c}'), after),
-        'v' => (Some('\u{b}'), after),
-        '\\' | '\'' | '"' | '?' => (Some(ch), after),
+        'n' => (AnsiCDecoded::Char('\n'), after),
+        't' => (AnsiCDecoded::Char('\t'), after),
+        'r' => (AnsiCDecoded::Char('\r'), after),
+        'a' => (AnsiCDecoded::Char('\u{7}'), after),
+        'b' => (AnsiCDecoded::Char('\u{8}'), after),
+        'e' | 'E' => (AnsiCDecoded::Char('\u{1b}'), after),
+        'f' => (AnsiCDecoded::Char('\u{c}'), after),
+        'v' => (AnsiCDecoded::Char('\u{b}'), after),
+        '\\' | '\'' | '"' | '?' => (AnsiCDecoded::Char(ch), after),
         'x' => {
             let (value, cursor) = hex(after, 2);
             if cursor == after {
-                (Some('\\'), start)
+                (AnsiCDecoded::Char('\\'), start)
+            } else if value == 0 {
+                (AnsiCDecoded::Nul, cursor)
+            } else if value >= 0x80 {
+                (
+                    AnsiCDecoded::RawByteOrInvalid(char::from_u32(value)),
+                    cursor,
+                )
             } else {
-                (char::from_u32(value), cursor)
+                (
+                    AnsiCDecoded::Char(char::from_u32(value).expect("ascii byte")),
+                    cursor,
+                )
             }
         }
         'u' | 'U' => {
             let (value, cursor) = hex(after, if ch == 'u' { 4 } else { 8 });
             if cursor == after {
-                (Some('\\'), start)
+                (AnsiCDecoded::Char('\\'), start)
+            } else if value == 0 {
+                (AnsiCDecoded::Nul, cursor)
             } else {
-                (char::from_u32(value), cursor)
+                match char::from_u32(value) {
+                    Some(decoded) => (AnsiCDecoded::Char(decoded), cursor),
+                    None => (AnsiCDecoded::RawByteOrInvalid(None), cursor),
+                }
             }
         }
         '0'..='7' => {
@@ -2805,24 +3277,42 @@ fn decode_ansi_c_escape(source: &str, start: usize, end: usize) -> (Option<char>
                 value = value * 8 + u32::from(byte - b'0');
                 cursor += 1;
             }
-            (char::from_u32(value), cursor)
+            let byte_value = value & 0xff;
+            if byte_value == 0 {
+                (AnsiCDecoded::Nul, cursor)
+            } else if value >= 0x80 {
+                (
+                    AnsiCDecoded::RawByteOrInvalid(char::from_u32(value)),
+                    cursor,
+                )
+            } else {
+                (
+                    AnsiCDecoded::Char(char::from_u32(value).expect("ascii byte")),
+                    cursor,
+                )
+            }
         }
         // `\cX` is a control character. Bash pairs a backslash with the next
         // character before it looks for the closing quote: `\c` before `'`
         // is literal and the quote still ends the word, and `\c\\` is the
         // control character of `\` (Wave F, F2 re-check).
         'c' if after + 1 < end && source.as_bytes()[after..].starts_with(b"\\\\") => {
-            (char::from_u32(0x1c), after + 2)
+            (AnsiCDecoded::Char('\u{1c}'), after + 2)
         }
         'c' if after < end && !matches!(source.as_bytes()[after], b'\'' | b'\\') => {
             // Step over all of `X`, so a multi-byte `X` never leaves the
             // cursor inside a character.
-            let control = source.as_bytes()[after];
-            (
-                char::from_u32(u32::from(control & 0x1f)),
-                next_char_boundary(source, after, end),
-            )
+            let control = source.as_bytes()[after] & 0x1f;
+            let next = next_char_boundary(source, after, end);
+            if control == 0 {
+                (AnsiCDecoded::Nul, next)
+            } else {
+                (
+                    AnsiCDecoded::Char(char::from_u32(u32::from(control)).expect("ascii control")),
+                    next,
+                )
+            }
         }
-        _ => (Some('\\'), start),
+        _ => (AnsiCDecoded::Char('\\'), start),
     }
 }

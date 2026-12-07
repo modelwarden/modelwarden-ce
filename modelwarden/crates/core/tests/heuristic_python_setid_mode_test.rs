@@ -1,7 +1,8 @@
-//! U25-R2 (, Maintainer
-//! A Python chmod-family call whose mode could set a set-id bit is reviewed.
-//! The Python source analysis adds `python.setid_mode`, which surfaces as the
-//! existing `python_source_hazard` Flag.
+//! U25-R2 (review #13474/#13498, Coordinator #13489/#13495, Reviewer
+//! #13491/#13503, review #13494): a Python chmod-family call whose mode could
+//! set a set-id bit is reviewed. The Python source analysis adds
+//! `python.setid_mode`, which surfaces as the existing `python_source_hazard`
+//! Flag.
 //!
 //! A proved literal mode without set-id bits (`0o600`, `0o644`, `0o755`) is
 //! unchanged on purpose: it stays a heuristic Allow, so under the default
@@ -53,8 +54,8 @@ fn forms(prefix: &str, mode: &str) -> Vec<String> {
         format!("from pathlib import Path\n{prefix}Path({path}).chmod({mode})"),
         format!("import pathlib\n{prefix}pathlib.Path({path}).lchmod({mode})"),
         format!("from pathlib import Path\n{prefix}p = Path({path})\np.chmod({mode})"),
-        // A from-import binds to `os.chmod`, so its binding is known: an
-        // ordinary mode is clear, a set-id one reviewed.
+        // A from-import binds to `os.chmod` (U25 binding fix), so its
+        // binding is known: an ordinary mode is clear, a set-id one reviewed.
         format!("from os import chmod as change\n{prefix}change({path}, {mode})"),
         format!("from os import lchmod\n{prefix}lchmod({path}, {mode})"),
     ]
@@ -214,8 +215,8 @@ fn the_sticky_bit_alone_is_unchanged() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The ordinary-mode exemption decides only the new reason: another hazard in
-/// the same source still flags it ( (3)).
+/// The ordinary-mode exemption decides only the new reason: another hazard
+/// in the same source still flags it (review #13503 (3)).
 #[test]
 fn another_hazard_beside_an_ordinary_mode_still_flags() {
     let write = "open('/var/tmp/mwfp/y', 'w').write('x')";

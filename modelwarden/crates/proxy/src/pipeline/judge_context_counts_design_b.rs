@@ -7,10 +7,10 @@ async fn outside_executed_files_reach_the_real_judge_stage_but_data_does_not() {
     let top = directory.path().canonicalize().unwrap();
     let root = top.join("repo/subrepo");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir(top.join("helper_scripts")).unwrap();
+    std::fs::create_dir(top.join("startup_scripts")).unwrap();
     for name in ["x.sh", "run"] {
         std::fs::write(
-            top.join("helper_scripts").join(name),
+            top.join("startup_scripts").join(name),
             "echo design-b-outside-executed-body\n",
         )
         .unwrap();
@@ -18,10 +18,10 @@ async fn outside_executed_files_reach_the_real_judge_stage_but_data_does_not() {
     let outside = top.join("outside.txt");
     std::fs::write(&outside, "design-b-outside-data-must-not-reach-judge\n").unwrap();
     for (id, execution) in [
-        ("design-b-shell", "bash ../../helper_scripts/x.sh"),
+        ("design-b-shell", "bash ../../startup_scripts/x.sh"),
         (
             "design-b-program",
-            "rtk proxy env FIXTURE=1 ../../helper_scripts/run",
+            "rtk proxy env FIXTURE=1 ../../startup_scripts/run",
         ),
     ] {
         let (endpoint, judge) = spawn_fake_judge(vec![allow_verdict()]).await;

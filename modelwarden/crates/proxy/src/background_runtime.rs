@@ -11,6 +11,7 @@ use mw_core::sensitive_file::{
     create_private_directory, read_sensitive_file_sync, write_protected_file_sync,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
 use std::fs::OpenOptions;
 use std::{
     fs::{self, File},
@@ -122,42 +123,101 @@ impl Drop for RuntimeInstance {
 /// bind succeeds. A concurrent instance for this user receives
 /// `AlreadyExists`; the OS manager and listener bind still govern service
 /// state and host endpoint ownership.
+/// Wait: per-user background runtime observations across Windows, macOS, and Linux.
 pub fn publish_starting(spec: &Spec) -> io::Result<RuntimeInstance> {
     ensure_supported_platform()?;
-    let record_dir = production_record_dir()?;
+    let record_dir = production_record_dir_for_config(&spec.config_path)?;
     publish_starting_at(spec, &record_dir)
 }
 
 /// Read the protected record for `background status`.
 ///
-/// Call this after querying Task Scheduler or launchd. This function reports
-/// version/config metadata only and deliberately does not infer process
+/// Call this after querying Task Scheduler, launchd, or systemd. This function
+/// reports version/config metadata only and deliberately does not infer process
 /// liveness from the PID or record state.
 pub fn runtime_observation(spec: &Spec) -> io::Result<Option<RuntimeObservation>> {
     ensure_supported_platform()?;
-    let record_dir = production_record_dir()?;
+    let record_dir = production_record_dir_for_config(&spec.config_path)?;
     runtime_observation_at(spec, &record_dir)
 }
 
+/// Probe whether a process currently holds the per-config background runtime
+/// lifetime lock without creating or modifying runtime files.
+pub fn is_instance_lock_held(spec: &Spec) -> io::Result<bool> {
+    ensure_supported_platform()?;
+    let record_dir = record_dir_path_for_config(&spec.config_path)?;
+    is_instance_lock_held_at(&record_dir)
+}
+
+fn is_instance_lock_held_at(record_dir: &Path) -> io::Result<bool> {
+    let lock_path = record_dir.join(LOCK_FILENAME);
+    let file = match open_protected_file(&lock_path, ProtectedFileAccess::ReadWrite) {
+        Ok(opened) => opened.into_file(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() != 0 {
+        return Err(invalid_data("runtime lock file is not empty"));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn ensure_supported_platform() -> io::Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "background runtime observations are supported only on Windows and macOS",
+            "background runtime observations are supported only on Windows, macOS, and Linux",
         ))
     }
 }
 
-fn production_record_dir() -> io::Result<PathBuf> {
+fn config_namespace_digest(config_path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    validate_path(config_path, "config")?;
+    let canonical = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        hasher.update(canonical.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        hasher.update(canonical.to_string_lossy().as_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize())
+        .chars()
+        .take(16)
+        .collect())
+}
+
+fn record_dir_path_for_config(config_path: &Path) -> io::Result<PathBuf> {
     let paths = mw_core::config_paths::runtime_paths()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let digest = config_namespace_digest(config_path)?;
+    Ok(paths.runtime_dir.join("background").join(digest))
+}
+
+fn production_record_dir_for_config(config_path: &Path) -> io::Result<PathBuf> {
+    let paths = mw_core::config_paths::runtime_paths()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    #[cfg(windows)]
+    create_private_directory(&paths.state_dir)?;
     create_private_directory(&paths.runtime_dir)?;
-    let record_dir = paths.runtime_dir.join("background");
+    let background_root = paths.runtime_dir.join("background");
+    create_private_directory(&background_root)?;
+    let digest = config_namespace_digest(config_path)?;
+    let record_dir = background_root.join(digest);
     create_private_directory(&record_dir)?;
     Ok(record_dir)
 }
@@ -171,6 +231,7 @@ fn publish_starting_at(spec: &Spec, record_dir: &Path) -> io::Result<RuntimeInst
     let record_path = record_dir.join(RECORD_FILENAME);
     if let Some(existing) = read_record(&record_path)?
         && existing.config_path != config_path
+        && existing.state != RuntimeState::Stopped
     {
         return Err(invalid_data(
             "existing runtime observation config path differs from the requested config",
@@ -226,6 +287,14 @@ fn runtime_observation_at(
 fn acquire_lifetime_lock(path: &Path) -> io::Result<File> {
     // Keep one stable lock object across starts; never replace or truncate it.
     // A crash leaves only the empty file, and the OS releases the handle lock.
+    #[cfg(windows)]
+    let file = {
+        // This API creates with an explicit private DACL and CREATE_NEW, or
+        // validates an existing winner. Its readable append handle supports
+        // try_lock; retain that same handle through validation and locking.
+        mw_core::sensitive_file::open_protected_file_for_append(path)?.into_file()
+    };
+    #[cfg(not(windows))]
     let file = {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -417,6 +486,10 @@ fn invalid_data_owned(message: String) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use mw_core::sensitive_file::{
+        ProtectedFileAccess, open_protected_file, open_protected_file_for_append,
+    };
 
     struct Fixture {
         _root: tempfile::TempDir,
@@ -430,6 +503,8 @@ mod tests {
             let safe_parent = PathBuf::from(
                 std::env::var_os("HOME").expect("HOME is available for protected-file tests"),
             );
+            #[cfg(windows)]
+            let safe_parent = std::env::temp_dir();
             let root = tempfile::tempdir_in(safe_parent).expect("temporary root");
             #[cfg(unix)]
             {
@@ -437,6 +512,15 @@ mod tests {
                 std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
                     .expect("private temporary root");
             }
+            #[cfg(windows)]
+            let fixture_root = {
+                // The raw temporary directory inherits its parent's DACL.
+                // Protected writes require an explicitly private parent.
+                let path = root.path().join("protected-fixture");
+                create_private_directory(&path).expect("private fixture parent");
+                path
+            };
+            #[cfg(not(windows))]
             let fixture_root = root.path().to_path_buf();
             let record_dir = fixture_root.join("runtime").join("background");
             create_private_directory(&fixture_root.join("runtime")).expect("private runtime");
@@ -533,6 +617,122 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inherited_lock_is_rejected_without_repair_or_overwrite() {
+        use std::io::Write as _;
+
+        for content in [b"".as_slice(), b"INHERITED_LOCK_CANARY".as_slice()] {
+            let fixture = Fixture::new();
+            let lock_path = fixture.record_dir.join(LOCK_FILENAME);
+            // Deliberately reproduce the old unprotected CREATE_NEW fixture.
+            let mut raw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+                .unwrap();
+            raw.write_all(content).unwrap();
+            raw.sync_all().unwrap();
+            drop(raw);
+            let invalid_acl =
+                || match open_protected_file(&lock_path, ProtectedFileAccess::ReadOnly) {
+                    Ok(_) => panic!("inherited lock unexpectedly passed protected validation"),
+                    Err(error) => error,
+                };
+            let before = invalid_acl();
+            assert_eq!(before.kind(), io::ErrorKind::PermissionDenied);
+            assert!(before.to_string().contains("DACL"));
+
+            let error = match publish_starting_at(&fixture.spec, &fixture.record_dir) {
+                Ok(_) => panic!("publication repaired an inherited lock"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&lock_path).unwrap(), content);
+            assert_eq!(invalid_acl().to_string(), before.to_string());
+            assert!(!fixture.record_path().exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nonempty_protected_lock_is_rejected_without_replacement() {
+        use std::io::Write as _;
+
+        let fixture = Fixture::new();
+        let lock_path = fixture.record_dir.join(LOCK_FILENAME);
+        let original = open_protected_file_for_append(&lock_path).unwrap();
+        let mut writer = original.file();
+        writer.write_all(b"PROTECTED_LOCK_CANARY").unwrap();
+        writer.sync_all().unwrap();
+
+        let error = match publish_starting_at(&fixture.spec, &fixture.record_dir) {
+            Ok(_) => panic!("publication accepted a nonempty lock"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "runtime lock file is not empty");
+        assert_eq!(fs::read(&lock_path).unwrap(), b"PROTECTED_LOCK_CANARY");
+        assert_eq!(
+            original.revalidate_current_path(&lock_path).unwrap(),
+            original.fingerprint()
+        );
+        assert!(!fixture.record_path().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_lock_creation_and_reacquisition_keep_one_identity() {
+        use std::sync::{Arc, Barrier};
+
+        let fixture = Fixture::new();
+        let lock_path = fixture.record_dir.join(LOCK_FILENAME);
+        assert!(!lock_path.exists());
+        let start = Arc::new(Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = lock_path.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    acquire_lifetime_lock(&path)
+                })
+            })
+            .collect();
+        // Each successful result keeps its handle alive in the JoinHandle or
+        // this vector, so no contender can win merely because a thread exits.
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("lock contender"))
+            .collect();
+        let mut winners = Vec::new();
+        for result in results {
+            match result {
+                Ok(file) => winners.push(file),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::AlreadyExists),
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one lock owner must be admitted");
+        let first = winners.pop().unwrap();
+        assert_eq!(first.metadata().unwrap().len(), 0);
+        let observed = open_protected_file(&lock_path, ProtectedFileAccess::ReadOnly).unwrap();
+        assert_eq!(
+            acquire_lifetime_lock(&lock_path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        observed.revalidate_current_path(&lock_path).unwrap();
+        drop(first);
+
+        let second = acquire_lifetime_lock(&lock_path).unwrap();
+        assert_eq!(second.metadata().unwrap().len(), 0);
+        let reopened = open_protected_file(&lock_path, ProtectedFileAccess::ReadOnly).unwrap();
+        assert_eq!(reopened.identity(), observed.identity());
+        assert_eq!(reopened.fingerprint(), observed.fingerprint());
+        observed.revalidate_current_path(&lock_path).unwrap();
+        drop(second);
+    }
+
     #[test]
     fn drop_does_not_overwrite_a_record_with_a_newer_instance_id() {
         let fixture = Fixture::new();
@@ -584,7 +784,10 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
+        #[cfg(not(windows))]
         let other_config = fixture._root.path().join("other-config.json");
+        #[cfg(windows)]
+        let other_config = fixture.spec.config_path.with_file_name("other-config.json");
         write_protected_file_sync(&other_config, b"{}").expect("other config");
         let mut record = make_test_record(&fixture.spec.config_path);
         record.state = RuntimeState::Running;
@@ -621,13 +824,68 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     #[test]
-    fn production_api_is_unsupported_outside_windows_and_macos() {
+    fn production_api_is_unsupported_outside_windows_macos_and_linux() {
         assert_eq!(
             ensure_supported_platform().unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn stopped_record_for_other_config_can_be_superseded_after_lock() {
+        let fixture = Fixture::new();
+        let mut first = fixture.publish();
+        first.mark_running().unwrap();
+        first.mark_stopped().unwrap();
+        drop(first);
+
+        #[cfg(not(windows))]
+        let other_config = fixture._root.path().join("other-config.json");
+        #[cfg(windows)]
+        let other_config = fixture.spec.config_path.with_file_name("other-config.json");
+        write_protected_file_sync(&other_config, b"{}").expect("other config");
+        let other_spec = Spec::new(fixture.spec.executable.clone(), other_config.clone());
+
+        let mut second = publish_starting_at(&other_spec, &fixture.record_dir)
+            .expect("supersede stopped record");
+        second.mark_running().unwrap();
+        let observed = runtime_observation_at(&other_spec, &fixture.record_dir)
+            .unwrap()
+            .expect("new config observation");
+        assert_eq!(
+            observed.config_path.as_deref(),
+            Some(fs::canonicalize(&other_config).unwrap().as_path())
+        );
+    }
+
+    #[test]
+    fn distinct_configs_receive_distinct_namespace_digests() {
+        let fixture = Fixture::new();
+        let other = fixture.spec.config_path.with_file_name("second.json");
+        let d1 = config_namespace_digest(&fixture.spec.config_path).unwrap();
+        let d2 = config_namespace_digest(&other).unwrap();
+        assert_ne!(d1, d2);
+        assert_eq!(d1.len(), 16);
+    }
+
+    #[test]
+    fn instance_lock_probe_reflects_live_process_without_stale_record_false_positive() {
+        let fixture = Fixture::new();
+        assert!(!is_instance_lock_held_at(&fixture.record_dir).unwrap());
+
+        let mut instance = fixture.publish();
+        instance.mark_running().unwrap();
+        assert!(is_instance_lock_held_at(&fixture.record_dir).unwrap());
+
+        drop(instance);
+        // Even if the record was left `Running` on crash, releasing the kernel lock
+        // clears live-instance detection without modifying files.
+        let mut stale = make_test_record(&fixture.spec.config_path);
+        stale.state = RuntimeState::Running;
+        write_record(&fixture.record_path(), &stale).unwrap();
+        assert!(!is_instance_lock_held_at(&fixture.record_dir).unwrap());
     }
 
     fn make_test_record(config_path: &Path) -> RuntimeRecord {

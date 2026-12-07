@@ -1,11 +1,11 @@
-//! `chmod_suid` on Partial facts (event dd078751, 2026-10-27): a `chmod 700
-//! $R/launch.sh`, with `R=$B/…` built from an absolute `B`, next to a
-//! heredoc-written launcher whose comment holds the year `2026`. The facts were
-//! Partial (the `bash -n $R/launch.sh` operand), so no execution scope applied
-//! and the row's whole-text regex matched the year. The fix: the chmod literal
-//! scope chains `R=$B/plain` from an exact `B`, so the existing shell
+//! `chmod_suid` on Partial facts (Reviewer, event dd078751, 2026-10-27): a
+//! `chmod 700 $R/launch.sh`, with `R=$B/…` built from an absolute `B`, next to
+//! a heredoc-written launcher whose comment holds the year `2026`. The facts
+//! were Partial (the `bash -n $R/launch.sh` operand), so no execution scope
+//! applied and the row's whole-text regex matched the year. The fix: the chmod
+//! literal scope chains `R=$B/plain` from an exact `B`, so the existing shell
 //! script-operand certificate covers that gap. Uncertified gaps keep the
-//! whole-text match, as reviewed (the `$CMD 4755` controls).
+//! whole-text match, as reviewed (R8, the `$CMD 4755` controls).
 //!
 //! All commands, including the setuid positive controls, are inert data.
 
@@ -27,7 +27,7 @@ fn suid_block(verdict: &HeuristicVerdict) -> bool {
     matches!(verdict, HeuristicVerdict::Block(reason) if reason.starts_with("chmod_suid"))
 }
 
-/// Reviewer's shape on neutral paths.
+/// reviewer's shape on neutral paths.
 fn launcher(chmod_mode: &str, checked: &str) -> String {
     format!(
         "set -e; B=/var/tmp/mwchmod/evidence; R=$B/cleanup-20261027; mkdir -m 700 $R; \
@@ -58,10 +58,10 @@ fn a_year_in_a_launcher_comment_is_not_a_setuid_mode() {
     assert!(!suid_block(&got), "{got:?}");
 }
 
-/// Event c45ca1c5: only the scope for showing files reads an `if`, a `while` or
-/// an `until`. This clearance (the certified script operand) keeps today's
-/// scope, so a compound after the launcher ends it and the whole-text match
-/// stays, as before.
+/// Event c45ca1c5 (review #15712): only the scope for showing files reads an
+/// `if`, a `while` or an `until`. This clearance (the certified script
+/// operand) keeps today's scope, so a compound after the launcher ends it
+/// and the whole-text match stays, as before.
 #[test]
 fn a_compound_after_the_launcher_keeps_the_whole_text_match() {
     for compound in [
@@ -112,7 +112,7 @@ fn a_chain_from_anything_but_one_exact_literal_stays_unknown() {
         "B=/var/tmp/a; B=/var/tmp/b; R=$B/x; echo 4755 >/dev/null;",
         // R chains a name that is never assigned.
         "R=$UNSET_BASE/x; echo 2755 >/dev/null;",
-        // B is used as a bare word (unset) before R.
+        // B is used as a bare word (unset) before R (review #3508).
         "B=/var/tmp/a; unset B; R=$B/x; echo 4755 >/dev/null;",
     ] {
         let command = format!("{prefix} chmod 700 $R/f; bash -n $R/g.sh");
@@ -121,9 +121,9 @@ fn a_chain_from_anything_but_one_exact_literal_stays_unknown() {
     }
 }
 
-/// The same literal scope grants the judge file guard an executed file: a
-/// chained path resolves, and a base that a bare-word use (`unset`, `wait -p`)
-/// may have changed does not.
+/// The same literal scope grants the judge file guard an executed file
+/// (review #3508): a chained path resolves, and a base that a bare-word use
+/// (`unset`, `wait -p`) may have changed does not.
 #[test]
 fn the_judge_executed_file_grant_follows_the_chain_rules() {
     let resolve = |text: &str| {
@@ -144,9 +144,9 @@ fn the_judge_executed_file_grant_follows_the_chain_rules() {
     }
 }
 
-/// A setter whose name is built at run time may rebind the program variable
-/// without naming it, so the literal scope does not resolve it. The control
-/// without the setter does.
+/// Round 3, A (review #15362, review #15363 (3)): a setter whose name is built
+/// at run time may rebind the program variable without naming it, so the
+/// literal scope does not resolve it. The control without the setter does.
 #[test]
 fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
     let resolve = |text: &str| {
@@ -162,31 +162,34 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
     for text in [
         "W=/a/x.sh; V=$(printf '\\127'); unset \"$V\"; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); sleep 0 & wait -p \"$V\" -n; $W arg",
-        // An option group holding `p` ( (2), measured in bash 5.3.9).
+        // An option group holding `p` (review #15366 (2), measured in bash 5.3.9).
         "W=/a/x.sh; V=$(printf '\\127'); sleep 0 & wait -np \"$V\"; $W arg",
-        // An option built at run time ( (4)); closed per Reviewer
-        // Any non-plain word after `wait` ends the scope.
+        // An option built at run time (review #15366 (4)); closed per worker-1
+        // #15367 (4): any non-plain word after `wait` ends the scope.
         "W=/a/x.sh; V=$(printf '\\127'); O=-p; sleep 0 & wait $O \"$V\" -n; $W arg",
         "W=/a/x.sh; sleep 0 & wait \"$!\"; $W arg",
-        // Arithmetic outside `(( ))` that assigns to a run-time name.
+        // review #15383 finding 3, review #15384: arithmetic outside `(( ))`
+        // that assigns to a run-time name.
         "W=/a/x.sh; V=$(printf '\\127'); : $[ $V = 7 ]; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); a[$V=7]=1; $W arg",
         // A literal subscript assigns too, and has no expansion for the
         // dynamic-program rule to catch.
         "W=/a/x.sh; a[W=7]=1; $W arg",
-        // Zsh forms count at the call level. A bare-variable program word that
-        // may be a setter, an array literal's subscript, and zsh's own setters.
+        // review #15428 (bash 5.3.9, zsh 5.9), review #15433: zsh forms count
+        // at the call level. A bare-variable program word that may be a
+        // setter, an array literal's subscript, and zsh's own setters.
         "W=/a/x.sh; S=unset; V=$(printf '\\127'); $S \"$V\"; $W arg",
         "W=/a/x.sh; S=source; $S ./env.sh; $W arg",
         "W=/a/x.sh; CMD=\"unset W\"; $CMD; $W arg",
-        // The name inside the value, a partly variable word, and a word behind
-        // `command`;: an unbound program variable ends the scope.
+        // review #15434: the name inside the value, a partly variable word,
+        // and a word behind `command`; review #15436: an unbound program
+        // variable ends the scope.
         "W=/a/x.sh; V=$(printf '\\127'); S=\"unset $V\"; $S; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); S=un; ${S}set \"$V\"; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); S=unset; command $S \"$V\"; $W arg",
         "W=/a/x.sh; $PYTHON x.py; $W arg",
-        // A word with a `/` that splits; zsh module builtins that set a name;
-        // `time` and `!` in front of a setter.
+        // review #15440: a word with a `/` that splits; zsh module builtins
+        // that set a name; `time` and `!` in front of a setter.
         "W=/a/x.sh; V=$(printf '\\127'); S=\"unset $V \"; $S/zz; $W arg",
         "W=/a/x.sh; D=\"unset W \"; $D/zz; $W arg",
         "W=/a/x.sh; $HOME/bin/t \"$1\"; $W arg",
@@ -197,7 +200,7 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; V=$(printf '\\127'); sysopen -r -u \"$V\" file; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); time unset \"$V\"; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); ! unset \"$V\"; $W arg",
-        // Bash brace-expands a program word into several words.
+        // review #15448: bash brace-expands a program word into several words.
         "W=/a/x.sh; {unset,W}; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); {unset,\"$V\"}; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); {unset,\"$V\",/zz}; $W arg",
@@ -205,20 +208,20 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         // the match names (measured 2026-11-13, bash and zsh).
         "W=/a/x.sh; [[ W=7 -eq 7 ]]; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); [[ \"$V\" -eq 7 ]]; $W arg",
-        // An unquoted binding that splits; a name inside a builtin's word;
-        // zsh/stat's -A; a module builtin.
+        // review #15462: an unquoted binding that splits; a name inside a
+        // builtin's word; zsh/stat's -A; a module builtin.
         "W=/a/x.sh; N=\"W zz\"; unset $N; $W arg",
         "W=/a/x.sh; N=W; unset \"$N\"; $W arg",
         // A glob names no bound name in its text, but may match a file
         // named like one (`unset ?` with a file `W` in the directory).
         "W=/a/x.sh; N='*'; unset $N; $W arg",
         "W=/a/x.sh; unset ?; $W arg",
-        // Printf's option in a variable; zsh's subscript without braces, under
-        // an external program.
+        // review #15474: printf's option in a variable; zsh's subscript
+        // without braces, under an external program.
         "W=/a/x.sh; V=$(printf '\\127'); O=-v; printf $O \"$V\" %s /b/x.sh; $W arg",
         "W=/a/x.sh; a=(1 2); ls $a[W=7]; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); a=(1 2); ls $a[$V=7]; $W arg",
-        // Flags or `@`/`*` between `$` and the name.
+        // review #15485, zsh 5.9: flags or `@`/`*` between `$` and the name.
         "W=/a/x.sh; set -- x y; ls $@[W=7]; $W arg",
         "W=/a/x.sh; set -- x y; ls $*[W=7]; $W arg",
         "W=/a/x.sh; a=(1 2); ls $=a[W=7]; $W arg",
@@ -227,10 +230,10 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; zparseopts -D -E v=W; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); stat -A \"$V\" /etc/hosts; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); zgetattr /etc/hosts user.k \"$V\"; $W arg",
-        // Code that is not in the call.
+        // review #15454: code that is not in the call.
         "W=/a/x.sh; autoload -U mwfn; $W arg",
         "W=/a/x.sh; zmodload zsh/system; $W arg",
-        // `(( ))` and the arithmetic `for` assign (bash, zsh).
+        // review #15452: `(( ))` and the arithmetic `for` assign (bash, zsh).
         "W=/a/x.sh; V=$(printf '\\127'); (( $V = 7 )); $W arg",
         "W=/a/x.sh; (( W = 7 )); $W arg",
         "W=/a/x.sh; for (( W = 7; W < 8; W++ )); do :; done; $W arg",
@@ -247,8 +250,8 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         // (zsh evaluates `Y`'s value as arithmetic).
         "W=/a/x.sh; P=integer; $P X=Y; $W arg",
         "W=/a/x.sh; P=float; $P X=Y; $W arg",
-        // The literal forms. Only `chmod_scope_from_list`'s refusal of a
-        // literal `integer`/`float` program ends this scope.
+        // review #15635: the literal forms. Only `chmod_scope_from_list`'s
+        // refusal of a literal `integer`/`float` program ends this scope.
         "W=/a/x.sh; integer X=Y; $W arg",
         "W=/a/x.sh; float X=Y; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); printf '%d' \"$V=7\"; $W arg",
@@ -262,9 +265,9 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; V=W; printf '%s%5n' x \"$V\"; $W arg",
         // `--` then a run-time format: not exempt.
         "W=/a/x.sh; V=$(printf '\\127'); printf -- $V W=7; $W arg",
-        // Measured 2026-11-13: `printf -v`, also spelled with an escape, sets W
-        // in bash and zsh. A glob binding can match a file named W, here under
-        // `wait -p`.
+        // Measured 2026-11-13: `printf -v`, also spelled with an escape, sets
+        // W in bash and zsh. A glob binding can match a file named W (reviewer's
+        // glob rows), here under `wait -p`.
         "W=/a/x.sh; printf -v W 7; $W arg",
         "W=/a/x.sh; printf \\-v W 7; $W arg",
         // The name through a binding, never written as a word (measured in
@@ -278,9 +281,9 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
     ] {
         assert_eq!(resolve(text), None, "{text}");
     }
-    // the call-level pins. Quote removal makes `W""W` and `W\W` the name `WW`
-    // (all four shells unset it), and a single-quoted `$WW/x.sh` names a file
-    // literally called `$WW/x.sh`.
+    // review #15522, review #15523, the call-level pins. Quote removal makes
+    // `W""W` and `W\W` the name `WW` (all four shells unset it), and a
+    // single-quoted `$WW/x.sh` names a file literally called `$WW/x.sh`.
     let resolve_word = |text: &str, word: &str| {
         let facts = analyze(Dialect::PosixShell, text);
         let at = text.rfind(word).expect("the word");
@@ -309,9 +312,9 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; sleep 0 & wait; $W arg",
         "W=/a/x.sh; sleep 0 & wait 1; $W arg",
         "W=/a/x.sh; echo a[1]=x; $W arg",
-        // A path in a variable never runs a builtin, a plain word that names no
-        // setter with plain arguments, an array literal without subscripts, and
-        // printf/set/print that set nothing.
+        // review #15428's controls: a path in a variable never runs a builtin,
+        // a plain word that names no setter with plain arguments, an array
+        // literal without subscripts, and printf/set/print that set nothing.
         "W=/a/x.sh; $W \"$1\"; $W arg",
         "W=/a/x.sh; S=echo; $S hi; $W arg",
         "W=/a/x.sh; S=echo; V=$(printf '\\127'); $S \"$V\"; $W arg",
@@ -319,16 +322,16 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; D=/a; $D/y.sh \"$1\"; $W arg",
         "W=/a/x.sh; \"$HOME/bin/t\" \"$1\"; $W arg",
         "W=/a/x.sh; D=/opt; $D/x.sh; $W arg",
-        // The test command's `[` reads as a glob to the parser, but it is a
-        // literal program word and sets no name.
+        // review #15443: the test command's `[` reads as a glob to the parser,
+        // but it is a literal program word and sets no name.
         "W=/a/x.sh; [ -f /etc/hosts ] && echo y; $W arg",
         "W=/a/x.sh; [[ -f /etc/hosts ]] && echo y; $W arg",
         "W=/a/x.sh; D=/opt; [ -d \"$D\" ] && echo y; $W arg",
         "W=/a/x.sh; [[ $# -eq 0 ]] && echo y; $W arg",
         "W=/a/x.sh; [[ ab =~ a ]] && echo y; $W arg",
         "W=/a/x.sh; echo {a,b}; $W arg",
-        // External programs and the no-name builtins keep the scope whatever
-        // their arguments.
+        // Round 3, A (review #15460): external programs and the no-name
+        // builtins keep the scope whatever their arguments.
         "W=/a/x.sh; grep -r \"$1\" .; $W arg",
         "W=/a/x.sh; echo \"$1\"; cd \"$1\"; $W arg",
         "W=/a/x.sh; stat -c %s \"$1\"; $W arg",
@@ -348,13 +351,14 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
     }
 }
 
-/// Names the shell sets itself keep no assigned value (`shell_managed_name`,
-/// measured for scripts on 11-12), so the literal scope never binds them. Each
-/// row must not resolve to `/a/x.sh`. Round 3, B (measured in bash 5.3.9, `bash
-/// --posix`, zsh 5.9 and dash): the literal scope reads into a subshell or a
-/// brace group. A binding from outside resolves inside; nothing assigned inside
-/// binds; a name assigned outside and again inside binds nothing; a setter
-/// inside still ends the scope. Other compounds still end it.
+/// Round 3, A (review #15454): names the shell sets itself keep no assigned
+/// value (`shell_managed_name`, measured for scripts on 11-12), so the
+/// literal scope never binds them. Each row must not resolve to `/a/x.sh`.
+/// Round 3, B (review #15545, review #15496, measured in bash 5.3.9,
+/// `bash --posix`, zsh 5.9 and dash): the literal scope reads into a subshell
+/// or a brace group. A binding from outside resolves inside; nothing assigned
+/// inside binds; a name assigned outside and again inside binds nothing; a
+/// setter inside still ends the scope. Other compounds still end it.
 #[test]
 fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
     let resolve = |text: &str| {
@@ -373,10 +377,10 @@ fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
         "W=/a/x.sh && { $W arg; }",
         // A group before the use that assigns nothing.
         "W=/a/x.sh; ( cd /var/tmp && ls ); { echo x; } >/var/tmp/l; $W arg",
-        // The shapes of 's rows (1) and (5).
+        // The shapes of #15493's rows (1) and (5).
         "W=/a/x.sh; cd /a && (umask 077 && python3 -B $W arg; echo done)",
         "W=/a/x.sh; cd /b && { env -i HOME=/b python3 -I $W arg; }",
-        // A named descriptor stores into its own name only.
+        // review #15546: a named descriptor stores into its own name only.
         "W=/a/x.sh; /bin/true {X}>/dev/null; $W arg",
         // No shell takes `{W}` with a word before the redirection, or with
         // no redirection (measured 2026-11-13, bash, `bash --posix`, zsh).
@@ -401,7 +405,7 @@ fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
         "false && { W=/a/x.sh; }; $W arg",
         "true || { W=/a/x.sh; }; $W arg",
         "{ false && W=/a/x.sh; }; $W arg",
-        // Stricter than Maintainer's condition 1 (a stated limit): a brace group
+        // Stricter than reviewer's condition 1 (a stated limit): a brace group
         // standing alone in the foreground does reach the rest, but binds
         // nothing here.
         "{ W=/a/x.sh; }; $W arg",
@@ -411,9 +415,10 @@ fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
         "W=/a/x.sh; V=$(printf '\\127'); { unset \"$V\"; }; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); ( unset \"$V\" ); $W arg",
         "W=/a/x.sh; S=unset; V=$(printf '\\127'); { $S \"$V\"; }; $W arg",
-        // Paths out of a group with no assignment word. `{NAME}>file` stores
-        // the descriptor in NAME (on the group, on a builtin inside it, with no
-        // group, before the command name); `coproc NAME` makes NAME an array.
+        // review #15546, review #15548: paths out of a group with no
+        // assignment word. `{NAME}>file` stores the descriptor in NAME (on
+        // the group, on a builtin inside it, with no group, before the
+        // command name); `coproc NAME` makes NAME an array.
         "W=/a/x.sh; { :; } {W}>/dev/null; $W arg",
         "W=/a/x.sh; { : {W}>/dev/null; }; $W arg",
         "W=/a/x.sh; : {W}>/dev/null; $W arg",
@@ -428,7 +433,12 @@ fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
         // Other compounds still end the scope, a function body included.
         "W=/a/x.sh; f() { $W arg; }; f",
         "W=/a/x.sh; f() { W=/b/x.sh; }; f; $W arg",
-        "W=/a/x.sh; for i in 1; do $W arg; done",
+        // End round (review #20539, R41): the showing scope now reads a
+        // plain `for NAME in …` like a `while` (pinned in
+        // heuristic_fp_r41_test, `r41_the_harness_the_loop_runs_is_shown`);
+        // the arithmetic `for` and `select` still end it.
+        "W=/a/x.sh; for ((i=0; i<1; i++)); do $W arg; done",
+        "W=/a/x.sh; select i in 1; do $W arg; break; done",
         "W=/a/x.sh; case x in x) $W arg;; esac",
         // A `[[` with `&&`, `||`, a bracket, `<`, `>` or `;` inside is a
         // compound; without them it is a `[[` program (`test_with_v_or_t…`).
@@ -438,12 +448,12 @@ fn a_group_reads_outer_bindings_and_binds_nothing_itself() {
     }
 }
 
-/// Event c45ca1c5 (measured in bash 5.3.9, `bash --posix`, zsh 5.9 and dash):
-/// for showing files, the scope reads an `if`, a `while` and an `until` like a
-/// brace group. A binding from outside resolves inside and after; an assignment
-/// in a body or a condition, a prefix assignment, or a setter inside binds
-/// nothing. The clearances keep today's scope
-/// (`heuristic_chmod_scope_relax_test`).
+/// Event c45ca1c5 (review #15712, review #15711/#15713, measured in bash
+/// 5.3.9, `bash --posix`, zsh 5.9 and dash): for showing files, the scope
+/// reads an `if`, a `while` and an `until` like a brace group. A binding from
+/// outside resolves inside and after; an assignment in a body or a
+/// condition, a prefix assignment, or a setter inside binds nothing. The
+/// clearances keep today's scope (`heuristic_chmod_scope_relax_test`).
 #[test]
 fn an_if_or_a_loop_is_read_like_a_brace_group_for_showing() {
     let resolve = |text: &str| {
@@ -464,7 +474,7 @@ fn an_if_or_a_loop_is_read_like_a_brace_group_for_showing() {
         assert_eq!(resolve(text).as_deref(), Some("/a/x.sh"), "{text}");
     }
     for text in [
-        // An assignment in a body or a condition.
+        // An assignment in a body or a condition (review #15713's table).
         "W=/a/x.sh; if true; then W=/b/x.sh; fi; $W arg",
         "W=/a/x.sh; if false; then :; else W=/b/x.sh; fi; $W arg",
         "W=/a/x.sh; if W=/b/x.sh; then :; fi; $W arg",
@@ -473,8 +483,8 @@ fn an_if_or_a_loop_is_read_like_a_brace_group_for_showing() {
         "W=/a/x.sh; while W=/b/x.sh; false; do :; done; $W arg",
         "W=/a/x.sh; if W=/b/x.sh :; then :; fi; $W arg",
         "W=/a/x.sh; true | while true; do W=/b/x.sh; break; done; $W arg",
-        // A change later in the loop's body than the use, and an assignment in
-        // an `elif` condition.
+        // review #15743: a change later in the loop's body than the use, and
+        // an assignment in an `elif` condition.
         "W=/a/x.sh; while true; do $W arg; W=/b/x.sh; break; done",
         "W=/a/x.sh; if false; then :; elif W=/b/x.sh; then :; fi; $W arg",
         // Assigned only inside: nothing binds.
@@ -508,7 +518,8 @@ fn a_name_the_shell_sets_is_never_bound_in_the_literal_scope() {
         ("LINENO=/a/x.sh; $LINENO arg", "$LINENO"),
         ("UID=/a/x.sh; $UID arg", "$UID"),
         ("status=/a/x.sh; $status arg", "$status"),
-        // Zsh's tied and special names, bash's own.
+        // review #15459, read from the shells: zsh's tied and special names,
+        // bash's own.
         ("path=/a/x.sh; PATH=/b; $path arg", "$path"),
         ("PS1=/a/x.sh; PROMPT=/b; $PS1 arg", "$PS1"),
         ("USERNAME=/a/x.sh; $USERNAME arg", "$USERNAME"),
@@ -529,9 +540,10 @@ fn a_name_the_shell_sets_is_never_bound_in_the_literal_scope() {
     );
 }
 
-/// A name written across a backslash-newline is that name to the shell. The
-/// call-level scope counts assignment-like words by their joined value, so this
-/// was already closed here; pinned.
+/// Round 3, A (review #15495 finding 1, measured in bash, `bash --posix`, zsh
+/// and dash): a name written across a backslash-newline is that name to the
+/// shell. The call-level scope counts assignment-like words by their joined
+/// value, so this was already closed here; pinned.
 #[test]
 fn a_name_split_by_a_backslash_newline_is_never_bound() {
     for text in [
@@ -548,8 +560,9 @@ fn a_name_split_by_a_backslash_newline_is_never_bound() {
     }
 }
 
-/// `test`, `[` and `[[` set a name through `-v` with a subscript and (zsh)
-/// through `-t`. Each row sets `W`.
+/// Round 3, A (review #15495 finding 3, #15500 point 1; measured in bash,
+/// `bash --posix` and zsh): `test`, `[` and `[[` set a name through `-v`
+/// with a subscript and (zsh) through `-t`. Each row sets `W`.
 #[test]
 fn test_with_v_or_t_ends_the_scope() {
     let v = "V=$(printf '\\127'); a=x";
@@ -585,7 +598,7 @@ fn test_with_v_or_t_ends_the_scope() {
             "{text}"
         );
     }
-    // Maintainer's controls keep the scope.
+    // reviewer's controls keep the scope.
     for text in [
         "W=/a/x.sh; [ -t 1 ]; $W arg",
         "W=/a/x.sh; test -t 0; $W arg",
@@ -603,8 +616,10 @@ fn test_with_v_or_t_ends_the_scope() {
     }
 }
 
-/// Zsh subscripts the special parameters, and a backslash-newline between `$`
-/// and what follows is removed before the word is read. Each row assigns `W`.
+/// Round 3, A (review #15495 finding 4, #15500 point 5, #15502 point 2;
+/// measured in zsh 5.9, the arithmetic forms in bash and dash too): zsh
+/// subscripts the special parameters, and a backslash-newline between `$` and
+/// what follows is removed before the word is read. Each row assigns `W`.
 #[test]
 fn a_special_subscript_or_a_split_expansion_ends_the_scope() {
     for text in [
@@ -621,7 +636,7 @@ fn a_special_subscript_or_a_split_expansion_ends_the_scope() {
         "W=/a/x.sh; : $\\\n{W::=/b/x.sh}; $W arg",
         "W=/a/x.sh; ls $\\\n{W::=/b/x.sh}; $W arg",
         "W=/a/x.sh; : ${W::=/b/x.sh}; $W arg",
-        // The `%n` format in two quoted pieces.
+        // review #15495: the `%n` format in two quoted pieces.
         "W=/a/x.sh; V=W; printf '%'\"n\" \"$V\"; $W arg",
     ] {
         let facts = analyze(Dialect::PosixShell, text);
@@ -647,9 +662,10 @@ fn a_special_subscript_or_a_split_expansion_ends_the_scope() {
     }
 }
 
-/// A backslash-newline inside `[[`, inside an arithmetic operator, or inside
-/// `unset` is joined by the shell, so each row still sets the name `V` holds
-/// (`W`). The rules compare the joined text.
+/// Round 3, A (review #15500 point 1, measured in bash, `bash --posix` and
+/// zsh): a backslash-newline inside `[[`, inside an arithmetic operator, or
+/// inside `unset` is joined by the shell, so each row still sets the name `V`
+/// holds (`W`). The rules compare the joined text.
 #[test]
 fn a_backslash_newline_inside_a_setter_still_ends_the_scope() {
     for text in [
@@ -680,11 +696,11 @@ fn a_backslash_newline_inside_a_setter_still_ends_the_scope() {
     }
 }
 
-/// (measured in bash 5.3.9, zsh 5.9 and dash 0.5.12), pinned unchanged before
-/// commit 7 reads a sourced file: at the top level, a second assignment to the
-/// name ends the binding in any position (a prefix, either part of a pipeline,
-/// the same value again), and so does `unset`. Another name's prefix is the
-/// control.
+/// review #15977 (measured in bash 5.3.9, zsh 5.9 and dash 0.5.12), pinned
+/// unchanged before commit 7 reads a sourced file (review #15981 point 3): at
+/// the top level, a second assignment to the name ends the binding in any
+/// position (a prefix, either part of a pipeline, the same value again), and
+/// so does `unset`. Another name's prefix is the control.
 #[test]
 fn a_second_assignment_anywhere_ends_the_binding_at_the_top_level() {
     let resolve = |text: &str| {

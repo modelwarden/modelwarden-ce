@@ -102,7 +102,10 @@ async fn saved_rules_change_on_the_next_request_of_one_websocket() {
         true,
         true,
         streaming::tool_reply(Wire::Responses, CALL, COMMAND),
-        |config| config.loop_prevention.enabled = false,
+        |config| {
+            config.approvals.mode = mw_core::config::ApprovalsMode::Off;
+            config.loop_prevention.enabled = false;
+        },
     )
     .await;
     let id = add_allocation(&fixture, COMMAND, AllocationVerdict::Deny).await;

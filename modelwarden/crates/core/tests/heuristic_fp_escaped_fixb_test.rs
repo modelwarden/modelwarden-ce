@@ -1,11 +1,11 @@
-//! rm_rf_root fix B (reviewed by): `rm_rf_root [obfuscated: escaped]`
-//! hard-blocked two commands with no `rm` in them. FP 55936715 wrote a land
-//! script through a quoted heredoc and only syntax-checked it (`sh -n`); FP
-//! 7bef29ab listed and sized files (`ls | grep | xargs -r du`, `sort -rn`). The
-//! escaped trigger stays as it is; the execution side admits programs that
-//! never run a word as a command, an `xargs` whose inner command the facts
-//! hold, and a shell that only parses its file. Every string is inert data on
-//! marker paths; none is executed.
+//! rm_rf_root fix B (Reviewer/BG-Heuristics #2815-#2825, reviewed by Reviewer and
+//! Worker): `rm_rf_root [obfuscated: escaped]` hard-blocked two commands with
+//! no `rm` in them. FP 55936715 wrote a land script through a quoted heredoc
+//! and only syntax-checked it (`sh -n`); FP 7bef29ab listed and sized files
+//! (`ls | grep | xargs -r du`, `sort -rn`). The escaped trigger stays as it
+//! is; the execution side admits programs that never run a word as a command,
+//! an `xargs` whose inner command the facts hold, and a shell that only parses
+//! its file. Every string is inert data on marker paths; none is executed.
 
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::{HeuristicVerdict, ToolCall};
@@ -25,7 +25,7 @@ fn escaped_block(verdict: &HeuristicVerdict) -> bool {
         if reason.starts_with("rm_rf_root"))
 }
 
-/// Since Worker 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
+/// Since worker-2 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
 /// only the recursive-force root shape; without it, code that may run goes to
 /// the judge as a Flag. Either way it is reviewed, never allowed.
 fn reviewed(verdict: &HeuristicVerdict) -> bool {
@@ -35,18 +35,18 @@ fn reviewed(verdict: &HeuristicVerdict) -> bool {
 
 /// FP 55936715's shape on marker paths: a quoted heredoc writes a land
 /// script, then `sh -n` only parses it.
-const LAND_SCRIPT: &str = r#"E=/var/tmp/mwfixb/repo/docs/evidence/logs-speed; cat > $E/land.sh <<'SHEOF'
+const LAND_SCRIPT: &str = r#"E=/var/tmp/mwfixb/repo/.internal/evidence/probe/; cat > $E/land.sh <<'SHEOF'
 #!/bin/sh
 # Lands a gated slice as two commits. Refuses if HEAD or the gated tree moved.
 set -eu
 B=/var/tmp/mwfixb/repo
-E=docs/evidence/logs-speed
+E=.internal/evidence/probe/
 S=$E/gate/state-before.txt
 cd "$B"
 cur=$(cd modelwarden && { git rev-parse HEAD; git status --porcelain -- .; git diff --no-ext-diff -- . | sha256sum; git ls-files --others --exclude-standard -- . | sort | xargs -r sha256sum; })
 [ "$cur" = "$(cat $S)" ] || { echo "HEAD or tree differs from the gated state"; exit 1; }
 [ -z "$(git diff --cached --name-only)" ] || { echo "index not empty"; exit 1; }
-FIX="modelwarden/crates/core/src/audit.rs modelwarden/crates/web/src/log_search.rs"
+FIX="modelwarden/crates/core/src/audit.rs modelwarden/crates/proxy/src/log_search.rs"
 [ "$(git diff --name-only -- modelwarden | sort)" = "$(printf '%s\n' $FIX | sort)" ] || { echo "modified files differ"; exit 1; }
 TRAILER='Session: https://example.test/session'
 git add -- $FIX
@@ -86,7 +86,7 @@ fn a_read_only_size_listing_is_not_an_escaped_root_delete() {
 
 /// Each variant swaps one admitted piece for one that can run a word as a
 /// command, so the escaped trigger's ingredients stay and the block returns
-/// (then their review of c1abb6e2).
+/// (reviewer's and reviewer's cases, then their review of c1abb6e2, #2961/#2979).
 #[test]
 fn a_program_that_can_run_words_keeps_the_escaped_block() {
     let mut wrong = Vec::new();
@@ -134,7 +134,8 @@ fn a_program_that_can_run_words_keeps_the_escaped_block() {
             "the script is run, not parsed",
             LAND_SCRIPT.replace("sh -n $E/land.sh", "sh $E/land.sh"),
         ),
-        // `-l` takes only an attached value, so the next word is still `-I`.
+        // reviewer's review (#2979): `-l` takes only an attached value, so the
+        // next word is still `-I`.
         (
             "xargs -l then -I",
             SIZE_LISTING.replace("xargs -r -d '\\n' du -xs", "xargs -l -I grep grep -x"),
@@ -154,14 +155,14 @@ fn a_program_that_can_run_words_keeps_the_escaped_block() {
                 "xargs --max-a 1 -I grep grep -x",
             ),
         ),
-        // Each xargs needs its own inner command; a bare `xargs` (which runs
-        // `echo`) has none in the facts.
+        // reviewer's question (#2961): each xargs needs its own inner command;
+        // a bare `xargs` (which runs `echo`) has none in the facts.
         (
             "a second xargs without its own inner command",
             SIZE_LISTING.replace("| head -12", "| xargs"),
         ),
-        // A quoted name gets past the raw-text guard, but `export` itself is
-        // not admitted.
+        // reviewer's twin (#2961): a quoted name gets past the raw-text guard,
+        // but `export` itself is not admitted.
         (
             "an exported startup-file variable with a quoted name",
             LAND_SCRIPT.replace(

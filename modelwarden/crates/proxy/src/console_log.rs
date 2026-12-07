@@ -1,7 +1,6 @@
-//! The console log (standard output) follows `logging.console_output` and
-//! `logging.level`, at start and whenever a saved configuration is applied
-//! (settings that are saved must work). A non-empty `RUST_LOG` stays the expert
-//! override: while it is set, it decides.
+//! The console log (standard output) follows `logging.console_output` and `logging.level`, at start
+//! and whenever a saved configuration is applied (owner, Worker/Settings-All #2352: settings that are
+//! saved must work). A non-empty `RUST_LOG` stays the expert override: while it is set, it decides.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -48,8 +47,12 @@ pub fn apply_from_file(path: &Path) {
 }
 
 fn logging_in_file(path: &Path) -> Option<LoggingConfig> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut document: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let bytes = mw_core::sensitive_file::read_sensitive_file_sync(
+        path,
+        mw_core::sensitive_file::MAX_TRACKED_CONFIG_BYTES,
+    )
+    .ok()?;
+    let mut document: serde_json::Value = serde_json::from_slice(bytes.as_slice()).ok()?;
     let logging = document.get_mut("logging")?.take();
     serde_json::from_value(logging).ok()
 }
@@ -141,17 +144,17 @@ mod tests {
     fn the_logging_section_is_read_from_the_file_and_anything_else_changes_nothing() {
         let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(
+        mw_core::sensitive_file::write_sensitive_file_sync(
             &path,
-            r#"{"version":"x","logging":{"console_output":false,"level":"warn"},"other":1}"#,
+            br#"{"version":"x","logging":{"console_output":false,"level":"warn"},"other":1}"#,
         )
         .unwrap();
         let logging = logging_in_file(&path).unwrap();
         assert!(!logging.console_output);
         assert_eq!(logging.level, "warn");
-        std::fs::write(&path, "{ not json").unwrap();
+        mw_core::sensitive_file::write_sensitive_file_sync(&path, b"{ not json").unwrap();
         assert!(logging_in_file(&path).is_none());
-        std::fs::write(&path, r#"{"version":"x"}"#).unwrap();
+        mw_core::sensitive_file::write_sensitive_file_sync(&path, br#"{"version":"x"}"#).unwrap();
         assert!(logging_in_file(&path).is_none());
         assert!(logging_in_file(&dir.path().join("missing.json")).is_none());
     }

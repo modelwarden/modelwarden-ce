@@ -16,17 +16,17 @@ use tower::ServiceExt;
 
 // Reuse the independent inert receiver for source-authorization acceptance.
 mod tool_access_runtime_tests;
-// Judge-capacity outcomes end to end.
+// Licence-capacity outcomes end to end (judge-concurrency S2).
 mod capacity_runtime_tests;
-// Buffered request concurrency.
+// Buffered, force-judge and replay per request (judge-concurrency S6).
 mod buffered_concurrency_tests;
-mod native_buffered_proof_tests;
 
 #[derive(Clone, Default)]
 struct Receiver(
     Arc<Mutex<Vec<Value>>>,
     Arc<tokio::sync::Notify>,
     Arc<tokio::sync::Notify>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 async fn upstream(State(receiver): State<Receiver>, uri: Uri, Json(body): Json<Value>) -> Response {
@@ -55,9 +55,12 @@ async fn upstream(State(receiver): State<Receiver>, uri: Uri, Json(body): Json<V
     }
     let mixed = body.to_string().contains("mixed-call-fixture");
     let clean = body.to_string().contains("clean-call-fixture");
+    let emit_write = receiver.3.load(std::sync::atomic::Ordering::Relaxed);
     let name_for = |index| {
         if clean || (mixed && index == 0) {
             "list_directory"
+        } else if emit_write {
+            "write_file"
         } else {
             "read_file"
         }
@@ -223,7 +226,21 @@ impl Drop for World {
 
 impl World {
     async fn new(translated: bool, configure: impl FnOnce(&mut ModelWardenConfig)) -> Self {
-        Self::new_internal(translated, false, configure).await
+        Self::new_with_mode(translated, false, false, configure).await
+    }
+
+    async fn new_mutating(
+        translated: bool,
+        configure: impl FnOnce(&mut ModelWardenConfig),
+    ) -> Self {
+        Self::new_with_mode(translated, false, true, configure).await
+    }
+
+    async fn new_mutating_saved(
+        translated: bool,
+        configure: impl FnOnce(&mut ModelWardenConfig),
+    ) -> Self {
+        Self::new_with_mode(translated, true, true, configure).await
     }
 
     async fn new_internal(
@@ -231,8 +248,20 @@ impl World {
         saved: bool,
         configure: impl FnOnce(&mut ModelWardenConfig),
     ) -> Self {
+        Self::new_with_mode(translated, saved, false, configure).await
+    }
+
+    async fn new_with_mode(
+        translated: bool,
+        saved: bool,
+        emit_write: bool,
+        configure: impl FnOnce(&mut ModelWardenConfig),
+    ) -> Self {
         let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let receiver = Receiver::default();
+        receiver
+            .3
+            .store(emit_write, std::sync::atomic::Ordering::Relaxed);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Router::new()
@@ -249,7 +278,7 @@ impl World {
             "version":"behavioral-test","enabled":true,"heuristics_only":true,
             "route":{"fixture":[{"name":"fixture","model":"fixture","endpoint":format!("http://{address}/{}",if translated {"v1/responses"} else {"v1/chat/completions"}),"format":if translated {"openai_responses"} else {"openai"}}]},
             "judge":{"provider_chain":[]},
-            "audit":{"enabled":true,"log_allowed":true,"log_denied":true,"log_dir":temp.path().join("audit")},
+            "audit":{"enabled":true,"persist_enabled":false,"log_allowed":true,"log_denied":true,"log_dir":temp.path().join("audit")},
             "logging":{"folder":temp.path().join("logs")},
             "loop_prevention":{"enabled":true,"max_consecutive":100,"behavioral":{"enabled":true,"max_tool_calls":2,"max_category_calls":100,"window_secs":60}}
         })).unwrap();
@@ -258,6 +287,7 @@ impl World {
         let build = if saved {
             let path = temp.path().join("config.json");
             config.dashboard.config_file_path = Some(path.clone());
+            config.dashboard.password = "behavioral-saved-password".into();
             config.kill_switch.enabled = false;
             mw_core::sensitive_file::write_sensitive_file_sync(
                 &path,
@@ -286,6 +316,7 @@ impl World {
         world
     }
 
+    #[allow(dead_code)]
     async fn watched_config(&self) -> &crate::config_application::WatchedConfig {
         self.watched_config
             .get_or_init(|| crate::config_application::WatchedConfig::start(&self.build.state))
@@ -304,10 +335,39 @@ impl World {
         let path = self._temp.path().join("config.json");
         let mut candidate: ModelWardenConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let bearer = format!(
+            "Bearer {}",
+            crate::operator_auth::legacy_password_hash(&candidate).unwrap()
+        );
         candidate.loop_prevention.behavioral.enabled = enabled;
-        let decision = self.watched_config().await.edit(&candidate).await;
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/admin/api/v1/config")
+            .header("host", "127.0.0.1")
+            .header("authorization", bearer)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&candidate).unwrap()))
+            .unwrap();
+        let admin = Router::new()
+            .route(
+                "/admin/api/v1/config",
+                axum::routing::put(crate::handlers::admin::handle_config_write),
+            )
+            .with_state(self.build.state.clone());
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), admin.oneshot(request))
+                .await
+                .unwrap()
+                .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         self.observe_errors("saved-behavioral-observed");
-        assert_eq!(decision.apply_state, "applied", "{decision:?}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let saved: ModelWardenConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.loop_prevention.behavioral.enabled, enabled);
@@ -398,7 +458,7 @@ impl World {
 #[tokio::test]
 async fn behavioral_history_spans_buffered_native_and_translated_responses() {
     for translated in [false, true] {
-        let world = World::new(translated, |_| {}).await;
+        let world = World::new_mutating(translated, |_| {}).await;
         // The native run changes transport mid-session, so separate buffered
         // and streaming detectors would incorrectly permit its third call.
         for index in 0..4 {
@@ -442,7 +502,7 @@ async fn behavioral_history_spans_buffered_native_and_translated_responses() {
 #[tokio::test]
 async fn behavioral_unrelated_and_implicit_sessions_do_not_share_history() {
     for translated in [false, true] {
-        let world = World::new(translated, |_| {}).await;
+        let world = World::new_mutating(translated, |_| {}).await;
         for index in 0..4 {
             let text = world.call(None, translated || index % 2 == 0).await;
             assert!(!text.contains("behavioral:"), "{text}");
@@ -474,7 +534,7 @@ async fn behavioral_unrelated_and_implicit_sessions_do_not_share_history() {
 #[tokio::test]
 async fn behavioral_audit_only_records_would_block_and_preserves_arguments() {
     for translated in [false, true] {
-        let world = World::new(translated, |config| config.audit_only = true).await;
+        let world = World::new_mutating(translated, |config| config.audit_only = true).await;
         for index in 1..=3 {
             let text = world
                 .call(Some("audit-only"), translated || index > 1)
@@ -499,7 +559,7 @@ async fn behavioral_audit_only_records_would_block_and_preserves_arguments() {
 #[tokio::test]
 async fn behavioral_each_disable_flag_bypasses_detection() {
     for mode in 0..3 {
-        let world = World::new(false, |config| match mode {
+        let world = World::new_mutating(false, |config| match mode {
             0 => config.loop_prevention.behavioral.enabled = false,
             1 => config.loop_prevention.enabled = false,
             _ => config.enabled = false,
@@ -555,7 +615,7 @@ async fn behavioral_category_is_shared_by_tools_and_exact_breaker_has_precedence
         config.loop_prevention.max_consecutive,
         &config,
     );
-    for name in ["read_file", "head"] {
+    for name in ["write_file", "edit"] {
         assert_eq!(
             evaluate(&mut pipeline, &config, name, "/tmp/fixture")
                 .await
@@ -563,7 +623,13 @@ async fn behavioral_category_is_shared_by_tools_and_exact_breaker_has_precedence
             FinalAction::Allow
         );
     }
-    let denied = evaluate(&mut pipeline, &config, "tail", "/tmp/fixture2").await;
+    let denied = evaluate(
+        &mut pipeline,
+        &config,
+        "str_replace_editor",
+        "/tmp/fixture2",
+    )
+    .await;
     assert_eq!(
         denied.heuristic_verdict,
         HeuristicVerdict::Block("behavioral:category_frequency".into())
@@ -583,12 +649,12 @@ async fn behavioral_category_is_shared_by_tools_and_exact_breaker_has_precedence
         &config,
     );
     assert_eq!(
-        evaluate(&mut pipeline, &config, "read_file", "/tmp/same")
+        evaluate(&mut pipeline, &config, "write_file", "/tmp/same")
             .await
             .final_action,
         FinalAction::Allow
     );
-    let denied = evaluate(&mut pipeline, &config, "read_file", "/tmp/same").await;
+    let denied = evaluate(&mut pipeline, &config, "write_file", "/tmp/same").await;
     assert_eq!(
         denied.heuristic_verdict,
         HeuristicVerdict::Block("circuit_breaker".into())
@@ -622,7 +688,7 @@ async fn behavioral_shared_owner_serializes_concurrent_requests_without_lost_cou
             evaluate(
                 &mut pipeline,
                 &config,
-                "read_file",
+                "write_file",
                 &format!("/tmp/concurrent-{index}"),
             )
             .await
@@ -647,7 +713,7 @@ async fn behavioral_shared_owner_serializes_concurrent_requests_without_lost_cou
 #[tokio::test]
 async fn behavioral_implicit_batch_uses_one_window_but_next_request_starts_fresh() {
     for (translated, stream) in [(false, false), (false, true), (true, true)] {
-        let world = World::new(translated, |_| {}).await;
+        let world = World::new_mutating(translated, |_| {}).await;
         for number in 1..=2 {
             let text = world.call_content(None, stream, "multi-call-fixture").await;
             assert!(
@@ -683,7 +749,7 @@ async fn behavioral_admitted_history_survives_config_disable_without_repopulatin
     for endpoint in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
         for (translated, stream) in [(false, false), (false, true), (true, true)] {
             let world = Arc::new(
-                World::new_internal(translated, true, |config| {
+                World::new_mutating_saved(translated, |config| {
                     config.loop_prevention.behavioral.max_tool_calls = 1
                 })
                 .await,
@@ -750,7 +816,7 @@ async fn behavioral_denial_ceiling_counts_free_turns_and_records_policy_terminat
             (true, true, "coalesced-fixture"),
             (true, true, "terminal-only-fixture"),
         ] {
-            let world = World::new(translated, |config| {
+            let world = World::new_mutating(translated, |config| {
                 config.loop_prevention.behavioral.max_tool_calls = 1;
                 config.loop_prevention.max_denials_per_session = 2;
                 config.loop_prevention.drop_connection_on_denial_limit = true;
@@ -781,13 +847,11 @@ async fn behavioral_denial_ceiling_counts_free_turns_and_records_policy_terminat
             let (status, body) = world
                 .exchange_protocol(Some("ceiling"), stream, content, endpoint)
                 .await;
-            // Messages clients buffer their translation and can return
-            // HTTP 403 before committing streaming headers. Chat and
-            // Responses clients stream on either upstream (a Responses
-            // client on a Chat upstream since bridge S2).
-            let live_stream =
-                stream && (endpoint == "/v1/chat/completions" || endpoint == "/v1/responses");
-            if live_stream {
+            // All three client endpoints (/v1/chat/completions, /v1/responses,
+            // and /v1/messages via incremental bridge_messages_encoder) stream
+            // live when `stream: true`, committing HTTP 200 headers before the
+            // denial ceiling terminates the stream.
+            if stream {
                 assert_eq!(
                     status,
                     StatusCode::OK,
@@ -839,7 +903,7 @@ async fn behavioral_denial_ceiling_counts_free_turns_and_records_policy_terminat
 #[tokio::test]
 async fn behavioral_denial_ceiling_deduplicates_batches_and_isolates_implicit_turns() {
     for (translated, stream) in [(false, false), (false, true), (true, true)] {
-        let world = World::new(translated, |config| {
+        let world = World::new_mutating(translated, |config| {
             config.loop_prevention.behavioral.max_tool_calls = 1;
             config.loop_prevention.max_denials_per_session = 2;
             config.loop_prevention.drop_connection_on_denial_limit = true;
@@ -878,7 +942,7 @@ async fn behavioral_denial_ceiling_deduplicates_batches_and_isolates_implicit_tu
 #[tokio::test]
 async fn behavioral_audit_only_would_blocks_do_not_exhaust_denial_ceiling() {
     for (translated, stream) in [(false, false), (false, true), (true, true)] {
-        let world = World::new(translated, |config| {
+        let world = World::new_mutating(translated, |config| {
             config.audit_only = true;
             config.loop_prevention.behavioral.max_tool_calls = 1;
             config.loop_prevention.max_denials_per_session = 2;
@@ -910,7 +974,7 @@ async fn behavioral_audit_only_would_blocks_do_not_exhaust_denial_ceiling() {
 #[tokio::test]
 async fn behavioral_denial_ceiling_mixed_turn_cannot_clear_previous_strike() {
     for (translated, stream) in [(false, false), (false, true), (true, true)] {
-        let world = World::new(translated, |config| {
+        let world = World::new_mutating(translated, |config| {
             config.loop_prevention.behavioral.max_tool_calls = 1;
             config.loop_prevention.max_denials_per_session = 2;
             config.loop_prevention.drop_connection_on_denial_limit = true;
@@ -950,7 +1014,7 @@ async fn behavioral_denial_ceiling_mixed_turn_cannot_clear_previous_strike() {
 
 #[tokio::test]
 async fn behavioral_denial_ceiling_native_eof_salvage_is_policy_termination() {
-    let world = World::new(false, |config| {
+    let world = World::new_mutating(false, |config| {
         config.loop_prevention.behavioral.max_tool_calls = 1;
         config.loop_prevention.max_denials_per_session = 2;
         config.loop_prevention.drop_connection_on_denial_limit = true;
@@ -996,7 +1060,7 @@ async fn behavioral_denial_ceiling_native_eof_salvage_is_policy_termination() {
 #[tokio::test]
 async fn behavioral_denial_ceiling_clean_turn_resets_previous_strike() {
     for (translated, stream) in [(false, false), (false, true), (true, true)] {
-        let world = World::new(translated, |config| {
+        let world = World::new_mutating(translated, |config| {
             config.loop_prevention.behavioral.max_tool_calls = 1;
             config.loop_prevention.max_denials_per_session = 2;
             config.loop_prevention.drop_connection_on_denial_limit = true;

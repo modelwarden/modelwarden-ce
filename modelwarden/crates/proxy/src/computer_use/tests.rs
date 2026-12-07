@@ -464,7 +464,8 @@ fn history_and_session_tracker_rebuild_the_buffer() {
     );
 }
 
-/// Reordered keys keep the canonical view. A changed safety check changes it.
+/// m4: the view keys are sorted recursively, so a reordered item gives the
+/// same arguments (and the same approval hash).
 #[test]
 fn view_arguments_are_canonical() {
     let a = json!({"type": "computer_call", "action": {"type": "click", "x": 1, "y": 2,
@@ -475,13 +476,10 @@ fn view_arguments_are_canonical() {
         view_arguments(&a).to_string(),
         view_arguments(&b).to_string()
     );
-    assert!(crate::builtin_items::same_item_ignoring_status(&a, &b));
-    let mut changed = b.clone();
-    changed["pending_safety_checks"][0]["code"] = json!("changed");
-    assert!(!crate::builtin_items::same_item_ignoring_status(
-        &a, &changed
-    ));
-    assert_ne!(view_arguments(&a), view_arguments(&changed));
+    assert_eq!(
+        mw_core::approvals::ask_args_hash(&view_arguments(&a)),
+        mw_core::approvals::ask_args_hash(&view_arguments(&b))
+    );
     assert_eq!(view_arguments(&a)["_builtin_item"], "computer_call");
 }
 

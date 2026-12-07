@@ -1,4 +1,5 @@
-//! The literal data names a Python file opens for reading. Pure text fixtures.
+//! Round 3, A (review #15333 rows 5 and 6, #15568; review #15564, #15567): the
+//! literal data names a Python file opens for reading. Pure text fixtures.
 use mw_core::python_hazards::{PythonDataNames, python_data_names};
 
 fn names(source: &str) -> Vec<String> {
@@ -53,7 +54,7 @@ fn a_single_literal_read_names_its_file() {
         // A relative name is returned as written; the caller joins it.
         ("open('data/x.txt')\n", "data/x.txt"),
         ("open('x.txt')\n", "x.txt"),
-        // A string-content limit leaves the tokens whole.
+        // A string-content limit leaves the tokens whole (review #15567).
         (
             "print(f'{n} rows')\nopen('/fixture/a/x.txt')\n",
             "/fixture/a/x.txt",
@@ -67,8 +68,8 @@ fn a_single_literal_read_names_its_file() {
     );
 }
 
-/// Anything that changes which file the literal names, and every other spelling
-/// that is not one read of one literal, names nothing.
+/// review #15568: anything that changes which file the literal names, and
+/// every other spelling that is not one read of one literal, names nothing.
 #[test]
 fn anything_but_one_literal_read_names_nothing() {
     for source in [
@@ -98,7 +99,7 @@ fn anything_but_one_literal_read_names_nothing() {
         "from pathlib import Path\nPath('/fixture/a/x').write_text('y')\n",
         "from pathlib import Path\nPath('/fixture/a/x').open('w')\n",
         "from pathlib import Path\nPath('/fixture/a').iterdir()\n",
-        // Another file than the literal.
+        // Another file than the literal (review #15582).
         "from pathlib import Path\nPath('/fixture/a/x.json').with_suffix('.txt').read_text()\n",
         "from pathlib import Path\nPath('/fixture/a/x.json').with_name('y').read_text()\n",
         "from pathlib import Path\nPath('/fixture/a/x.json').parent\n",
@@ -124,8 +125,8 @@ fn anything_but_one_literal_read_names_nothing() {
     }
 }
 
-/// A file that changes its folder keeps its absolute names and drops the
-/// relative ones.
+/// review #15333 row 5, #15568; review #15567: a file that changes its folder
+/// keeps its absolute names and drops the relative ones.
 #[test]
 fn a_file_that_moves_its_folder_keeps_only_absolute_names() {
     for source in [
@@ -169,8 +170,8 @@ fn a_file_that_moves_its_folder_keeps_only_absolute_names() {
     );
 }
 
-/// A file that changes its root, and one the lexer cannot read whole, name
-/// nothing.
+/// review #15567: a file that changes its root, and one the lexer cannot read
+/// whole, name nothing.
 #[test]
 fn a_new_root_or_a_broken_lexer_names_nothing() {
     let many = format!("{}open('/fixture/a/x')\n", "a = 1\n".repeat(1500));

@@ -62,6 +62,7 @@ fn assert_tool_call_fixture_parses(
     let tool_chunks = match event {
         ProviderStreamEvent::ToolCallChunks(chunks) => chunks,
         ProviderStreamEvent::Split { tool_chunks, .. } => tool_chunks,
+        ProviderStreamEvent::ToolCallChunksThenTerminal { tool_chunks, .. } => tool_chunks,
         other => panic!("{name} should parse as tool-call chunks, got {other:?}"),
     };
 
@@ -327,8 +328,8 @@ async fn openai_same_event_multi_tool_denial_does_not_leak_blocked_sibling() {
 }
 
 #[test]
-fn retired_stage_exclusions_config_field_is_rejected() {
-    let err = serde_json::from_value::<ModelWardenConfig>(json!({
+fn stage_exclusions_are_cleared_in_community_edition() {
+    let raw = serde_json::from_value::<ModelWardenConfig>(json!({
         "version": "streaming-test",
         "enabled": true,
         "heuristics_only": false,
@@ -340,11 +341,12 @@ fn retired_stage_exclusions_config_field_is_rejected() {
         "judge": {"provider_chain": []},
         "audit": {"log_dir": "/tmp/modelwarden-streaming-test", "retention_days": 7}
     }))
-    .expect_err("stage_exclusions is retired in Community Edition");
-    assert!(
-        err.to_string().contains("unknown field `stage_exclusions`"),
-        "{err}"
-    );
+    .expect("portable config parses");
+    let effective = mw_proxy::free_config::effective_config(&raw);
+    assert!(effective.stage_exclusions.judge.is_empty());
+    assert!(effective.stage_exclusions.heuristic.is_empty());
+    assert!(effective.stage_exclusions.tool_access.is_empty());
+    assert!(effective.stage_exclusions.audit.is_empty());
 }
 
 #[tokio::test]

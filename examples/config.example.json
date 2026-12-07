@@ -1,0 +1,92 @@
+{
+  "version": "0.1.0",
+  "enabled": true,
+  "heuristics_only": false,
+  "api_key_ref": {
+    "kind": "environment",
+    "name": "MODELWARDEN_CLIENT_API_KEY"
+  },
+  "proxy": {
+    "host": "127.0.0.1",
+    "port": 3758,
+    "tls": {
+      "enabled": false,
+      "cert_path": "",
+      "key_path": "",
+      "post_quantum_key_exchange": true
+    }
+  },
+  "route": {
+    "gpt-*": [
+      {
+        "name": "openai-primary",
+        "endpoint": "https://api.example.test/v1",
+        "api_key_ref": {
+          "kind": "environment",
+          "name": "OPENAI_API_KEY"
+        },
+        "format": "openai",
+        "priority": 1
+      }
+    ]
+  },
+  "judge": {
+    "review_policy": "flagged_only",
+    "timeout_ms": 15000,
+    "provider_chain": [
+      {
+        "model": "gpt-4o-mini",
+        "endpoint": "https://judge.example.test/v1",
+        "api_key_ref": {
+          "kind": "environment",
+          "name": "OPENAI_API_KEY"
+        }
+      }
+    ]
+  },
+  "approvals": {
+    "mode": "hold",
+    "hold_ttl_secs": 240,
+    "expiry_action": "deny",
+    "max_concurrent_holds": 2,
+    "held_call": "end_turn"
+  },
+  "mcp_gateway": {
+    "enabled": true,
+    "on_error": "deny",
+    "request_timeout_secs": 60,
+    "scan_tool_descriptions": true,
+    "on_poisoned_tool": "drop_and_block",
+    "servers": [
+      {
+        "name": "filesystem",
+        "command": [
+          "npx",
+          "-y",
+          "@modelcontextprotocol/server-filesystem",
+          "/workspace"
+        ],
+        "env": {},
+        "tools_deny": [
+          "delete_*"
+        ],
+        "evaluate": "pipeline"
+      }
+    ]
+  },
+  "dlp": {
+    "enabled": true,
+    "actions": {
+      "secrets": "block",
+      "prompt_injection": "flag",
+      "pii": "off"
+    },
+    "redaction_placeholder": "[redacted]"
+  },
+  "audit": {
+    "enabled": true,
+    "log_dir": ".modelwarden/logs",
+    "log_allowed": false,
+    "log_denied": true
+  }
+}

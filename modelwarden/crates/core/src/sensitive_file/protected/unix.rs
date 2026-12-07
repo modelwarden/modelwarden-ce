@@ -117,6 +117,70 @@ pub(super) fn open(path: &Path, access: ProtectedFileAccess) -> io::Result<Prote
     validate_opened_file(file, access)
 }
 
+/// Verify a kill-switch sentinel without following symlinks or honoring
+/// files planted in world- or group-writable directories (e.g. `/tmp`).
+pub(super) fn verify_sentinel_file(path: &Path) -> io::Result<bool> {
+    let parent = match open_directory(parent_path(path), false) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let parent_meta = parent.metadata()?;
+    // SAFETY: geteuid reads the current process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !parent_meta.is_dir()
+        || (parent_meta.uid() != effective_uid && parent_meta.uid() != 0)
+        || parent_meta.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kill-switch sentinel parent ownership or permissions are unsafe",
+        ));
+    }
+    validate_no_extended_acl(extended_acl(&parent), "kill-switch sentinel parent")?;
+
+    let file = match open_leaf(
+        &parent,
+        path,
+        libc::O_RDONLY | NOFOLLOW_PATH_FLAGS | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kill-switch sentinel is not a regular file",
+        ));
+    }
+    if metadata.uid() != effective_uid && metadata.uid() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kill-switch sentinel is not owned by the proxy user or root",
+        ));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kill-switch sentinel has multiple hard links",
+        ));
+    }
+    let mode = metadata.mode();
+    let strict_private_parent =
+        parent_meta.uid() == effective_uid && parent_meta.mode() & 0o077 == 0;
+    if mode & 0o7000 != 0 || mode & 0o002 != 0 || (mode & 0o020 != 0 && !strict_private_parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kill-switch sentinel permissions are unsafe",
+        ));
+    }
+    validate_no_extended_acl(extended_acl(&file), "kill-switch sentinel")?;
+    Ok(true)
+}
+
 pub(super) fn open_append(path: &Path, create_new: bool) -> io::Result<ProtectedFile> {
     let context = prepare_write(path)?;
     let mut flags =
@@ -219,11 +283,11 @@ pub(super) fn remove(
     // binds unlinkat to an open inode. The name is private and unpredictable,
     // and no unverified object is removed during the public-basename race.
     // On Linux filesystems that reject `renameat2(RENAME_NOREPLACE)` (e.g.
-    // FUSE / `shfs`), `quarantine_entry` uses atomic `renameat` onto
+    // FUSE / Unraid `shfs`), `quarantine_entry` uses atomic `renameat` onto
     // the fresh 128-bit random quarantine name (after an ENOENT pre-check) so
     // the public file still moves atomically with zero two-link window;
     // restore and create-if-absent use `linkat` + `fstatat` verify + `unlinkat`
-    // on private source names only.
+    // on private source names only (review #25233, review #25229).
     let mut metadata = unsafe { std::mem::zeroed::<libc::stat>() };
     let stat_result = unsafe {
         libc::fstatat(
@@ -447,14 +511,14 @@ fn verify_dst_sole_link(
     }
 }
 
-/// Narrow Linux-only no-replace fallback for filesystems (such as FUSE /
+/// Narrow Linux-only no-replace fallback for filesystems (such as FUSE / Unraid
 /// `shfs`) whose kernel driver rejects `renameat2(RENAME_NOREPLACE)` with
 /// `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`. Uses atomic no-replace `linkat(..., 0)`
 /// (which fails with `EEXIST` if `destination` exists and never follows
 /// symlinks), then unlinks `source` only if it still names our linked `(dev, ino)`.
 /// Never rolls back `destination` unless `source` is positively proven to still
 /// hold our inode, so a concurrent removal or replacement of `source` can never
-/// leave zero names. Filesystems without hard-link support
+/// leave zero names (review #25262). Filesystems without hard-link support
 /// (`EPERM`, `EXDEV`, `ENOTSUP`) fail closed.
 #[cfg(target_os = "linux")]
 fn link_and_unlink_no_replace(
@@ -463,9 +527,9 @@ fn link_and_unlink_no_replace(
     destination: &std::ffi::CStr,
     original_error: io::Error,
 ) -> io::Result<()> {
-    // Gate the fallback strictly against argument errors: both names must be
-    // plain leaves and `source` must be a single-link regular file before
-    // taking the fallback.
+    // Gate the fallback strictly against argument errors (review #25229, worker-1
+    // #25224): both names must be plain leaves and `source` must be a single-link
+    // regular file before taking the fallback.
     if !is_plain_leaf_cstr(source) || !is_plain_leaf_cstr(destination) {
         return Err(original_error);
     }
@@ -508,7 +572,7 @@ fn link_and_unlink_no_replace(
 
     // Only ever roll back `destination` while `source` is positively proven to
     // still name our exact inode, so rollback can never reduce link count from
-    // 1 to 0 or unlink another object.
+    // 1 to 0 or unlink another object (review #25262).
     let rollback_dst_if_source_still_holds_inode =
         |expected_dev: libc::dev_t, expected_ino: libc::ino_t| {
             if let Ok(cur_src) = fstatat_nofollow(parent, source)
@@ -551,7 +615,7 @@ fn link_and_unlink_no_replace(
     // or replaced by another inode, `destination` is already our inode's sole
     // link: never roll `destination` back (that would leave zero names); verify
     // `destination` still names our inode with `nlink == 1` and return `Ok(())`
-    // while leaving any replacement at `source` untouched.
+    // while leaving any replacement at `source` untouched (review #25262).
     match fstatat_nofollow(parent, source) {
         Ok(src_stat) if stat_matches_reg_inode(&src_stat, dst_stat.st_dev, dst_stat.st_ino) => {
             // SAFETY: `parent` is a validated directory descriptor and `source`
@@ -586,7 +650,8 @@ fn link_and_unlink_no_replace(
 /// inside a validated private directory. Uses `renameat2(RENAME_NOREPLACE)`
 /// first; on Linux filesystems that reject `RENAME_NOREPLACE` (`EINVAL`,
 /// `ENOSYS`, `EOPNOTSUPP`), checks that the fresh random name does not exist
-/// (`ENOENT`) and performs an atomic plain `renameat` with no two-link window.
+/// (`ENOENT`) and performs an atomic plain `renameat` with no two-link window
+/// (review #25233, review #25229 option 4).
 fn rename_to_fresh_quarantine(
     parent: &File,
     source: &std::ffi::CStr,
@@ -618,7 +683,7 @@ fn rename_to_fresh_quarantine(
                     return Err(error);
                 }
                 // Belt-and-braces clash check on the 128-bit random quarantine
-                // name before plain `renameat`.
+                // name before plain `renameat` (review #25233).
                 match fstatat_nofollow(parent, quarantine) {
                     Ok(_) => {
                         return Err(io::Error::new(
@@ -2000,8 +2065,9 @@ fn stale_duplicate_min_age_secs() -> i64 {
     STALE_DUPLICATE_LINK_MIN_AGE_SECS
 }
 
-/// On-demand crash recovery for the Linux FUSE `linkat` + `unlinkat` fallback:
-/// if a process crashed between `linkat` and `unlinkat`, both the public file and
+/// On-demand crash recovery for the Linux FUSE `linkat` + `unlinkat` fallback
+/// (review #25227 condition 3, review #25229 condition 3, review #25262): if a
+/// process crashed between `linkat` and `unlinkat`, both the public file and
 /// the private scratch name (`.modelwarden-delete-*` or `.<name>.<uuid>.tmp`)
 /// point to the same inode (`st_nlink == 2`), which causes `nlink == 1` checks
 /// in `open_private_child_file` and legacy storage opens to reject the file.
@@ -2603,8 +2669,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_private_group_ancestor_admits_protected_storage_and_a_shared_one_does_not() {
-        // The umask-002 layout: a user-owned 0775 folder above a private one,
-        // as `~/.local/share` above `~/.local/share/modelwarden/dashboard`.
+        // The umask-002 layout (Reviewer/Home-restart-notice #2718): a user-owned
+        // 0775 folder above a private one, as `~/.local/share` above
+        // `~/.local/share/modelwarden/dashboard`.
         use private_group::test_accounts::inject;
         use private_group::tests::FakeAccounts;
 
@@ -3552,9 +3619,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn rename_no_replace_fuse_fallback_succeeds_when_private_source_removed_after_link() {
-        // If the private source is removed during the link window (e.g.
-        // concurrent recovery), `dst` is the inode's sole link and must NOT be
-        // rolled back; the move completes with `Ok(())` and `nlink == 1`.
+        // review #25262 pin 1: if the private source is removed during the link
+        // window (e.g. concurrent recovery), `dst` is the inode's sole link and
+        // must NOT be rolled back; the move completes with `Ok(())` and `nlink == 1`.
         let directory = crate::sensitive_file::private_test_tempdir().unwrap();
         let private_name = ".modelwarden-delete-0123456789abcdef0123456789abcdef";
         let private_path = directory.path().join(private_name);
@@ -3587,10 +3654,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn rename_no_replace_fuse_fallback_preserves_replaced_private_source_and_dst() {
-        // If another file takes the private source name between `linkat` and
-        // `unlinkat`, `dst` is our inode's sole link (`nlink == 1`) and the
-        // replacement at `source` must survive untouched while
-        // `rename_no_replace` returns `Ok(())`.
+        // review #25262 pin 2 (re-pointed at private source): if another file
+        // takes the private source name between `linkat` and `unlinkat`, `dst`
+        // is our inode's sole link (`nlink == 1`) and the replacement at `source`
+        // must survive untouched while `rename_no_replace` returns `Ok(())`.
         let directory = crate::sensitive_file::private_test_tempdir().unwrap();
         let private_name = ".target.json.0123456789abcdef0123456789abcdef.tmp";
         let private_path = directory.path().join(private_name);
@@ -3631,9 +3698,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn rename_no_replace_fuse_fallback_does_not_unlink_displaced_dst_on_identity_mismatch() {
-        // If another file displaces `dst` between `linkat` and `fstatat(dst)`,
-        // fail closed without unlinking `dst` and leave both the displaced
-        // replacement and `src` intact.
+        // review #25274 blocking 2: if another file displaces `dst` between
+        // `linkat` and `fstatat(dst)`, fail closed without unlinking `dst` and
+        // leave both the displaced replacement and `src` intact.
         let directory = crate::sensitive_file::private_test_tempdir().unwrap();
         let private_name = ".target.json.fedcba9876543210fedcba9876543210.tmp";
         let private_path = directory.path().join(private_name);
@@ -3690,7 +3757,8 @@ mod tests {
         assert!(!dst_path.exists());
 
         // An EINVAL caused by invalid arguments (e.g., a directory source or
-        // non-leaf name) must never enter the regular-file linkat fallback.
+        // non-leaf name) must never enter the regular-file linkat fallback
+        // (review #25229 condition 1).
         let dir_src = directory.path().join("subdir");
         fs::create_dir(&dir_src).unwrap();
         let _einval_guard = ForcedRenameErrnoGuard::set(libc::EINVAL);
@@ -3708,8 +3776,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stale_duplicate_link_recovery_skips_fresh_inflight_pair() {
-        // Default 60 s ctime guard must leave a freshly created two-name pair
-        // untouched so in-flight windows are never disturbed.
+        // review #25262 recommended #1: default 60 s ctime guard must leave a
+        // freshly created two-name pair untouched so in-flight windows are
+        // never disturbed.
         let directory = crate::sensitive_file::private_test_tempdir().unwrap();
         let public_file = directory.path().join("fresh.key");
         fs::write(&public_file, b"in-flight").unwrap();
@@ -3812,458 +3881,4 @@ mod tests {
         assert_eq!(legacy_b_handle.file.metadata().unwrap().nlink(), 1);
         assert_eq!(fs::read(&legacy_child).unwrap(), b"legacy-b");
     }
-}
-
-pub(super) fn prepare_quarantine(path: &Path) -> io::Result<(WriteContext, ProtectedFile)> {
-    let context = prepare_write(path)?;
-    quarantine_parent(&context)?;
-    let file = open_leaf(
-        &context.parent_directory,
-        path,
-        libc::O_RDONLY | NOFOLLOW_PATH_FLAGS | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
-    )?;
-    let file = validate_opened_file(file, ProtectedFileAccess::ReadOnly)?;
-    Ok((context, file))
-}
-
-pub(super) fn quarantine_parent(context: &WriteContext) -> io::Result<()> {
-    validate_opened_private_directory(&context.parent_directory, &context.parent_path)
-}
-
-pub(super) fn quarantine_source_absent(context: &WriteContext, path: &Path) -> io::Result<bool> {
-    quarantine_parent(context)?;
-    match open_leaf(
-        &context.parent_directory,
-        path,
-        libc::O_RDONLY | NOFOLLOW_PATH_FLAGS | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
-    ) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn quarantine_move(
-    context: &WriteContext,
-    held: &ProtectedFile,
-    source: &Path,
-    destination: &Path,
-) -> BackendCreateOutcome {
-    quarantine_move_with_hook(context, held, source, destination, || {})
-}
-
-fn quarantine_move_with_hook(
-    context: &WriteContext,
-    held: &ProtectedFile,
-    source: &Path,
-    destination: &Path,
-    before_rename: impl FnOnce(),
-) -> BackendCreateOutcome {
-    if parent_path(source) != context.parent_path || parent_path(destination) != context.parent_path
-    {
-        return BackendCreateOutcome::NotInstalled(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    if let Err(error) = quarantine_parent(context) {
-        return BackendCreateOutcome::NotInstalled(error);
-    }
-    let source_name = match leaf_name(source, "quarantine source") {
-        Ok(name) => name,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    let destination_name = match leaf_name(destination, "quarantine destination") {
-        Ok(name) => name,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    let metadata = match held.file().metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    match named_entry_matches_file(&context.parent_directory, &source_name, &metadata) {
-        Ok(true) => {}
-        Ok(false) => {
-            return BackendCreateOutcome::NotInstalled(io::Error::from(
-                io::ErrorKind::PermissionDenied,
-            ));
-        }
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    }
-    before_rename();
-    match rename_no_replace(&context.parent_directory, &source_name, &destination_name) {
-        Ok(()) => {
-            match named_entry_matches_file(&context.parent_directory, &destination_name, &metadata)
-            {
-                Ok(true) => BackendCreateOutcome::Installed,
-                Ok(false) => {
-                    BackendCreateOutcome::Unknown(io::Error::from(io::ErrorKind::PermissionDenied))
-                }
-                Err(error) => BackendCreateOutcome::Unknown(error),
-            }
-        }
-        Err(error) => {
-            // Only a proven atomic collision permits another generated name.
-            // Do not adopt an already-named matching inode as our successful
-            // move after an error; every other attempted effect is uncertain.
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && matches!(
-                    named_entry_matches_file(&context.parent_directory, &source_name, &metadata),
-                    Ok(true)
-                )
-            {
-                BackendCreateOutcome::AlreadyExists
-            } else {
-                BackendCreateOutcome::Unknown(error)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod f5_quarantine_native_tests {
-    use super::*;
-
-    #[test]
-    fn f5_quarantine_rejects_non_private_parent_without_repair() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let source = directory.path().join("source.json");
-        crate::sensitive_file::write_sensitive_file_sync(&source, b"source").unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(prepare_quarantine(&source).is_err());
-        assert_eq!(
-            fs::metadata(directory.path()).unwrap().permissions().mode() & 0o7777,
-            0o750
-        );
-        assert_eq!(fs::read(&source).unwrap(), b"source");
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    #[test]
-    fn f5_quarantine_source_swap_after_check_is_unknown_and_preserves_names() {
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let source = directory.path().join("source.json");
-        let original = directory.path().join("original.json");
-        let destination = directory
-            .path()
-            .join("source.json.rejected-00000000-0000-0000-0000-000000000001");
-        crate::sensitive_file::write_sensitive_file_sync(&source, b"original").unwrap();
-        let (context, held) = prepare_quarantine(&source).unwrap();
-        let outcome = quarantine_move_with_hook(&context, &held, &source, &destination, || {
-            fs::rename(&source, &original).unwrap();
-            crate::sensitive_file::write_sensitive_file_sync(&source, b"replacement").unwrap();
-        });
-        assert!(matches!(outcome, BackendCreateOutcome::Unknown(_)));
-        assert_eq!(fs::read(&original).unwrap(), b"original");
-        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
-        assert!(!source.exists());
-    }
-
-    #[test]
-    fn f5_quarantine_does_not_widen_read_only_source_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let source = directory.path().join("source.json");
-        crate::sensitive_file::write_sensitive_file_sync(&source, b"read-only").unwrap();
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
-        let observed =
-            crate::sensitive_file::read_sensitive_file_snapshot_sync(&source, 64).unwrap();
-        let receipt = super::super::quarantine_protected_snapshot_sync(&source, &observed).unwrap();
-        assert_eq!(
-            fs::metadata(receipt.path()).unwrap().permissions().mode() & 0o7777,
-            0o400
-        );
-        assert_eq!(fs::read(receipt.path()).unwrap(), b"read-only");
-    }
-}
-
-#[cfg(test)]
-mod f5_quarantine_disappearance_tests {
-    use super::*;
-
-    #[test]
-    fn f5_quarantine_source_disappearance_after_check_is_unknown() {
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let source = directory.path().join("source.json");
-        let saved = directory.path().join("saved.json");
-        let destination = directory
-            .path()
-            .join("source.json.rejected-00000000-0000-0000-0000-000000000002");
-        crate::sensitive_file::write_sensitive_file_sync(&source, b"original").unwrap();
-        let (context, held) = prepare_quarantine(&source).unwrap();
-        let outcome = quarantine_move_with_hook(&context, &held, &source, &destination, || {
-            fs::rename(&source, &saved).unwrap();
-        });
-        assert!(matches!(outcome, BackendCreateOutcome::Unknown(_)));
-        assert_eq!(fs::read(&saved).unwrap(), b"original");
-        assert!(!source.exists());
-        assert!(!destination.exists());
-    }
-}
-
-pub(super) fn install_if_absent_f5_strict(
-    context: &WriteContext,
-    source_file: &File,
-    source: &Path,
-    destination: &Path,
-) -> BackendCreateOutcome {
-    if parent_path(source) != context.parent_path || parent_path(destination) != context.parent_path
-    {
-        return BackendCreateOutcome::NotInstalled(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    if let Err(error) = quarantine_parent(context) {
-        return BackendCreateOutcome::NotInstalled(error);
-    }
-    let source_name = match leaf_name(source, "strict create source") {
-        Ok(name) => name,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    let destination_name = match leaf_name(destination, "strict create destination") {
-        Ok(name) => name,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    let metadata = match source_file.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    };
-    match named_entry_matches_file(&context.parent_directory, &source_name, &metadata) {
-        Ok(true) => {}
-        Ok(false) => {
-            return BackendCreateOutcome::NotInstalled(io::Error::from(
-                io::ErrorKind::PermissionDenied,
-            ));
-        }
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    }
-    match named_entry_matches_file(&context.parent_directory, &destination_name, &metadata) {
-        // Either boolean means an entry already exists; no native attempt has
-        // occurred. It is a conflict, never an adoption of that object.
-        Ok(_) => return BackendCreateOutcome::AlreadyExists,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return BackendCreateOutcome::NotInstalled(error),
-    }
-    let result = rename_no_replace(&context.parent_directory, &source_name, &destination_name)
-        .and_then(|()| f5_create_post_move_check(context, source_file, source, destination));
-    if let Err(error) = result {
-        // Do not use the legacy matching-destination classifier, infer a
-        // retryable collision, or discard any surviving name after an attempt.
-        return BackendCreateOutcome::Unknown(error);
-    }
-    match named_entry_matches_file(&context.parent_directory, &destination_name, &metadata) {
-        Ok(true) => BackendCreateOutcome::Installed,
-        Ok(false) => {
-            BackendCreateOutcome::Unknown(io::Error::from(io::ErrorKind::PermissionDenied))
-        }
-        Err(error) => BackendCreateOutcome::Unknown(error),
-    }
-}
-
-fn f5_create_post_move_check(
-    context: &WriteContext,
-    _source_file: &File,
-    _source: &Path,
-    _destination: &Path,
-) -> io::Result<()> {
-    quarantine_parent(context)?;
-    sync_parent_context(context)?;
-    quarantine_parent(context)?;
-    #[cfg(test)]
-    {
-        let failure = F5_CREATE_POST_MOVE_FAILURE.with(|slot| slot.borrow_mut().take());
-        if let Some(failure) = failure {
-            return Err(failure(context, _source_file, _source, _destination));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-type F5CreatePostMoveFailure = Box<dyn FnOnce(&WriteContext, &File, &Path, &Path) -> io::Error>;
-
-#[cfg(test)]
-std::thread_local! {
-    static F5_CREATE_POST_MOVE_FAILURE:
-        std::cell::RefCell<Option<F5CreatePostMoveFailure>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-struct F5CreatePostMoveFailureGuard(std::marker::PhantomData<std::rc::Rc<()>>);
-
-#[cfg(test)]
-impl Drop for F5CreatePostMoveFailureGuard {
-    fn drop(&mut self) {
-        F5_CREATE_POST_MOVE_FAILURE.with(|slot| {
-            drop(slot.borrow_mut().take());
-        });
-    }
-}
-
-#[cfg(test)]
-fn f5_set_create_post_move_failure(
-    failure: impl FnOnce(&WriteContext, &File, &Path, &Path) -> io::Error + 'static,
-) -> F5CreatePostMoveFailureGuard {
-    F5_CREATE_POST_MOVE_FAILURE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        assert!(
-            slot.is_none(),
-            "a strict-create fault is already installed on this thread"
-        );
-        *slot = Some(Box::new(failure));
-    });
-    F5CreatePostMoveFailureGuard(std::marker::PhantomData)
-}
-
-#[cfg(test)]
-mod f5_strict_create_native_tests {
-    use super::*;
-
-    fn actual_held_destination(
-        context: &WriteContext,
-        held: &File,
-        destination: &Path,
-    ) -> crate::sensitive_file::SensitiveFileSnapshot {
-        let metadata = held.metadata().unwrap();
-        let name = leaf_name(destination, "strict create test destination").unwrap();
-        assert!(named_entry_matches_file(&context.parent_directory, &name, &metadata).unwrap());
-        let observed =
-            crate::sensitive_file::read_sensitive_file_snapshot_sync(destination, 64).unwrap();
-        assert_eq!(observed.fingerprint, fingerprint_open_file(held).unwrap());
-        observed
-    }
-
-    #[test]
-    fn f5_unix_strict_create_move_error_with_matching_destination_never_confirms() {
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let destination = directory.path().join("strict-created.json");
-        let witness = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let witness_in_fault = witness.clone();
-        let _fault = f5_set_create_post_move_failure(move |context, held, source, destination| {
-            assert!(!source.exists());
-            let installed = actual_held_destination(context, held, destination);
-            assert_eq!(installed.bytes.as_slice(), b"created");
-            *witness_in_fault.borrow_mut() = Some(installed);
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected immediate strict-create post-move verification error",
-            )
-        });
-        let error =
-            crate::sensitive_file::create_sensitive_file_if_absent_sync(&destination, b"created")
-                .unwrap_err();
-        assert_eq!(
-            error.state(),
-            crate::sensitive_file::ProtectedCreateState::Unknown
-        );
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.security_fingerprint(), None);
-        let observed = witness.borrow_mut().take().unwrap();
-        // Later healthy normal verifiers do not erase the observed error.
-        let healthy = prepare_write(&destination).unwrap();
-        sync_parent_context(&healthy).unwrap();
-        let preserved =
-            crate::sensitive_file::read_sensitive_file_snapshot_sync(&destination, 64).unwrap();
-        assert_eq!(preserved.identity, observed.identity);
-        assert_eq!(preserved.fingerprint, observed.fingerprint);
-        assert_eq!(preserved.policy_fingerprint, observed.policy_fingerprint);
-        assert_eq!(preserved.bytes.as_slice(), observed.bytes.as_slice());
-        assert!(!crate::sensitive_file::is_expected_write(
-            &destination,
-            b"created",
-            preserved.fingerprint,
-        ));
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn f5_unix_strict_create_error_with_restored_source_preserves_both_names() {
-        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
-        let destination = directory.path().join("strict-created.json");
-        let witness = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let witness_in_fault = witness.clone();
-        let _fault = f5_set_create_post_move_failure(move |context, held, source, destination| {
-            assert!(!source.exists());
-            let original = actual_held_destination(context, held, destination);
-            // A simulated external actor, not a production restore fallback:
-            // return the expected object to its old temporary name, then put a
-            // distinct protected competitor at the attempted destination.
-            std::fs::rename(destination, source).unwrap();
-            crate::sensitive_file::write_sensitive_file_sync(destination, b"competitor").unwrap();
-            let competitor =
-                crate::sensitive_file::read_sensitive_file_snapshot_sync(destination, 64).unwrap();
-            *witness_in_fault.borrow_mut() = Some((source.to_path_buf(), original, competitor));
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected strict-create noncollision error with occupied destination",
-            )
-        });
-        let error =
-            crate::sensitive_file::create_sensitive_file_if_absent_sync(&destination, b"created")
-                .unwrap_err();
-        assert_eq!(
-            error.state(),
-            crate::sensitive_file::ProtectedCreateState::Unknown
-        );
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.security_fingerprint(), None);
-        let (source, original, competitor) = witness.borrow_mut().take().unwrap();
-        let surviving_source =
-            crate::sensitive_file::read_sensitive_file_snapshot_sync(&source, 64).unwrap();
-        assert_eq!(
-            surviving_source.identity.volume(),
-            original.identity.volume()
-        );
-        assert_eq!(
-            surviving_source.identity.object(),
-            original.identity.object()
-        );
-        assert_eq!(surviving_source.fingerprint, original.fingerprint);
-        assert_eq!(
-            surviving_source.policy_fingerprint,
-            original.policy_fingerprint
-        );
-        assert_eq!(surviving_source.bytes.as_slice(), b"created");
-        let surviving_destination =
-            crate::sensitive_file::read_sensitive_file_snapshot_sync(&destination, 64).unwrap();
-        assert_eq!(surviving_destination.identity, competitor.identity);
-        assert_eq!(surviving_destination.fingerprint, competitor.fingerprint);
-        assert_eq!(
-            surviving_destination.policy_fingerprint,
-            competitor.policy_fingerprint
-        );
-        assert_eq!(surviving_destination.bytes.as_slice(), b"competitor");
-        assert_ne!(
-            surviving_destination.identity.object(),
-            original.identity.object()
-        );
-        assert!(crate::sensitive_file::is_expected_write(
-            &destination,
-            b"competitor",
-            competitor.fingerprint,
-        ));
-        assert!(!crate::sensitive_file::is_expected_write(
-            &destination,
-            b"created",
-            original.fingerprint,
-        ));
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-}
-
-pub(super) fn bind_f5_created_temp(path: &Path, file: File) -> io::Result<ProtectedFile> {
-    // Bind the actual creator-returned handle, not ownership inferred from
-    // opening whichever object later occupies the generated name.
-    let protected = validate_opened_file(file, ProtectedFileAccess::ReadWrite)?;
-    protected.revalidate_current_path(path)?;
-    Ok(protected)
-}
-
-pub(super) fn create_temp_f5_strict(
-    context: &WriteContext,
-    path: &Path,
-) -> Result<File, super::F5TempCreateError> {
-    quarantine_parent(context).map_err(super::F5TempCreateError::BeforeCreate)?;
-    // The safe old Unix creator is only open_leaf(O_CREAT|O_EXCL) and returns
-    // its actual handle; it has no post-create delete/restore cleanup.
-    create_temp(context, path).map_err(super::F5TempCreateError::Uncertain)
 }

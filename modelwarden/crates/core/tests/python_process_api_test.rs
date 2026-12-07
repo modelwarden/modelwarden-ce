@@ -1,12 +1,14 @@
-//! Every process API the analysis can name is read. Before, a heredoc
-//! `os.popen(x)`, `os.execv('/bin/sh', ['sh', '-c', x])`, `pty.spawn(x)` or an
-//! asyncio subprocess was analysis Safe and an Allow. The shell-string APIs go
-//! through `os.system`'s path, the argv APIs build the vector they run (the
-//! program given, not the display name), and the R5 rules then apply unchanged.
+//! U25-R5b (Reviewer H1 #13578, Reviewer F1/S2 #13576/#13605, review #13599/#13614,
+//! Coordinator #13607): every process API the analysis can name is read.
+//! Before, a heredoc `os.popen(x)`, `os.execv('/bin/sh', ['sh', '-c', x])`,
+//! `pty.spawn(x)` or an asyncio subprocess was analysis Safe and an Allow.
+//! The shell-string APIs go through `os.system`'s path, the argv APIs build
+//! the vector they run (the program given, not the display name), and the
+//! R5 rules then apply unchanged.
 //!
-//! Every row comes from Verifier's measured probe. The analysis status is
-//! checked separately from the heredoc verdict. Sources are inert data; nothing
-//! is executed.
+//! Every row comes from reviewer's measured probe (R5 v5 against R5 v5 + R5b).
+//! The analysis status is checked separately from the heredoc verdict.
+//! Sources are inert data; nothing is executed.
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::python_hazards::{PythonAnalysisStatus, analyze_python_source};
 use mw_core::types::{HeuristicVerdict, ToolCall};
@@ -118,7 +120,7 @@ fn an_argv_api_runs_the_program_it_is_given() {
     ]);
 }
 
-/// Code run by file or module name.
+/// review #13605 S2: code run by file or module name.
 #[test]
 fn code_run_by_file_or_module_name_is_reviewed() {
     check(&[

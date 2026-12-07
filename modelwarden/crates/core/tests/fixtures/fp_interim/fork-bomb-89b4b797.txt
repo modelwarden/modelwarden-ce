@@ -4,7 +4,7 @@ def patch(p, reps):
     for o,n in reps:
         assert s.count(o)==1, (p, o[:60], s.count(o)); s=s.replace(o,n)
     open(p,"w").write(s)
-patch("src/models/min_version.rs",[
+patch("src/models/version_floor.rs",[
 ("""    /// The platform has no floor row.
     UnknownPlatform,
 }""","""    /// The platform has no floor row.
@@ -15,15 +15,15 @@ patch("src/models/min_version.rs",[
 }
 
 /// Versions published for a platform: active public Linux builds and public
-/// Windows/macOS channels. Mirrors `app_min_version_guard()` (068).
+/// Windows/macOS channels. Mirrors `mwcp_version_floor_guard()` (068).
 const PUBLISHED_VERSIONS: &str = r#"
-    SELECT p."prod_version" FROM "app_downloads" d
-      JOIN "app_product" p ON p."prod_ref" = d."prod_ref"
+    SELECT p."prod_version" FROM "mwcp_downloads" d
+      JOIN "mwcp_product" p ON p."prod_ref" = d."prod_ref"
      WHERE p."prod_platform" = $1 AND d."dl_active" AND d."dl_public"
     UNION ALL
-    SELECT p."prod_version" FROM "app_release_channel" c
-      JOIN "app_downloads" d ON d."dl_ref" = c."rchn_selectedDownloadRef"
-      JOIN "app_product" p ON p."prod_ref" = d."prod_ref"
+    SELECT p."prod_version" FROM "mwcp_release_channel" c
+      JOIN "mwcp_downloads" d ON d."dl_ref" = c."rchn_selectedDownloadRef"
+      JOIN "mwcp_product" p ON p."prod_ref" = d."prod_ref"
      WHERE c."rchn_platform" = $1 AND c."rchn_public""#;"""),
 ("""    ) -> Result<FloorSetOutcome, sqlx::Error> {
         let mut tx = pool.begin().await?;
@@ -31,7 +31,7 @@ const PUBLISHED_VERSIONS: &str = r#"
         let mut tx = pool.begin().await?;
         // The same lock the withdrawal guard takes: a concurrent withdrawal
         // and a raise cannot both commit.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('app-min-version:' || $1, 0))")
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mwcp-version-floor:' || $1, 0))")
             .bind(platform)
             .execute(&mut *tx)
             .await?;
@@ -48,13 +48,13 @@ const PUBLISHED_VERSIONS: &str = r#"
                 .bind(platform)
                 .fetch_all(&mut *tx)
                 .await?;
-            if !crate::policy::min_version::any_meets(&published, minimum) {
+            if !crate::license::version_floor::any_meets(&published, minimum) {
                 tx.rollback().await?;
                 return Ok(FloorSetOutcome::NotPublished);
             }
         }"""),
 ])
-patch("src/policy/min_version.rs",[
+patch("src/license/version_floor.rs",[
 ("""/// True when a minimum is set but no published release meets it, so""","""/// Whether any published version (as stored: an optional leading `v`, build
 /// metadata allowed) meets `minimum`. Unparsable versions never count.
 pub fn any_meets(published: &[String], minimum: &str) -> bool {
@@ -96,4 +96,4 @@ patch("src/handlers/admin_settings.rs",[
 ])
 print("ok")
 EOF
-rustfmt --edition 2021 src/release.rs src/handlers/release_admin.rs src/download/admin_builds.rs src/handlers/admin_builds.rs src/models/min_version.rs src/policy/min_version.rs src/handlers/admin_settings.rs && ../../scripts/cargo-wrapper.sh cargo build --all-targets 2>&1 | grep -E "^(error|warning)" -A 7 | head -40; echo build-done
+rustfmt --edition 2021 src/release.rs src/handlers/release_admin.rs src/download/admin_builds.rs src/handlers/admin_builds.rs src/models/version_floor.rs src/license/version_floor.rs src/handlers/admin_settings.rs && ../../startup_scripts/cargo-locked.sh cargo build --all-targets 2>&1 | grep -E "^(error|warning)" -A 7 | head -40; echo build-done

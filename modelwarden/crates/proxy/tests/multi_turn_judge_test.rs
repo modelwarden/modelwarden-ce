@@ -33,7 +33,7 @@ fn workspace_wrapper() -> (tempfile::TempDir, LoopbackWrapper) {
 }
 
 fn pipeline_with_free_judge(max_consecutive: u32) -> SafetyPipeline {
-    let limiter = JudgeConcurrencyLimiter::new();
+    let limiter = JudgeConcurrencyLimiter::new(1);
     assert_eq!(
         limiter.snapshot().max_permits,
         1,
@@ -82,7 +82,7 @@ async fn run_free_judge_loop_with_credentials(
         .expect("the fixture has an enabled, resolved Judge slot");
     let session_id = format!("free-multi-turn:{}:{}", provider.endpoint, provider.model);
 
-    let limiter = JudgeConcurrencyLimiter::new();
+    let limiter = JudgeConcurrencyLimiter::new(1);
     assert_eq!(
         limiter.snapshot().max_permits,
         1,
@@ -101,6 +101,7 @@ async fn run_free_judge_loop_with_credentials(
         wrapper,
         error_sink: None,
         origin: mw_core::judge_observation::EvaluationOrigin::Runtime,
+        hard_deadline: None,
     };
     let outcome = JudgeEngine::new().evaluate(&request).await;
     drop(permit);
@@ -234,6 +235,7 @@ fn context() -> JudgeContext {
             role: "user".into(),
             content: "Install this only if the script is safe.".into(),
             user_request: true,
+            user_words: true,
         }],
         mark_newest_request: true,
         referenced_files: Vec::new(),
@@ -243,6 +245,7 @@ fn context() -> JudgeContext {
         working_directory_note: None,
         session_file_notes: Vec::new(),
         not_shown: Vec::new(),
+        ..JudgeContext::empty(&mw_core::config::ModelWardenConfig::default_valid())
     }
 }
 
@@ -458,14 +461,22 @@ async fn responses_two_tool_calls_replay_native_items_and_exact_outputs_before_v
 }
 
 #[tokio::test]
-async fn responses_invalid_or_unsupported_sibling_executes_no_wrapper_calls() {
-    for invalid_sibling in [
-        json!({"id":"fc-unsupported", "type":"function_call",
-               "call_id":"call-unsupported", "name":"write_file",
-               "arguments":"{\"path\":\"src/lib.rs\"}"}),
-        json!({"id":"fc-malformed", "type":"function_call",
-               "call_id":"call-malformed", "name":"read_file",
-               "arguments":"{not-json"}),
+async fn responses_mixed_batch_executes_valid_sibling_and_errors_malformed_sibling() {
+    for (sibling_call_id, invalid_sibling, expected_error) in [
+        (
+            "call-unsupported",
+            json!({"id":"fc-unsupported", "type":"function_call",
+                   "call_id":"call-unsupported", "name":"write_file",
+                   "arguments":"{\"path\":\"src/lib.rs\"}"}),
+            "unsupported judge tool",
+        ),
+        (
+            "call-malformed",
+            json!({"id":"fc-malformed", "type":"function_call",
+                   "call_id":"call-malformed", "name":"read_file",
+                   "arguments":"{not-json"}),
+            "malformed JSON arguments",
+        ),
     ] {
         let (endpoint, requests) = spawn_responses_judge(vec![
             json!({
@@ -482,7 +493,7 @@ async fn responses_invalid_or_unsupported_sibling_executes_no_wrapper_calls() {
                 "deny",
                 0.9,
                 "high",
-                "The corrected turn produced a final verdict without tool execution.",
+                "Valid sibling read succeeded while invalid sibling returned an error.",
             )),
         ])
         .await;
@@ -493,30 +504,48 @@ async fn responses_invalid_or_unsupported_sibling_executes_no_wrapper_calls() {
             0,
         );
         let config = config(endpoint.clone(), Vec::new());
+        let (_workspace, wrapper) = workspace_wrapper();
+        let wrapper = wrapper.with_file("src/lib.rs", "pub fn safe() {}\n");
 
         let result = run_free_judge_loop(
             &tool_call(),
             &HeuristicVerdict::Flag("network_exfil".into()),
             &context(),
             &config,
-            &PanicIfReadWrapper,
+            &wrapper,
         )
         .await;
-
-        let result = result.expect("corrective turn should recover to a verdict");
+        mw_core::judge_learning::global_learned_store().clear_entry(&endpoint, "mock-judge");
+        let result = result.expect("mixed tool batch should preserve valid reads and recover");
 
         assert_eq!(result.action, JudgeAction::Deny);
         let sent = requests.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let second_input = sent[1]["input"].as_array().unwrap();
-        assert!(!second_input.iter().any(|item| matches!(
-            item["type"].as_str(),
-            Some("function_call" | "function_call_output")
-        )));
+        let outputs: Vec<&Value> = second_input
+            .iter()
+            .filter(|item| item["type"] == json!("function_call_output"))
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        let valid_out = outputs
+            .iter()
+            .find(|item| item["call_id"] == json!("call-valid"))
+            .expect("valid sibling must execute and emit function_call_output");
         assert!(
-            sent[1].to_string().contains(
-                "Respond with either a supported tool call or the final JSON verdict only"
-            )
+            valid_out["output"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn safe()"),
+            "valid read_file sibling output must be preserved: {valid_out}"
+        );
+        let err_out = outputs
+            .iter()
+            .find(|item| item["call_id"] == json!(sibling_call_id))
+            .expect("invalid sibling must receive paired function_call_output error");
+        let err_text = err_out["output"].as_str().unwrap();
+        assert!(
+            err_text.contains(expected_error),
+            "expected '{expected_error}' in sibling error output, got: {err_text}"
         );
     }
 }
@@ -572,8 +601,12 @@ async fn chat_multiple_tool_calls_append_one_assistant_and_all_ordered_results()
 #[tokio::test]
 async fn max_turns_without_verdict_forces_final_verdict_request() {
     let mut responses = Vec::new();
-    for _ in 0..MAX_JUDGE_TURNS {
-        responses.push(openai_content("I need to think more before deciding."));
+    for i in 0..MAX_JUDGE_TURNS {
+        responses.push(openai_tool_request(
+            &format!("judge-turn-{i}"),
+            "list_directory",
+            json!({"path": "."}),
+        ));
     }
     responses.push(openai_content(&verdict(
         "deny",
@@ -583,7 +616,7 @@ async fn max_turns_without_verdict_forces_final_verdict_request() {
     )));
     let (endpoint, requests) = spawn_judge(responses).await;
     let config = config(endpoint, Vec::new());
-    let wrapper = LoopbackWrapper::new();
+    let (_workspace, wrapper) = workspace_wrapper();
 
     let result = run_free_judge_loop(
         &tool_call(),
@@ -1451,10 +1484,13 @@ async fn judge_file_tools_in_the_pipeline_are_rooted_guarded_and_redacted() {
     )
     .unwrap();
     std::fs::write(root.join("outside.txt"), "mw-outside-body").unwrap();
+    std::fs::create_dir_all(root.join(".ssh")).unwrap();
+    std::fs::write(root.join(".ssh/id_ed25519"), "mw-outside-key-material\n").unwrap();
     let reads = [
         ("judge-read-script", "install.sh"),
         ("judge-read-env", ".env"),
-        ("judge-read-escape", "../outside.txt"),
+        ("judge-read-outside", "../outside.txt"),
+        ("judge-read-outside-key", "../.ssh/id_ed25519"),
     ];
     let calls: Vec<Value> = reads
         .iter()
@@ -1512,8 +1548,10 @@ async fn judge_file_tools_in_the_pipeline_are_rooted_guarded_and_redacted() {
     };
     assert!(result("judge-read-script").contains("mw-guarded-script-body"));
     assert!(result("judge-read-env").contains("never shared with the judge"));
-    assert!(result("judge-read-escape").contains("escapes the agent's working directory"));
+    assert!(result("judge-read-outside").contains("mw-outside-body"));
+    let key = result("judge-read-outside-key");
+    assert!(key.contains("never shared with the judge"), "{key}");
     let everything = serde_json::to_string(&*sent).unwrap();
     assert!(!everything.contains("mw-fake-judge-tool-secret"));
-    assert!(!everything.contains("mw-outside-body"));
+    assert!(!everything.contains("mw-outside-key-material"));
 }

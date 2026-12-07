@@ -54,6 +54,7 @@ fn bridge_config_with_judge(provider_url: &str, judge_url: &str) -> ModelWardenC
         "enabled": true,
         "api_key": "mw-secret",
         "heuristics_only": false,
+        "approvals": {"mode": "off"},
         "on_error": "allow",
         "route": {
             "bridge-*": [{
@@ -88,6 +89,7 @@ fn bridge_config_unreachable_judge(provider_url: &str) -> ModelWardenConfig {
         "enabled": true,
         "api_key": "mw-secret",
         "heuristics_only": false,
+        "approvals": {"mode": "off"},
         "on_error": "allow",
         "route": {
             "bridge-*": [{

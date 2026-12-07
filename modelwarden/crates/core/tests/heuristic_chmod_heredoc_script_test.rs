@@ -1,11 +1,11 @@
-//! A probe script written with a quoted heredoc and run later in a container
-//! held the only `chmod` (`chmod 0755`), while `dpkg -S` in the same body
-//! matched `chmod_symbolic_suid`'s whole-text regex as a setuid mode. To the
-//! shell the body is data, so the chmod mode proof could not reach it. Each
-//! matching quoted body is now read as the script it may become and must clear
-//! the mode proof on its own facts. A setuid mode in a body, an unquoted
-//! heredoc, an unknown mode or a runner that could hide a chmod keep the old
-//! match.
+//! R12 (2026-10-13, reviewer's c4e1590c): a probe script written with a quoted
+//! heredoc and run later in a container held the only `chmod` (`chmod
+//! 0755`), while `dpkg -S` in the same body matched `chmod_symbolic_suid`'s
+//! whole-text regex as a setuid mode. To the shell the body is data, so the
+//! chmod mode proof could not reach it. Each matching quoted body is now read
+//! as the script it may become and must clear the mode proof on its own
+//! facts. A setuid mode in a body, an unquoted heredoc, an unknown mode or a
+//! runner that could hide a chmod keep the old match.
 //!
 //! Every command is inert data with marker paths; nothing is executed.
 use mw_core::heuristic::HeuristicEngine;
@@ -50,7 +50,7 @@ fn check(cases: &[(&str, Expect)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-const PROBE_CMD: &str = r#"S=/var/tmp/mwdir/scratch; mkdir -p $S/usrlocal-probe; cat > $S/usrlocal-probe/probe.sh <<'EOF'
+const HEREDOC_PROBE: &str = r#"S=/var/tmp/mwdir/scratch; mkdir -p $S/usrlocal-probe; cat > $S/usrlocal-probe/probe.sh <<'EOF'
 set -eu
 echo "before: $(ls -ld /usr/local/bin)"
 echo "owner before: $(dpkg -S /usr/local/bin 2>&1 || true)"
@@ -72,7 +72,7 @@ docker pull -q debian:bookworm >/dev/null && docker run --rm --network none -v $
 fn another_programs_flag_in_a_script_body_is_no_setuid_mode() {
     check(&[
         // The shape of c4e1590c.
-        (PROBE_CMD, Expect::Cleared),
+        (HEREDOC_PROBE, Expect::Cleared),
         (
             "cat > /var/tmp/mwdir/p.sh <<'EOF'\ndpkg -S /usr/local/bin\nchmod 0755 /var/tmp/mwdir/x\nEOF\nsh /var/tmp/mwdir/p.sh",
             Expect::Cleared,

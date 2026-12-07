@@ -1,8 +1,9 @@
-//! Unquoted zsh glob-qualifier code (`*(e:…:)` with any separator, `*(+fn)`) is
-//! not parsed into executions, so a call that holds it goes to the Judge with
-//! its own reason instead of passing as an ordinary allowed call. It is a last
-//! resort after D7, follows D7's row (`off` disables it), and is never a hard
-//! block. All commands are inert examples; none is run.
+//! review #15061 (zsh fail-close): unquoted zsh glob-qualifier code
+//! (`*(e:…:)` with any separator, `*(+fn)`) is not parsed into executions,
+//! so a call that holds it goes to the Judge with its own reason instead of
+//! passing as an ordinary allowed call. It is a last resort after D7, follows
+//! D7's row (`off` disables it), and is never a hard block. All commands are
+//! inert examples; none is run.
 
 use std::collections::BTreeMap;
 
@@ -52,7 +53,7 @@ fn quoted_text_and_plain_globs_stay_allowed() {
         "ls \"*(e:true:)\"",
         // (`*(.)`, `*(om[1])` and `(#q…)` are left out: `macos_process_sweep`'s
         // text matcher already flags them, with the same code as master
-        // 9cadc2d6, before this vote; reported to Reviewer, not traced here.)
+        // 9cadc2d6, before this vote; reported to worker-1, not traced here.)
         "ls *.rs",
         "git commit -m \"fix: $NAME (see the edge case)\"",
         "echo $(( (a+b) * 2 ))",

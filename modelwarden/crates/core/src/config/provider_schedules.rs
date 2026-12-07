@@ -18,7 +18,7 @@
 //! Cron dialect is pinned to standard 5-field (`min hour dom month dow`);
 //! see [`validate_cron_expression`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -639,32 +639,42 @@ fn compute_identical_window_active(
         .is_some_and(|candidate| candidate <= now_local)
 }
 
-/// Eligibility of one configured binding. Pin never changes eligibility.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScheduleDecision {
-    Eligible,
-    Excluded,
+/// Result of one evaluation pass.
+#[derive(Debug, Clone, Default)]
+pub struct EvaluationOutcome {
+    /// Eligible entries: active-pin entries first, then the rest — a stable
+    /// partition preserving the input (priority) order within each group.
+    pub ordered_eligible: Vec<ProviderEntry>,
+    /// Exact excluded candidates in input order, retaining each binding's
+    /// priority, model, capabilities and schedule for downstream decisions.
+    pub time_excluded_entries: Vec<ProviderEntry>,
+    /// Coarse excluded identities for summary logging and empty-route checks.
+    /// Use `time_excluded_entries` when individual bindings matter.
+    pub time_excluded_names: BTreeSet<(String, Option<String>)>,
 }
 
-/// Pure time-window eligibility for one configured binding.
+/// Pure time-window evaluator over provider candidates.
 ///
 /// - `now_local` MUST be injected by the caller (no wall-clock reads here).
 ///   Use `schedules.timezone` on the caller side to compute it.
 /// - Each DISTINCT rule window is computed once per call regardless of how
-///   many rules share it (memoized in a request-local cache invalidated by
+///   many entries share it (memoized in a request-local cache invalidated by
 ///   construction — windows are recomputed fresh next call since `now` may
 ///   have advanced past a previous `end`).
-/// - A binding schedule belongs to the exact entry carrying it.
+/// - A binding schedule belongs to the exact entry carrying it. `route_name`
+///   remains in the interface for callers that also track route identity, but
+///   does not gate an entry's own rules.
 /// - Combination algorithm: any matching deny → ineligible; any allow_only
 ///   present with no match → ineligible; same-kind rules OR together; pin
-///   configuration has no eligibility effect for the sole binding.
-pub fn evaluate_single(
-    entry: &ProviderEntry,
+///   matches affect ordering only, never eligibility.
+pub fn evaluate(
+    entries: &[ProviderEntry],
     schedules: &CompiledSchedules,
+    _route_name: Option<&str>,
     canonical_model: Option<&str>,
     raw_model: &str,
     now_local: DateTime<chrono_tz::Tz>,
-) -> ScheduleDecision {
+) -> EvaluationOutcome {
     // Request-local window memoization keyed by rule identity (start, end).
     let mut windows: HashMap<(String, String), Option<RuleWindow>> = HashMap::new();
     // Identical UTC start/end expressions need only establish whether one
@@ -701,161 +711,108 @@ pub fn evaluate_single(
         computed
     }
 
-    let model_key: &str = if entry.model.is_empty() {
-        canonical_model.unwrap_or(raw_model)
-    } else {
-        &entry.model
-    };
+    let mut pinned: Vec<&ProviderEntry> = Vec::new();
+    let mut rest: Vec<&ProviderEntry> = Vec::new();
+    let mut outcome = EvaluationOutcome::default();
 
-    let mut effective: Vec<&CompiledRule> = Vec::new();
-
-    // Each entry carries the schedule of its exact route binding. The
-    // compiled snapshot normally contains the same value. A route-cache /
-    // snapshot transition can briefly expose an older value, so compile
-    // that value locally rather than silently weakening its rules.
-    let fallback_binding = entry.time_schedule.as_ref().and_then(|schedule| {
-        (!schedules.bindings.contains_key(schedule)).then(|| CompiledBinding::compile(schedule))
-    });
-    let matching_binding = entry.time_schedule.as_ref().and_then(|schedule| {
-        schedules
-            .bindings
-            .get(schedule)
-            .or(fallback_binding.as_ref())
-    });
-    // A binding exists for this exact candidate; collect its gating decisions.
-    // `override` suppresses the global layer ONLY while the binding's own
-    // rules are enabled — a disabled binding defers back to global (the
-    // `enabled` checkbox governs own rules exclusively; only
-    // `ignore_global` unconditionally suppresses global).
-    let global_suppressed = matching_binding
-        .is_some_and(|binding| binding.mode == BindingScheduleMode::Override && binding.enabled);
-    let ignore_global =
-        matching_binding.is_some_and(|binding| binding.mode == BindingScheduleMode::IgnoreGlobal);
-
-    if !ignore_global
-        && !global_suppressed
-        && let Some(account_ref) = &entry.account_ref
-        && let Some(models) = schedules.global.get(account_ref)
-        && let Some(rules) = models.get(model_key)
-    {
-        effective.extend(rules.iter());
-    }
-
-    // Binding layer: own rules require `enabled`.
-    if let Some(binding) = matching_binding
-        && binding.enabled
-    {
-        effective.extend(binding.rules.iter());
-    }
-
-    if effective.is_empty() {
-        return ScheduleDecision::Eligible;
-    }
-
-    let mut denied = false;
-    let mut has_allow_only = false;
-    let mut allow_match = false;
-    for rule in effective {
-        let active = if rule.cron_start == rule.cron_end && now_local.timezone() == chrono_tz::UTC {
-            identical_window_for(&mut identical_active, rule, now_local)
+    for entry in entries {
+        let model_key: &str = if entry.model.is_empty() {
+            canonical_model.unwrap_or(raw_model)
         } else {
-            window_for(&mut windows, rule, now_local)
-                .is_some_and(|window| window.is_active(now_local))
+            &entry.model
         };
-        match rule.kind {
-            ScheduleRuleKind::Deny => denied |= active,
-            ScheduleRuleKind::AllowOnly => {
-                has_allow_only = true;
-                allow_match |= active;
+
+        let mut effective: Vec<&CompiledRule> = Vec::new();
+
+        // Each entry carries the schedule of its exact route binding. The
+        // compiled snapshot normally contains the same value. A route-cache /
+        // snapshot transition can briefly expose an older value, so compile
+        // that value locally rather than silently weakening its rules.
+        let fallback_binding = entry.time_schedule.as_ref().and_then(|schedule| {
+            (!schedules.bindings.contains_key(schedule)).then(|| CompiledBinding::compile(schedule))
+        });
+        let matching_binding = entry.time_schedule.as_ref().and_then(|schedule| {
+            schedules
+                .bindings
+                .get(schedule)
+                .or(fallback_binding.as_ref())
+        });
+        // A binding exists for this exact candidate; collect its gating decisions.
+        // `override` suppresses the global layer ONLY while the binding's own
+        // rules are enabled — a disabled binding defers back to global (the
+        // `enabled` checkbox governs own rules exclusively; only
+        // `ignore_global` unconditionally suppresses global).
+        let global_suppressed = matching_binding.is_some_and(|binding| {
+            binding.mode == BindingScheduleMode::Override && binding.enabled
+        });
+        let ignore_global = matching_binding
+            .is_some_and(|binding| binding.mode == BindingScheduleMode::IgnoreGlobal);
+
+        if !ignore_global
+            && !global_suppressed
+            && let Some(account_ref) = &entry.account_ref
+            && let Some(models) = schedules.global.get(account_ref)
+            && let Some(rules) = models.get(model_key)
+        {
+            effective.extend(rules.iter());
+        }
+
+        // Binding layer: own rules require `enabled`.
+        if let Some(binding) = matching_binding
+            && binding.enabled
+        {
+            effective.extend(binding.rules.iter());
+        }
+
+        if effective.is_empty() {
+            rest.push(entry);
+            continue;
+        }
+
+        let mut denied = false;
+        let mut has_allow_only = false;
+        let mut allow_match = false;
+        let mut pin_match = false;
+        for rule in effective {
+            let active =
+                if rule.cron_start == rule.cron_end && now_local.timezone() == chrono_tz::UTC {
+                    identical_window_for(&mut identical_active, rule, now_local)
+                } else {
+                    window_for(&mut windows, rule, now_local)
+                        .is_some_and(|window| window.is_active(now_local))
+                };
+            match rule.kind {
+                ScheduleRuleKind::Deny => denied |= active,
+                ScheduleRuleKind::AllowOnly => {
+                    has_allow_only = true;
+                    allow_match |= active;
+                }
+                ScheduleRuleKind::Pin => pin_match |= active,
             }
-            ScheduleRuleKind::Pin => {}
+        }
+
+        let ineligible = denied || (has_allow_only && !allow_match);
+        if ineligible {
+            outcome.time_excluded_entries.push(entry.clone());
+            outcome
+                .time_excluded_names
+                .insert((entry.name.clone(), entry.account_ref.clone()));
+        } else if pin_match {
+            pinned.push(entry);
+        } else {
+            rest.push(entry);
         }
     }
 
-    if denied || (has_allow_only && !allow_match) {
-        ScheduleDecision::Excluded
-    } else {
-        ScheduleDecision::Eligible
+    outcome.ordered_eligible.reserve(pinned.len() + rest.len());
+    for entry in pinned.into_iter().chain(rest) {
+        outcome.ordered_eligible.push(entry.clone());
     }
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    // Independent scalar observations, not executable provider candidates.
-    struct ScheduleCaseObservation {
-        name: String,
-        priority: u32,
-        has_schedule: bool,
-        decision: ScheduleDecision,
-    }
-    #[derive(Default)]
-    struct TestEvaluationOutcome {
-        cases: Vec<ScheduleCaseObservation>,
-        time_excluded_names: BTreeSet<(String, Option<String>)>,
-    }
-    impl TestEvaluationOutcome {
-        fn eligible_count(&self) -> usize {
-            self.cases
-                .iter()
-                .filter(|case| case.decision == ScheduleDecision::Eligible)
-                .count()
-        }
-        fn excluded_count(&self) -> usize {
-            self.cases
-                .iter()
-                .filter(|case| case.decision == ScheduleDecision::Excluded)
-                .count()
-        }
-        fn excluded_case(&self, index: usize) -> &ScheduleCaseObservation {
-            self.cases
-                .iter()
-                .filter(|case| case.decision == ScheduleDecision::Excluded)
-                .nth(index)
-                .unwrap()
-        }
-    }
-    fn evaluate_cases(
-        entries: &[ProviderEntry],
-        schedules: &CompiledSchedules,
-        _route: Option<&str>,
-        canonical: Option<&str>,
-        raw: &str,
-        now: DateTime<chrono_tz::Tz>,
-    ) -> TestEvaluationOutcome {
-        let mut observed = TestEvaluationOutcome::default();
-        for entry in entries {
-            let decision = evaluate_single(entry, schedules, canonical, raw, now);
-            if decision == ScheduleDecision::Excluded {
-                observed
-                    .time_excluded_names
-                    .insert((entry.name.clone(), entry.account_ref.clone()));
-            }
-            observed.cases.push(ScheduleCaseObservation {
-                name: entry.name.clone(),
-                priority: entry.priority,
-                has_schedule: entry.time_schedule.is_some(),
-                decision,
-            });
-        }
-        observed
-    }
-    #[test]
-    fn single_pin_is_eligibility_neutral() {
-        let pin = binding_schedule(
-            BindingScheduleMode::Inherit,
-            true,
-            vec![rule(ScheduleRuleKind::Pin, "* * * * *", "* * * * *")],
-        );
-        let schedules = compiled_with(chrono_tz::UTC, &[], std::slice::from_ref(&pin));
-        let entry = with_schedule(entry("only", Some("acct"), "m", 99), pin);
-        assert_eq!(
-            evaluate_single(&entry, &schedules, None, "m", utc_at(2026, 8, 20, 12, 0)),
-            ScheduleDecision::Eligible
-        );
-    }
-
     use super::*;
     use crate::config::{ConfigError, ModelWardenConfig};
 
@@ -1230,6 +1187,7 @@ mod tests {
             priority,
             model: model.to_string(),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: account_ref.map(str::to_string),
             time_schedule: None,
             thinking_profile: None,
@@ -1238,6 +1196,8 @@ mod tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -1279,30 +1239,27 @@ mod tests {
         schedules
     }
 
-    fn eligible_names(outcome: &TestEvaluationOutcome) -> Vec<&str> {
+    fn eligible_names(outcome: &EvaluationOutcome) -> Vec<&str> {
         outcome
-            .cases
+            .ordered_eligible
             .iter()
-            .filter(|case| case.decision == ScheduleDecision::Eligible)
-            .map(|case| case.name.as_str())
+            .map(|e| e.name.as_str())
             .collect()
     }
 
-    fn eligible_priorities(outcome: &TestEvaluationOutcome) -> Vec<u32> {
+    fn eligible_priorities(outcome: &EvaluationOutcome) -> Vec<u32> {
         outcome
-            .cases
+            .ordered_eligible
             .iter()
-            .filter(|case| case.decision == ScheduleDecision::Eligible)
-            .map(|case| case.priority)
+            .map(|entry| entry.priority)
             .collect()
     }
 
-    fn excluded_priorities(outcome: &TestEvaluationOutcome) -> Vec<u32> {
+    fn excluded_priorities(outcome: &EvaluationOutcome) -> Vec<u32> {
         outcome
-            .cases
+            .time_excluded_entries
             .iter()
-            .filter(|case| case.decision == ScheduleDecision::Excluded)
-            .map(|case| case.priority)
+            .map(|entry| entry.priority)
             .collect()
     }
 
@@ -1381,9 +1338,9 @@ mod tests {
             new_york_latest_at(2026, 11, 1, 1, 30),
         ] {
             let expected = legacy_active(&compiled_rule, instant);
-            let outcome = evaluate_cases(&entries, &schedules, Some("route"), None, "m", instant);
+            let outcome = evaluate(&entries, &schedules, Some("route"), None, "m", instant);
             assert_eq!(
-                outcome.excluded_count() != 0,
+                !outcome.time_excluded_entries.is_empty(),
                 expected,
                 "ambiguous-hour behavior changed at {instant}"
             );
@@ -1411,7 +1368,7 @@ mod tests {
         );
         let spring_instant = new_york_at(2026, 3, 8, 3, 30);
         let expected = legacy_active(&spring_rule, spring_instant);
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &spring_schedules,
             Some("route"),
@@ -1419,7 +1376,7 @@ mod tests {
             "m",
             spring_instant,
         );
-        assert_eq!(outcome.excluded_count() != 0, expected);
+        assert_eq!(!outcome.time_excluded_entries.is_empty(), expected);
     }
 
     #[test]
@@ -1434,7 +1391,7 @@ mod tests {
             &[],
         );
         let entries = [entry("p", Some("acct"), "m", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1442,8 +1399,8 @@ mod tests {
             "m",
             utc_at(2026, 8, 20, 3, 0),
         );
-        assert!((outcome.eligible_count() == 0));
-        assert_eq!(outcome.excluded_count(), 1);
+        assert!(outcome.ordered_eligible.is_empty());
+        assert_eq!(outcome.time_excluded_entries.len(), 1);
     }
 
     // --- DOW reconciliation (standard 0=Sunday contract vs crate numbering) ---
@@ -1523,7 +1480,7 @@ mod tests {
 
     fn excluded_at(schedules: &CompiledSchedules, now: TestInstant) -> bool {
         let entries = [entry("p", Some("acct"), "m", 1)];
-        evaluate_cases(&entries, schedules, Some("route"), None, "m", now)
+        evaluate(&entries, schedules, Some("route"), None, "m", now)
             .time_excluded_names
             .contains(&("p".to_string(), Some("acct".into())))
     }
@@ -1628,7 +1585,7 @@ mod tests {
         );
         let entries = [entry("p", Some("acct"), "m", 1)];
 
-        let before_start = evaluate_cases(
+        let before_start = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1642,7 +1599,7 @@ mod tests {
                 .contains(&(("p").to_string(), Some("acct".into())))
         );
 
-        let during = evaluate_cases(
+        let during = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1669,7 +1626,7 @@ mod tests {
         let entries = [entry("p", Some("acct"), "m", 1)];
 
         for (y, mo, d, h) in [(2026, 8, 19, 23), (2026, 8, 20, 3)] {
-            let outcome = evaluate_cases(
+            let outcome = evaluate(
                 &entries,
                 &schedules,
                 Some("route"),
@@ -1684,7 +1641,7 @@ mod tests {
                 "denied inside overnight window at {h}:00"
             );
         }
-        let daytime = evaluate_cases(
+        let daytime = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1708,7 +1665,7 @@ mod tests {
         );
         let entries = [entry("p", Some("acct"), "m", 1)];
 
-        let exactly_at_start = evaluate_cases(
+        let exactly_at_start = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1718,7 +1675,7 @@ mod tests {
         );
         assert_eq!(eligible_names(&exactly_at_start), vec!["p"]);
 
-        let exactly_at_end = evaluate_cases(
+        let exactly_at_end = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1736,6 +1693,32 @@ mod tests {
     // --- Pin ordering / stability ---
 
     #[test]
+    fn multi_pin_stability_preserves_priority_order_within_groups() {
+        let pin = binding_schedule(
+            BindingScheduleMode::Inherit,
+            true,
+            vec![rule(ScheduleRuleKind::Pin, "* * * * *", "* * * * *")],
+        );
+        let schedules = compiled_with(chrono_tz::UTC, &[], &[pin.clone(), pin.clone()]);
+        // Input order is priority order: a < b < c < d.
+        let entries = [
+            entry("a", None, "", 1),
+            with_schedule(entry("b", Some("acct"), "m", 2), pin.clone()),
+            entry("c", None, "", 3),
+            with_schedule(entry("d", Some("acct"), "m", 4), pin),
+        ];
+        let outcome = evaluate(
+            &entries,
+            &schedules,
+            Some("route"),
+            None,
+            "m",
+            utc_at(2026, 8, 20, 12, 0),
+        );
+        assert_eq!(eligible_names(&outcome), vec!["b", "d", "a", "c"]);
+    }
+
+    #[test]
     fn deny_beats_pin_on_same_entry() {
         let binding = binding_schedule(
             BindingScheduleMode::Inherit,
@@ -1747,7 +1730,7 @@ mod tests {
         );
         let schedules = compiled_with(chrono_tz::UTC, &[], std::slice::from_ref(&binding));
         let entries = [with_schedule(entry("p", Some("acct"), "m", 1), binding)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1755,7 +1738,7 @@ mod tests {
             "m",
             utc_at(2026, 8, 20, 12, 30),
         );
-        assert!((outcome.eligible_count() == 0));
+        assert!(outcome.ordered_eligible.is_empty());
         assert!(
             outcome
                 .time_excluded_names
@@ -1763,7 +1746,7 @@ mod tests {
         );
 
         // Outside its own deny window the pin applies again.
-        let outside = evaluate_cases(
+        let outside = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1802,7 +1785,7 @@ mod tests {
                 filler.clone(),
                 with_schedule(entry("p", Some("acct"), "m", 2), binding),
             ];
-            evaluate_cases(
+            evaluate(
                 &entries,
                 &schedules,
                 Some("route"),
@@ -1831,7 +1814,7 @@ mod tests {
         // (`enabled` governs own rules exclusively): the global deny bites
         // again and excludes the target.
         let outcome = evaluate_mode(BindingScheduleMode::Override, true);
-        assert_eq!(eligible_names(&outcome), vec!["f", "p"]);
+        assert_eq!(eligible_names(&outcome), vec!["p", "f"]);
         let outcome = evaluate_mode(BindingScheduleMode::Override, false);
         assert!(
             outcome
@@ -1842,7 +1825,7 @@ mod tests {
 
         // IgnoreGlobal: binding rules only (still requires enabled).
         let outcome = evaluate_mode(BindingScheduleMode::IgnoreGlobal, true);
-        assert_eq!(eligible_names(&outcome), vec!["f", "p"]);
+        assert_eq!(eligible_names(&outcome), vec!["p", "f"]);
         let outcome = evaluate_mode(BindingScheduleMode::IgnoreGlobal, false);
         assert_eq!(eligible_names(&outcome), vec!["f", "p"]);
     }
@@ -1860,7 +1843,7 @@ mod tests {
             entry("same", Some("acct"), "m", 2),
         ];
 
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1872,7 +1855,7 @@ mod tests {
         assert_eq!(eligible_priorities(&outcome), vec![2]);
         assert_eq!(excluded_priorities(&outcome), vec![1]);
         assert_eq!(outcome.time_excluded_names.len(), 1);
-        assert!(outcome.excluded_case(0).has_schedule);
+        assert!(outcome.time_excluded_entries[0].time_schedule.is_some());
     }
 
     #[test]
@@ -1893,7 +1876,7 @@ mod tests {
             with_schedule(entry("same", Some("acct"), "m", 2), inherit),
         ];
 
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1907,6 +1890,32 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_identity_pin_promotes_only_its_own_binding() {
+        let pin = binding_schedule(
+            BindingScheduleMode::Inherit,
+            true,
+            vec![rule(ScheduleRuleKind::Pin, "* * * * *", "* * * * *")],
+        );
+        let schedules = compiled_with(chrono_tz::UTC, &[], std::slice::from_ref(&pin));
+        let entries = [
+            entry("same", Some("acct"), "m", 1),
+            with_schedule(entry("same", Some("acct"), "m", 2), pin),
+        ];
+
+        let outcome = evaluate(
+            &entries,
+            &schedules,
+            Some("route"),
+            None,
+            "m",
+            utc_at(2026, 8, 20, 12, 0),
+        );
+
+        assert_eq!(eligible_priorities(&outcome), vec![2, 1]);
+        assert!(outcome.time_excluded_entries.is_empty());
+    }
+
+    #[test]
     fn missing_compiled_value_falls_back_to_own_schedule_even_without_route_name() {
         let deny = binding_schedule(
             BindingScheduleMode::Inherit,
@@ -1916,7 +1925,7 @@ mod tests {
         let schedules = compiled_with(chrono_tz::UTC, &[], &[]);
         let entries = [with_schedule(entry("p", Some("acct"), "m", 1), deny)];
 
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             None,
@@ -1925,7 +1934,7 @@ mod tests {
             utc_at(2026, 8, 20, 12, 0),
         );
 
-        assert!((outcome.eligible_count() == 0));
+        assert!(outcome.ordered_eligible.is_empty());
         assert_eq!(excluded_priorities(&outcome), vec![1]);
 
         let invalid = binding_schedule(
@@ -1937,7 +1946,7 @@ mod tests {
             entry("invalid", Some("acct"), "m", 2),
             invalid,
         )];
-        let invalid_outcome = evaluate_cases(
+        let invalid_outcome = evaluate(
             &invalid_entries,
             &schedules,
             None,
@@ -1946,7 +1955,7 @@ mod tests {
             utc_at(2026, 8, 20, 12, 0),
         );
         assert_eq!(eligible_priorities(&invalid_outcome), vec![2]);
-        assert!((invalid_outcome.excluded_count() == 0));
+        assert!(invalid_outcome.time_excluded_entries.is_empty());
     }
 
     // --- Lookup-key resolution (canonical / glob fallback / account_ref) ---
@@ -1965,7 +1974,7 @@ mod tests {
         // Glob matches carry canonical=None by design; raw requested name is
         // the last-resort lookup key.
         let entries = [entry("p", Some("acct"), "", 1)];
-        let matching_raw = evaluate_cases(
+        let matching_raw = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1975,7 +1984,7 @@ mod tests {
         );
         assert_eq!(eligible_names(&matching_raw), vec!["p"]);
 
-        let other_raw = evaluate_cases(
+        let other_raw = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -1999,7 +2008,7 @@ mod tests {
             &[],
         );
         let entries = [entry("p", Some("acct"), "", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2015,7 +2024,7 @@ mod tests {
 
         // Entry-level explicit model beats the canonical key entirely.
         let explicit = [entry("p", Some("acct"), "own-model", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &explicit,
             &schedules,
             Some("route"),
@@ -2038,7 +2047,7 @@ mod tests {
             &[],
         );
         let anonymous = [entry("p", None, "m", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &anonymous,
             &schedules,
             Some("route"),
@@ -2070,7 +2079,7 @@ mod tests {
             &[],
         );
         let entries = [entry("p", Some("acct"), "m", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2078,7 +2087,7 @@ mod tests {
             "m",
             utc_at(2026, 8, 20, 12, 0),
         );
-        assert!((outcome.eligible_count() == 0));
+        assert!(outcome.ordered_eligible.is_empty());
         assert!(
             outcome
                 .time_excluded_names
@@ -2100,7 +2109,7 @@ mod tests {
             &[],
         );
         let entries = [entry("p", Some("acct"), "m", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2127,7 +2136,7 @@ mod tests {
             entry("p2", Some("acct"), "m", 2),
         ];
         let started = std::time::Instant::now();
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2136,7 +2145,7 @@ mod tests {
             utc_at(2026, 8, 20, 12, 0),
         );
         let elapsed = started.elapsed();
-        assert!((outcome.eligible_count() == 0));
+        assert!(outcome.ordered_eligible.is_empty());
         assert_eq!(outcome.time_excluded_names.len(), 2);
         assert!(
             elapsed < std::time::Duration::from_secs(5),
@@ -2150,7 +2159,7 @@ mod tests {
     fn empty_rulesets_yield_identity_behavior() {
         let schedules = compiled_with(chrono_tz::UTC, &[], &[]);
         let entries = [entry("b", None, "", 2), entry("a", None, "", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2178,7 +2187,7 @@ mod tests {
             entry("wrong-model", Some("known-acct"), "other-model", 2),
             entry("hit", Some("known-acct"), "known-model", 3),
         ];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("route"),
@@ -2272,7 +2281,7 @@ mod tests {
         // combo's lookup key.
         let compiled = CompiledSchedules::from_config(&with_account);
         let entries = [entry("p", Some("acct"), "upstream-x", 1)];
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &compiled,
             Some("surveyor"),
@@ -2330,7 +2339,7 @@ mod tests {
 
         let entries = [entry("p", Some("live-acct"), "gpt-x", 1)];
         let now = utc_at(2026, 8, 20, 12, 0);
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &CompiledSchedules::from_config(&config),
             Some("surveyor"),
@@ -2409,7 +2418,7 @@ mod tests {
         let entries = [entry("shared-model", Some("shared-acct"), "", 1)];
         let now = utc_at(2026, 8, 20, 12, 0);
         let schedules = CompiledSchedules::from_config(&config);
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &schedules,
             Some("unscheduled"),
@@ -2432,7 +2441,7 @@ mod tests {
             entry("shared-model", Some("shared-acct"), "", 1),
             scheduled_binding,
         )];
-        let scheduled = evaluate_cases(
+        let scheduled = evaluate(
             &scheduled_entries,
             &schedules,
             Some("scheduled"),
@@ -2440,8 +2449,8 @@ mod tests {
             "scheduled",
             now,
         );
-        assert!((scheduled.eligible_count() == 0));
-        assert_eq!(scheduled.excluded_case(0).priority, 1);
+        assert!(scheduled.ordered_eligible.is_empty());
+        assert_eq!(scheduled.time_excluded_entries[0].priority, 1);
     }
 
     #[test]
@@ -2477,7 +2486,7 @@ mod tests {
             binding,
         )];
         let now = utc_at(2026, 8, 20, 12, 0);
-        let outcome = evaluate_cases(
+        let outcome = evaluate(
             &entries,
             &CompiledSchedules::from_config(&config),
             Some("surveyor"),

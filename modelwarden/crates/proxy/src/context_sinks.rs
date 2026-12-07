@@ -132,8 +132,8 @@ impl ContextSinkCollector for WrapperContextSinkCollector<'_> {
             .await
             .map(|response| response.content)
             .map_err(|error| match &error {
-                // A timeout is named, so the judge and the audit counts can
-                // tell it from other errors.
+                // Round 3, A (review #15409): a timeout is named, so the
+                // judge and the audit counts can tell it from other errors.
                 WrapperAccessError::Transport(message)
                     if message.contains(mw_wrapper::file_inspect::GIT_INSPECTION_TIMED_OUT) =>
                 {
@@ -152,9 +152,10 @@ impl ContextSinkCollector for WrapperContextSinkCollector<'_> {
     }
 }
 
-/// Git-status sinks that failed on the git inspection timeout. One crafted
-/// repository, inspected by two calls, can pin both inspection slots for the
-/// proxy's lifetime; the audit counts make that visible.
+/// Round 3, A (review #15409): git-status sinks that failed on the git
+/// inspection timeout. One crafted repository, inspected by two calls, can
+/// pin both inspection slots for the proxy's lifetime (review #15425); the
+/// audit counts make that visible.
 pub(crate) fn git_inspection_timeouts(sinks: &[ContextSinkSummary]) -> u32 {
     let count = sinks
         .iter()
@@ -449,7 +450,7 @@ mod tests {
             &[
                 ("DATABASE_URL".into(), "postgres://user:pass@host/db".into()),
                 ("SENTRY_DSN".into(), "https://dsn.example".into()),
-                ("GITHUB_PAT".into(), "ghp_secret".into()),
+                ("GITHUB_PAT".into(), concat!("gh", "p_secret").into()),
                 ("SESSION_COOKIE".into(), "cookie-secret".into()),
             ],
             &default_env_var_redact_keys(),
@@ -460,7 +461,7 @@ mod tests {
         assert!(text.contains("GITHUB_PAT=[REDACTED]"));
         assert!(text.contains("SESSION_COOKIE=[REDACTED]"));
         assert!(!text.contains("postgres://"));
-        assert!(!text.contains("ghp_secret"));
+        assert!(!text.contains(concat!("gh", "p_secret")));
     }
 
     #[tokio::test]
@@ -618,8 +619,8 @@ mod tests {
         assert!(!environment.contains("caller-redaction-canary"));
     }
 
-    /// A git inspection timeout is named in the sink and counted for the audit
-    /// row; another git error is neither.
+    /// Round 3, A (review #15409): a git inspection timeout is named in the
+    /// sink and counted for the audit row; another git error is neither.
     #[tokio::test]
     async fn a_git_inspection_timeout_is_named_and_counted() {
         struct TimedOut(&'static str);

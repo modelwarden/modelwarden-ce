@@ -329,3 +329,47 @@ async fn gemini_client_stream_faults_use_gemini_diagnostics() {
     assert!(wire.contains("Native Gemini upstream stream failed"));
     assert!(!wire.contains("Ollama"));
 }
+
+/// review #27036, the native client stream's row of the line-end sweep: whatever
+/// the safety-processed stream's line ends and chunking, and when its last event
+/// ends in a lone CR at the source's end too, the client gets the LF stream's
+/// events, for both targets, and the stream never fails.
+#[tokio::test]
+async fn every_line_end_gives_the_client_the_lf_streams_events() {
+    use crate::stream_sse::line_end_sweep::{chunks, events, mixed, shown, sweep};
+    let finish = json!({"choices":[{"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+    let done: Vec<u8> = [
+        frame("Native ", "\n"),
+        frame("text", "\n"),
+        Bytes::from(format!("data: {finish}\n\n")),
+        Bytes::from_static(b"data: [DONE]\n\n"),
+    ]
+    .concat();
+    let failed_upstream: Vec<u8> = [
+        frame("Native text", "\n"),
+        Bytes::from_static(b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n"),
+    ]
+    .concat();
+    let (seed, mut rng, cases) = sweep(12);
+    for target in [WireProtocol::Messages, WireProtocol::Responses] {
+        for lf in [&done, &failed_upstream] {
+            let (baseline, failed) = receive(vec![Bytes::from(lf.clone())], target, 4096).await;
+            assert!(!failed, "the LF stream completes");
+            let expected = events(baseline.as_bytes());
+            for case in 0..cases {
+                let stream = mixed(lf, &mut rng, case % 2 == 0);
+                let pieces = chunks(&stream, &mut rng);
+                let sizes: Vec<usize> = pieces.iter().map(Vec::len).collect();
+                let (wire, failed) =
+                    receive(pieces.into_iter().map(Bytes::from).collect(), target, 4096).await;
+                assert_eq!(
+                    (events(wire.as_bytes()), failed),
+                    (expected.clone(), false),
+                    "seed={seed} case={case}: {} cut {sizes:?}",
+                    shown(&stream)
+                );
+            }
+        }
+    }
+}

@@ -35,7 +35,7 @@ mod tests;
 pub(crate) struct EncodingFailure(Arc<AtomicBool>);
 
 impl EncodingFailure {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn occurred(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -84,6 +84,7 @@ pub(crate) fn encode_with_source(
         trace_id,
         failure,
         source_format,
+        source_ended: false,
     };
     let stream = futures::stream::try_unfold(state, |mut state| async move {
         match state.next().await {
@@ -167,6 +168,8 @@ struct State {
     trace_id: uuid::Uuid,
     failure: EncodingFailure,
     source_format: ProviderFormat,
+    /// The source has ended: never read again, and `pending` is closed input.
+    source_ended: bool,
 }
 
 impl State {
@@ -215,9 +218,23 @@ impl State {
         Ok(None)
     }
 
+    /// At the source's end every byte is in `pending`, read as closed input: a
+    /// last event whose blank line ends in a lone CR is complete (review #27036).
+    fn take_closed_frame(&mut self) -> Option<Bytes> {
+        crate::stream_sse::drain_next_sse_event(&mut self.pending, true).map(Bytes::from)
+    }
+
     async fn next(&mut self) -> Result<Option<Bytes>, CodecError> {
         while !self.encoder.done {
-            if let Some(frame) = self.take_frame()? {
+            let frame = if self.source_ended {
+                let Some(frame) = self.take_closed_frame() else {
+                    return Err(CodecError::MissingTerminal);
+                };
+                Some(frame)
+            } else {
+                self.take_frame()?
+            };
+            if let Some(frame) = frame {
                 let Some(event) = crate::stream_sse::parse_sse(&frame) else {
                     continue;
                 };
@@ -232,7 +249,7 @@ impl State {
                         self.cursor = 0;
                     }
                     Some(Err(_)) => return Err(CodecError::ReadFailed),
-                    None => return Err(CodecError::MissingTerminal),
+                    None => self.source_ended = true,
                 }
             }
         }
@@ -326,8 +343,13 @@ impl Encoder {
                 WireProtocol::ChatCompletions => return Err(CodecError::InvalidResponse),
             }
         }
-        if value.get("usage").is_some_and(Value::is_object) {
-            self.usage = value["usage"].clone();
+        if let Some(usage_obj) = value.get("usage").and_then(Value::as_object) {
+            if !self.usage.is_object() {
+                self.usage = Value::Object(serde_json::Map::new());
+            }
+            if let Some(dest) = self.usage.as_object_mut() {
+                merge_usage_fields(dest, usage_obj);
+            }
         }
         let Some(choice) = value["choices"].as_array().and_then(|c| c.first()) else {
             return Ok(wire);
@@ -538,8 +560,6 @@ impl Encoder {
     fn finish(&mut self, wire: &mut Vec<u8>) {
         self.close_text(wire);
         self.done = true;
-        let input = self.usage["prompt_tokens"].as_u64().unwrap_or(0);
-        let output = self.usage["completion_tokens"].as_u64().unwrap_or(0);
         if self.target == WireProtocol::Messages {
             let stop = if self.finish_reason == "length" {
                 "max_tokens"
@@ -548,16 +568,69 @@ impl Encoder {
             } else {
                 "end_turn"
             };
-            self.push(wire,json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"input_tokens":input,"output_tokens":output}}));
+            let mut usage_map = serde_json::Map::new();
+            let cached = self
+                .usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64);
+            if let Some(prompt) = self.usage.get("prompt_tokens").and_then(Value::as_u64) {
+                let cached_clamped = cached.unwrap_or(0).min(prompt);
+                usage_map.insert("input_tokens".into(), json!(prompt - cached_clamped));
+                if let Some(c) = cached {
+                    usage_map.insert("cache_read_input_tokens".into(), json!(c));
+                }
+            } else if let Some(c) = cached {
+                usage_map.insert("cache_read_input_tokens".into(), json!(c));
+            }
+            if let Some(cw) = self
+                .usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                usage_map.insert("cache_creation_input_tokens".into(), json!(cw));
+            }
+            if let Some(output) = self.usage.get("completion_tokens").and_then(Value::as_u64) {
+                usage_map.insert("output_tokens".into(), json!(output));
+            }
+            let mut delta_event =
+                json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null}});
+            if !usage_map.is_empty() {
+                delta_event["usage"] = Value::Object(usage_map);
+            }
+            self.push(wire, delta_event);
             self.push(wire, json!({"type":"message_stop"}));
         } else {
             let truncated = self.finish_reason == "length";
             let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":if truncated {"incomplete"} else {"completed"},
-                "output":self.output,"usage":{"input_tokens":input,"output_tokens":output,"total_tokens":input.saturating_add(output)}});
+                "output":self.output});
+            if let Some(mapped_usage) =
+                crate::bridge_responses_encoder::responses_usage(&self.usage)
+            {
+                response["usage"] = mapped_usage;
+            }
             if truncated {
                 response["incomplete_details"] = json!({"reason":"max_output_tokens"});
             }
             self.push(wire,json!({"type":if truncated {"response.incomplete"} else {"response.completed"},"response":response}));
+        }
+    }
+}
+
+fn merge_usage_fields(
+    dest: &mut serde_json::Map<String, Value>,
+    src: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in src {
+        if value.is_null() {
+            continue;
+        }
+        if let (Some(existing_obj), Some(src_obj)) = (
+            dest.get_mut(key).and_then(Value::as_object_mut),
+            value.as_object(),
+        ) {
+            merge_usage_fields(existing_obj, src_obj);
+        } else {
+            dest.insert(key.clone(), value.clone());
         }
     }
 }

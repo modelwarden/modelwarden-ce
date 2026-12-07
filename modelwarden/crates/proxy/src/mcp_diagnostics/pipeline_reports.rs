@@ -17,6 +17,14 @@ pub(super) fn event(report: &ErrorReport) -> Option<Event> {
             | "mcp.owner.transport_unavailable"
     ) {
         FailureKind::AllocationEnforcement
+    } else if fingerprint.starts_with("audit_persistence:") {
+        FailureKind::AuditPersistence
+    } else if fingerprint.starts_with("log_drain:") {
+        if report.category == ErrorCategory::ConfigError {
+            FailureKind::LogDrainConfiguration
+        } else {
+            FailureKind::LogDrainDelivery
+        }
     } else {
         // Keep unexpected terminal pipeline faults visible without treating
         // their unconstrained error text as a trusted diagnostic payload.
@@ -69,7 +77,7 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_projection_classifies_baseline_evidence_allocation_and_unknown_faults() {
+    fn pipeline_projection_classifies_audit_drain_and_unknown_faults() {
         for (category, fingerprint, expected) in [
             (
                 ErrorCategory::InternalError,
@@ -93,8 +101,18 @@ mod tests {
             ),
             (
                 ErrorCategory::InternalError,
-                "audit_evidence:pipeline",
-                "pipeline_failure",
+                "audit_persistence:pipeline",
+                "audit_persistence",
+            ),
+            (
+                ErrorCategory::ConfigError,
+                "log_drain:pipeline:private-name:configuration",
+                "log_drain_configuration",
+            ),
+            (
+                ErrorCategory::InternalError,
+                "log_drain:pipeline:private-name:transport",
+                "log_drain_delivery",
             ),
             (
                 ErrorCategory::InternalError,

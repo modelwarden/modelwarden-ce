@@ -50,6 +50,7 @@ impl MockJudge {
                 suggestions: vec![],
                 tier: "llm".into(),
                 judge_model: None,
+                verdict_floors: Default::default(),
             }),
         }
     }

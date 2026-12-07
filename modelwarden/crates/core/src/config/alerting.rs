@@ -26,6 +26,21 @@ impl Default for AlertingConfig {
     }
 }
 
+/// Transport security mode for SMTP notification channels (Bug 8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    /// Opportunistic/required STARTTLS upgrade (typically port 587). Default.
+    #[default]
+    Starttls,
+    /// Implicit TLS / SMTPS (typically port 465).
+    #[serde(alias = "smtps")]
+    Tls,
+    /// Plaintext SMTP, allowed strictly for loopback hosts only.
+    #[serde(alias = "plain", alias = "none")]
+    LoopbackPlain,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NotificationChannelConfig {
     pub name: String,
@@ -41,10 +56,13 @@ pub struct NotificationChannelConfig {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     pub smtp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_tls_mode: Option<SmtpTlsMode>,
     pub smtp_username: Option<String>,
     pub smtp_password: Option<String>,
     pub smtp_from: Option<String>,
     pub smtp_to: Option<Vec<String>>,
+    pub routing_key: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "crate::notification_credentials::NotificationCredentialReferences::is_empty"
@@ -74,7 +92,13 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
         if ch.validate_credential_references().is_err() {
             errors.push(format!("{prefix}.credential_refs must contain valid, nonconflicting sources for this channel type"));
         }
-        if matches!(ch.kind, AlertChannel::Webhook) {
+        if matches!(
+            ch.kind,
+            AlertChannel::Webhook
+                | AlertChannel::Slack
+                | AlertChannel::Discord
+                | AlertChannel::PagerDuty
+        ) {
             let mut header_names = std::collections::HashSet::new();
             for (name, value) in &ch.headers {
                 if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
@@ -99,13 +123,26 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
         }
         match ch.kind {
             AlertChannel::Email => {
-                if ch.enabled
-                    && ch.endpoint.trim().is_empty()
-                    && ch.credential_refs.endpoint.is_none()
-                {
+                let host = ch.endpoint.trim();
+                if ch.enabled && host.is_empty() && ch.credential_refs.endpoint.is_none() {
                     errors.push(format!(
                         "{prefix}.endpoint (SMTP host) must be set for Email channels"
                     ));
+                } else if !ch.endpoint.trim().is_empty()
+                    && ch.credential_refs.endpoint.is_none()
+                    && let Err(err) = crate::egress_policy::validate_host_syntax(ch.endpoint.trim())
+                {
+                    errors.push(format!("{prefix}.endpoint SMTP host is invalid: {err}"));
+                }
+                if !host.is_empty() && ch.credential_refs.endpoint.is_none() {
+                    let zone = if ch.smtp_tls_mode == Some(SmtpTlsMode::LoopbackPlain) {
+                        crate::egress::TrustZone::LocalLoopback
+                    } else {
+                        crate::egress::TrustZone::OperatorEndpoint
+                    };
+                    if let Err(err) = crate::egress::validate_domain_for_zone(host, zone) {
+                        errors.push(format!("{prefix}.endpoint SMTP host is disallowed: {err}"));
+                    }
                 }
                 if let Some(port) = ch.smtp_port
                     && port == 0
@@ -113,7 +150,7 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
                     errors.push(format!("{prefix}.smtp_port must be between 1 and 65535"));
                 }
             }
-            AlertChannel::Webhook => {
+            AlertChannel::Webhook | AlertChannel::Slack | AlertChannel::Discord => {
                 let ep = ch.endpoint.trim();
                 if ch.credential_refs.endpoint.is_some() {
                     // The resolved destination is validated during preparation.
@@ -122,13 +159,41 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
                         "{prefix}.endpoint must be set for {:?} channels",
                         ch.kind
                     ));
-                } else if !ep.is_empty()
-                    && (reqwest::Url::parse(ep).is_err()
-                        || !(ep.starts_with("http://") || ep.starts_with("https://")))
+                } else if !ep.is_empty() {
+                    if let Err(err) = crate::egress_policy::validate_configured_http_url_syntax(ep)
+                    {
+                        errors.push(format!(
+                            "{prefix}.endpoint must be a valid http:// or https:// URL for {:?} channels ({err})",
+                            ch.kind
+                        ));
+                    } else if let Err(err) = crate::egress::validate_http_url(
+                        ep,
+                        crate::egress::TrustZone::OperatorEndpoint,
+                        None,
+                    ) {
+                        errors.push(format!(
+                            "{prefix}.endpoint is disallowed for {:?} channels: {err}",
+                            ch.kind
+                        ));
+                    }
+                }
+            }
+            AlertChannel::PagerDuty => {
+                if ch.enabled
+                    && ch.routing_key.as_ref().is_none_or(|k| k.trim().is_empty())
+                    && ch.credential_refs.routing_key.is_none()
                 {
                     errors.push(format!(
-                        "{prefix}.endpoint must be a valid http:// or https:// URL for {:?} channels",
-                        ch.kind
+                        "{prefix}.routing_key must be set for PagerDuty channels"
+                    ));
+                }
+                let ep = ch.endpoint.trim();
+                if ch.credential_refs.endpoint.is_none()
+                    && !ep.is_empty()
+                    && let Err(err) = crate::egress_policy::validate_configured_http_url_syntax(ep)
+                {
+                    errors.push(format!(
+                        "{prefix}.endpoint must be a valid http:// or https:// URL for PagerDuty channels ({err})"
                     ));
                 }
             }
@@ -141,27 +206,6 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
 
 /// Shared validation for file, full-config and scoped rule writes.
 pub fn validate_alert_rules(rules: &[AlertRule], errors: &mut Vec<String>) {
-    let defaults = crate::observability::default_alert_rules();
-    for rule in rules {
-        let Some(builtin) = defaults.iter().find(|builtin| builtin.id == rule.id) else {
-            errors.push("alerting.rules may only set builtin Email/Webhook delivery".into());
-            continue;
-        };
-        let mut shape = rule.clone();
-        shape.channels = builtin.channels.clone();
-        if &shape != builtin {
-            errors.push(format!(
-                "alerting.rules[{}] may only change Email/Webhook delivery",
-                rule.id
-            ));
-        }
-        if !rule.channels.contains(&AlertChannel::History)
-            || !rule.channels.contains(&AlertChannel::Log)
-        {
-            errors.push("builtin alerts always deliver to History and Log".into());
-        }
-    }
-
     if rules.len() > 256 {
         errors.push("alerting.rules must contain at most 256 rules".into());
     }

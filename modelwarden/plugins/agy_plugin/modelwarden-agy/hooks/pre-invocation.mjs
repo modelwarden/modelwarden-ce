@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import {
   HOOK_CLIENT,
   PLUGIN_VERSION,
+  correlationHeaders,
   cutText,
   displayProxyAddress,
   effectiveOfflineMode,
@@ -33,6 +34,7 @@ import {
   resolveSettings,
   setOwnerMode,
   unwrapUserRequest,
+  validSessionId,
   writeJson,
 } from "./common.mjs";
 
@@ -41,6 +43,7 @@ const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
+export const MAX_DURATION_SECS = 86_400;
 
 /**
  * Parse a duration such as `30m`, `2h` or `90 min`; empty means 2 hours.
@@ -53,8 +56,8 @@ export function parseDuration(text) {
     return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 2h or 8h` };
   }
   const secs = Number(match[1]) * (match[2].toLowerCase().startsWith("h") ? 3_600 : 60);
-  if (!Number.isSafeInteger(secs) || secs < MIN_DURATION_SECS) {
-    return { error: "use a positive whole number of minutes or hours within the clock's representation" };
+  if (!Number.isSafeInteger(secs) || secs < MIN_DURATION_SECS || secs > MAX_DURATION_SECS) {
+    return { error: "a mode lasts between 1 minute and 24 hours" };
   }
   return { secs };
 }
@@ -73,11 +76,11 @@ export function parseSessionModePrompt(rawInput) {
   const text = unwrapUserRequest(rawInput).trim();
   if (text === "" || text.includes("\n") || text.includes("\r")) return undefined;
   const match =
-    /^(?:modelwarden:\s*|\/modelwarden-agy:(?:modelwarden-)?|\/modelwarden-)(audit|heuristics-only|offline|on|status)(?:\s+(.*))?$/i.exec(
+    /^(?:modelwarden:\s*|\/modelwarden-agy:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(audit|heuristics[-_]only|offline|on|status)(?:\s+(.*))?$/i.exec(
       text,
     );
   if (!match) return undefined;
-  const command = match[1].toLowerCase();
+  const command = match[1].toLowerCase().replace("_", "-");
   if (!COMMANDS.has(command)) return undefined;
   return { command, args: (match[2] ?? "").trim() };
 }
@@ -132,7 +135,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
     "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-status",
-    "config: local config.json (ModelWarden Community Edition has no web dashboard)",
+    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
   ].join("\n");
 }
 
@@ -150,6 +153,7 @@ async function post(settings, body, refresh) {
     body,
     apiKey,
     timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
+    headers: correlationHeaders(process.env),
   });
 }
 
@@ -159,7 +163,12 @@ async function recordTransition(body, deadline = performance.now() + 1000) {
   const apiKey = await obtainClientKey(settings, { cacheOnly: true, target });
   const remaining = Math.floor(deadline - performance.now());
   if (apiKey === null || remaining <= 0) return { recorded: false };
-  const response = await request("POST", target, { body, apiKey, timeoutMs: remaining });
+  const response = await request("POST", target, {
+    body,
+    apiKey,
+    timeoutMs: remaining,
+    headers: correlationHeaders(process.env),
+  });
   let answer;
   try {
     answer = JSON.parse(response.body);
@@ -200,20 +209,27 @@ async function main() {
     return;
   }
   const { command, args } = parsed;
+  const ownSessionId = validSessionId(input?.conversationId);
   const attribution = resolveAttribution(input?.conversationId, process.env);
   if (command === "status") {
     if (args !== "") {
       terminateWithMessage("ModelWarden: status takes no arguments.");
       return;
     }
-    terminateWithMessage(await buildStatusMessage(attribution?.sessionId, process.env));
+    terminateWithMessage(await buildStatusMessage(ownSessionId, process.env));
     return;
   }
-  if (!attribution) {
+  if (!attribution || !ownSessionId) {
     terminateWithMessage("ModelWarden: Antigravity sent no usable conversation ID, so the mode was not changed.");
     return;
   }
-  const { sessionId } = attribution;
+  // A subagent running under MODELWARDEN_PARENT_SESSION must never mutate the
+  // parent session's local or proxy mode.
+  if (attribution.agentId !== undefined) {
+    terminateWithMessage("ModelWarden: a subagent cannot change the parent session's mode. Nothing changed.");
+    return;
+  }
+  const sessionId = ownSessionId;
   if (command === "on" && args !== "") {
     terminateWithMessage("ModelWarden: on takes no arguments. Nothing changed.");
     return;

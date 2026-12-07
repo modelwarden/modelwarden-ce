@@ -1,9 +1,9 @@
-//! Generated compositions: every wrapper registry form
-//! around the harmless marker `mwmarkercmd`, placed in every construction
-//! context and written in four spellings. Each composition must yield the
-//! marker with the constructed context and wrapper chain, or `Partial` facts
-//! with a gap at the construction site. A silent miss (no marker and no such
-//! gap) fails. Deterministic; no RNG.
+//! Generated compositions (shared-command-parser T3.5): every wrapper
+//! registry form around the harmless marker `mwmarkercmd`, placed in every
+//! construction context and written in four spellings. Each composition must
+//! yield the marker with the constructed context and wrapper chain, or
+//! `Partial` facts with a gap at the construction site. A silent miss (no
+//! marker and no such gap) fails. Deterministic; no RNG.
 
 use mw_core::command_facts::model::{CommandFacts, Completeness, ExecContext, GapKind};
 use mw_core::command_facts::wrappers::{REGISTRY, Rule, WrapperSpec};

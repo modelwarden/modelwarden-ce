@@ -247,9 +247,13 @@ async fn mcp_stdio_tool_uses_the_native_judge_and_preserves_request_identity() {
             r#"import json, sys
 for line in sys.stdin:
     request = json.loads(line)
+    if request.get("method") == "tools/list":
+        result = {"tools": [{"name": "bash", "inputSchema": {"type": "object"}}]}
+    else:
+        result = {"isError": False, "content": [{"type": "text", "text": "fixture child"}]}
     print(json.dumps({
         "jsonrpc": "2.0", "id": request.get("id"),
-        "result": {"isError": False, "content": [{"type": "text", "text": "fixture child"}]}
+        "result": result
     }), flush=True)
 "#
             .into(),

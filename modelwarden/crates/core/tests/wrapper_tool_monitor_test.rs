@@ -1,6 +1,7 @@
-//! FN-1: Claude Code's `Monitor` tool takes `{"command": ..., "description":
-//! ..., "timeout_ms": ...}` and runs that command in the background for up to
-//! 30 minutes. It matched no list in `wrapper_tools`, so `heuristic_input`
+//! FN-1 (reviewer's heuristics false-positive/false-negative audit, 2026-10-26):
+//! Claude Code's `Monitor` tool takes `{"command": ..., "description": ...,
+//! "timeout_ms": ...}` and runs that command in the background for up to 30
+//! minutes. It matched no list in `wrapper_tools`, so `heuristic_input`
 //! returned `None` and every command rule skipped it: all 53 live Monitor calls
 //! since Saturday were Allow without evaluation, while the same text sent
 //! through `Bash` was flagged.

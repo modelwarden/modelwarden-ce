@@ -1,4 +1,4 @@
-//! Golden for allocation canonicalization.
+//! Golden for allocation canonicalization (shared-command-parser plan T0.4).
 //!
 //! Allocations must stay byte-identical while the command-facts layer is
 //! built beside the strict parser. Each corpus input maps to the digest (or

@@ -231,11 +231,11 @@ async fn run_production_wrapper(
     let runtime = WrapperRuntimeConfig {
         mode: WrapperMode::Loopback,
         workspace_root: root.display().to_string(),
+        ..WrapperRuntimeConfig::default()
     };
-    let wrapper = runtime_wrapper(runtime, Vec::new());
+    let wrapper = runtime_wrapper(runtime, Vec::new(), None);
     let config = config(endpoint, git_status, root);
-    let mut pipeline = SafetyPipeline::with_config(4, &config)
-        .with_judge_concurrency(crate::judge_concurrency::JudgeConcurrencyLimiter::new());
+    let mut pipeline = SafetyPipeline::with_config(4, &config);
     pipeline
         .process_response_with_wrapper(
             TEST_TRACE_ID,

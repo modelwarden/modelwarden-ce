@@ -16,9 +16,9 @@ use mw_core::types::ProviderEntry;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::auth::{extract_model, validate_api_key};
+use crate::auth::{extract_model_from_value, validate_api_key};
 use crate::protocol_bridge::{
-    BridgeError, WireProtocol, forward_protocol_request_with_support, stream_requested,
+    BridgeError, WireProtocol, forward_protocol_request_with_settings, stream_requested,
     validate_request_images,
 };
 use crate::response::{
@@ -40,12 +40,16 @@ pub struct WebsocketReleaseBarrier {
 
 pub async fn handle_responses_websocket(
     State(state): State<AppState>,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     #[cfg(any(test, feature = "test-helpers"))] release_barrier: Option<
         axum::Extension<std::sync::Arc<WebsocketReleaseBarrier>>,
     >,
     websocket: WebSocketUpgrade,
 ) -> Response {
+    let remote_peer_ip = crate::response::remote_peer_ip_from_connect_info(connect_info);
     if state.kill_switch.is_active().await {
         return crate::response::kill_switch_response(WireProtocol::Responses);
     }
@@ -61,6 +65,7 @@ pub async fn handle_responses_websocket(
             socket,
             state,
             headers,
+            remote_peer_ip,
             #[cfg(any(test, feature = "test-helpers"))]
             release_barrier.map(|extension| extension.0),
         )
@@ -71,6 +76,7 @@ async fn responses_websocket_loop(
     mut socket: WebSocket,
     state: AppState,
     mut headers: HeaderMap,
+    remote_peer_ip: Option<std::net::IpAddr>,
     #[cfg(any(test, feature = "test-helpers"))] release_barrier: Option<
         std::sync::Arc<WebsocketReleaseBarrier>,
     >,
@@ -136,17 +142,208 @@ async fn responses_websocket_loop(
                         continue;
                     }
                 };
-                // Each response.create rechecks the client key against the current config.
-                let response = responses_with_transport(
+                let response = handle_responses_with_transport(
                     state.clone(),
                     headers.clone(),
                     Bytes::from(encoded),
+                    remote_peer_ip,
                     ResponsesTransport::WebSocket,
                 )
                 .await;
                 let status = response.status();
-                let body = match to_bytes(response.into_body(), MAX_WEBSOCKET_RESPONSE_BYTES).await
-                {
+                let is_sse = status.is_success()
+                    && response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                if is_sse {
+                    // Bug 9: stream SSE responses incrementally frame-by-frame
+                    // over WebSocket via `stream_sse` so TTFT is immediate and
+                    // approval-hold notices are delivered before parking instead
+                    // of deadlocking inside `to_bytes`.
+                    let mut data_stream = response.into_body().into_data_stream();
+                    let mut pending = Vec::new();
+                    let mut total_bytes: usize = 0;
+                    let mut sent_any_event = false;
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    let mut barrier_passed = false;
+
+                    'sse_turn: loop {
+                        let next: Result<Option<Result<Bytes, axum::Error>>, ()> =
+                            Ok(data_stream.next().await);
+                        match next {
+                            Err(()) => unreachable!(),
+                            Ok(Some(Err(error))) => {
+                                if send_websocket_error(
+                                    &mut socket,
+                                    "server_error",
+                                    &format!("failed to read proxied response: {error}"),
+                                    Some(status.as_u16()),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
+                                break 'sse_turn;
+                            }
+                            Ok(Some(Ok(chunk))) => {
+                                total_bytes = total_bytes.saturating_add(chunk.len());
+                                if total_bytes > MAX_WEBSOCKET_RESPONSE_BYTES {
+                                    if send_websocket_error(
+                                        &mut socket,
+                                        "server_error",
+                                        "proxied response exceeded WebSocket size limit",
+                                        Some(status.as_u16()),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                    break 'sse_turn;
+                                }
+                                pending.extend_from_slice(&chunk);
+                                let mut consumed = 0;
+                                while let Some((start, end)) =
+                                    crate::stream_sse::next_complete_sse_event_bounds(
+                                        &pending, consumed,
+                                    )
+                                {
+                                    consumed = end;
+                                    let raw_frame = &pending[start..end];
+                                    match crate::stream_sse::parse_sse_strict(raw_frame) {
+                                        Err(_) => {
+                                            if send_websocket_error(
+                                                &mut socket,
+                                                "server_error",
+                                                "proxied SSE frame contained invalid UTF-8 bytes",
+                                                None,
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                return;
+                                            }
+                                            break 'sse_turn;
+                                        }
+                                        Ok(None) => continue,
+                                        Ok(Some(sse)) => {
+                                            let data = sse.data.trim();
+                                            if data.is_empty() || data == "[DONE]" {
+                                                continue;
+                                            }
+                                            #[cfg(any(test, feature = "test-helpers"))]
+                                            if !barrier_passed
+                                                && let Some(barrier) = &release_barrier
+                                            {
+                                                barrier_passed = true;
+                                                barrier.reached.notify_one();
+                                                barrier.resume.notified().await;
+                                            }
+                                            match send_websocket_event_text(
+                                                &mut socket,
+                                                data.to_string(),
+                                            )
+                                            .await
+                                            {
+                                                WsEventSend::Sent => {
+                                                    sent_any_event = true;
+                                                }
+                                                WsEventSend::Terminal => {
+                                                    break 'sse_turn;
+                                                }
+                                                WsEventSend::DropSocket => return,
+                                            }
+                                        }
+                                    }
+                                }
+                                pending.drain(..consumed);
+                            }
+                            Ok(None) => {
+                                let mut eof_error_sent = false;
+                                if !pending.is_empty() {
+                                    if crate::stream_sse::is_one_complete_sse_event(&pending) {
+                                        match crate::stream_sse::parse_sse_strict(&pending) {
+                                            Err(_) => {
+                                                if send_websocket_error(
+                                                    &mut socket,
+                                                    "server_error",
+                                                    "proxied SSE frame contained invalid UTF-8 bytes",
+                                                    None,
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    return;
+                                                }
+                                                eof_error_sent = true;
+                                            }
+                                            Ok(Some(sse)) => {
+                                                let data = sse.data.trim();
+                                                if !data.is_empty() && data != "[DONE]" {
+                                                    #[cfg(any(test, feature = "test-helpers"))]
+                                                    if !barrier_passed
+                                                        && let Some(barrier) = &release_barrier
+                                                    {
+                                                        barrier.reached.notify_one();
+                                                        barrier.resume.notified().await;
+                                                    }
+                                                    match send_websocket_event_text(
+                                                        &mut socket,
+                                                        data.to_string(),
+                                                    )
+                                                    .await
+                                                    {
+                                                        WsEventSend::Sent => {
+                                                            sent_any_event = true;
+                                                        }
+                                                        WsEventSend::Terminal => {
+                                                            eof_error_sent = true;
+                                                        }
+                                                        WsEventSend::DropSocket => return,
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                        }
+                                    } else {
+                                        if send_websocket_error(
+                                            &mut socket,
+                                            "server_error",
+                                            "proxied Responses SSE stream ended with a truncated event",
+                                            None,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            return;
+                                        }
+                                        eof_error_sent = true;
+                                    }
+                                }
+                                if !eof_error_sent
+                                    && !sent_any_event
+                                    && send_websocket_error(
+                                        &mut socket,
+                                        "server_error",
+                                        "proxied Responses request returned no WebSocket events",
+                                        None,
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break 'sse_turn;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let body = to_bytes(response.into_body(), MAX_WEBSOCKET_RESPONSE_BYTES).await;
+                let body = match body {
                     Ok(body) => body,
                     Err(error) => {
                         if send_websocket_error(
@@ -163,6 +360,24 @@ async fn responses_websocket_loop(
                         continue;
                     }
                 };
+                if !status.is_success()
+                    && let Some(payload) = websocket_license_error(&body)
+                {
+                    // This refusal came from the admitted HTTP work rather
+                    // than the event-release check. Bound its send too, then
+                    // drop the socket if a non-reading peer keeps it pending.
+                    if !matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            socket.send(Message::Text(payload.into())),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
                 if !status.is_success() {
                     // Policy errors (request-side DLP block, code-bearing
                     // wire-error bodies) surface their own error type + the
@@ -252,6 +467,26 @@ fn requests_audio(object: &serde_json::Map<String, serde_json::Value>) -> bool {
         .any(|value| value.as_str() == Some("audio"))
 }
 
+enum WsEventSend {
+    Sent,
+    Terminal,
+    DropSocket,
+}
+
+async fn send_websocket_event_text(socket: &mut WebSocket, event: String) -> WsEventSend {
+    let refusal = websocket_license_error(event.as_bytes());
+    let terminal = refusal.is_some();
+    let event = refusal.unwrap_or(event);
+    if socket.send(Message::Text(event.into())).await.is_err() {
+        return WsEventSend::DropSocket;
+    }
+    if terminal {
+        WsEventSend::Terminal
+    } else {
+        WsEventSend::Sent
+    }
+}
+
 fn responses_websocket_events(body: &[u8]) -> Result<Vec<String>, String> {
     let stream = if serde_json::from_slice::<serde_json::Value>(body).is_ok() {
         let value = serde_json::from_slice::<serde_json::Value>(body)
@@ -260,18 +495,40 @@ fn responses_websocket_events(body: &[u8]) -> Result<Vec<String>, String> {
     } else {
         body.to_vec()
     };
-    let events = String::from_utf8_lossy(&stream)
-        .replace("\r\n", "\n")
-        .split("\n\n")
-        .filter_map(|event| {
-            let data = event
-                .lines()
-                .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!data.is_empty() && data != "[DONE]").then_some(data)
-        })
-        .collect::<Vec<_>>();
+    let mut events = Vec::new();
+    let mut offset = 0;
+    while let Some((start, end)) = crate::stream_sse::next_closed_sse_event_bounds(&stream, offset)
+    {
+        offset = end;
+        match crate::stream_sse::parse_sse_strict(&stream[start..end]) {
+            Ok(Some(sse)) => {
+                let data = sse.data.trim();
+                if !data.is_empty() && data != "[DONE]" {
+                    events.push(data.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!("invalid UTF-8 in Responses SSE event: {err}"));
+            }
+        }
+    }
+    if offset < stream.len() {
+        match crate::stream_sse::parse_sse_strict(&stream[offset..]) {
+            Ok(Some(sse)) => {
+                let data = sse.data.trim();
+                if !data.is_empty() && data != "[DONE]" {
+                    events.push(data.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "invalid UTF-8 in trailing Responses SSE bytes: {err}"
+                ));
+            }
+        }
+    }
     if events.is_empty() {
         return Err("proxied Responses request returned no WebSocket events".to_string());
     }
@@ -296,11 +553,46 @@ fn websocket_error_message(body: &[u8]) -> String {
 /// `error.code = "dlp_policy"`) onto its wire error type + original status.
 /// Returns `None` for plain upstream failures, which keep the generic
 /// `upstream_error` shape.
+/// A licence refusal (HTTP error body) or cut-off (stream error event) in the
+/// WebSocket's error shape (frozen contract, plan §1.3); `None` otherwise.
+fn websocket_license_error(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let (code, message) = match value.pointer("/error/code") {
+        Some(code) => (code.as_str()?, value.pointer("/error/message")?.as_str()?),
+        None if value["type"] == "error" => (
+            value.get("code")?.as_str()?,
+            value.get("message")?.as_str()?,
+        ),
+        None => return None,
+    };
+    if !matches!(
+        code,
+        "license_required"
+            | "license_api_locked"
+            | "license_credential_unavailable"
+            | "update_required"
+    ) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": code,
+                "message": message,
+                "status": 403,
+            }
+        })
+        .to_string(),
+    )
+}
+
 fn websocket_policy_error(body: &[u8]) -> Option<(&'static str, u16)> {
     let parsed = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let code = parsed.pointer("/error/code")?.as_str()?;
     match code {
-        "dlp_policy" => Some(("invalid_request_error", 400)),
+        "dlp_policy" | "extension_policy" => Some(("invalid_request_error", 400)),
         _ => None,
     }
 }
@@ -322,9 +614,10 @@ async fn send_websocket_error(
     socket.send(Message::Text(payload.to_string().into())).await
 }
 
-/// How the Responses request reached the proxy. HTTP can relay a bridged stream as
-/// SSE. The WebSocket path collects a bounded body before releasing events.
-/// The transport is determined by the route.
+/// How the Responses request reached the proxy. Only plain HTTP may stream a
+/// bridged Chat upstream: the WebSocket loop buffers the whole body before it
+/// sends events, so an approval hold there would be silent (plan B1). The
+/// value comes from the route, never from client-supplied headers or body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResponsesTransport {
     Http,
@@ -333,25 +626,48 @@ enum ResponsesTransport {
 
 pub async fn handle_responses(
     State(state): State<AppState>,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    responses_with_transport(state, headers, body, ResponsesTransport::Http).await
+    let remote_peer_ip = crate::response::remote_peer_ip_from_connect_info(connect_info);
+    handle_responses_with_transport(
+        state,
+        headers,
+        body,
+        remote_peer_ip,
+        ResponsesTransport::Http,
+    )
+    .await
+}
+
+async fn handle_responses_with_transport(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    remote_peer_ip: Option<std::net::IpAddr>,
+    transport: ResponsesTransport,
+) -> Response {
+    responses_with_transport(state, headers, body, remote_peer_ip, transport).await
 }
 
 async fn responses_with_transport(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
-    transport: ResponsesTransport,
+    remote_peer_ip: Option<std::net::IpAddr>,
+    _transport: ResponsesTransport,
 ) -> Response {
     if state.kill_switch.is_active().await {
         return crate::response::kill_switch_response(WireProtocol::Responses);
     }
 
     let (
-        config,
+        mut config,
         provider_credentials,
+        wrapper_credentials,
         logging_snapshot,
         behavioral_detector,
         leakage_detector,
@@ -369,9 +685,11 @@ async fn responses_with_transport(
         }
         let allocation_capture = state.allocations_runtime.begin_request_capture().await;
         let config = state.config.read().await;
+        let effective = crate::free_config::effective_config(&config);
         (
-            config.clone(),
+            effective,
             state.provider_credentials.snapshot(),
+            state.wrapper_credentials.snapshot(),
             state.component_logger.logging_state().snapshot(),
             state.behavioral.snapshot(),
             state.output_leakage.snapshot(),
@@ -380,26 +698,27 @@ async fn responses_with_transport(
             } else {
                 Ok(None)
             },
-            // The engine template paired with this admitted config.
+            // The engine template paired with this admitted config (S6).
             state.pipeline_templates.current(),
         )
     };
-
-    // Keep the large request future on the heap for both transports.
-    Box::pin(async move {
-        let mut config = config;
-        // Capture the policy and scheduling clock at the original request
-        // boundary; choosing the binding later must not restart the clock.
+    {
+        // Retry policy + controller are per-request (§4.1); the controller is
+        // shared across image-plan stages so the deadline is per request.
         let retry_policy = crate::retry::RetryPolicy::from_config(&config.upstream_retry);
-        let retry_started = std::time::Instant::now();
+        let retry_controller =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::retry::RetryController::new()));
 
-        let Some(model) = extract_model(&body) else {
+        let mut request_body_value = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let Some(model) = request_body_value
+            .as_ref()
+            .and_then(extract_model_from_value)
+        else {
             return super::request_errors::invalid_request_response(
                 WireProtocol::Responses,
                 "Missing or invalid model field",
             );
         };
-        let mut request_body_value = serde_json::from_slice::<serde_json::Value>(&body).ok();
         if let Some(request_body) = request_body_value.as_ref()
             && let Err(error) = validate_request_images(WireProtocol::Responses, request_body)
         {
@@ -424,14 +743,15 @@ async fn responses_with_transport(
         }
         let client_stream_requested = request_body_value.as_ref().is_some_and(stream_requested);
         let empty_request = serde_json::Value::Null;
-        let session_scope = session_scope_from_headers(
+        let mut session_scope = session_scope_from_headers(
             &headers,
             &model,
             request_body_value.as_ref().unwrap_or(&empty_request),
         );
+        session_scope.wrapper_peer.remote_ip = remote_peer_ip;
         let session_id = session_scope.session_id.clone();
-        // A session or global mode applies to this /v1 path too. The resolver
-        // takes the ledger key, so the client's id is keyed here.
+        // U1: a session or global mode applies to this /v1 path too. The
+        // resolver takes the ledger key, so the client's id is keyed here.
         let mode_client = session_scope
             .client_identity
             .as_deref()
@@ -455,7 +775,7 @@ async fn responses_with_transport(
         {
             return session_denial_dropped_response();
         }
-        let rate_limits = config.rate_limit.limits();
+        let rate_limits = config.rate_limit.limits_for_default_tier();
         let allocation_view = match allocation_view {
             Ok(view) => view,
             Err(error) => {
@@ -468,11 +788,28 @@ async fn responses_with_transport(
                 );
             }
         };
+        let client_context = crate::extensions::context::client_context_from_headers(&headers);
         let rate_limit_decision =
             state
                 .rate_limiter
                 .check(&session_id, BucketKind::Request, rate_limits);
         if !rate_limit_decision.allowed {
+            state.extension_runner.try_enqueue_session_health(
+                crate::extensions::context::SessionHealthEvent {
+                    kind: crate::extensions::context::SessionHealthKind::RateLimited,
+                    session_id: session_id.clone(),
+                    harness: session_scope
+                        .client_identity
+                        .as_deref()
+                        .map(|id| id.client.clone()),
+                    client_context: client_context.clone(),
+                    provider: None,
+                    model: Some(model.clone()),
+                    detail: Some("request_rate_limit".into()),
+                    approval_wait_ms: None,
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                },
+            );
             return rate_limit_response(rate_limit_decision, WireProtocol::Responses);
         }
         // Request-side DLP gate runs BEFORE tool_def_inject (H5) so the injected
@@ -501,6 +838,35 @@ async fn responses_with_transport(
                 crate::dlp_inspect::DlpGate::Pass { notice } => dlp_notice = notice,
             }
         }
+        if config.enabled
+            && let Some(request_body) = request_body_value.as_mut()
+        {
+            match crate::extensions::post_tool::post_tool_result_request_gate(
+                &state,
+                &config,
+                &logging_snapshot,
+                request_body,
+                crate::extensions::post_tool::PostToolRowContext {
+                    wire: WireProtocol::Responses,
+                    session_id: &session_id,
+                    model: &model,
+                    client_identity: session_scope.client_identity.as_deref(),
+                    client_context: client_context.as_ref(),
+                },
+            )
+            .await
+            {
+                crate::extensions::post_tool::PostToolRequestGate::Blocked(response) => {
+                    return response;
+                }
+                crate::extensions::post_tool::PostToolRequestGate::Pass { notice } => {
+                    dlp_notice = crate::extensions::post_tool::merge_notices(dlp_notice, notice);
+                }
+            }
+        }
+        let _replay_request_body = (config.enabled && config.dlp.enabled)
+            .then(|| request_body_value.clone())
+            .flatten();
         let mut leakage_scan = None;
         if config.enabled
             && let Some(request_body) = request_body_value.as_mut()
@@ -515,155 +881,279 @@ async fn responses_with_transport(
                         request_body,
                     );
             }
-            crate::tool_def_inspect::inspect_and_inject_with(
-                state.tool_def_inspector.as_ref(),
+            let inspector = state
+                .tool_def_inspector
+                .for_config(&config.blocklist_patterns);
+            let hits = crate::tool_def_inspect::inspect_and_inject_detailed_for_protocol(
+                inspector.as_ref(),
                 request_body,
+                WireProtocol::Responses,
+                crate::tool_def_inspect::ClientTools::Unknown,
             );
+            crate::tool_def_inspect::log_tool_def_hits(&hits, &session_id, "openai_responses");
         }
         state
             .total_sessions
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let binding = match crate::route::resolve_single_route(&state, &model).await {
-            crate::route::SingleRouteResolution::NoMatch => {
-                return super::request_errors::no_route_response(WireProtocol::Responses);
-            }
-            crate::route::SingleRouteResolution::MatchedUnavailable { .. } => {
-                state.total_errors.fetch_add(1, Ordering::Relaxed);
-                super::image_plan::record_no_available_provider_failure(&state, &model);
-                return upstream_failure_response(
-                    "No available providers".to_string(),
-                    config.upstream_timeouts.provider_health_cooldown_secs,
-                    WireProtocol::Responses,
-                );
-            }
-            crate::route::SingleRouteResolution::ScheduleExcluded { facts, binding } => {
-                let route_model = facts.identity.canonical.as_deref().unwrap_or(&model);
-                super::record_single_skip(
-                    &state,
-                    route_model,
-                    &binding,
-                    crate::failover_log::SkipReason::TimeWindow,
-                    (1, crate::failover_log::FollowedBy::NoAttempt),
-                );
-                return time_exclusion_response(route_model, false, WireProtocol::Responses);
-            }
-            crate::route::SingleRouteResolution::Admitted(binding) => binding,
+        let Some(resolution) =
+            crate::route::resolve_route_cached_with_canonical_and_exclusions(&state, &model).await
+        else {
+            return super::request_errors::no_route_response(WireProtocol::Responses);
         };
-        let route_canonical = binding.facts().identity.canonical.clone();
-        let route_model = route_canonical.as_deref().unwrap_or(&model);
-        let prepared = match super::prepare_generation_binding(
-            &config,
-            WireProtocol::Responses,
-            binding,
-            request_body_value.clone().unwrap_or(Value::Null),
-        ) {
-            Ok(prepared) => {
-                warn_responses_capability(route_model, prepared.capability_warning.as_ref());
-                prepared
-            }
-            Err(super::GenerationPreparationRefusal::Context {
-                facts,
-                binding,
-                skip,
-                capability_warning,
-            }) => {
-                let route_model = facts.identity.canonical.as_deref().unwrap_or(&model);
-                warn_responses_capability(route_model, capability_warning.as_ref());
-                super::record_single_skip(
-                    &state,
-                    route_model,
-                    &binding,
-                    skip.into(),
-                    (1, crate::failover_log::FollowedBy::NoAttempt),
-                );
-                return crate::response::context_exclusion_response(
-                    route_model,
-                    WireProtocol::Responses,
-                );
-            }
-            Err(super::GenerationPreparationRefusal::Strict {
-                facts,
-                binding,
-                field,
-                prior_context_skip,
-                capability_warning,
-            }) => {
-                let route_model = facts.identity.canonical.as_deref().unwrap_or(&model);
-                warn_responses_capability(route_model, capability_warning.as_ref());
-                tracing::warn!(
-                    route = %route_model,
-                    field = field.path(),
-                    "strict structured output requested but no binding on this route can guarantee it; refusing before dispatch"
-                );
-                let reason = prior_context_skip.map(Into::into).unwrap_or(
-                    crate::failover_log::SkipReason::StrictResponseFormatUnproven { field },
-                );
-                super::record_single_skip(
-                    &state,
-                    route_model,
-                    &binding,
-                    reason,
-                    (1, crate::failover_log::FollowedBy::NoAttempt),
-                );
-                return super::strict_output_unsatisfied_response(WireProtocol::Responses, field);
-            }
-            Err(super::GenerationPreparationRefusal::UnsupportedCurrentImage {
-                facts,
-                capability_warning,
-                ..
-            }) => {
-                let route_model = facts.identity.canonical.as_deref().unwrap_or(&model);
-                warn_responses_capability(route_model, capability_warning.as_ref());
-                return super::image_plan::legacy_no_provider_400(
-                    &state,
-                    &model,
-                    WireProtocol::Responses,
-                );
-            }
-        };
-        let mut retry_controller = crate::retry::RetryController::new_at(
-            retry_started,
-            crate::route::BindingDiagnostic::from(prepared.binding.entry()),
-        );
-        let result = try_responses_binding(
+        let unfiltered_has_capable = resolution.unfiltered_has_capable;
+        let crate::route::RouteResolution {
+            canonical: route_canonical,
+            route_key,
+            providers,
+            time_excluded_names,
+            cooldown_excluded,
+            time_excluded_entries,
+            capability_snapshots,
+            ..
+        } = resolution;
+        // Never-attempted bindings, classified ONCE at resolution time so the
+        // recorded reason/remaining reflects the skip decision (plan §5.4) and
+        // terminal emission stays a pure write.
+        let time_excluded_has_image_candidate =
+            crate::request_analysis::time_excluded_covers_image_capable_with_discovery(
+                &config,
+                &time_excluded_entries,
+                &capability_snapshots,
+            );
+        let mut excluded_bindings = crate::handlers::classify_excluded_bindings(
             &state,
-            &config.upstream_timeouts,
-            &retry_policy,
-            &mut retry_controller,
-            &prepared,
-            &headers,
-        )
-        .await;
-        let outcome = crate::image_routing::classify_single_binding_result(
-            prepared.image.failure_family,
-            result,
+            time_excluded_entries,
+            cooldown_excluded,
         );
 
-        let forwarded = match outcome {
-            crate::image_routing::ImageRoutingOutcome::Success(result) => {
-                // Selecting the forwarded response heals health/quota independently
-                // of its image health-write policy or downstream completion.
-                state
-                    .provider_health
-                    .clear_entry(&result.entry.name, result.entry.account_ref.as_deref());
-                state
-                    .quota_strikes
-                    .clear(&result.entry.name, result.entry.account_ref.as_deref());
-                result
+        if providers.is_empty() {
+            if !time_excluded_names.is_empty() {
+                crate::handlers::record_exclusion_skips(
+                    &state,
+                    route_canonical.as_deref().unwrap_or(&model),
+                    &excluded_bindings,
+                    (1, crate::failover_log::FollowedBy::NoAttempt),
+                );
+                return time_exclusion_response(
+                    route_canonical.as_deref().unwrap_or(&model),
+                    false,
+                    WireProtocol::Responses,
+                );
             }
+            state.total_errors.fetch_add(1, Ordering::Relaxed);
+            crate::handlers::image_plan::record_no_available_provider_failure(&state, &model);
+            return upstream_failure_response(
+                "No available providers".to_string(),
+                config.upstream_timeouts.provider_health_cooldown_secs,
+                WireProtocol::Responses,
+            );
+        }
+
+        let context_request = crate::context_gate::ContextRequest::for_providers(
+            WireProtocol::Responses,
+            request_body_value.as_ref().unwrap_or(&empty_request),
+            &providers,
+        );
+        let historical_fallback = crate::handlers::uses_historical_image_fallback(
+            &config,
+            WireProtocol::Responses,
+            request_body_value.as_ref(),
+        );
+        let providers = if historical_fallback {
+            providers
+        } else {
+            crate::handlers::gate_context_undersized(
+                &mut excluded_bindings,
+                providers,
+                &context_request,
+            )
+        };
+        if providers.is_empty()
+            && !request_body_value.as_ref().is_some_and(|body| {
+                crate::request_analysis::body_has_current_message_image(
+                    WireProtocol::Responses,
+                    body,
+                )
+            })
+        {
+            return crate::handlers::text_exclusion_response(
+                &state,
+                &model,
+                route_canonical.as_deref().unwrap_or(&model),
+                &excluded_bindings,
+                config.upstream_timeouts.provider_health_cooldown_secs,
+                WireProtocol::Responses,
+            );
+        }
+
+        let providers = crate::handlers::filter_required_capability_bindings(
+            &config,
+            route_canonical.as_deref().unwrap_or(&model),
+            WireProtocol::Responses,
+            request_body_value.as_ref(),
+            &capability_snapshots,
+            &mut excluded_bindings,
+            providers,
+        );
+
+        // A strict structured-output request may only use bindings that can
+        // prove the guarantee; fail closed rather than forward it as best
+        // effort.
+        let providers = match crate::handlers::filter_strict_output_bindings(
+            route_canonical.as_deref().unwrap_or(&model),
+            WireProtocol::Responses,
+            request_body_value.as_ref(),
+            &mut excluded_bindings,
+            providers,
+        ) {
+            Ok(providers) => providers,
+            Err(field) => {
+                crate::handlers::record_exclusion_skips(
+                    &state,
+                    route_canonical.as_deref().unwrap_or(&model),
+                    &excluded_bindings,
+                    (1, crate::failover_log::FollowedBy::NoAttempt),
+                );
+                return crate::handlers::strict_output_unsatisfied_response(
+                    WireProtocol::Responses,
+                    field,
+                );
+            }
+        };
+
+        let (plan, bypass_engaged, bypass_engagement, bypassed_time_excluded) =
+            match crate::handlers::image_plan::resolve_image_plan_with_gate(
+                &state,
+                &config,
+                &model,
+                route_canonical.as_deref(),
+                unfiltered_has_capable,
+                &providers,
+                &capability_snapshots,
+                time_excluded_has_image_candidate,
+                &excluded_bindings,
+                request_body_value.as_ref(),
+                WireProtocol::Responses,
+            )
+            .await
+            {
+                crate::handlers::image_plan::PlanResolution::Plan {
+                    plan,
+                    bypass_engaged,
+                    bypass_engagement,
+                    bypassed_time_excluded,
+                } => (
+                    plan,
+                    bypass_engaged,
+                    bypass_engagement,
+                    bypassed_time_excluded,
+                ),
+                crate::handlers::image_plan::PlanResolution::Early(response) => return response,
+            };
+        if bypass_engaged {
+            excluded_bindings.suppress_cooldown_skips_for_bypass();
+            excluded_bindings.time_window = bypassed_time_excluded;
+        }
+        retry_controller
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .defer_resolution_skips(&excluded_bindings, 1);
+
+        let pending_context_overflow = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let upstream_dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut outcome = crate::image_routing::execute_image_routing_plan(
+            &plan,
+            WireProtocol::Responses,
+            request_body_value.as_ref(),
+            |provider_list, record_health, body_value, next_stage_providers| {
+                let state = state.clone();
+                let headers = headers.clone();
+                let request_body_value = request_body_value.clone();
+                let timeouts = config.upstream_timeouts.clone();
+                let prompt_caching = config.prompt_caching.clone();
+                let max_incomplete_event_bytes = config.streaming.max_incomplete_event_bytes;
+                let retry_policy = retry_policy.clone();
+                let retry_controller = retry_controller.clone();
+                let provider_list = provider_list.to_vec();
+                let record_health = record_health.to_vec();
+                let next_stage_providers = next_stage_providers.to_vec();
+                let parameter_support = crate::request_analysis::parameter_support_map(
+                    &config,
+                    provider_list.iter().chain(next_stage_providers.iter()),
+                    &capability_snapshots,
+                );
+                let pending_context_overflow = pending_context_overflow.clone();
+                let upstream_dispatched = upstream_dispatched.clone();
+                let route_label = route_canonical.clone().unwrap_or_else(|| model.clone());
+                let excluded_bindings = excluded_bindings.clone();
+                async move {
+                    let stage_context_request = context_request.for_stage_providers(
+                        WireProtocol::Responses,
+                        request_body_value.as_ref(),
+                        body_value.as_ref(),
+                        &provider_list,
+                    );
+                    let body = body_value.as_ref().or(request_body_value.as_ref());
+                    try_responses_providers(
+                        &state,
+                        &timeouts,
+                        &prompt_caching,
+                        max_incomplete_event_bytes,
+                        config.enabled,
+                        &retry_policy,
+                        &retry_controller,
+                        &route_label,
+                        &provider_list,
+                        &record_health,
+                        &excluded_bindings,
+                        &parameter_support,
+                        &headers,
+                        body,
+                        stage_context_request,
+                        client_stream_requested,
+                        &next_stage_providers,
+                        &pending_context_overflow,
+                        &upstream_dispatched,
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+
+        if let Some(pending) = pending_context_overflow
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            pending.record_exhausted(&state, route_canonical.as_deref().unwrap_or(&model));
+            retry_controller
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .note_terminal_attempt(crate::failover_log::FollowedBy::Exhausted);
+            crate::handlers::record_terminal_skips(
+                &state,
+                route_canonical.as_deref().unwrap_or(&model),
+                &retry_controller,
+            );
+            outcome = crate::image_routing::ImageRoutingOutcome::Success(pending.into_forwarded());
+        }
+
+        let forwarded = match outcome {
+            crate::image_routing::ImageRoutingOutcome::Success(result) => result,
             crate::image_routing::ImageRoutingOutcome::NoCapableAvailable { attempts, marker } => {
                 crate::handlers::record_terminal_skips(
                     &state,
                     route_canonical.as_deref().unwrap_or(&model),
-                    &mut retry_controller,
+                    &retry_controller,
                 );
                 return crate::handlers::image_plan::no_capable_available_response(
                     &state,
                     &model,
                     &attempts,
                     marker,
-                    false,
+                    bypass_engaged,
                     config.upstream_timeouts.provider_health_cooldown_secs,
                     WireProtocol::Responses,
                 );
@@ -680,21 +1170,46 @@ async fn responses_with_transport(
                         .observability_store
                         .write()
                         .await
-                        .record_llm_request_error(
+                        .record_llm_request_error_classified_for_route(
                             &last.provider,
                             route_canonical.as_deref().unwrap_or(&model),
+                            route_canonical.as_deref().or(route_key.as_deref()),
                             if last.model.is_empty() {
                                 &model
                             } else {
                                 &last.model
                             },
                             current_unix_time(),
+                            mw_core::observability::usage_attachment::llm_error_class_from_status(
+                                last.status,
+                            ),
                         );
+                    if let Some(kind) = crate::extensions::context::classify_upstream_health_failure(
+                        Some(last.status),
+                        &error,
+                    ) {
+                        state.extension_runner.try_enqueue_session_health(
+                            crate::extensions::context::SessionHealthEvent {
+                                kind,
+                                session_id: session_id.clone(),
+                                harness: session_scope
+                                    .client_identity
+                                    .as_deref()
+                                    .map(|id| id.client.clone()),
+                                client_context: client_context.clone(),
+                                provider: Some(last.provider.clone()),
+                                model: Some(model.clone()),
+                                detail: Some(format!("upstream_status:{:?}", last.status)),
+                                approval_wait_ms: None,
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                            },
+                        );
+                    }
                 }
                 crate::handlers::record_terminal_skips(
                     &state,
                     route_canonical.as_deref().unwrap_or(&model),
-                    &mut retry_controller,
+                    &retry_controller,
                 );
                 return crate::handlers::image_plan::all_providers_failed_response(
                     &state,
@@ -711,7 +1226,7 @@ async fn responses_with_transport(
                 crate::handlers::record_context_skips_for_invalid_request(
                     &state,
                     route_canonical.as_deref().unwrap_or(&model),
-                    &mut retry_controller,
+                    &retry_controller,
                 );
                 return super::request_errors::invalid_request_response(
                     WireProtocol::Responses,
@@ -719,10 +1234,15 @@ async fn responses_with_transport(
                 );
             }
             crate::image_routing::ImageRoutingOutcome::ContextExcluded => {
+                crate::handlers::image_plan::refund_zero_dispatch_bypass(
+                    &state,
+                    bypass_engagement.as_ref(),
+                    &upstream_dispatched,
+                );
                 crate::handlers::record_terminal_skips(
                     &state,
                     route_canonical.as_deref().unwrap_or(&model),
-                    &mut retry_controller,
+                    &retry_controller,
                 );
                 return crate::response::context_exclusion_response(
                     route_canonical.as_deref().unwrap_or(&model),
@@ -730,7 +1250,6 @@ async fn responses_with_transport(
                 );
             }
         };
-        // Baseline request/audit/error correlation, independent of paid tracing.
         let trace_id = Uuid::new_v4();
         let ResponsesForwardResult {
             response,
@@ -738,18 +1257,24 @@ async fn responses_with_transport(
             request_body,
             protocol,
             bridged,
+            context_fit,
+            health_outcome,
         } = forwarded;
-        state
-            .observability_store
-            .write()
-            .await
-            .record_routed_request(RoutedRequest {
+        crate::handlers::record_answered_request_for_route(
+            &state,
+            RoutedRequest {
                 recorded_at: current_unix_time(),
                 route: route_canonical.as_deref().unwrap_or(&model).to_owned(),
                 model: crate::forward::upstream_request_model(&entry, &model).into(),
                 provider: entry.name.clone(),
                 session_id: session_scope.is_explicit.then(|| session_id.clone()),
-            });
+            },
+            route_canonical.as_deref().or(route_key.as_deref()),
+            &response,
+            Some(&request_body),
+            bridged,
+        )
+        .await;
         let leakage = leakage_scan.map(|scan| {
             crate::output_leakage::runtime::LeakageObserver::new(
                 scan,
@@ -766,6 +1291,21 @@ async fn responses_with_transport(
             )
             .with_client_identity(session_scope.client_identity.clone())
         });
+        let resolved_wrapper = crate::response::runtime_wrapper_for_request(
+            &config,
+            mw_core::config::ClientOs::host(),
+            Some(&wrapper_credentials),
+            session_scope.wrapper_peer.peer_id.as_deref(),
+            session_scope
+                .client_identity
+                .as_deref()
+                .and_then(|identity| identity.host.as_deref()),
+            session_scope.wrapper_peer.remote_ip,
+        );
+        let wrapper_peer = session_scope
+            .wrapper_peer
+            .clone()
+            .with_resolved(&resolved_wrapper);
         let context = ProviderResponseContext {
             allocation_view,
             parser_format: protocol.response_parser_format(&entry),
@@ -779,37 +1319,47 @@ async fn responses_with_transport(
             session_id,
             trace_id,
             route_canonical,
+            route_key,
             pipeline: template.clone(),
-            wrapper: crate::response::runtime_wrapper(
-                config.wrapper_runtime.clone(),
-                config.judge.blocked_prefixes.clone(),
-            ),
+            context_fit,
+            wrapper: resolved_wrapper.wrapper,
             judge_concurrency: state.judge_concurrency.clone(),
             audit_store: state.audit_store.clone(),
             observability_store: Some(state.observability_store.clone()),
+            trace_store: None,
+            session_replay_store: None,
             error_store: Some(state.error_store.clone()),
             total_blocks: Some(state.total_blocks.clone()),
+            approvals_runtime: Some(state.approvals_runtime.clone()),
             provider_credentials: Some(provider_credentials),
+            wrapper_credentials: Some(wrapper_credentials),
             logging_snapshot: Some(logging_snapshot),
-            capacity_kill_switch: Some(state.kill_switch.clone()),
+            approvals_kill_switch: Some(state.kill_switch.clone()),
+            approvals_entitled: Some(state.approvals_entitled.clone()),
             session_denial_tracker: (!config.audit_only)
                 .then(|| state.session_denial_tracker.clone()),
             session_is_explicit: session_scope.is_explicit,
             judge_client_root: session_scope.judge_client_root.clone(),
             client_identity: session_scope.client_identity.clone(),
+            client_context,
+            wrapper_peer,
+            approval_scope: session_scope.approval_scope.clone(),
             enforcement_mode,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::Responses,
+            health_outcome,
         };
         // A native Responses provider can still answer an explicit `stream:false`
-        // request with SSE. Route that compatibility mismatch through the bounded
-        // collector so the client receives one inspected JSON response; leave
-        // ordinary JSON and the explicit streaming path on their existing routes.
+        // request with SSE. Route that compatibility mismatch (whether still an
+        // open stream or already precollected into SSE bytes for failover) through
+        // the bounded collector so the client receives one inspected JSON response;
+        // leave ordinary JSON and the explicit streaming path on their existing routes.
         let buffer_native_responses_sse = !client_stream_requested
             && !bridged
             && protocol == WireProtocol::Responses
-            && matches!(
+            && (matches!(
                 &context.response.body,
                 crate::forward::ForwardedBody::Stream(_)
-            );
+            ) || context.response.precollected_bridged_sse.is_some());
         if bridged || buffer_native_responses_sse {
             crate::response::provider_response_bridged_with_request(
                 context,
@@ -818,26 +1368,12 @@ async fn responses_with_transport(
                 &model,
                 client_stream_requested,
                 request_body_value.as_ref(),
-                transport == ResponsesTransport::Http,
+                true,
             )
             .await
         } else {
             provider_response(context).await
         }
-    })
-    .await
-}
-
-fn warn_responses_capability(
-    route_model: &str,
-    warning: Option<&crate::request_analysis::CapabilityWarning>,
-) {
-    if let Some(warning) = warning {
-        tracing::warn!(
-            route = %route_model,
-            capabilities = ?warning.required,
-            "configured binding explicitly lacks a requested ordinary capability; this check is advisory"
-        );
     }
 }
 
@@ -847,9 +1383,13 @@ struct ResponsesForwardResult {
     request_body: Value,
     protocol: WireProtocol,
     bridged: bool,
+    /// The output cap the bridge lowered to fit the binding's window, carried
+    /// onto the request's trace.
+    context_fit: Option<mw_core::observability::ContextFit>,
+    health_outcome: Option<crate::response::BindingHealthOutcomeTracker>,
 }
 
-// Resolve failed-attempt disposition from a real same-binding retry dispatch, never
+// Resolve failed-attempt disposition from a real successor dispatch, never
 // from a due-time prediction. Keep only the existing bounded log fields;
 // credentials and the ProviderEntry itself are not retained.
 struct DeferredResponsesAttempt {
@@ -866,10 +1406,11 @@ struct DeferredResponsesAttempt {
 struct DeferredResponsesFailure<'a> {
     log: &'a crate::failover_log::FailoverLog,
     route_model: &'a str,
+    failover_eligible: bool,
     retry_enabled: bool,
     // Normally one entry. Pre-dispatch failures may add entries without a
     // network dispatch; retain them rather than overwrite a previous failure.
-    // This has the same existing key/pass bound as the attempt chain.
+    // This has the same existing provider/key/pass bound as the attempt chain.
     pending: Vec<DeferredResponsesAttempt>,
 }
 
@@ -877,11 +1418,13 @@ impl<'a> DeferredResponsesFailure<'a> {
     fn new(
         log: &'a crate::failover_log::FailoverLog,
         route_model: &'a str,
+        failover_eligible: bool,
         retry_enabled: bool,
     ) -> Self {
         Self {
             log,
             route_model,
+            failover_eligible,
             retry_enabled,
             pending: Vec::new(),
         }
@@ -912,7 +1455,7 @@ impl<'a> DeferredResponsesFailure<'a> {
         use crate::failover_log::FollowedBy;
         let disposition = if retried {
             FollowedBy::Retried
-        } else if self.retry_enabled {
+        } else if !self.failover_eligible && self.retry_enabled {
             FollowedBy::TerminalEarlyAbort
         } else {
             FollowedBy::Exhausted
@@ -922,7 +1465,8 @@ impl<'a> DeferredResponsesFailure<'a> {
         for attempt in pending {
             // Preserve the single-provider first-pass omission. Later retry
             // passes and its final failure retain their existing records.
-            let record = self.retry_enabled && (!retried || attempt.pass_index >= 2);
+            let record = self.failover_eligible
+                || (self.retry_enabled && (!retried || attempt.pass_index >= 2));
             if record {
                 self.log.record(
                     self.route_model,
@@ -941,7 +1485,7 @@ impl<'a> DeferredResponsesFailure<'a> {
         present.then_some(disposition)
     }
 
-    fn retry_dispatched(&mut self) -> Option<crate::failover_log::FollowedBy> {
+    fn successor_dispatched(&mut self) -> Option<crate::failover_log::FollowedBy> {
         self.resolve(true)
     }
 
@@ -959,81 +1503,162 @@ impl Drop for DeferredResponsesFailure<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn try_responses_binding(
+async fn try_responses_providers(
     state: &AppState,
     timeouts: &mw_core::config::UpstreamTimeoutConfig,
+    prompt_caching: &mw_core::config::PromptCachingConfig,
+    max_incomplete_event_bytes: usize,
+    safety_enabled: bool,
     retry_policy: &crate::retry::RetryPolicy,
-    retry_controller: &mut crate::retry::RetryController,
-    prepared: &super::PreparedGeneration,
+    retry_controller: &std::sync::Arc<std::sync::Mutex<crate::retry::RetryController>>,
+    route_model: &str,
+    providers: &[ProviderEntry],
+    record_health: &[bool],
+    excluded_bindings: &crate::failover_log::ExcludedBindings,
+    parameter_support: &std::collections::HashMap<
+        (String, u32),
+        crate::request_analysis::BindingParameterSupport,
+    >,
     headers: &HeaderMap,
+    request_body: Option<&Value>,
+    context_request: crate::context_gate::ContextRequest,
+    client_stream_requested: bool,
+    next_stage_providers: &[ProviderEntry],
+    pending_context_overflow: &std::sync::Arc<
+        std::sync::Mutex<Option<crate::handlers::PendingContextOverflow<ResponsesForwardResult>>>,
+    >,
+    upstream_dispatched: &std::sync::atomic::AtomicBool,
 ) -> Result<ResponsesForwardResult, crate::image_routing::ImageAttemptChain> {
-    let entry = prepared.binding.entry();
-    let facts = prepared.binding.facts();
-    let route_model = facts
-        .identity
-        .canonical
-        .as_deref()
-        .unwrap_or(&facts.identity.requested_model);
+    // Re-apply the exact same request budget to bindings restored by the
+    // health-cooldown bypass.
+    let mut excluded_bindings = excluded_bindings.clone();
+    let context_count_before = excluded_bindings.context.len();
+    let stage_providers = crate::handlers::gate_context_undersized(
+        &mut excluded_bindings,
+        providers.to_vec(),
+        &context_request,
+    );
+    let providers: &[ProviderEntry] = &stage_providers;
+    if let Some(chain) = crate::handlers::observe_dispatch_context_gate(
+        retry_controller,
+        &excluded_bindings.context,
+        context_count_before,
+        providers.is_empty(),
+    ) {
+        return Err(chain);
+    }
     let mut last_failure = None;
     let mut attempts: Vec<crate::image_routing::ImageAttempt> = Vec::new();
+    let failover_eligible_route = providers.len() > 1;
+    let context_failover_eligible = failover_eligible_route || !next_stage_providers.is_empty();
+    // Latest real upstream failure; see chat.rs.
     let mut terminal: Option<crate::failover_log::FollowedBy> = None;
     let mut pending_failure = DeferredResponsesFailure::new(
         state.failover_log.as_ref(),
         route_model,
+        failover_eligible_route,
         retry_policy.enabled,
     );
     loop {
-        let pass = retry_controller.pass();
-        // This block is one pass of the same binding, not a provider loop.
-        // A skip still reaches the existing inter-pass scheduling decision.
-        'binding_pass: {
+        let pass = retry_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pass();
+        for (attempt_index, entry) in providers.iter().enumerate() {
+            // Pass ≥ 2 budget gate + pruning: attempts stop once the
+            // wall-clock deadline is consumed (so a started pass cannot
+            // extend the request by N× per-attempt timeouts), and providers
+            // ledgered dead are skipped in every stage and pass; pass ≥ 2
+            // additionally skips bindings that are not yet due (§4.3).
             let now = std::time::Instant::now();
-            if pass > 1 && retry_controller.elapsed() >= retry_policy.deadline {
-                break 'binding_pass;
-            }
-            let dead = pass > 1 && retry_controller.observe_dead_skip();
-            let due = retry_controller.is_due(now);
+            let (dead, due) = {
+                let mut controller = retry_controller.lock().unwrap_or_else(|e| e.into_inner());
+                if pass > 1 && controller.elapsed() >= retry_policy.deadline {
+                    break;
+                }
+                (
+                    pass > 1 && controller.observe_dead_skip(entry),
+                    controller.is_due(&entry.name, entry.account_ref.as_deref(), now),
+                )
+            };
             if dead || (pass > 1 && !due) {
-                break 'binding_pass;
+                continue;
             }
             let attempt_started = std::time::Instant::now();
-            // A pool contains only this admitted binding's local account keys.
+            // Key-rotation pool (megaplan W4.1): every attempt consumes the
+            // pool member at `key_index`. A key-shaped failure advances to
+            // the sibling key IN PLACE (no binding hop, no binding cooldown,
+            // no ledger write); host-shaped failures or an exhausted pool
+            // fall through to the binding-failure path below.
             let pool: Vec<String> = if entry.api_keys.is_empty() {
                 vec![entry.api_key.clone()]
             } else {
                 entry.api_keys.clone()
             };
-            let mut key_index = state.key_cooldowns.next_live_key_index(
-                &entry.name,
-                entry.account_ref.as_deref(),
+            let key_scope = crate::key_rotation::scope_key(&entry.endpoint, &entry.name);
+            let Some(mut key_index) = crate::handlers::select_pool_key_for_attempt(
+                state,
+                retry_policy,
+                retry_controller,
+                entry,
+                providers,
+                attempt_index,
+                pass,
                 &pool,
-                0,
                 attempt_started,
-            );
-            if key_index >= pool.len() {
-                break 'binding_pass;
-            }
+            ) else {
+                // Every key of this binding is cooling — skip the binding
+                // this pass (earliest wake time synced into RetryController).
+                continue;
+            };
             'keys: loop {
                 let mut keyed = entry.clone();
                 keyed.api_key = pool[key_index].clone();
                 let key_index_u32 = key_index as u32;
-                let request_body = prepared.image.body.clone();
-                // Preserve the existing learned-transport suppression boundary.
+                let Some(request_body) = request_body.cloned() else {
+                    return Err(crate::image_routing::ImageAttemptChain {
+                        attempts,
+                        error: BridgeError::InvalidRequest(
+                            "Invalid Responses request JSON".to_string(),
+                        ),
+                    });
+                };
+                // Learned-transport flips are suppressed while the kill
+                // switch is active (megaplan W6.1); the license lock and
+                // approvals holds gate this request's entry upstream.
                 let allow_transport_flip = !state.kill_switch.is_active().await;
                 let attempt_headers =
                     super::upstream_headers(state, &keyed, headers.clone(), &request_body).await;
+                let support = parameter_support
+                    .get(&(entry.name.clone(), entry.priority))
+                    .copied()
+                    .unwrap_or_default();
                 let forward_result = {
                     let mut on_dispatch = || {
-                        if let Some(followed_by) = pending_failure.retry_dispatched() {
+                        if let Some(followed_by) = pending_failure.successor_dispatched() {
                             terminal = Some(followed_by);
                         }
+                        upstream_dispatched.store(true, Ordering::Relaxed);
+                        if let Some(pending) = pending_context_overflow
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                        {
+                            pending.record_retry(state, route_model, &mut attempts, &mut terminal);
+                        }
                     };
-                    forward_protocol_request_with_support(
-                        &state.http_client,
+                    let http_client =
+                        state.live_provider_http_client(timeouts.connect_timeout_secs);
+                    forward_protocol_request_with_settings(
+                        &http_client,
                         &state.error_store,
                         timeouts,
                         &keyed,
-                        &prepared.parameter_support,
+                        crate::forward::DispatchSettings {
+                            support: &support,
+                            prompt_caching: Some(prompt_caching),
+                            max_incomplete_event_bytes: Some(max_incomplete_event_bytes),
+                        },
                         attempt_headers,
                         WireProtocol::Responses,
                         request_body,
@@ -1042,12 +1667,142 @@ async fn try_responses_binding(
                     )
                     .await
                 };
-                match forward_result {
-                    Ok(forwarded) => {
-                        // A buffered context400 stays on this same response path;
-                        // there is no other binding/image stage to recover onto.
+                let inspect_outcome = match forward_result {
+                    Ok(mut forwarded) => {
+                        let next_key_for_opening = state.key_cooldowns.next_live_key_index(
+                            &key_scope,
+                            entry.account_ref.as_deref(),
+                            &pool,
+                            key_index + 1,
+                            std::time::Instant::now(),
+                        );
+                        let has_sibling_for_opening = next_key_for_opening < pool.len();
+                        let record_health_flag =
+                            record_health.get(attempt_index).copied().unwrap_or(true);
+                        match crate::handlers::inspect_opening_or_precollect_sse(
+                            state,
+                            timeouts,
+                            retry_policy,
+                            entry,
+                            &mut forwarded.response,
+                            forwarded.protocol,
+                            WireProtocol::Responses,
+                            forwarded.bridged,
+                            client_stream_requested,
+                            failover_eligible_route,
+                            !next_stage_providers.is_empty(),
+                            has_sibling_for_opening,
+                            record_health_flag,
+                            safety_enabled,
+                        )
+                        .await
+                        {
+                            crate::handlers::OpeningOrPrecollectOutcome::Proceed {
+                                heal_eligible,
+                            } => Ok((forwarded, heal_eligible)),
+                            crate::handlers::OpeningOrPrecollectOutcome::UpstreamFailure(err) => {
+                                Err(BridgeError::Upstream(err))
+                            }
+                            crate::handlers::OpeningOrPrecollectOutcome::ContextOverflowFailover(
+                                err,
+                            ) => {
+                                let now = std::time::Instant::now();
+                                retry_controller
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .mark_dead_for_request(
+                                        &entry.name,
+                                        entry.account_ref.as_deref(),
+                                        now,
+                                    );
+                                pending_failure.defer(
+                                    &keyed,
+                                    crate::failover_log::FailoverOutcome::classify_upstream_error(
+                                        err.message(),
+                                    ),
+                                    err.message(),
+                                    attempt_started.elapsed().as_millis() as u64,
+                                    Some(key_index_u32),
+                                    pass,
+                                );
+                                attempts.push(crate::image_routing::ImageAttempt {
+                                    provider: keyed.name.clone(),
+                                    model: keyed.model.trim().to_string(),
+                                    error: err.message().to_string(),
+                                    status: err.status,
+                                });
+                                last_failure = Some(err);
+                                break 'keys;
+                            }
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                match inspect_outcome {
+                    Ok((forwarded, heal_eligible)) => {
+                        // Reactive 400 floor (megaplan W5.2): a buffered 400
+                        // whose body matches a context-overflow signature, or
+                        // rejects the request's own tool schema (B1), kills
+                        // the binding FOR THIS REQUEST ONLY (request size and
+                        // tools vary — no cross-request cooldown, no quota
+                        // strike) and the next binding is tried. Strip-retry
+                        // has already consumed its own 400s inside the
+                        // bridge; ambiguous 400s fall through verbatim.
+                        if context_failover_eligible
+                            && forwarded.response.status == 400
+                            && let crate::forward::ForwardedBody::Bytes(body_bytes) =
+                                &forwarded.response.body
+                            && let Some(cause) = crate::handlers::RequestShaped400::of(
+                                body_bytes,
+                                Some(&forwarded.request_body),
+                            )
+                        {
+                            let now = std::time::Instant::now();
+                            crate::handlers::record_bridge_retry_metadata(
+                                state,
+                                route_model,
+                                &keyed,
+                                forwarded.thinking_strip_retry.as_ref(),
+                                forwarded.transport_flip.as_ref(),
+                                attempt_started.elapsed().as_millis() as u64,
+                                false,
+                                key_index_u32,
+                                pass,
+                                context_failover_eligible,
+                            );
+                            retry_controller
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .mark_dead_for_request(
+                                    &entry.name,
+                                    entry.account_ref.as_deref(),
+                                    now,
+                                );
+                            *pending_context_overflow
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some(crate::handlers::PendingContextOverflow::new(
+                                    ResponsesForwardResult {
+                                        response: forwarded.response,
+                                        entry: keyed.clone(),
+                                        request_body: forwarded.request_body,
+                                        protocol: forwarded.protocol,
+                                        bridged: forwarded.bridged,
+                                        context_fit: forwarded.context_fit,
+                                        health_outcome: None,
+                                    },
+                                    entry,
+                                    attempt_started,
+                                    pass,
+                                    key_index_u32,
+                                    cause,
+                                ));
+                            // A request-shaped 400 is binding-shaped: every
+                            // key of this binding would fail identically.
+                            break 'keys;
+                        }
                         let served_ok = (200..300).contains(&forwarded.response.status);
-                        super::record_bridge_retry_metadata(
+                        let bridge_retry_recorded = crate::handlers::record_bridge_retry_metadata(
                             state,
                             route_model,
                             &keyed,
@@ -1057,30 +1812,56 @@ async fn try_responses_binding(
                             served_ok,
                             key_index_u32,
                             pass,
+                            failover_eligible_route,
                         );
+                        if failover_eligible_route && served_ok && !bridge_retry_recorded {
+                            state.failover_log.record_served(
+                                route_model,
+                                &keyed.name,
+                                keyed.priority,
+                                &keyed.model,
+                                forwarded.response.status,
+                                attempt_started.elapsed().as_millis() as u64,
+                                Some(key_index_u32),
+                                pass,
+                            );
+                        }
                         return Ok(ResponsesForwardResult {
                             response: forwarded.response,
                             entry: keyed.clone(),
                             request_body: forwarded.request_body,
                             protocol: forwarded.protocol,
                             bridged: forwarded.bridged,
+                            context_fit: forwarded.context_fit,
+                            health_outcome: heal_eligible.then(|| {
+                                crate::response::BindingHealthOutcomeTracker::new(
+                                    state,
+                                    timeouts,
+                                    retry_policy,
+                                    entry,
+                                    record_health.get(attempt_index).copied().unwrap_or(true),
+                                )
+                            }),
                         });
                     }
                     Err(BridgeError::InvalidRequest(msg)) => {
                         if let Some(followed_by) = pending_failure.finish() {
                             terminal = Some(followed_by);
                         }
-                        super::note_terminal(retry_controller, terminal);
+                        crate::handlers::note_terminal(retry_controller, terminal);
                         return Err(crate::image_routing::ImageAttemptChain {
                             attempts,
                             error: BridgeError::InvalidRequest(msg),
                         });
                     }
                     Err(BridgeError::UnsupportedParameter(msg)) => {
+                        // The target wire cannot carry this control: the same
+                        // terminal client error as a malformed request, with
+                        // no attempt on any other binding.
                         if let Some(followed_by) = pending_failure.finish() {
                             terminal = Some(followed_by);
                         }
-                        super::note_terminal(retry_controller, terminal);
+                        crate::handlers::note_terminal(retry_controller, terminal);
                         return Err(crate::image_routing::ImageAttemptChain {
                             attempts,
                             error: BridgeError::UnsupportedParameter(msg),
@@ -1098,7 +1879,7 @@ async fn try_responses_binding(
                         let key_shaped =
                             error.key_failure_class() == crate::forward::KeyFailureClass::KeyShaped;
                         let next_key = state.key_cooldowns.next_live_key_index(
-                            &entry.name,
+                            &key_scope,
                             entry.account_ref.as_deref(),
                             &pool,
                             key_index + 1,
@@ -1106,8 +1887,11 @@ async fn try_responses_binding(
                         );
                         let has_sibling = next_key < pool.len();
                         if key_shaped && has_sibling {
-                            if prepared.image.record_health {
-                                super::cool_failed_key(
+                            // Advance to the sibling key IN PLACE (megaplan
+                            // W4.1): no binding cooldown, no ledger write, no
+                            // strike — only the failed key cools down.
+                            if record_health.get(attempt_index).copied().unwrap_or(true) {
+                                crate::handlers::cool_failed_key(
                                     state,
                                     timeouts,
                                     retry_policy,
@@ -1116,31 +1900,45 @@ async fn try_responses_binding(
                                     now,
                                 );
                             }
+                            if failover_eligible_route {
+                                state.failover_log.record(
+                                    route_model,
+                                    &keyed.name,
+                                    keyed.priority,
+                                    &keyed.model,
+                                    crate::failover_log::FailoverOutcome::classify_upstream_error(
+                                        error.message(),
+                                    ),
+                                    error.message(),
+                                    attempt_started.elapsed().as_millis() as u64,
+                                    crate::failover_log::FollowedBy::Retried,
+                                    Some(key_index_u32),
+                                    pass,
+                                );
+                            }
                             attempts.push(crate::image_routing::ImageAttempt {
                                 provider: keyed.name.clone(),
                                 model: keyed.model.trim().to_string(),
                                 error: error.message().to_string(),
                                 status: error.status,
                             });
-                            // A sibling failure does not enter the binding ledger.
+                            // last_failure intentionally NOT set here: from this point the
+                            // only exits are another key attempt (which overwrites it) or the
+                            // binding-failure path (which assigns it) — provably unread.
                             key_index = next_key;
                             continue 'keys;
                         }
-                        if prepared.image.record_health {
-                            super::cool_failed_binding(
-                                state,
-                                timeouts,
-                                retry_policy,
-                                entry,
-                                &error,
-                                now,
-                            );
-                        }
-                        retry_controller.record_failure(
+                        crate::handlers::record_binding_failure_with_pool(
+                            state,
+                            timeouts,
                             retry_policy,
+                            retry_controller,
+                            entry,
+                            &keyed,
+                            &pool,
                             &error,
+                            record_health.get(attempt_index).copied().unwrap_or(true),
                             now,
-                            crate::retry::default_jitter_factor(),
                         );
                         pending_failure.defer(
                             &keyed,
@@ -1164,10 +1962,18 @@ async fn try_responses_binding(
                 }
             }
         }
-        match retry_controller.inter_pass_decision(retry_policy, std::time::Instant::now()) {
+        // Next-pass decision (§4.3): sleep to the earliest survivor, abort
+        let decision = {
+            let controller = retry_controller.lock().unwrap_or_else(|e| e.into_inner());
+            controller.inter_pass_decision(retry_policy, providers, std::time::Instant::now())
+        };
+        match decision {
             crate::retry::PassDecision::Continue(wait) => {
                 tokio::time::sleep(wait).await;
-                retry_controller.advance_pass();
+                retry_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .advance_pass();
             }
             crate::retry::PassDecision::Exhausted => break,
             crate::retry::PassDecision::EarlyAbort => {
@@ -1178,15 +1984,19 @@ async fn try_responses_binding(
             }
         }
     }
+    // Only now is the last pending failure known to have no successor.
     if let Some(followed_by) = pending_failure.finish() {
         terminal = Some(followed_by);
     }
-    super::note_terminal(retry_controller, terminal);
+    // Explain the bindings that never got an attempt before the terminal
+    // response ships (see chat.rs).
+    crate::handlers::note_terminal(retry_controller, terminal);
     Err(crate::image_routing::ImageAttemptChain {
         attempts,
         error: BridgeError::Upstream(
-            // No key dispatched, for example because the sole pool was cooling:
-            // keep an empty attempt chain and the existing zero-attempt mapping.
+            // Sentinel only reached when a non-empty provider list yielded no
+            // attempts (e.g. every candidate pre-cleared); attempts stay empty,
+            // so handlers keep the zero-candidate 400 contract.
             last_failure.unwrap_or_else(|| "No available providers".to_string().into()),
         ),
     })
@@ -1278,6 +2088,7 @@ mod websocket_tests {
             priority,
             model: format!("model-{name}"),
             chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
             account_ref: None,
             time_schedule: None,
             thinking_profile: None,
@@ -1286,6 +2097,8 @@ mod websocket_tests {
             output_limit: None,
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            parameter_overrides: None,
         }
     }
 
@@ -1307,18 +2120,20 @@ mod websocket_tests {
     }
 
     #[test]
-    fn disposition_tracks_actual_same_binding_dispatch_at_due_boundary() {
+    fn exhausted_disposition_tracks_successor_at_due_boundary() {
         use crate::failover_log::FollowedBy;
         use crate::retry::{PassDecision, RetryController, RetryPolicy};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
         let log = crate::failover_log::FailoverLog::new(dir.path().to_owned());
-        let entry = disposition_entry("A", 1);
+        let a = disposition_entry("A", 1);
+        let b = disposition_entry("B", 2);
+        let providers = [a.clone(), b.clone()];
         let policy = RetryPolicy {
             enabled: true,
             deadline: Duration::from_secs(10),
-            max_passes: 3,
+            max_passes: 2,
             backoff_base: Duration::from_millis(20),
             backoff_max: Duration::from_millis(20),
             honor_retry_after: true,
@@ -1332,86 +2147,104 @@ mod websocket_tests {
             status: 503,
             upstream_body: None,
             upstream_format: None,
+            upstream_headers: None,
             html_body: false,
+            non_retryable: false,
         };
-        let start = Instant::now();
-        let mut controller =
-            RetryController::new_at(start, crate::route::BindingDiagnostic::from(&entry));
-        controller.record_failure(&policy, &error, start, 0.0);
-        assert!(matches!(
-            controller.inter_pass_decision(&policy, start),
-            PassDecision::Continue(wait) if wait == Duration::from_millis(20)
-        ));
+        let mut controller = RetryController::new();
+        let start = controller.started();
+        controller.record_failure(&policy, &a.name, None, &error, start, 0.0);
+        controller.record_failure(
+            &policy,
+            &b.name,
+            None,
+            &error,
+            start + Duration::from_millis(3),
+            0.0,
+        );
+        assert!(
+            matches!(controller.inter_pass_decision(&policy, &providers, start),
+            PassDecision::Continue(wait) if wait == Duration::from_millis(20))
+        );
         controller.advance_pass();
-        let second_failure = start + Duration::from_millis(20);
-        controller.record_failure(&policy, &error, second_failure, 0.0);
+
+        // A2 fails at 22ms. B is due at 23ms, so the old snapshot predicts
+        // Exhausted. Advancing only the eligibility-check clock to 24ms makes
+        // the real next dispatch possible; no wall-clock sleeps are involved.
+        let stale_now = start + Duration::from_millis(22);
+        assert!(!controller.is_due(&b.name, None, stale_now));
+        controller.record_failure(&policy, &a.name, None, &error, stale_now, 0.0);
         assert!(matches!(
-            controller.inter_pass_decision(&policy, second_failure),
-            PassDecision::Continue(wait) if wait == Duration::from_millis(20)
+            controller.inter_pass_decision(&policy, &providers, stale_now),
+            PassDecision::Exhausted
         ));
-        let mut pending = DeferredResponsesFailure::new(&log, "general", true);
-        defer_disposition_failure(&mut pending, &entry, 2);
-        assert!(!controller.is_due(start + Duration::from_millis(39)));
-        assert!(log.recent(10).is_empty());
-        let dispatch_now = start + Duration::from_millis(40);
-        controller.advance_pass();
-        assert_eq!(controller.pass(), 3);
-        assert!(controller.is_due(dispatch_now));
+        let mut pending = DeferredResponsesFailure::new(&log, "general", true, true);
+        defer_disposition_failure(&mut pending, &a, 2);
         assert!(
             log.recent(10).is_empty(),
-            "eligibility is not proof of a physical dispatch"
+            "no terminal prediction may be published before the next dispatch gate"
         );
-        assert_eq!(pending.retry_dispatched(), Some(FollowedBy::Retried));
-        defer_disposition_failure(&mut pending, &entry, 3);
-        assert_eq!(pending.finish(), Some(FollowedBy::TerminalEarlyAbort));
+        let dispatch_now = start + Duration::from_millis(24);
+        assert!(controller.is_due(&b.name, None, dispatch_now));
+        assert_eq!(pending.successor_dispatched(), Some(FollowedBy::Retried));
+        defer_disposition_failure(&mut pending, &b, 2);
+        assert_eq!(pending.finish(), Some(FollowedBy::Exhausted));
         assert_eq!(
             pending.finish(),
             None,
-            "Drop must not duplicate a terminal row"
+            "terminal record must not be duplicated by Drop"
         );
         let records = log.recent(10);
         assert_eq!(records.len(), 2);
-        assert_eq!(records[1].followed_by, FollowedBy::Retried);
-        assert_eq!(records[0].followed_by, FollowedBy::TerminalEarlyAbort);
-        assert_eq!(records[1].pass_index, 2);
-        assert_eq!(records[0].pass_index, 3);
-        assert!(records.iter().all(|row| row.binding_name == entry.name
-            && row.key_index == Some(0)
-            && row.duration_ms == 2));
+        assert_eq!(
+            (&records[1].binding_name, records[1].followed_by),
+            (&a.name, FollowedBy::Retried)
+        );
+        assert_eq!(
+            (&records[0].binding_name, records[0].followed_by),
+            (&b.name, FollowedBy::Exhausted)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|row| row.pass_index == 2 && row.key_index == Some(0) && row.duration_ms == 2)
+        );
     }
 
     #[test]
-    fn disposition_requires_actual_same_binding_retry_dispatch() {
+    fn exhausted_disposition_requires_actual_successor_dispatch() {
         use crate::failover_log::FollowedBy;
         let dir = tempfile::tempdir().unwrap();
         let log = crate::failover_log::FailoverLog::new(dir.path().to_owned());
-        let entry = disposition_entry("A", 1);
-        let mut pending = DeferredResponsesFailure::new(&log, "general", true);
-        defer_disposition_failure(&mut pending, &entry, 2);
-        // Considering a later key/pass is not a dispatch.
+        let a = disposition_entry("A", 1);
+        let mut pending = DeferredResponsesFailure::new(&log, "general", true, true);
+        defer_disposition_failure(&mut pending, &a, 2);
+        // Merely considering or skipping a configured B is not a dispatch.
         assert!(log.recent(10).is_empty());
-        assert_eq!(pending.finish(), Some(FollowedBy::TerminalEarlyAbort));
+        assert_eq!(pending.finish(), Some(FollowedBy::Exhausted));
         let records = log.recent(10);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].followed_by, FollowedBy::TerminalEarlyAbort);
+        assert_eq!(records[0].followed_by, FollowedBy::Exhausted);
     }
 
     #[test]
-    fn disposition_retains_same_binding_pending_failures_on_scope_exit() {
+    fn exhausted_disposition_retains_pending_failures_on_scope_exit() {
         use crate::failover_log::FollowedBy;
         let dir = tempfile::tempdir().unwrap();
         let log = crate::failover_log::FailoverLog::new(dir.path().to_owned());
-        let entry = disposition_entry("A", 1);
         {
-            let mut pending = DeferredResponsesFailure::new(&log, "general", true);
-            defer_disposition_failure(&mut pending, &entry, 2);
-            // A later pre-dispatch auth/build failure must not overwrite it.
-            defer_disposition_failure(&mut pending, &entry, 2);
+            let mut pending = DeferredResponsesFailure::new(&log, "general", true, true);
+            defer_disposition_failure(&mut pending, &disposition_entry("A", 1), 2);
+            // An auth/build failure before on_dispatch must not overwrite A.
+            defer_disposition_failure(&mut pending, &disposition_entry("B", 2), 2);
         }
         let records = log.recent(10);
         assert_eq!(records.len(), 2);
-        assert!(records.iter().all(|row| row.binding_name == entry.name
-            && row.followed_by == FollowedBy::TerminalEarlyAbort));
+        assert!(
+            records
+                .iter()
+                .all(|row| row.followed_by == FollowedBy::Exhausted)
+        );
     }
 
     #[test]
@@ -1419,12 +2252,12 @@ mod websocket_tests {
         use crate::failover_log::FollowedBy;
         let dir = tempfile::tempdir().unwrap();
         let log = crate::failover_log::FailoverLog::new(dir.path().to_owned());
-        let entry = disposition_entry("A", 1);
-        let mut pending = DeferredResponsesFailure::new(&log, "general", true);
-        defer_disposition_failure(&mut pending, &entry, 1);
-        assert_eq!(pending.retry_dispatched(), Some(FollowedBy::Retried));
+        let a = disposition_entry("A", 1);
+        let mut pending = DeferredResponsesFailure::new(&log, "general", false, true);
+        defer_disposition_failure(&mut pending, &a, 1);
+        assert_eq!(pending.successor_dispatched(), Some(FollowedBy::Retried));
         assert!(log.recent(10).is_empty());
-        defer_disposition_failure(&mut pending, &entry, 2);
+        defer_disposition_failure(&mut pending, &a, 2);
         assert_eq!(pending.finish(), Some(FollowedBy::TerminalEarlyAbort));
         let records = log.recent(10);
         assert_eq!(records.len(), 1);

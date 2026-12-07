@@ -18,7 +18,7 @@ pub enum ComputerUseStrictness {
     Middle,
     /// Every action goes to the judge.
     JudgeAll,
-    /// Every action is refused. Global `audit_only` overrides this.
+    /// Every action is refused. Global `audit_only` overrides this (OQ10).
     Remove,
 }
 

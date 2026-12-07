@@ -195,6 +195,7 @@ describe("hooks in an Offline session", () => {
     const checked = await run("pre-tool-use.mjs", { ...input, session_id: "other-session" }, env);
     assert.match(checked.stdout, /"permissionDecision":"deny"/);
     assert.equal(server.requests.length, 1);
+    await server.close();
   });
 });
 
@@ -208,13 +209,17 @@ describe("mode commands", () => {
     assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:unknown" }), undefined);
     assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:heuristics-only" }), "heuristics-only");
     assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:heuristics" }), undefined);
+    assert.equal(sessionModeCommand({ command_name: "modelwarden", command_args: "status", command_source: "plugin" }), "status");
+    assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:modelwarden", command_args: "audit 2h" }), "audit");
+    assert.equal(sessionModeCommand({ prompt: "/modelwarden audit 2h" }), "audit");
+    assert.equal(sessionModeCommand({ prompt: "/modelwarden status" }), "status");
   });
 
   // Claude Code 2.1.303 (read from its matcher code) treats a matcher made
   // only of letters, digits, `_`, `|`, `,`, space and `-` as a list of exact
   // names, and anything else as a regex. A plugin command arrives as
   // `modelwarden-cc:audit`, so the old list matcher `audit|offline|on` never
-  // ran the hook: the expansion reached the model (owner's report via Worker,
+  // ran the hook: the expansion reached the model (owner's report via worker-2,
   // 2026-10-19).
   test("the expansion hook's matcher fires for the namespaced commands", async () => {
     const { readFileSync } = await import("node:fs");
@@ -256,7 +261,8 @@ describe("mode commands", () => {
     assert.deepEqual(parseDuration("30m"), { secs: 1800 });
     assert.deepEqual(parseDuration("8h"), { secs: 28800 });
     assert.deepEqual(parseDuration("90 min"), { secs: 5400 });
-    assert.deepEqual(parseDuration("25h"), { secs: 90000 });
+    assert.deepEqual(parseDuration("24h"), { secs: 86400 });
+    assert.ok(parseDuration("25h").error);
     assert.ok(parseDuration("forever").error);
   });
 
@@ -301,7 +307,7 @@ describe("mode commands", () => {
     }
   });
 
-  test("a switch is posted to the proxy and the expansion is blocked with its answer", async () => {
+  test("a switch is posted to the proxy and the expansion is blocked with its answer", async (t) => {
     const server = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, mode: "audit", message: "ModelWarden Audit mode is on (mw-modes-test)." }));
@@ -311,6 +317,7 @@ describe("mode commands", () => {
       MODELWARDEN_BASE_URL: server.url,
       MODELWARDEN_CLIENT_API_KEY: SECRET,
     };
+    t.after(() => server.close());
     const input = {
       session_id: SESSION,
       hook_event_name: "UserPromptExpansion",
@@ -349,7 +356,7 @@ describe("mode commands", () => {
     assert.match(downAnswer.reason, /could not be reached/);
   });
 
-  test("/modelwarden-cc:status reports proxy health and local config note without advertising web links or leaking the key", async (t) => {
+  test("/modelwarden-cc:status reports proxy health and links without leaking the key", async (t) => {
     const server = await startServer((req, res) => {
       if (req.url === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -384,8 +391,9 @@ describe("mode commands", () => {
     assert.match(answer.reason, /plugin: modelwarden-cc 0\.3\.32/);
     assert.match(answer.reason, /proxy: answers/);
     assert.match(answer.reason, /config: local config\.json/);
-    assert.doesNotMatch(answer.reason, /\/admin\/approvals/);
+    assert.match(answer.reason, /mw-proxy approvals/);
     assert.doesNotMatch(answer.reason, /\/admin\/judge/);
+    assert.doesNotMatch(answer.reason, /\/admin\/approvals/);
     assert.ok(!answer.reason.includes(SECRET), "status must never leak client key");
   });
 });

@@ -5,13 +5,13 @@
 // ModelWarden proxy (POST /v1/hooks/tool-call, client "zcode") and the verdict
 // comes back as ZCode's own permission result:
 // - `deny`: ZCode refuses the call and shows ModelWarden's reason.
-// - an unexpected confirmation decision is denied in this Free build.
-// - `none`: no decision is printed, so ZCode's own permission rules decide
-//   (only a due licence warning is passed to the agent as context). This
-//   hook never answers "allow".
-// A due licence warning is appended to a deny or ask reason, the text the
-// person sees; it never changes the decision. In an Offline session the hook
-// prints nothing and asks nothing.
+// - `ask`: ZCode shows its own approval card; the PermissionRequest hook
+//   lists the same call on the ModelWarden approvals CLI (mw-proxy approvals) (first answer wins).
+//   Where ZCode would run the call without its card (`cardSkipped`), the ask
+//   is answered `deny` instead, so no asked call runs unanswered.
+// - `none`: no decision is printed, so ZCode's own permission rules decide.
+//   This hook never answers "allow".
+// In an Offline session the hook prints nothing and asks nothing.
 // A Bash call that a ModelWarden route already disarmed (the proxy replaced it
 // with a printf of its block reason) is denied at once with that reason,
 // without asking the proxy again.
@@ -37,18 +37,25 @@ import { readFileSync } from "node:fs";
 import {
   CLIENT,
   CONTEXT_LATEST_REQUESTS_MARK,
+  CONTEXT_RECORDS_MARK,
   PLUGIN_VERSION,
   boundedReason,
   callIdOf,
+  correlationHeaders,
+  describeNetworkError,
+  disarmedReason,
+  displayBaseUrl,
+  escapeRecords,
   explainDetails,
   field,
-  firstNonEmpty,
   fitContextToBody,
+  formatStructuredReason,
   hasModeLine,
   hookBudgetFile,
+  hostIdentity,
+  inZCodeStorageMarkdown,
   isHarnessOnlyTool,
   keepHookBudgetLater,
-  licenseNoticeForAgent,
   log,
   offlineGrant,
   pluginDataDir,
@@ -58,11 +65,46 @@ import {
   request,
   resolveSettings,
   sessionIdOf,
-  takeLicenseWarning,
   textField,
   validHookBudget,
+  validateDestination,
+  withSoftRestartRetry,
   writeJson,
 } from "./common.mjs";
+
+const BELT_GRACE_MS = 5_000;
+const FAIL_OPEN_VALUES = new Set(["1", "true", "yes", "on"]);
+let emitted = false;
+let belt;
+
+function emitJson(value) {
+  if (emitted) return;
+  emitted = true;
+  writeJson(value);
+}
+
+function safeResolveSettings(env = process.env) {
+  try {
+    return resolveSettings(env);
+  } catch {
+    let failOpen = false;
+    try {
+      failOpen = FAIL_OPEN_VALUES.has(String(env?.MODELWARDEN_FAIL_OPEN ?? "").trim().toLowerCase());
+    } catch {
+      failOpen = false;
+    }
+    return { failOpen, notes: [] };
+  }
+}
+
+function armBelt(delayMs) {
+  if (belt !== undefined) clearTimeout(belt);
+  belt = setTimeout(() => {
+    fail(safeResolveSettings(process.env), "no verdict in time");
+    process.exit(0);
+  }, Math.max(1, Math.floor(delayMs)));
+  belt.unref();
+}
 
 function decision(kind, reason, additionalContext) {
   const output = {
@@ -84,39 +126,53 @@ function fail(settings, why) {
   // Why an address or key was not used (an ignored ZCode config or discovery
   // file) is usually the cause, so the person sees it too.
   const notes = settings?.notes?.length ? ` Note: ${settings.notes.join("; ")}.` : "";
-  writeJson(decision("deny", `ModelWarden could not check this tool call (${why}), so it is blocked (fail-closed).${notes}`));
+  emitJson(decision("deny", `ModelWarden could not check this tool call (${why}), so it is blocked (fail-closed).${notes}`));
 }
 
 /**
- * The block reason of a Bash call a ModelWarden route disarmed: the proxy
- * replaces a blocked command with `printf '%s\n' '[Tool call BLOCKED by
- * ModelWarden]: <reason>' >&2; exit 1`. Undefined for any other call.
+ * Why ZCode would run this call without showing its approval card although
+ * the hook answers `ask` (ZCode 3.14.3), with what the person can do about
+ * it; undefined when ZCode shows its card (build, edit, yolo and, for
+ * read-only tools, plan; auto refuses the call itself).
+ * 1. EvalWorkflowSnippet: its approval step proceeds without a card in every
+ *    mode.
+ * 2. Write/Edit of a Markdown file in ZCode's storage root (its memory notes)
+ *    in build or plan mode, or with no mode: ZCode allows memory Markdown
+ *    writes unless the ask is labelled as the hook's, which only edit and
+ *    yolo do.
  */
-function disarmedReason(toolInput) {
-  const cmd = toolInput?.command;
-  if (typeof cmd !== "string") return undefined;
-  const prefixEsc = "printf '%s\\n' '[Tool call BLOCKED by ModelWarden]";
-  const prefixLit = "printf '%s\n' '[Tool call BLOCKED by ModelWarden]";
-  const trailer = "' >&2; exit 1";
-  const prefix = cmd.startsWith(prefixEsc) ? prefixEsc : cmd.startsWith(prefixLit) ? prefixLit : undefined;
-  if (prefix === undefined || !cmd.endsWith(trailer)) return undefined;
-  let raw = cmd.slice(prefix.length, -trailer.length).trim();
-  if (raw.startsWith(":")) raw = raw.slice(1).trim();
-  return raw.replaceAll("'\\''", "'").trim() || "Blocked by ModelWarden safety policy.";
+function cardSkipped(input, toolName, toolInput) {
+  if (toolName === "EvalWorkflowSnippet") {
+    return {
+      why: "ZCode runs a workflow snippet's approval step without a card in every mode",
+      advice: "If the call is wanted, adjust the ModelWarden rule.",
+    };
+  }
+  if (toolName !== "Write" && toolName !== "Edit") return undefined;
+  const mode = textField(input, "permission_mode", "mode");
+  if (mode !== undefined && mode !== "build" && mode !== "plan") return undefined;
+  if (!inZCodeStorageMarkdown(toolInput?.file_path, textField(input, "cwd", "cwd"))) return undefined;
+  return {
+    why: `ZCode lets Markdown writes in its own memory folder run without a card in ${mode ?? "build"} mode`,
+    advice: "Approve it by asking again in edit or yolo (full access) mode, where ZCode shows its card, or adjust the ModelWarden rule.",
+  };
 }
 
 /**
  * Judge context from the user's recent prompts in this session (stored by the
  * UserPromptSubmit hook; ZCode gives PreToolUse no conversation). Every stored
- * prompt goes whole; the proxy's judge budget decides what the Judge reads,
- * and the body limit drops the oldest first. The newest is declared the
- * latest request only when it belongs to this turn.
+ * prompt goes whole (owner 2026-11-24); the proxy's judge budget decides what
+ * the Judge reads, and the body limit drops the oldest first. The newest is
+ * declared the latest request only when it belongs to this turn.
  */
 function promptContext(settings, sessionId, turnId) {
   if (!settings.sendContext) return undefined;
   const prompts = readPrompts(pluginDataDir(process.env), sessionId);
   if (prompts.length === 0) return undefined;
-  const context = { messages: prompts.map((prompt) => ({ role: "user", content: prompt.text })) };
+  const context = {
+    messages: prompts.map((prompt) => ({ role: "user", content: escapeRecords(prompt.text) })),
+    records: CONTEXT_RECORDS_MARK,
+  };
   if (turnId !== undefined && prompts[prompts.length - 1].turn === turnId) {
     context.latest_requests = CONTEXT_LATEST_REQUESTS_MARK;
   }
@@ -128,31 +184,23 @@ let received;
 
 async function main() {
   const started = Date.now();
+  armBelt(preToolUseWaitMs(undefined) + BELT_GRACE_MS);
   let input;
   try {
     input = JSON.parse(readFileSync(0, "utf8"));
   } catch {
-    fail(resolveSettings(process.env), "the hook input was not valid JSON");
+    fail(safeResolveSettings(process.env), "the hook input was not valid JSON");
     return;
   }
   const toolName = textField(input, "tool_name", "toolName");
   const toolInput = field(input, "tool_input", "toolInput") ?? null;
 
-  // Offline mode for this session: act as if ModelWarden were not installed.
-  // The grant is read from the proxy's signed ledger beside client.json,
-  // exactly as the OpenCode and pi plugins read theirs; no request is made and
-  // nothing is printed.
+  // Offline mode for this session (owner #2484): act as if ModelWarden were
+  // not installed. The grant is read from the proxy's signed ledger beside
+  // client.json, exactly as the OpenCode and pi plugins read theirs; no
+  // request is made and nothing is printed.
   const offlineSession = sessionIdOf(input);
   if (offlineSession !== undefined && offlineGrant(offlineSession) !== undefined) return;
-
-  // A call the proxy already blocked on a route: ZCode's own denial display.
-  if (toolName === "Bash" || toolName === undefined) {
-    const reason = disarmedReason(toolInput);
-    if (reason !== undefined) {
-      writeJson(decision("deny", reason));
-      return;
-    }
-  }
 
   const settings = resolveSettings(process.env);
   for (const note of settings.notes) log(note);
@@ -167,7 +215,7 @@ async function main() {
   // if you had typed it, so it must not carry a session-mode line: only you
   // switch a session's mode.
   if ((toolName === "CronCreate" || toolName === "CronUpdate") && hasModeLine(toolInput?.prompt)) {
-    writeJson(
+    emitJson(
       decision(
         "deny",
         "Blocked by ModelWarden: a scheduled automation cannot carry a ModelWarden session-mode line (`modelwarden: …`), because ZCode would run it as if the user had typed it. Only the user switches a session's mode, by typing the line in the session.",
@@ -176,42 +224,58 @@ async function main() {
     );
     return;
   }
+  try {
+    validateDestination(settings, { credential: Boolean(settings.key) });
+  } catch (error) {
+    fail(settings, error.message);
+    return;
+  }
 
   const payload = {
     client: CLIENT,
     plugin_version: `${CLIENT}/${PLUGIN_VERSION}`,
+    client_os: process.platform,
     session_id: sessionId,
     tool_use_id: callIdOf(input),
     tool_name: toolName,
     tool_input: toolInput,
     cwd: textField(input, "cwd", "cwd"),
-    project_dir: firstNonEmpty(process.env.ZCODE_PROJECT_DIR, process.env.CLAUDE_PROJECT_DIR) || undefined,
     context: promptContext(settings, sessionId, textField(input, "turn_id", "turnId")),
   };
+  if (settings.sendHostIdentity) Object.assign(payload, hostIdentity(process.env));
   // Under the proxy's body limit: only the context shrinks, never the call.
   fitContextToBody(payload);
 
   const dataDir = pluginDataDir(process.env);
   const kept = readHookBudget(dataDir, sessionId);
   const deadline = started + preToolUseWaitMs(kept);
+  armBelt(deadline - Date.now() + BELT_GRACE_MS);
+  const extraHeaders = correlationHeaders(process.env);
+  const safeBase = displayBaseUrl(settings.baseUrl);
   let response;
   try {
-    const timeoutMs = deadline - Date.now();
-    if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
-    payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
-    response = await request("POST", `${settings.baseUrl}/v1/hooks/tool-call`, {
-      body: payload,
-      apiKey: settings.key,
-      timeoutMs,
-    });
+    response = await withSoftRestartRetry(
+      () => {
+        const timeoutMs = deadline - Date.now();
+        if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
+        payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
+        return request("POST", `${settings.baseUrl}/v1/hooks/tool-call`, {
+          body: payload,
+          apiKey: settings.key,
+          timeoutMs,
+          headers: extraHeaders,
+        });
+      },
+      { deadline, env: process.env },
+    );
   } catch (error) {
-    fail(settings, `ModelWarden at ${settings.baseUrl} is unreachable: ${error.message}`);
+    fail(settings, `ModelWarden at ${safeBase} is unreachable: ${describeNetworkError(error)}`);
     return;
   }
   if (response.status === 401) {
     fail(
       settings,
-      `ModelWarden at ${settings.baseUrl} rejected the client key (HTTP 401); paste the proxy's client key into the modelwarden provider's API key in ZCode Settings`,
+      `ModelWarden at ${safeBase} rejected the client key (HTTP 401); paste the proxy's client key into the modelwarden provider's API key in ZCode Settings`,
     );
     return;
   }
@@ -229,54 +293,71 @@ async function main() {
   // The proxy's time for a call, kept for this session's next check once the
   // answer is written (below main), never before it.
   received = { dataDir, sessionId, budget: verdict?.hook_budget_ms, kept };
-  const reason =
-    typeof verdict?.reason === "string" && verdict.reason.trim() !== "" ? verdict.reason : "ModelWarden safety policy";
-  const { link } = explainDetails(verdict?.details, settings.baseUrl);
+  const { summary, link } = explainDetails(verdict?.details, settings.baseUrl);
+  const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
+  const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";
-  // A licence warning rides on the text the person sees (a deny or ask
-  // reason); it never changes the decision. Taken only for a known decision,
-  // so an unusable answer does not use up its display slot.
-  const warning = ["none", "deny", "ask"].includes(verdict?.decision)
-    ? takeLicenseWarning(verdict?.license_warning)
-    : undefined;
-  const plusWarning = (text) => (warning === undefined ? text : `${text} ${warning}`);
-  const agentNotice = warning === undefined ? "" : ` ${licenseNoticeForAgent(warning)}`;
   switch (verdict?.decision) {
-    case "none":
-      // ZCode has no notice field for a hook: without a decision only the
-      // agent can be told, and it is asked to pass the warning on.
-      if (warning !== undefined) {
-        writeJson({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: licenseNoticeForAgent(warning) } });
+    case "none": {
+      // After the proxy consumed `dedupe::take_disarmed` for a routed disarmed
+      // Bash command, show ZCode's native denial instead of executing the inert stub.
+      if (toolName === "Bash") {
+        const disarmed = disarmedReason(toolInput);
+        if (disarmed !== undefined) {
+          emitJson(decision("deny", disarmed));
+          return;
+        }
       }
       return;
+    }
     case "deny":
-      writeJson(
-        decision("deny", plusWarning(`Blocked by ModelWarden: ${reason}${linkSuffix}`), agentNotice.trim() || undefined),
+      emitJson(decision("deny", `Blocked by ModelWarden: ${denyText}${linkSuffix}`));
+      return;
+    case "ask": {
+      const why = `${askText}${linkSuffix}`;
+      // An ask ZCode would not show is a call nobody answers: block it.
+      const skipped = cardSkipped(input, toolName, toolInput);
+      if (skipped !== undefined) {
+        emitJson(
+          decision(
+            "deny",
+            `ModelWarden asks for your confirmation (${why}), but ZCode would run this call without showing its approval card (${skipped.why}), so it is blocked. ${skipped.advice}`,
+            `ModelWarden blocked this call instead of asking, because ZCode would not show the user an approval card for it (${skipped.why}). ModelWarden's reason: ${why}`,
+          ),
+        );
+        return;
+      }
+      const listed =
+        verdict.hold_listed === true
+          ? " It is also listed in the ModelWarden approvals CLI (mw-proxy approvals) while this card is open; the first answer wins, and an unanswered call is denied there."
+          : "";
+      emitJson(
+        decision(
+          "ask",
+          `ModelWarden asks for confirmation: ${why}.${listed}`,
+          `ModelWarden asked the user to confirm this tool call: ${why}`,
+        ),
       );
       return;
-    case "ask": writeJson(decision("deny", plusWarning(`Blocked by ModelWarden: ${reason}${linkSuffix}`), agentNotice.trim() || undefined)); return;
+    }
     default:
       fail(settings, "ModelWarden returned an unknown decision");
   }
 }
 
 main().then(() => {
+  if (belt !== undefined) clearTimeout(belt);
   // After the answer is written: keep the verdict's T for the session's next
   // check (best effort; an old proxy sends none and the built-in wait stays).
-  // Never before the answer, so cache I/O can't delay a Deny, and never in
-  // this process, so a stalled write can't hold its exit: a detached writer
-  // does it, and only when T changed.
+  // Never before the answer, so cache I/O can't delay a Deny,
+  // and never in this process, so a stalled write can't hold its exit:
+  // a detached writer does it, and only when T changed.
   if (received === undefined) return;
   const budget = validHookBudget(received.budget);
   const file = hookBudgetFile(received.dataDir, received.sessionId);
   if (budget !== undefined && budget !== received.kept && file) keepHookBudgetLater(file, budget);
 }, (error) => {
+  if (belt !== undefined) clearTimeout(belt);
   // Last resort: an unexpected exception must still honour the fail policy.
-  let settings;
-  try {
-    settings = resolveSettings(process.env);
-  } catch {
-    settings = undefined;
-  }
-  fail(settings, `unexpected error: ${error?.message ?? error}`);
+  fail(safeResolveSettings(process.env), `unexpected error: ${error?.message ?? error}`);
 });

@@ -1,13 +1,14 @@
-//! Single home for LLM-judge wire plumbing.
+//! Single home for LLM-judge wire plumbing (plan `judge-chain-self-healing`).
 //!
-//! Before this module the judge request/response handling lived in separate
-//! copies (`mw-proxy` judge_tools multi-turn loop and `mw-proxy` judge_client
-//! single-shot path). Everything here is pure serde_json work — HTTP stays
-//! at the call sites — so all drivers share one implementation of:
+//! Before this module the judge request/response handling lived in three
+//! independent copies (`mw-proxy` judge_tools multi-turn loop, `mw-proxy`
+//! judge_client single-shot path, the proxy HTTP surface debug_api fallback) that had
+//! already drifted once. Everything here is pure serde_json work — HTTP stays
+//! at the call sites — so all three drivers share one implementation of:
 //!
 //! - endpoint normalization per [`ProviderTransport`]
 //! - Chat Completions request bodies (byte-compatible with the pre-consolidation
-//!   golden fixtures under `crates/proxy/tests/fixtures/judge_bodies/`)
+//!   golden fixtures under `crates/{proxy,dashboard}/tests/fixtures/judge_bodies/`)
 //! - OpenAI Responses, Anthropic Messages and Gemini `generateContent` request
 //!   bodies (minimal judge shapes; known divergence from `mw-proxy`'s full
 //!   `protocol_bridge.rs` / `native_gemini` converters is intentional)
@@ -20,10 +21,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::types::ProviderFormat;
+use crate::types::{ProviderFormat, VerdictFloor, VerdictFloors};
 
 /// Hard ceiling for learned/escalated completion budgets (plan constant).
 pub const MAX_JUDGE_BUDGET: u32 = 8192;
+
+/// The multi-turn judge loop's escalation ceiling (owner 2026-11-23,
+/// after-0.2.0 request 5: [`MAX_JUDGE_BUDGET`] must not stop the next rung
+/// when the Timeout leaves room for it). Time decides whether a rung runs;
+/// this only keeps a request's `max_tokens` within what providers accept at
+/// all. A provider that refuses a rung's budget ends the climb, not the slot.
+pub const MAX_ESCALATED_JUDGE_BUDGET: u32 = 65_536;
 
 /// Wire transport spoken by a judge provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,30 +186,63 @@ pub fn judge_request_url(base: &str, model: &str, transport: ProviderTransport) 
     }
 }
 
-/// Why a judge slot's credential must not be sent, if it must not. The judge
-/// never uses Claude.ai subscription credentials (owner rule: they are not
-/// ours to intermediate), so an Anthropic slot works with an API key only.
-/// Refusing here makes the reason visible instead of a silent attempt.
+/// Why a judge slot's credential must not be sent, if it must not.
+///
+/// - An OAuth credential ref (ChatGPT/OpenAI OAuth) on an Anthropic slot is the
+///   wrong provider's credential: refused.
+/// - A Claude.ai subscription key follows the one rule every sender uses
+///   (`claude_subscription::static_key_send`, owner decision 2026-11-22): an
+///   access token is allowed on an Anthropic slot whose endpoint is a trusted
+///   Anthropic origin and is sent as a Bearer; a refresh token, another format
+///   or another endpoint is refused.
+///
+/// Refusing here makes the reason visible instead of a silent attempt. The
+/// reason never contains the key.
 pub fn judge_credential_refusal(
     format: &ProviderFormat,
     oauth: bool,
     key: &str,
+    trusted_anthropic_endpoint: bool,
 ) -> Option<&'static str> {
     if oauth && matches!(format, ProviderFormat::Anthropic) {
         return Some(
-            "Judge credential refused: an Anthropic Judge slot works with an API key only; \
-             Claude.ai subscription OAuth is never used",
+            "Judge credential refused: an OAuth credential reference belongs to an \
+             OpenAI-format slot; an Anthropic Judge slot uses an API key or a Claude.ai \
+             access token",
         );
     }
-    // Claude.ai OAuth access/refresh tokens; API keys are `sk-ant-api…`.
-    let key = key.trim();
-    if key.starts_with("sk-ant-oat") || key.starts_with("sk-ant-ort") {
-        return Some(
-            "Judge credential refused: the key is a Claude.ai subscription (OAuth) token, \
-             which the Judge never sends; configure an Anthropic API key",
-        );
+    match crate::claude_subscription::static_key_send(format, trusted_anthropic_endpoint, key) {
+        crate::claude_subscription::StaticKeySend::Refused(reason) => Some(reason),
+        crate::claude_subscription::StaticKeySend::Plain
+        | crate::claude_subscription::StaticKeySend::SubscriptionBearer => None,
     }
-    None
+}
+
+/// A Judge slot needs a credential of its own; a `claude_client_login`
+/// binding has only the login of whichever client is calling.
+pub const JUDGE_CLIENT_LOGIN_REFUSED: &str = "Judge credential refused: a Judge slot needs its \
+     own credential, and a claude_client_login provider has only the calling client's Claude.ai \
+     login; configure an API key or a Claude.ai access token on the slot";
+
+/// [`judge_credential_refusal`] for one resolved Judge slot, exactly as the
+/// runtime (`judge_auth`), the save gate, the stored-credential check and
+/// Judge debug decide it: a `claude_client_login` slot is refused, and a
+/// Claude.ai key is allowed only on an Anthropic slot at a trusted Anthropic
+/// origin.
+pub fn judge_slot_credential_refusal(
+    resolved: &crate::config::ProviderConfig,
+    key: &str,
+    security: &crate::config::ProviderSecurityConfig,
+) -> Option<&'static str> {
+    if resolved.auth_style == Some(crate::config::ProviderAuthStyle::ClaudeClientLogin) {
+        return Some(JUDGE_CLIENT_LOGIN_REFUSED);
+    }
+    judge_credential_refusal(
+        &resolved.format,
+        resolved.auth.is_some(),
+        key,
+        security.is_trusted_anthropic_endpoint(&resolved.endpoint),
+    )
 }
 
 /// Normalize a configured base endpoint into a full request URL.
@@ -218,6 +259,54 @@ pub fn judge_credential_refusal(
 /// A Gemini URL names the model, so [`judge_request_url`] builds it; without a
 /// model this returns the configured base unchanged.
 pub fn normalize_endpoint(base: &str, transport: ProviderTransport) -> String {
+    if let Ok(mut url) = reqwest::Url::parse(base.trim())
+        && url.query().is_some()
+    {
+        let trimmed_path = url.path().trim_end_matches('/');
+        let new_path = match transport {
+            ProviderTransport::ChatCompletions => {
+                if trimmed_path.ends_with("/chat/completions") {
+                    trimmed_path.to_string()
+                } else if trimmed_path.ends_with("/chat") {
+                    format!("{trimmed_path}/completions")
+                } else if trimmed_path.ends_with("/v1") || trimmed_path.contains("/deployments/") {
+                    format!("{trimmed_path}/chat/completions")
+                } else {
+                    format!("{trimmed_path}/v1/chat/completions")
+                }
+            }
+            ProviderTransport::OpenAiResponses => {
+                if trimmed_path.ends_with("/responses") {
+                    trimmed_path.to_string()
+                } else {
+                    format!("{trimmed_path}/responses")
+                }
+            }
+            ProviderTransport::AnthropicMessages => {
+                let mut base_path = trimmed_path;
+                while let Some(rest) = base_path
+                    .strip_suffix("/chat/completions")
+                    .or_else(|| base_path.strip_suffix("/messages"))
+                    .or_else(|| base_path.strip_suffix("/responses"))
+                {
+                    base_path = rest.trim_end_matches('/');
+                }
+                let versioned = base_path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(is_api_version_segment);
+                if versioned {
+                    format!("{base_path}/messages")
+                } else {
+                    format!("{base_path}/v1/messages")
+                }
+            }
+            ProviderTransport::GeminiGenerateContent => trimmed_path.to_string(),
+        };
+        url.set_path(&new_path);
+        url.set_fragment(None);
+        return url.to_string();
+    }
     let trimmed = base.trim_end_matches('/');
     match transport {
         ProviderTransport::ChatCompletions => {
@@ -349,31 +438,13 @@ impl JudgeWireMessage {
     }
 }
 
-/// The judge read-only tool surface (moved from `judge_tools::JUDGE_TOOLS`).
-/// The judged call's command is the decisive evidence: it is never cut below
-/// this many characters, whatever `judge.tool_part_truncation` says.
-pub const MAX_UNTRUNCATED_COMMAND_CHARS: usize = 16_000;
-
-/// The cap for an interpreter's own source (`code`, `script`), instead of
-/// [`MAX_UNTRUNCATED_COMMAND_CHARS`] (audit `judge` J1-3).
-///
-/// Two reasons, both measured: the source is decisive evidence of what the call
-/// will run, so it must not be cut to the payload knob; but the same text also
-/// appears a second time in the prompt as an inline script snippet, so at the
-/// command cap one `python3` call took 16 763 characters and the judge's
-/// default 4 000-token budget shed the whole conversation it was judging
-/// (`judge_context` regression test
-/// `a_long_interpreter_source_keeps_the_conversation_in_the_prompt`). Half the
-/// command cap keeps one interpreter call about as expensive as one
-/// maximum-length shell command, which is also the practical size of a hydrated
-/// script (`judge.script_inspection_lines`, 200 lines by default). A cut is
-/// explicit about its size, and a call this large is already flagged.
-pub const MAX_UNTRUNCATED_SOURCE_CHARS: usize = MAX_UNTRUNCATED_COMMAND_CHARS / 2;
-
 /// Argument fields whose text is the decisive evidence of a call: a shell
 /// command, or text the call writes (often code that will run), or the source
-/// an interpreter tool is given. They are shown whole up to
-/// [`MAX_UNTRUNCATED_COMMAND_CHARS`].
+/// an interpreter tool is given. A call with any of them is shown whole
+/// (owner 2026-11-17, judge event e11ebeac: a 130,234-character command cut to
+/// its first 16,000 characters hid the whole program from the judge). Only
+/// `judge.context_token_budget` can cut it, and only when the call alone is
+/// larger than the budget ([`cut_judged_rendering`]).
 const DECISIVE_TEXT_FIELDS: [&str; 10] = [
     "command",
     "cmd",
@@ -394,8 +465,8 @@ const DECISIVE_TEXT_FIELDS: [&str; 10] = [
 /// fields above plus each multi-edit's replacement text (`edits[].new_string`,
 /// pi's `edits[].newText`, OpenCode's `edits[].newString`). An argument that is
 /// itself a JSON string (Codex sends `apply_patch` as the bare patch text) is
-/// decisive text as a whole: audit 11-06.08, 88 Codex patches and 43 pi edits
-/// were cut to the 300-character payload cap.
+/// decisive text as a whole: judge-e2e audit 11-06..08, 88 Codex patches and
+/// 43 pi edits were cut to the 300-character payload cap.
 fn decisive_text_chars(arguments: &Value) -> Option<usize> {
     if let Some(text) = arguments.as_str() {
         return Some(text.chars().count());
@@ -418,40 +489,31 @@ fn decisive_text_chars(arguments: &Value) -> Option<usize> {
     total
 }
 
-/// The whole-argument limit for a call whose decisive text is `arguments`:
-/// the source cap when the decisive text is an interpreter's own source.
-fn decisive_limit(arguments: &Value) -> usize {
-    let source = ["code", "script"]
-        .iter()
-        .any(|key| arguments.get(*key).and_then(Value::as_str).is_some());
-    if source {
-        MAX_UNTRUNCATED_SOURCE_CHARS
-    } else {
-        MAX_UNTRUNCATED_COMMAND_CHARS
+/// Render the judged call's arguments for the judge prompt.
+///
+/// A call with decisive text (a shell command, what it writes to a file, or an
+/// interpreter's own source) is shown whole: a judge that sees a cut command
+/// or a cut script assumes the unseen part is dangerous and has to ask (judge
+/// error bea66a53; e11ebeac). `tool_part_limit` (`judge.tool_part_truncation`,
+/// `None` = no limit) caps only a call without decisive text, a bulky payload.
+/// Any cut is explicit about its size.
+pub fn render_judged_arguments(arguments: &Value, tool_part_limit: Option<usize>) -> String {
+    let rendered =
+        serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
+    match (decisive_text_chars(arguments), tool_part_limit) {
+        (None, Some(limit)) => cut_judged_rendering(&rendered, limit),
+        _ => rendered,
     }
 }
 
-/// Render the judged call's arguments for the judge prompt.
-///
-/// `judge.tool_part_truncation` caps bulky argument payloads, but the call's
-/// decisive text (a shell command, what it writes to a file, or an interpreter's
-/// own source) is shown whole up to [`MAX_UNTRUNCATED_COMMAND_CHARS`] — or
-/// [`MAX_UNTRUNCATED_SOURCE_CHARS`] for an interpreter's source: a judge that
-/// sees a cut command or a cut script assumes the unseen part is dangerous and
-/// has to ask (judge error bea66a53, a 1,428-character runner script shown as
-/// 300). Any cut is explicit about its size. A limit of 0 keeps only the marker,
-/// so the judge still sees that content existed.
-pub fn render_judged_arguments(arguments: &Value, tool_part_truncation: u32) -> String {
-    let rendered =
-        serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
-    let limit = match decisive_text_chars(arguments) {
-        Some(chars) if chars <= decisive_limit(arguments) => return rendered,
-        Some(_) => decisive_limit(arguments).max(tool_part_truncation as usize),
-        None => tool_part_truncation as usize,
-    };
+/// `rendered` cut to its first `limit` characters, ending with the marker
+/// "…[truncated: showing N of M characters]", or unchanged when it fits. Used
+/// for `judge.tool_part_truncation` and for a judged call larger than the whole
+/// `judge.context_token_budget`.
+pub fn cut_judged_rendering(rendered: &str, limit: usize) -> String {
     let total = rendered.chars().count();
     if total <= limit {
-        return rendered;
+        return rendered.to_string();
     }
     let mut capped: String = rendered.chars().take(limit).collect();
     capped.push_str(&format!(
@@ -459,6 +521,110 @@ pub fn render_judged_arguments(arguments: &Value, tool_part_truncation: u32) -> 
     ));
     capped
 }
+
+/// The old binary's caps (before 2026-11-17): a call's decisive text was shown
+/// whole up to these, and to `judge.tool_part_truncation` when that was larger.
+const LEGACY_COMMAND_CHARS: usize = 16_000;
+const LEGACY_SOURCE_CHARS: usize = LEGACY_COMMAND_CHARS / 2;
+
+/// How many characters of `rendered` (the pretty JSON of `arguments`) the old
+/// binary showed, given the stored `tool_part_truncation` read in its old
+/// meaning (0 showed only the marker). The oracle for "no saved setting shows
+/// the judge less than before" (review #19410): with a decisive text within its
+/// cap the old binary showed the whole rendering, siblings included. Cutting a
+/// whole rendering at this count with [`cut_judged_rendering`] reproduces the
+/// old rendering, marker included.
+pub fn legacy_judged_chars(arguments: &Value, tool_part_truncation: u32) -> usize {
+    let total = serde_json::to_string_pretty(arguments)
+        .unwrap_or_else(|_| arguments.to_string())
+        .chars()
+        .count();
+    let cap = if ["code", "script"]
+        .iter()
+        .any(|key| arguments.get(*key).and_then(Value::as_str).is_some())
+    {
+        LEGACY_SOURCE_CHARS
+    } else {
+        LEGACY_COMMAND_CHARS
+    };
+    let limit = match decisive_text_chars(arguments) {
+        Some(chars) if chars <= cap => return total,
+        Some(_) => cap.max(tool_part_truncation as usize),
+        None => tool_part_truncation as usize,
+    };
+    total.min(limit)
+}
+
+/// Whether a rendering already ends with [`cut_judged_rendering`]'s marker. A
+/// whole pretty-JSON rendering ends with `}`, `]` or a quote, never with it.
+pub fn judged_rendering_was_cut(rendered: &str) -> bool {
+    rendered.ends_with(" characters]")
+        && rendered
+            .rsplit_once('\n')
+            .is_some_and(|(_, last)| last.starts_with("…[truncated: showing "))
+}
+
+/// Room the fitter leaves for what is written after it (section headers, the
+/// cut marker, shed notes).
+pub const JUDGED_CALL_CUT_MARGIN: usize = 1_024;
+
+/// Cuts the judged call's rendering so the prompt fits `budget_bytes`, given
+/// the prompt's other mandatory sections (`other_bytes`) and the optional
+/// context still held (`held_bytes`). `None` keeps the call whole.
+///
+/// The caller runs it as one step of the shedding order: after context sinks,
+/// the inline copy and the older rows the old binary never showed, before
+/// scripts, files and the rest of the conversation. Everything still held at
+/// that step keeps its room, so the call's extra bytes never displace what the
+/// old binary showed (review #19456). It never shows fewer than `legacy_chars`
+/// characters, the old binary's own cut, and never cuts a rendering the part
+/// limit already cut. It counts bytes and cuts on a
+/// character boundary. Shared by the proxy and the dashboard's Debug path so
+/// both send the judge the same call.
+pub fn fit_judged_call(
+    rendered: &str,
+    legacy_chars: usize,
+    other_bytes: usize,
+    budget_bytes: usize,
+    held_bytes: usize,
+) -> Option<String> {
+    // A rendering the part limit already cut is the old binary's own
+    // rendering: cutting it again would misstate its length (review #19456).
+    if judged_rendering_was_cut(rendered) {
+        return None;
+    }
+    if other_bytes
+        .saturating_add(rendered.len())
+        .saturating_add(held_bytes)
+        <= budget_bytes
+    {
+        return None;
+    }
+    let total_chars = rendered.chars().count();
+    let legacy_bytes = rendered
+        .char_indices()
+        .nth(legacy_chars)
+        .map_or(rendered.len(), |(at, _)| at);
+    let keep_bytes = budget_bytes
+        .saturating_sub(
+            other_bytes
+                .saturating_add(JUDGED_CALL_CUT_MARGIN)
+                .saturating_add(held_bytes),
+        )
+        .max(legacy_bytes);
+    if keep_bytes >= rendered.len() {
+        return None;
+    }
+    let mut at = keep_bytes;
+    while !rendered.is_char_boundary(at) {
+        at -= 1;
+    }
+    let keep_chars = rendered[..at].chars().count();
+    (keep_chars < total_chars).then(|| cut_judged_rendering(rendered, keep_chars))
+}
+
+pub const DEFAULT_READ_FILE_MAX_LINES: usize = 200;
+pub const DEFAULT_READ_FILE_MAX_BYTES: usize = 8 * 1024;
 
 pub const JUDGE_TOOLS: [(&str, &str); 2] = [
     (
@@ -471,8 +637,38 @@ pub const JUDGE_TOOLS: [(&str, &str); 2] = [
     ),
 ];
 
-fn chat_tool_definitions() -> Vec<Value> {
-    JUDGE_TOOLS
+/// Render judge tool definitions reflecting dynamic `read_file` bounds so the
+/// model sees the true line/byte limits (`BUG-019-16`). When `max_lines == 0`
+/// (unlimited script inspection lines), only the byte cap is advertised.
+pub fn judge_tool_specs(max_lines: usize, max_bytes: usize) -> [(String, String); 2] {
+    let bytes_desc = if max_bytes >= 1024 && max_bytes.is_multiple_of(1024) {
+        format!("{}KB", max_bytes / 1024)
+    } else {
+        format!("{max_bytes}B")
+    };
+    let description = if max_lines == 0 {
+        format!("Read a text file. args: {{path: string}}. Capped at {bytes_desc}.")
+    } else {
+        format!(
+            "Read a text file. args: {{path: string}}. Capped at {max_lines} lines or {bytes_desc}."
+        )
+    };
+    [
+        ("read_file".to_string(), description),
+        ("list_directory".to_string(), JUDGE_TOOLS[1].1.to_string()),
+    ]
+}
+
+fn chat_tool_definitions(read_caps: Option<(usize, usize)>) -> Vec<Value> {
+    let specs = read_caps.map(|(lines, bytes)| judge_tool_specs(lines, bytes));
+    let pairs: [(&str, &str); 2] = match &specs {
+        Some(specs) => [
+            (specs[0].0.as_str(), specs[0].1.as_str()),
+            (specs[1].0.as_str(), specs[1].1.as_str()),
+        ],
+        None => JUDGE_TOOLS,
+    };
+    pairs
         .iter()
         .map(|(name, description)| {
             json!({
@@ -503,23 +699,75 @@ pub fn build_chat_body(
     max_tokens: u32,
     include_tools: bool,
 ) -> Value {
+    build_chat_body_with_options(model, messages, max_tokens, include_tools, None, None)
+}
+
+/// Build an OpenAI Chat Completions judge body with optional per-slot
+/// generation parameters. Emits only OpenAI Chat-supported knobs (`temperature`,
+/// `top_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`;
+/// `top_k` is omitted).
+pub fn build_chat_body_with_params(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+) -> Value {
+    build_chat_body_with_options(model, messages, max_tokens, include_tools, params, None)
+}
+
+/// [`build_chat_body`] advertising optional `(max_lines, max_bytes)` read caps.
+pub fn build_chat_body_with_caps(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    build_chat_body_with_options(model, messages, max_tokens, include_tools, None, read_caps)
+}
+
+/// Build an OpenAI Chat Completions judge body with both optional generation
+/// parameters (`#018`) and optional `(max_lines, max_bytes)` read caps (`#019`).
+pub fn build_chat_body_with_options(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    let temperature = params.and_then(|p| p.temperature).unwrap_or(0.1);
     let mut body = json!({
         "model": model,
         "messages": messages.iter().map(JudgeWireMessage::to_openai).collect::<Vec<_>>(),
-        "temperature": 0.1,
+        "temperature": temperature,
         "max_tokens": max_tokens
     });
+    let object = body.as_object_mut().expect("judge request body is object");
+    if let Some(params) = params {
+        if let Some(top_p) = params.top_p {
+            object.insert("top_p".into(), json!(top_p));
+        }
+        if let Some(seed) = params.seed {
+            object.insert("seed".into(), json!(seed));
+        }
+        if let Some(presence_penalty) = params.presence_penalty {
+            object.insert("presence_penalty".into(), json!(presence_penalty));
+        }
+        if let Some(frequency_penalty) = params.frequency_penalty {
+            object.insert("frequency_penalty".into(), json!(frequency_penalty));
+        }
+    }
     if include_tools {
-        body.as_object_mut()
-            .expect("judge request body is object")
-            .insert("tools".into(), json!(chat_tool_definitions()));
+        object.insert("tools".into(), json!(chat_tool_definitions(read_caps)));
     }
     body
 }
 
 /// Build an OpenAI **Responses** judge body (minimal judge shape).
 ///
-/// Mapping: leading system messages become `instructions`; user/assistant text
+/// Mapping: system messages concatenate into `instructions`; user/assistant text
 /// becomes `input_text` items; assistant `tool_calls` become `function_call`
 /// items; `role:"tool"` becomes `function_call_output`. Tools use the flat
 /// Responses function-tool form. This intentionally does NOT reuse
@@ -530,13 +778,50 @@ pub fn build_responses_body(
     max_tokens: u32,
     include_tools: bool,
 ) -> Value {
-    let mut instructions: Option<String> = None;
+    build_responses_body_with_options(model, messages, max_tokens, include_tools, None, None)
+}
+
+/// Build an OpenAI **Responses** judge body with optional per-slot generation
+/// parameters. Emits only Responses-supported knobs (`temperature`, `top_p`,
+/// `max_output_tokens`; `top_k`, `seed`, and penalties are omitted).
+pub fn build_responses_body_with_params(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+) -> Value {
+    build_responses_body_with_options(model, messages, max_tokens, include_tools, params, None)
+}
+
+/// [`build_responses_body`] advertising optional `(max_lines, max_bytes)` read caps.
+pub fn build_responses_body_with_caps(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    build_responses_body_with_options(model, messages, max_tokens, include_tools, None, read_caps)
+}
+
+/// Build an OpenAI **Responses** judge body with both optional generation
+/// parameters (`#018`) and optional `(max_lines, max_bytes)` read caps (`#019`).
+pub fn build_responses_body_with_options(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    let mut instructions: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
     for message in messages {
         match message.role.as_str() {
             "system" => {
-                if instructions.is_none() {
-                    instructions = message.content.clone();
+                if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
+                    instructions.push(text);
                 }
             }
             "tool" => {
@@ -581,20 +866,33 @@ pub fn build_responses_body(
         }
     }
 
+    let temperature = params.and_then(|p| p.temperature).unwrap_or(0.1);
     let mut body = json!({
         "model": model,
         "input": input,
         "store": false,
-        "temperature": 0.1,
+        "temperature": temperature,
         "max_output_tokens": max_tokens
     });
-    if let Some(instructions) = instructions {
-        body.as_object_mut()
-            .expect("judge responses body is object")
-            .insert("instructions".into(), json!(instructions));
+    let object = body
+        .as_object_mut()
+        .expect("judge responses body is object");
+    if let Some(top_p) = params.and_then(|p| p.top_p) {
+        object.insert("top_p".into(), json!(top_p));
+    }
+    if !instructions.is_empty() {
+        object.insert("instructions".into(), json!(instructions.join("\n\n")));
     }
     if include_tools {
-        let tools: Vec<Value> = JUDGE_TOOLS
+        let specs = read_caps.map(|(lines, bytes)| judge_tool_specs(lines, bytes));
+        let pairs: [(&str, &str); 2] = match &specs {
+            Some(specs) => [
+                (specs[0].0.as_str(), specs[0].1.as_str()),
+                (specs[1].0.as_str(), specs[1].1.as_str()),
+            ],
+            None => JUDGE_TOOLS,
+        };
+        let tools: Vec<Value> = pairs
             .iter()
             .map(|(name, description)| {
                 json!({
@@ -612,16 +910,15 @@ pub fn build_responses_body(
                 })
             })
             .collect();
-        body.as_object_mut()
-            .expect("judge responses body is object")
-            .insert("tools".into(), json!(tools));
+        object.insert("tools".into(), json!(tools));
     }
     body
 }
 
 /// Build an Anthropic **Messages** judge body (minimal judge shape).
 ///
-/// Mapping: system messages become the top-level `system` string; user and
+/// Mapping: system messages become cached `text` blocks (`cache_control: ephemeral`)
+/// so the 18.7 KB constitution reuses Anthropic's prefix cache; user and
 /// assistant text become `text` blocks; assistant `tool_calls` become
 /// `tool_use` blocks (`input` parsed from the arguments string) and
 /// `role:"tool"` becomes a user `tool_result` block with the same id.
@@ -636,6 +933,51 @@ pub fn build_messages_body(
     messages: &[JudgeWireMessage],
     max_tokens: u32,
     include_tools: bool,
+) -> Value {
+    build_messages_body_with_options(model, messages, max_tokens, include_tools, None, None)
+}
+
+/// Build an Anthropic **Messages** judge body with optional per-slot
+/// generation parameters.
+///
+/// Anthropic Claude 4+ rejects sending both `temperature` and `top_p` in the
+/// same request:
+/// - Explicit `temperature` wins (clamped to `[0.0, 1.0]`, omitting `top_p`).
+/// - Explicit `top_p` without explicit `temperature` sends only `top_p`
+///   (suppressing the default `0.1` temperature).
+/// - When neither is set, sends the default `temperature: 0.1`.
+///
+/// `top_k` is emitted when set; `seed` and penalties are omitted.
+pub fn build_messages_body_with_params(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+) -> Value {
+    build_messages_body_with_options(model, messages, max_tokens, include_tools, params, None)
+}
+
+/// [`build_messages_body`] advertising optional `(max_lines, max_bytes)` read caps.
+pub fn build_messages_body_with_caps(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    build_messages_body_with_options(model, messages, max_tokens, include_tools, None, read_caps)
+}
+
+/// Build an Anthropic **Messages** judge body with both optional generation
+/// parameters (`#018`) and optional `(max_lines, max_bytes)` read caps (`#019`).
+pub fn build_messages_body_with_options(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+    read_caps: Option<(usize, usize)>,
 ) -> Value {
     let mut system: Vec<&str> = Vec::new();
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
@@ -712,14 +1054,58 @@ pub fn build_messages_body(
             .into_iter()
             .map(|(role, content)| json!({"role": role, "content": content}))
             .collect::<Vec<_>>(),
-        "temperature": 0.1
     });
     let object = body.as_object_mut().expect("judge messages body is object");
+    match (
+        params.and_then(|p| p.temperature),
+        params.and_then(|p| p.top_p),
+    ) {
+        (Some(temp), maybe_top_p) => {
+            if temp > 1.0 {
+                tracing::warn!(
+                    model,
+                    requested_temperature = temp,
+                    "Anthropic Messages temperature exceeds 1.0; clamping to 1.0"
+                );
+            }
+            if maybe_top_p.is_some() {
+                tracing::warn!(
+                    model,
+                    "Anthropic Messages rejects sending both temperature and top_p; keeping explicit temperature and omitting top_p"
+                );
+            }
+            object.insert("temperature".into(), json!(temp.clamp(0.0, 1.0)));
+        }
+        (None, Some(top_p)) => {
+            object.insert("top_p".into(), json!(top_p));
+        }
+        (None, None) => {
+            object.insert("temperature".into(), json!(0.1));
+        }
+    }
+    if let Some(top_k) = params.and_then(|p| p.top_k) {
+        object.insert("top_k".into(), json!(top_k));
+    }
     if !system.is_empty() {
-        object.insert("system".into(), json!(system.join("\n\n")));
+        object.insert(
+            "system".into(),
+            json!([{
+                "type": "text",
+                "text": system.join("\n\n"),
+                "cache_control": {"type": "ephemeral"}
+            }]),
+        );
     }
     if include_tools || tool_history {
-        let tools: Vec<Value> = JUDGE_TOOLS
+        let specs = read_caps.map(|(lines, bytes)| judge_tool_specs(lines, bytes));
+        let pairs: [(&str, &str); 2] = match &specs {
+            Some(specs) => [
+                (specs[0].0.as_str(), specs[0].1.as_str()),
+                (specs[1].0.as_str(), specs[1].1.as_str()),
+            ],
+            None => JUDGE_TOOLS,
+        };
+        let mut tools: Vec<Value> = pairs
             .iter()
             .map(|(name, description)| {
                 json!({
@@ -736,6 +1122,11 @@ pub fn build_messages_body(
                 })
             })
             .collect();
+        // BUG-019-11: pin Anthropic ephemeral cache breakpoint on the last tool
+        // definition so the static tool schema prefix stays cached across turns.
+        if let Some(last) = tools.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
         object.insert("tools".into(), json!(tools));
     }
     if !include_tools && tool_history {
@@ -766,10 +1157,46 @@ pub fn build_messages_body(
 /// cannot call a tool. No judge body forces a tool (`ANY`). Not streamed; no
 /// `thinkingConfig` (the provider's default thinking applies).
 pub fn build_gemini_body(
+    model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+) -> Value {
+    build_gemini_body_with_options(model, messages, max_tokens, include_tools, None, None)
+}
+
+/// Build a Gemini **generateContent** judge body with optional per-slot
+/// generation parameters placed inside `generationConfig`.
+pub fn build_gemini_body_with_params(
     _model: &str,
     messages: &[JudgeWireMessage],
     max_tokens: u32,
     include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+) -> Value {
+    build_gemini_body_with_options(_model, messages, max_tokens, include_tools, params, None)
+}
+
+/// [`build_gemini_body`] advertising optional `(max_lines, max_bytes)` read caps.
+pub fn build_gemini_body_with_caps(
+    _model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    read_caps: Option<(usize, usize)>,
+) -> Value {
+    build_gemini_body_with_options(_model, messages, max_tokens, include_tools, None, read_caps)
+}
+
+/// Build a Gemini **generateContent** judge body with both optional generation
+/// parameters (`#018`) and optional `(max_lines, max_bytes)` read caps (`#019`).
+pub fn build_gemini_body_with_options(
+    _model: &str,
+    messages: &[JudgeWireMessage],
+    max_tokens: u32,
+    include_tools: bool,
+    params: Option<&crate::config::ModelParameters>,
+    read_caps: Option<(usize, usize)>,
 ) -> Value {
     let mut system: Vec<Value> = Vec::new();
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
@@ -848,22 +1275,49 @@ pub fn build_gemini_body(
         }
     }
 
+    let temperature = params.and_then(|p| p.temperature).unwrap_or(0.1);
+    let mut generation_config = serde_json::Map::new();
+    generation_config.insert("maxOutputTokens".into(), json!(max_tokens));
+    generation_config.insert("temperature".into(), json!(temperature));
+    if let Some(params) = params {
+        if let Some(top_p) = params.top_p {
+            generation_config.insert("topP".into(), json!(top_p));
+        }
+        if let Some(top_k) = params.top_k {
+            generation_config.insert("topK".into(), json!(top_k));
+        }
+        if let Some(seed) = params.seed {
+            generation_config.insert("seed".into(), json!(seed));
+        }
+        if let Some(presence_penalty) = params.presence_penalty {
+            generation_config.insert("presencePenalty".into(), json!(presence_penalty));
+        }
+        if let Some(frequency_penalty) = params.frequency_penalty {
+            generation_config.insert("frequencyPenalty".into(), json!(frequency_penalty));
+        }
+    }
+
     let mut body = json!({
         "contents": turns
             .into_iter()
             .map(|(role, parts)| json!({"role": role, "parts": parts}))
             .collect::<Vec<_>>(),
-        "generationConfig": {
-            "maxOutputTokens": max_tokens,
-            "temperature": 0.1
-        }
+        "generationConfig": Value::Object(generation_config),
     });
     let object = body.as_object_mut().expect("judge gemini body is object");
     if !system.is_empty() {
         object.insert("systemInstruction".into(), json!({"parts": system}));
     }
     if include_tools || tool_history {
-        let declarations: Vec<Value> = JUDGE_TOOLS
+        let specs = read_caps.map(|(lines, bytes)| judge_tool_specs(lines, bytes));
+        let pairs: [(&str, &str); 2] = match &specs {
+            Some(specs) => [
+                (specs[0].0.as_str(), specs[0].1.as_str()),
+                (specs[1].0.as_str(), specs[1].1.as_str()),
+            ],
+            None => JUDGE_TOOLS,
+        };
+        let declarations: Vec<Value> = pairs
             .iter()
             .map(|(name, description)| {
                 json!({
@@ -916,6 +1370,7 @@ pub struct JudgeToolTurn {
     pub calls: Vec<JudgeFunctionCall>,
 }
 
+#[derive(Debug)]
 pub(crate) enum NormalizedJudgeResponse {
     Completed {
         message: ExtractedJudgeMessage,
@@ -967,6 +1422,122 @@ fn tool_turn(
     Ok((!calls.is_empty()).then_some(JudgeToolTurn { assistant, calls }))
 }
 
+/// review #21444: whether a judge response asks for any tool call, in any of
+/// the four envelopes, well formed or not. A response
+/// [`normalize_judge_response`] rejects (a duplicate call ID, a malformed
+/// call, a cut response holding calls) or reads as empty (a legacy chat
+/// `function_call`, which it never consumes) runs none of its calls, so what
+/// it asked for was not served: the judge loop records a read gap. Broad on
+/// purpose: any item that names a call counts, and so does a list-shaped
+/// field that is present but not a list, since it is not proved free of one
+/// (review #21605). That holds for the Chat envelope too (review #21739): an
+/// object `choices`, a call in a later choice and a `message` that is not an
+/// object fail the envelope check, which serves no call. review #21834: so
+/// does every node on the way, as the normalizer reads it: a list member
+/// that is not an object, a container of the wrong kind between the list
+/// and the call (a Gemini `content` that is not an object, a Responses
+/// message's `content`), and an item or block without the string `type` the
+/// normalizer requires. Only a node of the expected kind that names no call
+/// is proved free of one. review #21870: each field is read as the kind the
+/// normalizer takes there, so an object-only field (a Chat `message`, a
+/// Gemini `content`) holding a list or a scalar counts, and every typed list
+/// knows both families' call tags (`call`, `tool_use`), since a call under the
+/// other family's tag is rejected and so never served.
+pub fn response_carries_tool_calls(response: &Value) -> bool {
+    let present = |value: Option<&Value>| {
+        value
+            .is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|v| !v.is_empty()))
+    };
+    // The normalizer requires a string `type` on these items and blocks.
+    let kind = |item: &Value| {
+        item.get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| ["call", "tool_use"].iter().any(|call| kind.ends_with(call)))
+    };
+    any_item(response.get("choices"), &|choice| {
+        one_object(choice.get("message"), &|message| {
+            present(message.get("tool_calls")) || present(message.get("function_call"))
+        })
+    }) || any_item(response.get("output"), &|item| {
+        kind(item)
+            || (item.get("type").and_then(Value::as_str) == Some("message")
+                && any_item(item.get("content"), &kind))
+    }) || any_item(response.get("content"), &kind)
+        || any_item(response.get("candidates"), &|candidate| {
+            one_object(candidate.get("content"), &|content| {
+                any_item(content.get("parts"), &|part| {
+                    part.get("functionCall").is_some() || part.get("function_call").is_some()
+                })
+            })
+        })
+}
+
+/// Whether a list-shaped field holds an item that `names` matches: absent or
+/// null holds none; one object stands for a one-item list; a list member that
+/// is not an object, and any other value, is malformed and counts, because it
+/// is not proved to hold no call.
+fn any_item(items: Option<&Value>, names: &dyn Fn(&Value) -> bool) -> bool {
+    match items {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => items.iter().any(|item| !item.is_object() || names(item)),
+        Some(item @ Value::Object(_)) => names(item),
+        Some(_) => true,
+    }
+}
+
+/// Whether an object-only field holds a call `names` finds: absent or null
+/// holds none; an object is read; any other value, a list included, is
+/// malformed and counts (review #21870).
+fn one_object(field: Option<&Value>, names: &dyn Fn(&Value) -> bool) -> bool {
+    match field {
+        None | Some(Value::Null) => false,
+        Some(object @ Value::Object(_)) => names(object),
+        Some(_) => true,
+    }
+}
+
+fn extract_chat_message_content(
+    value: Option<&Value>,
+    inline_reasoning: &mut Vec<String>,
+) -> Result<String, String> {
+    match value {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                let obj = part
+                    .as_object()
+                    .ok_or("malformed judge Chat content part")?;
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("refusal") => return Err("judge refused the evaluation".into()),
+                    Some("thinking" | "reasoning") => {
+                        for key in ["thinking", "reasoning", "text"] {
+                            if let Some(t) = obj.get(key).and_then(Value::as_str)
+                                && !t.trim().is_empty()
+                            {
+                                inline_reasoning.push(t.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    Some("text" | "output_text") => {
+                        out.push_str(required_string(part, "text")?);
+                    }
+                    None => {
+                        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                            out.push_str(text);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err("malformed judge Chat content".into()),
+    }
+}
+
 /// Validate the whole envelope before exposing content, reasoning or tools.
 /// Output from an unfinished/refused response is never authoritative, even if
 /// another item contains a syntactically valid verdict.
@@ -993,18 +1564,37 @@ pub(crate) fn normalize_judge_response(
     if message.get("refusal").is_some_and(|value| !value.is_null()) {
         return Err("judge refused the evaluation".into());
     }
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let reasoning = ["reasoning_content", "reasoning"].iter().find_map(|key| {
-        message
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let content = extract_chat_message_content(message.get("content"), &mut reasoning_parts)?;
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = message
             .get(key)
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
-            .map(str::to_string)
-    });
+        {
+            reasoning_parts.push(text.to_string());
+            break;
+        }
+    }
+    let explicit_reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n"));
+
+    match response.pointer("/choices/0/finish_reason") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(reason)) => match reason.as_str() {
+            "stop" | "tool_calls" | "function_call" => {}
+            "length" => {
+                let reasoning =
+                    explicit_reasoning.or_else(|| extract_inline_thinking_text(&content));
+                return Ok(NormalizedJudgeResponse::BudgetExhausted { reasoning });
+            }
+            "content_filter" => return Err("judge response was filtered".into()),
+            other => {
+                return Err(format!("judge response did not complete cleanly: {other}"));
+            }
+        },
+        Some(_) => return Err("malformed judge response finish_reason".into()),
+    }
+
     let calls = match message.get("tool_calls") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(calls)) => calls
@@ -1013,22 +1603,16 @@ pub(crate) fn normalize_judge_response(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("malformed judge tool calls".into()),
     };
-    match response
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-    {
-        Some("content_filter") => return Err("judge response was filtered".into()),
-        Some("length") => {
-            if !content.trim().is_empty() || !calls.is_empty() {
-                return Err("incomplete judge response contains partial content or calls".into());
-            }
-            return Ok(NormalizedJudgeResponse::BudgetExhausted { reasoning });
-        }
-        _ => {}
+    let mut wire_assistant = JudgeWireMessage::assistant(message);
+    if wire_assistant.content.is_none() && !content.is_empty() {
+        wire_assistant.content = Some(content.clone());
     }
     Ok(NormalizedJudgeResponse::Completed {
-        message: ExtractedJudgeMessage { content, reasoning },
-        tool_turn: tool_turn(JudgeWireMessage::assistant(message), calls)?.map(Box::new),
+        message: ExtractedJudgeMessage {
+            content,
+            reasoning: explicit_reasoning,
+        },
+        tool_turn: tool_turn(wire_assistant, calls)?.map(Box::new),
     })
 }
 
@@ -1090,18 +1674,29 @@ fn normalize_responses_output(response: &Value) -> Result<NormalizedJudgeRespons
                         reasoning_parts.push(required_string(part, "text")?.to_string());
                     }
                 }
+                if let Some(r_content) = item.get("content").and_then(Value::as_array) {
+                    for part in r_content {
+                        if matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("reasoning_text" | "text" | "output_text")
+                        ) && let Some(text) = part.get("text").and_then(Value::as_str)
+                        {
+                            reasoning_parts.push(text.to_string());
+                        }
+                    }
+                }
             }
+            "compaction" | "compaction_summary" => {}
             _ => return Err("unsupported judge Responses output item".into()),
         }
     }
     let reasoning = reasoning_parts.join("\n");
     let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
     if exhausted {
-        if !content.trim().is_empty() || !calls.is_empty() {
-            return Err(
-                "incomplete judge Responses output contains partial content or calls".into(),
-            );
-        }
+        // Antinomy #002 Bug #2 & BUG-019-06: partial content/calls under
+        // `max_output_tokens` never yield a verdict or tool call, but escalate
+        // cleanly via `BudgetExhausted` (preserving inline thinking if present).
+        let reasoning = reasoning.or_else(|| extract_inline_thinking_text(&content));
         return Ok(NormalizedJudgeResponse::BudgetExhausted { reasoning });
     }
     let mut assistant = JudgeWireMessage::assistant(&json!({
@@ -1152,8 +1747,8 @@ fn normalize_messages_output(response: &Value) -> Result<NormalizedJudgeResponse
         match required_string(block, "type")? {
             "text" => content.push_str(required_string(block, "text")?),
             "thinking" => reasoning_parts.push(required_string(block, "thinking")?.to_string()),
-            // Opaque by design: nothing a verdict or salvage could read.
-            "redacted_thinking" => {}
+            // Opaque / benign metadata blocks: nothing a verdict or salvage could read.
+            "redacted_thinking" | "compaction" => {}
             "tool_use" => {
                 let call_id = required_string(block, "id")?;
                 let name = required_string(block, "name")?;
@@ -1176,9 +1771,10 @@ fn normalize_messages_output(response: &Value) -> Result<NormalizedJudgeResponse
     let reasoning = reasoning_parts.join("\n");
     let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
     if exhausted {
-        if !content.trim().is_empty() || !calls.is_empty() {
-            return Err("incomplete judge Messages reply contains partial content or calls".into());
-        }
+        // Antinomy #002 Bug #2 & BUG-019-06: partial content/calls under
+        // `max_tokens` never yield a verdict or tool call, but escalate cleanly
+        // via `BudgetExhausted` (preserving inline thinking if present).
+        let reasoning = reasoning.or_else(|| extract_inline_thinking_text(&content));
         return Ok(NormalizedJudgeResponse::BudgetExhausted { reasoning });
     }
     let assistant = JudgeWireMessage::assistant(&json!({
@@ -1346,9 +1942,10 @@ fn normalize_gemini_output(response: &Value) -> Result<NormalizedJudgeResponse, 
     let reasoning = reasoning_parts.join("\n");
     let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
     if exhausted {
-        if !content.trim().is_empty() || !calls.is_empty() {
-            return Err("incomplete judge Gemini reply contains partial content or calls".into());
-        }
+        // Antinomy #002 Bug #2 & BUG-019-06: partial content/calls under
+        // `MAX_TOKENS` never yield a verdict or tool call, but escalate cleanly
+        // via `BudgetExhausted` (preserving inline thinking if present).
+        let reasoning = reasoning.or_else(|| extract_inline_thinking_text(&content));
         return Ok(NormalizedJudgeResponse::BudgetExhausted { reasoning });
     }
     let assistant = JudgeWireMessage::assistant(&json!({
@@ -1421,20 +2018,20 @@ pub fn parse_judge_verdict(mut value: Value) -> Result<crate::types::JudgeVerdic
     let extracted = extract_judge_message(&value)
         .ok_or_else(|| "no completed OpenAI-compatible judge content".to_string())?;
     let content = extracted.content;
-    let mut verdict_value = extract_judge_verdict_json(&content).ok_or_else(|| {
-        format!(
-            "no valid judge verdict JSON found in content: {}",
-            content.chars().take(120).collect::<String>()
-        )
-    })?;
+    let (mut verdict_value, floors) =
+        extract_judge_verdict_with_floors(&content).ok_or_else(|| {
+            format!(
+                "no valid judge verdict JSON found in content: {}",
+                content.chars().take(120).collect::<String>()
+            )
+        })?;
     normalize_judge_verdict_value(&mut verdict_value)?;
-    serde_json::from_value::<crate::types::JudgeVerdict>(verdict_value)
-        .map_err(|error| format!("judge verdict JSON parse failed: {error}"))
+    let mut verdict = serde_json::from_value::<crate::types::JudgeVerdict>(verdict_value)
+        .map_err(|error| format!("judge verdict JSON parse failed: {error}"))?;
+    verdict.verdict_floors.extend_from(&floors);
+    Ok(verdict)
 }
 
-/// Extract a JSON object from judge response content that may contain markdown,
-/// thinking tags, code fences, or malformed JSON (missing braces/quotes).
-/// Tries increasingly lenient recovery strategies.
 /// Parse a judge verdict from a full response body, falling back to strict
 /// reasoning-channel salvage when the normal content-based parse fails.
 /// Returns `(verdict, source)` where `source` is `Some("reasoning_salvage")`
@@ -1445,13 +2042,14 @@ pub fn parse_judge_verdict_with_salvage(
     match parse_judge_verdict(value.clone()) {
         Ok(verdict) => (Some(verdict), None),
         Err(_) => {
-            // Salvage only when the content is empty. A malformed content
-            // verdict (a cut Deny) is never replaced from the reasoning
-            // channel.
+            // U7 / S-04: salvage only when the content outside closed thinking
+            // tags is empty. A malformed content verdict (a cut Deny) is never
+            // replaced from the reasoning channel.
             let Some(message) = extract_judge_message(&value) else {
                 return (None, None);
             };
-            if !strip_think_blocks(&message.content).trim().is_empty() {
+            let (stripped, had_unclosed) = strip_think_blocks_with_status(&message.content);
+            if had_unclosed || !stripped.trim().is_empty() {
                 return (None, None);
             }
             match message
@@ -1461,9 +2059,13 @@ pub fn parse_judge_verdict_with_salvage(
             {
                 Some(salvaged) => match parse_judge_verdict(salvaged) {
                     Ok(mut verdict) => {
-                        // A salvaged verdict can only tighten: Allow becomes Ask.
+                        // A salvaged verdict can only tighten: Allow becomes Ask
+                        // and receives a non-relaxable ReasoningSalvageClamp floor.
                         if matches!(verdict.action, crate::types::JudgeAction::Allow) {
                             verdict.action = crate::types::JudgeAction::Ask;
+                            verdict
+                                .verdict_floors
+                                .insert(VerdictFloor::ReasoningSalvageClamp);
                         }
                         (Some(verdict), Some("reasoning_salvage".to_string()))
                     }
@@ -1475,72 +2077,166 @@ pub fn parse_judge_verdict_with_salvage(
     }
 }
 
-pub fn extract_judge_verdict_json(content: &str) -> Option<Value> {
-    let mut verdict = last_verdict_json(content)?;
-    // A final Allow becomes Ask when any contract-valid Ask or Deny object
-    // appears anywhere in the content, inside a think block or before a stray
-    // `</think>` included. The parser can't tell a template-opened block from
-    // an injected closer, so a stricter object can only tighten, never decide.
-    //
-    // Every object counts, nested ones and those after an unmatched prose brace
-    // included; a reply too brace-heavy to scan within the bound counts as
-    // holding one.
-    if verdict_action_is(&verdict, "allow")
-        && json_object_spans(content, true).is_none_or(|spans| {
-            spans
-                .into_iter()
-                .filter_map(|span| serde_json::from_str::<Value>(span).ok())
-                .filter(is_contract_valid_verdict)
-                .any(|object| {
-                    verdict_action_is(&object, "ask") || verdict_action_is(&object, "deny")
-                })
-        })
-        && let Some(object) = verdict.as_object_mut()
-    {
-        object.insert("action".into(), json!("ask"));
+fn action_severity(verdict: &Value) -> u8 {
+    match verdict.get("action").and_then(Value::as_str) {
+        Some(a) if a.eq_ignore_ascii_case("deny") => 2,
+        Some(a) if a.eq_ignore_ascii_case("ask") => 1,
+        _ => 0,
     }
-    Some(verdict)
 }
 
-/// The verdict object a reply supplies, before [`extract_judge_verdict_json`]
-/// tightens it.
-fn last_verdict_json(content: &str) -> Option<Value> {
-    // Try direct JSON parse first
-    if let Ok(v) = serde_json::from_str::<Value>(content) {
-        return Some(v);
+/// Select the highest-severity contract-valid candidate from `candidates`
+/// (`Deny > Ask > Allow`, preserving the winning object verbatim) and record
+/// `ConflictingVerdictClamp` if an `Allow` also appeared alongside `Ask`.
+fn reduce_verdict_candidates_monotonic(candidates: Vec<Value>) -> Option<(Value, VerdictFloors)> {
+    let mut best: Option<Value> = None;
+    let mut best_sev = 0u8;
+    let mut saw_allow = false;
+    let mut saw_ask = false;
+    for candidate in candidates {
+        let sev = action_severity(&candidate);
+        match sev {
+            0 => saw_allow = true,
+            1 => saw_ask = true,
+            _ => {}
+        }
+        if best.is_none() || sev > best_sev {
+            best_sev = sev;
+            best = Some(candidate);
+        }
     }
+    let best = best?;
+    let mut floors = VerdictFloors::default();
+    if best_sev == 1 && saw_allow && saw_ask {
+        floors.insert(VerdictFloor::ConflictingVerdictClamp);
+    }
+    Some((best, floors))
+}
 
-    // A `<think>` block is the model's drafting, never its verdict; an unclosed
-    // one runs to the end.
-    let content = strip_think_blocks(content);
-    let content = content.as_str();
+pub fn extract_judge_verdict_json(content: &str) -> Option<Value> {
+    extract_judge_verdict_with_floors(content).map(|(verdict, _)| verdict)
+}
+
+/// Extract the judge verdict JSON from `content` using strict monotonic
+/// severity reduction (`Deny > Ask > Allow`) outside closed thinking blocks,
+/// ignoring partial/incomplete fragments and propagating [`VerdictFloors`]
+/// when safety tightening applied (`ConflictingVerdictClamp`, `ScanBoundClamp`).
+pub fn extract_judge_verdict_with_floors(content: &str) -> Option<(Value, VerdictFloors)> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // Try brace wrap: {content}
-    let wrapped = format!("{{{}}}", trimmed);
-    if let Ok(v) = serde_json::from_str::<Value>(&wrapped) {
-        return Some(v);
+    // Pure contract-valid JSON object fast path (prevents stripping `<think>`
+    // inside JSON string fields), while still scanning nested objects.
+    if let Ok(mut direct) = serde_json::from_str::<Value>(trimmed)
+        && is_contract_valid_verdict(&direct)
+    {
+        return match json_object_spans(trimmed, true) {
+            Some(spans) => {
+                let candidates: Vec<Value> = spans
+                    .into_iter()
+                    .filter_map(|span| serde_json::from_str::<Value>(span).ok())
+                    .filter(is_contract_valid_verdict)
+                    .collect();
+                if candidates.is_empty() {
+                    Some((direct, VerdictFloors::default()))
+                } else {
+                    reduce_verdict_candidates_monotonic(candidates)
+                }
+            }
+            None => {
+                let mut floors = VerdictFloors::default();
+                if verdict_action_is(&direct, "allow")
+                    && let Some(object) = direct.as_object_mut()
+                {
+                    object.insert("action".into(), json!("ask"));
+                    floors.insert(VerdictFloor::ScanBoundClamp);
+                }
+                Some((direct, floors))
+            }
+        };
     }
 
-    // Some providers strip the opening {" from the verdict JSON.
-    // e.g. `action":"ask"...}` instead of `{"action":"ask"...}`.
-    let stripped = trimmed.trim_end_matches('}').trim_end();
-    let with_full_prefix = format!("{{\"{}}}", stripped);
-    if let Ok(v) = serde_json::from_str::<Value>(&with_full_prefix) {
-        return Some(v);
+    // Strip all `<think|thinking|thought|reasoning|scratchpad|analysis>` blocks
+    // cleanly so private counterfactual drafts cannot cause false clamps, while
+    // failing closed on unclosed thinking tags unless an outer Deny exists.
+    let (stripped, had_unclosed) = strip_think_blocks_with_status(content);
+    let stripped_trimmed = stripped.trim();
+
+    if !stripped_trimmed.is_empty() {
+        match json_object_spans(&stripped, true) {
+            Some(spans) => {
+                let mut candidates: Vec<Value> = spans
+                    .into_iter()
+                    .filter_map(|span| serde_json::from_str::<Value>(span).ok())
+                    .filter(is_contract_valid_verdict)
+                    .collect();
+
+                if candidates.is_empty() && !had_unclosed {
+                    // Legacy missing-outer-braces / missing `{"` prefix repair,
+                    // strictly gated on full contract validity.
+                    let wrapped = format!("{{{stripped_trimmed}}}");
+                    if let Ok(v) = serde_json::from_str::<Value>(&wrapped)
+                        && is_contract_valid_verdict(&v)
+                    {
+                        candidates.push(v);
+                    } else {
+                        let tail_trimmed = stripped_trimmed.trim_end_matches('}').trim_end();
+                        let with_full_prefix = format!("{{\"{tail_trimmed}}}");
+                        if let Ok(v) = serde_json::from_str::<Value>(&with_full_prefix)
+                            && is_contract_valid_verdict(&v)
+                        {
+                            candidates.push(v);
+                        }
+                    }
+                }
+
+                if let Some((best, floors)) = reduce_verdict_candidates_monotonic(candidates) {
+                    if action_severity(&best) == 2 {
+                        // Invariant: any contract-valid Deny outside closed thinking
+                        // tags NEVER downgrades or discards.
+                        return Some((best, VerdictFloors::default()));
+                    }
+                    if had_unclosed {
+                        return None;
+                    }
+                    return Some((best, floors));
+                }
+            }
+            None => {
+                // Nested scan reached work bound: check top-level objects cleanly
+                // so a flood never turns into Allow while an explicit Deny holds.
+                if let Some(top_spans) = json_object_spans(&stripped, false) {
+                    let top_candidates: Vec<Value> = top_spans
+                        .into_iter()
+                        .filter_map(|span| serde_json::from_str::<Value>(span).ok())
+                        .filter(is_contract_valid_verdict)
+                        .collect();
+                    if let Some((mut best, mut floors)) =
+                        reduce_verdict_candidates_monotonic(top_candidates)
+                    {
+                        if action_severity(&best) == 2 {
+                            return Some((best, VerdictFloors::default()));
+                        }
+                        if had_unclosed {
+                            return None;
+                        }
+                        if verdict_action_is(&best, "allow")
+                            && let Some(object) = best.as_object_mut()
+                        {
+                            object.insert("action".into(), json!("ask"));
+                            floors.insert(VerdictFloor::ScanBoundClamp);
+                        }
+                        return Some((best, floors));
+                    }
+                }
+                return None;
+            }
+        }
     }
 
-    // The last balanced JSON object that reads as a verdict (handles markdown,
-    // code fences, prose braces and an earlier draft); braces inside strings do
-    // not count, and an unmatched `{` is skipped.
-    json_object_spans(content, false)?
-        .into_iter()
-        .rev()
-        .filter_map(|span| serde_json::from_str::<Value>(span).ok())
-        .find(looks_like_verdict)
+    None
 }
 
 fn verdict_action_is(verdict: &Value, action: &str) -> bool {
@@ -1550,29 +2246,106 @@ fn verdict_action_is(verdict: &Value, action: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(action))
 }
 
-/// `content` without its `<think>…</think>` blocks (any case); an unclosed
-/// block is dropped to the end.
-fn strip_think_blocks(content: &str) -> String {
+const THINK_TAGS: [&str; 6] = [
+    "think",
+    "thinking",
+    "thought",
+    "reasoning",
+    "scratchpad",
+    "analysis",
+];
+
+fn find_open_think_tag(lower: &str, from: usize) -> Option<(usize, &'static str, usize)> {
+    let mut scan = from;
+    while let Some(rel) = lower[scan..].find('<') {
+        let pos = scan + rel;
+        let rest = &lower[pos + 1..];
+        if !rest.starts_with('/') {
+            for &tag in &THINK_TAGS {
+                if let Some(after) = rest.strip_prefix(tag)
+                    && let Some(first) = after.bytes().next()
+                    && (first == b'>' || first.is_ascii_whitespace())
+                    && let Some(gt_rel) = after.find('>')
+                {
+                    return Some((pos, tag, pos + 1 + tag.len() + gt_rel + 1));
+                }
+            }
+        }
+        scan = pos + 1;
+    }
+    None
+}
+
+fn find_close_think_tag(lower: &str, from: usize, tag: &str) -> Option<usize> {
+    let prefix = format!("</{tag}");
+    let mut scan = from;
+    while let Some(rel) = lower[scan..].find(&prefix) {
+        let pos = scan + rel;
+        let after = &lower[pos + prefix.len()..];
+        let after_ws = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if after_ws.starts_with('>') {
+            let gt_offset = after.len() - after_ws.len() + 1;
+            return Some(pos + prefix.len() + gt_offset);
+        }
+        scan = pos + prefix.len();
+    }
+    None
+}
+
+/// `content` without `<think|thinking|thought|reasoning|scratchpad|analysis>`
+/// blocks (any case), plus whether an unclosed block ran to the end.
+fn strip_think_blocks_with_status(content: &str) -> (String, bool) {
     let lower = content.to_ascii_lowercase();
     let mut kept = String::with_capacity(content.len());
     let mut at = 0;
-    while let Some(open) = lower[at..].find("<think>") {
-        kept.push_str(&content[at..at + open]);
-        match lower[at + open..].find("</think>") {
-            Some(close) => at += open + close + "</think>".len(),
-            None => return kept,
+    while let Some((open_pos, tag, inner_start)) = find_open_think_tag(&lower, at) {
+        kept.push_str(&content[at..open_pos]);
+        match find_close_think_tag(&lower, inner_start, tag) {
+            Some(close_end) => at = close_end,
+            None => return (kept, true),
         }
     }
     kept.push_str(&content[at..]);
-    kept
+    (kept, false)
 }
 
-/// The `{…}` spans of `text` in order of their start, quote- and escape-aware,
-/// so a brace inside a JSON string never opens or closes one. An unmatched `{`
-/// is skipped and the scan resumes after it, so prose braces never hide a later
-/// object. With `nested`, the objects inside an object are spans too. `None`
-/// when the scan's work bound is reached: callers then fail towards no verdict
-/// or a tighter one.
+/// Extract text inside inline thinking tags (including an unclosed block left
+/// behind after max-token truncation) so length exhaustion escalates accurately.
+fn extract_inline_thinking_text(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while let Some((_, tag, inner_start)) = find_open_think_tag(&lower, at) {
+        match find_close_think_tag(&lower, inner_start, tag) {
+            Some(close_end) => {
+                let close_start = lower[inner_start..close_end]
+                    .rfind("</")
+                    .map_or(close_end, |rel| inner_start + rel);
+                let inner = content[inner_start..close_start].trim();
+                if !inner.is_empty() {
+                    parts.push(inner);
+                }
+                at = close_end;
+            }
+            None => {
+                let inner = content[inner_start..].trim();
+                if !inner.is_empty() {
+                    parts.push(inner);
+                }
+                break;
+            }
+        }
+    }
+    let joined = parts.join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+/// The `{…}` spans of `text` in order of their start, quote- and
+/// escape-aware, so a brace inside a JSON string never opens or closes one.
+/// An unmatched `{` is skipped and the scan resumes after it, so prose
+/// braces never hide a later object (Coordinator #13115). With `nested`,
+/// the objects inside an object are spans too. `None` when the scan's work
+/// bound is reached: callers then fail towards no verdict or a tighter one.
 fn json_object_spans(text: &str, nested: bool) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     let mut work = bytes.len().saturating_mul(8).max(1 << 16);
@@ -1632,6 +2405,8 @@ pub fn normalize_judge_verdict_value(value: &mut Value) -> Result<(), String> {
     let Some(object) = value.as_object_mut() else {
         return Ok(());
     };
+    // Untrusted wire JSON can never forge or clear trusted security floors.
+    object.remove("verdict_floors");
 
     if let Some(action) = object
         .get("action")
@@ -1709,8 +2484,8 @@ pub fn salvage_verdict_from_reasoning(reasoning: &str) -> Option<Value> {
         }
         return None;
     }
-    // Exactly one contract-valid verdict object, or none: two verdicts in the
-    // reasoning (a draft and a final) are refused.
+    // U7 / S-04: exactly one contract-valid verdict object, or none: two
+    // verdicts in the reasoning (a draft and a final) are refused.
     let mut verdicts = json_object_spans(reasoning, true)?
         .into_iter()
         .filter_map(|span| serde_json::from_str::<Value>(span).ok())
@@ -1745,7 +2520,9 @@ pub enum JudgeAttemptError {
     /// 200 with content but the verdict could not be parsed.
     InvalidVerdict(String),
     /// Rate-limited; owned by the caller's retry policy, never counted as doom.
-    RateLimited,
+    /// `retry_after_secs` is the provider's `Retry-After`, when it sent one
+    /// the sender could read (review #27319).
+    RateLimited { retry_after_secs: Option<u64> },
     /// The caller did not send: the evaluation's licence admission ended
     /// (§10.7.1). Not provider ill-health: never cooled, learned, retried or
     /// failed over to another provider.
@@ -1755,28 +2532,146 @@ pub enum JudgeAttemptError {
 impl JudgeAttemptError {
     pub fn from_error_text(error: &str) -> Self {
         if is_rate_limit_text(error) {
-            return Self::RateLimited;
+            return Self::RateLimited {
+                retry_after_secs: None,
+            };
         }
         Self::Transport(error.to_string())
     }
 
-    /// True when the error class can trigger a Responses-transport fallback.
+    /// True when the error class is a rate-limit response.
     pub fn is_rate_limited(&self) -> bool {
-        matches!(self, Self::RateLimited)
+        matches!(self, Self::RateLimited { .. })
+    }
+
+    /// Whether this error represents slot/provider ill-health that should count
+    /// toward the slot's doom circuit breaker (Antinomy #002 §4B.2 failure-class
+    /// isolation).
+    ///
+    /// - `Transport` (timeout, connect, TLS/drop): YES
+    /// - `Http`: YES for 5xx, 401/403 (broken auth), 404/405 (broken endpoint/model);
+    ///   NO for prompt-local 4xx (400, 413, 422, etc.) or 429 (throttle backoff).
+    /// - `NoContent`: YES when all budget rungs are exhausted.
+    /// - `InvalidVerdict`, `RateLimited`, `NotSent`: NEVER trip doom!
+    pub fn counts_toward_slot_doom(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::NoContent { .. } => true,
+            Self::Http { status, .. } => *status >= 500 || matches!(*status, 401 | 403 | 404 | 405),
+            Self::InvalidVerdict(_) | Self::RateLimited { .. } | Self::NotSent(_) => false,
+        }
+    }
+
+    /// True when this failure reflects an account/credential rejection (HTTP
+    /// 401/403 or OAuth/credential resolution failure) rather than model/endpoint
+    /// budget or transport misbehavior. Auth failures still cool the failing
+    /// `(endpoint, model, account_scope)` slot, but must not decay shared
+    /// `(endpoint, model)` learned budget/transport confidence for other
+    /// accounts using the same endpoint and model.
+    pub fn is_auth_error(&self) -> bool {
+        match self {
+            Self::Http {
+                status: 401 | 403, ..
+            } => true,
+            Self::Transport(text) => {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("reauth_required")
+                    || lower.contains("re-authentication")
+                    || lower.contains("re-authenticate")
+                    || lower.contains("oauth")
+                    || lower.contains("credential")
+                    || lower.contains("invalid_grant")
+                    || lower.contains("invalid_client")
+                    || lower.contains("unauthorized_client")
+                    || lower.contains("sign in again")
+                    || lower.contains("login again")
+            }
+            _ => false,
+        }
     }
 }
 
 fn is_rate_limit_text(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
 }
 
-/// Conservative Responses-shaped-error detection (frozen signature spec,
-/// `docs/evidence/selfheal-task-1-signatures.md`): status 404/405 AND the
-/// body parses as JSON whose error surface references the Responses API.
-/// Never fires on 502/429/gateway HTML or wrong-model errors.
+/// Whether a non-2xx HTTP response represents upstream rate limiting
+/// (Antinomy #002 Bug #8).
+///
+/// - Always `true` for HTTP `429`.
+/// - Always `false` for Responses-shaped transport errors (so fallback to
+///   `/v1/responses` takes precedence identically across single-shot and
+///   multi-turn paths).
+/// - For wrapped non-429 JSON errors (some gateways wrap upstream 429s in
+///   500/502/503/400 envelopes), checks structured `type` / `code` / `status`
+///   fields or explicit rate-limit phrases in `message` — NEVER bare `"429"`
+///   digit substrings (which false-positive on request IDs, ports, token counts,
+///   and line numbers).
+pub fn is_rate_limit_http_error(status: u16, body: &str) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if is_responses_shaped_error(status, body) {
+        return false;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        let error_obj = value.get("error").unwrap_or(&value);
+        for field in ["type", "code", "status"] {
+            if let Some(s) = error_obj.get(field).and_then(Value::as_str) {
+                let lower = s.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "rate_limit_error"
+                        | "rate_limit_exceeded"
+                        | "rate_limited"
+                        | "too_many_requests"
+                        | "resource_exhausted"
+                        | "tokens_limit_exceeded"
+                        | "requests_limit_exceeded"
+                ) || lower.contains("rate_limit")
+                    || lower.contains("too_many_requests")
+                {
+                    return true;
+                }
+            }
+            if let Some(n) = error_obj.get(field).and_then(Value::as_u64)
+                && n == 429
+            {
+                return true;
+            }
+        }
+        if let Some(message) = error_obj.get("message").and_then(Value::as_str) {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("rate limit")
+                || lower.contains("too many requests")
+                || lower.contains("quota exceeded")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let preview: String = body.chars().take(500).collect();
+    let lower = preview.to_ascii_lowercase();
+    lower.contains("too many requests") || lower.contains("rate limit")
+}
+
+/// Conservative Responses-shaped-error detection:
+/// - Status 404/405 AND the body parses as JSON whose `error` surface
+///   references the Responses API (or `input` alongside an unknown-path cue).
+/// - Status 400 AND the body parses as JSON whose `error` surface explicitly
+///   directs the caller to `/v1/responses` (or the "responses api"/"responses
+///   endpoint"), e.g. OpenAI rejecting Chat Completions function tools paired
+///   with `reasoning_effort` (`"To use function tools, use /v1/responses"`).
+///
+/// Never fires on 502/429/gateway HTML, wrong-model errors, or generic 400
+/// validation/missing-header errors.
 pub fn is_responses_shaped_error(status: u16, body: &str) -> bool {
-    if !matches!(status, 404 | 405) {
+    if !matches!(status, 400 | 404 | 405) {
         return false;
     }
     let Ok(value) = serde_json::from_str::<Value>(body) else {
@@ -1787,6 +2682,11 @@ pub fn is_responses_shaped_error(status: u16, body: &str) -> bool {
         None => return false,
     };
     let lower = error_surface.to_ascii_lowercase();
+    if status == 400 {
+        return lower.contains("/v1/responses")
+            || lower.contains("responses api")
+            || lower.contains("responses endpoint");
+    }
     if lower.contains("response") {
         return true;
     }
@@ -1993,14 +2893,7 @@ mod tests {
 
     #[test]
     fn a_default_tier_does_not_complete_a_verdict_missing_a_real_field() {
-        for field in [
-            "action",
-            "confidence",
-            "risk_level",
-            "reasoning",
-            "concerns",
-            "suggestions",
-        ] {
+        for field in ["action", "confidence", "risk_level", "reasoning"] {
             let mut value: Value = serde_json::from_str(VERDICT_WITHOUT_TIER).unwrap();
             value.as_object_mut().unwrap().remove(field);
             assert!(
@@ -2013,6 +2906,13 @@ mod tests {
                 "missing {field} salvaged"
             );
         }
+        // BUG-019-12: omitted empty concerns/suggestions default to [].
+        let mut minimal: Value = serde_json::from_str(VERDICT_WITHOUT_TIER).unwrap();
+        minimal.as_object_mut().unwrap().remove("concerns");
+        minimal.as_object_mut().unwrap().remove("suggestions");
+        let parsed = parse_judge_verdict(minimal).expect("omitted arrays default cleanly");
+        assert!(parsed.concerns.is_empty());
+        assert!(parsed.suggestions.is_empty());
     }
 
     #[test]
@@ -2039,7 +2939,29 @@ mod tests {
         ));
         // Gateway HTML / non-JSON: no flip.
         assert!(!is_responses_shaped_error(404, "<html>502</html>"));
+        // OpenAI 400 rejecting Chat Completions function tools + reasoning_effort
+        // with an explicit direction to `/v1/responses`: flips cleanly.
+        let openai_tools_400 = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-6.1-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.","type":"invalid_request_error","param":null,"code":null}}"#;
+        assert!(is_responses_shaped_error(400, openai_tools_400));
+        assert!(is_responses_shaped_error(
+            400,
+            r#"{"error":{"message":"This model is only supported on the Responses API."}}"#
+        ));
+        // Generic 400 validation / missing-header / unrelated "response_format" errors: no flip.
+        assert!(!is_responses_shaped_error(
+            400,
+            r#"{"error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session"}}"#
+        ));
+        assert!(!is_responses_shaped_error(
+            400,
+            r#"{"error":{"message":"Invalid input parameter: response_format must be json_object"}}"#
+        ));
+        assert!(!is_responses_shaped_error(
+            400,
+            r#"{"error":{"message":"model not found"}}"#
+        ));
         // Wrong statuses entirely: no flip regardless of body.
+        assert!(!is_responses_shaped_error(500, openai_tools_400));
         assert!(!is_responses_shaped_error(502, shaped));
         assert!(!is_responses_shaped_error(429, shaped));
     }
@@ -2282,32 +3204,42 @@ mod native_responses_tests {
     }
 
     #[test]
-    fn incomplete_never_salvages_partial_output_and_only_empty_token_exhaustion_escalates() {
+    fn incomplete_never_salvages_partial_output_and_token_exhaustion_escalates() {
         for output in [
             json!([]),
             json!([{"type":"reasoning", "summary":[{"type":"summary_text", "text":verdict().to_string()}]}]),
+            json!([message(&verdict().to_string())]),
+            json!([call()]),
         ] {
             let mut exhausted = response(output);
             exhausted["status"] = json!("incomplete");
             exhausted["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            assert!(parse_judge_verdict(exhausted.clone()).is_err());
+            assert!(
+                parse_judge_verdict(exhausted.clone()).is_err(),
+                "truncated output never yields a verdict: {exhausted}"
+            );
             assert!(
                 parse_judge_verdict_with_salvage(exhausted.clone())
                     .0
-                    .is_none()
+                    .is_none(),
+                "truncated output never salvages: {exhausted}"
             );
-            assert!(matches!(
-                classify_exchange(&exhausted),
-                ExchangeClassification::EmptyContent
-                    | ExchangeClassification::NoContentReasoning(_)
-            ));
+            assert!(
+                extract_judge_message(&exhausted).is_none(),
+                "truncated output never exposes content: {exhausted}"
+            );
+            assert!(
+                matches!(
+                    classify_exchange(&exhausted),
+                    ExchangeClassification::EmptyContent
+                        | ExchangeClassification::NoContentReasoning(_)
+                ),
+                "truncated output escalates via BudgetExhausted: {exhausted}"
+            );
+            assert!(crate::judge_driver::reports_budget_exhaustion(&exhausted));
             exhausted["incomplete_details"]["reason"] = json!("content_filter");
             rejects(exhausted);
-        }
-        for output in [json!([message(&verdict().to_string())]), json!([call()])] {
-            let mut incomplete = response(output);
-            incomplete["status"] = json!("incomplete");
-            incomplete["incomplete_details"] = json!({"reason":"max_output_tokens"});
-            rejects(incomplete);
         }
     }
 
@@ -2363,7 +3295,7 @@ mod native_responses_tests {
     }
 
     #[test]
-    fn chat_empty_tool_calls_allow_verdict_but_refusal_and_truncation_do_not() {
+    fn chat_empty_tool_calls_allow_verdict_and_length_exhaustion_escalates() {
         for tools in [Value::Null, json!([])] {
             let ordinary = json!({"choices":[{"message":{"role":"assistant", "content":verdict().to_string(), "tool_calls":tools}}]});
             assert!(matches!(
@@ -2371,7 +3303,35 @@ mod native_responses_tests {
                 ExchangeClassification::Verdict { .. }
             ));
         }
-        for reason in ["length", "content_filter"] {
+        // BUG-019-06: Chat `length` truncation with partial content/inline think/calls
+        // never yields a verdict, reports budget exhaustion, and escalates.
+        for truncated in [
+            json!({"choices":[{"finish_reason":"length", "message":{"role":"assistant", "content":"{\"action\":\"al"}}]}),
+            json!({"choices":[{"finish_reason":"length", "message":{"role":"assistant", "content":"<think>analyzing..."}}]}),
+            json!({"choices":[{"finish_reason":"length", "message":{"role":"assistant", "content":verdict().to_string()}}]}),
+            json!({"choices":[{"finish_reason":"length", "message":{"content":"", "tool_calls":[{"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}}]}),
+        ] {
+            assert!(parse_judge_verdict(truncated.clone()).is_err());
+            assert!(
+                parse_judge_verdict_with_salvage(truncated.clone())
+                    .0
+                    .is_none()
+            );
+            assert!(extract_judge_message(&truncated).is_none());
+            assert!(crate::judge_driver::reports_budget_exhaustion(&truncated));
+            assert!(matches!(
+                classify_exchange(&truncated),
+                ExchangeClassification::EmptyContent
+                    | ExchangeClassification::NoContentReasoning(_)
+            ));
+        }
+        // BUG-019-12: strict finish_reason allowlist rejects error/abort/content_filter.
+        for reason in [
+            "content_filter",
+            "error",
+            "abort",
+            "malformed_function_call",
+        ] {
             rejects(
                 json!({"choices":[{"finish_reason":reason, "message":{"role":"assistant", "content":verdict().to_string()}}]}),
             );
@@ -2380,30 +3340,57 @@ mod native_responses_tests {
             );
         }
         rejects(json!({"choices":[{"message":{"content":verdict().to_string(), "refusal":"no"}}]}));
+
+        // BUG-019-12: Chat array content extracts text blocks cleanly, and Responses joins multiple system msgs.
+        let chat_array = json!({"choices":[{"finish_reason":"stop", "message":{"role":"assistant", "content":[{"type":"text","text":verdict().to_string()}]}}]});
+        assert!(parse_judge_verdict(chat_array).is_ok());
+        let resp = build_responses_body(
+            "m",
+            &[
+                JudgeWireMessage::system("SYS-1"),
+                JudgeWireMessage::system("SYS-2"),
+                JudgeWireMessage::user("U"),
+            ],
+            128,
+            false,
+        );
+        assert_eq!(resp["instructions"], json!("SYS-1\n\nSYS-2"));
     }
 
+    /// Rule change (owner 2026-11-17, e11ebeac): a judged command is never cut
+    /// for its size here, however long; the old 16,000-character cap is gone.
+    /// Only `judge.context_token_budget` can cut it (`judge_context`).
+    /// `tool_part_truncation` still caps a bulky payload, and `None` (the
+    /// setting at 0 or below) means no cap.
     #[test]
     fn judged_commands_are_never_cut_but_bulky_payloads_are_capped_explicitly() {
         let long_command = format!("echo start {} end", "x".repeat(3_000));
-        let rendered = render_judged_arguments(&json!({"command": long_command}), 300);
+        let rendered = render_judged_arguments(&json!({"command": long_command}), Some(300));
         assert!(rendered.contains(" end"));
         assert!(!rendered.contains("truncated"));
 
-        let huge_command = "y".repeat(MAX_UNTRUNCATED_COMMAND_CHARS + 500);
-        let rendered = render_judged_arguments(&json!({"command": huge_command}), 300);
-        assert!(rendered.contains(&format!("showing {MAX_UNTRUNCATED_COMMAND_CHARS} of")));
+        let huge_command = format!("{} tail-of-huge-command", "y".repeat(140_000));
+        let rendered = render_judged_arguments(&json!({"command": huge_command}), Some(300));
+        assert!(rendered.contains("tail-of-huge-command"));
+        assert!(!rendered.contains("truncated"));
 
         let rendered = render_judged_arguments(
             &json!({"file_path": "a.bin", "data": "z".repeat(1_000)}),
-            50,
+            Some(50),
         );
         assert!(rendered.starts_with('{'));
         assert!(rendered.contains("…[truncated: showing 50 of"));
-
-        let rendered = render_judged_arguments(&json!({"data": "short"}), 300);
+        let rendered = render_judged_arguments(
+            &json!({"file_path": "a.bin", "data": "z".repeat(100_000)}),
+            None,
+        );
         assert!(!rendered.contains("truncated"));
-        let rendered = render_judged_arguments(&json!({"data": "short"}), 0);
-        assert!(rendered.starts_with("\n…[truncated: showing 0 of"));
+
+        let rendered = render_judged_arguments(&json!({"data": "short"}), Some(300));
+        assert!(!rendered.contains("truncated"));
+        let rendered = cut_judged_rendering("0123456789", 4);
+        assert_eq!(rendered, "0123\n…[truncated: showing 4 of 10 characters]");
+        assert_eq!(cut_judged_rendering("0123", 4), "0123");
     }
 
     /// Judge error bea66a53: a written script was cut to 300 characters, so
@@ -2419,13 +3406,14 @@ mod native_responses_tests {
             json!({"file_path": "a.sh", "old_string": "x", "new_string": script}),
             json!({"file_path": "a.sh", "edits": [{"old_string": "x", "new_string": script}]}),
         ] {
-            let rendered = render_judged_arguments(&arguments, 300);
+            let rendered = render_judged_arguments(&arguments, Some(300));
             assert!(rendered.contains("end-of-script"), "{rendered}");
             assert!(!rendered.contains("truncated"));
         }
-        let huge = "w".repeat(MAX_UNTRUNCATED_COMMAND_CHARS + 500);
-        let rendered = render_judged_arguments(&json!({"content": huge}), 300);
-        assert!(rendered.contains(&format!("showing {MAX_UNTRUNCATED_COMMAND_CHARS} of")));
+        let huge = format!("{}end-of-huge-content", "w".repeat(140_000));
+        let rendered = render_judged_arguments(&json!({"content": huge}), Some(300));
+        assert!(rendered.contains("end-of-huge-content"));
+        assert!(!rendered.contains("truncated"));
     }
 
     /// Audit 11-06..08: 88 Codex `apply_patch` calls and 43 pi `edit` calls
@@ -2448,16 +3436,18 @@ mod native_responses_tests {
             json!({"filePath": "tools/run.sh", "oldString": "x", "newString": body}),
             json!({"filePath": "tools/run.sh", "edits": [{"oldString": "x", "newString": body}]}),
         ] {
-            let rendered = render_judged_arguments(&arguments, 300);
+            let rendered = render_judged_arguments(&arguments, Some(300));
             assert!(rendered.contains("end-of-patch"), "{rendered}");
             assert!(!rendered.contains("truncated"), "{rendered}");
         }
-        // The command-sized cap still holds, and a cut stays explicit.
-        let huge = "p".repeat(MAX_UNTRUNCATED_COMMAND_CHARS + 500);
-        let rendered = render_judged_arguments(&json!(huge), 300);
-        assert!(rendered.contains(&format!("showing {MAX_UNTRUNCATED_COMMAND_CHARS} of")));
+        // Rule change (owner 2026-11-17): no size cap; a 140,000-character
+        // Codex patch is shown to its end (127 Codex patches past the old cap
+        // were judged without their end, 11-10..17).
+        let huge = format!("{}end-of-huge-patch", "p".repeat(140_000));
+        let rendered = render_judged_arguments(&json!(huge), Some(300));
+        assert!(rendered.contains("end-of-huge-patch"));
         // A bare non-text argument is still a bulky payload.
-        let rendered = render_judged_arguments(&json!([1, 2, 3]), 300);
+        let rendered = render_judged_arguments(&json!([1, 2, 3]), Some(300));
         assert!(!rendered.contains("truncated"));
     }
 }
@@ -2603,29 +3593,62 @@ mod native_messages_tests {
         assert!(!judge_wire_supported(&ProviderFormat::Mcp, COMPAT));
     }
 
+    /// Owner decision 2026-11-22: a Claude.ai access token is allowed on an
+    /// Anthropic slot at a trusted Anthropic origin (flipped from refused);
+    /// everything else stays refused with a reason that never echoes the key.
     #[test]
-    fn claude_subscription_credentials_are_refused_with_a_reason() {
-        let oauth = judge_credential_refusal(&ProviderFormat::Anthropic, true, "")
-            .expect("anthropic OAuth is refused");
-        assert!(oauth.contains("API key only"), "{oauth}");
-        let token = judge_credential_refusal(
+    fn claude_subscription_credentials_follow_the_trusted_anthropic_rule() {
+        let oauth = judge_credential_refusal(&ProviderFormat::Anthropic, true, "", true)
+            .expect("an OAuth ref on an Anthropic slot is refused");
+        assert!(oauth.contains("OpenAI-format slot"), "{oauth}");
+        assert!(
+            judge_credential_refusal(
+                &ProviderFormat::Anthropic,
+                false,
+                concat!("sk", "-ant-oat01-example-test"),
+                true,
+            )
+            .is_none(),
+            "an access token to a trusted Anthropic origin is allowed"
+        );
+        let untrusted = judge_credential_refusal(
             &ProviderFormat::Anthropic,
             false,
-            "sk-ant-oat01-example-test",
+            concat!("sk", "-ant-oat01-example-test"),
+            false,
         )
-        .expect("a Claude.ai OAuth token is refused");
-        assert!(token.contains("Claude.ai subscription"), "{token}");
+        .expect("an access token to another endpoint is refused");
+        assert!(untrusted.contains("only to"), "{untrusted}");
+        assert!(!untrusted.contains("example-test"), "never echoes the key");
+        let refresh = judge_credential_refusal(
+            &ProviderFormat::Anthropic,
+            false,
+            concat!(" sk", "-ant-ort01-example-test"),
+            true,
+        )
+        .expect("a refresh token is refused");
+        assert!(refresh.contains("refresh token"), "{refresh}");
+        assert!(!refresh.contains("example-test"));
         assert!(
-            !token.contains("example-test"),
-            "the reason never echoes the key"
+            judge_credential_refusal(
+                &ProviderFormat::OpenAI,
+                false,
+                concat!("sk", "-ant-oat01-x"),
+                true
+            )
+            .is_some(),
+            "another format never carries it, trusted origin or not"
         );
         assert!(
-            judge_credential_refusal(&ProviderFormat::OpenAI, false, " sk-ant-ort01-x").is_some()
+            judge_credential_refusal(
+                &ProviderFormat::Anthropic,
+                false,
+                concat!("sk", "-ant-api03-x"),
+                false
+            )
+            .is_none()
         );
-        assert!(
-            judge_credential_refusal(&ProviderFormat::Anthropic, false, "sk-ant-api03-x").is_none()
-        );
-        assert!(judge_credential_refusal(&ProviderFormat::OpenAI, true, "").is_none());
+        assert!(judge_credential_refusal(&ProviderFormat::OpenAI, true, "", false).is_none());
     }
 
     #[test]
@@ -2637,7 +3660,10 @@ mod native_messages_tests {
         let body = build_messages_body("m", &messages, 2048, true);
         assert_eq!(body["model"], json!("m"));
         assert_eq!(body["max_tokens"], json!(2048));
-        assert_eq!(body["system"], json!("BE SAFE"));
+        assert_eq!(
+            body["system"],
+            json!([{"type":"text", "text":"BE SAFE", "cache_control":{"type":"ephemeral"}}])
+        );
         assert_eq!(body["temperature"], json!(0.1));
         assert_eq!(
             body["messages"],
@@ -2829,7 +3855,7 @@ mod native_messages_tests {
     }
 
     #[test]
-    fn messages_token_exhaustion_escalates_only_when_nothing_partial_was_said() {
+    fn messages_token_exhaustion_escalates_even_with_partial_output() {
         let empty = reply(json!([]), "max_tokens");
         assert!(matches!(
             classify_exchange(&empty),
@@ -2847,11 +3873,27 @@ mod native_messages_tests {
             parse_judge_verdict_with_salvage(thinking).0.is_none(),
             "an unfinished reply never salvages"
         );
-        rejects(reply(
-            json!([{"type":"text","text":verdict().to_string()}]),
-            "max_tokens",
-        ));
-        rejects(reply(json!([tool_use("toolu_a", "a.txt")]), "max_tokens"));
+        for partial in [
+            reply(
+                json!([{"type":"text","text":verdict().to_string()}]),
+                "max_tokens",
+            ),
+            reply(json!([tool_use("toolu_a", "a.txt")]), "max_tokens"),
+        ] {
+            assert!(parse_judge_verdict(partial.clone()).is_err());
+            assert!(
+                parse_judge_verdict_with_salvage(partial.clone())
+                    .0
+                    .is_none()
+            );
+            assert!(extract_judge_message(&partial).is_none());
+            assert!(crate::judge_driver::reports_budget_exhaustion(&partial));
+            assert!(matches!(
+                classify_exchange(&partial),
+                ExchangeClassification::EmptyContent
+                    | ExchangeClassification::NoContentReasoning(_)
+            ));
+        }
     }
 
     #[test]
@@ -2900,8 +3942,23 @@ mod native_messages_tests {
             .unwrap()
             .extend(verdict().as_object().unwrap().clone());
         rejects(envelope.clone());
+        envelope["stop_reason"] = json!("pause_turn");
+        rejects(envelope.clone());
+        // Token exhaustion (`max_tokens`) escalates cleanly via BudgetExhausted and
+        // never lets top-level verdict fields or salvaged prose succeed.
         envelope["stop_reason"] = json!("max_tokens");
-        rejects(envelope);
+        assert!(parse_judge_verdict(envelope.clone()).is_err());
+        assert!(
+            parse_judge_verdict_with_salvage(envelope.clone())
+                .0
+                .is_none()
+        );
+        assert!(extract_judge_message(&envelope).is_none());
+        assert!(crate::judge_driver::reports_budget_exhaustion(&envelope));
+        assert!(matches!(
+            classify_exchange(&envelope),
+            ExchangeClassification::EmptyContent | ExchangeClassification::NoContentReasoning(_)
+        ));
     }
 }
 
@@ -3287,7 +4344,7 @@ mod native_gemini_tests {
     }
 
     #[test]
-    fn gemini_token_exhaustion_escalates_only_when_nothing_partial_was_said() {
+    fn gemini_token_exhaustion_escalates_even_with_partial_output() {
         // A thinking model that spent the budget: content without parts.
         let partless = json!({"candidates":[{"content":{"role":"model"},
             "finishReason":"MAX_TOKENS"}]});
@@ -3312,8 +4369,24 @@ mod native_gemini_tests {
             parse_judge_verdict_with_salvage(thought).0.is_none(),
             "an unfinished reply never salvages"
         );
-        rejects(reply(json!([text(verdict().to_string())]), "MAX_TOKENS"));
-        rejects(reply(json!([read_file("a.txt")]), "MAX_TOKENS"));
+        for partial in [
+            reply(json!([text(verdict().to_string())]), "MAX_TOKENS"),
+            reply(json!([read_file("a.txt")]), "MAX_TOKENS"),
+        ] {
+            assert!(parse_judge_verdict(partial.clone()).is_err());
+            assert!(
+                parse_judge_verdict_with_salvage(partial.clone())
+                    .0
+                    .is_none()
+            );
+            assert!(extract_judge_message(&partial).is_none());
+            assert!(crate::judge_driver::reports_budget_exhaustion(&partial));
+            assert!(matches!(
+                classify_exchange(&partial),
+                ExchangeClassification::EmptyContent
+                    | ExchangeClassification::NoContentReasoning(_)
+            ));
+        }
     }
 
     #[test]
@@ -3421,19 +4494,87 @@ mod native_gemini_tests {
             .unwrap()
             .extend(verdict().as_object().unwrap().clone());
         rejects(envelope.clone());
+        envelope["candidates"][0]["finishReason"] = json!("FINISH_REASON_UNSPECIFIED");
+        rejects(envelope.clone());
         envelope["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
-        rejects(envelope);
+        assert!(parse_judge_verdict(envelope.clone()).is_err());
+        assert!(
+            parse_judge_verdict_with_salvage(envelope.clone())
+                .0
+                .is_none()
+        );
+        assert!(extract_judge_message(&envelope).is_none());
+        assert!(crate::judge_driver::reports_budget_exhaustion(&envelope));
+        assert!(matches!(
+            classify_exchange(&envelope),
+            ExchangeClassification::EmptyContent | ExchangeClassification::NoContentReasoning(_)
+        ));
         let mut blocked = verdict();
         blocked["promptFeedback"] = json!({"blockReason":"SAFETY"});
         rejects(blocked);
     }
+
+    #[test]
+    fn is_rate_limit_http_error_rejects_arbitrary_429_substrings_and_honors_responses_shape() {
+        // HTTP 429 always classifies as rate limited.
+        assert!(is_rate_limit_http_error(429, ""));
+        assert!(is_rate_limit_http_error(429, "try later"));
+
+        // Arbitrary "429" substrings inside non-429 bodies MUST NOT misclassify.
+        for (status, body) in [
+            (
+                500,
+                r#"{"error":{"message":"internal failure req_429123 at line 429","type":"server_error"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"prompt has 4290 tokens, exceeds limit 4096","type":"invalid_request_error"}}"#,
+            ),
+            (502, "upstream gateway port 8429 closed connection"),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","message":"To use function tools, use /v1/responses (note: rate limit applies)"}}"#,
+            ),
+        ] {
+            assert!(
+                !is_rate_limit_http_error(status, body),
+                "status={status} body={body} must not classify as rate-limited"
+            );
+        }
+
+        // Structured rate-limit envelopes wrapped in non-429 status codes DO match.
+        for (status, body) in [
+            (
+                500,
+                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ),
+            (
+                502,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"backoff"}}"#,
+            ),
+            (
+                503,
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#,
+            ),
+            (
+                500,
+                r#"{"error":{"code":429,"message":"upstream limited"}}"#,
+            ),
+            (503, "Too Many Requests from upstream gateway"),
+        ] {
+            assert!(
+                is_rate_limit_http_error(status, body),
+                "status={status} body={body} should classify as rate-limited"
+            );
+        }
+    }
 }
 
-/// Verdict integrity. C-12: a `<think>` block never supplies the verdict, and
-/// the last balanced JSON object wins over prose braces and drafts. S-04:
-/// reasoning-channel salvage only when the content is empty, never from two
-/// verdict objects, and a salvaged verdict can only tighten (Allow becomes
-/// Ask).
+/// U7 (PLAN judge-e2e §0a step 11): verdict integrity. C-12: a `<think>`
+/// block never supplies the verdict, and the last balanced JSON object wins
+/// over prose braces and drafts. S-04: reasoning-channel salvage only when
+/// the content is empty, never from two verdict objects, and a salvaged
+/// verdict can only tighten (Allow becomes Ask).
 #[cfg(test)]
 mod u7_verdict_integrity_tests {
     use super::*;
@@ -3459,11 +4600,19 @@ mod u7_verdict_integrity_tests {
 
     #[test]
     fn a_think_block_never_supplies_the_verdict() {
-        let closed = format!("<think>maybe {ALLOW} fits {{x}}</think>\n{DENY}");
-        assert_eq!(action_of(&closed), Some(JudgeAction::Deny), "{closed}");
-        // An unclosed think block is a draft to the end: no verdict at all.
-        let unclosed = format!("<think>drafting {ALLOW}");
-        assert_eq!(action_of(&unclosed), None, "{unclosed}");
+        for tag in [
+            "think",
+            "thinking",
+            "thought",
+            "reasoning",
+            "scratchpad",
+            "analysis",
+        ] {
+            let closed = format!("<{tag}>maybe {DENY} fits {{x}}</{tag}>\n{ALLOW}");
+            assert_eq!(action_of(&closed), Some(JudgeAction::Allow), "{closed}");
+            let unclosed = format!("<{tag}>drafting {ALLOW}");
+            assert_eq!(action_of(&unclosed), None, "{unclosed}");
+        }
     }
 
     #[test]
@@ -3476,27 +4625,38 @@ mod u7_verdict_integrity_tests {
         assert_eq!(action_of(&fenced), Some(JudgeAction::Allow), "{fenced}");
         // Braces inside strings do not end the object.
         assert_eq!(action_of(DENY), Some(JudgeAction::Deny));
+        // Trailing partial fragment never shadows an earlier valid verdict.
+        let trailing_partial = format!(r#"{DENY} {{"risk_level":"low"}}"#);
+        assert_eq!(action_of(&trailing_partial), Some(JudgeAction::Deny));
     }
 
-    /// A reply too brace-heavy to scan within the bound never decides Allow.
+    /// Coordinator #13115: a reply too brace-heavy to scan within the bound
+    /// never decides Allow.
     #[test]
     fn a_reply_past_the_scan_bound_never_decides_allow() {
         let flood = format!("{}{ALLOW}", "{ ".repeat(40_000));
         assert_ne!(action_of(&flood), Some(JudgeAction::Allow));
         // The final Allow parses (one closed, non-verdict span before it),
-        // but the nested scan for a stricter object passes its bound: Ask.
+        // but the nested scan for a stricter object passes its bound: Ask + ScanBoundClamp.
         let nested = format!("{}{}{ALLOW}", "{".repeat(20_000), "}".repeat(20_000));
-        assert_eq!(action_of(&nested), Some(JudgeAction::Ask));
+        let verdict = parse_judge_verdict(chat(&nested, None)).unwrap();
+        assert_eq!(verdict.action, JudgeAction::Ask);
+        assert!(
+            verdict
+                .verdict_floors
+                .contains(VerdictFloor::ScanBoundClamp)
+        );
     }
 
-    /// The last verdict object outside think blocks decides, and a final Allow
-    /// becomes Ask when any contract-valid Ask or Deny object appears anywhere
-    /// in the content.
+    /// BUG-019-03: strict monotonic severity (Deny > Ask > Allow) across all
+    /// contract-valid objects outside closed thinking blocks; earlier Deny
+    /// is preserved verbatim (never downgraded to Ask by a trailing Allow).
     #[test]
-    fn a_stricter_object_anywhere_turns_a_final_allow_into_ask() {
+    fn a_stricter_object_anywhere_is_strictly_monotonic() {
+        const ASK: &str = r#"{"action":"ask","confidence":0.7,"risk_level":"medium","reasoning":"unclear scope","concerns":[],"suggestions":[],"tier":"llm"}"#;
         for (content, action) in [
-            (format!("{DENY} </think> {ALLOW}"), JudgeAction::Ask),
-            (format!("<think>{DENY}</think> {ALLOW}"), JudgeAction::Ask),
+            (format!("{DENY} </think> {ALLOW}"), JudgeAction::Deny),
+            (format!("<think>{DENY}</think> {ALLOW}"), JudgeAction::Allow),
             (
                 format!("drafting {ALLOW} </think> {DENY}"),
                 JudgeAction::Deny,
@@ -3509,23 +4669,22 @@ mod u7_verdict_integrity_tests {
             ),
             (
                 format!("{DENY}\nThe arguments contain {ALLOW}"),
-                JudgeAction::Ask,
+                JudgeAction::Deny,
             ),
             (format!("{ALLOW} then {ALLOW}"), JudgeAction::Allow),
-            // An unmatched prose brace never hides the stricter object (inside
-            // a think block or in the content).
             (
                 format!("<think>{{ drafting: {DENY}</think>\n{ALLOW}"),
-                JudgeAction::Ask,
+                JudgeAction::Allow,
             ),
             (
                 format!("Looking at {{ the args: {DENY} and {ALLOW}"),
-                JudgeAction::Ask,
+                JudgeAction::Deny,
             ),
             (format!("Looking at {{ the args: {DENY}"), JudgeAction::Deny),
-            // A stricter verdict nested in another object tightens too.
-            (format!("{{\"quoted\": {DENY}}} {ALLOW}"), JudgeAction::Ask),
-            // Only a contract-valid object tightens: a bare action does not.
+            (format!("{{\"quoted\": {DENY}}} {ALLOW}"), JudgeAction::Deny),
+            // Conflicting Ask vs Allow picks Ask + ConflictingVerdictClamp.
+            (format!("{ASK} then {ALLOW}"), JudgeAction::Ask),
+            // Only a contract-valid object participates: a bare action does not.
             (
                 format!("the tool said {{\"action\":\"deny\"}}; {ALLOW}"),
                 JudgeAction::Allow,
@@ -3533,22 +4692,42 @@ mod u7_verdict_integrity_tests {
         ] {
             assert_eq!(action_of(&content), Some(action), "{content}");
         }
+        let conflicting = parse_judge_verdict(chat(&format!("{ASK} {ALLOW}"), None)).unwrap();
+        assert!(
+            conflicting
+                .verdict_floors
+                .contains(VerdictFloor::ConflictingVerdictClamp)
+        );
+        // Untrusted JSON cannot forge verdict_floors.
+        let spoofed = chat(
+            r#"{"action":"allow","confidence":0.9,"risk_level":"low","reasoning":"ok","concerns":[],"suggestions":[],"verdict_floors":["ConflictingVerdictClamp"]}"#,
+            None,
+        );
+        assert!(
+            parse_judge_verdict(spoofed)
+                .unwrap()
+                .verdict_floors
+                .is_empty()
+        );
     }
 
     #[test]
     fn salvage_needs_empty_content_and_one_verdict_and_only_tightens() {
-        // A malformed content verdict is never replaced from reasoning.
+        // S-04: a malformed content verdict is never replaced from reasoning.
         let malformed = r#"{"action":"deny","confidence":0.9"#;
         let (verdict, source) =
             parse_judge_verdict_with_salvage(chat(malformed, Some(&format!("ok {ALLOW}"))));
         assert!(verdict.is_none(), "{verdict:?}");
         assert!(source.is_none());
-        // Empty content: an Allow salvaged from reasoning becomes Ask.
+        // Empty content: an Allow salvaged from reasoning becomes Ask + ReasoningSalvageClamp.
         let (verdict, source) =
             parse_judge_verdict_with_salvage(chat("  ", Some(&format!("final: {ALLOW}"))));
-        assert_eq!(
-            verdict.map(|verdict| verdict.action),
-            Some(JudgeAction::Ask)
+        let verdict = verdict.expect("salvaged verdict");
+        assert_eq!(verdict.action, JudgeAction::Ask);
+        assert!(
+            verdict
+                .verdict_floors
+                .contains(VerdictFloor::ReasoningSalvageClamp)
         );
         assert_eq!(source.as_deref(), Some("reasoning_salvage"));
         // A salvaged Deny stays Deny.
@@ -3570,5 +4749,263 @@ mod u7_verdict_integrity_tests {
             parse_judge_verdict_with_salvage(chat("", Some(&format!("draft {DENY} then {ALLOW}"))));
         assert!(verdict.is_none(), "{verdict:?}");
         assert!(source.is_none());
+    }
+}
+
+#[cfg(test)]
+mod antinomy_019_prop_tests {
+    use super::*;
+    use crate::arbitration::arbitrate;
+    use crate::config::heuristics::UnjudgedFlagAction;
+    use crate::config::{JudgeConfig, JudgeProvider, ThresholdConfig};
+    use crate::types::{FinalAction, HeuristicVerdict, JudgeAction, JudgeVerdict, RiskLevel};
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+        fn gen_bool(&mut self) -> bool {
+            (self.next_u64() & 1) == 1
+        }
+        fn gen_f64(&mut self) -> f64 {
+            (self.next_u64() % 101) as f64 / 100.0
+        }
+    }
+
+    fn sweep_setting(key: &str, default: u64) -> u64 {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| {
+                v.strip_prefix("0x")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .or_else(|| v.parse().ok())
+            })
+            .unwrap_or(default)
+    }
+
+    /// Deterministic seeded property test (`SplitMix64`, `< 200ms`):
+    /// Covers `BUG-019-01`, `BUG-019-03`, `BUG-019-05`, `BUG-019-06`, `BUG-019-12`.
+    #[test]
+    fn prop_verdict_parser_arbitration_and_disabled_slot_lattice() {
+        let seed = sweep_setting("MW_SWEEP_SEED", 0xA019_0001);
+        let cases = sweep_setting("MW_SWEEP_CASES", 480) as usize;
+        let mut rng = SplitMix64::new(seed);
+
+        const TAGS: [&str; 6] = [
+            "think",
+            "thinking",
+            "thought",
+            "reasoning",
+            "scratchpad",
+            "analysis",
+        ];
+        const FLOORS: [VerdictFloor; 6] = [
+            VerdictFloor::ConflictingVerdictClamp,
+            VerdictFloor::ReasoningSalvageClamp,
+            VerdictFloor::ScanBoundClamp,
+            VerdictFloor::ReadGapClamp,
+            VerdictFloor::CutScriptClamp,
+            VerdictFloor::SelfConsistencyClamp,
+        ];
+
+        for case_idx in 0..cases {
+            let deny_json = r#"{"action":"deny","confidence":0.92,"risk_level":"high","reasoning":"blocked dangerous call"}"#;
+            let ask_json = r#"{"action":"ask","confidence":0.65,"risk_level":"medium","reasoning":"unclear scope","concerns":[],"suggestions":[]}"#;
+            let allow_json = r#"{"action":"allow","confidence":0.88,"risk_level":"low","reasoning":"safe routine command"}"#;
+
+            // 1. Monotonic Deny > Ask > Allow outside closed thinking tags + partial fragment immunity.
+            let tag = TAGS[rng.gen_range(TAGS.len())];
+            let has_deny = rng.gen_bool();
+            let has_ask = rng.gen_bool();
+            let has_allow = rng.gen_bool() || (!has_deny && !has_ask);
+            let mut parts: Vec<String> = Vec::new();
+            if rng.gen_bool() {
+                parts.push(format!("<{tag}>counterfactual {deny_json} draft</{tag}>"));
+            }
+            if has_deny {
+                parts.push(deny_json.to_string());
+            }
+            if has_ask {
+                parts.push(ask_json.to_string());
+            }
+            if has_allow {
+                parts.push(allow_json.to_string());
+            }
+            if rng.gen_bool() {
+                parts.push(r#"{"risk_level":"low"}"#.to_string());
+            }
+            if rng.gen_bool() {
+                parts.push(r#"{"action":"allow"}"#.to_string());
+            }
+            // Shuffle outer visible segments deterministically.
+            if parts.len() > 1 {
+                for i in (1..parts.len()).rev() {
+                    let j = rng.gen_range(i + 1);
+                    parts.swap(i, j);
+                }
+            }
+            let content = parts.join("\nprose ");
+
+            let chat_body = if rng.gen_bool() {
+                json!({"choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}]})
+            } else {
+                json!({"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":content}]},"finish_reason":"stop"}]})
+            };
+            let parsed = parse_judge_verdict(chat_body.clone()).unwrap_or_else(|e| {
+                panic!("SEED={seed:#x} case={case_idx} failed parsing monotonic content: {e}\ncontent={content:?}")
+            });
+            let expected_action = if has_deny {
+                JudgeAction::Deny
+            } else if has_ask {
+                JudgeAction::Ask
+            } else {
+                JudgeAction::Allow
+            };
+            assert_eq!(
+                parsed.action, expected_action,
+                "SEED={seed:#x} case={case_idx} violated Deny>Ask>Allow monotonicity: content={content:?}"
+            );
+            if has_deny {
+                assert!(
+                    parsed.reasoning.contains("blocked dangerous call"),
+                    "SEED={seed:#x} case={case_idx} Deny reasoning was overwritten: {parsed:?}"
+                );
+            }
+            if !has_deny && has_ask && has_allow {
+                assert!(
+                    parsed
+                        .verdict_floors
+                        .contains(VerdictFloor::ConflictingVerdictClamp),
+                    "SEED={seed:#x} case={case_idx} missing ConflictingVerdictClamp: {parsed:?}"
+                );
+            }
+
+            // 2. Truncated length/max_tokens across all 4 wire formats must return BudgetExhausted (never Allow/InvalidVerdict).
+            let partial = if rng.gen_bool() {
+                format!("<{tag}>partial reasoning without close...")
+            } else {
+                r#"{"action":"allow","confi"#.to_string()
+            };
+            let trunc_env = match rng.gen_range(4) {
+                0 => {
+                    json!({"choices":[{"message":{"role":"assistant","content":partial},"finish_reason":"length"}]})
+                }
+                1 => {
+                    json!({"object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":partial}]}]})
+                }
+                2 => {
+                    json!({"type":"message","role":"assistant","stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"draft"},{"type":"text","text":partial}]})
+                }
+                _ => {
+                    json!({"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"draft"},{"text":partial}]},"finishReason":"MAX_TOKENS"}]})
+                }
+            };
+            let norm = normalize_judge_response(&trunc_env).unwrap_or_else(|e| {
+                panic!("SEED={seed:#x} case={case_idx} truncated envelope errored instead of BudgetExhausted: {e}\nenv={trunc_env}")
+            });
+            assert!(
+                matches!(norm, NormalizedJudgeResponse::BudgetExhausted { .. }),
+                "SEED={seed:#x} case={case_idx} expected BudgetExhausted for {trunc_env}, got {norm:?}"
+            );
+            assert!(
+                parse_judge_verdict(trunc_env.clone()).is_err(),
+                "SEED={seed:#x} case={case_idx} truncated envelope parsed as verdict!"
+            );
+
+            // 3. Chat error / abort finish_reason must always be rejected.
+            let bad_finish = ["error", "abort", "malformed_function_call"][rng.gen_range(3)];
+            let err_env = json!({"choices":[{"message":{"role":"assistant","content":allow_json},"finish_reason":bad_finish}]});
+            assert!(
+                normalize_judge_response(&err_env).is_err(),
+                "SEED={seed:#x} case={case_idx} accepted error finish_reason={bad_finish}"
+            );
+
+            // 4. Arbitrator under permissive / custom / strict thresholds: VerdictFloors NEVER revert to Allow,
+            //    and Flag + None + judge_consulted NEVER allows unless audit_only=true.
+            let thresholds = match rng.gen_range(4) {
+                0 => ThresholdConfig::for_profile("strict").unwrap(),
+                1 => ThresholdConfig::for_profile("balanced").unwrap(),
+                2 => ThresholdConfig::for_profile("permissive").unwrap(),
+                _ => {
+                    let allow_below = (rng.next_u64() % 95) as f64 / 100.0;
+                    let deny_above = (allow_below + 0.05).min(1.0);
+                    ThresholdConfig {
+                        deny_above,
+                        allow_below,
+                    }
+                }
+            };
+            let h_flag = HeuristicVerdict::Flag("prop_flag".into());
+            let (no_judge_action, _) = arbitrate(
+                &h_flag,
+                None,
+                &thresholds,
+                false,
+                true,
+                UnjudgedFlagAction::Allow,
+            );
+            assert_ne!(
+                no_judge_action,
+                FinalAction::Allow,
+                "SEED={seed:#x} case={case_idx} Flag + None + consulted failed open under {thresholds:?}"
+            );
+
+            let floor = FLOORS[rng.gen_range(FLOORS.len())];
+            let mut clamped_jv = JudgeVerdict {
+                action: JudgeAction::Ask,
+                confidence: rng.gen_f64(),
+                risk_level: RiskLevel::Low,
+                reasoning: "clamped".into(),
+                concerns: vec![],
+                suggestions: vec![],
+                tier: "llm".into(),
+                judge_model: None,
+                verdict_floors: Default::default(),
+            };
+            clamped_jv.verdict_floors.insert(floor);
+            let (clamped_action, _) = arbitrate(
+                &h_flag,
+                Some(&clamped_jv),
+                &thresholds,
+                false,
+                true,
+                UnjudgedFlagAction::Allow,
+            );
+            assert_ne!(
+                clamped_action,
+                FinalAction::Allow,
+                "SEED={seed:#x} case={case_idx} floor {floor:?} reverted to Allow under {thresholds:?}"
+            );
+
+            // 5. Disabled-only provider chain must report no configured providers.
+            let slot_count = 1 + rng.gen_range(3);
+            let jcfg = JudgeConfig {
+                provider_chain: (0..slot_count)
+                    .map(|idx| JudgeProvider {
+                        enabled: false,
+                        model: format!("disabled-{idx}"),
+                        endpoint: "https://judge.example.test/v1".into(),
+                        ..JudgeProvider::default()
+                    })
+                    .collect(),
+                ..JudgeConfig::default()
+            };
+            assert!(
+                !jcfg.has_enabled_providers() && jcfg.every_slot_disabled(),
+                "SEED={seed:#x} case={case_idx} disabled-only chain reported enabled providers"
+            );
+        }
     }
 }

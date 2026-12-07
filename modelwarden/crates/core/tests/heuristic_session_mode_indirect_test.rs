@@ -1,5 +1,5 @@
 //! `session_mode_endpoint` still blocks when the endpoint text reaches one of
-//! its programs through another segment of the same call.
+//! its programs through another segment of the same call (Reviewer, 2026-10-20).
 //!
 //! A DS4 draft for R64 scoped the rule's regex to the rule programs' own
 //! segments. A probe showed that four of these shapes then stopped being hard

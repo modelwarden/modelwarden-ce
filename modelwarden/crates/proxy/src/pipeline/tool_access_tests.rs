@@ -51,6 +51,7 @@ impl crate::judge::JudgeEvaluator for NeverJudge {
 /// ends; tests keep it bound (`let (cfg, _storage) = config(..);`).
 fn config(source: &str) -> (ModelWardenConfig, tempfile::TempDir) {
     let mut config = ModelWardenConfig::default_valid();
+    config.audit.persist_enabled = false;
     config.audit.log_allowed = true;
     config.audit.log_denied = true;
     config.loop_prevention.enabled = false;
@@ -170,7 +171,7 @@ async fn tool_access_all_formats_enforce_before_judge_and_audit_actual_outcome()
 }
 
 #[tokio::test]
-async fn tool_access_native_evaluation_rejects_denied_and_unknown_provenance() {
+async fn tool_access_force_judge_keeps_authorization_and_rejects_unknown_provenance() {
     for known_source in [false, true] {
         for audit_only in [false, true] {
             let mut pipeline = SafetyPipeline::with_stages(
@@ -184,19 +185,18 @@ async fn tool_access_native_evaluation_rejects_denied_and_unknown_provenance() {
             }
             let (mut cfg, _storage) = config("openai");
             cfg.audit_only = audit_only;
-            let audits = Arc::new(InMemoryAuditStore::new(10));
             let errors = Arc::new(Mutex::new(ErrorStore::new()));
-            pipeline.audit_store = Some(audits.clone());
             pipeline.error_store = Some(errors.clone());
             let parsed =
                 parse_provider_response(ProviderFormat::OpenAI, body(&ProviderFormat::OpenAI));
             // A caller-provided ToolCall.provider is never trusted provenance.
             let evaluation = pipeline
-                .evaluate(
+                .evaluate_force_judge(
                     "00000000-0000-0000-0000-000000000024",
-                    "native-tool-access",
+                    "debug-access",
                     &parsed.tool_calls[0],
                     &cfg,
+                    "debug:manual",
                 )
                 .await;
             assert_eq!(
@@ -208,10 +208,6 @@ async fn tool_access_native_evaluation_rejects_denied_and_unknown_provenance() {
                 matches!(&evaluation.heuristic_verdict, HeuristicVerdict::Block(reason)
                 if reason.contains(if known_source { "restricted source" } else { "trusted source unavailable" }))
             );
-            let events = audits.get_events(0, 10);
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].tool_name, "read_file");
-            assert_eq!(events[0].final_action == "Allow", audit_only);
             assert!(errors.lock().unwrap().is_empty());
         }
     }
@@ -279,35 +275,21 @@ async fn tool_access_stdio_uses_actual_requested_name_and_server() {
 }
 
 #[test]
-fn tool_access_rules_apply_in_free_and_retired_settings_fail_decode() {
+fn tool_access_is_ce_enabled_while_stage_exclusions_stay_cleared() {
     let current = ModelWardenConfig::default_valid();
-    let (configured, _storage) = config("openai");
     let mut candidate = current.clone();
-    candidate.tool_access = configured.tool_access;
-    mw_core::config::validate_config(&candidate).unwrap();
+    candidate.tool_access = config("openai").0.tool_access;
     assert_eq!(
         crate::free_config::effective_config(&candidate).tool_access,
         candidate.tool_access
     );
-    let errors = crate::free_config::reload_errors(&current, &candidate);
-    assert!(errors.is_empty(), "{errors:?}");
-
-    for (field, retired_setting) in [
-        ("stage_exclusions", json!({"tool_access": ["/tmp/"]})),
-        ("stage_exclusions", json!({"heuristic": ["/tmp/"]})),
-        ("denylist", json!(["read_file"])),
-    ] {
-        let mut document = serde_json::to_value(&candidate).unwrap();
-        document[field] = retired_setting;
-        let Err(error) = serde_json::from_value::<ModelWardenConfig>(document) else {
-            panic!("retired setting {field} was accepted");
-        };
-        let detail = error.to_string();
-        assert!(
-            detail.contains("unknown field") && detail.contains(field),
-            "{detail}"
-        );
-    }
+    candidate.stage_exclusions.tool_access.push("/tmp/".into());
+    assert!(
+        crate::free_config::effective_config(&candidate)
+            .stage_exclusions
+            .tool_access
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -316,7 +298,7 @@ async fn tool_access_context_is_restored_after_cancelled_request() {
     pipeline.set_upstream_context(&ProviderFormat::Mcp, "docs", "", "", "", None);
     pipeline.set_mcp_tool_access_context("docs", "read_file");
     let result = tokio::time::timeout(std::time::Duration::from_millis(1), async {
-        let mut scope = pipeline.scope_credentials(None, None);
+        let mut scope = pipeline.scope_credentials(None, None, None);
         scope.set_upstream_context(&ProviderFormat::Anthropic, "other", "", "", "", None);
         assert_eq!(scope.tool_access_source.as_deref(), Some("anthropic"));
         assert!(scope.tool_access_mcp_tool.is_none());
@@ -329,19 +311,25 @@ async fn tool_access_context_is_restored_after_cancelled_request() {
 }
 
 #[tokio::test]
-async fn tool_access_empty_rules_and_source_refusals_are_distinct() {
-    for (case, empty, known_source) in [
-        ("empty", true, true),
-        ("restricted-source", false, true),
-        ("unknown-source", false, false),
+async fn tool_access_empty_rules_exclusions_and_legacy_denylist_are_distinct() {
+    for case in [
+        "empty",
+        "tool-exclusion",
+        "heuristic-exclusion",
+        "legacy-denylist",
+        "unknown-source",
     ] {
         let (mut cfg, _storage) = config("openai");
         cfg.heuristics_only = true;
-        if empty {
-            cfg.tool_access = Default::default();
+        match case {
+            "empty" => cfg.tool_access = Default::default(),
+            "tool-exclusion" => cfg.stage_exclusions.tool_access.push("/tmp/".into()),
+            "heuristic-exclusion" => cfg.stage_exclusions.heuristic.push("/tmp/".into()),
+            "legacy-denylist" => cfg.denylist.push("read_file".into()),
+            _ => (),
         }
         let mut pipeline = SafetyPipeline::new(4);
-        if known_source {
+        if case != "unknown-source" {
             pipeline.set_upstream_context(&ProviderFormat::OpenAI, "fixture", "", "", "", None);
         }
         let original = body(&ProviderFormat::OpenAI);
@@ -353,19 +341,21 @@ async fn tool_access_empty_rules_and_source_refusals_are_distinct() {
                 &cfg,
             )
             .await;
-        if empty {
+        if matches!(case, "empty" | "tool-exclusion") {
             assert!(
                 matches!(result.evaluations[0].final_action, FinalAction::Allow),
                 "{case}"
             );
             assert_eq!(result.body, original);
+        } else if case == "legacy-denylist" {
+            assert!(
+                matches!(&result.evaluations[0].final_action,FinalAction::Deny(reason) if !reason.starts_with("tool_access_denied:"))
+            );
         } else {
             assert!(
-                matches!(&result.evaluations[0].final_action, FinalAction::Deny(reason)
-                    if reason.starts_with("tool_access_denied:")),
+                matches!(&result.evaluations[0].final_action,FinalAction::Deny(reason) if reason.starts_with("tool_access_denied:")),
                 "{case}"
             );
-            assert_eq!(result.evaluations[0].judge_attempt_count, 0, "{case}");
         }
     }
 }

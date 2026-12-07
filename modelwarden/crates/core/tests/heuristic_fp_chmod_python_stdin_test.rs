@@ -1,11 +1,11 @@
-//! `chmod_suid` and a python stdin script (event 6cae7359, 2026-10-27). The
-//! blocked call was `python3 -I - <src> "$N/land.sh" <<'EOF' … EOF` then `chmod
-//! 700 "$N/land.sh"`, with `2357` and `2280` in the python source. Its python
-//! body held a bare `EOF` line (a commit message for an inner heredoc), which
-//! ended the outer heredoc early: the rest of the python ran as shell commands,
-//! so the facts were Partial and the whole-text match was right. The
-//! well-formed shape is Complete and its `chmod 700` is judged by its mode.
-//! These tests pin both.
+//! `chmod_suid` and a python stdin script (Reviewer, event 6cae7359, 2026-10-27).
+//! The blocked call was `python3 -I - <src> "$N/land.sh" <<'EOF' … EOF` then
+//! `chmod 700 "$N/land.sh"`, with `2357` and `2280` in the python source. Its
+//! python body held a bare `EOF` line (a commit message for an inner heredoc),
+//! which ended the outer heredoc early: the rest of the python ran as shell
+//! commands, so the facts were Partial and the whole-text match was right.
+//! The well-formed shape is Complete and its `chmod 700` is judged by its
+//! mode. These tests pin both.
 //!
 //! All commands, including the setuid controls, are inert data.
 
@@ -27,14 +27,14 @@ fn chmod_block(verdict: &HeuristicVerdict) -> bool {
     matches!(verdict, HeuristicVerdict::Block(reason) if reason.starts_with("chmod_"))
 }
 
-/// A quoted python stdin heredoc that edits a template, then the shell's own
-/// `chmod` of the written file.
+/// reviewer's shape on neutral paths: a quoted python stdin heredoc that edits a
+/// template, then the shell's own `chmod` of the written file.
 fn template_edit(body_extra: &str, chmod_mode: &str) -> String {
     format!(
         "N=/var/tmp/mwfp/evidence; python3 -I - /var/tmp/mwfp/template.sh \"$N/land.sh\" <<'EOF'\n\
          import sys\n\
          s = open(sys.argv[1]).read()\n\
-         s = s.replace(\"item 2357\", \"item 2357 (1280/2280 px)\")\n\
+         s = s.replace(\"owner item #2357\", \"owner item #2357 (1280/2280 px)\")\n\
          {body_extra}\
          open(sys.argv[2], \"w\").write(s)\n\
          print(\"written\")\n\

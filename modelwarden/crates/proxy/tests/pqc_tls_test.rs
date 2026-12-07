@@ -4,8 +4,6 @@
 //! 1. `mw_wrapper::tls::pqc_crypto_provider()` negotiates `NamedGroup::X25519MLKEM768`
 //!    over TLS 1.3 with an ECDSA P-256 certificate (zero RSA).
 //! 2. Classical `ring`-only TLS 1.3 clients fall back seamlessly to `NamedGroup::X25519`.
-//! 3. `reqwest` outbound client negotiates `NamedGroup::X25519MLKEM768` when PQC default is installed.
-//! 4. Classical opt-out (`crypto_provider(false)`) omits `X25519MLKEM768` and negotiates `X25519`.
 
 use std::sync::Arc;
 

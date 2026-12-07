@@ -1,5 +1,6 @@
 //! H2 end to end: an owner message that left the plugin's transcript window
-//! still reaches the judge on a later hook call of the same session.
+//! still reaches the judge on a later hook call of the same session (reviewer's
+//! expired dispatch ask 5854a0e4, 2026-10-13).
 use super::*;
 
 fn with_messages(cwd: &str, tool_use_id: &str, messages: &[(&str, &str)]) -> Value {

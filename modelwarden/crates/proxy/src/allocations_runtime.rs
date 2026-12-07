@@ -12,11 +12,11 @@ use std::{
 use chrono::{DateTime, Utc};
 use mw_core::{
     allocations::{
-        AllocationActivity, AllocationDocument, AllocationError, AllocationLoadReport,
-        AllocationLookupSnapshot, AllocationMutation, AllocationMutationResult,
-        AllocationObservation, AllocationObservationResult, AllocationRuntimeError,
-        AllocationRuntimeSnapshot, AllocationStore, MAX_ALLOCATION_DOCUMENT_BYTES,
-        PreparedAllocationUpdate,
+        AllocationActivity, AllocationDocument, AllocationError, AllocationLearningInput,
+        AllocationLearningResult, AllocationLoadReport, AllocationLookupSnapshot,
+        AllocationMutation, AllocationMutationResult, AllocationObservation,
+        AllocationObservationResult, AllocationRuntimeError, AllocationRuntimeSnapshot,
+        AllocationStore, MAX_ALLOCATION_DOCUMENT_BYTES, PreparedAllocationUpdate,
     },
     config::AllocationsConfig,
     observability::{ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore},
@@ -44,6 +44,9 @@ enum FailureOperation {
     Commit,
     Persist,
     Observe,
+    Expire,
+    Learn,
+    LearnCapacity,
 }
 
 #[derive(Debug)]
@@ -53,6 +56,8 @@ struct RuntimeState {
     persisted_version: Option<u64>,
     dirty: bool,
     reported_failure: Option<(FailureOperation, u64)>,
+    learning_header_seen: bool,
+    headerless_learning_calls: u64,
 }
 
 struct Inner {
@@ -72,6 +77,8 @@ struct Inner {
     stop_notify: Arc<Notify>,
     #[cfg(test)]
     write_pause: StdMutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    expiry_failure: StdMutex<Option<AllocationError>>,
 }
 
 /// Runtime owner for one router. Clones share one fresh store and one serialized
@@ -83,13 +90,13 @@ pub struct AllocationsRuntime {
 
 /// Acquire before the session gate and retain until that evaluation finishes.
 /// The permit is an evaluation ticket, not the `operation` mutex (owner
-/// Evaluations run concurrently, and publications, captures and dashboard reads
-/// do not wait for an in-flight judge call. Each usage method locks `operation`
-/// only for its synchronous update; its one await is that lock, before any
-/// write, so cancellation cannot separate a committed count from its dirty
-/// marker or require a detached observation queue. Call the methods holding no
-/// config, policy or other publisher-side guard: a publication holds
-/// `operation` while it takes those.
+/// #3535, fix 2): evaluations run concurrently, and publications, captures
+/// and dashboard reads do not wait for an in-flight judge call. Each usage
+/// method locks `operation` only for its synchronous update; its one await is
+/// that lock, before any write, so cancellation cannot separate a committed
+/// count from its dirty marker or require a detached observation queue.
+/// Call the methods holding no config, policy or other publisher-side guard:
+/// a publication holds `operation` while it takes those.
 pub struct AllocationEvaluationPermit {
     runtime: AllocationsRuntime,
     _ticket: OwnedRwLockReadGuard<()>,
@@ -100,7 +107,7 @@ pub struct AllocationEvaluationPermit {
 ///   messages and responses handlers);
 /// - after releasing the writer, with no config or policy guard held, so a
 ///   wait behind a publication or persistence does not hold the writer (hook
-///   gateway and MCP owner). `capture` compares the snapshot with
+///   gateway and MCP owner, owner #3535). `capture` compares the snapshot with
 ///   the admitted config by full equality, and the caller rechecks its
 ///   template generation; a publication in between makes it admit again.
 ///
@@ -130,6 +137,8 @@ pub(crate) enum AllocationFailure {
     OwnerReported,
     /// The standalone gateway could not obtain an owner's safe response.
     OwnerUnavailable,
+    /// The IPC exchange with the local owner timed out while evaluating.
+    OwnerTimedOut,
 }
 
 pub(crate) const ALLOCATION_UNAVAILABLE_MESSAGE: &str =
@@ -154,6 +163,12 @@ impl AllocationFailure {
                 "mcp.owner.transport_unavailable",
                 "mcp_gateway",
                 serde_json::json!("owner_unavailable"),
+            ),
+            Self::OwnerTimedOut => (
+                crate::mcp_gateway::owner::TIMEOUT_MESSAGE,
+                "mcp.owner.evaluation_timeout",
+                "mcp_gateway",
+                serde_json::json!("owner_timed_out"),
             ),
             _ => return,
         };
@@ -277,6 +292,59 @@ impl AllocationEvaluationPermit {
         }
     }
 
+    /// Count real, eligible tool-call evaluations across all request pipelines.
+    /// Warn once per runtime after 32 without an explicit client session header.
+    pub(crate) async fn note_learning_session(&mut self, explicit: bool) {
+        let mut state = self.state().await;
+        if explicit {
+            state.learning_header_seen = true;
+        } else if !state.learning_header_seen {
+            state.headerless_learning_calls = state.headerless_learning_calls.saturating_add(1);
+            if state.headerless_learning_calls == 32 {
+                tracing::warn!(
+                    module = "allocations",
+                    judge_eligible_calls = 32,
+                    "Smart judge learning has received no explicit session headers; headerless clients cannot create learned allocations"
+                );
+            }
+        }
+    }
+
+    /// Record a real judge result under the operation guard, excluded from
+    /// publications and persistence. The core verifies the request view and
+    /// hashes explicit session identifiers; no raw session or caller-controlled
+    /// learning row reaches persistence. A view older than a config change or a
+    /// promotion of its grant retires without mutation.
+    pub async fn learn_from_judge(
+        &mut self,
+        view: &AllocationLookupSnapshot,
+        input: AllocationLearningInput<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<AllocationLearningResult, AllocationRuntimeError> {
+        let mut state = self.state().await;
+        match self.runtime.inner.store.learn_from_judge(view, input, now) {
+            Ok(result) => {
+                state.dirty |= result.changed;
+                Ok(result)
+            }
+            Err(error) => {
+                let version = self.runtime.inner.store.snapshot().version;
+                report_failure(
+                    &self.runtime.inner,
+                    &mut state,
+                    if error == AllocationError::Capacity {
+                        FailureOperation::LearnCapacity
+                    } else {
+                        FailureOperation::Learn
+                    },
+                    version,
+                    Some(allocation_error_reason(error)),
+                );
+                Err(error.into())
+            }
+        }
+    }
+
     pub async fn observe_effective(
         &mut self,
         observation: AllocationObservation,
@@ -302,6 +370,7 @@ impl AllocationEvaluationPermit {
                     &mut state,
                     FailureOperation::Observe,
                     version,
+                    Some(allocation_error_reason(error)),
                 );
                 Err(error.into())
             }
@@ -356,6 +425,8 @@ impl AllocationsRuntime {
                     persisted_version: None,
                     dirty: false,
                     reported_failure: None,
+                    learning_header_seen: false,
+                    headerless_learning_calls: 0,
                 })),
                 tickets: Arc::new(RwLock::new(())),
                 writer_started: AtomicBool::new(false),
@@ -363,6 +434,8 @@ impl AllocationsRuntime {
                 stop_notify: Arc::new(Notify::new()),
                 #[cfg(test)]
                 write_pause: StdMutex::new(None),
+                #[cfg(test)]
+                expiry_failure: StdMutex::new(None),
             }),
         }
     }
@@ -510,6 +583,7 @@ impl AllocationsRuntime {
                             &mut guard,
                             FailureOperation::Load,
                             before.version,
+                            Some("storage_read"),
                         );
                         return Err(AllocationRuntimeError::StorageRead);
                     }
@@ -533,6 +607,7 @@ impl AllocationsRuntime {
                         &mut guard,
                         FailureOperation::Load,
                         before.version,
+                        Some(allocation_error_reason(error)),
                     );
                 }
                 return Err(error.into());
@@ -575,13 +650,14 @@ impl AllocationsRuntime {
     ) -> Result<AllocationPublicationGuard, AllocationRuntimeError> {
         let version = match self.inner.store.commit_configuration(prepared.update) {
             Ok(version) => version,
-            Err(_) => {
+            Err(error) => {
                 let version = self.inner.store.snapshot().version;
                 report_failure(
                     &self.inner,
                     &mut prepared.guard,
                     FailureOperation::Commit,
                     version,
+                    Some(allocation_error_reason(error)),
                 );
                 return Err(AllocationRuntimeError::TaskFailed);
             }
@@ -731,19 +807,95 @@ impl AllocationsRuntime {
             }
         };
         let guard = self.inner.operation.clone().lock_owned().await;
-        let _guard = self.flush_owned(guard).await?;
-        Ok(())
+        self.maintain_owned(guard, Utc::now()).await
     }
 
-    /// Persist admitted manual edits and effective usage observations. A clean
-    /// tick performs no document clone or filesystem write.
-    async fn flush_pending(&self) -> Result<(), AllocationRuntimeError> {
+    /// Retire expired learning streaks with the same serialization and coalesced
+    /// writer as API edits and effective observations. A clean tick performs no
+    /// document clone or filesystem write.
+    async fn maintain_and_flush(&self, now: DateTime<Utc>) -> Result<(), AllocationRuntimeError> {
         let guard = self.inner.operation.clone().lock_owned().await;
         if self.inner.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.maintain_owned(guard, now).await
+    }
+
+    async fn maintain_owned(
+        &self,
+        mut guard: OwnedMutexGuard<RuntimeState>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AllocationRuntimeError> {
+        let expiry = self.expire_owned(&mut guard, now);
+        // A failed sweep must not discard an earlier admitted edit or usage
+        // update. Flush that dirty revision even when expiry cannot advance it.
+        if let Err(error) = expiry {
+            let reason = match error {
+                AllocationRuntimeError::Invalid { error } => Some(allocation_error_reason(error)),
+                _ => Some("task_failed"),
+            };
+            let runtime = self.clone();
+            // Own the failure continuation as well as its write: cancelling
+            // the waiter must not lose the operational error after persistence.
+            // Only the exceptional path adds a task to the coalescing loop.
+            return match tokio::spawn(async move {
+                let mut guard = runtime.flush_owned(guard).await?;
+                let version = runtime.inner.store.snapshot().version;
+                report_failure(
+                    &runtime.inner,
+                    &mut guard,
+                    FailureOperation::Expire,
+                    version,
+                    reason,
+                );
+                Err(error)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    let mut guard = self.inner.operation.lock().await;
+                    let version = self.inner.store.snapshot().version;
+                    report_failure(
+                        &self.inner,
+                        &mut guard,
+                        FailureOperation::Expire,
+                        version,
+                        Some("task_failed"),
+                    );
+                    Err(AllocationRuntimeError::TaskFailed)
+                }
+            };
+        }
         let _guard = self.flush_owned(guard).await?;
         Ok(())
+    }
+
+    fn expire_owned(
+        &self,
+        state: &mut RuntimeState,
+        now: DateTime<Utc>,
+    ) -> Result<(), AllocationRuntimeError> {
+        if !state.ready {
+            return Ok(());
+        }
+        let sweep = || self.inner.store.expire_learning_streaks(now);
+        #[cfg(test)]
+        let result = self
+            .inner
+            .expiry_failure
+            .lock()
+            .unwrap()
+            .map_or_else(sweep, Err);
+        #[cfg(not(test))]
+        let result = sweep();
+        match result {
+            Ok(changed) => {
+                state.dirty |= changed != 0;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn flush_owned(
@@ -765,7 +917,13 @@ impl AllocationsRuntime {
             Err(_) => {
                 let mut state = self.inner.operation.lock().await;
                 let version = self.inner.store.snapshot().version;
-                report_failure(&self.inner, &mut state, FailureOperation::Persist, version);
+                report_failure(
+                    &self.inner,
+                    &mut state,
+                    FailureOperation::Persist,
+                    version,
+                    Some("task_failed"),
+                );
                 Err(AllocationRuntimeError::TaskFailed)
             }
         }
@@ -785,6 +943,7 @@ impl AllocationsRuntime {
                     &mut guard,
                     FailureOperation::Persist,
                     snapshot.version,
+                    Some("serialize_failed"),
                 );
                 return Err(AllocationRuntimeError::StorageWrite);
             }
@@ -800,6 +959,7 @@ impl AllocationsRuntime {
                 &mut guard,
                 FailureOperation::Persist,
                 snapshot.version,
+                Some("storage_write"),
             );
             return Err(AllocationRuntimeError::StorageWrite);
         }
@@ -842,7 +1002,7 @@ async fn persistence_loop(weak: Weak<Inner>, stop: Arc<Notify>) {
                 let Some(inner) = weak.upgrade() else { break; };
                 if inner.stopped.load(Ordering::Acquire) { break; }
                 let runtime = AllocationsRuntime { inner };
-                let _ = runtime.flush_pending().await;
+                let _ = runtime.maintain_and_flush(Utc::now()).await;
             }
         }
     }
@@ -885,11 +1045,32 @@ pub fn sidecar_path(config_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn allocation_error_reason(error: AllocationError) -> &'static str {
+    match error {
+        AllocationError::Disabled => "Disabled",
+        AllocationError::Conflict { .. } => "Conflict",
+        AllocationError::NotFound => "NotFound",
+        AllocationError::BoundExceeded => "BoundExceeded",
+        AllocationError::InvalidEntry => "InvalidEntry",
+        AllocationError::InvalidPattern => "InvalidPattern",
+        AllocationError::InvalidTemplate => "InvalidTemplate",
+        AllocationError::NonParameterizableEngine => "NonParameterizableEngine",
+        AllocationError::HardSafetyFloor => "HardSafetyFloor",
+        AllocationError::ScopeChange => "ScopeChange",
+        AllocationError::Capacity => "Capacity",
+        AllocationError::UnsupportedSchema => "UnsupportedSchema",
+        AllocationError::InvalidDocument => "InvalidDocument",
+        AllocationError::VersionExhausted => "VersionExhausted",
+        AllocationError::CounterExhausted => "CounterExhausted",
+    }
+}
+
 fn report_failure(
     inner: &Inner,
     state: &mut RuntimeState,
     operation: FailureOperation,
     version: u64,
+    reason: Option<&'static str>,
 ) {
     if state.reported_failure == Some((operation, version)) {
         return;
@@ -920,7 +1101,33 @@ fn report_failure(
             "allocations.observe_failed",
             "observe",
         ),
+        FailureOperation::Expire => (
+            ErrorCategory::InternalError,
+            "Expired allocation learning streaks could not be cleared; the existing state was retained.",
+            "allocations.expire_failed",
+            "expire",
+        ),
+        FailureOperation::Learn => (
+            ErrorCategory::InternalError,
+            "The judge result could not update allocation learning; the existing state was retained.",
+            "allocations.learn_failed",
+            "learn",
+        ),
+        FailureOperation::LearnCapacity => (
+            ErrorCategory::ConfigError,
+            "Allocation learning has reached its configured capacity; existing entries were preserved.",
+            "allocations.learn_capacity",
+            "learn",
+        ),
     };
+    let mut metadata = serde_json::json!({
+        "component": "allocations",
+        "operation": operation_name,
+        "terminal": !matches!(operation, FailureOperation::Learn | FailureOperation::LearnCapacity),
+    });
+    if let (Some(reason), Some(object)) = (reason, metadata.as_object_mut()) {
+        object.insert("reason".into(), serde_json::Value::String(reason.into()));
+    }
     inner
         .error_store
         .lock()
@@ -928,16 +1135,16 @@ fn report_failure(
         .push(
             ErrorReport::new(
                 category,
-                ErrorSeverity::Error,
+                if operation == FailureOperation::LearnCapacity {
+                    ErrorSeverity::Warning
+                } else {
+                    ErrorSeverity::Error
+                },
                 message.into(),
                 String::new(),
             )
             .with_fingerprint(fingerprint)
-            .with_metadata(serde_json::json!({
-                "component": "allocations",
-                "operation": operation_name,
-                "terminal": true,
-            })),
+            .with_metadata(metadata),
         );
 }
 

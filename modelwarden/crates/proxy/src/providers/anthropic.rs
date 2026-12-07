@@ -18,7 +18,7 @@ impl ProviderHandler for AnthropicHandler {
                             text_parts.push(text.to_owned());
                         }
                     }
-                    Some("tool_use") => {
+                    Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
                         if let Some(name) = block.get("name").and_then(Value::as_str) {
                             let call_id = block
                                 .get("id")

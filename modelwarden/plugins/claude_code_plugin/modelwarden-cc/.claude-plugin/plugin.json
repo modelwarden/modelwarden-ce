@@ -16,7 +16,7 @@
     "proxy_url": {
       "type": "string",
       "title": "ModelWarden proxy address",
-      "description": "Leave empty to use the ModelWarden proxy running on this computer (found automatically). Set it only for a proxy elsewhere, for example https://modelwarden.internal:3758."
+      "description": "Leave empty to use the ModelWarden proxy running on this computer (found automatically). Set it only for a proxy elsewhere, for example https://proxy.example.test."
     },
     "client_api_key": {
       "type": "string",
@@ -44,13 +44,13 @@
     "send_host_identity": {
       "type": "boolean",
       "title": "Send this computer's name and the project folder",
-      "description": "On (default): each tool call also carries this computer's host name and Claude Code's project folder, so ModelWarden's Audit and Logs pages can tell your terminals and machines apart. They are shown there only and never change a decision. Off: neither is sent; the working directory and session are still sent.",
+      "description": "On (default): each tool call also carries this computer's host name and Claude Code's project folder, so ModelWarden's audit log (audit.log_dir) can tell your terminals and machines apart. They are recorded there only and never change a decision. Off: neither is sent; the working directory and session are still sent.",
       "default": true
     },
     "fail_open": {
       "type": "boolean",
       "title": "Allow tool calls when ModelWarden is unreachable",
-      "description": "Off (default): tool calls are blocked while ModelWarden cannot be reached. On: they run unchecked.",
+      "description": "Off (default): tool calls are blocked while ModelWarden cannot be reached. On: they run unchecked. A broken plugin install (the check cannot start or times out) still blocks calls on Claude Code 2.1.295 and later.",
       "default": false
     }
   }

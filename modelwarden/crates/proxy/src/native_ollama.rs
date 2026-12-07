@@ -7,7 +7,7 @@ pub(crate) mod client_stream;
 mod transport;
 #[cfg(test)]
 pub(crate) use transport::response_format;
-pub(crate) use transport::{forward, is_native, native_endpoint};
+pub(crate) use transport::{forward, is_native, native_endpoint, prepare_native_request};
 
 #[cfg(test)]
 mod tests;

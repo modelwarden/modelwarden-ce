@@ -122,7 +122,11 @@ fn admitted(state: &AppState) -> SafetyPipeline {
     state
         .pipeline_templates
         .current()
-        .request_pipeline(state.behavioral.snapshot(), CapacityPolicy::fail_fast())
+        .request_pipeline(
+            state.behavioral.snapshot(),
+            CapacityPolicy::fail_fast(),
+            crate::pipeline::EndpointCeiling::Unknown,
+        )
         .with_judge_concurrency(state.judge_concurrency.clone())
 }
 

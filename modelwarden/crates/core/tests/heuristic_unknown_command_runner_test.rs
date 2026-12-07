@@ -1,9 +1,9 @@
 //! A program ModelWarden does not know, with a shell, interpreter, privilege
-//! tool or command runner among its words, goes to the Judge (owner, Verifier/Judge
-//! "does it only work for RTK? will the next RTK also bypass it?"). Before this
-//! row, `mwrapx bash -lc '…'` was allowed unjudged while the same command
-//! without the wrapper was flagged. Test strings only; nothing here runs a
-//! shell.
+//! tool or command runner among its words, goes to the Judge (owner, Reviewer/Judge
+//! #2026, 2026-10-25: "does it only work for RTK? will the next RTK also bypass
+//! it?"). Before this row, `mwrapx bash -lc '…'` was allowed unjudged while the
+//! same command without the wrapper was flagged. Test strings only; nothing here
+//! runs a shell.
 use std::collections::BTreeMap;
 
 use mw_core::config::heuristics::PatternTier;
@@ -88,7 +88,7 @@ fn data_and_lookup_programs_keep_their_words_as_data() {
 
 #[test]
 fn search_tools_git_and_cargo_keep_their_words_as_data() {
-    // These went to the Judge after restart 62.
+    // Owner #2034 correction: these went to the Judge after restart 62.
     for command in [
         "rg sudo notes.md",
         "rg -n bash src",

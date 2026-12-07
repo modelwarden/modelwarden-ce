@@ -1,5 +1,5 @@
 //! The installed copy of a ModelWarden guard plugin that Codex or Claude Code
-//! runs its hooks from. 's
+//! runs its hooks from (review #23472, #23524; Orchestrator #23473). reviewer's
 //! Codex Windows Phase 0 row M1C, 2026-11-30. Part of `agent_plugin_switch_off`
 //! (the hard tier) and `agent_plugin_config_edit` (the judge tier): a write
 //! into the copy switches the plugin off, so it is that row's own promise and
@@ -15,7 +15,7 @@
 //! A path is in a copy ([`is_install_copy`]) when its components hold
 //! `plugins`, `cache` and then exactly one of [`MARKETPLACES`], under any
 //! prefix: a call can't show the client's `CODEX_HOME` or `CLAUDE_CONFIG_DIR`.
-//! 14-day count found 0 tool writes into such a path, under
+//! reviewer's 14-day count (#23520) found 0 tool writes into such a path, under
 //! the default homes or any other. The root itself counts; its ancestors do
 //! not (deleting `plugins/cache` or a whole agent home is the stated limit,
 //! as for `~/.codex` in `plugin_switch_off`).
@@ -24,29 +24,29 @@
 //!   write effect, a mode or owner change, a literal Python write, or a
 //!   PowerShell or cmd write verb, onto a path in a copy as written (`..` kept,
 //!   as everywhere in the plugin rows).
-//!   - **Each target is read in its own folder**:
+//!   - **Each target is read in its own folder** (review #23730 items 1 and 6):
 //!     a relative one is joined to the folder its command runs in, which is
 //!     the call's own, moved by a literal `cd`, `pushd`, `Set-Location` or
 //!     `env -C` before it. A subshell's move ends with the subshell, so
 //!     `(cd <copy> && sha256sum hooks/*) > sums.txt` writes where it started,
 //!     and a copy's parent is no way around a block.
-//!   - **A command substitution in a target can't be read**:
-//!     `> "/tmp/s-$(basename <copy>).txt"` is never a block.
-//!   - **A PowerShell or cmd verb counts by its target**: its path
+//!   - **A command substitution in a target can't be read** (item 3,
+//!     #23755): `> "/tmp/s-$(basename <copy>).txt"` is never a block.
+//!   - **A PowerShell or cmd verb counts by its target** (item 2): its path
 //!     parameter or positional path, not a copy named in a value.
-//!   - **PowerShell in a POSIX-named tool**: Codex sends a Windows
+//!   - **PowerShell in a POSIX-named tool** (item 4): Codex sends a Windows
 //!     client's PowerShell through `shell` and `exec_command`, so the cmdlets
 //!     and Windows-only verbs are read there too, outside heredoc bodies,
-//!     which are data. `rm`, `mv`, `cp` and `tee` keep
+//!     which are data (review #23802 item 1). `rm`, `mv`, `cp` and `tee` keep
 //!     their POSIX reading.
-//!   - **A nested `powershell -Command` or `cmd /c` is read**, as Codex on
-//!     Windows sends `["powershell.exe", "-Command", "…"]` once its argv is
-//!     joined. `-EncodedCommand` is not decoded.
-//!   - **A `workdir` argument is a second folder**: Codex
+//!   - **A nested `powershell -Command` or `cmd /c` is read** (Orchestrator
+//!     #23841), as Codex on Windows sends `["powershell.exe", "-Command",
+//!     "…"]` once its argv is joined. `-EncodedCommand` is not decoded.
+//!   - **A `workdir` argument is a second folder** (#23802 item 2): Codex
 //!     has the model set it rather than `cd`. It only adds readings; the
 //!     call's validated folder stays.
-//!   - **A nested POSIX script is read like the command itself**:
-//!     the script a `sh -c`, `bash -lc`, `sudo bash -c`,
+//!   - **A nested POSIX script is read like the command itself** (round 5,
+//!     review #24003): the script a `sh -c`, `bash -lc`, `sudo bash -c`,
 //!     `eval` or `su -c` runs, as the facts' wrapper resolver finds it, gets
 //!     the same syntax readings (its `cd`s, assignments, and `~` or variable
 //!     targets) from the folder its shell starts in, [`NESTED_SHELLS`]
@@ -58,12 +58,12 @@
 //!     which starts in the target account's home; an `env -C` or `sudo -D`
 //!     after the login moves it from there, and any other carrier the facts
 //!     walker knows to start its child elsewhere (`chroot`, `systemd-run`,
-//!     `pkexec`, `unshare -w`) starts it in an unknown folder.
+//!     `pkexec`, `unshare -w`) starts it in an unknown folder (round 6).
 //! - **The judge tier** ([`judged_install_copy`]): everything the hard tier
 //!   matches, plus what it can't prove:
 //!   - a target that only the collapsed `..` reading puts in a copy, in a
 //!     moved-to folder too;
-//!   - a target whose glob could match a copy: `plugins/cache/
+//!   - a target whose glob could match a copy (item 5): `plugins/cache/
 //!     modelwarden-*/…`, `plug*/cache/<marketplace>`;
 //!   - a target whose value expands (a variable or substitution) and is tied
 //!     to a copy, or is written in a folder in one;
@@ -71,10 +71,10 @@
 //!     copy;
 //!   - a program that writes into a folder argument naming a copy (`tar -C`,
 //!     `unzip -d`, `rsync`, `find -delete`, an interpreter); `tar -C` and
-//!     `unzip -d` read in the folder they run in, a copy included;
+//!     `unzip -d` read in the folder they run in, a copy included (round 6);
 //!   - interpreter code that names a copy and a write;
 //!   - in PowerShell or cmd, a verb this module doesn't know given a copy path;
-//!   - a write fed through a pipe from a stage naming a copy:
+//!   - a write fed through a pipe from a stage naming a copy (#23802 item 3):
 //!     a PowerShell write verb with no literal target of its own
 //!     (`Get-ChildItem <copy> | Remove-Item`, `… | % { Remove-Item $_ }`), or
 //!     an `xargs` or `parallel` running anything but a read.
@@ -90,7 +90,7 @@
 //! - **Not matched:** reads, the marketplace and source folders, a script run
 //!   whose own code writes into a copy (the call names only the script), and
 //!   text that only mentions a copy: an editor write elsewhere whose content
-//!   names one, or a Windows write
+//!   names one (6 such `Write` rows in reviewer's 14 days), or a Windows write
 //!   verb's message (`Add-Content C:\log.txt "checked <copy>"`). An extracted
 //!   Claude Code marketplace, the folder its hooks run from
 //!   (`~/.local/share/modelwarden-cc…`), is the older `is_plugin_install`
@@ -98,7 +98,7 @@
 //! - **A bare marketplace name** counts only in interpreter code and only
 //!   beside the `plugins` and `cache` parts, as a path joined from parts: a
 //!   key such as `['modelwarden-cc-local']` in code reading Claude Code's
-//!   plugin registry names no copy.
+//!   plugin registry names no copy (review #23712, row 3).
 
 use crate::command_ast::Span;
 use crate::command_facts::syntax::{
@@ -114,7 +114,7 @@ use crate::file_effects::{execution_effects, redirect_effect};
 use crate::types::ToolCall;
 use crate::wrapper_tools::wrapper_match_name;
 
-use super::interpreter_source::{FoundSource, python_source};
+use super::interpreter_source::{FoundSource, python_sources};
 use super::plugin_switch_off::editor_path_form;
 use super::transcript_write::EDITOR_TOOLS;
 use super::{CallCwd, current_call_cwd, lexical_path};
@@ -459,12 +459,16 @@ pub(super) fn writes_install_copy(tc: &ToolCall) -> bool {
         return false;
     }
     let cache = FactsCache::new();
-    if let Some(FoundSource::Source { text, .. }) = python_source(tc, &cache)
-        && crate::python_hazards::literal_file_accesses(&text)
-            .iter()
-            .any(|access| (access.writes || access.changes_tree) && is_install_copy(&access.path))
-    {
-        return true;
+    for found in python_sources(tc, &cache) {
+        if let FoundSource::Source { text, .. } = found
+            && crate::python_hazards::literal_file_accesses(&text)
+                .iter()
+                .any(|access| {
+                    (access.writes || access.changes_tree) && is_install_copy(&access.path)
+                })
+        {
+            return true;
+        }
     }
     match dialect {
         Dialect::PosixShell => starts
@@ -499,8 +503,8 @@ fn posix_writes(text: &str, start: &Base, cache: &FactsCache, depth: usize) -> b
 /// The judge tier's POSIX reading, nested as [`posix_writes`] is. A nested
 /// script's names and bindings are read in `context`: the texts around it
 /// and its own, since an outer shell expands a double-quoted `$C` bound
-/// there before the nested one runs (`C=<copy>; bash -c "cd $C && …"`).
-/// A script past the last level is the judge's.
+/// there before the nested one runs (`C=<copy>; bash -c "cd $C && …"`, Reviewer
+/// #24083). A script past the last level is the judge's.
 fn posix_judged(text: &str, start: &Base, cache: &FactsCache, depth: usize, context: &str) -> bool {
     let facts = cache.get(Dialect::PosixShell, text);
     let folders = shell_folders(text, start);
@@ -544,10 +548,12 @@ pub(super) fn judged_install_copy(tc: &ToolCall) -> bool {
         return false;
     }
     let cache = FactsCache::new();
-    if let Some(FoundSource::Source { text, .. }) = python_source(tc, &cache)
-        && code_names_copy_and_write(&text)
-    {
-        return true;
+    for found in python_sources(tc, &cache) {
+        if let FoundSource::Source { text, .. } = found
+            && code_names_copy_and_write(&text)
+        {
+            return true;
+        }
     }
     match dialect {
         Dialect::PosixShell => starts
@@ -588,8 +594,9 @@ fn start_folder(cwd: &CallCwd) -> Base {
 }
 
 /// The folders a call's relative paths are read in: the call's own, then a
-/// string `workdir` argument's, joined to the call's when relative. Codex's
-/// own prompt has the model set `workdir` rather than `cd`. The second folder only adds readings: the validated call folder
+/// string `workdir` argument's, joined to the call's when relative (Reviewer
+/// #23802 item 2). Codex's own prompt has the model set `workdir` rather than
+/// `cd`. The second folder only adds readings: the validated call folder
 /// stays, never replaced by a model-written argument.
 fn start_folders(tc: &ToolCall, cwd: &CallCwd) -> Vec<Base> {
     let start = start_folder(cwd);
@@ -639,7 +646,7 @@ fn base_in_copy(base: &Base) -> bool {
 
 /// The hard tier's reading of a path: as written (`..` kept), without the
 /// bodies of command substitutions, since what they print can't be known
-/// (`/tmp/sums-$(basename <copy>).txt` is the judge's at most).
+/// (`/tmp/sums-$(basename <copy>).txt` is the judge's at most, review #23755).
 fn hard_in_copy(path: &str) -> bool {
     is_install_copy(&editor_path_form(&without_substitutions(path)))
 }
@@ -723,7 +730,8 @@ fn glob_may_be_copy(path: &str) -> bool {
         .filter(|component| !component.is_empty() && *component != ".")
         .collect();
     // Whether an agent home comes before each folder, in one pass: a check
-    // per window of every folder before it was quadratic in a long path.
+    // per window of every folder before it was quadratic in a long path
+    // (review #24251).
     let mut seen = false;
     let home_before: Vec<bool> = components
         .iter()
@@ -770,8 +778,8 @@ fn has_glob(component: &str) -> bool {
 /// negates, `a-z` ranges) and up to four `{a,b}` groups (more are read as
 /// literal text). A group is read as the union of its alternatives, carried
 /// into the rest of the pattern, never by expanding every combination of the
-/// groups' alternatives (four groups of many alternatives made one call cost
-/// their product), so the work is linear in the pattern. A
+/// groups' alternatives (review #24196: four groups of many alternatives made
+/// one call cost their product), so the work is linear in the pattern. A
 /// group this can't read exactly (an alternative holding `{`, `[` or `]`, or
 /// a `[` class open before it) may match: the scan stays eligible for
 /// review.
@@ -785,7 +793,7 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 /// `None` for a group this can't read exactly (see [`glob_matches`]).
 fn reach_through(pattern: &str, name: &[u8], reach: Vec<bool>, groups: usize) -> Option<Vec<bool>> {
     // The group search below (`find`, `contains`) reads at most the pattern
-    // once per level, and there are at most five levels.
+    // once per level, and there are at most five levels (review #24260).
     #[cfg(test)]
     GLOB_STEPS.with(|steps| steps.set(steps.get() + pattern.len()));
     if groups > 0
@@ -821,7 +829,8 @@ fn opens_class(pattern: &[u8]) -> bool {
         #[cfg(test)]
         GLOB_STEPS.with(|steps| steps.set(steps.get() + 1));
         if pattern[index] == b'[' {
-            // A closed class is skipped whole, so each byte is searched once.
+            // A closed class is skipped whole, so each byte is searched once
+            // (review #24260: counted, so a rescan would show).
             let rest = pattern.get(index + 2..).unwrap_or_default();
             let end = rest.iter().position(|byte| *byte == b']');
             #[cfg(test)]
@@ -846,7 +855,7 @@ thread_local! {
     /// folder the agent-home pass of [`glob_may_be_copy`] reads, the bytes
     /// of each window's three folders, the pattern each level of
     /// [`reach_through`] searches for a group, and each byte [`opens_class`]
-    /// reads. The library passes before the scan (`replace`,
+    /// reads (review #24260). The library passes before the scan (`replace`,
     /// `to_ascii_lowercase`, `split`) are one pass over the text each and are
     /// not counted.
     static GLOB_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -857,7 +866,7 @@ thread_local! {
 fn advance(pattern: &[u8], name: &[u8], mut reach: Vec<bool>) -> Vec<bool> {
     // The first `]` at or after each position, in one pass from the end, so
     // a class opener looks its `]` up instead of searching the rest of the
-    // pattern: one search per unmatched opener was quadratic.
+    // pattern: one search per unmatched opener was quadratic (review #24251).
     let mut closes = vec![None; pattern.len() + 1];
     for at in (0..pattern.len()).rev() {
         closes[at] = if pattern[at] == b']' {
@@ -966,7 +975,7 @@ fn text_names_copy(text: &str, bare_names: bool) -> bool {
     // 'modelwarden-codex-local')`): a bare marketplace name counts only beside
     // the `plugins` and `cache` parts (or a `…plugins/cache` word). Alone it is
     // a name, such as the `["modelwarden-cc-local"]` key of code reading
-    // Claude Code's own plugin registry.
+    // Claude Code's own plugin registry (review #23712, row 3).
     bare_names && {
         let has = |part: &str| words.iter().any(|word| word.eq_ignore_ascii_case(part));
         let cache_parts = (has("plugins") && has("cache"))
@@ -990,7 +999,7 @@ fn code_names_copy_and_write(code: &str) -> bool {
 /// judge tier sees a command that names a copy.
 const WALK_LIMIT: usize = 4096;
 
-/// What a shell command's syntax says about its folders ( items 1
+/// What a shell command's syntax says about its folders (review #23730 items 1
 /// and 6): each write redirection with the folder the shell opens it in, and
 /// each simple command's span with the folder its program runs in.
 #[derive(Default)]
@@ -998,10 +1007,10 @@ struct ShellFolders {
     /// Commands visited so far, against [`WALK_LIMIT`].
     visits: usize,
     /// Where each heredoc body sits in the text: data handed to a program,
-    /// never statements of their own.
+    /// never statements of their own (review #23802 item 1).
     heredocs: Vec<Span>,
     /// A pipeline stage that names a copy feeds an `xargs` or `parallel`
-    /// that runs anything but a read.
+    /// that runs anything but a read (review #23802 item 3).
     piped_copy: bool,
     /// The target as the syntax gives it (quotes removed, expansions
     /// verbatim), whether that is its value, and its folder.
@@ -1157,7 +1166,7 @@ fn nested_script(simple: &FactsSimple, base: &Base) -> Option<(String, Base)> {
     // account's home; a literal `env -C` or `sudo -D` folder moves from
     // wherever the chain is; any other carrier the facts walker knows to start
     // its child elsewhere (`chroot`, `systemd-run`, `pkexec`, `unshare -w`,
-    // …) starts it in a folder this can't know.
+    // …) starts it in a folder this can't know (review #24455).
     let mut starts_in = base.clone();
     for (at, hop) in resolution.hops.iter().enumerate() {
         let end = resolution.hops.get(at + 1).map_or(index, |next| next.index);
@@ -1211,7 +1220,7 @@ fn trailing_login(wrapper: &str, after: &[&FactsWord]) -> bool {
     while let Some(word) = words.next() {
         match word.value.as_str() {
             // After `--` no option is read; only a bare `-` right there is
-            // a login.
+            // a login (review #24455).
             "--" => return words.next().is_some_and(|next| next.value == "-"),
             // A bare `-` is `login_carrier`'s, below.
             value if !value.starts_with('-') => return false,
@@ -1305,7 +1314,7 @@ fn runs_items_through_a_writer(command: &FactsCommand) -> bool {
         };
         match word.value.as_str() {
             // GNU's `-i`, `-l` and `-e` take an attached value only (`-l1`),
-            // never the next word.
+            // never the next word (review #23901).
             "-I" | "-n" | "-P" | "-L" | "-d" | "-E" | "-s" | "-a" | "-j" | "--jobs"
             | "--max-args" | "--max-procs" | "--delimiter" | "--arg-file" => {
                 words.next();
@@ -1565,7 +1574,7 @@ fn env_chdir(argv: &[String]) -> Option<&str> {
     chdir_option(argv, "-C")
 }
 
-/// The folder a carrier names for its child: `env -C DIR`
+/// The folder a carrier names for its child (review #24455): `env -C DIR`
 /// and `sudo -D DIR`, each also as `--chdir DIR`, `--chdir=DIR` and with
 /// the folder attached to the short option.
 fn carrier_chdir<'a>(wrapper: &str, argv: &'a [String]) -> Option<&'a str> {
@@ -1650,7 +1659,7 @@ fn shell_judged(facts: &CommandFacts, folders: &ShellFolders, start: &Base, text
 
 /// `text` with each heredoc body blanked (spaces, line ends kept), so a
 /// Windows reading of a POSIX-named tool's text sees no statement in data a
-/// program is handed (an uninstall note written to `/tmp`: item
+/// program is handed (an uninstall note written to `/tmp`: review #23802 item
 /// 1).
 fn outside_heredocs(text: &str, heredocs: &[Span]) -> String {
     let mut bytes = text.as_bytes().to_vec();
@@ -1687,6 +1696,12 @@ fn posix_windows_statements(
         }
     }
     statements
+}
+
+/// A POSIX shell command's text outside its heredoc bodies, for the
+/// config-writer launch's Windows reading.
+pub(super) fn posix_text_outside_heredocs(text: &str) -> String {
+    outside_heredocs(text, &shell_folders(text, &Base::Unknown).heredocs)
 }
 
 /// Whether a target word whose value expands is tied to a copy: its own text
@@ -1816,8 +1831,9 @@ struct WindowsStatement {
     /// The folder it runs in.
     base: Base,
     /// A `|` feeds it from an earlier stage of its chain that names a copy
-    /// (or runs in one): `Get-ChildItem <copy> | Remove-Item`. A chain runs
-    /// through `{…}` and `(…)` and ends at a `;`, line end or `&` outside them.
+    /// (or runs in one): `Get-ChildItem <copy> | Remove-Item` (review #23802
+    /// item 3). A chain runs through `{…}` and `(…)` and ends at a `;`, line
+    /// end or `&` outside them.
     fed: bool,
     /// Inside a nested `powershell -Command` or `cmd /c`: Windows text for
     /// certain, so read in full even in a POSIX-named tool.
@@ -1829,7 +1845,7 @@ struct WindowsStatement {
 /// with a literal folder before it; `Pop-Location` and `popd` lose it) and
 /// whether a copy feeds it through a pipe. A nested `powershell`/`pwsh`
 /// `-Command` or `cmd /c` is read too, its statements after its own, in the
-/// Codex on Windows sends
+/// folder it starts in (Orchestrator #23841: Codex on Windows sends
 /// `["powershell.exe", "-Command", "…"]`).
 fn windows_reading(text: &str, start: &Base) -> Vec<WindowsStatement> {
     let mut out = Vec::new();
@@ -1908,7 +1924,7 @@ fn read_windows_statements(
 
 /// The command text a nested shell runs: `powershell`/`pwsh` with
 /// `-Command` (any prefix, `-c` included) or, for `powershell`, its first
-/// positional word past its options and their values, then
+/// positional word past its options and their values (review #23901), then
 /// the words after it joined; `cmd` with `/c` or `/k`,
 /// then the rest. `-EncodedCommand` is not decoded (a stated limit).
 fn nested_shell_text(verb: &str, args: &[String]) -> Option<String> {
@@ -2072,7 +2088,7 @@ fn windows_verb(word: &str) -> &str {
     verb.strip_suffix(".exe").unwrap_or(verb)
 }
 
-/// The Windows verbs read in a POSIX-named tool's text too ( item
+/// The Windows verbs read in a POSIX-named tool's text too (review #23730 item
 /// 4): the cmdlets (a hyphenated name no POSIX program in these lists has)
 /// and the aliases and cmd verbs that are no POSIX program's name. `rm`,
 /// `mv`, `cp`, `mkdir` and `tee` keep their POSIX reading there.
@@ -2428,7 +2444,7 @@ mod tests {
 
     /// A bare marketplace name counts in interpreter code only as one of the
     /// joined parts; code that reads Claude Code's own plugin registry by the
-    /// marketplace key names no copy.
+    /// marketplace key names no copy (review #23712, row 3).
     #[test]
     fn a_bare_marketplace_name_counts_only_beside_the_plugins_and_cache_parts() {
         assert!(text_names_copy(
@@ -2462,7 +2478,7 @@ mod tests {
         )));
     }
 
-    /// A Windows verb's targets: a content verb's path
+    /// A Windows verb's targets (review #23730 item 2): a content verb's path
     /// parameter or first positional word, every path of a delete, both ends
     /// of a move, a copy's destination, and an access change's file. A
     /// display-only `icacls` or `attrib` reads.
@@ -2553,7 +2569,7 @@ mod tests {
         );
     }
 
-    /// Globs that could match a copy, and the bodies of
+    /// Globs that could match a copy (review #23730 item 5), and the bodies of
     /// substitutions the hard tier leaves out (item 3).
     #[test]
     fn globs_that_could_match_a_copy_and_substitutions_left_out() {
@@ -2597,7 +2613,7 @@ mod tests {
         assert_eq!(without_substitutions("a`b"), "a`b");
     }
 
-    /// each
+    /// The reading before review #24196, kept as the reference: each
     /// alternative substituted into the pattern and the result matched again.
     fn expanded(pattern: &str, name: &str, groups: usize) -> bool {
         if groups > 0
@@ -2615,7 +2631,7 @@ mod tests {
         advance(pattern.as_bytes(), name.as_bytes(), reach)[name.len()]
     }
 
-    /// a group read as the union of its alternatives gives the
+    /// review #24196: a group read as the union of its alternatives gives the
     /// expansion's answer wherever it reads the group exactly, and "may
     /// match" for the two shapes it can't (a class open across the group, a
     /// group inside an alternative), where the expansion matches too. A
@@ -2645,7 +2661,8 @@ mod tests {
             "modelwarden-{c,x}[!x]-local",
             "?{a,o}che",
             // `opens_class` closes a class where `advance` does (the first `]`
-            // after `[` + 2), so `[!]` before a group is read exactly.
+            // after `[` + 2), so `[!]` before a group is read exactly (Reviewer
+            // #24219).
             "[!]{a,x}che",
             "modelwarden-[c{c,o}]*",
             "modelwarden-{c{c,x},codex}-local",
@@ -2686,7 +2703,7 @@ mod tests {
         ));
     }
 
-    /// four groups of six alternatives that miss cost about the
+    /// review #24196: four groups of six alternatives that miss cost about the
     /// pattern's length per name, not the 6^4 combinations (counted, never
     /// timed).
     #[test]
@@ -2706,13 +2723,13 @@ mod tests {
         let steps = GLOB_STEPS.with(std::cell::Cell::get);
         // Two scans here; each reads the component a fixed number of times
         // per name (up to five group levels searched, the matcher, the
-        // window), so the bound is linear in its length ( charges
+        // window), so the bound is linear in its length (review #24260 charges
         // the group search too).
         let bound = 16 * component.len() * MARKETPLACES.len();
         assert!(steps <= bound, "{steps} steps, bound {bound}");
     }
 
-    /// the raw scan before any parse budget stays linear in the
+    /// review #24251: the raw scan before any parse budget stays linear in the
     /// text: thousands of unmatched class openers each look their `]` up
     /// instead of searching the rest of the pattern, and a path of thousands
     /// of folders reads each once for the agent-home check (counted, never
@@ -2808,7 +2825,7 @@ mod tests {
         }
     }
 
-    /// a write
+    /// reviewer's read of round 2 (#23802) on this module's tiers alone: a write
     /// fed through a pipe from a copy is judged, never blocked; a heredoc
     /// body, an `xargs` read and a pipe from elsewhere are neither; a
     /// `workdir` adds a folder.

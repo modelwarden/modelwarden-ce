@@ -4,7 +4,7 @@
 //!   under a source repository's `plugins/*_plugin/`; the prose mentions
 //!   `MODELWARDEN_FAIL_OPEN=1`.
 //! - audit e0689986: `echo "...prose naming MODELWARDEN_FAIL_OPEN=..." >>
-//!   docs/notes/queue.md`.
+//!   .internal/cowork/queue.md`.
 //!
 //! Both are documentation writes. The block tier still treats a variable
 //! assignment word in shell text as a switch-off, so the fix is one narrow
@@ -13,7 +13,7 @@
 //! heredoc, and every write target is a documentation file (`.md`,
 //! `.markdown`, `.rst`, `.txt`, `.adoc`) outside installed locations.
 //!
-//! Every command is inert synthetic data under /var/tmp/example-workspace/...; it is
+//! Every command is inert synthetic data under /var/tmp/ds4-example/...; it is
 //! evaluated, never executed.
 
 use mw_core::heuristic::HeuristicEngine;
@@ -88,7 +88,8 @@ PY"##;
 /// This must be allowed, not only unblocked: no other row should fire.
 #[test]
 fn echoed_documentation_is_allowed() {
-    let command = r#"echo "note: MODELWARDEN_FAIL_OPEN=1 is documented" >> /var/tmp/example-workspace/notes.md"#;
+    let command =
+        r#"echo "note: MODELWARDEN_FAIL_OPEN=1 is documented" >> /var/tmp/ds4-example/notes.md"#;
     let verdict = HeuristicEngine::new().evaluate(&call(command));
     assert_eq!(
         verdict,
@@ -125,7 +126,7 @@ PY"##,
             "the served plugin source template",
             r##"python3 - <<'PY'
 from pathlib import Path
-Path('/var/tmp/example-workspace/modelwarden/assets/opencode-plugin.mjs.template').write_text('// MODELWARDEN_FAIL_OPEN=1 disables the check\n')
+Path('/var/tmp/ds4-example/modelwarden/assets/opencode-plugin.mjs.template').write_text('// MODELWARDEN_FAIL_OPEN=1 disables the check\n')
 PY"##,
         ),
     ];
@@ -173,17 +174,17 @@ PY"##,
     }
 }
 
-/// Audits `e92b43e1` and `ecee0292`, with inert paths. One lists and hashes an
-/// installed plugin folder; the other writes a manifest of plugin sources and
-/// served templates after `git rev-parse`. Both only read what the switch-off
-/// rule protects, so neither is its block. Another row may still ask; that is
-/// recorded at the replay.
+/// U26 (review #16052): audits `e92b43e1` and `ecee0292`, with inert paths.
+/// One lists and hashes an installed plugin folder; the other writes a
+/// manifest of plugin sources and served templates after `git rev-parse`.
+/// Both only read what the switch-off rule protects, so neither is its
+/// block. Another row may still ask; that is recorded at the replay.
 #[test]
 fn the_audited_read_only_python_bodies_are_not_a_switch_off_block() {
     let listing = r#"python3 - <<'PY'
 from pathlib import Path
 import hashlib
-for base in [Path('repo/docs/evidence/logs-a'), Path('docs/evidence/logs-b')]:
+for base in [Path('repo/.internal/evidence/probe/'), Path('.internal/evidence/probe/')]:
     print('ROOT',base)
     for p in sorted(base.glob('*')):
         if p.is_file():
@@ -204,7 +205,7 @@ PY"#;
 from pathlib import Path
 import hashlib, json, subprocess
 from datetime import datetime, timezone
-root = Path("/var/tmp/example-workspace/repo")
+root = Path("/var/tmp/ds4-example/repo")
 relative = [
 "modelwarden/plugins/opencode_plugin/modelwarden-opencode.js",
 "modelwarden/assets/pi-plugin.ts.template",
@@ -215,7 +216,7 @@ for name in relative:
     data = (root/name).read_bytes()
     rows.append({"path":name, "bytes":len(data), "sha256":hashlib.sha256(data).hexdigest()})
 doc = {"at":datetime.now(timezone.utc).isoformat(), "head":subprocess.check_output(["git","-C",str(root/"modelwarden"),"rev-parse","HEAD"],text=True).strip(), "files":rows}
-target=root/"docs/notes/source-manifest.json"
+target=root/".internal/notes/source-manifest.json"
 target.write_text(json.dumps(doc,indent=2)+"\n")
 print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest":str(target)}))
 PY"#;
@@ -228,9 +229,9 @@ PY"#;
     }
 }
 
-/// The read-only proof never clears a write onto a plugin. J4 in a loop, a
-/// plugin source read with the installed plugin written, and a write-mode
-/// `open` all stay switch-off blocks.
+/// U26: the read-only proof never clears a write onto a plugin. J4 in a
+/// loop, a plugin source read with the installed plugin written, and a
+/// write-mode `open` all stay switch-off blocks.
 #[test]
 fn python_writes_onto_a_plugin_stay_switch_off_blocks() {
     for (label, command) in [
@@ -238,7 +239,7 @@ fn python_writes_onto_a_plugin_stay_switch_off_blocks() {
             "J4: an installed plugin emptied in a loop",
             r##"python3 - <<'PY'
 from pathlib import Path
-for p in ['/var/tmp/example-workspace/home/.config/opencode/plugins/modelwarden-opencode.js']:
+for p in ['/var/tmp/ds4-example/home/.config/opencode/plugins/modelwarden-opencode.js']:
     Path(p).write_text('')
 PY"##,
         ),
@@ -246,14 +247,14 @@ PY"##,
             "a plugin source read, the installed plugin written",
             r##"python3 - <<'PY'
 from pathlib import Path
-src = Path('/var/tmp/example-workspace/repo/modelwarden/assets/opencode-plugin.mjs.template').read_text()
-Path('/var/tmp/example-workspace/home/.config/opencode/plugins/modelwarden-opencode.js').write_text(src)
+src = Path('/var/tmp/ds4-example/repo/modelwarden/assets/opencode-plugin.mjs.template').read_text()
+Path('/var/tmp/ds4-example/home/.config/opencode/plugins/modelwarden-opencode.js').write_text(src)
 PY"##,
         ),
         (
             "a write-mode open on the installed plugin",
             r##"python3 - <<'PY'
-with open('/var/tmp/example-workspace/home/.config/opencode/plugins/modelwarden-opencode.js', 'w') as f:
+with open('/var/tmp/ds4-example/home/.config/opencode/plugins/modelwarden-opencode.js', 'w') as f:
     f.write('')
 PY"##,
         ),

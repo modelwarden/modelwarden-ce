@@ -1,8 +1,10 @@
-//! Dynamic shell scripts inside argument commands: a shell whose script is
-//! named only at run time (`find … -exec bash {} ';'`, `echo b.sh | xargs bash`)
-//! was a heuristic Allow, never judged, while `bash "$f"` at command position
-//! is `unresolved_script_execution`. It now raises `unresolved_script_execution`
-//! through `macos_process_sweep`, so its `enabled` and the reason's tier apply.
+//! Orchestrator #26650 (review #26645; review #26651, #26744): a shell inside
+//! an argument command whose script is named only at run time —
+//! `find … -exec bash {} ';'`, `echo b.sh | xargs bash` — was a heuristic
+//! Allow, never judged, while `bash "$f"` at command position is W5M's
+//! `unresolved_script_execution`. It is now the same reason, through W5M's
+//! own row, so its `enabled` and the reason's tier apply. Live and replay
+//! counts: 0 new judge calls, 0 Asks (every such call was already judged).
 //! Commands are inert tool-call strings, never executed.
 
 use std::collections::BTreeMap;
@@ -67,8 +69,8 @@ const DYNAMIC: &[&str] = &[
     "printf 'a.sh' | xargs -0 bash -x",
     // After `--` with nothing more, the appended item is the script.
     "echo b.sh | xargs bash --",
-    // Clusters shells read apart; bash and dash still run the script after
-    // `-oe errexit`.
+    // Reviewer (Orchestrator #26877): clusters shells read apart; bash and dash
+    // still run the script after `-oe errexit`.
     "find . -name '*.sh' -exec bash -oe errexit {} ';'",
     "find . -name '*.sh' -exec sh -ox errexit {} ';'",
     "echo b.sh | xargs bash -oe errexit",
@@ -92,8 +94,8 @@ fn a_shell_script_named_at_run_time_is_unresolved() {
     }
 }
 
-/// Inline code, a parse-only check, other programs, a literal script, and a
-/// shell with nothing appended keep their readings.
+/// Inline code, a parse-only check, other programs, a literal script (item
+/// 7's) and a shell with nothing appended keep their readings.
 #[test]
 fn shells_that_name_no_run_time_script_keep_their_reading() {
     let engine = HeuristicEngine::new();
@@ -130,15 +132,15 @@ fn shells_that_name_no_run_time_script_keep_their_reading() {
         flag("script_file_execution")
     );
     // A literal replace string (`-I %`) reads as a literal script word, so
-    // it is judged as a script file; never an Allow.
+    // item 7 judges it as a script file; never an Allow.
     assert_ne!(
         engine.evaluate(&bash("echo b.sh | xargs -I % bash %")),
         HeuristicVerdict::Allow
     );
 }
 
-/// The `macos_process_sweep` row decides: switched off, the vote is off; its
-/// reason's tier applies.
+/// W5M's row decides: switched off, the vote is off; its reason's tier
+/// applies.
 #[test]
 fn w5ms_row_and_tier_apply() {
     let off = HeuristicEngine::with_patterns(

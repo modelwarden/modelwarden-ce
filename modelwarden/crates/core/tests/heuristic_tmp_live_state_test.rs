@@ -340,11 +340,12 @@ fn rm_rf_system_user_row_keeps_generic_allowed_dirs() {
 
 #[test]
 fn rm_rf_system_facts_path_applies_the_same_rule() {
-    // A removal behind a wrapper chain (a facts program behind a wrapper is
-    // matched with the facts-only programs added to the effective commands).
-    // The legacy path reads the call text as a whole and stays exempt here; the
-    // facts path sees the removal's own operand — the live-state folder — and
-    // applies the same rule, so the call reaches the judge.
+    // A removal behind a wrapper chain (T8.1: a facts program behind a
+    // wrapper is matched with the facts-only programs added to the effective
+    // commands). The legacy path reads the call text as a whole and stays
+    // exempt here; the facts path sees the removal's own operand — the
+    // live-state folder — and applies the same rule, so the call reaches the
+    // judge.
     let program = removal_program();
     let flag = recursive_flag();
     assert_flag_exact(

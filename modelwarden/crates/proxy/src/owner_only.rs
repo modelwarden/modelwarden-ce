@@ -46,8 +46,21 @@ use crate::operator_auth::{AuthVia, OperatorAuthGrant};
 /// Stable machine-readable code of a refusal.
 pub const OWNER_ONLY_CODE: &str = "owner_only_setting";
 
+/// The programs the owner pinned for the judge (`judge.trusted_programs`).
+pub const TRUSTED_PROGRAMS_SETTING: &str = "judge.trusted_programs";
+
+/// Graduated self-protection auto-hardening mode (`self_protection.mode`).
+pub const SELF_PROTECTION_MODE_SETTING: &str = "self_protection.mode";
+
+/// Out-of-process server-side extension runner configuration (`extensions`).
+pub const EXTENSIONS_SETTING: &str = "extensions";
+
 /// Built-in heuristic rows whose replacement or tier only the owner changes.
-pub const OWNER_ONLY_ROWS: [&str; 2] = ["session_mode_command", "modelwarden_protected_file"];
+pub const OWNER_ONLY_ROWS: [&str; 3] = [
+    "session_mode_command",
+    "modelwarden_protected_file",
+    "modelwarden_config_writer_launch",
+];
 
 /// A candidate configuration that passed [`admit`] for the request that
 /// built it.
@@ -92,6 +105,15 @@ pub fn owner_only_changes(
     }
     if baseline.dashboard.step_up_actions != candidate.dashboard.step_up_actions {
         changes.push(crate::step_up::STEP_UP_SETTING.to_owned());
+    }
+    if baseline.judge.trusted_programs != candidate.judge.trusted_programs {
+        changes.push(TRUSTED_PROGRAMS_SETTING.to_owned());
+    }
+    if baseline.self_protection.mode != candidate.self_protection.mode {
+        changes.push(SELF_PROTECTION_MODE_SETTING.to_owned());
+    }
+    if baseline.extensions != candidate.extensions {
+        changes.push(EXTENSIONS_SETTING.to_owned());
     }
     changes
 }
@@ -163,7 +185,7 @@ pub fn check(
     let settings = owner_only_changes(baseline, candidate);
     let removals = crate::step_up::config_diff_actions(baseline, candidate);
     match grant.via() {
-        AuthVia::Disabled => Ok(()),
+        AuthVia::Disabled | AuthVia::OperatorToken => Ok(()),
         // No credential configured (finding 3): nobody is the owner, so any
         // write fails closed, even one touching no owner-only setting.
         AuthVia::Uninitialized => Err(OwnerOnlyRefusal {
@@ -200,7 +222,7 @@ pub fn require_session(
 ) -> Result<(), OwnerOnlyRefusal> {
     let settings = vec![setting.to_owned()];
     match grant.via() {
-        AuthVia::Disabled => Ok(()),
+        AuthVia::Disabled | AuthVia::OperatorToken => Ok(()),
         AuthVia::Session => {
             match crate::step_up::require_for_owner_only(grant, config, &settings) {
                 Ok(()) => Ok(()),

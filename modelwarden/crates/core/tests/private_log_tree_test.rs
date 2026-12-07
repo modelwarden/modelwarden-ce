@@ -3,8 +3,12 @@ use chrono::Local;
 use ed25519_dalek::SigningKey;
 use mw_core::audit::{AuditError, AuditLogger, ComponentLogger};
 use mw_core::audit_chain::{ChainVerifier, ChainedAuditEntry};
-use mw_core::config::{AuditChainConfig, AuditConfig, ModelWardenConfig};
+use mw_core::config::{
+    AuditChainConfig, AuditConfig, LogDrainConfig, LogDrainKind, ModelWardenConfig,
+};
 use mw_core::config_paths::{RuntimePathInputs, RuntimePlatform, resolve_runtime_paths};
+use mw_core::observability::diagnostic_journal::DiagnosticJournal;
+use mw_core::observability::{ReplayEntry, SessionReplayStore, current_unix_ms};
 use mw_core::sensitive_file::{
     create_private_directory, create_private_directory_tree, private_test_tempdir,
     write_protected_file_sync,
@@ -21,12 +25,16 @@ fn cold_root() -> (tempfile::TempDir, PathBuf) {
     (fixture, root)
 }
 
-fn config(root: &Path) -> AuditConfig {
+fn config(root: &Path, persist_enabled: bool) -> AuditConfig {
     AuditConfig {
         enabled: true,
+        retention_days: 7,
+        compress_after_days: 7,
         log_dir: root.to_string_lossy().into_owned(),
         log_allowed: true,
         log_denied: true,
+        persist_enabled,
+        fail_closed: false,
     }
 }
 
@@ -58,6 +66,7 @@ fn chain_config(fixture: &Path) -> AuditChainConfig {
     let key = fixture.join("synthetic-audit.key");
     write_protected_file_sync(&key, &[29; 32]).unwrap();
     AuditChainConfig {
+        enabled: true,
         checkpoint_every: 1,
         signing_key_path: key.to_string_lossy().into_owned(),
     }
@@ -81,30 +90,48 @@ fn assert_chain_continued(path: &Path) {
 }
 
 #[tokio::test]
-async fn fresh_default_log_tree_keeps_only_digest_evidence_across_restart() {
+async fn fresh_missing_log_tree_daily_history_survives_restart() {
+    // Daily-only is independent of chain constructors, which otherwise mask
+    // a missing directory-tree call in the actual daily append path.
     let (_fixture, root) = cold_root();
-    let logger = AuditLogger::new(config(&root), vec![]);
+    let logger = AuditLogger::new(config(&root, true), vec![]);
     logger.log(&event("first")).await.unwrap();
     drop(logger);
-    let logger = AuditLogger::new(config(&root), vec![]);
+    let logger = AuditLogger::new(config(&root, true), vec![]);
     logger.log(&event("second")).await.unwrap();
     drop(logger);
-    let entries = rows(&root.join("audit_chain_evidence.jsonl"));
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|entry| entry["event"].is_null()));
-    assert!(!daily_path(&root).exists());
+    assert_eq!(rows(&daily_path(&root)).len(), 2);
     assert!(!root.join("audit_chain.jsonl").exists());
+}
+
+#[tokio::test]
+async fn fresh_missing_log_tree_full_chain_reloads_from_disk() {
+    let (fixture, root) = cold_root();
+    let chain = chain_config(fixture.path());
+    let logger = AuditLogger::try_new_with_chain(config(&root, true), chain.clone(), vec![])
+        .expect("full chain must provision its cold root");
+    logger.log(&event("first")).await.unwrap();
+    // No writer Arc escapes the logger. Dropping it releases the registry's
+    // final strong handle before reconstructing state from disk.
+    drop(logger);
+    let logger = AuditLogger::try_new_with_chain(config(&root, true), chain, vec![]).unwrap();
+    logger.log(&event("second")).await.unwrap();
+    drop(logger);
+    assert_chain_continued(&root.join("audit_chain.jsonl"));
+    assert_eq!(rows(&daily_path(&root)).len(), 2);
 }
 
 #[tokio::test]
 async fn fresh_missing_log_tree_baseline_without_paid_history_reloads_from_disk() {
     let (fixture, root) = cold_root();
     let chain = chain_config(fixture.path());
-    let logger = AuditLogger::try_new_with_baseline_chain(config(&root), chain.clone(), vec![])
-        .expect("baseline chain must provision its own cold root");
+    let logger =
+        AuditLogger::try_new_with_baseline_chain(config(&root, false), chain.clone(), vec![])
+            .expect("baseline chain must provision its own cold root");
     logger.log(&event("first")).await.unwrap();
     drop(logger);
-    let logger = AuditLogger::try_new_with_baseline_chain(config(&root), chain, vec![]).unwrap();
+    let logger =
+        AuditLogger::try_new_with_baseline_chain(config(&root, false), chain, vec![]).unwrap();
     logger.log(&event("second")).await.unwrap();
     drop(logger);
     let evidence = root.join("audit_chain_evidence.jsonl");
@@ -157,6 +184,56 @@ fn fresh_missing_log_tree_component_append_after_configuration_change() {
 }
 
 #[test]
+fn fresh_missing_log_tree_diagnostics_errors_and_traces_close_and_reload() {
+    // Each journal begins cold; opening errors must not provision traces' root.
+    for name in ["errors", "traces"] {
+        let (_fixture, root) = cold_root();
+        let path = root.join("diagnostics").join(format!("{name}.jsonl"));
+        let (journal, hydrated) = DiagnosticJournal::open(path.clone(), 10, 7).unwrap();
+        assert!(hydrated.is_empty());
+        let value = json!({"fixture": name, "id": 17});
+        journal.record(current_unix_ms(), &value);
+        journal.flush().unwrap();
+        journal.close().unwrap();
+        assert!(!journal.write_failed());
+        drop(journal);
+        let (journal, hydrated) = DiagnosticJournal::open(path, 10, 7).unwrap();
+        assert_eq!(hydrated, vec![value]);
+        journal.close().unwrap();
+    }
+}
+
+#[test]
+fn fresh_missing_log_tree_replay_appends_and_reloads() {
+    let (_fixture, root) = cold_root();
+    let entry = ReplayEntry {
+        id: uuid::Uuid::new_v4(),
+        session_id: "cold-replay".into(),
+        trace_id: None,
+        timestamp_ms: current_unix_ms(),
+        endpoint: "/v1/chat/completions".into(),
+        provider: "fixture".into(),
+        model: "fixture".into(),
+        request_body_redacted: json!({"fixture": "request"}),
+        response_body_redacted: json!({"fixture": "response"}),
+        tool_calls: vec![],
+        status: "success".into(),
+        latency_ms: 1,
+        wire_format: "openai".into(),
+        client_capture: None,
+        upstream_provider_name: "fixture".into(),
+        upstream_model: "fixture".into(),
+        route_model: "fixture".into(),
+        reasoning_effort: None,
+    };
+    let mut store = SessionReplayStore::persistent(&root, 7);
+    store.append(entry.clone());
+    drop(store);
+    let store = SessionReplayStore::persistent(&root, 7);
+    assert_eq!(store.get_session_owned(entry.id), Some(entry));
+}
+
+#[test]
 fn native_platform_defaults_create_missing_ancestors() {
     for platform in [
         RuntimePlatform::Linux,
@@ -178,12 +255,7 @@ fn native_platform_defaults_create_missing_ancestors() {
             ..Default::default()
         };
         let paths = resolve_runtime_paths(platform, &inputs).unwrap();
-        let root = if paths.log_dir.is_relative() {
-            assert_eq!(paths.log_dir, Path::new(".modelwarden/logs"));
-            fixture.path().join(paths.log_dir)
-        } else {
-            paths.log_dir
-        };
+        let root = paths.log_dir;
         assert!(!root.parent().unwrap().exists());
         create_private_directory_tree(&root).unwrap();
         write_protected_file_sync(&root.join("default-path-evidence"), b"persisted").unwrap();
@@ -203,13 +275,12 @@ fn relative_default_log_tree_uses_child_process_working_directory() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            AuditLogger::new(config(root), vec![])
+            AuditLogger::new(config(root, true), vec![])
                 .log(&event("relative"))
                 .await
                 .unwrap();
         });
-        assert_eq!(rows(&root.join("audit_chain_evidence.jsonl")).len(), 1);
-        assert!(!daily_path(root).exists());
+        assert_eq!(rows(&daily_path(root)).len(), 1);
         return;
     }
     let fixture = private_test_tempdir().unwrap();
@@ -232,33 +303,92 @@ fn relative_default_log_tree_uses_child_process_working_directory() {
     assert!(fixture.path().join(".modelwarden/logs").is_dir());
 }
 
+fn file_drain(path: &Path) -> LogDrainConfig {
+    LogDrainConfig {
+        credential_refs: Default::default(),
+        enabled: true,
+        name: "isolated-fixture".into(),
+        kind: LogDrainKind::File,
+        path: path.to_string_lossy().into_owned(),
+        endpoint: String::new(),
+        headers: Default::default(),
+        timeout_ms: 2_000,
+        max_payload_bytes: 262_144,
+        include_terminal_identity: false,
+    }
+}
+
 #[tokio::test]
 async fn chain_failure_does_not_publish_a_phantom_success() {
     let fixture = private_test_tempdir().unwrap();
     let root = fixture.path().join("logs");
     create_private_directory(&root).unwrap();
-    let chain_path = root.join("audit_chain_evidence.jsonl");
-    let logger = AuditLogger::try_new_with_baseline_chain(
-        config(&root),
+    let chain_path = root.join("audit_chain.jsonl");
+    let drain = fixture.path().join("drain.jsonl");
+    let logger = AuditLogger::try_new_with_chain_and_drains(
+        config(&root, true),
         chain_config(fixture.path()),
         vec![],
+        vec![file_drain(&drain)],
     )
     .unwrap();
-    if chain_path.is_file() {
-        fs::remove_file(&chain_path).unwrap();
-    }
+    // A deterministic directory at the chain filename rejects the first
+    // append without altering/resetting any existing signed evidence.
     create_private_directory(&chain_path).unwrap();
     assert!(matches!(
-        logger.log(&event("failed-chain")).await,
+        logger.log_with_drain_errors(&event("failed-chain")).await,
         Err(AuditError::ChainAppend(_))
     ));
     assert!(matches!(
-        logger.log(&event("still-failed")).await,
+        logger.log_with_drain_errors(&event("still-failed")).await,
         Err(AuditError::ChainAppend(_))
     ));
     assert!(!daily_path(&root).exists());
-    assert!(!root.join("audit_chain.jsonl").exists());
+    assert!(!drain.exists());
     assert_eq!(fs::read_dir(&chain_path).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn jsonl_failure_keeps_chain_and_daily_consistent_and_recovers() {
+    let fixture = private_test_tempdir().unwrap();
+    let root = fixture.path().join("logs");
+    create_private_directory(&root).unwrap();
+    let drain = fixture.path().join("drain.jsonl");
+    let chain = chain_config(fixture.path());
+    let logger = AuditLogger::try_new_with_chain_and_drains(
+        config(&root, true),
+        chain.clone(),
+        vec![],
+        vec![file_drain(&drain)],
+    )
+    .unwrap();
+    create_private_directory(&daily_path(&root)).unwrap();
+    let first = event("chain-only");
+    assert!(matches!(
+        logger.log_with_drain_errors(&first).await,
+        Err(AuditError::Io(_))
+    ));
+    assert!(!drain.exists());
+    assert_eq!(fs::read_dir(daily_path(&root)).unwrap().count(), 0);
+    drop(logger);
+    let chain_path = root.join("audit_chain.jsonl");
+    // Antinomy #012 Bug 4: a failed daily JSONL write must not commit an
+    // orphan entry into the chain; chain and daily log remain consistent.
+    assert!(
+        !chain_path.exists() || rows(&chain_path).is_empty(),
+        "failed daily write must not leave an orphan chain entry"
+    );
+    // Once the obstruction is cleared, a fresh writer starts cleanly and verifies.
+    fs::remove_dir(daily_path(&root)).unwrap();
+    let logger = AuditLogger::try_new_with_chain(config(&root, true), chain, vec![]).unwrap();
+    let recovered = event("recovered-after-fix");
+    logger.log(&recovered).await.unwrap();
+    drop(logger);
+    let entries = rows(&chain_path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["event"]["event_id"], json!(recovered.event_id));
+    let key = SigningKey::from_bytes(&[29; 32]).verifying_key().to_bytes();
+    assert!(ChainVerifier::verify(&chain_path, &key).valid);
 }
 
 #[test]

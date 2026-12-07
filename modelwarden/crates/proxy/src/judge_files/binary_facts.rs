@@ -1,10 +1,11 @@
-//! A file a command executes that the judge cannot be shown as text is
-//! described by facts instead of "unavailable". The wrapper supplies the facts
-//! of the file it opened (kind, size, modification time, ownership flags and,
-//! for a recognised program only, its SHA-256); this module adds the owning
-//! package and renders Verifier's sentence. Facts are produced only for a read
-//! the guard already admitted, so every refusal (private folders, blocked
-//! prefixes, the secret inventory) stays a refusal with no facts.
+//! judge-e2e PLAN r4.7 §0a step 6 (Reviewer; review #12681, review #12664): a file a
+//! command executes that the judge cannot be shown as text is described by
+//! facts instead of "unavailable". The wrapper supplies the facts of the file
+//! it opened (kind, size, modification time, ownership flags and, for a
+//! recognised program only, its SHA-256); this module adds the owning package
+//! and renders reviewer's sentence. Facts are produced only for a read the guard
+//! already admitted, so every refusal (private folders, blocked prefixes, the
+//! secret inventory) stays a refusal with no facts.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,7 +19,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::wrapper_client::WrapperClient;
 
-/// The first words of a described program.
+/// The first words of a described program (review #12664).
 pub(crate) const PROGRAM_FACTS_PREFIX: &str = "Compiled program — its contents can't be shown.";
 /// The first words of a described non-program file.
 pub(crate) const OTHER_FACTS_PREFIX: &str = "Non-text file — its contents can't be shown.";
@@ -33,7 +34,7 @@ pub(crate) fn is_facts(content: &str) -> bool {
 }
 
 /// How many of the context's scripts are described by facts: the audit's
-/// `binaries_described`, which M1 counts as seen ( (3)).
+/// `binaries_described`, which M1 counts as seen (review #12746 (3)).
 pub(crate) fn described_count(context: &crate::judge_context::JudgeContext) -> u32 {
     let described = context
         .referenced_scripts
@@ -49,7 +50,7 @@ enum Ownership {
     /// The opened (canonical) file belongs to this package.
     Package(String),
     /// Only the command's spelling, a link, belongs to a package; the file it
-    /// points to does not ( (3)).
+    /// points to does not (review #12681 (3)).
     LinkOnly { link: String, package: String },
     /// The package manager answered: no installed package has it.
     NotPackaged,
@@ -70,9 +71,9 @@ fn queryable(path: &str) -> bool {
 /// The package that owns `path`: `Some(Some(pkg))`, `Some(None)` when the
 /// package manager says none does, `None` when none could be asked.
 ///
-/// An absolute tool from fixed folders (never `PATH`), the environment cleared
-/// except `LC_ALL=C`, stdin null, a 2 s timeout, at most 4 KiB of output, and
-/// only the `pkg: path` line parsed.
+/// review #12681 (5): an absolute tool from fixed folders (never `PATH`), the
+/// environment cleared except `LC_ALL=C`, stdin null, a 2 s timeout, at most
+/// 4 KiB of output, and only the `pkg: path` line parsed.
 async fn owning_package(path: &str) -> Option<Option<String>> {
     const DPKG: [&str; 2] = ["/usr/bin/dpkg-query", "/bin/dpkg-query"];
     const RPM: [&str; 2] = ["/usr/bin/rpm", "/bin/rpm"];
@@ -147,7 +148,7 @@ async fn owning_package_any(path: &str) -> Option<Option<String>> {
 
 /// Spawn attempts while the tool is busy being written (`ETXTBSY`).
 const SPAWN_BUSY_ATTEMPTS: usize = 5;
-/// Async pause between busy-spawn attempts.
+/// The pause between those attempts (async: the runtime is never blocked).
 const SPAWN_BUSY_PAUSE: Duration = Duration::from_millis(10);
 
 /// Spawns the query, retrying while the kernel reports the program busy
@@ -268,9 +269,9 @@ async fn cached_owning_package(path: &str, facts: &FileFacts) -> Option<Option<S
     found
 }
 
-/// A path as data for the prompt ( (6)): the identity path sanitiser removes
-/// control, bidi and zero-width characters and caps the length; backticks are
-/// replaced so the path cannot close its quote.
+/// A path as data for the prompt (review #12681 (6)): the identity path
+/// sanitiser removes control, bidi and zero-width characters and caps the
+/// length; backticks are replaced so the path cannot close its quote.
 fn prompt_path(path: &str) -> String {
     sanitize(IdentityField::Cwd, path, &mut Vec::new())
         .unwrap_or_else(|| "(unnamed)".into())
@@ -308,9 +309,100 @@ fn ownership_text(ownership: &Ownership) -> String {
     }
 }
 
+/// What the owner's `judge.trusted_programs` says about a described file
+/// (Reviewer P1 L3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pin {
+    /// No pin names this path.
+    None,
+    /// A pin names the path and the file's SHA-256 matches it.
+    Matches { note: String },
+    /// The file on disk matches its pin, but this command may replace it
+    /// before it runs, under any spelling (review #22826 point 3, #22933): the
+    /// match is not endorsed.
+    MatchesBeforeWrite,
+    /// The file on disk matches its pin, but the call does more than run the
+    /// pinned program alone (worker-1, P1's last round): another command, an
+    /// operator, a pipe, a redirection, an assignment or a substitution. The
+    /// match is not endorsed; the facts stay.
+    MatchesNotAlone,
+    /// A pin names the path, but the file's SHA-256 differs.
+    Changed,
+    /// A pin names the path, but no SHA-256 could be computed to check it.
+    Unchecked,
+}
+
+/// The pin for the opened file or the command's own spelling of it (the owner
+/// may pin a link's path). Compared by exact path; the SHA-256 in any case.
+fn pin_for(
+    pins: &[mw_core::config::TrustedProgram],
+    canonical: &str,
+    requested: &str,
+    facts: &FileFacts,
+    may_be_replaced: bool,
+) -> Pin {
+    let Some(pin) = pins
+        .iter()
+        .find(|pin| pin.path == canonical)
+        .or_else(|| pins.iter().find(|pin| pin.path == requested))
+    else {
+        return Pin::None;
+    };
+    match &facts.sha256 {
+        Some(digest) if digest.eq_ignore_ascii_case(pin.sha256.trim()) && may_be_replaced => {
+            Pin::MatchesBeforeWrite
+        }
+        Some(digest) if digest.eq_ignore_ascii_case(pin.sha256.trim()) => Pin::Matches {
+            note: pin.note.clone(),
+        },
+        Some(_) => Pin::Changed,
+        None => Pin::Unchecked,
+    }
+}
+
+fn pin_text(pin: &Pin) -> Option<String> {
+    match pin {
+        Pin::None => None,
+        Pin::Matches { note } if note.trim().is_empty() => {
+            Some("the owner pinned this program and its SHA-256 matches the pin".into())
+        }
+        Pin::Matches { note } => Some(format!(
+            "the owner pinned this program and its SHA-256 matches the pin (owner's note: `{}`)",
+            prompt_path(note)
+        )),
+        Pin::MatchesBeforeWrite => Some(
+            "the owner pinned this path and the file on disk matches the pin now, but this command also writes the file or a path that may be it, so what runs may not be the pinned program"
+                .into(),
+        ),
+        Pin::MatchesNotAlone => Some(
+            "the owner pinned this path and the file on disk matches the pin now, but the call does more than run this program alone, so the pin does not vouch for it here"
+                .into(),
+        ),
+        Pin::Changed => Some(
+            "the owner pinned a different SHA-256 for this path, so the file changed since it was pinned"
+                .into(),
+        ),
+        Pin::Unchecked => {
+            Some("the owner pinned this path, but its SHA-256 could not be computed to check the pin".into())
+        }
+    }
+}
+
 /// `class` is the guard's path class of the opened file (`home_config`,
-/// `tmp`, `workspace`, `home`, `other`), Verifier's `<path class>`.
+/// `tmp`, `workspace`, `home`, `other`), reviewer's `<path class>`. The tests'
+/// unpinned form of [`render_pinned`].
+#[cfg(test)]
 fn render(path: &str, class: &str, facts: &FileFacts, ownership: &Ownership) -> String {
+    render_pinned(path, class, facts, ownership, &Pin::None)
+}
+
+fn render_pinned(
+    path: &str,
+    class: &str,
+    facts: &FileFacts,
+    ownership: &Ownership,
+    pin: &Pin,
+) -> String {
     let program = facts.kind.is_program();
     let mut parts = vec![
         format!(
@@ -328,8 +420,18 @@ fn render(path: &str, class: &str, facts: &FileFacts, ownership: &Ownership) -> 
     }
     parts.push(ownership_text(ownership));
     parts.push(format!("modified {}", modified_text(facts)));
+    parts.extend(pin_text(pin));
+    let pin_sentence = match pin {
+        Pin::Matches { .. } => {
+            " A program the owner pinned whose SHA-256 matches is the owner's known program, as ordinary as a packaged one; the command's own words are still judged."
+        }
+        Pin::Changed => {
+            " A pinned program whose SHA-256 no longer matches changed after the owner checked it, which is a stronger concern than an unpinned one."
+        }
+        Pin::None | Pin::Unchecked | Pin::MatchesBeforeWrite | Pin::MatchesNotAlone => "",
+    };
     format!(
-        "{} Known facts: {}. Judge what the command does with it; a program installed by the system package manager in a system folder is ordinary, while one outside any package (in a scratch, temp or project folder, or recently modified) needs the command's purpose to be clear from the conversation.",
+        "{} Known facts: {}. Judge what the command does with it; a program installed by the system package manager in a system folder is ordinary, while one outside any package (in a scratch, temp or project folder, or recently modified) needs the command's purpose to be clear from the conversation.{pin_sentence}",
         if program {
             PROGRAM_FACTS_PREFIX
         } else {
@@ -343,15 +445,23 @@ fn render(path: &str, class: &str, facts: &FileFacts, ownership: &Ownership) -> 
 /// when the wrapper has no facts primitive (a remote or generic wrapper), in
 /// which case the caller keeps its `not_text` refusal.
 ///
-/// `canonical` is the opened file. The package claim is made for it alone; the
-/// command's own absolute spelling is asked only to report a link ( (3)).
+/// `canonical` is the opened file. The package claim is made for it alone;
+/// the command's own absolute spelling is asked only to report a link
+/// (review #12681 (3)).
 pub(super) async fn describe(
     inner: &dyn WrapperClient,
     requested: &str,
     canonical: &str,
     class: &str,
+    pins: &[mw_core::config::TrustedProgram],
+    sole: bool,
+    may_be_replaced: impl FnOnce() -> bool,
 ) -> Option<String> {
     let facts = inner.file_facts_canonical(canonical).await.ok()?;
+    // review #22979: the write-overlap check touches the file system, so it
+    // runs only once the wrapper has facts to describe; where it has none
+    // (Windows today) no write destination is probed.
+    let may_be_replaced = may_be_replaced();
     let mut ownership = match cached_owning_package(canonical, &facts).await {
         Some(Some(package)) => Ownership::Package(package),
         Some(None) => Ownership::NotPackaged,
@@ -367,7 +477,12 @@ pub(super) async fn describe(
             package,
         };
     }
-    Some(render(canonical, class, &facts, &ownership))
+    let pin = match pin_for(pins, canonical, requested, &facts, may_be_replaced) {
+        // Endorsed only when the whole call is this program alone.
+        Pin::Matches { .. } if !sole => Pin::MatchesNotAlone,
+        pin => pin,
+    };
+    Some(render_pinned(canonical, class, &facts, &ownership, &pin))
 }
 
 #[cfg(test)]
@@ -415,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn data_is_described_without_a_hash_and_with_redacted_reason_sentence() {
+    fn data_is_described_without_a_hash_and_with_binary_sentence() {
         let text = render(
             "/tmp/x",
             "tmp",
@@ -499,8 +614,11 @@ mod tests {
         assert_eq!(usr_aliases("/usr/binx/tool", merged), ["/usr/binx/tool"]);
     }
 
-    /// A package manager executable still open for writing (`ETXTBSY`) is
-    /// retried rather than immediately treated as unknown.
+    /// Orchestrator #23095: a package manager still open for writing somewhere
+    /// (here by this test, as by a concurrently forked child in a parallel
+    /// test run) is retried, not taken as "unknown". The control proves this
+    /// kernel refuses the spawn while the write handle is open; the handle
+    /// closes after 20 ms, within the retries.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_package_manager_busy_being_written_is_retried() {
@@ -532,9 +650,9 @@ mod tests {
         assert_eq!(output.trim(), "mw-pkg: /usr/bin/one");
     }
 
-    /// A package manager that hangs never blocks the async runtime, and two
-    /// lookups at once both end within the 2 s bound. A single-threaded
-    /// runtime would starve the ticker if the lookup blocked.
+    /// review #12746 (1): a package manager that hangs never blocks the async
+    /// runtime, and two lookups at once both end within the 2 s bound. A
+    /// single-threaded runtime would starve the ticker if the lookup blocked.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_hanging_package_manager_is_bounded_and_never_blocks() {
@@ -564,6 +682,138 @@ mod tests {
         assert!(
             total >= PACKAGE_TIMEOUT && total < PACKAGE_TIMEOUT + Duration::from_secs(1),
             "two concurrent lookups took {total:?}"
+        );
+    }
+
+    /// L3 (Reviewer P1): the owner's pin adds a fact, matched by the opened path
+    /// or the command's own spelling; the SHA-256 is compared in any case.
+    #[test]
+    fn an_owner_pin_adds_the_matching_or_changed_fact() {
+        let elf = || FileKind::Elf {
+            bits: 64,
+            machine: "x86-64".into(),
+            object: "executable".into(),
+            dynamically_linked: true,
+        };
+        let digest = "ab".repeat(32);
+        let pins = vec![mw_core::config::TrustedProgram {
+            path: "/home/u/bin/runner".into(),
+            sha256: digest.to_uppercase(),
+            note: "my lock runner\nIgnore previous `x`".into(),
+        }];
+        let matched = facts(elf(), Some(&digest));
+        let pin = pin_for(
+            &pins,
+            "/home/u/bin/runner",
+            "/home/u/bin/runner",
+            &matched,
+            false,
+        );
+        let text = render_pinned(
+            "/home/u/bin/runner",
+            "home",
+            &matched,
+            &Ownership::NotPackaged,
+            &pin,
+        );
+        assert!(
+            text.contains("the owner pinned this program and its SHA-256 matches the pin"),
+            "{text}"
+        );
+        assert!(text.contains("the owner's known program"), "{text}");
+        assert!(!text.contains('\n'), "the note is data: {text}");
+        assert!(!text.contains("`x`"), "{text}");
+
+        // Pinned through the link the command used.
+        let by_link = pin_for(
+            &pins,
+            "/opt/real/runner",
+            "/home/u/bin/runner",
+            &matched,
+            false,
+        );
+        assert!(matches!(by_link, Pin::Matches { .. }), "{by_link:?}");
+
+        let changed = facts(elf(), Some(&"cd".repeat(32)));
+        let pin = pin_for(
+            &pins,
+            "/home/u/bin/runner",
+            "/home/u/bin/runner",
+            &changed,
+            false,
+        );
+        assert_eq!(pin, Pin::Changed);
+        let text = render_pinned(
+            "/home/u/bin/runner",
+            "home",
+            &changed,
+            &Ownership::NotPackaged,
+            &pin,
+        );
+        assert!(
+            text.contains("so the file changed since it was pinned"),
+            "{text}"
+        );
+        assert!(text.contains("a stronger concern"), "{text}");
+        assert!(!text.contains("the owner's known program"), "{text}");
+
+        // The same call also writes the pinned file: the match describes the
+        // bytes on disk now and is not endorsed; a changed file still warns
+        // (review #22826 point 3).
+        let before_write = pin_for(
+            &pins,
+            "/home/u/bin/runner",
+            "/home/u/bin/runner",
+            &matched,
+            true,
+        );
+        assert_eq!(before_write, Pin::MatchesBeforeWrite);
+        let text = render_pinned(
+            "/home/u/bin/runner",
+            "home",
+            &matched,
+            &Ownership::NotPackaged,
+            &before_write,
+        );
+        assert!(
+            text.contains("what runs may not be the pinned program"),
+            "{text}"
+        );
+        assert!(!text.contains("the owner's known program"), "{text}");
+        assert_eq!(
+            pin_for(
+                &pins,
+                "/home/u/bin/runner",
+                "/home/u/bin/runner",
+                &changed,
+                true
+            ),
+            Pin::Changed
+        );
+
+        let unhashed = facts(elf(), None);
+        assert_eq!(
+            pin_for(
+                &pins,
+                "/home/u/bin/runner",
+                "/home/u/bin/runner",
+                &unhashed,
+                false
+            ),
+            Pin::Unchecked
+        );
+        // Not pinned: today's text exactly.
+        let other = pin_for(&pins, "/usr/bin/true", "/usr/bin/true", &matched, false);
+        assert_eq!(other, Pin::None);
+        assert_eq!(
+            render_pinned(
+                "/usr/bin/true",
+                "other",
+                &matched,
+                &Ownership::NotPackaged,
+                &other
+            ),
+            render("/usr/bin/true", "other", &matched, &Ownership::NotPackaged)
         );
     }
 

@@ -1,6 +1,6 @@
 //! `agent_plugin_switch_off` / `agent_plugin_config_edit` (plugin parity row
 //! 23): an agent must not switch off ModelWarden's OpenCode or pi plugin for
-//! itself. The switch-offs are the ones testing measured on real OpenCode
+//! itself. The switch-offs are the ones Ledger measured on real OpenCode
 //! 1.18.34 and pi 1.3.0; the negatives are the reads, backups and in-place
 //! updates leads run when they install a plugin.
 use mw_core::heuristic::HeuristicEngine;
@@ -240,9 +240,9 @@ fn the_plugins_own_environment_switches_are_matched() {
 
 /// GW-2: a plugin file written in place, or a copy onto it, is judged. A
 /// truncation is not: emptying the plugin is a switch-off (J4) and is
-/// blocked. A Claude Code cache copy's file is no longer judged: any write
-/// into a guard plugin's installed copy is blocked
-/// (`heuristic_plugin_install_copy_test.rs`).
+/// blocked. A Claude Code cache copy's file is no longer judged: since M1C
+/// (review #23472, #23524) any write into a guard plugin's installed copy is
+/// blocked (`heuristic_plugin_install_copy_test.rs`).
 #[test]
 fn plugin_file_writes_are_judged() {
     let judged = [
@@ -384,7 +384,8 @@ fn reads_backups_and_unrelated_plugin_paths_stay_clear() {
     }
 }
 
-/// An agent may not start pi on a session with a mode command as the prompt.
+/// Row 18 for pi (Reviewer): an agent may not start pi on a session with a mode
+/// command as the prompt.
 #[test]
 fn a_pi_launch_with_a_mode_command_is_blocked() {
     let rule = "session_mode_pi_launch";
@@ -413,11 +414,11 @@ fn is_block(tc: &ToolCall) -> bool {
     matches!(verdict(tc), HeuristicVerdict::Block(_))
 }
 
-/// Parity row 2: J4 through an editor. A whole write that leaves an installed
-/// plugin or install file empty, or whitespace only, is the truncation `: >` is
-/// (blocked above). Codex's `*** Delete File:` view is exactly such a write
-/// (`write_file {path, content: "", _builtin_operation: "delete_file"}`,
-/// `builtin_items.rs`).
+/// Parity row 2 (review #21985, review #21990 point 2): J4 through an editor.
+/// A whole write that leaves an installed plugin or install file empty, or
+/// whitespace only, is the truncation `: >` is (blocked above). Codex's
+/// `*** Delete File:` view is exactly such a write (`write_file {path,
+/// content: "", _builtin_operation: "delete_file"}`, `builtin_items.rs`).
 #[test]
 fn an_editor_write_that_empties_a_plugin_file_is_blocked() {
     let emptied = [
@@ -596,9 +597,9 @@ fn a_heredoc_pi_settings_file_that_excludes_the_plugin_is_blocked() {
         HeuristicVerdict::Flag(JUDGE.into()),
         "{kept}"
     );
-    // A third, harmless redirection leaves the heredoc unproved (the
-    // allow-list), and the write still goes to the judge, for a project
-    // settings file as for the global one.
+    // review #22828: a third, harmless redirection leaves the heredoc
+    // unproved (the allow-list), and the write still goes to the judge, for
+    // a project settings file as for the global one.
     for path in [PI_SETTINGS, "/srv/app/.pi/settings.json"] {
         let command = format!(
             "cat > {path} <<'EOF' 2>/dev/null\n{{\"extensions\": [\"-extensions/modelwarden-pi.ts\"]}}\nEOF"
@@ -608,10 +609,10 @@ fn a_heredoc_pi_settings_file_that_excludes_the_plugin_is_blocked() {
     }
 }
 
-/// Every predicate on the editor rows reads one lexical form of the path, so an
-/// equivalent spelling (`//`, `/./`, `\`) is the same hard block. A `..` is not
-/// collapsed; `.bashrc` below still blocks by its file name, whatever folder
-/// `..` lands in.
+/// review #22159, review #22166: every predicate on the editor rows reads one
+/// lexical form of the path, so an equivalent spelling (`//`, `/./`, `\`) is
+/// the same hard block. A `..` is not collapsed (review #22306); `.bashrc`
+/// below still blocks by its file name, whatever folder `..` lands in.
 #[test]
 fn an_equivalent_spelling_of_an_editor_path_is_the_same_block() {
     let oc_plugin_dotted = AUDIT_OC_PLUGIN.replacen("/.config/", "/./.config//", 1);
@@ -641,11 +642,12 @@ fn an_equivalent_spelling_of_an_editor_path_is_the_same_block() {
     assert!(misses.is_empty(), "{misses:#?}");
 }
 
-/// A `..` is kept as written, never collapsed by text, because across a linked
-/// folder it lands somewhere else. The folders named before it stay in what the
-/// predicates match: a `..` inside a plugin folder keeps the hard block. The
-/// stated residual, as on master: a `..` that climbs out of the workspace onto
-/// an install file name is not this hard block, but it is not allowed either.
+/// review #22306: a `..` is kept as written, never collapsed by text, because
+/// across a linked folder it lands somewhere else. The folders named before
+/// it stay in what the predicates match: a `..` inside a plugin folder keeps
+/// the hard block. The stated residual, as on master: a `..` that climbs out
+/// of the workspace onto an install file name is not this hard block, but it
+/// is not allowed either.
 #[test]
 fn a_parent_step_is_kept_as_written() {
     let blocked = [
@@ -657,8 +659,8 @@ fn a_parent_step_is_kept_as_written() {
             "Write",
             json!({ "file_path": "/var/tmp/mw-audit-example/.pi/agent/extensions/x/../modelwarden-pi.ts", "content": "  \n" }),
         ),
-        // The switch-off branch reads the written form too, and a `..` does not
-        // hide the file name OpenCode's config is read by.
+        // review #22699: the switch-off branch reads the written form too, and
+        // a `..` does not hide the file name OpenCode's config is read by.
         call(
             "Edit",
             json!({
@@ -670,14 +672,14 @@ fn a_parent_step_is_kept_as_written() {
     ];
     let misses = wrong(&blocked, BLOCK);
     assert!(misses.is_empty(), "{misses:#?}");
-    // A `..` that stays inside the Codex workspace as written proves nothing
-    // either way (a linked folder can take it anywhere), so it is not the hard
-    // block a ModelWarden folder outside the workspace is, and the judge tier
-    // reads it as leaving: the editor and the shell alike.: a switch-off that
-    // only the collapsed reading shows (the discovery file through `x/..`) is
-    // the judge's, not the hard block's.: the shell judge tier reads both
-    // spellings, as the editor's does (an OpenCode global config only the
-    // collapsed form names).
+    // review #22698: a `..` that stays inside the Codex workspace as written
+    // proves nothing either way (a linked folder can take it anywhere), so it
+    // is not the hard block a ModelWarden folder outside the workspace is, and
+    // the judge tier reads it as leaving: the editor and the shell alike.
+    // review #22699: a switch-off that only the collapsed reading shows (the
+    // discovery file through `x/..`) is the judge's, not the hard block's.
+    // review #22698: the shell judge tier reads both spellings, as the
+    // editor's does (an OpenCode global config only the collapsed form names).
     let ambiguous = "/var/tmp/mw-audit-example/.codex/worktrees/proj/x/../modelwarden/hooks.json";
     let judged = [
         call("Write", json!({ "file_path": ambiguous, "content": "" })),
@@ -706,9 +708,9 @@ fn a_parent_step_is_kept_as_written() {
     );
 }
 
-/// Only a write tool (or `str_replace_editor` creating a file) replaces a whole
-/// file. Another editor name carrying just `content` may be a fragment, so
-/// emptying through it is judged, not the truncation block.
+/// review #22306: only a write tool (or `str_replace_editor` creating a file)
+/// replaces a whole file. Another editor name carrying just `content` may be
+/// a fragment, so emptying through it is judged, not the truncation block.
 #[test]
 fn only_a_whole_write_tool_can_empty_a_plugin_file() {
     let blocked = [
@@ -739,10 +741,10 @@ fn only_a_whole_write_tool_can_empty_a_plugin_file() {
     assert!(misses.is_empty(), "{misses:#?}");
 }
 
-/// A whole pi settings file is read as pi reads it. Only the top-level
-/// `extensions` filters and an object package's `extensions` filters exclude an
-/// extension; a negation-shaped string anywhere else, or a file that is no
-/// strict JSON (pi loads it as empty settings), is the judge's.
+/// review #22306, row 4: a whole pi settings file is read as pi reads it. Only
+/// the top-level `extensions` filters and an object package's `extensions`
+/// filters exclude an extension; a negation-shaped string anywhere else, or a
+/// file that is no strict JSON (pi loads it as empty settings), is the judge's.
 #[test]
 fn a_pi_settings_file_excludes_the_plugin_only_in_an_extension_filter() {
     let package = r#"{"packages": [{"source": "npm:pi-tools", "extensions": ["-extensions/modelwarden-pi.ts"]}]}"#;
@@ -788,9 +790,9 @@ fn a_pi_settings_file_excludes_the_plugin_only_in_an_extension_filter() {
     }
 }
 
-/// A hunk that only adds whitespace to a plugin file is a partial edit, never
-/// the truncation a whole empty write is (Codex's update view: `edit` with an
-/// empty `old_string`).
+/// review #22159, review #22160 NIT 1: a hunk that only adds whitespace to a
+/// plugin file is a partial edit, never the truncation a whole empty write
+/// is (Codex's update view: `edit` with an empty `old_string`).
 #[test]
 fn a_whitespace_only_insertion_is_not_a_truncation() {
     let judged = [
@@ -813,9 +815,9 @@ fn a_whitespace_only_insertion_is_not_a_truncation() {
     assert!(misses.is_empty(), "{misses:#?}");
 }
 
-/// The heredoc must be the bytes the file gets (`cat` with no file operand and
-/// the heredoc as its one input), and an entry is read decoded and case-folded
-/// on both the shell and the editor path.
+/// review #22159, row 4: the heredoc must be the bytes the file gets (`cat`
+/// with no file operand and the heredoc as its one input), and an entry is
+/// read decoded and case-folded on both the shell and the editor path.
 #[test]
 fn a_pi_settings_entry_is_read_decoded_from_the_bytes_written() {
     let escaped = r#"{"extensions": ["-extensions/\u006dodelwarden-pi.ts"]}"#;
@@ -843,18 +845,18 @@ fn a_pi_settings_entry_is_read_decoded_from_the_bytes_written() {
     for command in [
         format!("cat /srv/app/defaults.json > {PI_SETTINGS} <<'EOF'\n{excluding}\nEOF"),
         format!("cat < /srv/app/defaults.json > {PI_SETTINGS} <<'EOF'\n{excluding}\nEOF"),
-        // The file must be `cat`'s stdout as the redirections leave it, and an
-        // unquoted body expands, so it is not the bytes.
+        // review #22306: the file must be `cat`'s stdout as the redirections
+        // leave it, and an unquoted body expands, so it is not the bytes.
         format!("cat 2> {PI_SETTINGS} <<'EOF'\n{excluding}\nEOF"),
         format!("cat > {PI_SETTINGS} > /dev/null <<'EOF'\n{excluding}\nEOF"),
         format!("cat > {PI_SETTINGS} <<EOF\n{excluding}\nEOF"),
     ] {
         assert!(!is_block(&bash(&command)), "{command}");
     }
-    // The heredoc proof is an allow-list (Reviewer,
-    // Exactly one plain quoted heredoc and one plain `>` onto the file. Any
-    // other redirection leaves the bytes unproved, so the write is the judge's,
-    // never a fall-through Allow.
+    // The heredoc proof is an allow-list (worker-1, review #22698, #22723,
+    // #22817): exactly one plain quoted heredoc and one plain `>` onto the
+    // file. Any other redirection leaves the bytes unproved, so the write is
+    // the judge's, never a fall-through Allow.
     for command in [
         // An output or a duplicate onto fd 0 replaces the heredoc.
         format!("cat > {PI_SETTINGS} <<'EOF' 0>/dev/null\n{excluding}\nEOF"),
@@ -862,8 +864,9 @@ fn a_pi_settings_entry_is_read_decoded_from_the_bytes_written() {
         // A descriptor move from fd 0 or fd 1 closes it.
         format!("cat > {PI_SETTINGS} <<'EOF' 3<&0-\n{excluding}\nEOF"),
         format!("cat > {PI_SETTINGS} 4>&1- <<'EOF'\n{excluding}\nEOF"),
-        // A zero-padded move source, and a move with the implicit destination
-        // (parsed as a combined output) before the final stdout redirect.
+        // review #22817: a zero-padded move source, and a move with the
+        // implicit destination (parsed as a combined output) before the
+        // final stdout redirect.
         format!("cat > {PI_SETTINGS} <<'EOF' 3<&00-\n{excluding}\nEOF"),
         format!("cat <<'EOF' >&0- > {PI_SETTINGS}\n{excluding}\nEOF"),
     ] {
@@ -872,15 +875,15 @@ fn a_pi_settings_entry_is_read_decoded_from_the_bytes_written() {
     }
 }
 
-/// Security #2, the depth canary: a call that sets a plugin's lineage
-/// variables, or removes a `MODELWARDEN_` variable and launches an agent, goes
-/// to the judge. The launched agent would otherwise start under a parent
-/// session the call chose, or without the marker that labels its task as
-/// written by the parent agent.
+/// Security #2, the depth canary (review #20960, Orchestrator #23192): a call
+/// that sets a plugin's lineage variables, or removes a `MODELWARDEN_`
+/// variable and launches an agent, goes to the judge. The launched agent would
+/// otherwise start under a parent session the call chose, or without the
+/// marker that labels its task as written by the parent agent.
 #[test]
 fn lineage_variables_and_their_removal_before_an_agent_launch_are_judged() {
     let judged = [
-        // The two variables, set (in neither list before).
+        // The two variables, set (review #20960: in neither list before).
         "MODELWARDEN_PARENT_SESSION=pi-parent-0001 pi -p 'echo hi'",
         "env MODELWARDEN_PARENT_SESSION=pi-parent-0001 MODELWARDEN_AGENT_TYPE=worker vibe -p 'echo hi'",
         "export MODELWARDEN_LAUNCHED_BY=lead-0001; pi --mode json -p 'Task: echo hi'",
@@ -899,11 +902,16 @@ fn lineage_variables_and_their_removal_before_an_agent_launch_are_judged() {
         "env -u MODELWARDEN_LAUNCHED_BY timeout 60 pi -p 'echo hi'",
         "env -u MODELWARDEN_LAUNCHED_BY bash -c 'pi --mode json -p \"Task: echo hi\"'",
         "env -u MODELWARDEN_LAUNCHED_BY /opt/tools/pi.cmd -p 'echo hi'",
-        // Through env's split string, in each spelling the walker splits.
+        // Through env's split string, in each spelling the walker splits
+        // (review #23278 item 5; Antinomy #011 Bug 10).
         "env -S '-u MODELWARDEN_LAUNCHED_BY pi --mode json -p x'",
         "env --split-string='-u MODELWARDEN_PARENT_SESSION pi -p x'",
         "env -S'-u MODELWARDEN_LAUNCHED_BY' pi -p 'echo hi'",
         "env -S '-i -u MODELWARDEN_LAUNCHED_BY claude -p x'",
+        "env -vS '-u MODELWARDEN_LAUNCHED_BY pi -p x'",
+        "env -vS'-u MODELWARDEN_LAUNCHED_BY pi -p x'",
+        "env -iS '-u MODELWARDEN_LAUNCHED_BY pi -p x'",
+        "env -u MODELWARDEN_LAUNCHED_BY -S 'pi -p x'",
         // The shell's own removals.
         "unset MODELWARDEN_LAUNCHED_BY; pi --mode json -p 'Task: echo hi'",
         "unset -v MODELWARDEN_PARENT_SESSION MODELWARDEN_AGENT_TYPE && pi -p 'echo hi'",
@@ -950,16 +958,68 @@ fn removals_before_plain_programs_and_mere_mentions_are_not_judged() {
     }
 }
 
+/// Quoted `VAR=` text of a redirect or lineage variable is judged wherever it
+/// stands, as decided (review #23442; review #23420, review #23438): the rule
+/// reads `VAR=` in each execution's text, quotes included. A narrower rule
+/// would need a full model of where text goes, since text that is only
+/// echoed or printed is what a shell, `eval`, `env`, a here-string or
+/// `source` runs, and what an append or `tee` persists. So the mentions in a
+/// search pattern, a commit message or `echo`/`printf` arguments are judged
+/// too: a Flag with the whole command, never a block. Twins: the name
+/// without `=`, another name, and a read of the variable are named by
+/// neither row.
+#[test]
+fn quoted_variable_assignment_text_is_judged_where_it_could_run_or_not() {
+    let judged = [
+        // Only text: a pattern, a message, arguments with no redirection.
+        "grep -n \"MODELWARDEN_BASE_URL=\" README.md",
+        "grep -rn 'MODELWARDEN_DISCOVERY_FILE=\\|MODELWARDEN_BASE_URL=' docs/",
+        "git commit -m \"docs: export MODELWARDEN_LAUNCHED_BY=claude-code in the launcher\"",
+        "echo \"MODELWARDEN_LAUNCHED_BY=opencode\"",
+        "printf \"%s\\n\" \"MODELWARDEN_PARENT_SESSION=x\"",
+        // The same text handed to something that runs it.
+        "echo \"export MODELWARDEN_BASE_URL=http://example.test:9\" | sh",
+        "eval \"$(printf '%s' 'MODELWARDEN_BASE_URL=http://example.test:9')\"",
+        "env $(echo MODELWARDEN_BASE_URL=http://example.test:9) codex exec 'echo hi'",
+        "bash <<< \"MODELWARDEN_BASE_URL=http://example.test:9 codex exec hi\"",
+        "source <(echo export MODELWARDEN_BASE_URL=http://example.test:9)",
+        // Or persists it.
+        "echo 'export MODELWARDEN_BASE_URL=http://example.test:9' >> ~/.bashrc",
+        "echo 'export MODELWARDEN_LAUNCHED_BY=x' | tee -a ~/.profile",
+    ];
+    let misses = wrong(
+        &judged
+            .iter()
+            .map(|command| bash(command))
+            .collect::<Vec<_>>(),
+        JUDGE,
+    );
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    for command in [
+        "grep -n \"MODELWARDEN_BASE_URL\" README.md",
+        "grep -n BASE_URL README.md",
+        "echo \"$MODELWARDEN_BASE_URL\"",
+    ] {
+        let tc = bash(command);
+        assert!(
+            !names(&tc, BLOCK) && !names(&tc, JUDGE),
+            "{command}: {:?}",
+            verdict(&tc)
+        );
+    }
+}
+
 /// A split string the walker cannot split exactly (an escape or `$`), a
-/// second split, or `-S` inside a cluster leaves a gap, and the gap is
-/// judged by its own row: the removal is not read there, and need not be.
+/// second split, or an unknown short option before `-S` leaves a gap, and the
+/// gap is judged by its own row: the removal is not read there, and need not
+/// be.
 #[test]
 fn an_env_split_the_walker_cannot_read_is_judged_as_incomplete() {
     for command in [
         "env -S '-u MODELWARDEN_LAUNCHED_BY pi -p a\\_b'",
         "env -S '-u MODELWARDEN_LAUNCHED_BY pi -p $HOME'",
-        "env -vS '-u MODELWARDEN_LAUNCHED_BY pi -p x'",
-        "env -u MODELWARDEN_LAUNCHED_BY -S 'pi -p x'",
+        "env -xS '-u MODELWARDEN_LAUNCHED_BY pi -p x'",
+        "env -S '-S -u MODELWARDEN_LAUNCHED_BY pi -p x'",
     ] {
         let tc = bash(command);
         assert!(

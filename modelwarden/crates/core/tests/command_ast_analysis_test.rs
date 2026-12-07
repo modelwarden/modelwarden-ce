@@ -6,10 +6,19 @@ use mw_core::command_ast::{
     normalized_command_heads, parse_command, scan_hazards, triage_unparseable_syntax,
 };
 
+#[cfg(windows)]
+const WORKSPACE: &str = "C:/ModelWardenTest/workspace/project";
+#[cfg(not(windows))]
 const WORKSPACE: &str = "/workspace/project";
 
+#[cfg(windows)]
+const OUTSIDE_WORKSPACE: &str = "C:/ModelWardenTest/outside";
+#[cfg(not(windows))]
 const OUTSIDE_WORKSPACE: &str = "/etc";
 
+#[cfg(windows)]
+const SENSITIVE_FILE: &str = "id_rsa";
+#[cfg(not(windows))]
 const SENSITIVE_FILE: &str = "passwd";
 
 fn workspace_root() -> &'static Path {

@@ -1,10 +1,11 @@
-//! Session modes: one Claude Code or Codex
-//! session in **Audit** mode (the proxy's own `audit_only`, for that session
-//! only), **Heuristics only** (the proxy's own `heuristics_only`: hard rules
-//! still block, the judge is off) or **Offline** mode (its plugin skips
-//! ModelWarden as if it were not installed), each until an expiry the owner
-//! chose. The owner switches a mode from inside the session; the plugin reports
-//! it to the hook gateway, which keeps this ledger.
+//! Session modes (plan `session-modes.md` rev 4; owner 2026-10-13/14): one
+//! Claude Code or Codex session in **Audit** mode (the proxy's own
+//! `audit_only`, for that session only), **Heuristics only** (the proxy's own
+//! `heuristics_only`: hard rules still block, the judge is off; owner
+//! 2026-10-19) or **Offline** mode (its plugin skips ModelWarden as if it
+//! were not installed), each until an expiry the owner chose. The owner
+//! switches a mode from inside the session; the plugin reports it to the
+//! hook gateway, which keeps this ledger.
 //!
 //! The ledger (`session-modes.json`, owner-only) sits beside `client.json`,
 //! where the plugins already look, so an Offline check needs no network
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 /// The ledger of active modes, beside `client.json`.
@@ -32,12 +33,16 @@ pub const POLICY_FILE: &str = "session-mode-policy.json";
 /// The signing key (32 bytes, owner-only).
 pub const KEY_FILE: &str = "session-mode.key";
 /// The private folder (0700, owned) that holds one local Offline note per
-/// session while `offline_when_unreachable` is on. The plugin writes a note
-/// only if this folder already exists.
+/// session while `offline_when_unreachable` is on (Coordinator #9004). The
+/// plugin writes a note only if this folder already exists.
 pub const LOCAL_DIR: &str = "session-mode-local";
-/// Most notes scanned at one start.
+/// Most notes scanned at one start. Read only by [`scan_local_notes`], which is
+/// unix-only (the note folder is opened through the descriptor walk).
+#[cfg(unix)]
 const LOCAL_NOTE_MAX_FILES: usize = 64;
-/// Largest note read (the plugin caps a note at 4 KiB).
+/// Largest note read (the plugin caps a note at 4 KiB). Unix-only, like
+/// [`LOCAL_NOTE_MAX_FILES`].
+#[cfg(unix)]
 const LOCAL_NOTE_MAX_BYTES: u64 = 4_096;
 /// The session-mode files in `dir` that a tool call must not change: the
 /// ledger, the policy and the signing key (`modelwarden_protected_file`).
@@ -63,11 +68,12 @@ pub const HARNESSES: &[&str] = &[
     "pi",
     "zcode",
     "antigravity",
+    "vibe",
 ];
-/// Harnesses whose plugin can read Offline grants. The OpenCode, pi, ZCode and
-/// Antigravity plugins declare `plugin_offline: 1` when switching Offline, so
-/// an older plugin never shows "Offline" on the dashboard while still checking
-/// every call.
+/// Harnesses whose plugin can read Offline grants. The OpenCode, pi, ZCode,
+/// Antigravity and Vibe plugins declare `plugin_offline: 1` when switching
+/// Offline, so an older plugin never shows "Offline" on the dashboard while
+/// still checking every call.
 pub const OFFLINE_HARNESSES: &[&str] = &[
     "claude-code",
     "codex",
@@ -75,6 +81,7 @@ pub const OFFLINE_HARNESSES: &[&str] = &[
     "pi",
     "zcode",
     "antigravity",
+    "vibe",
 ];
 /// Active modes kept at once; a new one beyond this is refused.
 pub const MAX_ACTIVE: usize = 64;
@@ -87,8 +94,8 @@ pub enum Mode {
     Audit,
     Offline,
     /// The proxy's `heuristics_only` for this session: hard heuristic rules
-    /// still block, the judge is not consulted. Enforced by the proxy like
-    /// Audit, so it needs no signature.
+    /// still block, the judge is not consulted (owner 2026-10-19). Enforced
+    /// by the proxy like Audit, so it needs no signature.
     #[serde(rename = "heuristics_only")]
     HeuristicsOnly,
 }
@@ -196,8 +203,9 @@ struct LedgerFile {
     entries: Vec<ModeEntry>,
 }
 
-/// This proxy process, exactly as `client.json` records it. The policy carries
-/// the same pair so a plugin can refuse a note written for another instance.
+/// This proxy process, exactly as `client.json` records it (review #8702 R3).
+/// The policy carries the same pair so a plugin can refuse a note written for
+/// another instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     pub pid: u32,
@@ -229,6 +237,12 @@ struct PolicyFile<'a> {
     instance: Option<Instance>,
 }
 
+#[derive(Default)]
+struct PolicyState {
+    instance: Option<Instance>,
+    offline_when_unreachable: bool,
+}
+
 /// The ledger. `Default` is an in-memory ledger without files or a key
 /// (tests and clients without a local configuration directory): Audit works,
 /// Offline is refused because no plugin could read it.
@@ -238,10 +252,12 @@ pub struct SessionModes {
     signing: Option<SigningKey>,
     signed: bool,
     entries: Mutex<BTreeMap<(String, String), ModeEntry>>,
-    /// The derived `offline_when_unreachable` the policy publishes.
+    /// Lock-free mirror of `policy.offline_when_unreachable`, updated only after
+    /// `publish_policy_locked` succeeds.
     offline_when_unreachable: AtomicBool,
-    /// This process's `{pid, started_at}`, from the discovery identity.
-    instance: Mutex<Option<Instance>>,
+    /// Serializes `instance` and `offline_when_unreachable` transitions with
+    /// atomic disk publication and rollback on failure.
+    policy: Mutex<PolicyState>,
     /// Whether this start registered the local note folder as protected.
     protected_folder_registered: AtomicBool,
     /// Notes read (and deleted) at `open`; the proxy audits them.
@@ -250,21 +266,76 @@ pub struct SessionModes {
 
 impl SessionModes {
     /// The ledger in `dir` (the directory of `client.json`): reads the key
-    /// (creating it on first use), loads unexpired entries and republishes
-    /// the policy. A missing or unreadable ledger starts empty, so a damaged
-    /// file only ever ends modes. `signed` is whether Offline entries must
-    /// carry a signature (on by default).
+    /// (creating it on first use), loads unexpired entries (verifying Ed25519
+    /// signatures on reloaded `Offline` entries when `signed == true`) and
+    /// republishes the policy. A corrupt ledger is quarantined (preserving
+    /// evidence) rather than silently overwritten; an unreadable/unsafe ledger
+    /// is left untouched and starts empty in memory. `signed` is whether
+    /// Offline entries must carry a signature (on by default).
     pub fn open(dir: &Path, signed: bool, now: u64) -> Self {
         let signing = signing_key(dir).ok();
+        let verifying = signing.as_ref().map(SigningKey::verifying_key);
         let mut entries = BTreeMap::new();
-        if let Ok(bytes) =
-            crate::sensitive_file::read_sensitive_file_sync(&dir.join(LEDGER_FILE), 1 << 20)
-            && let Ok(ledger) = serde_json::from_slice::<LedgerFile>(bytes.as_slice())
-        {
-            for entry in ledger.entries {
-                if entry.is_active(now) && valid_key(&entry.harness, &entry.session_id) {
-                    entries.insert((entry.harness.clone(), entry.session_id.clone()), entry);
+        let ledger_path = dir.join(LEDGER_FILE);
+        let mut should_persist = true;
+        match crate::sensitive_file::read_sensitive_file_sync(&ledger_path, 1 << 20) {
+            Ok(bytes) => match serde_json::from_slice::<LedgerFile>(bytes.as_slice()) {
+                Ok(ledger) if ledger.version == 1 => {
+                    for entry in ledger.entries {
+                        if !entry.is_active(now) || !valid_key(&entry.harness, &entry.session_id) {
+                            continue;
+                        }
+                        if entry.mode == Mode::Offline {
+                            if !OFFLINE_HARNESSES.contains(&entry.harness.as_str()) {
+                                tracing::warn!(
+                                    harness = %entry.harness,
+                                    "rejecting reloaded Offline session mode for unsupported harness"
+                                );
+                                continue;
+                            }
+                            if signed && !verify_offline_entry(&entry, verifying.as_ref()) {
+                                tracing::warn!(
+                                    harness = %entry.harness,
+                                    "rejecting reloaded Offline session mode with invalid or missing Ed25519 signature"
+                                );
+                                continue;
+                            }
+                        }
+                        entries.insert((entry.harness.clone(), entry.session_id.clone()), entry);
+                    }
                 }
+                Ok(_) | Err(_) => {
+                    let quarantine = dir.join(format!(
+                        "{LEDGER_FILE}.corrupt-{now}-{}",
+                        uuid::Uuid::new_v4()
+                    ));
+                    match crate::sensitive_file::quarantine_non_symlink_file_sync(
+                        &ledger_path,
+                        &quarantine,
+                    ) {
+                        Ok(true) => {
+                            tracing::warn!(
+                                "quarantined corrupt session-modes ledger before starting clean"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::error!(
+                                kind = ?error.kind(),
+                                "could not quarantine corrupt session-modes ledger; refusing to overwrite evidence"
+                            );
+                            should_persist = false;
+                        }
+                    }
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    kind = ?error.kind(),
+                    "session-modes ledger could not be read safely; refusing to overwrite existing file"
+                );
+                should_persist = false;
             }
         }
         let modes = Self {
@@ -273,18 +344,20 @@ impl SessionModes {
             signed,
             entries: Mutex::new(entries),
             offline_when_unreachable: AtomicBool::new(false),
-            instance: Mutex::new(None),
+            policy: Mutex::new(PolicyState::default()),
             protected_folder_registered: AtomicBool::new(false),
             orphan_notes: Mutex::new(Vec::new()),
         };
-        // A new instance voids every older note: read the ones that still parse
-        // for the audit, then delete each regular file. Never follow a link and
-        // never delete anything that is not a regular file.
+        // A new instance voids every older note (review #8983): read the ones
+        // that still parse for the audit, then delete each regular file. Never
+        // follow a link and never delete anything that is not a regular file.
         if let Ok(mut orphan_notes) = modes.orphan_notes.lock() {
             orphan_notes.extend(scan_local_notes(dir));
         }
-        let _ = modes.publish_policy();
-        if let Ok(entries) = modes.entries.lock() {
+        if let Ok(policy) = modes.policy.lock() {
+            let _ = modes.publish_policy_locked(&policy);
+        }
+        if should_persist && let Ok(entries) = modes.entries.lock() {
             let _ = modes.persist(&entries);
         }
         modes
@@ -352,33 +425,49 @@ impl SessionModes {
         Ok(entry)
     }
 
-    /// End one session's mode. Returns whether it had one.
-    pub fn end(&self, harness: &str, session_id: &str, now: u64) -> bool {
-        let Ok(mut entries) = self.entries.lock() else {
-            return false;
-        };
-        entries.retain(|_, existing| existing.is_active(now));
-        let ended = entries
-            .remove(&(harness.to_string(), session_id.to_string()))
-            .is_some();
-        if ended {
-            let _ = self.persist(&entries);
+    /// End one session's mode. Persists atomically and rolls back in-memory
+    /// state if disk persistence fails so memory and disk never diverge.
+    pub fn end(&self, harness: &str, session_id: &str, now: u64) -> io::Result<bool> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("session-modes ledger lock poisoned"))?;
+        let key = (harness.to_string(), session_id.to_string());
+        let had_active = entries.get(&key).is_some_and(|entry| entry.is_active(now));
+        let has_expired = entries.values().any(|existing| !existing.is_active(now));
+        if !had_active && !has_expired {
+            return Ok(false);
         }
-        ended
+        let previous = entries.clone();
+        entries.retain(|_, existing| existing.is_active(now));
+        let ended = entries.remove(&key).is_some();
+        if ended && let Err(error) = self.persist(&entries) {
+            *entries = previous;
+            return Err(error);
+        }
+        Ok(ended)
     }
 
-    /// End every mode. Returns how many ended.
-    pub fn end_all(&self, now: u64) -> usize {
-        let Ok(mut entries) = self.entries.lock() else {
-            return 0;
-        };
+    /// End every mode. Persists atomically and rolls back in-memory state if
+    /// disk persistence fails so memory and disk never diverge.
+    pub fn end_all(&self, now: u64) -> io::Result<usize> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("session-modes ledger lock poisoned"))?;
         let ended = entries
             .values()
             .filter(|existing| existing.is_active(now))
             .count();
-        entries.clear();
-        let _ = self.persist(&entries);
-        ended
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let previous = std::mem::take(&mut *entries);
+        if let Err(error) = self.persist(&entries) {
+            *entries = previous;
+            return Err(error);
+        }
+        Ok(ended)
     }
 
     /// The session's active mode, if any.
@@ -427,22 +516,29 @@ impl SessionModes {
 
     /// This process's `{pid, started_at}`, when the proxy passed it in.
     pub fn instance(&self) -> Option<Instance> {
-        self.instance.lock().ok().and_then(|slot| slot.clone())
+        self.policy
+            .lock()
+            .ok()
+            .and_then(|state| state.instance.clone())
     }
 
     /// Record this process's identity (the same pair `client.json` carries)
-    /// and republish the policy only when it changed. The pair comes from the
-    /// one discovery identity, never a second clock read.
-    pub fn set_instance(&self, instance: Instance) {
-        let Ok(mut slot) = self.instance.lock() else {
-            return;
-        };
-        if slot.as_ref() == Some(&instance) {
-            return;
+    /// and republish the policy only when it changed. Rolls back in-memory
+    /// state if disk persistence fails.
+    pub fn set_instance(&self, instance: Instance) -> io::Result<()> {
+        let mut state = self
+            .policy
+            .lock()
+            .map_err(|_| io::Error::other("session-modes policy lock poisoned"))?;
+        if state.instance.as_ref() == Some(&instance) {
+            return Ok(());
         }
-        *slot = Some(instance);
-        drop(slot);
-        let _ = self.publish_policy();
+        let previous = state.instance.replace(instance);
+        if let Err(error) = self.publish_policy_locked(&state) {
+            state.instance = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Whether the derived Offline-while-down switch is on.
@@ -452,18 +548,38 @@ impl SessionModes {
 
     /// Publish the derived switch. Turning it on creates the private note
     /// folder; a link or non-directory there refuses the switch and publishes
-    /// `false`. The policy is rewritten only when the value changes.
-    pub fn set_offline_when_unreachable(&self, on: bool) {
+    /// `false`. The policy is rewritten only when the value changes; rolls back
+    /// in-memory state if disk persistence fails.
+    pub fn set_offline_when_unreachable(&self, on: bool) -> io::Result<()> {
+        let mut state = self
+            .policy
+            .lock()
+            .map_err(|_| io::Error::other("session-modes policy lock poisoned"))?;
         if on && !self.ensure_local_dir() {
-            if self.offline_when_unreachable.swap(false, Ordering::SeqCst) {
-                let _ = self.publish_policy();
+            if state.offline_when_unreachable {
+                state.offline_when_unreachable = false;
+                if let Err(error) = self.publish_policy_locked(&state) {
+                    state.offline_when_unreachable = true;
+                    return Err(error);
+                }
+                self.offline_when_unreachable.store(false, Ordering::SeqCst);
             }
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "session-mode-local directory refused",
+            ));
         }
-        if self.offline_when_unreachable.swap(on, Ordering::SeqCst) == on {
-            return;
+        if state.offline_when_unreachable == on {
+            return Ok(());
         }
-        let _ = self.publish_policy();
+        let previous = state.offline_when_unreachable;
+        state.offline_when_unreachable = on;
+        if let Err(error) = self.publish_policy_locked(&state) {
+            state.offline_when_unreachable = previous;
+            return Err(error);
+        }
+        self.offline_when_unreachable.store(on, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Whether this start registered the local note folder as protected.
@@ -527,7 +643,7 @@ impl SessionModes {
         crate::sensitive_file::write_sensitive_file_sync(&dir.join(LEDGER_FILE), &bytes)
     }
 
-    fn publish_policy(&self) -> io::Result<()> {
+    fn publish_policy_locked(&self, state: &PolicyState) -> io::Result<()> {
         let Some(dir) = self.dir.as_ref() else {
             return Ok(());
         };
@@ -536,14 +652,13 @@ impl SessionModes {
             .as_ref()
             .map(|key| hex(key.verifying_key().as_bytes()))
             .unwrap_or_default();
-        let instance = self.instance.lock().ok().and_then(|slot| slot.clone());
         let policy = PolicyFile {
             version: 1,
             signed: self.signed,
             public_key: &public_key,
             max_duration_secs: MAX_DURATION_SECS,
-            offline_when_unreachable: self.offline_when_unreachable.load(Ordering::SeqCst),
-            instance,
+            offline_when_unreachable: state.offline_when_unreachable,
+            instance: state.instance.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&policy).map_err(io::Error::other)?;
         crate::sensitive_file::write_sensitive_file_sync(&dir.join(POLICY_FILE), &bytes)
@@ -571,7 +686,17 @@ fn run_after_folder_open() {
     }
 }
 
-#[cfg(not(all(test, unix)))]
+/// Production no-op for [`scan_local_notes`] (the only caller, itself
+/// `#[cfg(unix)]`): the hooked version above exists only so tests can observe
+/// the moment the folder handle is open. So the split is three-way, and each
+/// arm is reachable exactly where it is needed:
+///
+/// - `all(test, unix)` — the thread-local hook above.
+/// - `all(unix, not(test))` — this empty function; required, or the unix
+///   release build fails to find the caller's callee.
+/// - not unix — neither: `scan_local_notes` does not exist, so a stub here would
+///   only be dead code on Windows.
+#[cfg(all(unix, not(test)))]
 fn run_after_folder_open() {}
 
 /// Whether `name` is exactly the plugin's note name: `claude-code-` + 32
@@ -755,11 +880,11 @@ fn valid_key(harness: &str, session_id: &str) -> bool {
     HARNESSES.contains(&harness) && valid_session_id(session_id)
 }
 
-/// The only way the derived switch becomes true (, Verifier
-/// The operator opt-in, the protected-file rule on with a Block action, this
-/// start's registration including the note folder, signing on, no global
-/// audit-only, and a non-Windows host. Every input is explicit so the table is
-/// testable; the caller passes `cfg!(windows)`.
+/// The only way the derived switch becomes true (Coordinator #9004, Reviewer
+/// #8702 R2): the operator opt-in, the protected-file rule on with a Block
+/// action, this start's registration including the note folder, signing on,
+/// no global audit-only, and a non-Windows host. Every input is explicit so the
+/// table is testable; the caller passes `cfg!(windows)`.
 pub fn derive_offline_when_unreachable(
     opt_in: bool,
     rule_enabled: bool,
@@ -772,27 +897,84 @@ pub fn derive_offline_when_unreachable(
     opt_in && rule_enabled && rule_blocks && registered && signed && !audit_only && !windows
 }
 
-/// The signing key in `dir`, created on first use (owner-only).
+fn parse_signing_key_bytes(bytes: &[u8]) -> io::Result<SigningKey> {
+    let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session-mode signing key must contain 32 bytes",
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn verify_offline_entry(entry: &ModeEntry, verifying: Option<&VerifyingKey>) -> bool {
+    let Some(verifying) = verifying else {
+        return false;
+    };
+    let Some(sig_hex) = entry.signature.as_deref() else {
+        return false;
+    };
+    let Some(sig_bytes) = decode_hex_64(sig_hex) else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&sig_bytes);
+    verifying
+        .verify_strict(signed_message(entry).as_bytes(), &signature)
+        .is_ok()
+}
+
+fn decode_hex_64(text: &str) -> Option<[u8; 64]> {
+    if text.len() != 128 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; 64];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[index * 2])?;
+        let lo = hex_nibble(bytes[index * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// The signing key in `dir`, created atomically on first use (owner-only).
+/// Uses a cross-process init lock and `create_protected_file_if_absent_sync`
+/// (`hard_link` / exclusive create) so concurrent cold starts never overwrite
+/// each other's Ed25519 key.
 fn signing_key(dir: &Path) -> io::Result<SigningKey> {
     let path = dir.join(KEY_FILE);
     match crate::sensitive_file::read_sensitive_file_sync(&path, 32) {
-        Ok(bytes) => {
-            let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "session-mode signing key must contain 32 bytes",
-                )
-            })?;
+        Ok(bytes) => return parse_signing_key_bytes(bytes.as_slice()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    crate::sensitive_file::create_private_directory_tree(dir)?;
+    let _init_lock =
+        crate::sensitive_file::lock_file_exclusive_sync(&dir.join(".session-mode.key.lock"))?;
+    match crate::sensitive_file::read_sensitive_file_sync(&path, 32) {
+        Ok(bytes) => return parse_signing_key_bytes(bytes.as_slice()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|error| io::Error::other(error.to_string()))?;
+    match crate::sensitive_file::create_protected_file_if_absent_sync(&path, bytes.as_ref()) {
+        Ok(crate::sensitive_file::ProtectedCreateOutcome::Created) => {
             Ok(SigningKey::from_bytes(&bytes))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            crate::sensitive_file::create_private_directory_tree(dir)?;
-            let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
-            getrandom::fill(bytes.as_mut()).map_err(|error| io::Error::other(error.to_string()))?;
-            crate::sensitive_file::write_sensitive_file_sync(&path, bytes.as_ref())?;
-            Ok(SigningKey::from_bytes(&bytes))
+        Ok(crate::sensitive_file::ProtectedCreateOutcome::AlreadyExists) => {
+            let existing = crate::sensitive_file::read_sensitive_file_sync(&path, 32)?;
+            parse_signing_key_bytes(existing.as_slice())
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into_state_parts().1),
     }
 }
 
@@ -845,8 +1027,8 @@ mod tests {
         );
         assert_eq!(modes.active("claude-code", "s-1", NOW + 600), None);
         assert_eq!(modes.active("codex", "s-1", NOW), None);
-        assert!(modes.end("claude-code", "s-1", NOW));
-        assert!(!modes.end("claude-code", "s-1", NOW));
+        assert!(modes.end("claude-code", "s-1", NOW).unwrap());
+        assert!(!modes.end("claude-code", "s-1", NOW).unwrap());
         assert_eq!(modes.active("claude-code", "s-1", NOW), None);
     }
 
@@ -993,7 +1175,7 @@ mod tests {
                 .unwrap();
             assert!(entry.signature.is_some(), "{harness} Offline is signed");
             assert_eq!(modes.active(harness, "ses_1", NOW), Some(Mode::Offline));
-            assert!(modes.end(harness, "ses_1", NOW));
+            assert!(modes.end(harness, "ses_1", NOW).unwrap());
         }
         assert_eq!(
             modes.set("cursor", "s", Mode::Audit, 600, "user_prompt_submit", NOW),
@@ -1042,7 +1224,7 @@ mod tests {
                 .unwrap()
                 .contains("s-3")
         );
-        assert!(modes.end("codex", "s-3", NOW));
+        assert!(modes.end("codex", "s-3", NOW).unwrap());
         assert!(
             !std::fs::read_to_string(dir.path().join(LEDGER_FILE))
                 .unwrap()
@@ -1050,7 +1232,7 @@ mod tests {
         );
         modes.set("codex", "a", Mode::Audit, 600, "x", NOW).unwrap();
         modes.set("codex", "b", Mode::Audit, 600, "x", NOW).unwrap();
-        assert_eq!(modes.end_all(NOW), 2);
+        assert_eq!(modes.end_all(NOW).unwrap(), 2);
         assert!(modes.list(NOW).is_empty());
     }
 
@@ -1118,13 +1300,15 @@ mod tests {
     }
 
     /// The plugin's exact note name for one small seed: 32 lowercase hex.
+    /// Every caller is a `#[cfg(unix)]` test (the note scan is unix-only).
+    #[cfg(unix)]
     fn note_name(seed: u8) -> String {
         format!("claude-code-{seed:032x}.json")
     }
 
-    /// The policy carries the same `{pid, started_at}` pair `client.json`
-    /// carries, the flag is off by default, and a republish keeps both when
-    /// nothing changed.
+    /// review #8702 R3: the policy carries the same `{pid, started_at}` pair
+    /// `client.json` carries, the flag is off by default, and a republish keeps
+    /// both when nothing changed.
     #[test]
     fn the_policy_carries_the_instance_and_the_derived_flag() {
         let dir = dir();
@@ -1134,7 +1318,7 @@ mod tests {
         assert_eq!(published["offline_when_unreachable"], false);
         assert!(published.get("instance").is_none());
 
-        modes.set_instance(instance());
+        modes.set_instance(instance()).unwrap();
         let published = policy(dir.path());
         assert_eq!(published["instance"]["pid"], 4_242u64);
         assert!(
@@ -1144,7 +1328,7 @@ mod tests {
         assert_eq!(published["instance"]["started_at"], "2026-10-31T09:00:00Z");
         assert_eq!(published["offline_when_unreachable"], false);
 
-        modes.set_offline_when_unreachable(true);
+        modes.set_offline_when_unreachable(true).unwrap();
         let published = policy(dir.path());
         assert_eq!(published["offline_when_unreachable"], true);
         assert_eq!(
@@ -1159,20 +1343,20 @@ mod tests {
         // A second identical call does not rewrite the policy; turning it off
         // republishes `false` and keeps the instance.
         std::fs::write(dir.path().join(POLICY_FILE), b"sentinel").unwrap();
-        modes.set_offline_when_unreachable(true);
+        modes.set_offline_when_unreachable(true).unwrap();
         assert_eq!(
             std::fs::read(dir.path().join(POLICY_FILE)).unwrap(),
             b"sentinel"
         );
-        modes.set_offline_when_unreachable(false);
+        modes.set_offline_when_unreachable(false).unwrap();
         let published = policy(dir.path());
         assert_eq!(published["offline_when_unreachable"], false);
         assert_eq!(published["instance"]["pid"], 4_242u64);
         assert_eq!(published["instance"]["started_at"], "2026-10-31T09:00:00Z");
     }
 
-    /// The folder exists (0700, owned) only while the derived flag is true, and
-    /// turning the flag off leaves it.
+    /// review #8983 point 2: the folder exists (0700, owned) only while the
+    /// derived flag is true, and turning the flag off leaves it.
     #[cfg(unix)]
     #[test]
     fn the_note_folder_is_created_private_only_when_the_flag_is_true() {
@@ -1181,15 +1365,15 @@ mod tests {
         let folder = dir.path().join(LOCAL_DIR);
         let modes = SessionModes::open(dir.path(), true, NOW);
         assert!(!folder.exists(), "open alone never creates it");
-        modes.set_offline_when_unreachable(false);
+        modes.set_offline_when_unreachable(false).unwrap();
         assert!(!folder.exists(), "off never creates it");
-        modes.set_offline_when_unreachable(true);
+        modes.set_offline_when_unreachable(true).unwrap();
         assert!(folder.is_dir());
         assert_eq!(
             std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        modes.set_offline_when_unreachable(false);
+        modes.set_offline_when_unreachable(false).unwrap();
         assert!(folder.is_dir(), "turning off does not remove it");
     }
 
@@ -1205,13 +1389,13 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
 
         let modes = SessionModes::open(dir.path(), true, NOW);
-        modes.set_offline_when_unreachable(true);
+        assert!(modes.set_offline_when_unreachable(true).is_err());
         assert!(!modes.offline_when_unreachable());
         assert_eq!(policy(dir.path())["offline_when_unreachable"], false);
 
         std::fs::remove_file(&folder).unwrap();
         std::fs::write(&folder, b"not a directory").unwrap();
-        modes.set_offline_when_unreachable(true);
+        assert!(modes.set_offline_when_unreachable(true).is_err());
         assert!(!modes.offline_when_unreachable());
         assert_eq!(policy(dir.path())["offline_when_unreachable"], false);
     }
@@ -1273,14 +1457,14 @@ mod tests {
         assert_eq!(policy(dir.path())["offline_when_unreachable"], false);
     }
 
-    /// With the switch off a leftover note is inert (the policy says false),
-    /// the folder is not recreated or removed, and the note is untouched until
-    /// the next `open`.
+    /// review #8983 point 2: with the switch off a leftover note is inert (the
+    /// policy says false), the folder is not recreated or removed, and the note
+    /// is untouched until the next `open`.
     #[test]
     fn a_leftover_note_is_inert_while_the_switch_is_off() {
         let root = dir();
         let modes = SessionModes::open(root.path(), true, NOW);
-        modes.set_offline_when_unreachable(true);
+        modes.set_offline_when_unreachable(true).unwrap();
         let folder = root.path().join(LOCAL_DIR);
         let leftover = write_note(
             &folder,
@@ -1289,7 +1473,7 @@ mod tests {
         );
         let before = std::fs::read(&leftover).unwrap();
 
-        modes.set_offline_when_unreachable(false);
+        modes.set_offline_when_unreachable(false).unwrap();
         assert_eq!(policy(root.path())["offline_when_unreachable"], false);
         assert!(folder.is_dir(), "the folder is left in place");
         assert_eq!(
@@ -1300,7 +1484,7 @@ mod tests {
         // A later false call never creates or recreates the folder.
         let fresh = dir();
         let fresh_modes = SessionModes::open(fresh.path(), true, NOW);
-        fresh_modes.set_offline_when_unreachable(false);
+        fresh_modes.set_offline_when_unreachable(false).unwrap();
         assert!(!fresh.path().join(LOCAL_DIR).exists());
 
         // The next instance voids it.
@@ -1381,8 +1565,8 @@ mod tests {
         assert!(!all(true, true, true, true, true, true, false));
     }
 
-    /// A link at the folder path is refused by `O_NOFOLLOW`; the outside note
-    /// and a plain file are never read or deleted.
+    /// review #9454: a link at the folder path is refused by `O_NOFOLLOW`; the
+    /// outside note and a plain file are never read or deleted.
     #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_the_folder_deletes_nothing() {
@@ -1410,10 +1594,10 @@ mod tests {
         assert_eq!(std::fs::read(&plain).unwrap(), b"keep me");
     }
 
-    /// After the folder handle is opened, swapping the path for a link does not
-    /// redirect the reads or deletes outside. The pinned handle still reads the
-    /// real (renamed) folder's note; r2's removal revalidation then refuses the
-    /// unlink because the path no longer names that handle.
+    /// review #9454: after the folder handle is opened, swapping the path for a
+    /// link does not redirect the reads or deletes outside. The pinned handle
+    /// still reads the real (renamed) folder's note; r2's removal revalidation
+    /// then refuses the unlink because the path no longer names that handle.
     #[cfg(unix)]
     #[test]
     fn a_folder_swapped_for_a_link_after_open_deletes_nothing_outside() {
@@ -1470,8 +1654,8 @@ mod tests {
         );
     }
 
-    /// Only the plugin's exact note names are processable; every other entry is
-    /// left alone.
+    /// review #9454: only the plugin's exact note names are processable; every
+    /// other entry is left alone.
     #[cfg(unix)]
     #[test]
     fn a_non_note_name_survives() {
@@ -1504,8 +1688,8 @@ mod tests {
         }
     }
 
-    /// A matching name that is a link is skipped with its target untouched, and
-    /// the link itself is left in place.
+    /// review #9454: a matching name that is a link is skipped with its target
+    /// untouched, and the link itself is left in place.
     #[cfg(unix)]
     #[test]
     fn a_note_that_is_a_link_is_skipped_not_followed() {
@@ -1541,8 +1725,8 @@ mod tests {
         );
     }
 
-    /// A matching regular note with group/other permission bits is skipped and
-    /// left in place; no byte of it is read into a note.
+    /// review #9476: a matching regular note with group/other permission bits is
+    /// skipped and left in place; no byte of it is read into a note.
     #[cfg(unix)]
     #[test]
     fn a_non_private_note_is_skipped_and_left() {
@@ -1565,8 +1749,8 @@ mod tests {
         assert_eq!(std::fs::read(&note_path).unwrap(), before);
     }
 
-    /// A hard link to a private file outside the folder is refused before its
-    /// bytes are read; the link and the outside file stay.
+    /// Ledger #9611: a hard link to a private file outside the folder is
+    /// refused before its bytes are read; the link and the outside file stay.
     #[cfg(unix)]
     #[test]
     fn a_hard_link_to_an_outside_file_is_skipped() {
@@ -1601,8 +1785,8 @@ mod tests {
         assert_eq!(std::fs::metadata(&outside).unwrap().nlink(), 2);
     }
 
-    /// A planted note can only ever produce a labelled orphan audit row. It
-    /// never changes the live session's mode or the ledger.
+    /// review #9629: a planted note can only ever produce a labelled orphan
+    /// audit row. It never changes the live session's mode or the ledger.
     #[cfg(unix)]
     #[test]
     fn a_planted_note_changes_no_mode_or_decision() {
@@ -1662,8 +1846,8 @@ mod tests {
         assert!(!note_path.exists(), "the scanned note was voided");
     }
 
-    /// A symlink at an ancestor of the ledger folder is refused by the
-    /// component walk, so the reachable note is never read or deleted.
+    /// review #9476: a symlink at an ancestor of the ledger folder is refused by
+    /// the component walk, so the reachable note is never read or deleted.
     #[cfg(unix)]
     #[test]
     fn an_ancestor_swapped_for_a_link_is_refused() {
@@ -1690,7 +1874,7 @@ mod tests {
         assert_eq!(std::fs::read(&note_path).unwrap(), before);
     }
 
-    /// A folder with any group/other bit is refused whole.
+    /// review #9454: a folder with any group/other bit is refused whole.
     #[cfg(unix)]
     #[test]
     fn a_non_private_folder_is_not_scanned() {

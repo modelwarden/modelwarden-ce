@@ -6,16 +6,14 @@ use mw_core::config::{ModelLimitConfig, ModelWardenConfig};
 use mw_core::provider_credentials::ProviderCredentialState;
 use mw_core::types::RouteProviderDiscoverySnapshot;
 
-use crate::model_discovery::{
-    CredentialedDiscoveryRun, DiscoveryRun, RouteDiscoveryLimit, SelectedBindingSnapshot,
-};
+use crate::model_discovery::{CredentialedDiscoveryRun, DiscoveryRun};
 
 #[derive(Default)]
 pub(crate) struct DiscoveryState {
     // Projection handles remain shared with existing reset/test consumers.
     // Production reads MUST use current(), which validates their authority.
-    pub(crate) limits: Arc<RwLock<HashMap<String, RouteDiscoveryLimit>>>,
-    pub(crate) snapshots: Arc<RwLock<HashMap<String, SelectedBindingSnapshot>>>,
+    pub(crate) limits: Arc<RwLock<HashMap<String, ModelLimitConfig>>>,
+    pub(crate) snapshots: Arc<RwLock<HashMap<String, Vec<RouteProviderDiscoverySnapshot>>>>,
     published: RwLock<Option<Arc<CredentialedDiscoveryRun>>>,
 }
 
@@ -35,72 +33,47 @@ pub(crate) fn record_live_facts(
 impl DiscoveryState {
     /// The renderer may have captured its configuration before awaiting other
     /// state. Never join fresh rows to an older, different route definition.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn snapshots_for_config(
         &self,
         expected: &ModelWardenConfig,
         current: &ModelWardenConfig,
         credentials: &ProviderCredentialState,
-        catalogs: &crate::dashboard_catalog::CatalogStore,
     ) -> Vec<RouteProviderDiscoverySnapshot> {
         let read = self.current(current, credentials);
         if read.fingerprint != crate::model_discovery::discovery_identity_fingerprint(expected) {
             return Vec::new();
         }
-        crate::model_discovery::diagnostic_snapshot_rows(current, &read.snapshots, catalogs)
+        read.snapshots.into_values().flatten().collect()
     }
 
-    /// Caller holds the active config read guard, has checked the prepared
-    /// credential generation, and owns the relevant OAuth publication guards.
-    /// Release the projection locks before recording the accepted run's facts.
-    pub(crate) fn publish(
-        &self,
-        config: &ModelWardenConfig,
-        mut run: CredentialedDiscoveryRun,
-        catalogs: &crate::dashboard_catalog::CatalogStore,
-        oauth: &crate::provider_auth::OAuthPublicationGuard,
-    ) {
-        if run.run.fingerprint != crate::model_discovery::discovery_identity_fingerprint(config) {
-            return;
-        }
-        let facts = {
-            let mut published = self
-                .published
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            // This is the only path that may set a current-probe stamp. The
-            // factory then rebuilds both maps from the same owned components.
-            if run
-                .finalize_owner_evidence(config, catalogs, oauth)
-                .is_err()
-            {
-                return;
-            }
-            let facts = run.known_model_facts(config);
-            let mut limits = self
-                .limits
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut snapshots = self
-                .snapshots
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            if !crate::server::apply_discovery_run_if_current(
-                config,
-                &mut limits,
-                &mut snapshots,
-                run.run.clone(),
-            ) {
-                return;
-            }
-            *published = Some(Arc::new(run));
-            facts
-        };
-        record_live_facts(
+    /// Caller holds the current config and OAuth publication guards.
+    pub(crate) fn publish(&self, config: &ModelWardenConfig, run: CredentialedDiscoveryRun) {
+        let facts = run.known_model_facts(config);
+        let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+        let mut limits = self.limits.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshots = self.snapshots.write().unwrap_or_else(|e| e.into_inner());
+        let changed = crate::server::apply_discovery_run_if_current(
             config,
-            &facts,
-            mw_core::model_facts::global_model_facts_store(),
+            &mut limits,
+            &mut snapshots,
+            run.run.clone(),
         );
+        if changed {
+            *published = Some(Arc::new(run));
+        }
+        drop(published);
+        drop(limits);
+        drop(snapshots);
+        if changed {
+            // Persist only an accepted, current pass, and write the state file
+            // outside the store locks (request threads read them).
+            record_live_facts(
+                config,
+                &facts,
+                mw_core::model_facts::global_model_facts_store(),
+            );
+        }
     }
 
     pub(crate) fn reset(
