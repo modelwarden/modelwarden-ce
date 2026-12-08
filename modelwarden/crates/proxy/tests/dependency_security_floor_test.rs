@@ -166,6 +166,19 @@ fn security_ci_workflow_and_policies_stay_valid_and_strict() {
         !audit_toml.contains("RUSTSEC-2026-0349") && !audit_toml.contains("RUSTSEC-2026-0620"),
         ".cargo/audit.toml must never ignore real security vulnerabilities"
     );
+
+    for rel in [
+        "modelwarden/crates/core/Cargo.toml",
+        "modelwarden/crates/wrapper/Cargo.toml",
+        "modelwarden/crates/proxy/Cargo.toml",
+    ] {
+        let manifest = std::fs::read_to_string(repo_root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            manifest.contains("publish = false"),
+            "{rel} must set `publish = false` so cargo-deny bans allows workspace path deps"
+        );
+    }
 }
 
 #[test]
