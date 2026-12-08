@@ -69,7 +69,7 @@ fn oauth_tls_certificate_is_fresh_host_bound_and_server_only() {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = mw_core::tls::pqc_crypto_provider();
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             roots.clone(),
             provider.clone(),
@@ -116,14 +116,12 @@ async fn tls_peer(host: &str, body: Value) -> TlsPeer {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::{TlsAcceptor, rustls};
     let (certificate, key) = tls_certificate(host);
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate.clone()], key)
-    .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(mw_core::tls::pqc_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], key)
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let oauth_client = crate::provider_auth::OAuthTokenClient::from_builder(

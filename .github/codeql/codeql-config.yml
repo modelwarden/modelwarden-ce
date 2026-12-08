@@ -1,0 +1,13 @@
+name: "ModelWarden CE CodeQL Configuration"
+
+# Focus SAST alerts on shipped production code; exclude unit/integration test
+# harnesses, fixtures, and benchmark files that intentionally contain synthetic
+# secrets, fixture paths, and non-TLS test servers.
+paths-ignore:
+  - "**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/tests.rs"
+  - "**/*fixture*.rs"
+  - "**/*.test.*"
+  - "**/benches/**"

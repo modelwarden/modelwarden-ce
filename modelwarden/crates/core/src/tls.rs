@@ -60,11 +60,17 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768Group;
 /// Returns a `rustls` [`CryptoProvider`] backed by `ring` with FIPS 203 hybrid
 /// [`X25519MLKEM768`] as the first (preferred) TLS 1.3 key exchange group.
 pub fn pqc_crypto_provider() -> Arc<CryptoProvider> {
+    // rustls 0.23.48+ deprecates `ring::default_provider()` because ring alone
+    // lacks PQC; we pin explicit kx_groups with our pure-Rust FIPS 203
+    // `X25519MLKEM768` first, followed by X25519 -> SECP256R1 -> SECP384R1.
+    #[allow(deprecated)]
     let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    let mut groups = Vec::with_capacity(provider.kx_groups.len() + 1);
-    groups.push(X25519MLKEM768);
-    groups.extend(provider.kx_groups);
-    provider.kx_groups = groups;
+    provider.kx_groups = vec![
+        X25519MLKEM768,
+        tokio_rustls::rustls::crypto::ring::kx_group::X25519,
+        tokio_rustls::rustls::crypto::ring::kx_group::SECP256R1,
+        tokio_rustls::rustls::crypto::ring::kx_group::SECP384R1,
+    ];
     Arc::new(provider)
 }
 
@@ -76,7 +82,15 @@ pub fn pqc_crypto_provider() -> Arc<CryptoProvider> {
 /// that drop hybrid post-quantum TLS 1.3 ClientHellos; disabling PQC reduces
 /// transport security against harvest-now-decrypt-later attacks.
 pub fn classical_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    // Explicit classical-only opt-out path; `pqc_crypto_provider()` is the default.
+    #[allow(deprecated)]
+    let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![
+        tokio_rustls::rustls::crypto::ring::kx_group::X25519,
+        tokio_rustls::rustls::crypto::ring::kx_group::SECP256R1,
+        tokio_rustls::rustls::crypto::ring::kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
 }
 
 /// Returns [`pqc_crypto_provider`] when `post_quantum` is `true` (the default)

@@ -93,7 +93,7 @@ fn smtp_certificate_chain_requires_its_ca_and_loopback_name() {
     assert_ne!(leaf, other_leaf);
     assert_ne!(key, other_key);
     let leaf = CertificateDer::from(leaf);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = mw_core::tls::pqc_crypto_provider();
     let verifier_for = |ca: Vec<u8>| {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca)).unwrap();
@@ -230,14 +230,12 @@ async fn child(root: &Path) {
     let certificate =
         rustls::pki_types::CertificateDer::from_pem_file(root.join("server.pem")).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(root.join("server.key")).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate], key)
-    .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(mw_core::tls::pqc_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = tokio::spawn(async move {

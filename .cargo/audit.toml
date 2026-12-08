@@ -1,0 +1,17 @@
+# cargo-audit policy for ModelWarden Community Edition.
+# Real vulnerabilities, unsoundness, and yanked crates are NEVER ignored.
+# Only unmaintained notices with no drop-in upstream replacement are listed
+# here and reviewed on every release.
+
+[advisories]
+ignore = [
+    # basic-toml 0.1.10: pinned for differential parity with Python tomllib in
+    # Vibe hooks.toml inspection (no vulnerability; unmaintained notice only).
+    "RUSTSEC-2026-0374",
+    # chrono 0.4.44 / chrono-tz 0.10.4: ecosystem-wide date/time crate
+    # unmaintained notice (no vulnerability; jiff migration scheduled post-0.2).
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    # paste 1.0.15: transitive proc-macro helper (no vulnerability; unmaintained).
+    "RUSTSEC-2024-0436",
+]

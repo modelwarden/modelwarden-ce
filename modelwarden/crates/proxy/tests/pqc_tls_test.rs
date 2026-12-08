@@ -106,7 +106,7 @@ async fn pqc_server_falls_back_to_x25519_for_classical_clients() {
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).expect("add root");
-    let classical_provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let classical_provider = mw_core::tls::classical_crypto_provider();
     let client_cfg = ClientConfig::builder_with_provider(classical_provider)
         .with_safe_default_protocol_versions()
         .expect("client protocol versions")

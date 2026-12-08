@@ -24,8 +24,8 @@ fn logger_eventually_indexes_only_successfully_persisted_redacted_rows() {
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, usize>(1)?,
-                r.get::<_, usize>(2)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap(),
+                usize::try_from(r.get::<_, i64>(2)?).unwrap(),
             ))
         })
         .unwrap()

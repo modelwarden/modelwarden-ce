@@ -1242,9 +1242,13 @@ impl Database {
     }
 
     fn read_cursor(&self, name: &str) -> io::Result<Option<CursorState>> {
+        fn nonneg_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+            let v: i64 = row.get(idx)?;
+            u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, v))
+        }
         self.conn.query_row(
             "SELECT byte_offset,source_identity,source_len,source_mtime,tail_sha256,logs_lines,source_encoding,stored_tail_sha256 FROM cursor WHERE file=?1",
-            [name], |r| Ok(CursorState { offset: r.get(0)?, identity: r.get(1)?, source_len: r.get(2)?, mtime: r.get(3)?, tail_sha256: r.get(4)?, logs_lines: r.get(5)?, encoding: r.get(6)?, stored_tail: r.get(7)? }))
+            [name], |r| Ok(CursorState { offset: nonneg_u64(r, 0)?, identity: r.get(1)?, source_len: nonneg_u64(r, 2)?, mtime: r.get(3)?, tail_sha256: r.get(4)?, logs_lines: nonneg_u64(r, 5)?, encoding: r.get(6)?, stored_tail: r.get(7)? }))
             .optional().map_err(sql_error)
     }
 

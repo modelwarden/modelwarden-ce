@@ -15,11 +15,18 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-ignore = []
+# Only unfixable upstream `unmaintained` notices (zero CVEs/unsound/yanked).
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained notice; pinned for Vibe tomllib differential parity (no CVE)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no CVE, jiff migration scheduled post-0.2" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained notice; no CVE, jiff migration scheduled post-0.2" },
+    { id = "RUSTSEC-2024-0436", reason = "paste transitive proc-macro unmaintained notice (no CVE)" },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { crate = "openssl", use-instead = "rustls", reason = "ModelWarden requires pure-Rust rustls (ring + fips203) with zero OpenSSL" },

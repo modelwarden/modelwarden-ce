@@ -59,8 +59,8 @@ debug-unredacted = []
 test-helpers = ["mw-core/test-helpers"]
 
 [dev-dependencies]
-rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled"] }
-ed25519-dalek = "2"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
+ed25519-dalek = "3"
 # Fresh in-memory OAuth TLS fixtures; reuse the existing ring backend.
 rcgen = { version = "=0.14.2", default-features = false, features = ["crypto", "ring"] }
 tempfile = "3"
