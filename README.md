@@ -18,7 +18,7 @@ No license key, no telemetry, no embedded web server — just one Rust binary, y
 ## Architecture & Safety Pipeline
 
 ```text
-  Coding Agent (Claude Code, Codex, OpenCode, Pi, Vibe, ZCode, Antigravity, Gemini, Cursor, ...)
+  Coding Agent (Claude Code, Codex, OpenCode, Pi, Vibe, ZCode, Antigravity, Gemini CLI, Cursor, ...)
         │
         ├── Model API (HTTP / SSE / WebSocket) ──┐
         ├── Host Hook (POST /v1/hooks/tool-call) ├──▶  mw-proxy (127.0.0.1:3758)
@@ -129,7 +129,7 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 | Mistral Vibe | `modelwarden/plugins/vibe_plugin/` | [README](modelwarden/plugins/vibe_plugin/README.md) |
 | ZCode | `modelwarden/plugins/zcode_plugin/` | [README](modelwarden/plugins/zcode_plugin/README.md) |
 
-**Using Gemini, Cursor, or a custom harness?** You do not need a built-in plugin:
+**Using Gemini CLI, Cursor, or a custom harness?** You do not need a built-in plugin:
 
 - **Model proxy (zero code):** Point any OpenAI-, Anthropic-, Gemini-, or Ollama-compatible client at `http://127.0.0.1:3758` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) with your client key and `mw-proxy` inspects streamed tool calls automatically.
 - **MCP stdio wrapper (zero code):** Prefix any local stdio MCP server with `mw-proxy mcp -- <server-cmd>` to guard `tools/list` and `tools/call` frames with live holds.
