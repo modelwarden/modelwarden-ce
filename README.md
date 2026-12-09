@@ -54,7 +54,7 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 
 | Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
 | --- | --- | --- | --- |
-| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) | Official Linux x64 binaries & Docker Hub / GHCR images (`mwf_` key); signed Windows & macOS installers in progress | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.2.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + Docker Hub / GHCR images (`mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
 | **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway) | Full engine | Full engine + advanced DLP egress & tool-result scanning |
 | **LLM Judge Pipeline** | Single-slot BYO Judge, default constitution | Single-slot BYO Judge, default constitution | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
 | **MCP Stdio Gateway** | `mw-proxy mcp`, tool-poisoning scan, live holds | Included | Included |
@@ -139,10 +139,10 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 
 ## Official Binaries, Docker & Portal Links
 
-Looking for official Linux x64 binaries, Docker images with the embedded Web Dashboard, or team/enterprise controls? (Signed Windows and macOS installers are in progress; see [`modelwarden.ai/docs`](https://modelwarden.ai/docs).)
+Official `0.2.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside official Docker images (signed `.msi` / `.pkg` installers are planned next):
 
-- **Portal & Account Keys (`mwf_` / Pro / Enterprise):** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Pricing](https://modelwarden.ai/pricing)
-- **Official Docker Images:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest`
+- **Portal, Account Keys (`mwf_` / Pro / Enterprise) & Native Downloads:** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Docker Guide](https://modelwarden.ai/docs/docker) · [Pricing](https://modelwarden.ai/pricing)
+- **Official Docker Images & Templates:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest` · [Docker Compose / Unraid / Kubernetes repo (`modelwarden-docker`)](https://github.com/modelwarden/modelwarden-docker)
 
 ---
 
@@ -168,6 +168,6 @@ cargo test --locked --workspace -- --test-threads=2
 ## License, Contributions & Commercial Notice
 
 - **Source License:** ModelWarden Community Edition source code in this repository is licensed under Sentry's Functional Source License, Version 1.1, ALv2 Future License ([`LICENSE.md`](LICENSE.md), converting to Apache 2.0 on the second anniversary of each release). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party dependency attributions.
-- **Official Binaries, Docker Images & Commercial Editions:** Official Linux x64 binaries, Docker Hub / GHCR container images, upcoming signed Windows/macOS installers, and Commercial Pro/Enterprise editions are governed by the commercial EULA and terms at [`https://modelwarden.ai/terms`](https://modelwarden.ai/terms).
+- **Official Binaries, Docker Images & Commercial Editions:** Official multi-platform binaries (Linux, Windows, macOS), Docker Hub / GHCR container images, upcoming signed `.msi`/`.pkg` installers, and Commercial Pro/Enterprise editions are governed by the commercial EULA and terms at [`https://modelwarden.ai/terms`](https://modelwarden.ai/terms).
 - **Contributions:** Pull requests require agreeing to the ModelWarden Contributor License Agreement ([`CLA.md`](CLA.md)); see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - **Security Reports:** Report vulnerabilities privately to `security@modelwarden.ai` — see [`SECURITY.md`](SECURITY.md).

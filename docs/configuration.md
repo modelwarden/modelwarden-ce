@@ -2,7 +2,7 @@
 
 ModelWarden Community Edition runs on **Linux and macOS (Apple Silicon & Intel)** from a single owner-protected JSON configuration file (`mw-proxy --config <PATH>`). Edits to the file are validated and hot-reloaded automatically when `config_watch.enabled` is `true` (the default); listener host, port, and `proxy.tls` changes require restarting `mw-proxy`.
 
-Official Linux x64 binaries, Docker images with the embedded Web Dashboard (`mwf_` free key), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed Windows & macOS installers in progress) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
+Official `0.2.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, Docker images with the embedded Web Dashboard (`mwf_` free key; [Docker guide](https://modelwarden.ai/docs/docker)), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed `.msi`/`.pkg` installers planned next) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
 
 ---
 
