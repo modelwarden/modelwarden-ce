@@ -741,7 +741,7 @@ fn read2_item3_pipeline_fed_writes_are_judged() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// Orchestrator #23841: once reviewer's `worker/array-command` joins an argv,
+/// review #23841: once reviewer's `worker/array-command` joins an argv,
 /// Codex on Windows sends `powershell.exe -Command '…'` text through `shell`.
 /// The nested PowerShell or cmd is read like the `powershell` tool's own.
 #[test]

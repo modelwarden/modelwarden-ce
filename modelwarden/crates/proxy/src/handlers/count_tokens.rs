@@ -131,6 +131,9 @@ pub async fn handle_count_tokens(
         .canonical
         .clone()
         .unwrap_or_else(|| model.clone());
+    if resolution.all_bindings_disabled {
+        return crate::response::all_bindings_disabled_response(&route, WireProtocol::Messages);
+    }
     // The capability filter Messages runs before its first binding (Reviewer
     // #4780): a binding that explicitly cannot take this request's tools or
     // documents is skipped, so the count goes where the request would.

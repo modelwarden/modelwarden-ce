@@ -1,6 +1,11 @@
 ---
 name: modelwarden-on
-description: "Restore normal ModelWarden checks for this Codex session (ends Audit, Heuristics-only, or Offline mode)"
-disable-model-invocation: true
+description: "Type modelwarden: on to restore normal checks."
 ---
-This command is intercepted by ModelWarden's UserPromptSubmit hook before it reaches the model. If you can read this, the hook did not run and nothing was changed; tell the user that ModelWarden's session mode could not be switched.
+To restore normal session checks, show the owner this line to type as a separate prompt in the main Codex session:
+
+```text
+modelwarden: on
+```
+
+The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.

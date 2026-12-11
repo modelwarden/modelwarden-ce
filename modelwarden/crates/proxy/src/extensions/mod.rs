@@ -1,7 +1,7 @@
 //! Out-of-process server-side extension runner (Community Edition).
 //!
-//! Coordinates the three Community Edition extension hook points
-//! (`pre_tool_evaluate`, `post_tool_result`, `audit_sink`) with strict process
+//! Coordinates the four Community Edition extension hook points
+//! (`pre_tool_evaluate`, `post_tool_result`, `stop_evaluate`, `audit_sink`) with strict process
 //! isolation, unconditional pre-IPC redaction, fail-closed JSON-RPC parsing,
 //! monotonic verdict tightening, core hard self-protection immunity,
 //! hot-reloadable configuration, isolated per-hook async delivery queues,
@@ -41,7 +41,8 @@ use self::policy::{
 use self::post_tool::PostToolResultOutcome;
 use self::redact::{
     PreToolPayloadMeta, build_audit_sink_payload, build_post_tool_result_payload,
-    build_pre_tool_evaluate_payload, build_session_health_payload, redact_ipc_text,
+    build_pre_tool_evaluate_payload, build_session_health_payload, build_stop_evaluate_payload,
+    redact_ipc_text,
 };
 use self::transport::{ExtensionTransportRuntime, HookRuntimeMetricsSnapshot, TransportError};
 
@@ -161,6 +162,26 @@ pub struct ParsedPostToolResult {
     pub code: Option<String>,
     pub rule_id: Option<String>,
     pub tags: Vec<String>,
+}
+
+/// Parsed fields returned by a `stop_evaluate` extension hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedStopEvaluateResult {
+    pub action: mw_core::session_ledger::StopGuardAction,
+    pub challenge: Option<String>,
+    pub triggers: Vec<String>,
+    pub code: Option<String>,
+    pub rule_id: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Combined outcome of running all matching `stop_evaluate` extension hooks.
+#[derive(Debug, Clone)]
+pub struct StopEvaluateRunOutcome {
+    pub action: mw_core::session_ledger::StopGuardAction,
+    pub challenge: Option<String>,
+    pub triggers: Vec<String>,
+    pub annotations: Vec<ExtensionAnnotation>,
 }
 
 /// Shared, hot-reloadable runtime for all out-of-process server-side extensions.
@@ -392,6 +413,7 @@ impl ExtensionRunner {
                         view,
                         status,
                         decision_source: _,
+                        attribution: _,
                     }) => {
                         let now_secs = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -992,6 +1014,34 @@ impl ExtensionRunner {
                 "content": "modelwarden extension dry-run tool result",
                 "is_error": false,
             }),
+            ExtensionPoint::StopEvaluate => json!({
+                "dry_run": true,
+                "client": "dashboard_test",
+                "session_id": "dry-run-session",
+                "user_prompt": "Dry-run completion check",
+                "final_response": "All done.",
+                "ledger": {
+                    "client": "dashboard_test",
+                    "session_id": "dry-run-session",
+                    "task_epoch": 1,
+                    "files_read": [],
+                    "files_edited": [],
+                    "tests_run": 0,
+                    "tests_after_last_edit": 0,
+                    "builds_after_last_edit": 0,
+                    "failed_commands": 0,
+                    "unresolved_failed_commands": 0,
+                    "blocked_calls": 0,
+                    "total_tool_calls": 0,
+                    "bounces_used_in_task": 0,
+                },
+                "policy": {
+                    "max_bounces": 1,
+                    "require_verification_after_edits": true,
+                    "flag_unresolved_failures": true,
+                    "check_claim_contradictions": true,
+                },
+            }),
             ExtensionPoint::ApprovalNotifier => {
                 return Err("extension_point_not_available_in_ce");
             }
@@ -1069,6 +1119,25 @@ impl ExtensionRunner {
                         })),
                     }
                 }
+                ExtensionPoint::StopEvaluate => match parse_stop_evaluate_result(&result) {
+                    Ok(parsed) => Ok(json!({
+                        "ok": true,
+                        "hook": hook.name,
+                        "point": hook.point.as_str(),
+                        "latency_ms": latency_ms,
+                        "parsed_action": parsed.action.as_str(),
+                        "challenge": parsed.challenge.as_deref().map(|s| sanitize_extension_return_text(s, &snap.redact_keys, &dlp)),
+                        "triggers": parsed.triggers,
+                        "error": null,
+                    })),
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "hook": hook.name,
+                        "point": hook.point.as_str(),
+                        "latency_ms": latency_ms,
+                        "error": sanitize_error_for_store(&err.to_string(), &snap.redact_keys, &dlp),
+                    })),
+                },
                 ExtensionPoint::ApprovalNotifier | ExtensionPoint::AuditSink => Ok(json!({
                     "ok": true,
                     "hook": hook.name,
@@ -1171,6 +1240,157 @@ impl ExtensionRunner {
     pub fn dlp_engine(&self) -> Arc<DlpEngine> {
         let guard = self.snapshot.read().unwrap_or_else(|e| e.into_inner());
         self.dlp_runtime.for_config(&guard.dlp_config)
+    }
+
+    /// Run all enabled `stop_evaluate` extension hooks (`mw.extension.stop_evaluate.v1`)
+    /// with unconditionally redacted prompt/response/ledger payloads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_stop_evaluate(
+        &self,
+        client: &str,
+        session_id: &str,
+        user_prompt: Option<&str>,
+        final_response: &str,
+        ledger: &mw_core::session_ledger::SessionLedgerSnapshot,
+        policy: &mw_core::session_ledger::CompletionGatePolicy,
+        client_context: Option<&mw_core::types::ClientContext>,
+    ) -> StopEvaluateRunOutcome {
+        use mw_core::session_ledger::StopGuardAction;
+
+        let hooks = self.matching_hooks(ExtensionPoint::StopEvaluate, None);
+        if hooks.is_empty() {
+            return StopEvaluateRunOutcome {
+                action: StopGuardAction::Allow,
+                challenge: None,
+                triggers: Vec::new(),
+                annotations: Vec::new(),
+            };
+        }
+        let snap = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dlp = self.dlp_runtime.for_config(&snap.dlp_config);
+        let max_payload_bytes = snap.extensions.effective_max_payload_bytes();
+        let default_timeout_ms = snap.extensions.effective_default_timeout_ms();
+        let payload = build_stop_evaluate_payload(
+            client,
+            session_id,
+            user_prompt,
+            final_response,
+            ledger,
+            policy,
+            client_context,
+            &snap.redact_keys,
+            &dlp,
+        );
+
+        let mut combined_action = StopGuardAction::Allow;
+        let mut challenges: Vec<String> = Vec::new();
+        let mut triggers: Vec<String> = Vec::new();
+        let mut annotations: Vec<ExtensionAnnotation> = Vec::new();
+
+        for hook in hooks {
+            let timeout_ms = hook.effective_timeout_ms(default_timeout_ms);
+            let rpc = self
+                .transport_runtime
+                .invoke_method(
+                    &hook.name,
+                    &hook.transport,
+                    ExtensionPoint::StopEvaluate.rpc_method(),
+                    payload.clone(),
+                    timeout_ms,
+                    max_payload_bytes,
+                )
+                .await;
+            let parsed = match rpc {
+                Ok(val) => parse_stop_evaluate_result(&val),
+                Err(err) => Err(err),
+            };
+            match parsed {
+                Ok(res) => {
+                    let clean_challenge = res
+                        .challenge
+                        .as_deref()
+                        .map(|s| sanitize_extension_return_text(s, &snap.redact_keys, &dlp))
+                        .filter(|s| !s.is_empty());
+                    if let Some(ref c) = clean_challenge {
+                        challenges.push(c.clone());
+                    }
+                    for trig in res.triggers {
+                        let clean = sanitize_extension_return_text(&trig, &snap.redact_keys, &dlp);
+                        if !clean.is_empty() && !triggers.contains(&clean) {
+                            triggers.push(clean);
+                        }
+                    }
+                    let rank = |a: StopGuardAction| match a {
+                        StopGuardAction::Allow => 0,
+                        StopGuardAction::RecordReceipt => 1,
+                        StopGuardAction::Bounce => 2,
+                    };
+                    if rank(res.action) > rank(combined_action) {
+                        combined_action = res.action;
+                    }
+                    annotations.push(ExtensionAnnotation {
+                        extension: hook.name.clone(),
+                        hook_point: ExtensionPoint::StopEvaluate.as_str().to_string(),
+                        verdict: Some(res.action.as_str().to_string()),
+                        code: res
+                            .code
+                            .as_deref()
+                            .map(|s| sanitize_extension_return_text(s, &snap.redact_keys, &dlp)),
+                        rule_id: res
+                            .rule_id
+                            .as_deref()
+                            .map(|s| sanitize_extension_return_text(s, &snap.redact_keys, &dlp)),
+                        message: clean_challenge,
+                        tags: res
+                            .tags
+                            .iter()
+                            .map(|t| sanitize_extension_return_text(t, &snap.redact_keys, &dlp))
+                            .collect(),
+                    });
+                }
+                Err(err) => {
+                    self.record_extension_error(&hook.name, ExtensionPoint::StopEvaluate, &err);
+                    // On stop-hook failure, record an annotation and keep completion
+                    // safe without causing an infinite bounce loop.
+                    let fallback = match hook.on_error {
+                        mw_core::config::ExtensionOnError::Allow => StopGuardAction::Allow,
+                        mw_core::config::ExtensionOnError::Flag
+                        | mw_core::config::ExtensionOnError::Deny => StopGuardAction::RecordReceipt,
+                    };
+                    let rank = |a: StopGuardAction| match a {
+                        StopGuardAction::Allow => 0,
+                        StopGuardAction::RecordReceipt => 1,
+                        StopGuardAction::Bounce => 2,
+                    };
+                    if rank(fallback) > rank(combined_action) {
+                        combined_action = fallback;
+                    }
+                    annotations.push(ExtensionAnnotation {
+                        extension: hook.name.clone(),
+                        hook_point: ExtensionPoint::StopEvaluate.as_str().to_string(),
+                        verdict: Some(fallback.as_str().to_string()),
+                        code: Some(err.safe_public_category().to_string()),
+                        rule_id: None,
+                        message: Some(format!(
+                            "stop_evaluate extension error: {}",
+                            err.safe_public_category()
+                        )),
+                        tags: vec!["extension_error".to_string()],
+                    });
+                }
+            }
+        }
+
+        StopEvaluateRunOutcome {
+            action: combined_action,
+            challenge: (!challenges.is_empty()).then(|| challenges.join(" ")),
+            triggers,
+            annotations,
+        }
     }
 }
 
@@ -1374,6 +1594,87 @@ pub fn parse_post_tool_result(
         action,
         message,
         redacted_content,
+        code,
+        rule_id,
+        tags,
+    })
+}
+
+/// Strictly parse a `stop_evaluate` JSON-RPC `result` object.
+pub fn parse_stop_evaluate_result(
+    result: &Value,
+) -> Result<ParsedStopEvaluateResult, TransportError> {
+    let Some(obj) = result.as_object() else {
+        return Err(TransportError::InvalidResponse(
+            "stop_evaluate result must be a JSON object".into(),
+        ));
+    };
+    let raw_action = obj
+        .get("action")
+        .or_else(|| obj.get("verdict"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            TransportError::InvalidResponse(
+                "stop_evaluate result missing string 'action' field".into(),
+            )
+        })?;
+    let action =
+        mw_core::session_ledger::StopGuardAction::parse_str(raw_action).ok_or_else(|| {
+            TransportError::InvalidResponse(format!(
+                "unrecognized stop_evaluate action '{}'",
+                collapse_and_cap(raw_action, 64)
+            ))
+        })?;
+    let challenge = obj
+        .get("challenge")
+        .or_else(|| obj.get("message"))
+        .or_else(|| obj.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let triggers = obj
+        .get("triggers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(16)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rule_id = obj
+        .get("rule_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tags = obj
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(16)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ParsedStopEvaluateResult {
+        action,
+        challenge,
+        triggers,
         code,
         rule_id,
         tags,

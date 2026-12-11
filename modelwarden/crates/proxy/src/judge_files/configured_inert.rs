@@ -251,7 +251,7 @@ fn configured_tool(program: &str, argv: &[String]) -> Option<String> {
         "npm" | "pnpm" | "yarn" if !argv.iter().all(|word| plain_word(word)) => {
             Some(program.to_string())
         }
-        // Reviewer (Orchestrator #28425 item 3): most npm commands run, install,
+        // Reviewer (review #28425 item 3): most npm commands run, install,
         // pack, publish or fetch code (`npm u`, `pack`, `version`, `exec`,
         // `init`, `link`, `uninstall`, …, by npm 11.17's own list), so npm is
         // left to the heuristic only for a command that only reads, named
@@ -271,7 +271,7 @@ fn configured_tool(program: &str, argv: &[String]) -> Option<String> {
         }),
         // Every pnpm or yarn call, `--version` included: pnpm 11 imports
         // `.pnpmfile.mjs` (or `--pnpmfile`) and switches to `packageManager`'s
-        // release before it answers (Reviewer, Orchestrator #28425 item 1), and
+        // release before it answers (Reviewer, review #28425 item 1), and
         // yarn runs a `yarnPath` (`.yarnrc.yml`) or `yarn-path` (`.yarnrc`)
         // release for every command (yarn's documented behaviour; not probed
         // here, yarn is not installed). A bare word may be a script, a builtin
@@ -291,7 +291,7 @@ fn configured_tool(program: &str, argv: &[String]) -> Option<String> {
         // bare word run a script, else a file, `bun test` runs the project's
         // test files, `bun x` and `bunx` fetch and run a package, an install
         // runs the root's lifecycle scripts, an option may carry code (`-e1`,
-        // `-p1`, `--eval=1`; Reviewer, Orchestrator #28425 item 1), and a project
+        // `-p1`, `--eval=1`; Reviewer, review #28425 item 1), and a project
         // `bunfig.toml` can preload code into each. None is proven here: see
         // `read::execution`.
         "bun" if info_only(argv, BUN_INFO) => None,
@@ -324,7 +324,7 @@ fn configured_tool(program: &str, argv: &[String]) -> Option<String> {
 /// escape characters (bash) or nothing (zsh) under C/POSIX, so the value read
 /// may not be the key run (review #28408, probed bash 5.3 and zsh 5.9). And no
 /// control character: a program gets a word only up to a NUL, and the rest
-/// have no place in a script or command name (Reviewer, Orchestrator #28425
+/// have no place in a script or command name (Reviewer, review #28425
 /// item 2).
 fn plain_word(word: &str) -> bool {
     !word.contains(['$', '`', '*', '?', '[', '{', '~', '^', '#', '('])
@@ -338,7 +338,7 @@ fn plain_word(word: &str) -> bool {
 const READ_PROGRAMS: &[&str] = &["make", "gmake", "npm", "pnpm", "yarn", "bun", "bunx"];
 
 /// The name a shell runs for an execution's program word (Reviewer edc33e6d,
-/// Orchestrator #28454 and #28457): a program gets its name only up to a
+/// review #28454 and #28457): a program gets its name only up to a
 /// NUL, so `$'npm<NUL>xyz' install` runs npm, and the facts take the last
 /// path part before any cut, so `$'npm<NUL>/x'` is named `x`. A `$'…'` word
 /// is decoded again and cut at its NUL first, then named as the facts name a
@@ -794,7 +794,7 @@ fn malformed_ansi_c_read_program(fragment: &str) -> Option<String> {
     None
 }
 
-/// Whether the call holds a `$'…'` word (Reviewer, Orchestrator #28425 item 2).
+/// Whether the call holds a `$'…'` word (Reviewer, review #28425 item 2).
 /// The shell decodes one by its version and locale (review #28408), and the
 /// command facts keep the NUL of a NUL escape, which a program never gets,
 /// and drop an escape for no character (past U+10FFFF, or a surrogate) that
@@ -822,7 +822,7 @@ fn joined_lines(text: &str) -> std::borrow::Cow<'_, str> {
 /// Words a call may hold, all of them and at least one, and only ask for the
 /// tool's version or help: npm's, bun's (probed: f4-c3e-bun-probes.txt, no
 /// project preload runs) and bunx's. An empty call is not one of them (Reviewer,
-/// Orchestrator #28425 item 1).
+/// review #28425 item 1).
 const NPM_INFO: &[&str] = &["--version", "-v", "--help", "-h"];
 const BUN_INFO: &[&str] = &["--version", "-v", "--revision", "--help", "-h"];
 const BUNX_INFO: &[&str] = &["--version", "-v", "--help", "-h"];

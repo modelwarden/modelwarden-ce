@@ -3,7 +3,7 @@
 //
 //
 // Switches this Antigravity session's ModelWarden mode (or prints status) when
-// the user sends a standalone control line or slash skill on invocation 0:
+// the user sends a standalone control line or slash skill:
 //   /modelwarden-audit [duration]            (or `modelwarden: audit [duration]`)
 //   /modelwarden-heuristics-only [duration]  (or `modelwarden: heuristics-only [duration]`)
 //   /modelwarden-offline [duration]          (or `modelwarden: offline [duration]`)
@@ -15,7 +15,8 @@
 // reaches the model and prints the confirmation directly to the user.
 // Ordinary prompts return `{}` immediately without network or disk I/O.
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -27,12 +28,14 @@ import {
   effectiveOfflineMode,
   isDestinationError,
   obtainClientKey,
+  parseSessionGoalDirective,
   prepareRequest,
   recordOwnerGrant,
   request,
   resolveAttribution,
   resolveSettings,
   setOwnerMode,
+  stateRoot,
   unwrapUserRequest,
   validSessionId,
   writeJson,
@@ -40,6 +43,7 @@ import {
 
 const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status"]);
 const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
+const SESSION_GOAL_HTTP_TIMEOUT_MS = 1_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
@@ -189,6 +193,115 @@ async function recordTransition(body, deadline = performance.now() + 1000) {
   return { recorded, answer };
 }
 
+// A resume can start at invocation zero with the last input from an earlier
+// turn. A tail full of SDK confirmations is not evidence of a fresh command.
+export function transcriptCommandState(transcriptPath, normalizedPrompt, requireOwner = true) {
+  if (typeof transcriptPath !== "string" || transcriptPath === "" || !path.isAbsolute(transcriptPath)) {
+    return {};
+  }
+  let fd;
+  try {
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(transcriptPath, openFlags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return {};
+    if (requireOwner && process.platform !== "win32" && typeof process.getuid === "function" &&
+        (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0)) return {};
+    const maxBytes = 65_536;
+    const readLen = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    const start = stat.size - readLen;
+    if (readLen > 0 && readSync(fd, buf, 0, readLen, start) !== readLen) return {};
+    let offset = 0;
+    let state = {};
+    while (offset < readLen) {
+      const newline = buf.indexOf(10, offset);
+      const end = newline === -1 ? readLen : newline;
+      const lineStart = start + offset;
+      const line = buf.toString("utf8", offset, end).trim();
+      offset = end + 1;
+      if (start > 0 && lineStart === start) continue;
+      if (line === "") continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "USER_INPUT" && entry.source !== "SYSTEM") {
+        state = {};
+        if ((!requireOwner || entry.source === "USER_EXPLICIT") && unwrapUserRequest(entry.content).trim() === normalizedPrompt) {
+          // Current hosts supply step_index. Older append-only transcripts
+          // can identify an occurrence by the byte position of its JSON row.
+          const identity = Number.isSafeInteger(entry.step_index) && entry.step_index >= 0
+            ? `step:${entry.step_index}` : `offset:${lineStart}`;
+          state = { pending: identity };
+        }
+      } else if (state.pending && (entry.type === "ERROR_MESSAGE" || entry.type === "PLANNER_RESPONSE")) {
+        state = { handled: true };
+      }
+    }
+    return state;
+  } catch {
+    return {};
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function commandAlreadyHandledInTranscript(transcriptPath, normalizedPrompt) {
+  return transcriptCommandState(transcriptPath, normalizedPrompt, false).handled === true;
+}
+
+// Claim before the request: the SDK can invoke multiple hook processes before
+// the first confirmation reaches disk. Each explicit repeat has a new step.
+function claimCommand(sessionId, identity) {
+  const root = stateRoot();
+  if (!root || !path.isAbsolute(root)) throw new Error("no command receipt directory");
+  const dir = path.join(root, "command-receipts");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || (process.platform !== "win32" && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
+    throw new Error("unsafe command receipt directory");
+  }
+  const key = createHash("sha256").update(JSON.stringify([sessionId, identity])).digest("hex");
+  try {
+    closeSync(openSync(path.join(dir, key), "wx", 0o600));
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+async function reportSessionGoalBestEffort(sessionId, directive) {
+  try {
+    const settings = resolveSettings(process.env);
+    const target = prepareRequest(settings, "/v1/hooks/session-goal");
+    const apiKey = await obtainClientKey(settings, { cacheOnly: true, target });
+    if (apiKey === null) return;
+    await request("POST", target, {
+      body: {
+        client: HOOK_CLIENT,
+        session_id: sessionId,
+        action: directive.action,
+        ...(directive.goal !== undefined ? { goal: directive.goal } : {}),
+        origin: "user_prompt_submit",
+      },
+      apiKey,
+      timeoutMs: SESSION_GOAL_HTTP_TIMEOUT_MS,
+      headers: correlationHeaders(process.env),
+    });
+  } catch {
+    // Best-effort: passive goal extraction on PreToolUse also captures the goal.
+  }
+}
+
 async function main() {
   let input;
   try {
@@ -197,21 +310,55 @@ async function main() {
     writeJson({});
     return;
   }
-  // Only act on the opening invocation of a turn (invocationNum === 0);
-  // follow-up model turns after tool calls carry the same `lastUserInput`.
-  if (input?.invocationNum !== 0) {
-    writeJson({});
-    return;
-  }
+  const invocationNum = input?.invocationNum ?? 0;
   const parsed = parseSessionModePrompt(input?.lastUserInput);
   if (!parsed) {
+    // Best-effort persist/clear user-authored `/goal ...` directives so the
+    // proxy holds the goal across compaction — both on turn start and on
+    // mid-turn queued `/goal` messages (deduplicated against handled transcript commands).
+    const goalDirective = parseSessionGoalDirective(input?.lastUserInput);
+    if (goalDirective) {
+      let alreadyHandled = false;
+      if (invocationNum !== 0) {
+        const normalized = unwrapUserRequest(input?.lastUserInput).trim();
+        alreadyHandled = commandAlreadyHandledInTranscript(input?.transcriptPath, normalized);
+      }
+      const ownSessionId = validSessionId(input?.conversationId);
+      const attribution = resolveAttribution(input?.conversationId, process.env);
+      if (!alreadyHandled && ownSessionId && attribution && attribution.agentId === undefined) {
+        await reportSessionGoalBestEffort(ownSessionId, goalDirective);
+      }
+    }
     writeJson({});
     return;
   }
   const { command, args } = parsed;
   const ownSessionId = validSessionId(input?.conversationId);
   const attribution = resolveAttribution(input?.conversationId, process.env);
+  const normalized = unwrapUserRequest(input.lastUserInput).trim();
+  let identity;
+  if (input.transcriptPath) {
+    identity = transcriptCommandState(input.transcriptPath, normalized).pending;
+    if (!identity) {
+      writeJson({});
+      return;
+    }
+  } else if (typeof input.executionId === "string" && input.executionId) {
+    if (invocationNum !== 0 && command !== "on") {
+      writeJson({});
+      return;
+    }
+    identity = `execution:${input.executionId}`;
+  }
+  if (identity && ownSessionId && attribution && attribution.agentId === undefined && !claimCommand(ownSessionId, identity)) {
+    writeJson({});
+    return;
+  }
   if (command === "status") {
+    if (!identity && invocationNum !== 0) {
+      writeJson({});
+      return;
+    }
     if (args !== "") {
       terminateWithMessage("ModelWarden: status takes no arguments.");
       return;
@@ -230,6 +377,16 @@ async function main() {
     return;
   }
   const sessionId = ownSessionId;
+  if (!identity && command !== "on") {
+    // Text alone survives a resume. Without a distinct owner occurrence it
+    // cannot authorize a fresh grant. This receipt only limits the notice.
+    if (claimCommand(sessionId, "notice:missing-owner-occurrence")) {
+      terminateWithMessage("ModelWarden could not identify a new Antigravity input. The mode was not changed. Send the command in a session that supplies a transcript or execution ID.");
+    } else {
+      writeJson({});
+    }
+    return;
+  }
   if (command === "on" && args !== "") {
     terminateWithMessage("ModelWarden: on takes no arguments. Nothing changed.");
     return;

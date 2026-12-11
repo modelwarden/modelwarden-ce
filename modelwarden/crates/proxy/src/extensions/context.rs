@@ -15,6 +15,7 @@ use serde_json::Value;
 
 pub const HEADER_TERMINAL_ID: &str = "x-modelwarden-terminal-id";
 pub const HEADER_TERMINAL_GENERATION: &str = "x-modelwarden-terminal-generation";
+pub const HEADER_PARENT_SESSION_ID: &str = "x-modelwarden-parent-session-id";
 pub const HEADER_RUN_ID: &str = "x-modelwarden-run-id";
 pub const HEADER_AGENT_LABEL: &str = "x-modelwarden-agent-label";
 pub const HEADER_CLIENT_PID: &str = "x-modelwarden-client-pid";
@@ -34,6 +35,7 @@ pub fn client_context_from_headers(headers: &HeaderMap) -> Option<ClientContext>
     ClientContext {
         terminal_id: header_str(HEADER_TERMINAL_ID),
         terminal_generation: header_str(HEADER_TERMINAL_GENERATION),
+        parent_session_id: header_str(HEADER_PARENT_SESSION_ID),
         run_id: header_str(HEADER_RUN_ID),
         agent_label: header_str(HEADER_AGENT_LABEL),
         client_pid,

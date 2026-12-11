@@ -1,4 +1,4 @@
-//! Array-form × M1C (Orchestrator #23990, review #23978): Wave D merges
+//! Array-form × M1C (review #23990, review #23978): Wave D merges
 //! reviewer's argv reader (`worker/array-command`, `e7c542526`) with the M1C
 //! install-copy rows. A shell call whose command is an argv array (Codex's
 //! `shell` function: `command: ["bash", "-lc", "…"]`, or a program word with an

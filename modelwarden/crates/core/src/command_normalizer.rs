@@ -82,7 +82,9 @@ impl CommandNormalizer {
             let before = current.clone();
 
             current = strip_zero_width(&current, &mut flags);
-            current = current.nfkc().collect::<String>();
+            if !current.is_ascii() {
+                current = current.nfkc().collect::<String>();
+            }
             current = decode_escape_sequences(&current, &mut flags);
             current = normalize_base64_contexts(&current, &mut decoded_variants, &mut flags);
             current = expand_brace(&current, &mut flags);
@@ -154,6 +156,9 @@ fn cap_to_char_boundary(input: &str, max_bytes: usize) -> &str {
 }
 
 fn strip_zero_width(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
     let mut changed = false;
     let stripped = input
         .chars()
@@ -200,6 +205,9 @@ fn decode_escape_sequences(input: &str, flags: &mut Vec<NormalizationFlag>) -> S
 }
 
 fn decode_ansi_c_quoted(input: &str) -> (String, bool) {
+    if !input.contains("$'") {
+        return (input.to_string(), false);
+    }
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::new();
     let mut changed = false;
@@ -248,6 +256,9 @@ fn decode_backslash_escapes(input: &str) -> (String, bool) {
 }
 
 fn decode_backslash_escapes_mode(input: &str, ansi_c: bool) -> (String, bool) {
+    if !input.as_bytes().contains(&b'\\') {
+        return (input.to_string(), false);
+    }
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::new();
     let mut changed = false;
@@ -1382,6 +1393,9 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, ()> {
 }
 
 fn normalize_homoglyphs(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
     let mut changed = false;
     let normalized = input
         .chars()
@@ -1552,6 +1566,9 @@ fn is_dangerous_token(token: &str) -> bool {
 }
 
 fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
+    if !input.as_bytes().contains(&b'{') || !input.as_bytes().contains(&b'}') {
+        return input.to_string();
+    }
     let mut result = String::new();
     let chars: Vec<char> = input.chars().collect();
     // U8 (N-12): each `{`'s matching `}` in one pass (the same pairing the old
@@ -1650,6 +1667,9 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
 }
 
 fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
+    if !input.as_bytes().contains(&b'$') {
+        return cleanup_spacing(input);
+    }
     let mut changed = false;
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let mut assignments: std::collections::HashMap<String, String> =
@@ -3364,4 +3384,105 @@ fn r27_m3_quadruple_nested_base64() {
         "4+ nested base64 (M3) should produce decoded variant — got: {:?}",
         result.decoded_variants
     );
+}
+
+#[test]
+fn ascii_normalizer_fast_paths_match_full_unicode_and_byte_invariants() {
+    for b in 0u8..=127u8 {
+        let ch = b as char;
+        assert!(
+            !is_zero_width(ch),
+            "ASCII byte {b:#x} unexpectedly matched is_zero_width"
+        );
+        assert!(
+            homoglyph_lookalike(ch).is_none(),
+            "ASCII byte {b:#x} unexpectedly matched homoglyph_lookalike"
+        );
+        let nfkc: Vec<char> = std::iter::once(ch).nfkc().collect();
+        assert_eq!(nfkc, vec![ch], "ASCII byte {b:#x} NFKC diverged");
+    }
+
+    let seed: u64 = 0xC0DE_4012_2026_0201;
+    let mut state = seed;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let atoms: &[&str] = &[
+        "",
+        "git status --short",
+        "cargo test -p mw-core",
+        "rm -rf /tmp/foo",
+        "echo $'\\x72\\x6d' /tmp/a",
+        "r\\m -rf /",
+        "r{m,s} -rf /",
+        "echo {unclosed",
+        "a=rm; $a -rf /",
+        "FOO=bar echo hello   world",
+        "rm$IFS-rf$IFS/",
+        "\u{200B}rm\u{200C} -rf /",
+        "сurl https://example.test",
+        "ｆｕｌｌｗｉｄｔｈ",
+    ];
+
+    for case_idx in 0..300 {
+        let parts = (next_u64() as usize % 4) + 1;
+        let mut sample = String::new();
+        for p in 0..parts {
+            if p > 0 {
+                sample.push(' ');
+            }
+            sample.push_str(atoms[next_u64() as usize % atoms.len()]);
+        }
+
+        // Verify zero-width, NFKC, and homoglyph fast paths against explicit char scans.
+        let mut ref_zw_flags = Vec::new();
+        let mut zw_changed = false;
+        let ref_zw: String = sample
+            .chars()
+            .map(|ch| {
+                if is_zero_width(ch) {
+                    zw_changed = true;
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        if zw_changed {
+            push_flag(&mut ref_zw_flags, NormalizationFlag::ZeroWidthStripped);
+        }
+        let mut fast_zw_flags = Vec::new();
+        let fast_zw = strip_zero_width(&sample, &mut fast_zw_flags);
+        assert_eq!(
+            (fast_zw, fast_zw_flags),
+            (ref_zw, ref_zw_flags),
+            "SEED={seed:#x} case={case_idx} strip_zero_width diverged for {sample:?}"
+        );
+
+        let mut ref_hg_flags = Vec::new();
+        let mut hg_changed = false;
+        let ref_hg: String = sample
+            .chars()
+            .map(|ch| match homoglyph_lookalike(ch) {
+                Some(r) => {
+                    hg_changed = true;
+                    r
+                }
+                None => ch,
+            })
+            .collect();
+        if hg_changed {
+            push_flag(&mut ref_hg_flags, NormalizationFlag::HomoglyphNormalized);
+        }
+        let mut fast_hg_flags = Vec::new();
+        let fast_hg = normalize_homoglyphs(&sample, &mut fast_hg_flags);
+        assert_eq!(
+            (fast_hg, fast_hg_flags),
+            (ref_hg, ref_hg_flags),
+            "SEED={seed:#x} case={case_idx} normalize_homoglyphs diverged for {sample:?}"
+        );
+    }
 }

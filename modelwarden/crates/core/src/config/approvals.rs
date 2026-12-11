@@ -1,5 +1,18 @@
+use crate::credentials::{SecretReference, validate_secret_reference};
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::Path};
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_buffered_hold_max_secs() -> u64 {
+    30
+}
+
+fn is_default_buffered_hold_max_secs(value: &u64) -> bool {
+    *value == default_buffered_hold_max_secs()
+}
 
 /// What the desktop approval cards can do right now, as one line for the
 /// dashboard's "Desktop approval cards" setting. The proxy's notifier sets it;
@@ -108,7 +121,7 @@ impl HeldCall {
 
 /// Human-approval-flow configuration. The default shape is the
 /// hold-with-execution-URL MVP for personal installs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApprovalsConfig {
     /// Enforcement mode (see [`ApprovalsMode`]).
@@ -139,6 +152,65 @@ pub struct ApprovalsConfig {
     /// Whether a call waiting for a person ends the client's turn (see
     /// [`HeldCall`]). `end_turn` by default.
     pub held_call: HeldCall,
+
+    /// Opt-in synchronous holds for non-streaming (buffered) LLM responses
+    /// when `mode == hold` and `held_call == continue` (Idea 032). Disabled
+    /// by default so buffered clients retain instant consume-once queue
+    /// receipts unless explicitly enabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub buffered_hold_enabled: bool,
+
+    /// Maximum seconds a buffered HTTP response may park awaiting an operator
+    /// decision before failing closed (or applying unfloored `expiry_action`).
+    /// Default 30s; must be 1..=300 and <= `hold_ttl_secs`.
+    #[serde(
+        default = "default_buffered_hold_max_secs",
+        skip_serializing_if = "is_default_buffered_hold_max_secs"
+    )]
+    pub buffered_hold_max_secs: u64,
+
+    /// Names of configured `alerting.notification_channels` to receive
+    /// out-of-band approval queue push notifications (Slack Block Kit,
+    /// webhook, email, etc.; Idea 033). Requires Pro/Enterprise remote
+    /// approvals entitlement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub push_channels: Vec<String>,
+
+    /// Optional Slack app signing secret reference for native interactive
+    /// Block Kit Approve/Deny callbacks at `POST /v1/approvals/slack/interactive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack_signing_secret_ref: Option<SecretReference>,
+
+    /// Optional allowlist of Slack user IDs permitted to decide approvals via
+    /// `POST /v1/approvals/slack/interactive`. Empty allows any signed Slack
+    /// workspace member with access to the channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slack_allowed_user_ids: Vec<String>,
+}
+
+impl std::fmt::Debug for ApprovalsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalsConfig")
+            .field("mode", &self.mode)
+            .field("hold_ttl_secs", &self.hold_ttl_secs)
+            .field("expiry_action", &self.expiry_action)
+            .field("max_concurrent_holds", &self.max_concurrent_holds)
+            .field("developer_urls", &self.developer_urls)
+            .field("desktop_notifications", &self.desktop_notifications)
+            .field("held_call", &self.held_call)
+            .field("buffered_hold_enabled", &self.buffered_hold_enabled)
+            .field("buffered_hold_max_secs", &self.buffered_hold_max_secs)
+            .field("push_channels", &self.push_channels)
+            .field(
+                "slack_signing_secret_ref",
+                &self
+                    .slack_signing_secret_ref
+                    .as_ref()
+                    .map(|_| "[REFERENCE]"),
+            )
+            .field("slack_allowed_user_ids", &self.slack_allowed_user_ids)
+            .finish()
+    }
 }
 
 impl Default for ApprovalsConfig {
@@ -151,6 +223,11 @@ impl Default for ApprovalsConfig {
             developer_urls: true,
             desktop_notifications: true,
             held_call: HeldCall::default(),
+            buffered_hold_enabled: false,
+            buffered_hold_max_secs: default_buffered_hold_max_secs(),
+            push_channels: Vec::new(),
+            slack_signing_secret_ref: None,
+            slack_allowed_user_ids: Vec::new(),
         }
     }
 }
@@ -186,6 +263,34 @@ impl ApprovalsConfig {
                 "approvals.max_concurrent_holds must not exceed 64 (operator-scale guard)"
                     .to_string(),
             );
+        }
+        if self.buffered_hold_max_secs == 0 || self.buffered_hold_max_secs > 300 {
+            errors.push("approvals.buffered_hold_max_secs must be between 1 and 300".to_string());
+        } else if self.hold_ttl_secs > 0 && self.buffered_hold_max_secs > self.hold_ttl_secs {
+            errors.push(
+                "approvals.buffered_hold_max_secs must not exceed approvals.hold_ttl_secs"
+                    .to_string(),
+            );
+        }
+        for (idx, name) in self.push_channels.iter().enumerate() {
+            if name.trim().is_empty() {
+                errors.push(format!("approvals.push_channels[{idx}] must not be empty"));
+            }
+        }
+        if let Some(secret_ref) = &self.slack_signing_secret_ref
+            && validate_secret_reference(secret_ref).is_err()
+        {
+            errors.push(
+                "approvals.slack_signing_secret_ref contains an invalid credential reference"
+                    .to_string(),
+            );
+        }
+        for (idx, uid) in self.slack_allowed_user_ids.iter().enumerate() {
+            if uid.trim().is_empty() {
+                errors.push(format!(
+                    "approvals.slack_allowed_user_ids[{idx}] must not be empty"
+                ));
+            }
         }
         errors
     }
@@ -306,10 +411,22 @@ mod tests {
             developer_urls: false,
             desktop_notifications: false,
             held_call: HeldCall::Continue,
+            buffered_hold_enabled: true,
+            buffered_hold_max_secs: 45,
+            push_channels: vec!["ops-slack".into()],
+            slack_signing_secret_ref: Some(SecretReference::Environment {
+                name: "MW_SLACK_SIGNING_SECRET".into(),
+            }),
+            slack_allowed_user_ids: vec!["U01234567".into()],
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: ApprovalsConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(deserialized, original);
+        let debug_text = format!("{original:?}");
+        assert!(
+            !debug_text.contains("MW_SLACK_SIGNING_SECRET"),
+            "Debug must redact slack_signing_secret_ref: {debug_text}"
+        );
     }
 
     #[test]

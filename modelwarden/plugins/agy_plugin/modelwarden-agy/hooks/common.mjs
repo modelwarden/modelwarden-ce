@@ -40,7 +40,7 @@ const REQUEST_PLANS = new WeakMap();
 const DESTINATION_GUARD_ACTIVE = true;
 
 export const HOOK_CLIENT = "antigravity";
-export const PLUGIN_VERSION = "0.1.1";
+export const PLUGIN_VERSION = "0.1.2";
 export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
 
 /**
@@ -1809,8 +1809,98 @@ export function isAgentRelay(text) {
   return !match[0].includes("(person)");
 }
 
-function isSlashCommand(text) {
-  return /^\/[A-Za-z][\w:-]*(\s|$)/.test(text);
+const IGNORED_SLASH_COMMANDS = new Set([
+  "compact",
+  "clear",
+  "help",
+  "exit",
+  "quit",
+  "reset",
+  "new",
+  "status",
+  "model",
+  "theme",
+  "settings",
+  "logout",
+  "login",
+  "artifact",
+  "copy",
+  "cost",
+  "doctor",
+  "bug",
+  "memory",
+  "permissions",
+  "mcp",
+  "hooks",
+  "skills",
+  "plugins",
+  "init",
+  "modelwarden",
+  "modelwarden-on",
+  "modelwarden-off",
+  "modelwarden-audit",
+  "modelwarden-heuristics-only",
+  "modelwarden-offline",
+  "modelwarden-status",
+]);
+
+/**
+ * Drop pure harness/session-control slash commands (and ModelWarden's own
+ * mode switches) from Judge context, while preserving prompt-bearing slash
+ * commands such as `/goal <instructions>`, `/plan <task>`, `/boost <task>`,
+ * `/teamwork <task>`, etc.
+ */
+export function isIgnoredSlashCommand(text) {
+  if (typeof text !== "string") return true;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return false;
+  const match = /^\/([A-Za-z][\w:-]*)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (!match) return false;
+  const cmd = match[1].toLowerCase();
+  const rest = (match[2] ?? "").trim();
+  if (cmd.startsWith("modelwarden")) return true;
+  if (rest === "") return true;
+  return IGNORED_SLASH_COMMANDS.has(cmd);
+}
+
+/**
+ * Parse a user-authored `/goal ...` or `/goal cancel|clear|stop` directive
+ * from raw user input. Returns `{ action: "set", goal }` or
+ * `{ action: "clear" }` or `undefined` for ordinary prompts.
+ */
+export function parseSessionGoalDirective(rawInput) {
+  if (typeof rawInput !== "string") return undefined;
+  const text = unwrapUserRequest(rawInput).trim();
+  if (text === "") return undefined;
+  const goalMatch = /^\/goal(?:\s+([\s\S]*))?$/i.exec(text);
+  if (goalMatch) {
+    let body = (goalMatch[1] ?? "").trim();
+    if (body.endsWith("/goal")) {
+      body = body.slice(0, -"/goal".length).trim();
+    }
+    if (body === "") return undefined;
+    if (/^(?:cancel|clear|stop|end|off|reset|drop|abort|done)$/i.test(body)) {
+      return { action: "clear" };
+    }
+    return { action: "set", goal: body };
+  }
+  if (/^(?:cancel|clear|stop|end|drop|abandon|abort)\s+(?:the\s+)?(?:active\s+|current\s+)?goal[.!]?$/i.test(text)) {
+    return { action: "clear" };
+  }
+  return undefined;
+}
+
+const ASK_QUESTION_ANSWER_RE =
+  /^Created At:[^\n]*\nCompleted At:[^\n]*\nDuration:[^\n]*\n((?:A\d+:[\s\S]*))$/;
+
+function extractAskQuestionAnswer(entry) {
+  if (!entry || entry.type !== "GENERIC" || entry.status === "ERROR") return undefined;
+  if (typeof entry.content !== "string") return undefined;
+  const match = ASK_QUESTION_ANSWER_RE.exec(entry.content.trim());
+  if (!match) return undefined;
+  const answers = match[1].trim();
+  if (answers === "") return undefined;
+  return `[User answer to ask_question]\n${answers}`;
 }
 
 function isUserWords(message) {
@@ -1821,15 +1911,20 @@ function isUserWords(message) {
  * Parse Antigravity JSONL transcript lines (`transcript_full.jsonl` or
  * `transcript.jsonl`) into ModelWarden user/assistant messages.
  *
- * - `USER_INPUT` (non-SYSTEM) becomes a `user` message (unwrapped & escaped).
+ * - `USER_INPUT` (non-SYSTEM) becomes a `user` message (unwrapped & escaped),
+ *   keeping prompt-bearing slash commands like `/goal ...`.
  * - `PLANNER_RESPONSE` becomes an `assistant` message from its visible
  *   `content` and `tool_calls` (canonicalized as `[tool call NAME: JSON]`).
  *   `thinking` is never sent.
- * - `GENERIC` (tool results), `SYSTEM_MESSAGE`, and `CHECKPOINT` are dropped so
- *   command output, file contents and system prompts never enter user context.
+ * - `GENERIC` steps corresponding directly to an `ask_question` UI tool call
+ *   in the immediately preceding `PLANNER_RESPONSE` contribute their user
+ *   answers (`A1: ...`) as a `user` message; every other `GENERIC` tool
+ *   result, `SYSTEM_MESSAGE`, and `CHECKPOINT` is dropped so command output,
+ *   file contents and system prompts never enter user context.
  */
 export function parseAgyTranscriptLines(lines) {
   const messages = [];
+  let pendingToolNames = [];
   for (const line of lines) {
     if (line.trim() === "") continue;
     let entry;
@@ -1841,14 +1936,18 @@ export function parseAgyTranscriptLines(lines) {
     if (!entry || typeof entry !== "object") continue;
 
     if (entry.type === "USER_INPUT" && entry.source !== "SYSTEM") {
+      pendingToolNames = [];
       const text = unwrapUserRequest(entry.content);
-      if (text !== "" && !isSlashCommand(text)) {
+      if (text !== "" && !isIgnoredSlashCommand(text)) {
         messages.push({ role: "user", content: whole(escapeRecords(text)) });
       }
       continue;
     }
 
     if (entry.type === "PLANNER_RESPONSE") {
+      pendingToolNames = Array.isArray(entry.tool_calls)
+        ? entry.tool_calls.map((call) => (call && typeof call.name === "string" ? call.name : ""))
+        : [];
       const parts = [];
       if (typeof entry.content === "string" && entry.content.trim() !== "") {
         parts.push(escapeRecords(entry.content.trim()));
@@ -1863,6 +1962,21 @@ export function parseAgyTranscriptLines(lines) {
       }
       if (parts.length > 0) {
         messages.push({ role: "assistant", content: whole(parts.join("\n")) });
+      }
+      continue;
+    }
+
+    if (entry.type === "GENERIC") {
+      if (
+        pendingToolNames.includes("ask_question") &&
+        pendingToolNames.every((name) => isHarnessOnlyTool(name))
+      ) {
+        const answer = extractAskQuestionAnswer(entry);
+        if (answer !== undefined) {
+          messages.push({ role: "user", content: whole(escapeRecords(answer)) });
+          const idx = pendingToolNames.indexOf("ask_question");
+          if (idx >= 0) pendingToolNames.splice(idx, 1);
+        }
       }
     }
   }
@@ -1961,7 +2075,7 @@ export function readTranscriptContext(
     }
   }
   const livePrompt = typeof lastUserInput === "string" ? unwrapUserRequest(lastUserInput) : "";
-  if (livePrompt !== "" && !isSlashCommand(livePrompt)) {
+  if (livePrompt !== "" && !isIgnoredSlashCommand(livePrompt)) {
     const escaped = whole(escapeRecords(livePrompt));
     const lastUser = messages.findLast((message) => message.role === "user");
     if (!lastUser || lastUser.content !== escaped) {

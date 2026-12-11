@@ -1,5 +1,5 @@
 //! Seeded invariant sweeps for secret redaction (standing testing rule,
-//! Orchestrator #26227; property backfill Batch A (a), #26391).
+//! review #26227; property backfill Batch A (a), #26391).
 //!
 //! One-directional on purpose: a planted secret never survives; nothing here
 //! pins that non-secrets survive (the field rules over-match by design, for
@@ -715,7 +715,7 @@ const R3_LITERAL_NAMES: [&str; 8] = [
 /// Names that only `KEYS` makes secret: masked on the keyed paths.
 const R3_CONFIGURED_NAMES: [&str; 3] = ["launch_code", "LAUNCH-CODE", "launch_code_v2"];
 
-/// Counters, whose literal value stays on every path (Orchestrator #27152, Reviewer
+/// Counters, whose literal value stays on every path (review #27152, Reviewer
 /// #27158), and names that are neither secret nor counters.
 const R3_KEPT_NAMES: [&str; 8] = [
     "max_tokens",
@@ -985,7 +985,7 @@ fn sweep_quoted_secret_fields_are_masked_at_every_depth_and_position() {
     );
 }
 
-/// review #27158, Orchestrator #27152: under a quoted name a counter's number stays on
+/// review #27158, review #27152: under a quoted name a counter's number stays on
 /// every path, plain and carried in a JSON string (`"max_tokens": 4096` is no secret,
 /// and masking it would corrupt stored usage), while a literal under a name that is or
 /// ends with a built-in word is masked. Unquoted forms keep their rule, which masks
@@ -1352,7 +1352,7 @@ fn sweep_the_judge_masks_a_field_the_same_at_every_escape_depth() {
     let mut rng = SplitMix64(seed);
     let keys = keys();
     let dlp = judge_dlp();
-    let no_dlp = mw_core::dlp::DlpEngine { rules: Vec::new() };
+    let no_dlp = mw_core::dlp::DlpEngine::empty();
     let names: Vec<&str> = R3_TEXT_NAMES
         .iter()
         .chain(&R3_CONFIGURED_NAMES)
@@ -2720,4 +2720,135 @@ fn sweep_a_shell_closed_single_quote_never_hides_a_command() {
         reached.contains(&(Shape::Command, true)),
         "seed={seed}: no Command case under a configured name"
     );
+}
+
+#[test]
+fn judge_mask_preserves_unquoted_zero_arg_code_calls_while_masking_secrets() {
+    use mw_core::dlp::DlpEngine;
+    use mw_core::judge_mask::mask_judged_text;
+
+    let seed = sweep_setting("MW_SWEEP_SEED", 20261210);
+    let cases = sweep_setting("MW_SWEEP_CASES", 300);
+    let mut rng = SplitMix64(seed);
+    let dlp = DlpEngine::empty();
+
+    // Regression pin for screenshot event b56b615d (`per_token = collections.Counter()` / `rem_tokens = collections.Counter()`).
+    let py = "per_token = collections.Counter()\nrem_tokens = collections.Counter()\n";
+    let masked_py = mask_judged_text(py, &[], &dlp);
+    assert_eq!(
+        masked_py, py,
+        "unquoted qualified constructor calls must stay visible to the Judge"
+    );
+    let masked_file_py = redact_file_text_with_keys(py, &[]);
+    assert_eq!(
+        masked_file_py, py,
+        "hydrated script text must also keep unquoted constructor calls visible"
+    );
+
+    let secret_names = [
+        "per_token",
+        "rem_tokens",
+        "api_token",
+        "auth_token",
+        "secret_map",
+        "password_cache",
+    ];
+    let modules = [
+        "collections",
+        "std::collections",
+        "os",
+        "evil_mod",
+        "pkg.sub",
+    ];
+    let funcs = [
+        "Counter",
+        "new",
+        "getcwd",
+        "steal_creds",
+        "defaultdict",
+        "HashMap::new",
+    ];
+    let builtins = [
+        "dict()",
+        "list()",
+        "set()",
+        "Counter()",
+        "defaultdict(int)",
+        "collections.defaultdict(list)",
+    ];
+
+    for case in 0..cases {
+        let var = rng.pick(&secret_names);
+        let call = if rng.below(3) == 0 {
+            rng.pick(&builtins).to_string()
+        } else {
+            let m = rng.pick(&modules);
+            let f = rng.pick(&funcs);
+            let sep = if m.contains("::") || f.contains("::") {
+                "::"
+            } else {
+                "."
+            };
+            format!("{m}{sep}{f}()")
+        };
+
+        // 1. Unquoted qualified/stdlib call MUST remain visible (anti-blindness + no false Ask),
+        // even when configured `redact_keys` are active (`apply_field_rules` + `nested_field_overlay_for_judge`).
+        let configured = vec!["custom_api_key".to_string()];
+        let unquoted = format!("{var} = {call}");
+        let out_unquoted = mask_judged_text(&unquoted, &configured, &dlp);
+        assert_eq!(
+            out_unquoted, unquoted,
+            "seed={seed} case={case}: unquoted call was wrongly redacted: {out_unquoted:?}"
+        );
+        let out_file = redact_file_text_with_keys(&unquoted, &configured);
+        assert_eq!(
+            out_file, unquoted,
+            "seed={seed} case={case}: file view wrongly redacted unquoted call: {out_file:?}"
+        );
+        let nested_in_cmd = format!("python3 -c \"x = 1; {var} = {call}\"");
+        let out_nested_file = redact_file_text_with_keys(&nested_in_cmd, &configured);
+        assert_eq!(
+            out_nested_file, nested_in_cmd,
+            "seed={seed} case={case}: nested judge file view wrongly redacted unquoted call: {out_nested_file:?}"
+        );
+
+        // 2. Quoted value, parsed JSON string, query param, and Cookie value with the exact same text
+        // MUST still be redacted (no secret bypass).
+        let quote = rng.pick(&["\"", "'"]);
+        let quoted = format!("{var} = {quote}{call}{quote}");
+        let out_quoted = mask_judged_text(&quoted, &configured, &dlp);
+        assert!(
+            out_quoted.contains("<redacted>"),
+            "seed={seed} case={case}: quoted value escaped masking: {out_quoted:?}"
+        );
+        let parsed_arg = serde_json::json!({ var: call });
+        let masked_arg = mw_core::judge_mask::mask_judged_arguments(&parsed_arg, &configured, &dlp);
+        assert_eq!(
+            masked_arg[var].as_str(),
+            Some("<redacted>"),
+            "seed={seed} case={case}: parsed JSON secret string escaped masking: {masked_arg}"
+        );
+        let query_str = format!("https://example.test/api?token={call}");
+        let masked_query = mask_judged_text(&query_str, &configured, &dlp);
+        assert!(
+            masked_query.contains("token=<redacted>"),
+            "seed={seed} case={case}: query secret escaped masking: {masked_query:?}"
+        );
+        let cookie_str = format!("Cookie: sid={call}");
+        let masked_cookie = mask_judged_text(&cookie_str, &configured, &dlp);
+        assert!(
+            masked_cookie.contains("sid=<redacted>"),
+            "seed={seed} case={case}: cookie secret escaped masking: {masked_cookie:?}"
+        );
+
+        // 3. Single-segment secret ending in `()` (e.g. `p4ssw0rd()`) MUST still be redacted.
+        let fake_pass = format!("{}()", rng.word(ALNUM, 8, 16));
+        let pass_line = format!("{var} = {fake_pass}");
+        let out_pass = mask_judged_text(&pass_line, &configured, &dlp);
+        assert!(
+            out_pass.contains("<redacted>") && !out_pass.contains(&fake_pass),
+            "seed={seed} case={case}: single-segment secret ending in () leaked: {out_pass:?}"
+        );
+    }
 }

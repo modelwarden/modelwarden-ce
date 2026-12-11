@@ -2179,6 +2179,180 @@ async fn load_observed_history_inner(
     Ok(loaded)
 }
 
+/// Bounded total uncompressed bytes scanned across retained daily files when
+/// filtering by tool name without a ready derived SQLite index.
+const MAX_FILTERED_HISTORY_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Result of a bounded daily-file history scan filtered by exact `tool_name`
+/// (and optional exact `session_id`).
+#[derive(Debug, Default)]
+pub struct FilteredAuditHistoryLoad {
+    pub events: Vec<AuditEvent>,
+    pub files_scanned: usize,
+    pub exhausted: bool,
+    pub window_truncated: bool,
+    pub scan_budget_exceeded: bool,
+    pub read_failures: usize,
+    pub malformed_records: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct AuditToolProbe<'a> {
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    timestamp: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    session_id: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    tool_name: std::borrow::Cow<'a, str>,
+    #[serde(rename = "tool_args_redacted")]
+    #[allow(dead_code)]
+    tool_args_redacted: serde::de::IgnoredAny,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    heuristic_result: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    final_action: std::borrow::Cow<'a, str>,
+}
+
+/// Load retained audit events matching `tool_name` (and optional exact
+/// `session_id`) from daily audit files within `retention_days`.
+///
+/// The scan is strictly bounded per file (`MAX_AUDIT_TAIL_BYTES`) and across
+/// all retained files (`MAX_FILTERED_HISTORY_SCAN_BYTES`), deduplicates by
+/// non-nil `event_id` against `skip_ids` and prior disk matches, applies
+/// `redact_keys` before matching `session_id`, and returns newest-first rows.
+pub async fn load_tool_audit_history(
+    log_dir: &std::path::Path,
+    retention_days: u32,
+    tool_name: &str,
+    session_id: Option<&str>,
+    skip_ids: &[uuid::Uuid],
+    limit: usize,
+    redact_keys: &[String],
+) -> Result<FilteredAuditHistoryLoad, AuditError> {
+    let mut loaded = FilteredAuditHistoryLoad::default();
+    if limit == 0 {
+        loaded.exhausted = true;
+        return Ok(loaded);
+    }
+    if !tokio::fs::try_exists(log_dir)
+        .await
+        .map_err(|e| AuditError::Io(e.to_string()))?
+    {
+        loaded.exhausted = true;
+        return Ok(loaded);
+    }
+
+    let today = Local::now().date_naive();
+    let cutoff = today - chrono::Duration::days(i64::from(retention_days));
+    let mut seen_ids: std::collections::HashSet<uuid::Uuid> =
+        skip_ids.iter().copied().filter(|id| !id.is_nil()).collect();
+    let mut history_window_truncated = false;
+    let mut bytes_scanned: usize = 0;
+
+    let mut entries = Vec::new();
+    let mut dir = tokio::fs::read_dir(log_dir)
+        .await
+        .map_err(|e| AuditError::Io(e.to_string()))?;
+    while let Some(entry) = dir
+        .next_entry()
+        .await
+        .map_err(|e| AuditError::Io(e.to_string()))?
+    {
+        entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    let mut entries = listed_audit_days(entries);
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (name, path) in entries {
+        let Some(date_str) = name.get(6..16) else {
+            continue;
+        };
+        let file_date = match NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if file_date < cutoff {
+            continue;
+        }
+        if bytes_scanned >= MAX_FILTERED_HISTORY_SCAN_BYTES {
+            loaded.scan_budget_exceeded = true;
+            loaded.window_truncated = history_window_truncated;
+            return Ok(loaded);
+        }
+
+        loaded.files_scanned += 1;
+        let tail = match read_protected_audit_tail_located(&path).await {
+            Ok(tail) => tail,
+            Err(_) => {
+                loaded.read_failures += 1;
+                continue;
+            }
+        };
+        bytes_scanned = bytes_scanned.saturating_add(tail.bytes.len());
+        history_window_truncated |= tail.truncated;
+        let content = match std::str::from_utf8(tail.bytes.as_slice()) {
+            Ok(content) => content,
+            Err(error) => {
+                loaded.read_failures += 1;
+                tracing::warn!(%error, "skipping non-UTF-8 audit history file");
+                continue;
+            }
+        };
+
+        for (start, text_end, _) in line_spans(content).into_iter().rev() {
+            let line = &content[start..text_end];
+            if line.trim().is_empty() {
+                continue;
+            }
+            let probe = match serde_json::from_str::<AuditToolProbe<'_>>(line) {
+                Ok(probe) => probe,
+                Err(_) => {
+                    loaded.malformed_records += 1;
+                    tracing::warn!("Skipping malformed audit history record");
+                    continue;
+                }
+            };
+            if probe.tool_name != tool_name {
+                continue;
+            }
+            match serde_json::from_str::<AuditEvent>(line) {
+                Ok(event) => {
+                    let event = crate::redaction::redact_audit_event(&event, redact_keys);
+                    if event.tool_name != tool_name
+                        || session_id.is_some_and(|expected| event.session_id != expected)
+                    {
+                        continue;
+                    }
+                    if !event.event_id.is_nil() && !seen_ids.insert(event.event_id) {
+                        continue;
+                    }
+                    if loaded.events.len() >= limit {
+                        loaded.exhausted = false;
+                        loaded.window_truncated = history_window_truncated;
+                        return Ok(loaded);
+                    }
+                    loaded.events.push(event);
+                }
+                Err(_) => {
+                    loaded.malformed_records += 1;
+                    tracing::warn!("Skipping malformed audit history record");
+                }
+            }
+        }
+    }
+
+    loaded.exhausted = !history_window_truncated && !loaded.scan_budget_exceeded;
+    loaded.window_truncated = history_window_truncated;
+    Ok(loaded)
+}
+
 /// The audit files a history scan reads, by the name it shows and the path
 /// it reads: every `audit-*.jsonl` file as before, plus each compressed day
 /// (`audit-YYYY-MM-DD.jsonl.gz`) whose plain file is absent, under its

@@ -1,4 +1,4 @@
-//! Orchestrator #26650 (review #26645; review #26651, #26744): a shell inside
+//! review #26650 (review #26645; review #26651, #26744): a shell inside
 //! an argument command whose script is named only at run time —
 //! `find … -exec bash {} ';'`, `echo b.sh | xargs bash` — was a heuristic
 //! Allow, never judged, while `bash "$f"` at command position is W5M's
@@ -69,7 +69,7 @@ const DYNAMIC: &[&str] = &[
     "printf 'a.sh' | xargs -0 bash -x",
     // After `--` with nothing more, the appended item is the script.
     "echo b.sh | xargs bash --",
-    // Reviewer (Orchestrator #26877): clusters shells read apart; bash and dash
+    // Reviewer (review #26877): clusters shells read apart; bash and dash
     // still run the script after `-oe errexit`.
     "find . -name '*.sh' -exec bash -oe errexit {} ';'",
     "find . -name '*.sh' -exec sh -ox errexit {} ';'",

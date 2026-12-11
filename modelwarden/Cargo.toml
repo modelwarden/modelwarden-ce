@@ -4,7 +4,14 @@ members = [
     "crates/core",
     "crates/proxy",
     "crates/wrapper",
+    "crates/ext-completion-guard",
 ]
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+panic = "unwind"
 
 # Debug-build speed for the third-party regex, crypto, hashing, and archive
 # crates that dominate `cargo test` time, while keeping workspace crates at

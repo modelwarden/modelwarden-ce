@@ -449,7 +449,7 @@ async fn combined_expiry_and_write_failure_deduplicates_and_recovers_in_order() 
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 2);
 }
 
-/// Fix 2, Ledger's fourth behaviour change (accepted, Reviewer/Judge): the
+/// Fix 2, the baseline's fourth behaviour change (accepted, Reviewer/Judge): the
 /// persistence tick no longer waits for an admitted evaluation. When that tick
 /// expires an entry's live-learning streak, it changes the store's semantic
 /// version, so the learning of a judge call admitted before it retires. The

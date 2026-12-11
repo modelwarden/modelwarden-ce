@@ -980,21 +980,31 @@ pub(super) fn write_protected_file_sync_with_token(
     destination: &Path,
     content: &[u8],
 ) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
-    write_protected_file_sync_with_post_replace_sync(
+    write_protected_file_sync_if_current(destination, content, || Ok(()))
+}
+
+/// Validate the destination after staging and syncing the replacement. Native
+/// replacement then uses its existing pinned-parent and source checks. The OS
+/// does not make the destination check and rename a single compare-and-swap.
+pub(super) fn write_protected_file_sync_if_current(
+    destination: &Path,
+    content: &[u8],
+    check_current: impl FnOnce() -> io::Result<()>,
+) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
+    write_protected_file_sync_with_checks(
         destination,
         content,
+        check_current,
         backend::sync_parent_context,
     )
 }
 
-fn write_protected_file_sync_with_post_replace_sync<F>(
+fn write_protected_file_sync_with_checks(
     destination: &Path,
     content: &[u8],
-    sync_after_replace: F,
-) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError>
-where
-    F: FnOnce(&backend::WriteContext) -> io::Result<()>,
-{
+    check_current: impl FnOnce() -> io::Result<()>,
+    sync_after_replace: impl FnOnce(&backend::WriteContext) -> io::Result<()>,
+) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
     // Pin and validate every parent component before creating any bytes on
     // disk. Unix/macOS retain this descriptor through openat/renameat; the
     // Windows backend revalidates its parent handle around the Win32
@@ -1018,7 +1028,9 @@ where
         return Err(ProtectedReplaceError::before_replace(error));
     }
 
-    if let Err(error) = backend::replace(&context, &file, &temporary, destination) {
+    if let Err(error) =
+        check_current().and_then(|()| backend::replace(&context, &file, &temporary, destination))
+    {
         let _ = backend::discard_temp(&context, &temporary, &file);
         drop(file);
         return Err(ProtectedReplaceError::before_replace(error));
@@ -1256,14 +1268,36 @@ mod replace_tests {
     use super::*;
 
     #[test]
+    fn refused_final_check_preserves_the_named_file_and_cleans_the_staged_restore() {
+        let directory = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        write_protected_file_sync(&path, b"failed publication").unwrap();
+        let failed = security_metadata_fingerprint(&path).unwrap();
+        let error = write_protected_file_sync_if_current(&path, b"prior bytes", || {
+            assert_eq!(std::fs::read(&path)?, b"failed publication");
+            write_protected_file_sync(&path, b"intervening replacement")
+                .map_err(|error| error.into_parts().1)?;
+            assert_ne!(security_metadata_fingerprint(&path)?, failed);
+            Err(io::Error::other("receipt superseded"))
+        })
+        .unwrap_err();
+        assert!(!error.was_replaced());
+        assert_eq!(std::fs::read(&path).unwrap(), b"intervening replacement");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn post_replace_sync_failure_reports_replaced_bytes() {
         let directory = crate::sensitive_file::private_test_tempdir().unwrap();
         let path = directory.path().join("protected-config.json");
         write_protected_file_sync(&path, b"old bytes").unwrap();
 
-        let error = write_protected_file_sync_with_post_replace_sync(&path, b"new bytes", |_| {
-            Err(io::Error::other("synthetic parent sync failure"))
-        })
+        let error = write_protected_file_sync_with_checks(
+            &path,
+            b"new bytes",
+            || Ok(()),
+            |_| Err(io::Error::other("synthetic parent sync failure")),
+        )
         .expect_err("post-replacement sync failure must be returned");
 
         assert!(error.was_replaced());

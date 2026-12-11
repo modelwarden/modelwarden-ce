@@ -875,7 +875,7 @@ fn a_pi_settings_entry_is_read_decoded_from_the_bytes_written() {
     }
 }
 
-/// Security #2, the depth canary (review #20960, Orchestrator #23192): a call
+/// Security #2, the depth canary (review #20960, review #23192): a call
 /// that sets a plugin's lineage variables, or removes a `MODELWARDEN_`
 /// variable and launches an agent, goes to the judge. The launched agent would
 /// otherwise start under a parent session the call chose, or without the

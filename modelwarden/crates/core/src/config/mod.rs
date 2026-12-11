@@ -8,6 +8,7 @@ pub mod alerting;
 pub mod allocations;
 mod anomaly;
 pub mod approvals;
+pub mod completion_guard;
 pub mod computer_use;
 pub mod config_watch;
 pub mod cron_monitor;
@@ -47,6 +48,7 @@ pub use self::alerting::{
 pub use self::allocations::AllocationsConfig;
 pub use self::anomaly::AnomalyDetectionConfig;
 pub use self::approvals::{ApprovalsConfig, ApprovalsMode, ExpiryAction, HeldCall};
+pub use self::completion_guard::CompletionGuardConfig;
 pub use self::computer_use::{ComputerUseConfig, ComputerUseStrictness};
 pub use self::cron_monitor::CronMonitoringConfig;
 use self::defaults::*;
@@ -65,7 +67,9 @@ pub use self::judge::{
     MAX_TRUSTED_PROGRAMS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram,
     WrapperMode, WrapperRuntimeConfig, validate_judge_custom_instructions,
 };
-pub use self::mcp_gateway::{McpGatewayConfig, McpPoisonAction, McpServerConfig};
+pub use self::mcp_gateway::{
+    McpGatewayConfig, McpPoisonAction, McpServerConfig, McpServerTransport,
+};
 pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
 };
@@ -76,7 +80,7 @@ pub use self::provider::{
     ModelLimitConfig, ModelParameters, OffWire, PROVIDER_CONFIG_VERSION, ParameterOverrideMode,
     ProviderAccountConfig, ProviderAuthStyle, ProviderConfig, ProviderModelConfig,
     ProviderSecurityConfig, ProviderTransportConfig, RouteParameterOverrides,
-    THINKING_OFF_WIRE_KEY, ThinkingOverride, resolve_route_parameters,
+    THINKING_OFF_WIRE_KEY, ThinkingOverride, all_route_bindings_disabled, resolve_route_parameters,
 };
 pub use self::provider_inventory::{
     LEGACY_PROVIDER_STORAGE_ROUTE, OPENCODE_GO_ACCOUNT_ID, OPENCODE_GO_BASE_URL,
@@ -346,6 +350,11 @@ pub struct ModelWardenConfig {
     #[serde(default)]
     pub extensions: ExtensionsConfig,
 
+    /// Opt-in Evidence-Backed Completion & Anti-Sandbagging Stop Gate (`user05`).
+    /// Strictly disabled by default so casual Q&A never triggers nags or extra latency.
+    #[serde(default)]
+    pub completion_guard: CompletionGuardConfig,
+
     #[serde(default)]
     pub locale: Option<String>,
 }
@@ -430,6 +439,7 @@ impl ModelWardenConfig {
             approvals: ApprovalsConfig::default(),
             allocations: AllocationsConfig::default(),
             computer_use: ComputerUseConfig::default(),
+            completion_guard: CompletionGuardConfig::default(),
             egress: crate::egress_policy::EgressPolicyConfig::default(),
             extensions: ExtensionsConfig::default(),
             locale: None,
@@ -1013,6 +1023,9 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if let Some(warning) = every_slot_disabled_warning(config) {
         tracing::warn!("{warning}");
     }
+    for warning in all_route_bindings_disabled_warnings(config) {
+        tracing::warn!("{warning}");
+    }
     for warning in smart_mode_warnings(config) {
         tracing::warn!(warning = %warning, "judge.smart_mode configuration warning");
     }
@@ -1171,6 +1184,11 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     // invalid value rejects the candidate (last-known-good stays in force).
     errors.extend(config.computer_use.validate());
 
+    // Opt-in completion guard: defused validation while disabled; bounds always
+    // checked when enabled.
+    if config.completion_guard.enabled {
+        errors.extend(config.completion_guard.validate());
+    }
     // Streaming bounds
     if config.streaming.max_incomplete_event_bytes < 4096 {
         errors.push("streaming.max_incomplete_event_bytes must be >= 4096".into());
@@ -1312,6 +1330,27 @@ pub(crate) fn every_slot_disabled_warning(config: &ModelWardenConfig) -> Option<
     Some(format!(
         "every judge.provider_chain slot is disabled: the Judge cannot run, so {outcome}. Enable a slot to judge flagged calls again"
     ))
+}
+
+/// Routes that have at least one configured binding and every binding
+/// disabled: requests targeting those routes cannot forward to any upstream
+/// until an operator re-enables a binding. Emitted as load warnings, never as
+/// hard config rejections.
+pub(crate) fn all_route_bindings_disabled_warnings(config: &ModelWardenConfig) -> Vec<String> {
+    config
+        .routes_with_all_bindings_disabled()
+        .into_iter()
+        .map(|route_name| {
+            let count = config
+                .route
+                .get(route_name)
+                .map_or(0, std::vec::Vec::len);
+            let noun = if count == 1 { "binding is" } else { "bindings are" };
+            format!(
+                "route.{route_name}: all {count} {noun} disabled; requests to '{route_name}' will fail until at least one binding is enabled"
+            )
+        })
+        .collect()
 }
 
 fn smart_mode_warnings(config: &ModelWardenConfig) -> Vec<&'static str> {
@@ -4128,6 +4167,50 @@ mod every_slot_disabled_warning_tests {
         let mut empty = config("deny", false, [true, true]);
         empty.judge.provider_chain.clear();
         assert!(every_slot_disabled_warning(&empty).is_none());
+    }
+
+    #[test]
+    fn all_route_bindings_disabled_warns_truthfully_without_rejecting_config() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.route.clear();
+        let disabled_a = ProviderConfig {
+            name: "p1".into(),
+            endpoint: "https://one.example.test/v1".into(),
+            model: "m1".into(),
+            priority: 1,
+            enabled: false,
+            ..ProviderConfig::default()
+        };
+        let mut disabled_b = disabled_a.clone();
+        disabled_b.name = "p2".into();
+        disabled_b.priority = 2;
+        let enabled_c = ProviderConfig {
+            name: "p3".into(),
+            endpoint: "https://two.example.test/v1".into(),
+            model: "m3".into(),
+            priority: 1,
+            enabled: true,
+            ..ProviderConfig::default()
+        };
+        cfg.route
+            .insert("all-off".into(), vec![disabled_a.clone(), disabled_b]);
+        cfg.route
+            .insert("mixed".into(), vec![disabled_a.clone(), enabled_c]);
+        cfg.route.insert("empty".into(), Vec::new());
+        cfg.route
+            .insert(LEGACY_PROVIDER_STORAGE_ROUTE.into(), vec![disabled_a]);
+
+        assert!(
+            validate_config(&cfg).is_ok(),
+            "all-disabled route must warn, never reject config"
+        );
+        let warnings = all_route_bindings_disabled_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("route.all-off"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("all 2 bindings are disabled"),
+            "{warnings:?}"
+        );
     }
 }
 

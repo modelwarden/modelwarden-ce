@@ -152,16 +152,16 @@ would reject is left out, and the proxy then derives one.
   `hold_budget_secs`, since 2026-10-31). The 560 s built-in deadline is sized
   for that. An `ask` that still reaches the hook (from an older proxy, or
   without an active approval flow) is refused.
-- **No session-start or prompt-expansion hooks (no in-chat `/modelwarden` mode commands).** Vibe 3.0.4 `HookType` only exposes `pre_tool`, `post_tool` and `post_agent` hooks — there is no `SessionStart`, `UserPromptSubmit`, or `PreInvocation` hook. Nothing runs ahead of the first tool call (no `/health` pre-flight warning), and the plugin deliberately ships **no** model-invoked skill for relaxing safety modes (which would allow prompt injection to weaken enforcement). To configure global mode settings for Vibe sessions in Community Edition, edit local `config.json`. Conversation context still reaches the Judge with every call: the pre_tool payload carries Vibe's `transcript_path`, and the hook reads the session's `user` and `assistant` message text out of Vibe's unified session store and sends it as the judge's context — see `MODELWARDEN_SEND_CONTEXT` above to turn that off.
+- **Session modes.** Vibe 3.0.4 provides `pre_tool`, `post_tool`, and `post_agent` hooks. The first hook runs when a tool is called. This version has no trusted command hook for an owner to start Audit, Heuristics-only, or Offline from Vibe. To configure global mode settings in Community Edition, edit local `config.json`.
+- **Judge context.** The `pre_tool` payload carries Vibe's `transcript_path`. The plugin reads user and assistant messages from Vibe's session store and sends them as context for the tool decision. See `MODELWARDEN_SEND_CONTEXT` above to turn this off.
 - **Dedupe is not active.** The proxy skips a call that its own model-route
   path already evaluated only for `codex`, `opencode`, `pi` and `zcode`. A
   Vibe session that also uses a ModelWarden model route has such calls
   evaluated (and audited) twice.
-- Not included from the Claude Code plugin: the client-key helper command,
-  the packaged `defaults.json` address, the session Offline mode, and
-  `MODELWARDEN_HOLD_SECS`. Judge context **is** sent (see
-  `MODELWARDEN_SEND_CONTEXT` and the note above), but it is read from Vibe's
-  own session store rather than from a Claude Code transcript file.
+- Vibe checks a signed Offline grant for its session before sending a tool
+  call. Set `MODELWARDEN_HOLD_SECS` to a positive integer to request an
+  approval wait in seconds. Use the Vibe connection settings above for the
+  proxy address and client key.
 - `post_tool` never reports `denied`. Vibe does not run post_tool for a call
   that did not run (refused by a hook, refused by the user, or cancelled).
 - Subagents inherit these hooks. Their calls are reported under the direct

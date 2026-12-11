@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { transcriptCommandState } from "../modelwarden-agy/hooks/pre-invocation.mjs";
 
 const HOOKS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../modelwarden-agy/hooks");
 
@@ -253,6 +254,126 @@ test("PreToolUse: key helper caches token and refreshes once on HTTP 401", async
   }
 });
 
+test("seeded transcript histories recognize only a pending explicit owner command", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-command-seed-"));
+  const file = path.join(tmp, "transcript.jsonl");
+  const prompt = "modelwarden: audit 10m";
+  try {
+    for (let seed = 1; seed <= 48; seed++) {
+      let state = seed;
+      let expected;
+      const history = [];
+      writeFileSync(file, "", { mode: 0o600 });
+      for (let step = 0; step < 20; step++) {
+        state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+        const event = state % 7;
+        history.push(event);
+        let row;
+        if (event < 4) {
+          const source = ["USER_EXPLICIT", "USER_EXPLICIT", "SYSTEM", "MODEL"][event];
+          const content = event === 1 ? "ordinary prompt" : prompt;
+          row = { type: "USER_INPUT", source, content, step_index: step };
+          if (source !== "SYSTEM") expected = event === 0 ? `step:${step}` : undefined;
+        } else {
+          row = { type: ["ERROR_MESSAGE", "PLANNER_RESPONSE", "GENERIC"][event - 4] };
+          if (event !== 6) expected = undefined;
+        }
+        appendFileSync(file, JSON.stringify(row) + "\n");
+        assert.equal(transcriptCommandState(file, prompt).pending, expected, `seed=${seed} steps=${history.join(",")}`);
+      }
+    }
+    if (process.platform !== "win32") {
+      writeFileSync(file, JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 9, content: prompt }) + "\n");
+      chmodSync(file, 0o660);
+      assert.equal(transcriptCommandState(file, prompt).pending, undefined);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation consumes an owner command once across restarts, bounded transcript tails and explicit repeats", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-command-replay-"));
+  const transcriptPath = path.join(tmp, "transcript.jsonl");
+  const prompt = "/modelwarden-heuristics-only 45m";
+  const userStep = (step_index) => ({
+    step_index, type: "USER_INPUT", source: "USER_EXPLICIT",
+    content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>skill</ADDITIONAL_METADATA>`,
+  });
+  const append = (row) => appendFileSync(transcriptPath, JSON.stringify(row) + "\n", { mode: 0o600 });
+  const event = { conversationId: "conv-mode-replay", transcriptPath, lastUserInput: prompt };
+  try {
+    await withMockProxy(
+      ({ res, requests }) => res.end(JSON.stringify({ ok: true, message: `Mode receipt ${requests.length}` })),
+      async ({ baseUrl, requests }) => {
+        const env = {
+          HOME: tmp, PLUGIN_DATA: path.join(tmp, "data"),
+          MODELWARDEN_BASE_URL: baseUrl, MODELWARDEN_DISCOVERY_FILE: path.join(tmp, "client.json"),
+        };
+        async function invoke(extra = {}) {
+          const result = await runHook("pre-invocation.mjs", { ...event, ...extra }, env);
+          assert.equal(result.code, 0);
+          return JSON.parse(result.stdout);
+        }
+        append(userStep(20));
+        const concurrent = await Promise.all([invoke({ invocationNum: 2 }), invoke(), invoke({ invocationNum: 1 })]);
+        const confirmations = concurrent.filter((out) => out.terminationBehavior === "terminate");
+        assert.equal(confirmations.length, 1, "concurrent hooks submitted the same owner step");
+        assert.equal(confirmations[0].injectSteps[0].errorMessage.userMessage, "Mode receipt 1");
+        append({ step_index: 21, type: "ERROR_MESSAGE", source: "SYSTEM_SDK", error: "Mode receipt 1" });
+        for (const extra of [{ invocationNum: 1 }, { invocationNum: 0 }, {}]) {
+          assert.deepEqual(await invoke(extra), {}, "the same owner input produced a second confirmation");
+        }
+        // After a long-running loop the owner input is outside the 64 KiB tail.
+        for (let i = 0; i < 160; i++) {
+          append({ step_index: 22 + i, type: "ERROR_MESSAGE", source: "SYSTEM_SDK", error: "x".repeat(480) });
+        }
+        assert.deepEqual(await invoke({ invocationNum: 4 }), {});
+        assert.deepEqual(await invoke(), {});
+        assert.equal(requests.length, 1, "an invocation retry renewed the proxy grant");
+        append(userStep(182));
+        const renewed = await invoke({ invocationNum: 3 });
+        assert.equal(renewed.injectSteps[0].errorMessage.userMessage, "Mode receipt 2");
+        assert.deepEqual(requests.map((r) => [r.url, r.body.mode, r.body.duration_secs]), [
+          ["/v1/hooks/session-mode", "heuristics_only", 2700],
+          ["/v1/hooks/session-mode", "heuristics_only", 2700],
+        ]);
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unidentified legacy inputs cannot start or renew reduced checks and warn only once", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-unidentified-input-"));
+  try {
+    await withMockProxy(({ res }) => res.end("{}"), async ({ baseUrl, requests }) => {
+      const env = { HOME: tmp, PLUGIN_DATA: path.join(tmp, "data"), MODELWARDEN_BASE_URL: baseUrl };
+      let notices = 0;
+      for (const command of ["audit", "heuristics-only", "offline"]) {
+        for (const invocation of [{}, { invocationNum: 0 }, { invocationNum: 2 }]) {
+          const result = await runHook("pre-invocation.mjs", {
+            conversationId: "legacy-unkeyed", lastUserInput: `modelwarden: ${command} 30m`, ...invocation,
+          }, env);
+          assert.equal(result.code, 0);
+          const output = JSON.parse(result.stdout);
+          if (output.injectSteps) {
+            assert.match(output.injectSteps[0].errorMessage.userMessage, /mode was not changed/);
+            notices++;
+          } else {
+            assert.deepEqual(output, {});
+          }
+        }
+      }
+      assert.equal(notices, 1);
+      assert.equal(requests.length, 0);
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("SessionStart, PostToolUse, and PreInvocation session-mode switches work end-to-end", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-lifecycle-"));
   if (process.platform !== "win32") chmodSync(tmp, 0o700);
@@ -310,30 +431,100 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
         assert.equal(outcomeReq.body.outcome, "failed");
         assert.equal(outcomeReq.body.tool_input, undefined);
 
-        // PreInvocation ignores ordinary prompts and invocationNum > 0.
+        // PreInvocation ignores ordinary prompts (at invocationNum 0 or > 0).
         const normal = await runHook(
           "pre-invocation.mjs",
           { conversationId: "conv-life", invocationNum: 0, lastUserInput: "Fix the tests" },
           env,
         );
         assert.deepEqual(JSON.parse(normal.stdout), {});
-        const followUp = await runHook(
+        const normalFollowUp = await runHook(
           "pre-invocation.mjs",
-          { conversationId: "conv-life", invocationNum: 1, lastUserInput: "modelwarden: audit 30m" },
+          { conversationId: "conv-life", invocationNum: 1, lastUserInput: "Fix the tests" },
           env,
         );
-        assert.deepEqual(JSON.parse(followUp.stdout), {});
+        assert.deepEqual(JSON.parse(normalFollowUp.stdout), {});
+
+        // Mid-turn queued command (invocationNum > 0) is intercepted unless already handled in transcript.
+        const handledTranscript = path.join(tmp, "handled.jsonl");
+        writeFileSync(
+          handledTranscript,
+          [
+            JSON.stringify({
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              content: "<USER_REQUEST>\nmodelwarden: audit 30m\n</USER_REQUEST>",
+            }),
+            JSON.stringify({
+              type: "ERROR_MESSAGE",
+              source: "SYSTEM_SDK",
+              error: "ModelWarden: Audit mode enabled for 30m.",
+            }),
+          ].join("\n") + "\n",
+          { mode: 0o600 },
+        );
+        const alreadyHandled = await runHook(
+          "pre-invocation.mjs",
+          {
+            conversationId: "conv-life",
+            invocationNum: 1,
+            transcriptPath: handledTranscript,
+            lastUserInput: "modelwarden: audit 30m",
+          },
+          env,
+        );
+        assert.deepEqual(JSON.parse(alreadyHandled.stdout), {});
+
+        const queuedTranscript = path.join(tmp, "queued.jsonl");
+        writeFileSync(
+          queuedTranscript,
+          [
+            JSON.stringify({
+              type: "PLANNER_RESPONSE",
+              source: "MODEL",
+              content: "Running tools...",
+            }),
+            JSON.stringify({
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              content: "<USER_REQUEST>\n/modelwarden-agy:modelwarden-heuristics-only 24H\n</USER_REQUEST>",
+            }),
+          ].join("\n") + "\n",
+          { mode: 0o600 },
+        );
+        const queuedHit = await runHook(
+          "pre-invocation.mjs",
+          {
+            conversationId: "conv-life",
+            invocationNum: 2,
+            transcriptPath: queuedTranscript,
+            lastUserInput: "<USER_REQUEST>\n/modelwarden-agy:modelwarden-heuristics-only 24H\n</USER_REQUEST>",
+          },
+          env,
+        );
+        assert.equal(JSON.parse(queuedHit.stdout).terminationBehavior, "terminate");
+        const queuedReq = requests.findLast((r) => r.url === "/v1/hooks/session-mode");
+        assert.equal(queuedReq.body.mode, "heuristics_only");
+        assert.equal(queuedReq.body.duration_secs, 86400);
+
+        // Proto3 omitted default invocationNum (undefined -> 0) is also intercepted.
+        const omittedNum = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-life", executionId: "owner-event-1", lastUserInput: "modelwarden: audit 30m" },
+          env,
+        );
+        assert.equal(JSON.parse(omittedNum.stdout).terminationBehavior, "terminate");
 
         // PreInvocation switches Audit mode and terminates before model call.
         const auditRes = await runHook(
           "pre-invocation.mjs",
-          { conversationId: "conv-life", invocationNum: 0, lastUserInput: "modelwarden: audit 30m" },
+          { conversationId: "conv-life", executionId: "owner-event-2", invocationNum: 0, lastUserInput: "modelwarden: audit 30m" },
           env,
         );
         const auditOut = JSON.parse(auditRes.stdout);
         assert.equal(auditOut.terminationBehavior, "terminate");
         assert.match(auditOut.injectSteps[0].errorMessage.userMessage, /Audit mode enabled/);
-        const modeReq = requests.find((r) => r.url === "/v1/hooks/session-mode");
+        const modeReq = requests.findLast((r) => r.url === "/v1/hooks/session-mode");
         assert.equal(modeReq.body.client, "antigravity");
         assert.equal(modeReq.body.mode, "audit");
         assert.equal(modeReq.body.duration_secs, 1800);
@@ -343,7 +534,7 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
         if (process.platform !== "win32") {
           const offRes = await runHook(
             "pre-invocation.mjs",
-            { conversationId: "conv-life", invocationNum: 0, lastUserInput: "/modelwarden-agy:offline 30m" },
+            { conversationId: "conv-life", executionId: "owner-event-3", invocationNum: 0, lastUserInput: "/modelwarden-agy:offline 30m" },
             env,
           );
           assert.equal(JSON.parse(offRes.stdout).terminationBehavior, "terminate");
@@ -485,7 +676,7 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
         assert.equal(statusOut.terminationBehavior, "terminate");
         const msg = statusOut.injectSteps[0].errorMessage.userMessage;
         assert.match(msg, /ModelWarden status/);
-        assert.match(msg, /plugin: modelwarden-agy 0\.1\.1/);
+        assert.match(msg, /plugin: modelwarden-agy 0\.1\.2/);
         assert.match(msg, /proxy: answers/);
         assert.match(msg, /config: local config\.json/);
         assert.match(msg, /mw-proxy approvals/);
@@ -505,13 +696,13 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
 
         const heurRes = await runHook(
           "pre-invocation.mjs",
-          { conversationId: "conv-slash", invocationNum: 0, lastUserInput: "/modelwarden-heuristics-only 45m" },
+          { conversationId: "conv-slash", executionId: "owner-event-4", invocationNum: 0, lastUserInput: "/modelwarden-heuristics-only 45m" },
           env,
         );
         const heurOut = JSON.parse(heurRes.stdout);
         assert.equal(heurOut.terminationBehavior, "terminate");
         assert.match(heurOut.injectSteps[0].errorMessage.userMessage, /Heuristics-only enabled/);
-        const modeReq = requests.find((r) => r.url === "/v1/hooks/session-mode");
+        const modeReq = requests.findLast((r) => r.url === "/v1/hooks/session-mode");
         assert.equal(modeReq.body.mode, "heuristics_only");
         assert.equal(modeReq.body.duration_secs, 2700);
       },

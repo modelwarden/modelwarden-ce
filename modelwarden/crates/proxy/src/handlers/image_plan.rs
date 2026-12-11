@@ -46,6 +46,28 @@ pub(crate) enum PlanResolution {
     Early(Response),
 }
 
+fn apply_thinking_preference(
+    state: &AppState,
+    config: &ModelWardenConfig,
+    body: Option<&Value>,
+    plan: &mut ImageRoutingPlan,
+) {
+    if config.enabled
+        && config.proxy.prefer_native_thinking_on_failover
+        && let Some(object) = body.and_then(Value::as_object)
+        && !object.contains_key("thinking")
+        && let Some(level) = crate::thinking_wire::requested_level(object)
+    {
+        let now = std::time::Instant::now();
+        plan.prefer_native_thinking(level, |entry| {
+            state
+                .provider_health
+                .cooldown_remaining(&entry.name, entry.account_ref.as_deref(), now)
+                .is_none()
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_image_plan_with_gate(
     state: &AppState,
@@ -67,13 +89,16 @@ pub(crate) async fn resolve_image_plan_with_gate(
         protocol,
         request_body,
     ) {
-        Some(plan) => PlanResolution::Plan {
-            plan,
-            bypass_engaged: false,
-            bypass_engagement: None,
-            // Primary (filtered) resolution governs; no bypass exclusions.
-            bypassed_time_excluded: Vec::new(),
-        },
+        Some(mut plan) => {
+            apply_thinking_preference(state, config, request_body, &mut plan);
+            PlanResolution::Plan {
+                plan,
+                bypass_engaged: false,
+                bypass_engagement: None,
+                // Primary (filtered) resolution governs; no bypass exclusions.
+                bypassed_time_excluded: Vec::new(),
+            }
+        }
         None => {
             if time_excluded_has_image_candidate {
                 crate::handlers::record_exclusion_skips(
@@ -228,7 +253,7 @@ pub(crate) async fn resolve_image_plan_with_gate(
                 ));
             }
             let bypass_providers = strict_filter.providers;
-            let Some(bypass_plan) =
+            let Some(mut bypass_plan) =
                 crate::request_analysis::resolve_image_routing_plan_with_discovery(
                     config,
                     &bypass_providers,
@@ -274,6 +299,7 @@ pub(crate) async fn resolve_image_plan_with_gate(
                     route = %model,
                     "[image-routing:bypass] retrying health-cooldown-starved image candidates"
                 );
+                apply_thinking_preference(state, config, request_body, &mut bypass_plan);
                 PlanResolution::Plan {
                     plan: bypass_plan,
                     bypass_engaged: true,

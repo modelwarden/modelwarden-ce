@@ -70,6 +70,8 @@ pub enum Reason {
     PackageDiffers,
     FilesUnreadable,
     StateRefused,
+    /// Native Windows while no hook launcher is proven there; never current.
+    HooksLauncherUnproven,
     RootRemoved,
     FilesChanged,
     StateDamaged,

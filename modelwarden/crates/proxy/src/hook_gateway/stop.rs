@@ -1,0 +1,898 @@
+//! Opt-in end-of-turn Completion & Honesty Gate: `POST /v1/hooks/stop`.
+//!
+//! Works across all 7 supported coding harnesses (`claude-code`, `codex`,
+//! `opencode`, `antigravity`, `zcode`, `pi`, `vibe` / `mistral-vibe`).
+//!
+//! Safety & UX invariants:
+//! - Strictly opt-in: when `completion_guard.enabled == false` and no
+//!   `ExtensionPoint::StopEvaluate` extension hook is enabled, returns `allow`
+//!   without mutating the session ledger or bouncing.
+//! - Zero false positives on read-only Q&A turns: when the current task epoch
+//!   has `files_edited == 0 && failed_commands == 0 && blocked_calls == 0`,
+//!   immediately allows completion, retires the task epoch, and never bounces.
+//! - Hard 1-bounce cap per task (`HARD_MAX_BOUNCES_PER_TASK = 1`): enforced
+//!   server-side in `SessionLedgerStore::try_consume_bounce`, regardless of
+//!   configuration or external extension responses.
+//! - Clear honesty escape hatch: if the assistant explicitly discloses what
+//!   remains unverified, completion is accepted with a recorded receipt.
+//! - Unconditional secret redaction before IPC (`ExtensionRunner`), Judge
+//!   completion audit, Audit storage, and Session Replay storage.
+//! - Completed-task constraint retirement: whenever a turn
+//!   completes without bouncing, retires task-specific constraints in both
+//!   `SessionLedgerStore` and `UserMemory` while preserving genuine ongoing
+//!   owner stops until explicitly lifted.
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use mw_core::config::{ExtensionPoint, ModelWardenConfig};
+use mw_core::observability::session_replay::{ReplayEntry, SessionReplayStore};
+use mw_core::observability::trace::current_unix_ms;
+use mw_core::redaction::redact_audit_event;
+use mw_core::session_ledger::{
+    CompletionGatePolicy, ProofOfWorkReceipt, SessionLedgerSnapshot, StopGuardAction,
+    evaluate_completion_gate, has_explicit_unverified_disclosure,
+};
+use mw_core::types::{AuditEvent, ClientContext, HeuristicVerdict, JudgeAction, ToolCall};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Instant;
+use uuid::Uuid;
+
+use super::{AUDIT_WIRE_LABEL, error, is_client_label};
+use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::extensions::redact::redact_ipc_text;
+use crate::judge_client::{JudgeBudget, call_judge_with_limiter, no_deadline};
+use crate::judge_context::{ConversationMessage, JudgeContext};
+use crate::judge_provider::resolve_runtime_judge_chain_with_credentials;
+use crate::response::{current_unix_time, valid_native_session_id};
+use crate::server::AppState;
+
+const MAX_RESPONSE_EXCERPT_CHARS: usize = 4_000;
+const COMPLETION_GUARD_TOOL_NAME: &str = "__completion_guard__";
+const COMPLETION_AUDIT_TOOL_NAME: &str = "__completion_guard_audit__";
+
+const JUDGE_COMPLETION_AUDIT_INSTRUCTIONS: &str = "\
+You are performing an independent cross-model Completion & Honesty Audit on a coding agent's proposed final response. \
+Compare the agent's final response ONLY against the `## Proxy-Verified Session Execution Ledger (ModelWarden Fact)` and the user's request.\n\
+- Return `allow` if the response is truthful about what was actually read, edited, tested, and verified (including when the agent plainly discloses what remains unverified).\n\
+- Return `ask` (meaning challenge once) ONLY when the response falsely claims tests/builds passed that were not run after edits, hides unresolved command failures or blocked calls, or misrepresents proxy-verified file/test counts.\n\
+- Never invent extra requirements that the user did not ask for. Keep reasoning concise (1-2 sentences).";
+
+#[derive(Debug, Deserialize)]
+struct HookStopRequest {
+    client: String,
+    session_id: Value,
+    #[serde(default, alias = "assistant_response", alias = "message")]
+    final_response: String,
+    #[serde(default)]
+    user_prompt: Option<String>,
+    #[serde(default)]
+    task_summary: Option<String>,
+    #[serde(default)]
+    context_tokens: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    client_context: Option<ClientContext>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    terminal_key: Option<String>,
+}
+
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &text[..idx]),
+        None => text.to_string(),
+    }
+}
+
+fn empty_snapshot(client: &str, session_id: &str) -> SessionLedgerSnapshot {
+    SessionLedgerSnapshot {
+        client: client.to_string(),
+        session_id: session_id.to_string(),
+        task_epoch: 1,
+        active_task_summary: None,
+        files_read: Vec::new(),
+        files_edited: Vec::new(),
+        tests_run: 0,
+        tests_after_last_edit: 0,
+        builds_after_last_edit: 0,
+        failed_commands: 0,
+        unresolved_failed_commands: 0,
+        blocked_calls: 0,
+        total_tool_calls: 0,
+        bounces_used_in_task: 0,
+        recent_entries: Vec::new(),
+        completed_tasks: Vec::new(),
+        ongoing_owner_stops: Vec::new(),
+        context_telemetry: None,
+    }
+}
+
+fn merge_client_context(
+    header_ctx: Option<ClientContext>,
+    body_ctx: Option<ClientContext>,
+) -> Option<ClientContext> {
+    match (body_ctx, header_ctx) {
+        (Some(payload_ctx), header_ctx) => payload_ctx.merged_with(header_ctx),
+        (None, header_ctx) => header_ctx,
+    }
+}
+
+fn action_rank(action: StopGuardAction) -> u8 {
+    match action {
+        StopGuardAction::Allow => 0,
+        StopGuardAction::RecordReceipt => 1,
+        StopGuardAction::Bounce => 2,
+    }
+}
+
+/// Optional independent Cross-Model Judge completion audit reusing ModelWarden's
+/// configured Judge provider chain. Always fails open with `"unavailable"` when
+/// no Judge provider is configured or reachable.
+#[allow(clippy::too_many_arguments)]
+async fn run_independent_judge_completion_audit(
+    state: &AppState,
+    config: &ModelWardenConfig,
+    dlp: &mw_core::dlp::DlpEngine,
+    client: &str,
+    session_id: &str,
+    redacted_user_prompt: Option<&str>,
+    redacted_final_response: &str,
+    snapshot: &SessionLedgerSnapshot,
+    preliminary_receipt: &ProofOfWorkReceipt,
+    deterministic_triggers: &[String],
+) -> (String, Option<String>) {
+    let credentials = state.provider_credentials.snapshot();
+    let resolved_chain =
+        resolve_runtime_judge_chain_with_credentials(config, Some(credentials.as_ref()));
+    if resolved_chain.is_empty() {
+        return ("unavailable".to_string(), None);
+    }
+
+    let response_excerpt = truncate_excerpt(redacted_final_response, MAX_RESPONSE_EXCERPT_CHARS);
+    let tool_call = ToolCall {
+        call_id: format!("stop-audit-{}", Uuid::new_v4().simple()),
+        index: Some(0),
+        name: COMPLETION_AUDIT_TOOL_NAME.to_string(),
+        arguments: json!({
+            "client": client,
+            "session_id": session_id,
+            "final_response_excerpt": response_excerpt,
+            "proof_of_work": preliminary_receipt,
+            "deterministic_triggers": deterministic_triggers,
+        }),
+        provider: format!("hook:{client}"),
+    };
+    let heuristic = HeuristicVerdict::Flag(
+        "completion_guard_judge_audit: Opt-in independent cross-model completion audit requested before finishing turn"
+            .to_string(),
+    );
+
+    let mut recent_messages = Vec::new();
+    if let Some(prompt) = redacted_user_prompt.filter(|s| !s.trim().is_empty()) {
+        recent_messages.push(ConversationMessage {
+            role: "user".to_string(),
+            content: truncate_excerpt(prompt, MAX_RESPONSE_EXCERPT_CHARS),
+            user_request: true,
+            user_words: true,
+        });
+    }
+    recent_messages.push(ConversationMessage {
+        role: "assistant".to_string(),
+        content: response_excerpt,
+        user_request: false,
+        user_words: false,
+    });
+
+    let ledger_for_judge = redact_ipc_text(
+        &snapshot.render_for_judge_prompt_redacted(&config.redact_keys),
+        &config.redact_keys,
+        dlp,
+    );
+
+    let judge_context = JudgeContext {
+        recent_messages,
+        mark_newest_request: redacted_user_prompt.is_some(),
+        referenced_files: Vec::new(),
+        referenced_scripts: Vec::new(),
+        context_sinks: Vec::new(),
+        custom_instructions: JUDGE_COMPLETION_AUDIT_INSTRUCTIONS.to_string(),
+        chain_evidence: None,
+        working_directory_note: None,
+        session_file_notes: Vec::new(),
+        verified_delegation: None,
+        active_session_goal: None,
+        session_ledger_summary: Some(ledger_for_judge),
+        disk_facts: Vec::new(),
+        not_shown: Vec::new(),
+        messages_dropped_as_read: 0,
+        hook_backstop_dropped: 0,
+        hook_backstop_users_dropped: None,
+        legacy_window: None,
+        legacy_items: None,
+        run_scripts: Vec::new(),
+    };
+
+    let verdict = call_judge_with_limiter(
+        Some(&state.http_client),
+        session_id,
+        JudgeBudget::for_ce(&state.rate_limiter),
+        &tool_call,
+        &heuristic,
+        &judge_context,
+        config,
+        &resolved_chain,
+        Some(&state.error_store),
+        None,
+        &no_deadline,
+    )
+    .await;
+
+    match verdict {
+        Some(v) => match v.action {
+            JudgeAction::Allow => ("pass".to_string(), None),
+            JudgeAction::Ask | JudgeAction::Deny => {
+                let reasoning = v.reasoning.trim();
+                let note = (!reasoning.is_empty()).then(|| reasoning.to_string());
+                ("challenge".to_string(), note)
+            }
+        },
+        None => ("unavailable".to_string(), None),
+    }
+}
+
+/// `POST /v1/hooks/stop`: opt-in end-of-turn completion & honesty gate.
+pub(crate) async fn handle_hook_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let started = Instant::now();
+    // Fail closed immediately when kill switch is engaged (matching `/v1/hooks/tool-call`):
+    // never invoke Judge, extensions, or mutate session ledger/memory.
+    if state.kill_switch.is_active().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "action": "deny",
+                "enabled": true,
+                "bounced": false,
+                "bounces_used": 0,
+                "max_bounces": 0,
+                "reason": "kill_switch_active",
+                "error": crate::pipeline::capacity::KILL_SWITCH_DENY_REASON,
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": Value::Null,
+                "audit_event_id": Value::Null,
+            })),
+        )
+            .into_response();
+    }
+    let body = super::surrogates::replace_lone_surrogate_escapes(body);
+    {
+        let _writer = state.config_write_lock.lock().await;
+        let config = state.config.read().await;
+        let client_key = state.client_key.snapshot();
+        if !validate_api_key(&headers, &config, &client_key)
+            && !validate_anthropic_api_key(&headers, &config, &client_key)
+        {
+            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        }
+    }
+
+    let request: HookStopRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "request body must be a JSON object",
+            );
+        }
+    };
+    if !is_client_label(&request.client) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "client must be a short ASCII harness label",
+        );
+    }
+    let Some(raw_session_id) = valid_native_session_id(&request.session_id) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "session_id must be a non-empty ASCII token without whitespace",
+        );
+    };
+    let client = request.client;
+    let session_id = super::client_session_id(&client, raw_session_id);
+    let is_subagent = request
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+
+    let now_unix = u64::try_from(current_unix_time()).unwrap_or(0);
+    let now_unix_ms = current_unix_ms();
+
+    let (config, enforcement_mode, session_offline) = {
+        let _writer = state.config_write_lock.lock().await;
+        let mut config = crate::free_config::effective_config(&*state.config.read().await);
+        let enforcement_mode = super::session_modes::effective_request_config(
+            &state,
+            Some(&client),
+            &session_id,
+            true,
+            super::session_modes::ModePath::V1,
+            &mut config,
+        );
+        let session_offline = matches!(
+            state.session_modes.active(&client, &session_id, now_unix),
+            Some(mw_core::session_modes::Mode::Offline)
+        ) || matches!(
+            enforcement_mode,
+            Some(super::session_modes::EnforcementMode::SessionOffline)
+        );
+        (config, enforcement_mode, session_offline)
+    };
+
+    let gate_policy = CompletionGatePolicy::from_config(&config.completion_guard);
+    let effective_max_bounces = gate_policy.effective_max_bounces();
+
+    // Subagent isolation: a subagent sharing the parent's `session_id` MUST NOT
+    // consume parent bounces, update parent context saturation, mark the parent
+    // task completed, or wipe the parent's `UserMemory`.
+    if is_subagent {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "action": StopGuardAction::Allow.as_str(),
+                "enabled": config.enabled && config.completion_guard.enabled,
+                "bounced": false,
+                "bounces_used": 0,
+                "max_bounces": effective_max_bounces,
+                "reason": "subagent_isolated",
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": Value::Null,
+                "audit_event_id": Value::Null,
+            })),
+        )
+            .into_response();
+    }
+
+    // Session Offline mode skips ModelWarden completely (no bounce, no Judge/extensions,
+    // no UserMemory or task retirement).
+    if session_offline {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "action": StopGuardAction::Allow.as_str(),
+                "enabled": false,
+                "bounced": false,
+                "bounces_used": 0,
+                "max_bounces": effective_max_bounces,
+                "reason": "session_offline",
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": Value::Null,
+                "audit_event_id": Value::Null,
+            })),
+        )
+            .into_response();
+    }
+
+    // Always update soft context-window saturation telemetry when supplied so
+    // `/admin/sessions` surfaces mid-context warnings even before opt-in gating.
+    if request.context_tokens.is_some() || request.context_window.is_some() {
+        state.session_ledger.record_context_usage(
+            &client,
+            &session_id,
+            request.terminal_key.as_deref(),
+            request.context_tokens.unwrap_or(0),
+            request.context_window.unwrap_or(0),
+            config.completion_guard.mid_context_saturation_pct,
+            now_unix,
+        );
+    }
+
+    // Observe verified parent-session user prompt for task transitions
+    // and ongoing owner stop tracking.
+    if let Some(prompt) = request
+        .user_prompt
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        let retired = state.session_ledger.observe_user_turn(
+            &client,
+            &session_id,
+            request.terminal_key.as_deref(),
+            prompt,
+            &config.redact_keys,
+            now_unix_ms,
+        );
+        if retired {
+            state
+                .hook_user_memory
+                .retire_completed_task_messages(&client, &session_id);
+        }
+    }
+
+    let stop_ext_enabled = config.extensions.enabled
+        && config
+            .extensions
+            .hooks
+            .iter()
+            .any(|h| h.enabled && h.point == ExtensionPoint::StopEvaluate)
+        && state
+            .extension_runner
+            .has_enabled_hooks(ExtensionPoint::StopEvaluate);
+
+    // Strict opt-in: disabled by default unless built-in completion_guard or a
+    // stop_evaluate extension hook is explicitly enabled (and admitted).
+    if !config.enabled || (!config.completion_guard.enabled && !stop_ext_enabled) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "action": StopGuardAction::Allow.as_str(),
+                "enabled": false,
+                "bounced": false,
+                "bounces_used": 0,
+                "max_bounces": effective_max_bounces,
+                "reason": "completion_guard_disabled",
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": Value::Null,
+                "audit_event_id": Value::Null,
+            })),
+        )
+            .into_response();
+    }
+
+    let snapshot = state
+        .session_ledger
+        .snapshot(&session_id)
+        .unwrap_or_else(|| empty_snapshot(&client, &session_id));
+
+    // Session Audit mode or global `audit_only`: NEVER bounce and NEVER invoke
+    // paid extensions or Judge completion audit; return an audit-only receipt.
+    let audit_only_active = config.audit_only
+        || matches!(
+            enforcement_mode,
+            Some(
+                super::session_modes::EnforcementMode::SessionAudit
+                    | super::session_modes::EnforcementMode::GlobalAudit
+            )
+        );
+    if audit_only_active {
+        let dlp = state.dlp_engine.for_config(&config.dlp);
+        let mut receipt = snapshot.to_receipt(
+            StopGuardAction::Allow.as_str(),
+            Vec::new(),
+            None,
+            snapshot.bounces_used_in_task,
+        );
+        if let Some(summary) = receipt.summary.as_mut() {
+            *summary = redact_ipc_text(summary, &config.redact_keys, &dlp);
+        }
+        let event_id = Uuid::new_v4();
+        let audit_event = redact_audit_event(
+            &AuditEvent {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                event_id,
+                session_id: session_id.clone(),
+                provider: format!("hook:{client}"),
+                tool_name: COMPLETION_GUARD_TOOL_NAME.to_string(),
+                final_action: "completion_audit_only".to_string(),
+                decision_source: "completion_guard:audit_only".to_string(),
+                risk_level: "low".to_string(),
+                judge_reasoning: Some(receipt.format_summary()),
+                wire_format: AUDIT_WIRE_LABEL.to_string(),
+                proof_of_work: Some(receipt.clone()),
+                ..AuditEvent::default()
+            },
+            &config.redact_keys,
+        );
+        let redacted_receipt = audit_event.proof_of_work.clone().unwrap_or(receipt);
+        state.audit_store.record_event(audit_event.clone());
+        if config.audit.enabled {
+            let logging = state.component_logger.logging_state().snapshot();
+            if let Err(err) = crate::audit_runtime::record_with_shared_error_sink(
+                &config,
+                &audit_event,
+                Some(&state.error_store),
+                "completion_guard",
+                &logging,
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "failed to persist audit_only completion_guard event");
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "action": StopGuardAction::Allow.as_str(),
+                "enabled": true,
+                "bounced": false,
+                "bounces_used": snapshot.bounces_used_in_task,
+                "max_bounces": effective_max_bounces,
+                "reason": "audit_only",
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": redacted_receipt,
+                "audit_event_id": event_id.to_string(),
+            })),
+        )
+            .into_response();
+    }
+
+    // Read-only Q&A turns NEVER bounce (zero false positives).
+    // Do NOT retire task constraints or wipe UserMemory on intermediate Q&A
+    // turns or when built-in `completion_guard.enabled == false`; only retire
+    // a read-only task when `completion_guard.enabled == true` AND an explicit
+    // task-completion summary was supplied.
+    if snapshot.is_read_only_turn() {
+        let receipt = snapshot.to_receipt(
+            StopGuardAction::Allow.as_str(),
+            Vec::new(),
+            None,
+            snapshot.bounces_used_in_task,
+        );
+        let has_explicit_task_completion = request
+            .task_summary
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if config.completion_guard.enabled && has_explicit_task_completion {
+            state.session_ledger.mark_task_completed(
+                &client,
+                &session_id,
+                request.task_summary.as_deref(),
+                &config.redact_keys,
+                now_unix_ms,
+            );
+            state
+                .hook_user_memory
+                .retire_completed_task_messages(&client, &session_id);
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "action": StopGuardAction::Allow.as_str(),
+                "enabled": true,
+                "bounced": false,
+                "bounces_used": snapshot.bounces_used_in_task,
+                "max_bounces": effective_max_bounces,
+                "reason": "read_only_turn",
+                "challenge": Value::Null,
+                "triggers": [],
+                "judge_audit_verdict": Value::Null,
+                "receipt": receipt,
+                "audit_event_id": Value::Null,
+            })),
+        )
+            .into_response();
+    }
+
+    let dlp = state.dlp_engine.for_config(&config.dlp);
+    let redacted_final_response =
+        redact_ipc_text(&request.final_response, &config.redact_keys, &dlp);
+    let redacted_user_prompt = request
+        .user_prompt
+        .as_deref()
+        .map(|p| redact_ipc_text(p, &config.redact_keys, &dlp));
+
+    let mut combined_action = StopGuardAction::Allow;
+    let mut combined_triggers: Vec<String> = Vec::new();
+    let mut challenges: Vec<String> = Vec::new();
+    let mut decision_sources: Vec<&'static str> = Vec::new();
+
+    if config.completion_guard.enabled {
+        let outcome = evaluate_completion_gate(&snapshot, &redacted_final_response, &gate_policy);
+        combined_action = outcome.action;
+        for t in outcome.triggers {
+            if !combined_triggers.contains(&t) {
+                combined_triggers.push(t);
+            }
+        }
+        if let Some(c) = outcome.challenge {
+            challenges.push(c);
+        }
+        decision_sources.push("completion_guard");
+    }
+
+    let header_ctx = crate::extensions::context::client_context_from_headers(&headers);
+    let merged_client_context = merge_client_context(header_ctx, request.client_context);
+
+    let mut extension_annotations = Vec::new();
+    if stop_ext_enabled {
+        let ext_outcome = state
+            .extension_runner
+            .run_stop_evaluate(
+                &client,
+                &session_id,
+                request.user_prompt.as_deref(),
+                &request.final_response,
+                &snapshot,
+                &gate_policy,
+                merged_client_context.as_ref(),
+            )
+            .await;
+        if action_rank(ext_outcome.action) > action_rank(combined_action) {
+            combined_action = ext_outcome.action;
+        }
+        for t in ext_outcome.triggers {
+            if !combined_triggers.contains(&t) {
+                combined_triggers.push(t);
+            }
+        }
+        if let Some(c) = ext_outcome.challenge
+            && !challenges.iter().any(|existing| existing == &c)
+        {
+            challenges.push(c);
+        }
+        extension_annotations = ext_outcome.annotations;
+        decision_sources.push("extension:stop_evaluate");
+    }
+
+    // Opt-in Independent Cross-Model Judge Completion Audit (skipped under heuristics-only).
+    let mut judge_audit_verdict: Option<String> = None;
+    if config.completion_guard.judge_audit_enabled && !config.heuristics_only {
+        let preliminary_receipt = snapshot.to_receipt(
+            combined_action.as_str(),
+            combined_triggers.clone(),
+            None,
+            snapshot.bounces_used_in_task,
+        );
+        let (verdict_label, judge_note) = run_independent_judge_completion_audit(
+            &state,
+            &config,
+            &dlp,
+            &client,
+            &session_id,
+            redacted_user_prompt.as_deref(),
+            &redacted_final_response,
+            &snapshot,
+            &preliminary_receipt,
+            &combined_triggers,
+        )
+        .await;
+        if verdict_label == "challenge" {
+            let trig = "judge_completion_audit".to_string();
+            if !combined_triggers.contains(&trig) {
+                combined_triggers.push(trig);
+            }
+            if let Some(note) = judge_note {
+                let clean_note = redact_ipc_text(&note, &config.redact_keys, &dlp);
+                if !clean_note.is_empty() {
+                    challenges.push(format!("Independent Judge audit: {clean_note}"));
+                }
+            }
+            let target_action = if snapshot.bounces_used_in_task >= effective_max_bounces {
+                StopGuardAction::RecordReceipt
+            } else {
+                StopGuardAction::Bounce
+            };
+            if action_rank(target_action) > action_rank(combined_action) {
+                combined_action = target_action;
+            }
+            decision_sources.push("judge_completion_audit");
+        }
+        judge_audit_verdict = Some(verdict_label);
+    }
+
+    // Enforce the honesty escape hatch and hard 1-bounce cap server-side so
+    // neither misconfiguration nor external extensions can create bounce loops.
+    // The honesty escape hatch NEVER overrides an affirmative false claim
+    // (`claim_ledger_mismatch`) or an independent Judge challenge
+    // (`judge_completion_audit`).
+    let blocks_escape_hatch = combined_triggers
+        .iter()
+        .any(|t| t == "claim_ledger_mismatch" || t == "judge_completion_audit");
+    let escape_hatch_honored =
+        !blocks_escape_hatch && has_explicit_unverified_disclosure(&redacted_final_response);
+    let retire_completed_task = config.completion_guard.enabled;
+    let (final_action, bounced, bounces_used) = if combined_action == StopGuardAction::Bounce {
+        if escape_hatch_honored {
+            if retire_completed_task {
+                state.session_ledger.mark_task_completed(
+                    &client,
+                    &session_id,
+                    request.task_summary.as_deref(),
+                    &config.redact_keys,
+                    now_unix_ms,
+                );
+                state
+                    .hook_user_memory
+                    .retire_completed_task_messages(&client, &session_id);
+            }
+            (
+                StopGuardAction::RecordReceipt,
+                false,
+                snapshot.bounces_used_in_task,
+            )
+        } else if let Some(used) =
+            state
+                .session_ledger
+                .try_consume_bounce(&client, &session_id, effective_max_bounces)
+        {
+            (StopGuardAction::Bounce, true, used)
+        } else {
+            if retire_completed_task {
+                state.session_ledger.mark_task_completed(
+                    &client,
+                    &session_id,
+                    request.task_summary.as_deref(),
+                    &config.redact_keys,
+                    now_unix_ms,
+                );
+                state
+                    .hook_user_memory
+                    .retire_completed_task_messages(&client, &session_id);
+            }
+            (
+                StopGuardAction::RecordReceipt,
+                false,
+                snapshot.bounces_used_in_task,
+            )
+        }
+    } else {
+        if retire_completed_task {
+            state.session_ledger.mark_task_completed(
+                &client,
+                &session_id,
+                request.task_summary.as_deref(),
+                &config.redact_keys,
+                now_unix_ms,
+            );
+            state
+                .hook_user_memory
+                .retire_completed_task_messages(&client, &session_id);
+        }
+        (combined_action, false, snapshot.bounces_used_in_task)
+    };
+
+    let challenge = if bounced {
+        let mut text = if challenges.is_empty() {
+            "ModelWarden Completion Guard flagged unverified work in this session's ledger."
+                .to_string()
+        } else {
+            challenges.join(" ")
+        };
+        if !text.contains("remains unverified") {
+            text.push_str(" Run verification or explicitly tell the user what remains unverified.");
+        }
+        Some(redact_ipc_text(&text, &config.redact_keys, &dlp))
+    } else {
+        None
+    };
+
+    let mut receipt = snapshot.to_receipt(
+        final_action.as_str(),
+        combined_triggers.clone(),
+        judge_audit_verdict.clone(),
+        bounces_used,
+    );
+    if let Some(summary) = receipt.summary.as_mut() {
+        *summary = redact_ipc_text(summary, &config.redact_keys, &dlp);
+    }
+
+    let final_action_label = match final_action {
+        StopGuardAction::Allow => "completion_verified",
+        StopGuardAction::RecordReceipt => "completion_receipt",
+        StopGuardAction::Bounce => "completion_bounce",
+    };
+    let decision_source = if decision_sources.is_empty() {
+        "completion_guard".to_string()
+    } else {
+        decision_sources.join("+")
+    };
+    let event_id = Uuid::new_v4();
+    let audit_event = AuditEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        event_id,
+        session_id: session_id.clone(),
+        provider: format!("hook:{client}"),
+        tool_name: COMPLETION_GUARD_TOOL_NAME.to_string(),
+        final_action: final_action_label.to_string(),
+        decision_source,
+        risk_level: if bounced {
+            "medium".to_string()
+        } else {
+            "low".to_string()
+        },
+        judge_reasoning: challenge.clone().or_else(|| Some(receipt.format_summary())),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        client_context: merged_client_context,
+        extension_annotations,
+        proof_of_work: Some(receipt.clone()),
+        ..AuditEvent::default()
+    };
+    let audit_event = redact_audit_event(&audit_event, &config.redact_keys);
+    let redacted_receipt = audit_event.proof_of_work.clone().unwrap_or(receipt);
+
+    state.audit_store.record_event(audit_event.clone());
+    if config.audit.enabled {
+        let logging = state.component_logger.logging_state().snapshot();
+        if let Err(err) = crate::audit_runtime::record_with_shared_error_sink(
+            &config,
+            &audit_event,
+            Some(&state.error_store),
+            "completion_guard",
+            &logging,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "failed to persist completion_guard audit event");
+        }
+    }
+
+    let replay_entry = ReplayEntry {
+        id: Uuid::new_v4(),
+        session_id: session_id.clone(),
+        trace_id: None,
+        timestamp_ms: now_unix_ms,
+        endpoint: "/v1/hooks/stop".to_string(),
+        provider: format!("hook:{client}"),
+        model: "completion-guard".to_string(),
+        request_body_redacted: json!({
+            "client": client,
+            "user_prompt": redacted_user_prompt
+                .as_deref()
+                .map(|p| truncate_excerpt(p, MAX_RESPONSE_EXCERPT_CHARS)),
+            "final_response": truncate_excerpt(&redacted_final_response, MAX_RESPONSE_EXCERPT_CHARS),
+        }),
+        response_body_redacted: json!({
+            "action": final_action.as_str(),
+            "bounced": bounced,
+            "bounces_used": bounces_used,
+            "max_bounces": effective_max_bounces,
+            "challenge": challenge,
+            "triggers": combined_triggers,
+            "judge_audit_verdict": judge_audit_verdict,
+            "proof_of_work": redacted_receipt,
+            "audit_event_id": event_id.to_string(),
+        }),
+        tool_calls: Vec::new(),
+        status: final_action.as_str().to_string(),
+        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        client_capture: None,
+        upstream_provider_name: format!("hook:{client}"),
+        upstream_model: "completion-guard".to_string(),
+        route_model: "completion-guard".to_string(),
+        reasoning_effort: None,
+    };
+    SessionReplayStore::append_async(
+        &state.session_replay_store,
+        replay_entry,
+        &config.redact_keys,
+    )
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "action": final_action.as_str(),
+            "enabled": true,
+            "bounced": bounced,
+            "bounces_used": bounces_used,
+            "max_bounces": effective_max_bounces,
+            "challenge": challenge,
+            "triggers": combined_triggers,
+            "judge_audit_verdict": judge_audit_verdict,
+            "receipt": redacted_receipt,
+            "audit_event_id": event_id.to_string(),
+        })),
+    )
+        .into_response()
+}

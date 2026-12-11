@@ -1,0 +1,19 @@
+[package]
+name = "mw-ext-completion-guard"
+version = "0.3.0"
+edition = "2024"
+publish = false
+description = "Official ModelWarden server-side extension for evidence-backed completion & honesty gating (mw.extension.stop_evaluate.v1)"
+
+[lib]
+name = "mw_ext_completion_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mw-ext-completion-guard"
+path = "src/main.rs"
+
+[dependencies]
+mw-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

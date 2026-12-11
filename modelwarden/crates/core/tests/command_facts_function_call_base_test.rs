@@ -333,7 +333,7 @@ fn the_cd_only_list_and_the_body_rule_are_unchanged() {
         Some(vec!["/fixture/y".to_string(), "/fixture/x".to_string()])
     );
     // A body runs in the starting folder when nothing can move it, called
-    // or not (Reviewer, Ledger #13175).
+    // or not (Reviewer, review #13175).
     for command in ["f() { cat y; }; f", "f() { cat y; }; f; f"] {
         assert_eq!(base_of(command, "cat"), CdBase::Start, "{command}");
     }

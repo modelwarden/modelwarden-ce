@@ -14,7 +14,8 @@ PLUGIN_ROOT = TESTS_DIR.parent
 MODELWARDEN_ROOT = PLUGIN_ROOT.parent.parent
 VECTORS_PATH = MODELWARDEN_ROOT / "tests" / "plugin_contract_vectors.json"
 
-sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
+hook_root = Path(os.environ.get("MW_TEST_CODEX_PLUGIN_ROOT", PLUGIN_ROOT))
+sys.path.insert(0, str(hook_root / "hooks"))
 import modelwarden_hook as hook  # noqa: E402
 
 

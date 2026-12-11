@@ -187,7 +187,7 @@ pub(crate) fn from_chat_request(body: &Value) -> Result<Value, CodecError> {
             insert_matching(&mut generation, target, value.clone())?;
         }
     }
-    // Ledger's rule (Worker/Gemini-Live, 2026-11-01): `max_tokens` and
+    // the baseline's rule (Worker/Gemini-Live, 2026-11-01): `max_tokens` and
     // `max_completion_tokens` are the same control under two spellings, so when
     // a client sends both the smaller cap wins instead of refusing with
     // `ConflictingControl`. A request that cannot exceed the tighter cap is

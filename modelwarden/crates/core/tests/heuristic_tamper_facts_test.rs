@@ -124,7 +124,7 @@ fn real_stops_keep_their_review() {
 
 /// Text a command runs that the facts don't list as a stop keeps master's
 /// review: shells reading stdin, a heredoc or a process substitution (an
-/// option value is no script operand, Orchestrator #25666), command
+/// option value is no script operand, review #25666), command
 /// strings, and runners off the data list (`watch`, `su -c`, `script -c`,
 /// `xargs`, `ssh`, interpreters).
 #[test]

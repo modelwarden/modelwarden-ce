@@ -31,6 +31,11 @@ assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 CODEX_MODELS = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(CODEX_MODELS)
 
+# Codex Windows port (ADO Run 67): the standalone catalog writer takes a folder lock, which needs fcntl, so it refuses
+# on native Windows ("catalog output cannot be locked on this platform"); its writing rows skip there, keyed on the
+# writer's own lock primitive. test_without_fcntl_the_catalog_write_refuses_and_writes_nothing asserts the refusal.
+FOLDER_LOCK = unittest.skipIf(CODEX_MODELS.fcntl is None, "the standalone catalog writer refuses here: no folder lock")
+
 _BASE_INSTRUCTIONS = (
     "You are Codex, a coding agent running in the Codex CLI. "
     "Follow the user's instructions and safety policies."
@@ -471,6 +476,7 @@ class CodexModelsTests(unittest.TestCase):
         self.assertEqual(rejected.stdout, "")
         self.assertNotIn(API_KEY, rejected.stderr)
 
+    @FOLDER_LOCK
     def test_hidden_native_cache_merge_uses_actual_producer_and_preserves_opaque_record(self) -> None:
         result = self.run_tool()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -749,6 +755,7 @@ class CodexModelsTests(unittest.TestCase):
                 self.assertLess(elapsed, 1.5)
                 FixtureHandler.slow_mode = None
 
+    @FOLDER_LOCK
     def test_write_is_explicit_atomic_and_does_not_touch_home(self) -> None:
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
             output = Path(directory) / "catalog.json"
@@ -785,6 +792,7 @@ class CodexModelsTests(unittest.TestCase):
         with self.assertRaisesRegex(CODEX_MODELS.CatalogError, "rejected the client API key"):
             CODEX_MODELS._fetch_payload_with_key(self.base_url, API_KEY, 2.0)
 
+    @FOLDER_LOCK
     def test_empty_catalog_is_rejected_and_keeps_the_last_known_good_file(self) -> None:
         # Codex refuses to start with a model_catalog_json that lists no models.
         empty = {"object": "list", "data": [], "models": []}
@@ -801,6 +809,7 @@ class CodexModelsTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), last_known_good)
             self.assertEqual(list(Path(directory).glob("catalog.json.bak-*")), [])
 
+    @FOLDER_LOCK
     def test_replacement_makes_timestamped_backup_and_preserves_mode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "catalog.json"
@@ -817,6 +826,7 @@ class CodexModelsTests(unittest.TestCase):
             self.assertNotEqual(output.read_bytes(), backups[0].read_bytes())
             self.assertRegex(backups[0].name, r"^catalog\.json\.bak-\d{8}T\d{6}Z(?:-\d+)?$")
 
+    @FOLDER_LOCK
     def test_dangling_backup_collision_is_not_followed_or_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "catalog.json"
@@ -835,6 +845,16 @@ class CodexModelsTests(unittest.TestCase):
             self.assertEqual(backups[0].read_bytes(), b'{"old":true}\n')
             self.assertTrue(collision.is_symlink())
 
+    def test_without_fcntl_the_catalog_write_refuses_and_writes_nothing(self) -> None:
+        # The refusal itself, on every platform (native Windows has no fcntl; elsewhere it is taken away).
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(CODEX_MODELS, "fcntl", None):
+            output = Path(directory) / "catalog.json"
+            with self.assertRaises(CODEX_MODELS.CatalogError) as raised:
+                CODEX_MODELS._write_atomic(output, b"new catalog")
+            self.assertIn("cannot be locked on this platform", str(raised.exception))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    @FOLDER_LOCK
     def test_concurrent_destination_create_is_not_clobbered(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "catalog.json"
@@ -854,6 +874,7 @@ class CodexModelsTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"CONCURRENT_EDIT")
             self.assertEqual(list(Path(directory).glob("catalog.json.bak-*")), [])
 
+    @FOLDER_LOCK
     def test_concurrent_destination_create_at_publish_is_not_clobbered(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "catalog.json"

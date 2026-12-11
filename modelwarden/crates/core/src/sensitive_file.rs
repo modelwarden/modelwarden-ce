@@ -631,21 +631,32 @@ pub async fn write_sensitive_file_async_with_token(
     dest: &Path,
     content: &[u8],
 ) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
-    let fingerprint = match protected::write_protected_file_async_with_token(dest, content).await {
-        Ok(fingerprint) => {
-            register_expected_write(dest, content, fingerprint);
-            fingerprint
-        }
-        Err(error) => {
-            if error.was_replaced()
-                && let Some(fingerprint) = error.security_fingerprint()
-            {
-                register_expected_write(dest, content, fingerprint);
-            }
-            return Err(error);
-        }
-    };
-    Ok(fingerprint)
+    write_sensitive_file_with_kind(dest, content, WriteKind::Generic).await
+}
+
+/// Persist a configuration document when only part of its runtime state is
+/// updated by the caller. The watcher may trust the replacement's metadata,
+/// but must admit its contents against the last fully published configuration.
+pub async fn write_config_file_only(
+    dest: &Path,
+    content: &[u8],
+) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
+    write_sensitive_file_with_kind(dest, content, WriteKind::FileOnly).await
+}
+
+async fn write_sensitive_file_with_kind(
+    dest: &Path,
+    content: &[u8],
+    kind: WriteKind,
+) -> Result<SecurityMetadataFingerprint, ProtectedReplaceError> {
+    let result = protected::write_protected_file_async_with_token(dest, content).await;
+    if let Some(fingerprint) = match &result {
+        Ok(fingerprint) => Some(*fingerprint),
+        Err(error) => error.security_fingerprint(),
+    } {
+        register_hash_only_write(dest, content, fingerprint, kind);
+    }
+    result
 }
 
 /// Atomically write `content` to `dest` through the shared protected-file
@@ -800,12 +811,23 @@ pub fn write_sensitive_file_sync_tracked(dest: &Path, content: &[u8]) -> io::Res
 /// Generic hash-only writes expire after [`EXPECTED_WRITE_TTL`]; tracked config
 /// writes retain their zeroizing raw document until observation, same-path
 /// supersession, or bounded-capacity eviction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    Generic,
+    FileOnly,
+    Removed,
+    Pending,
+    Completed,
+}
+
 struct WriteEntry {
     hash: String,
     security_fingerprint: SecurityMetadataFingerprint,
     at: std::time::Instant,
     generation: u64,
-    completed: bool,
+    kind: WriteKind,
+    // At most one unobserved, fully published predecessor per destination.
+    prior_applied: Option<SensitiveFileBytes>,
     tracked_content: Option<zeroize::Zeroizing<Vec<u8>>>,
 }
 
@@ -866,7 +888,7 @@ struct WriteRegistry {
 const EXPECTED_WRITE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn generic_entry_is_expired(entry: &WriteEntry) -> bool {
-    entry.tracked_content.is_none() && entry.at.elapsed() > EXPECTED_WRITE_TTL
+    entry.kind == WriteKind::Generic && entry.at.elapsed() > EXPECTED_WRITE_TTL
 }
 
 impl WriteRegistry {
@@ -877,19 +899,26 @@ impl WriteRegistry {
         }
     }
 
-    fn register(&self, dest: &Path, entry: WriteEntry) {
+    fn register(&self, dest: &Path, mut entry: WriteEntry) {
         let mut map = self.expected.lock().unwrap_or_else(|e| e.into_inner());
         // Generic hash-only registrations are meaningful only inside the
         // watcher suppression window. Tracked config entries carry the
         // reconciliation document and must survive until observed or evicted
         // by the bounded registry policy.
         map.retain(|_, existing| !generic_entry_is_expired(existing));
-        if let Some(existing) = map.get(dest) {
+        if let Some(existing) = map.get_mut(dest) {
             // A generic hash-only writer must not displace a tracked config
             // publication. The tracked entry is needed to recover its raw
             // baseline if another writer replaces the file before polling.
-            if existing.tracked_content.is_some() && entry.tracked_content.is_none() {
+            if existing.kind != WriteKind::Generic && entry.kind == WriteKind::Generic {
                 return;
+            }
+            if entry.kind != WriteKind::Generic {
+                entry.prior_applied = if existing.kind == WriteKind::Completed {
+                    existing.tracked_content.take().map(SensitiveFileBytes)
+                } else {
+                    existing.prior_applied.take()
+                };
             }
         } else if map.len() >= self.capacity {
             // Prefer evicting a generic hash-only entry. If all entries are
@@ -899,12 +928,12 @@ impl WriteRegistry {
             // itself is exhausted by tracked documents.
             let generic_victim = map
                 .iter()
-                .filter(|(_, existing)| existing.tracked_content.is_none())
+                .filter(|(_, existing)| existing.kind == WriteKind::Generic)
                 .min_by_key(|(_, existing)| existing.at)
                 .map(|(path, _)| path.clone());
             if let Some(victim) = generic_victim {
                 map.remove(&victim);
-            } else if entry.tracked_content.is_none() {
+            } else if entry.kind == WriteKind::Generic {
                 return;
             } else if let Some(victim) = map
                 .iter()
@@ -928,7 +957,7 @@ impl WriteRegistry {
         // content. Leave that entry for the watcher classification API.
         if map
             .get(dest)
-            .is_some_and(|entry| entry.tracked_content.is_some())
+            .is_some_and(|entry| entry.kind != WriteKind::Generic)
         {
             return false;
         }
@@ -936,9 +965,6 @@ impl WriteRegistry {
             Some(entry) if entry.hash == hash => {
                 if entry.security_fingerprint != security_fingerprint {
                     map.remove(dest); // matching bytes on another object are not an own write
-                    return false;
-                }
-                if !entry.completed {
                     return false;
                 }
                 let fresh = entry.at.elapsed() <= EXPECTED_WRITE_TTL;
@@ -978,6 +1004,16 @@ pub fn is_expected_write(
 /// object's security fingerprint returned for drift classification.
 #[derive(Debug)]
 pub enum TrackedWriteObservation {
+    /// Rollback restored an absent pathname after an earlier full publication.
+    /// No identity from the removed object can describe a later recreation.
+    AppliedBeforeRemoval(SensitiveFileBytes),
+    /// The process installed this object without applying the full document.
+    /// Only a completed predecessor can advance the watcher's raw baseline.
+    FileOnly {
+        content_matches: bool,
+        prior_applied: Option<SensitiveFileBytes>,
+        security_fingerprint: SecurityMetadataFingerprint,
+    },
     CompletedCurrent,
     PendingCurrent(SensitiveFileWriteReceipt),
     CompletedPrevious {
@@ -1012,12 +1048,29 @@ pub fn observe_tracked_write(
         map.remove(dest);
         return TrackedWriteObservation::None;
     }
+    if entry.kind == WriteKind::Removed {
+        return map
+            .remove(dest)
+            .and_then(|mut entry| entry.prior_applied.take())
+            .map_or(
+                TrackedWriteObservation::None,
+                TrackedWriteObservation::AppliedBeforeRemoval,
+            );
+    }
+    if entry.kind == WriteKind::FileOnly {
+        let mut entry = map.remove(dest).expect("registry entry exists");
+        return TrackedWriteObservation::FileOnly {
+            content_matches: entry.hash == hash,
+            prior_applied: entry.prior_applied.take(),
+            security_fingerprint: entry.security_fingerprint,
+        };
+    }
     if entry.hash == hash {
         if entry.security_fingerprint != security_fingerprint {
             map.remove(dest);
             return TrackedWriteObservation::TokenMismatch;
         }
-        if entry.completed {
+        if entry.kind != WriteKind::Pending {
             if entry.tracked_content.is_some() {
                 map.remove(dest);
                 TrackedWriteObservation::CompletedCurrent
@@ -1035,7 +1088,7 @@ pub fn observe_tracked_write(
         }
     } else {
         let mut entry = map.remove(dest).expect("registry entry exists");
-        if entry.completed {
+        if entry.kind != WriteKind::Pending {
             match entry.tracked_content.take() {
                 Some(content) => TrackedWriteObservation::CompletedPrevious {
                     content: SensitiveFileBytes(content),
@@ -1071,7 +1124,7 @@ pub fn pending_sensitive_file_write_is_current(
         map.remove(&receipt.dest);
         return Ok(false);
     }
-    Ok(!entry.completed
+    Ok(entry.kind == WriteKind::Pending
         && entry.generation == receipt.generation
         && entry.hash == receipt.hash
         && entry.hash == hash
@@ -1104,7 +1157,7 @@ pub fn pending_sensitive_file_write_matches_snapshot(
         map.remove(&receipt.dest);
         return false;
     }
-    !entry.completed
+    entry.kind == WriteKind::Pending
         && entry.generation == receipt.generation
         && entry.hash == receipt.hash
         && entry.hash == hash
@@ -1134,7 +1187,7 @@ pub fn complete_current_sensitive_file_write(
         map.remove(&receipt.dest);
         return Ok(None);
     }
-    if !entry.completed
+    if entry.kind == WriteKind::Pending
         && entry.generation == receipt.generation
         && entry.hash == receipt.hash
         && entry.hash == hash
@@ -1144,7 +1197,8 @@ pub fn complete_current_sensitive_file_write(
             .as_ref()
             .is_some_and(|tracked| tracked.as_slice() == snapshot.bytes.as_slice())
     {
-        entry.completed = true;
+        entry.kind = WriteKind::Completed;
+        entry.prior_applied = None;
         Ok(Some(hash))
     } else {
         Ok(None)
@@ -1168,7 +1222,7 @@ pub fn tracked_write_needs_observation(dest: &Path) -> bool {
         map.remove(dest);
         return false;
     }
-    entry.tracked_content.is_some()
+    entry.kind != WriteKind::Generic
 }
 
 /// True when the current protected snapshot is the exact object and content
@@ -1180,25 +1234,42 @@ pub fn is_pending_tracked_write(
     content: &[u8],
     security_fingerprint: SecurityMetadataFingerprint,
 ) -> bool {
+    tracked_write_kind(dest, content, security_fingerprint) == Some(WriteKind::Pending)
+}
+
+/// Whether the config content pass still owns the receipt for this exact
+/// protected object. A tamper scan must leave that receipt for the content pass.
+pub fn has_matching_tracked_write(
+    dest: &Path,
+    content: &[u8],
+    security_fingerprint: SecurityMetadataFingerprint,
+) -> bool {
+    tracked_write_kind(dest, content, security_fingerprint).is_some()
+}
+
+fn tracked_write_kind(
+    dest: &Path,
+    content: &[u8],
+    security_fingerprint: SecurityMetadataFingerprint,
+) -> Option<WriteKind> {
     let hash = content_hash(content);
     let mut map = write_registry()
         .expected
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let Some(entry) = map.get(dest) else {
-        return false;
-    };
+    let entry = map.get(dest)?;
     if generic_entry_is_expired(entry) {
         map.remove(dest);
-        return false;
+        return None;
     }
-    !entry.completed
-        && entry.hash == hash
+    (entry.hash == hash
         && entry.security_fingerprint == security_fingerprint
+        && !matches!(entry.kind, WriteKind::Generic | WriteKind::Removed)
         && entry
             .tracked_content
             .as_ref()
-            .is_some_and(|tracked| tracked.as_slice() == content)
+            .is_none_or(|tracked| tracked.as_slice() == content))
+    .then_some(entry.kind)
 }
 
 /// SHA-256 digest: a canonical write registration must not be forgeable
@@ -1217,6 +1288,15 @@ fn register_expected_write(
     content: &[u8],
     security_fingerprint: SecurityMetadataFingerprint,
 ) {
+    register_hash_only_write(dest, content, security_fingerprint, WriteKind::Generic)
+}
+
+fn register_hash_only_write(
+    dest: &Path,
+    content: &[u8],
+    security_fingerprint: SecurityMetadataFingerprint,
+    kind: WriteKind,
+) {
     write_registry().register(
         dest,
         WriteEntry {
@@ -1224,7 +1304,8 @@ fn register_expected_write(
             security_fingerprint,
             at: std::time::Instant::now(),
             generation: next_write_generation(),
-            completed: true,
+            kind,
+            prior_applied: None,
             tracked_content: None,
         },
     );
@@ -1244,7 +1325,8 @@ fn register_pending_write(
             security_fingerprint,
             at: std::time::Instant::now(),
             generation,
-            completed: false,
+            kind: WriteKind::Pending,
+            prior_applied: None,
             tracked_content: Some(zeroize::Zeroizing::new(content.to_vec())),
         },
     );
@@ -1275,7 +1357,88 @@ pub fn complete_sensitive_file_write(receipt: &SensitiveFileWriteReceipt) {
         && entry.generation == receipt.generation
         && entry.tracked_content.is_some()
     {
-        entry.completed = true;
+        entry.kind = WriteKind::Completed;
+        entry.prior_applied = None;
+    }
+}
+
+/// Roll back an unsuccessful publication under its config writer lock.
+/// A protected snapshot and generation check preserve a superseding write
+/// detected before native replacement. The restored document must pass ordinary
+/// watcher admission, even when its bytes came from an existing backup.
+pub fn rollback_pending_config_write(
+    receipt: &SensitiveFileWriteReceipt,
+    prior: Option<&[u8]>,
+) -> io::Result<()> {
+    let registry = &write_registry().expected;
+    let fingerprint = {
+        let mut map = registry.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = map.get_mut(&receipt.dest) else {
+            return Ok(());
+        };
+        if entry.generation != receipt.generation || entry.kind != WriteKind::Pending {
+            return Ok(());
+        }
+        // Withdraw this generation's authorization even if restoration fails.
+        entry.kind = WriteKind::FileOnly;
+        entry.tracked_content = None;
+        entry.security_fingerprint
+    };
+    let current_candidate = || {
+        let snapshot = read_sensitive_file_snapshot_sync(&receipt.dest, MAX_TRACKED_CONFIG_BYTES)?;
+        if snapshot.fingerprint != fingerprint
+            || content_hash(snapshot.bytes.as_slice()) != receipt.hash
+        {
+            return Err(io::Error::other("configuration changed before rollback"));
+        }
+        if registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&receipt.dest)
+            .is_none_or(|entry| entry.generation != receipt.generation)
+        {
+            return Err(io::Error::other("configuration publication was superseded"));
+        }
+        Ok(snapshot.identity)
+    };
+    if let Some(prior) = prior {
+        let result = protected::write_protected_file_sync_if_current(&receipt.dest, prior, || {
+            current_candidate().map(|_| ())
+        });
+        let token = match &result {
+            Ok(fingerprint) => Some(*fingerprint),
+            Err(error) => error.security_fingerprint(),
+        };
+        if let Some(token) = token {
+            let mut map = registry.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = map.get_mut(&receipt.dest)
+                && entry.generation == receipt.generation
+            {
+                entry.security_fingerprint = token;
+                entry.hash = content_hash(prior);
+            }
+        }
+        result.map(|_| ()).map_err(|error| error.into_parts().1)
+    } else {
+        match current_candidate() {
+            Ok(identity) => {
+                remove_protected_file_if_identity(&receipt.dest, &identity)
+                    .map_err(|error| error.into_parts().1)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut map = registry.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = map.get_mut(&receipt.dest)
+            && entry.generation == receipt.generation
+        {
+            if entry.prior_applied.is_some() {
+                entry.kind = WriteKind::Removed;
+            } else {
+                map.remove(&receipt.dest);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1804,6 +1967,70 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn seeded_tamper_scans_leave_the_config_publication_receipt_for_the_content_scan() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let other = dir.path().join("other.json");
+        let bytes = b"fixture";
+        write_sensitive_file_sync(&path, bytes).unwrap();
+        write_sensitive_file_sync(&other, bytes).unwrap();
+        let fingerprint = security_metadata_fingerprint(&path).unwrap();
+        let other_fingerprint = security_metadata_fingerprint(&other).unwrap();
+        assert_ne!(fingerprint, other_fingerprint);
+
+        for seed in 1..=64u64 {
+            let receipt = register_pending_write(&path, bytes, fingerprint);
+            let mut rng = seed;
+            let mut completed = false;
+            let mut consumed = false;
+            for step in 0..24 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let op = rng >> 61;
+                let case = || format!("seed={seed}, step={step}, op={op}");
+                match op {
+                    0 | 1 => {
+                        complete_sensitive_file_write(&receipt);
+                        completed = true;
+                    }
+                    2 if completed && !consumed => {
+                        assert!(
+                            matches!(
+                                observe_tracked_write(&path, bytes, fingerprint),
+                                TrackedWriteObservation::CompletedCurrent
+                            ),
+                            "{}",
+                            case()
+                        );
+                        consumed = true;
+                    }
+                    3 => assert!(
+                        !has_matching_tracked_write(&path, b"other", fingerprint),
+                        "{}",
+                        case()
+                    ),
+                    4 => assert!(
+                        !has_matching_tracked_write(&path, bytes, other_fingerprint),
+                        "{}",
+                        case()
+                    ),
+                    _ => assert_eq!(
+                        has_matching_tracked_write(&path, bytes, fingerprint),
+                        !consumed,
+                        "{}",
+                        case()
+                    ),
+                }
+                assert_eq!(
+                    is_pending_tracked_write(&path, bytes, fingerprint),
+                    !completed && !consumed,
+                    "{}",
+                    case()
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn pending_receipt_current_check_rejects_security_metadata_drift() {
@@ -1991,6 +2218,108 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn rollback_preserves_current_winner_and_retires_failed_generation() {
+        const SEED: u8 = 0x63;
+        let dir = private_test_tempdir().unwrap();
+        for n in 0..8 {
+            let case = (n ^ SEED) & 7;
+            let path = dir.path().join(format!("case-{case}"));
+            let prior = (case & 4 != 0).then_some(b"before".as_slice());
+            if let Some(prior) = prior {
+                write_sensitive_file_sync(&path, prior).unwrap();
+            }
+            let receipt = write_sensitive_file_async_pending(&path, b"failed")
+                .await
+                .unwrap();
+            match case & 3 {
+                0 => {
+                    rollback_pending_config_write(&receipt, prior).unwrap();
+                    if let Some(prior) = prior {
+                        assert_eq!(
+                            std::fs::read(&path).unwrap(),
+                            prior,
+                            "seed={SEED} case={case}"
+                        );
+                        let fingerprint = security_metadata_fingerprint(&path).unwrap();
+                        assert!(
+                            matches!(observe_tracked_write(&path, prior, fingerprint),
+                            TrackedWriteObservation::FileOnly {security_fingerprint, prior_applied: None, ..}
+                            if security_fingerprint == fingerprint),
+                            "seed={SEED} case={case}"
+                        );
+                    } else {
+                        assert!(!path.exists(), "seed={SEED} case={case}");
+                    }
+                    assert!(
+                        !tracked_write_needs_observation(&path),
+                        "seed={SEED} case={case}"
+                    );
+                }
+                1 | 2 => {
+                    if case & 3 == 1 {
+                        std::fs::write(&path, b"external").unwrap();
+                    } else {
+                        protected::write_protected_file_sync_with_token(&path, b"failed").unwrap();
+                    }
+                    let snapshot = read_sensitive_file_snapshot_sync(&path, 256).unwrap();
+                    assert!(
+                        rollback_pending_config_write(&receipt, prior).is_err(),
+                        "seed={SEED} case={case}"
+                    );
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        snapshot.bytes.as_slice(),
+                        "seed={SEED} case={case}"
+                    );
+                    assert_eq!(
+                        security_metadata_fingerprint(&path).unwrap(),
+                        snapshot.fingerprint,
+                        "seed={SEED} case={case}"
+                    );
+                    assert!(
+                        !is_pending_tracked_write(
+                            &path,
+                            snapshot.bytes.as_slice(),
+                            snapshot.fingerprint
+                        ),
+                        "seed={SEED} case={case}"
+                    );
+                }
+                _ => {
+                    let newer = write_sensitive_file_async_pending(&path, b"failed")
+                        .await
+                        .unwrap();
+                    rollback_pending_config_write(&receipt, prior).unwrap();
+                    assert!(
+                        pending_sensitive_file_write_is_current(&newer).unwrap(),
+                        "seed={SEED} case={case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_to_absence_carries_only_the_last_completed_publication() {
+        let dir = private_test_tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        write_sensitive_file_sync_tracked(&path, b"admitted").unwrap();
+        remove_protected_file(&path).unwrap();
+        let token = protected::write_protected_file_sync_with_token(&path, b"failed").unwrap();
+        let receipt = register_pending_write(&path, b"failed", token);
+        rollback_pending_config_write(&receipt, None).unwrap();
+        assert!(!path.exists());
+        let new_token =
+            protected::write_protected_file_sync_with_token(&path, b"external").unwrap();
+        assert!(!has_matching_tracked_write(&path, b"failed", token));
+        assert!(
+            matches!(observe_tracked_write(&path, b"external", new_token),
+            TrackedWriteObservation::AppliedBeforeRemoval(content) if content.as_slice() == b"admitted")
+        );
+        assert!(!tracked_write_needs_observation(&path));
+    }
+
     #[test]
     fn tracked_registry_entries_survive_generic_registry_pressure() {
         let registry = WriteRegistry::new(2);
@@ -2009,7 +2338,8 @@ mod tests {
                 security_fingerprint: token,
                 at: std::time::Instant::now(),
                 generation: next_write_generation(),
-                completed: false,
+                kind: WriteKind::Pending,
+                prior_applied: None,
                 tracked_content: Some(zeroize::Zeroizing::new(b"tracked".to_vec())),
             },
         );
@@ -2021,7 +2351,8 @@ mod tests {
                     security_fingerprint: token,
                     at: std::time::Instant::now(),
                     generation: next_write_generation(),
-                    completed: true,
+                    kind: WriteKind::Generic,
+                    prior_applied: None,
                     tracked_content: None,
                 },
             );
@@ -2033,7 +2364,8 @@ mod tests {
                 security_fingerprint: token,
                 at: std::time::Instant::now(),
                 generation: next_write_generation(),
-                completed: true,
+                kind: WriteKind::Generic,
+                prior_applied: None,
                 tracked_content: None,
             },
         );
@@ -2061,7 +2393,8 @@ mod tests {
                     security_fingerprint: token,
                     at: now - std::time::Duration::from_secs(age),
                     generation: next_write_generation(),
-                    completed: false,
+                    kind: WriteKind::Pending,
+                    prior_applied: None,
                     tracked_content: Some(zeroize::Zeroizing::new(content.to_vec())),
                 },
             );

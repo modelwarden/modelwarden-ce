@@ -574,3 +574,214 @@ fn output_leakage_observes_tool_arguments_reasoning_refusal_and_developer_but_no
             .contains(&token)
     );
 }
+
+#[test]
+fn output_leakage_memchr_inplace_tail_matches_reference_seeded() {
+    const SEED: u64 = 0x5EED_021C_1EAC_A6E0;
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+    }
+
+    struct RefScan {
+        token: Vec<u8>,
+        tails: BTreeMap<TextChannel, Vec<u8>>,
+        lru: BTreeMap<TextChannel, u64>,
+        seq: u64,
+        detected: bool,
+        incomplete: bool,
+    }
+    impl RefScan {
+        fn new(token: &str) -> Self {
+            Self {
+                token: token.as_bytes().to_vec(),
+                tails: BTreeMap::new(),
+                lru: BTreeMap::new(),
+                seq: 0,
+                detected: false,
+                incomplete: false,
+            }
+        }
+        fn contains(&self, bytes: &[u8]) -> bool {
+            bytes.windows(self.token.len()).any(|w| w == self.token)
+        }
+        fn observe_delta(&mut self, ch: TextChannel, text: &str) -> bool {
+            if self.detected {
+                return false;
+            }
+            let bytes = text.as_bytes();
+            if self.contains(bytes) {
+                self.detected = true;
+                self.tails.clear();
+                self.lru.clear();
+                return true;
+            }
+            if !self.tails.contains_key(&ch) && self.tails.len() >= MAX_TEXT_CHANNELS {
+                self.incomplete = true;
+                if let Some(evict) = self.lru.iter().min_by_key(|(_, s)| **s).map(|(c, _)| *c) {
+                    self.tails.remove(&evict);
+                    self.lru.remove(&evict);
+                }
+            }
+            let mut tail = self.tails.remove(&ch).unwrap_or_default();
+            let mut combined = tail.clone();
+            combined.extend_from_slice(&bytes[..bytes.len().min(self.token.len())]);
+            if self.contains(&combined) {
+                self.detected = true;
+                self.tails.clear();
+                self.lru.clear();
+                return true;
+            }
+            let keep = self.token.len() - 1;
+            if bytes.len() >= keep {
+                tail.clear();
+                tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+            } else {
+                tail.extend_from_slice(bytes);
+                if tail.len() > keep {
+                    tail.drain(..tail.len() - keep);
+                }
+            }
+            self.seq = self.seq.wrapping_add(1);
+            self.lru.insert(ch, self.seq);
+            self.tails.insert(ch, tail);
+            false
+        }
+        fn observe_snapshot(&mut self, ch: TextChannel, text: &str) -> bool {
+            self.tails.remove(&ch);
+            self.lru.remove(&ch);
+            if !self.detected && self.contains(text.as_bytes()) {
+                self.detected = true;
+                self.tails.clear();
+                self.lru.clear();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let mut rng = SplitMix64(SEED);
+    let mut detected_cases = 0usize;
+    let mut clean_cases = 0usize;
+    let mut overflow_cases = 0usize;
+
+    for (prefix_idx, prefix) in ["MW", "MWVERIFY", "MWVERIFY_LONG_PREFIX_12345"]
+        .into_iter()
+        .enumerate()
+    {
+        let detector = OutputLeakageDetector::new(&OutputLeakageConfig {
+            enabled: true,
+            token_prefix: prefix.into(),
+            ring_buffer_size: 10,
+        })
+        .unwrap();
+
+        for case in 0..80 {
+            let session = format!("sess-{prefix_idx}-{case}");
+            let token = detector.session_token(&session);
+            let mut fast = detector.scan(Arc::from(token.as_str()));
+            let mut reference = RefScan::new(&token);
+
+            // Build a stream with decoys, unicode, and optionally the real token.
+            let inject_real = rng.below(3) != 0;
+            let decoy_wrong_hex = format!("{prefix}_{}_0000", "a".repeat(32));
+            let decoy_short = format!("{prefix}_1234");
+            let mut payload = String::new();
+            let pieces = 2 + rng.below(6);
+            let inject_at = rng.below(pieces);
+            for p in 0..pieces {
+                match rng.below(5) {
+                    0 => payload.push_str("plain ascii text with spaces "),
+                    1 => payload.push_str("🦀é日本語"),
+                    2 => payload.push_str(&decoy_wrong_hex),
+                    3 => payload.push_str(&decoy_short),
+                    _ => payload.push_str(&"M".repeat(1 + rng.below(90))),
+                }
+                if inject_real && p == inject_at {
+                    payload.push_str(&token);
+                }
+            }
+
+            // Exercise channel LRU eviction on every 10th case.
+            let use_overflow = case % 10 == 0;
+            if use_overflow {
+                for ch in 0..(MAX_TEXT_CHANNELS + 4) {
+                    let ch_id = (ch as u64, 0);
+                    let chunk = format!("pad-{prefix}-{ch}");
+                    assert_eq!(
+                        fast.observe_delta(ch_id, &chunk),
+                        reference.observe_delta(ch_id, &chunk),
+                        "seed {SEED:#x} prefix={prefix} case={case} overflow ch={ch}"
+                    );
+                }
+                overflow_cases += 1;
+            }
+
+            let target_channel: TextChannel = (0, (case % 3) as u64);
+            let chars: Vec<char> = payload.chars().collect();
+            let mut pos = 0usize;
+            while pos < chars.len() {
+                // Mix 0-len, 1-char, small, token-sized, and large deltas.
+                let step = match rng.below(6) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 1 + rng.below(8),
+                    3 => token.len().saturating_sub(1),
+                    4 => token.len() + rng.below(16),
+                    _ => 1 + rng.below(chars.len() - pos),
+                };
+                let end = (pos + step).min(chars.len());
+                let chunk: String = chars[pos..end].iter().collect();
+                let ch = if rng.below(5) == 0 {
+                    (1, 0)
+                } else {
+                    target_channel
+                };
+                let is_snapshot = rng.below(12) == 0;
+                let (got, want) = if is_snapshot {
+                    (
+                        fast.observe_snapshot(ch, &chunk),
+                        reference.observe_snapshot(ch, &chunk),
+                    )
+                } else {
+                    (
+                        fast.observe_delta(ch, &chunk),
+                        reference.observe_delta(ch, &chunk),
+                    )
+                };
+                assert_eq!(
+                    got, want,
+                    "seed {SEED:#x} prefix={prefix} case={case} pos={pos} snap={is_snapshot}"
+                );
+                assert_eq!(fast.was_detected(), reference.detected);
+                assert_eq!(fast.coverage_incomplete(), reference.incomplete);
+                assert!(fast.tails.len() <= MAX_TEXT_CHANNELS);
+                assert!(fast.tails.values().all(|tail| tail.len() < fast.token_len));
+                if step == 0 {
+                    pos += 1;
+                } else {
+                    pos = end;
+                }
+            }
+            if fast.was_detected() {
+                detected_cases += 1;
+            } else {
+                clean_cases += 1;
+            }
+        }
+    }
+    assert!(
+        detected_cases > 0 && clean_cases > 0 && overflow_cases > 0,
+        "seed {SEED:#x}: detected={detected_cases} clean={clean_cases} overflow={overflow_cases}"
+    );
+}

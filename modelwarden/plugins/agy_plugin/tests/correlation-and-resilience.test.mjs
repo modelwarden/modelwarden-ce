@@ -213,7 +213,7 @@ test("correlation headers forward end-to-end on tool-call, tool-outcome, and ses
 
     const mode = await runHook(
       "pre-invocation.mjs",
-      { conversationId: "conv-corr-1", invocationNum: 0, lastUserInput: "/modelwarden-audit 30m" },
+      { conversationId: "conv-corr-1", executionId: "owner-corr-event", invocationNum: 0, lastUserInput: "/modelwarden-audit 30m" },
       baseEnv,
     );
     assert.equal(mode.code, 0);

@@ -17,7 +17,12 @@ pub enum CooldownOrigin {
 struct CooldownEntry {
     expiry: std::time::Instant,
     origin: CooldownOrigin,
+    /// Remember a quickly recalled failure until its ordinary cooldown
+    /// would have ended, even while the binding is available for requests.
+    remember_until: std::time::Instant,
 }
+
+const TRANSIENT_RECALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Keyed by `(entry.name, account_ref)`. Value tracks the cooldown expiry
 /// `Instant` and origin. Cleared on restart; expired entries removed lazily on read.
@@ -86,36 +91,63 @@ impl ProviderHealthStore {
         ttl: std::time::Duration,
         origin: CooldownOrigin,
     ) {
+        self.record_cooldown(name, account_ref, now, ttl, origin, false);
+    }
+
+    /// Give an isolated transient failure one early recall. A second failure
+    /// within the original cooldown window has to wait the ordinary TTL.
+    /// The caller has already ruled out quota, Retry-After and hard refusals.
+    pub(crate) fn record_transient_failure(
+        &self,
+        name: &str,
+        account_ref: Option<&str>,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) {
+        self.record_cooldown(name, account_ref, now, ttl, CooldownOrigin::Health, true);
+    }
+
+    fn record_cooldown(
+        &self,
+        name: &str,
+        account_ref: Option<&str>,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+        origin: CooldownOrigin,
+        allow_quick_recall: bool,
+    ) {
         // Clamp hostile-but-valid magnitudes so `now + ttl` cannot overflow.
         let ttl = ttl.min(std::time::Duration::from_secs(u32::MAX as u64));
-        let expiry = now + ttl;
         let key = (name.to_string(), account_ref.map(|s| s.to_string()));
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let previous = map.get(&key).copied();
+        let quick = allow_quick_recall && previous.is_none_or(|old| now >= old.remember_until);
+        let expiry = now
+            + if quick {
+                ttl.min(TRANSIENT_RECALL_LIMIT)
+            } else {
+                ttl
+            };
+        let mut next = CooldownEntry {
+            expiry,
+            origin,
+            remember_until: now + ttl,
+        };
+        if let Some(old) = previous {
+            next.remember_until = next.remember_until.max(old.remember_until);
+        }
         // Max-preserving: a concurrent request that resolved its route before
         // an escalated quota cooldown landed must not weaken it with a short
         // default TTL, and a shorter health write must never strip a Quota tag.
-        match map.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let existing = *slot.get();
-                let new_expiry = expiry.max(existing.expiry);
-                let new_origin = if origin == CooldownOrigin::Quota
-                    || existing.origin == CooldownOrigin::Quota
-                {
-                    CooldownOrigin::Quota
-                } else if expiry >= existing.expiry {
-                    origin
-                } else {
-                    existing.origin
-                };
-                slot.insert(CooldownEntry {
-                    expiry: new_expiry,
-                    origin: new_origin,
-                });
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(CooldownEntry { expiry, origin });
+        if let Some(old) = previous.filter(|old| now < old.expiry) {
+            next.expiry = expiry.max(old.expiry);
+            if old.origin == CooldownOrigin::Quota
+                || (origin != CooldownOrigin::Quota && old.expiry > expiry)
+            {
+                next.origin = old.origin;
             }
         }
+        map.insert(key, next);
     }
 
     /// Returns `true` if `(name, account_ref)` is healthy (no entry, or the
@@ -136,17 +168,22 @@ impl ProviderHealthStore {
                 if now < entry.expiry {
                     return false;
                 }
-                // Entry exists but expired — fall through to write-lock removal.
+                if now < entry.remember_until {
+                    return true;
+                }
             } else {
                 return true;
             }
         }
         // Slow path: take write lock only to remove the expired entry.
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&key).copied()
-            && now >= entry.expiry
-        {
-            map.remove(&key);
+        if let Some(entry) = map.get(&key).copied() {
+            if now < entry.expiry {
+                return false;
+            }
+            if now >= entry.remember_until {
+                map.remove(&key);
+            }
         }
         true
     }
@@ -176,7 +213,10 @@ impl ProviderHealthStore {
         let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(&(name.to_string(), account_ref.map(|s| s.to_string())))?;
         // Some(expiry - now) only while the cooldown is still active.
-        entry.expiry.checked_duration_since(now)
+        entry
+            .expiry
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// Read-only origin tag for an active cooldown (`None` when healthy/expired).
@@ -452,6 +492,7 @@ fn provider_entries(
 ) -> Vec<ProviderEntry> {
     let mut entries: Vec<ProviderEntry> = providers
         .iter()
+        .filter(|provider| provider.enabled)
         .filter_map(|provider| match config.resolve_provider_config(provider) {
             Ok(provider) => Some(provider),
             Err(error) => {
@@ -567,6 +608,9 @@ pub struct ResolvedRoute {
     /// this mapping. A source-only credential rotation changes this Arc even
     /// when the serialized config and route TTL are unchanged.
     pub credential_generation: Arc<PreparedProviderCredentials>,
+    /// True when the matched route has at least one configured binding and
+    /// every binding in that route has `enabled == false`.
+    pub all_bindings_disabled: bool,
 }
 
 /// Result of [`resolve_route_mapping`]: the resolved provider configs, the
@@ -579,6 +623,7 @@ pub(crate) struct RouteMapping {
     pub canonical: Option<String>,
     pub route_key: Option<String>,
     pub providers: Vec<ProviderConfig>,
+    pub all_bindings_disabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -655,6 +700,11 @@ pub struct RouteResolution {
     /// its own (planner truth remains
     /// [`crate::request_analysis::partition_image_capability`]).
     pub unfiltered_has_capable: bool,
+    /// True when the matched route has at least one configured binding and
+    /// every binding has `enabled == false`. Handlers return a dedicated
+    /// operator-visible 503 explaining all bindings are disabled instead of
+    /// falling through to a generic upstream failure.
+    pub all_bindings_disabled: bool,
 }
 
 /// Rebuilds derived routing state after a config apply: snapshots the
@@ -834,9 +884,14 @@ async fn resolve_route_inner(
     // 1. Resolve Route Mapping. The bypass path neither reads nor writes the
     // route cache — its result must not pollute cache state, and it wants a
     // fresh mapping in case the cached entry predates capability changes.
-    let (canonical, route_key, providers_config) = if bypass_health_filter {
+    let (canonical, route_key, providers_config, all_bindings_disabled) = if bypass_health_filter {
         let resolved = resolve_route_mapping(&config, &aliases, model)?;
-        (resolved.canonical, resolved.route_key, resolved.providers)
+        (
+            resolved.canonical,
+            resolved.route_key,
+            resolved.providers,
+            resolved.all_bindings_disabled,
+        )
     } else if route_ttl > 0 {
         let mut cache = state.route_cache.write().await;
         if let Some(entry) = cache.get(model) {
@@ -847,6 +902,7 @@ async fn resolve_route_inner(
                     entry.canonical.clone(),
                     entry.route_key.clone(),
                     entry.providers.clone(),
+                    entry.all_bindings_disabled,
                 )
             } else {
                 let resolved = resolve_route_mapping(&config, &aliases, model)?;
@@ -858,9 +914,15 @@ async fn resolve_route_inner(
                         canonical: resolved.canonical.clone(),
                         route_key: resolved.route_key.clone(),
                         credential_generation: credential_generation.clone(),
+                        all_bindings_disabled: resolved.all_bindings_disabled,
                     },
                 );
-                (resolved.canonical, resolved.route_key, resolved.providers)
+                (
+                    resolved.canonical,
+                    resolved.route_key,
+                    resolved.providers,
+                    resolved.all_bindings_disabled,
+                )
             }
         } else {
             let resolved = resolve_route_mapping(&config, &aliases, model)?;
@@ -872,13 +934,24 @@ async fn resolve_route_inner(
                     canonical: resolved.canonical.clone(),
                     route_key: resolved.route_key.clone(),
                     credential_generation: credential_generation.clone(),
+                    all_bindings_disabled: resolved.all_bindings_disabled,
                 },
             );
-            (resolved.canonical, resolved.route_key, resolved.providers)
+            (
+                resolved.canonical,
+                resolved.route_key,
+                resolved.providers,
+                resolved.all_bindings_disabled,
+            )
         }
     } else {
         let resolved = resolve_route_mapping(&config, &aliases, model)?;
-        (resolved.canonical, resolved.route_key, resolved.providers)
+        (
+            resolved.canonical,
+            resolved.route_key,
+            resolved.providers,
+            resolved.all_bindings_disabled,
+        )
     };
 
     // 2. Resolve Provider configurations / credentials (uses same `now` as route)
@@ -944,6 +1017,9 @@ async fn resolve_route_inner(
         .unwrap_or_default();
     let mut entries = Vec::new();
     for (binding_index, configured) in providers_config.iter().enumerate() {
+        if !configured.enabled {
+            continue;
+        }
         let account_ref = config.provider_account_ref(configured).map(str::to_owned);
         let (p, local_credentials_ready) = match resolve_provider_config_with_credentials(
             &config,
@@ -1288,6 +1364,7 @@ async fn resolve_route_inner(
         time_excluded_entries: outcome.time_excluded_entries,
         capability_snapshots,
         unfiltered_has_capable,
+        all_bindings_disabled,
     })
 }
 
@@ -1297,6 +1374,7 @@ fn resolve_route_mapping(
     model: &str,
 ) -> Option<RouteMapping> {
     let (canonical, route_key, providers) = match_configured_route(config, aliases, model)?;
+    let all_bindings_disabled = mw_core::config::all_route_bindings_disabled(providers);
     Some(RouteMapping {
         canonical,
         route_key: Some(route_key.to_string()),
@@ -1312,6 +1390,7 @@ fn resolve_route_mapping(
                 },
             )
             .collect(),
+        all_bindings_disabled,
     })
 }
 
@@ -1348,6 +1427,68 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn seeded_transient_recall_respects_consecutive_failures_quota_and_healing() {
+        const SEED: u64 = 29_242_045;
+        let mut sample = SEED;
+        let now = std::time::Instant::now();
+        for case in 0..128 {
+            sample = sample.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let full = Duration::from_secs(match case % 5 {
+                0 => 1,
+                1 => 5,
+                _ => 6 + (sample >> 32) % 600,
+            });
+            let quick = full.min(Duration::from_secs(5));
+            let store = ProviderHealthStore::new(full.as_secs());
+            let label = format!("seed={SEED} case={case} full={full:?}");
+            store.record_transient_failure("p", Some("a"), now, full);
+            assert_eq!(
+                store.cooldown_remaining("p", Some("a"), now),
+                Some(quick),
+                "{label}"
+            );
+            assert!(store.is_healthy("p", Some("b"), now), "{label}");
+            let recalled = now + quick;
+            assert!(store.is_healthy("p", Some("a"), recalled), "{label}");
+
+            store.record_transient_failure("p", Some("a"), recalled, full);
+            assert_eq!(
+                store.cooldown_remaining("p", Some("a"), recalled),
+                Some(full),
+                "{label}"
+            );
+            let quota = full + Duration::from_secs(600);
+            store.record_failure_with_origin(
+                "p",
+                Some("a"),
+                recalled,
+                quota,
+                CooldownOrigin::Quota,
+            );
+            store.record_transient_failure("p", Some("a"), recalled, full);
+            assert_eq!(
+                store.cooldown_remaining("p", Some("a"), recalled),
+                Some(quota),
+                "{label}"
+            );
+            assert_eq!(
+                store.cooldown_origin("p", Some("a"), recalled),
+                Some(CooldownOrigin::Quota),
+                "{label}"
+            );
+
+            store.clear_entry("p", Some("a"));
+            assert!(store.is_healthy("p", Some("a"), recalled), "{label}");
+            store.record_transient_failure("p", Some("a"), recalled, full);
+            assert_eq!(
+                store.cooldown_remaining("p", Some("a"), recalled),
+                Some(quick),
+                "{label}"
+            );
+        }
+    }
 
     #[test]
     fn health_ttl_write_is_max_preserving_and_overflow_clamped() {
@@ -3758,5 +3899,399 @@ mod tests {
         assert_eq!(res.providers.len(), 1);
         assert_eq!(res.providers[0].name, "sole-quota");
         assert!(res.cooldown_excluded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn route_failover_skips_disabled_bindings_seeded_property_invariant() {
+        // Deterministic seeded PRNG (SplitMix64) sweeping random subsets of
+        // enabled/disabled bindings, priorities, and health cooldown states.
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn next_bool(&mut self) -> bool {
+                (self.next_u64() & 1) == 1
+            }
+            fn next_range(&mut self, upper: u64) -> u64 {
+                self.next_u64() % upper
+            }
+        }
+
+        let seed: u64 = 0x5EED_F011_0AE2_D15A;
+        let mut rng = SplitMix64(seed);
+
+        for case_idx in 0..160u32 {
+            let count = (rng.next_range(8) + 1) as usize;
+            let mut raw_bindings = Vec::with_capacity(count);
+            let mut expected_enabled: Vec<(u32, usize, String)> = Vec::new();
+            let mut disabled_names = BTreeSet::new();
+
+            for i in 0..count {
+                let enabled = match case_idx {
+                    // Guarantee boundary cases: all disabled, all enabled, only last enabled.
+                    0 => false,
+                    1 => true,
+                    2 => i == count - 1,
+                    _ => rng.next_bool(),
+                };
+                let priority = rng.next_range(12) as u32;
+                let name = format!("b{i}");
+                let mut entry = serde_json::json!({
+                    "name": name,
+                    "priority": priority,
+                    "endpoint": format!("https://b{i}.example.test/v1"),
+                    "api_key": format!("key-{i}"),
+                    "format": "openai",
+                    "model": format!("m-{i}")
+                });
+                if !enabled {
+                    entry["enabled"] = serde_json::json!(false);
+                    disabled_names.insert(name.clone());
+                } else {
+                    expected_enabled.push((priority, i, name));
+                }
+                raw_bindings.push(entry);
+            }
+
+            expected_enabled.sort_by_key(|(priority, idx, _)| (*priority, *idx));
+            let expected_names: Vec<String> = expected_enabled
+                .iter()
+                .map(|(_, _, name)| name.clone())
+                .collect();
+
+            let cfg = config_from_json(serde_json::json!({
+                "prop-route": raw_bindings
+            }));
+
+            // 1. Direct `resolve_route` must return ONLY enabled bindings in priority order.
+            let direct = resolve_route(&cfg, "prop-route").expect("route resolves");
+            let direct_names: Vec<String> = direct.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(
+                direct_names, expected_names,
+                "seed={seed:#x} case={case_idx} counterexample={raw_bindings:?}: direct resolve_route mismatch"
+            );
+
+            // 2. Cached `resolve_route_cached_with_canonical_and_exclusions` under CE
+            //    (`test_state` applies `free_config::effective_config`) retains the single
+            //    highest-priority enabled binding (never any disabled binding).
+            let expected_ce_names: Vec<String> = expected_names.iter().take(1).cloned().collect();
+            let state = crate::server::test_state(cfg);
+            let resolved = resolve_route_cached_with_canonical_and_exclusions(&state, "prop-route")
+                .await
+                .expect("cached route resolves");
+            let resolved_names: Vec<String> =
+                resolved.providers.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(
+                resolved_names, expected_ce_names,
+                "seed={seed:#x} case={case_idx} counterexample={raw_bindings:?}: cached CE resolve mismatch"
+            );
+            assert_eq!(
+                resolved.all_bindings_disabled,
+                expected_ce_names.is_empty(),
+                "seed={seed:#x} case={case_idx} counterexample={raw_bindings:?}: all_bindings_disabled mismatch"
+            );
+
+            // 3. Even if the active enabled binding is health-cooled (and even on cooldown bypass),
+            //    a disabled binding must NEVER leak into `providers` or `cooldown_excluded`.
+            let now = std::time::Instant::now();
+            for name in &expected_ce_names {
+                state.provider_health.record_failure(name, None, now);
+            }
+            let cooled = resolve_route_cached_with_canonical_and_exclusions(&state, "prop-route")
+                .await
+                .expect("cooled route resolves");
+            for entry in cooled.providers.iter().chain(&cooled.cooldown_excluded) {
+                assert!(
+                    !disabled_names.contains(&entry.name),
+                    "seed={seed:#x} case={case_idx} counterexample={raw_bindings:?}: disabled binding {} leaked under cooldown",
+                    entry.name
+                );
+            }
+            let bypassed = resolve_route_bypassing_health_cooldown(&state, "prop-route")
+                .await
+                .expect("bypassed route resolves");
+            let bypassed_names: Vec<String> =
+                bypassed.providers.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(
+                bypassed_names, expected_ce_names,
+                "seed={seed:#x} case={case_idx} counterexample={raw_bindings:?}: cooldown bypass must never resurrect disabled bindings"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_earlier_binding_keeps_later_binding_discovery_snapshot_aligned() {
+        let mut cfg = config_from_json(serde_json::json!({
+            "aligned": [
+                {
+                    "name": "disabled-first",
+                    "enabled": false,
+                    "priority": 1,
+                    "endpoint": "https://first.example.test/v1",
+                    "api_key": "k1",
+                    "format": "openai",
+                    "model": "m1"
+                },
+                {
+                    "name": "enabled-second",
+                    "priority": 2,
+                    "endpoint": "https://second.example.test/v1",
+                    "api_key": "k2",
+                    "format": "openai",
+                    "model": "m2"
+                }
+            ]
+        }));
+        cfg.proxy.models_dev_context_gate = false;
+        let state = crate::server::test_state(cfg.clone());
+        // Install the unprojected two-binding route directly on state.config so
+        // this unit test exercises binding_index=1 snapshot alignment when index 0 is disabled.
+        *state.config.write().await = cfg;
+        state
+            .route_provider_discovery_snapshots
+            .write()
+            .unwrap()
+            .insert(
+                "aligned".to_string(),
+                vec![
+                    mw_core::types::RouteProviderDiscoverySnapshot {
+                        route_key: "aligned".into(),
+                        binding_index: 0,
+                        provider_ref: "disabled-first".into(),
+                        priority: 1,
+                        observation_status: mw_core::types::DiscoveryObservationStatus::Known,
+                        numeric_limits: HashMap::from([("context".to_string(), 32_000)]),
+                        capabilities: None,
+                    },
+                    mw_core::types::RouteProviderDiscoverySnapshot {
+                        route_key: "aligned".into(),
+                        binding_index: 1,
+                        provider_ref: "enabled-second".into(),
+                        priority: 2,
+                        observation_status: mw_core::types::DiscoveryObservationStatus::Known,
+                        numeric_limits: HashMap::from([("context".to_string(), 256_000)]),
+                        capabilities: None,
+                    },
+                ],
+            );
+
+        let res = resolve_route_cached_with_canonical_and_exclusions(&state, "aligned")
+            .await
+            .expect("route resolves");
+        assert!(!res.all_bindings_disabled);
+        assert_eq!(res.providers.len(), 1);
+        assert_eq!(res.providers[0].name, "enabled-second");
+        assert_eq!(
+            res.providers[0].context_window,
+            Some(256_000),
+            "binding_index=1 snapshot must stay aligned when binding_index=0 is disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_http_skips_disabled_primary_and_returns_503_when_all_bindings_disabled() {
+        use axum::{Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let disabled_hits = Arc::new(AtomicUsize::new(0));
+        let enabled_hits = Arc::new(AtomicUsize::new(0));
+        let disabled_hits_clone = disabled_hits.clone();
+        let enabled_hits_clone = enabled_hits.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/disabled/v1/chat/completions",
+                post(move || {
+                    let hits = disabled_hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "id": "chatcmpl-disabled",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "wrong-disabled"},
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/enabled/v1/chat/completions",
+                post(move || {
+                    let hits = enabled_hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "id": "chatcmpl-enabled",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "from-enabled"},
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let upstream_addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let mut cfg = config_from_json(serde_json::json!({
+            "mixed": [
+                {
+                    "name": "primary-disabled",
+                    "enabled": false,
+                    "priority": 1,
+                    "endpoint": format!("http://{upstream_addr}/disabled/v1"),
+                    "api_key": "k1",
+                    "format": "openai",
+                    "model": "m-disabled"
+                },
+                {
+                    "name": "backup-enabled",
+                    "priority": 2,
+                    "endpoint": format!("http://{upstream_addr}/enabled/v1"),
+                    "api_key": "k2",
+                    "format": "openai",
+                    "model": "m-enabled"
+                }
+            ],
+            "all-disabled": [
+                {
+                    "name": "only-disabled-1",
+                    "enabled": false,
+                    "priority": 1,
+                    "endpoint": format!("http://{upstream_addr}/disabled/v1"),
+                    "api_key": "k1",
+                    "format": "openai",
+                    "model": "m1"
+                },
+                {
+                    "name": "only-disabled-2",
+                    "enabled": false,
+                    "priority": 2,
+                    "endpoint": format!("http://{upstream_addr}/disabled/v1"),
+                    "api_key": "k2",
+                    "format": "anthropic",
+                    "model": "m2"
+                }
+            ]
+        }));
+        cfg.heuristics_only = true;
+        cfg.audit.enabled = false;
+        cfg.audit.persist_enabled = false;
+        let app = crate::server::build_router(Arc::new(RwLock::new(cfg)));
+
+        // 1. Mixed route must skip disabled primary #1 and hit enabled backup #2.
+        let chat_ok = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "model": "mixed",
+                            "messages": [{"role": "user", "content": "hi"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .expect("mixed chat response");
+        let status = chat_ok.status();
+        let ok_body = axum::body::to_bytes(chat_ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "mixed chat failed: {}",
+            String::from_utf8_lossy(&ok_body)
+        );
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(ok_json["choices"][0]["message"]["content"], "from-enabled");
+        assert_eq!(disabled_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(enabled_hits.load(Ordering::SeqCst), 1);
+
+        // 2. All-disabled route returns clean 503 with explicit message across all 4 endpoints.
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "all-disabled",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "all-disabled",
+                    "input": "hi"
+                }),
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({
+                    "model": "all-disabled",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            (
+                "/v1/messages/count_tokens",
+                serde_json::json!({
+                    "model": "all-disabled",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{uri} request failed: {e}"));
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} must return 503 when all route bindings are disabled"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("all bindings are disabled") && text.contains("all-disabled"),
+                "{uri} body should explain all bindings are disabled: {text}"
+            );
+        }
+        assert_eq!(
+            disabled_hits.load(Ordering::SeqCst),
+            0,
+            "disabled bindings must never receive upstream traffic"
+        );
+        server_task.abort();
     }
 }

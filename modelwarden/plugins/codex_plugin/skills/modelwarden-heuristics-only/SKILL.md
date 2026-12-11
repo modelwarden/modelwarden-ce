@@ -1,6 +1,11 @@
 ---
 name: modelwarden-heuristics-only
-description: "ModelWarden Heuristics-only mode for this Codex session: hard rules still block, judge is skipped (optional duration e.g. 30m, 2h)"
-disable-model-invocation: true
+description: "Type modelwarden: heuristics-only to keep hard rules and skip the judge."
 ---
-This command is intercepted by ModelWarden's UserPromptSubmit hook before it reaches the model. If you can read this, the hook did not run and nothing was changed; tell the user that ModelWarden's session mode could not be switched.
+To use only heuristic checks for this session, show the owner this line to type as a separate prompt in the main Codex session:
+
+```text
+modelwarden: heuristics-only
+```
+
+The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. The owner may append a duration such as `30m` or `2h`. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.

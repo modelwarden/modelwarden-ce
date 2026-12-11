@@ -84,6 +84,11 @@ pub struct AppState {
     pub session_modes: Arc<mw_core::session_modes::SessionModes>,
     /// The paths each session's allowed calls wrote, for the judge (P1).
     pub(crate) session_files: Arc<crate::session_files::SessionFiles>,
+    /// Persistent per-session user-authored `/goal` directives pinned across compaction.
+    pub(crate) session_goals: Arc<crate::session_goal::SessionGoalStore>,
+    /// Proxy-verified per-session execution ledger (files read/edited, tests,
+    /// completed-task retirement, ongoing owner stops, and context telemetry).
+    pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     pub(crate) behavioral: crate::behavioral_runtime::BehavioralState,
     pub(crate) output_leakage: crate::output_leakage::runtime::LeakageState,
@@ -106,7 +111,7 @@ pub struct AppState {
     /// Pattern changes apply without mixing concurrent request snapshots.
     pub dlp_engine: Arc<crate::dlp_runtime::DlpRuntime>,
     /// Shared hot-reloadable out-of-process server-side extension runner
-    /// (`pre_tool_evaluate`, `post_tool_result`, `audit_sink`).
+    /// (`pre_tool_evaluate`, `post_tool_result`, `stop_evaluate`, `audit_sink`).
     pub extension_runner: Arc<crate::extensions::ExtensionRunner>,
     /// Shared HTTP client reused by forwarding, judge calls, and heartbeat.
     pub http_client: reqwest::Client,
@@ -224,6 +229,8 @@ pub(crate) fn pipeline_template_parts(
         error_store: Some(state.error_store.clone()),
         kill_switch: Some(state.kill_switch.clone()),
         session_files: Some(state.session_files.clone()),
+        session_goals: Some(state.session_goals.clone()),
+        session_ledger: Some(state.session_ledger.clone()),
         repeat_floor: state.repeat_floor.clone(),
         extension_runner: Some(state.extension_runner.clone()),
     }
@@ -466,6 +473,7 @@ pub struct RouterBuildResult {
     pub session_replay_store: Arc<RwLock<mw_core::observability::SessionReplayStore>>,
     pub approvals_registry: Arc<mw_core::approvals::DecisionRegistry>,
     pub extension_runner: Arc<crate::extensions::ExtensionRunner>,
+    pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
     pub error_store: Arc<std::sync::Mutex<ErrorStore>>,
     pub failover_log: Arc<crate::failover_log::FailoverLog>,
     pub early_abort_count: Arc<AtomicU64>,
@@ -844,6 +852,18 @@ fn build_router_inner(
     let leakage_delivery =
         crate::output_leakage::delivery::LeakageDelivery::new(error_store.clone());
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
+    let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
+    let session_goals = Arc::new(
+        config_file_path
+            .as_deref()
+            .and_then(|path| {
+                let cfg = config.try_read().ok()?;
+                crate::client_discovery::discovery_path(&cfg, path)
+                    .parent()
+                    .map(crate::session_goal::SessionGoalStore::open)
+            })
+            .unwrap_or_default(),
+    );
     let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     // The engine template every request pipeline is built from.
     let pipeline_templates = crate::pipeline::template::PipelineTemplates::new(
@@ -861,6 +881,8 @@ fn build_router_inner(
                 error_store: Some(error_store.clone()),
                 kill_switch: Some(kill_switch.clone()),
                 session_files: Some(session_files.clone()),
+                session_goals: Some(session_goals.clone()),
+                session_ledger: Some(session_ledger.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
             },
@@ -957,6 +979,8 @@ fn build_router_inner(
         hook_user_memory,
         session_modes,
         session_files,
+        session_goals,
+        session_ledger: session_ledger.clone(),
         repeat_floor,
         rate_limiter: Arc::new(RateLimiter::new()),
         judge_concurrency,
@@ -1239,6 +1263,15 @@ fn build_router_inner(
             "/v1/hooks/session-mode/local-report",
             post(crate::hook_gateway::session_modes::handle_hook_session_mode_local_report),
         )
+        .route(
+            "/v1/hooks/session-goal",
+            post(crate::hook_gateway::session_goal::handle_hook_session_goal)
+                .delete(crate::hook_gateway::session_goal::handle_hook_session_goal_delete),
+        )
+        .route(
+            "/v1/hooks/stop",
+            post(crate::hook_gateway::handle_hook_stop),
+        )
         .route("/health", get(handle_health));
 
     let provider_health = state.provider_health.clone();
@@ -1314,6 +1347,7 @@ fn build_router_inner(
         session_replay_store,
         approvals_registry,
         extension_runner,
+        session_ledger: state.session_ledger.clone(),
         failover_log,
         early_abort_count,
     }
@@ -1448,6 +1482,8 @@ pub(crate) fn config_write_state(
         .unwrap_or_default();
     let judge_concurrency = JudgeConcurrencyLimiter::new(1);
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
+    let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
+    let session_goals = Arc::new(crate::session_goal::SessionGoalStore::default());
     let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     let trace_store = Arc::new(RwLock::new({
         let mut store = mw_core::observability::trace::TraceStore::new();
@@ -1506,6 +1542,8 @@ pub(crate) fn config_write_state(
                 audit_store: Some(audit_store.clone()),
                 trace_store: Some(trace_store.clone()),
                 session_files: Some(session_files.clone()),
+                session_goals: Some(session_goals.clone()),
+                session_ledger: Some(session_ledger.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
                 ..Default::default()
@@ -1558,6 +1596,8 @@ pub(crate) fn config_write_state(
         hook_user_memory: Default::default(),
         session_modes: Default::default(),
         session_files,
+        session_goals,
+        session_ledger,
         repeat_floor,
         audit_store: audit_store.clone(),
         health_history,

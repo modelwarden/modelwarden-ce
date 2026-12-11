@@ -539,6 +539,28 @@ impl ConfigWatcher {
             &snapshot.bytes,
             snapshot.fingerprint,
         ) {
+            mw_core::sensitive_file::TrackedWriteObservation::AppliedBeforeRemoval(prior) => {
+                self.observe_prior_publication(prior).await;
+            }
+            mw_core::sensitive_file::TrackedWriteObservation::FileOnly {
+                prior_applied,
+                security_fingerprint,
+                content_matches,
+            } => {
+                if !self
+                    .reconcile_file_only(&snapshot, prior_applied, security_fingerprint)
+                    .await
+                {
+                    return Ok(());
+                }
+                if content_matches && self.partial_update_is_running(&snapshot.bytes).await {
+                    self.admit_raw_baseline(&snapshot.bytes).await;
+                    self.last_applied_hash = current_hash.clone();
+                    self.publish_applied(&current_hash);
+                    self.force_config_reconciliation = false;
+                    return Ok(());
+                }
+            }
             mw_core::sensitive_file::TrackedWriteObservation::CompletedCurrent => {
                 // A dashboard save has completed runtime publication. Its
                 // raw persisted document is now the next relative-gate
@@ -725,6 +747,19 @@ impl ConfigWatcher {
             &snapshot.bytes,
             snapshot.fingerprint,
         ) {
+            mw_core::sensitive_file::TrackedWriteObservation::AppliedBeforeRemoval(prior) => {
+                self.observe_prior_publication(prior).await;
+                self.force_config_reconciliation = true;
+            }
+            mw_core::sensitive_file::TrackedWriteObservation::FileOnly {
+                prior_applied,
+                security_fingerprint,
+                ..
+            } => {
+                self.reconcile_file_only(snapshot, prior_applied, security_fingerprint)
+                    .await;
+                self.force_config_reconciliation = true;
+            }
             mw_core::sensitive_file::TrackedWriteObservation::CompletedCurrent => {
                 // Exact hash + token is the watcher-owned publication. If a
                 // later completed ModelWarden publication won the small gap
@@ -771,6 +806,52 @@ impl ConfigWatcher {
                 self.force_config_reconciliation = true;
             }
         }
+    }
+
+    async fn reconcile_file_only(
+        &mut self,
+        snapshot: &ProtectedSnapshot,
+        prior_applied: Option<mw_core::sensitive_file::SensitiveFileBytes>,
+        security_fingerprint: mw_core::sensitive_file::SecurityMetadataFingerprint,
+    ) -> bool {
+        if let Some(prior) = prior_applied {
+            self.observe_prior_publication(prior).await;
+        }
+        if snapshot.fingerprint != security_fingerprint {
+            self.force_config_reconciliation = true;
+            self.raise_config_metadata_alert_once(
+                "configuration file-only write was replaced by a different protected object or security metadata",
+            );
+            return false;
+        }
+        // This token identifies our own replacement. Its file contents may
+        // include a previously refused edit, and still need normal admission.
+        self.rebaseline_expected_write(snapshot);
+        true
+    }
+
+    async fn observe_prior_publication(
+        &mut self,
+        prior: mw_core::sensitive_file::SensitiveFileBytes,
+    ) {
+        self.last_applied_hash = mw_content_hash(prior.as_slice());
+        self.admit_raw_baseline(prior.as_slice()).await;
+        self.publish_applied(&self.last_applied_hash);
+    }
+
+    /// Onboarding handlers publish their own fields. If their saved document
+    /// agrees with the admitted raw configuration everywhere else,
+    /// acknowledging it must not restart unrelated runtime observers.
+    async fn partial_update_is_running(&self, bytes: &[u8]) -> bool {
+        let Some(mut admitted) = self.state.admitted_raw_config.read().await.clone() else {
+            return false;
+        };
+        let Ok(saved) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return false;
+        };
+        let running = self.state.config.read().await;
+        admitted.dashboard.onboarding = running.dashboard.onboarding;
+        serde_json::to_value(&admitted).is_ok_and(|document| document == saved)
     }
 
     fn rebaseline_expected_write(&mut self, snapshot: &ProtectedSnapshot) {
@@ -1247,9 +1328,10 @@ impl ConfigWatcher {
                                     &snapshot.bytes,
                                     snapshot.fingerprint,
                                 );
-                        let pending_own_write = !expected_write
+                        let tracked_config_write = is_config_file
+                            && !expected_write
                             && (content_changed || identity_changed || security_changed)
-                            && mw_core::sensitive_file::is_pending_tracked_write(
+                            && mw_core::sensitive_file::has_matching_tracked_write(
                                 path,
                                 &snapshot.bytes,
                                 snapshot.fingerprint,
@@ -1261,13 +1343,10 @@ impl ConfigWatcher {
                             entry.content_hash = Some(hash.clone());
                             entry.metadata_alerted = false;
                             entry.content_alerted = false;
-                        } else if pending_own_write {
-                            // Runtime publication has not completed, so keep
-                            // the old protected baseline and the tracked entry
-                            // for retry. The exact replacement token proves
-                            // this object came from our canonical writer; it
-                            // is not external tampering and is not authorized
-                            // to rebaseline yet.
+                        } else if tracked_config_write {
+                            // Only the content pass may acknowledge publication.
+                            // It may still be pending or may have completed
+                            // between this pass and the preceding content scan.
                         } else if security_changed || (!is_config_file && identity_changed) {
                             if !entry.metadata_alerted {
                                 pending = Pending::Metadata(
@@ -3502,6 +3581,131 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn file_only_writes_and_rollback_gate_saved_bytes_against_last_publication() {
+        use mw_core::sensitive_file as files;
+        const SEED: u8 = 0x5d;
+        // Eight histories cover completed publication before polling, apply
+        // failure vs partial save, and admitted vs disallowed saved bytes.
+        for n in 0..8 {
+            let case = (n ^ SEED) & 7;
+            let prior = ModelWardenConfig::default_valid();
+            let (mut watcher, path) = watcher_for("file-only-reconciliation", prior.clone());
+            watcher.debounce = Duration::ZERO;
+            watcher.run_baseline().await;
+            let mut admitted = prior;
+            if case & 1 != 0 {
+                admitted.version = "published-before-poll".into();
+                admitted.judge.custom_instructions = "admitted dormant preference".into();
+                let bytes = serde_json::to_vec_pretty(&admitted).unwrap();
+                files::write_sensitive_file_sync_tracked(&path, &bytes).unwrap();
+                watcher
+                    .state
+                    .config
+                    .write()
+                    .await
+                    .version
+                    .clone_from(&admitted.version);
+            }
+            let mut saved = admitted.clone();
+            saved.version = format!("candidate-{case}");
+            let refused = case & 2 != 0;
+            saved.enabled = !refused;
+            let bytes = serde_json::to_vec_pretty(&saved).unwrap();
+            if case & 4 != 0 {
+                external_write_config(&path, &saved);
+                let mut failed = admitted.clone();
+                failed.version = "failed-publication".into();
+                let receipt = files::write_sensitive_file_async_pending(
+                    &path,
+                    &serde_json::to_vec_pretty(&failed).unwrap(),
+                )
+                .await
+                .unwrap();
+                files::rollback_pending_config_write(&receipt, Some(&bytes)).unwrap();
+            } else {
+                // File-only writers can supersede an unobserved publication
+                // before the watcher sees any of these objects.
+                files::write_config_file_only(&path, &bytes).await.unwrap();
+            }
+            watcher.watch_pass().await.unwrap();
+            assert_eq!(tamper_alert_count(&watcher), 0, "seed={SEED} case={case}");
+            assert_eq!(
+                std::fs::read(&*path).unwrap(),
+                bytes,
+                "seed={SEED} case={case}"
+            );
+            let expected = if refused { &admitted } else { &saved };
+            assert_eq!(
+                watcher.state.config.read().await.version,
+                expected.version,
+                "seed={SEED} case={case}"
+            );
+            assert!(
+                watcher.state.config.read().await.enabled,
+                "seed={SEED} case={case}"
+            );
+            assert_eq!(
+                watcher
+                    .state
+                    .admitted_raw_config
+                    .read()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .version,
+                expected.version,
+                "seed={SEED} case={case}"
+            );
+            assert_eq!(
+                watcher.last_applied_hash == mw_content_hash(&bytes),
+                !refused,
+                "seed={SEED} case={case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn already_running_partial_save_leaves_unrelated_runtime_state_alone() {
+        let prior = ModelWardenConfig::default_valid();
+        let (mut watcher, path) = watcher_for("partial-save", prior.clone());
+        watcher.debounce = Duration::ZERO;
+        watcher.run_baseline().await;
+        let mut saved = prior;
+        saved.dashboard.onboarding.enabled = true;
+        {
+            let mut effective = watcher.state.config.write().await;
+            effective.dashboard.onboarding = saved.dashboard.onboarding;
+            effective.version = "runtime-only".into();
+        }
+        let bytes = serde_json::to_vec_pretty(&saved).unwrap();
+        mw_core::sensitive_file::write_config_file_only(&path, &bytes)
+            .await
+            .unwrap();
+        watcher.watch_pass().await.unwrap();
+        assert_eq!(watcher.state.config.read().await.version, "runtime-only");
+        assert_eq!(watcher.last_applied_hash, file_hash(&path));
+        assert_eq!(tamper_alert_count(&watcher), 0);
+    }
+
+    #[tokio::test]
+    async fn replacement_after_file_only_save_still_raises_metadata_alert() {
+        let config = ModelWardenConfig::default_valid();
+        let (mut watcher, path) = watcher_for("file-only-tamper", config.clone());
+        watcher.debounce = Duration::ZERO;
+        watcher.run_baseline().await;
+        let mut partial = config.clone();
+        partial.version = "file-only".into();
+        let bytes = serde_json::to_vec_pretty(&partial).unwrap();
+        mw_core::sensitive_file::write_config_file_only(&path, &bytes)
+            .await
+            .unwrap();
+        atomic_write(&path, &bytes);
+        watcher.watch_pass().await.unwrap();
+        assert_eq!(tamper_alert_count(&watcher), 1);
+        assert_eq!(watcher.state.config.read().await.version, config.version);
+    }
+
     #[cfg(debug_assertions)]
     #[tokio::test]
     async fn aged_completed_write_restored_to_previous_hash_is_reconciled() {
@@ -5071,6 +5275,52 @@ mod tests {
         mw_core::sensitive_file::write_sensitive_file_sync(&path, &content).unwrap();
         watcher.watch_pass().await.unwrap();
         assert_eq!(tamper_alert_count(&watcher), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tamper_scan_between_dashboard_save_and_content_scan_preserves_authorization() {
+        use mw_core::self_protection::SelfProtectionMode;
+
+        let config = ModelWardenConfig::default_valid();
+        let (mut watcher, path, status) =
+            watcher_for_status("dashboard-between-scans", config.clone());
+        watcher.run_baseline().await;
+        watcher.tamper_pass().await.unwrap();
+
+        let mut authorized = config;
+        authorized.self_protection.mode = SelfProtectionMode::Block;
+        let applied = crate::handlers::admin::apply_config_candidate(
+            &watcher.state,
+            &mut authorized,
+            &path,
+            watcher.state.config_write_lock.clone().lock_owned().await,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("published config hash");
+
+        watcher.tamper_pass().await.unwrap();
+        assert_eq!(config_file_tamper_alert_count(&watcher), 0);
+        watcher.apply_if_changed(applied).await.unwrap();
+        assert_eq!(
+            published_state(&status, &std::fs::read(&path).unwrap()),
+            "applied"
+        );
+
+        authorized.self_protection.mode = SelfProtectionMode::Off;
+        write_config(&path, &authorized);
+        watcher.watch_pass().await.unwrap();
+        let rejected = published_report(&status, &std::fs::read(&path).unwrap(), 1);
+        assert_eq!(
+            rejected.saved_not_applied.unwrap().code,
+            "security_posture_downgrade"
+        );
+        assert_eq!(
+            watcher.state.config.read().await.self_protection.mode,
+            SelfProtectionMode::Block
+        );
     }
 
     #[cfg(unix)]

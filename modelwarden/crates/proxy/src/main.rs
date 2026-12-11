@@ -1773,6 +1773,12 @@ fn resolve_mcp_server(
             if mcp.child.is_empty() {
                 return Ok(found.clone());
             }
+            if found.transport.is_remote() {
+                return Err(format!(
+                    "MCP server '{requested_name}' uses a remote transport ({:?}) and cannot accept a `-- <command...>` argv override",
+                    found.transport
+                ));
+            }
             return Ok(mw_core::config::McpServerConfig {
                 command: mcp.child.clone(),
                 command_refs: Default::default(),

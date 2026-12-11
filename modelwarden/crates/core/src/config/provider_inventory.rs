@@ -183,6 +183,7 @@ impl ModelWardenConfig {
         );
 
         Ok(ProviderConfig {
+            enabled: route_provider.enabled,
             provider_ref: Some(provider_ref.to_string()),
             name: provider_ref.to_string(),
             endpoint: transport.endpoint.clone(),
@@ -216,6 +217,8 @@ impl ModelWardenConfig {
         })
     }
 
+    /// Resolve all enabled bindings in `route_name`, skipping bindings whose
+    /// `enabled` flag is `false`.
     pub fn resolved_route_providers(
         &self,
         route_name: &str,
@@ -224,8 +227,25 @@ impl ModelWardenConfig {
             .get(route_name)
             .ok_or_else(|| format!("route '{route_name}' does not exist"))?
             .iter()
+            .filter(|provider| provider.enabled)
             .map(|provider| self.resolve_provider_config(provider))
             .collect()
+    }
+
+    /// Sorted list of configured routes (excluding `_provider_storage`) that
+    /// have at least one binding and have every binding disabled.
+    pub fn routes_with_all_bindings_disabled(&self) -> Vec<&str> {
+        let mut disabled_routes: Vec<&str> = self
+            .route
+            .iter()
+            .filter(|(name, providers)| {
+                name.as_str() != LEGACY_PROVIDER_STORAGE_ROUTE
+                    && super::all_route_bindings_disabled(providers)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        disabled_routes.sort_unstable();
+        disabled_routes
     }
 
     /// Resolved judge chain view (judge-chain v2 symlink plan): one result
@@ -427,7 +447,9 @@ impl ModelWardenConfig {
                 if route_name == LEGACY_PROVIDER_STORAGE_ROUTE {
                     report.unassigned_models_migrated += 1;
                 } else {
-                    migrated.push(ProviderConfig::reference(model_id, provider.priority));
+                    let mut migrated_ref = ProviderConfig::reference(model_id, provider.priority);
+                    migrated_ref.enabled = provider.enabled;
+                    migrated.push(migrated_ref);
                     report.route_entries_migrated += 1;
                 }
             }
@@ -1534,5 +1556,60 @@ mod judge_chain_tests {
             opencode_session_header_value("https://api.openai.com/v1", "machine-alpha", "judge:m")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resolve_provider_preserves_enabled_and_resolved_route_providers_skips_disabled() {
+        let mut config = ModelWardenConfig::default_valid();
+        config.provider_accounts.insert(
+            "acct".into(),
+            ProviderAccountConfig {
+                display_name: "Account".into(),
+                api_key: "sk-test".into(),
+                transports: BTreeMap::from([(
+                    "openai".into(),
+                    ProviderTransportConfig {
+                        endpoint: "https://provider.example.test/v1".into(),
+                        format: ProviderFormat::OpenAI,
+                        auth_style: ProviderAuthStyle::Bearer,
+                        post_quantum_key_exchange: None,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        for (id, model) in [("m1", "model-1"), ("m2", "model-2")] {
+            config.provider_models.insert(
+                id.into(),
+                ProviderModelConfig {
+                    account_ref: "acct".into(),
+                    transport_ref: "openai".into(),
+                    model: model.into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut first = ProviderConfig::reference("m1", 1);
+        first.enabled = false;
+        let second = ProviderConfig::reference("m2", 2);
+        config
+            .route
+            .insert("work".into(), vec![first.clone(), second]);
+
+        let resolved_first = config.resolve_provider_config(&first).unwrap();
+        assert!(!resolved_first.enabled);
+        let resolved_meta = config.resolve_provider_metadata(&first).unwrap();
+        assert!(!resolved_meta.enabled);
+
+        let active = config.resolved_route_providers("work").unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].provider_ref.as_deref(), Some("m2"));
+        assert!(active[0].enabled);
+        assert!(config.routes_with_all_bindings_disabled().is_empty());
+
+        config.route.get_mut("work").unwrap()[1].enabled = false;
+        assert!(config.resolved_route_providers("work").unwrap().is_empty());
+        assert_eq!(config.routes_with_all_bindings_disabled(), vec!["work"]);
     }
 }

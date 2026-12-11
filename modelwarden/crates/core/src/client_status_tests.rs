@@ -511,6 +511,10 @@ fn reasons_and_states_use_the_wire_names() {
         "\"files_changed_since_enable\""
     );
     assert_eq!(
+        serde_json::to_string(&Reason::HooksLauncherUnproven).unwrap(),
+        "\"hooks_launcher_unproven\""
+    );
+    assert_eq!(
         serde_json::from_str::<Kind>("\"heartbeat\"").unwrap(),
         Kind::Heartbeat
     );
@@ -597,6 +601,7 @@ fn change_reason_ambers_close_as_evidence_and_others_are_removed() {
         Reason::ProxyUnchecked,
         Reason::FilesUnreadable,
         Reason::StateRefused,
+        Reason::HooksLauncherUnproven,
     ] {
         let store = ClientStatusStore::in_memory();
         amber(&store, 1, reason, 0);

@@ -388,7 +388,7 @@ fn a_wrapper_that_sets_the_childs_folder_makes_it_unknown() {
     }
 }
 
-/// Reviewer, Ledger #13175: a function body in a command where nothing can move
+/// Reviewer, review #13175: a function body in a command where nothing can move
 /// the folder runs in the starting one, as it did before D-10.
 #[test]
 fn a_function_body_runs_in_the_starting_folder_when_nothing_moves_it() {
@@ -485,7 +485,7 @@ fn a_cd_in_a_subshell_or_child_shell_does_not_leak() {
     assert_ne!(base, proved("/fixture/p"));
 }
 
-/// 2026-11-10 repair (Ledger #14556): the whole-command answer a consumer
+/// 2026-11-10 repair (review #14556): the whole-command answer a consumer
 /// uses to tell a command whose `cd`s all name the starting folder. `Some`
 /// only when every command that can move the folder is a `cd` with one
 /// literal absolute operand, wherever it stands.

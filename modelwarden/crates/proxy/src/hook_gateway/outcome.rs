@@ -384,6 +384,10 @@ struct HookOutcomeRequest {
     /// server-side `post_tool_result` extension scanning.
     #[serde(default)]
     tool_result: Option<Value>,
+    /// Optional shell/command exit code supplied by `PostToolUse` /
+    /// `PostToolUseFailure` hooks for the proxy-verified session ledger.
+    #[serde(default)]
+    exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +440,7 @@ struct ParsedOutcome {
     outcome: Outcome,
     marker_unconsumed: bool,
     tool_result: Option<String>,
+    exit_code: Option<i32>,
 }
 
 fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
@@ -484,6 +489,7 @@ fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
         outcome,
         marker_unconsumed: request.marker_unconsumed,
         tool_result,
+        exit_code: request.exit_code,
     })
 }
 
@@ -546,6 +552,25 @@ pub(crate) async fn handle_hook_tool_outcome(
     };
     let config = crate::free_config::effective_config(&*state.config.read().await);
     let header_client_context = crate::extensions::context::client_context_from_headers(&headers);
+    if let Some(call_id) = parsed.tool_use_id.as_deref() {
+        let ledger_outcome = match parsed.outcome {
+            Outcome::Ran => {
+                if parsed.exit_code.is_some_and(|code| code != 0) {
+                    mw_core::session_ledger::LedgerOutcome::Failed
+                } else {
+                    mw_core::session_ledger::LedgerOutcome::Ran
+                }
+            }
+            Outcome::Failed => mw_core::session_ledger::LedgerOutcome::Failed,
+            Outcome::Denied => mw_core::session_ledger::LedgerOutcome::Denied,
+        };
+        state.session_ledger.record_tool_outcome(
+            &parsed.session_id,
+            call_id,
+            ledger_outcome,
+            parsed.exit_code,
+        );
+    }
     let post_tool_outcome = if config.enabled
         && parsed.outcome == Outcome::Ran
         && let Some(result_text) = parsed.tool_result.as_deref()

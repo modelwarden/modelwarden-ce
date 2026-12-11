@@ -80,7 +80,7 @@ const REDIRECT_VARIABLES: &[&str] = &[
     "CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER=",
 ];
 
-/// Security #2, the depth canary (review #20960, Orchestrator #23192): the
+/// Security #2, the depth canary (review #20960, review #23192): the
 /// variables that tell a plugin which conversation a launched agent belongs
 /// to. `MODELWARDEN_PARENT_SESSION` names the parent session (pi and Vibe);
 /// `MODELWARDEN_LAUNCHED_BY` marks a pi another process started, whose

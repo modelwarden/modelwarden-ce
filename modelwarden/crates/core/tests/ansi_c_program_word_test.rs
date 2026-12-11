@@ -1,4 +1,4 @@
-//! Reviewer (Reviewer 38640552 item 3, Orchestrator #28470, review #28472): a
+//! Reviewer (Reviewer 38640552 item 3, review #28470, review #28472): a
 //! program word in ANSI-C quoting is never Allowed. Bash and zsh decode
 //! `$'...'` by version and locale, and a NUL escape ends the name a program
 //! is run by (`$'sudo<NUL>x' id` runs `sudo id`), so the facts may name a

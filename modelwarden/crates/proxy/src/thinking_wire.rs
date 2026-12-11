@@ -278,17 +278,6 @@ pub(crate) fn applied_level(
     resolve_with(requested, profile?, policy).map(|(level, _)| level)
 }
 
-/// The reply allowance a budget may use: the client's own `max_tokens`, else
-/// the binding's known output limit.
-pub(crate) fn reply_allowance(
-    client_max_tokens: Option<u64>,
-    output_limit: Option<u64>,
-) -> Option<u64> {
-    client_max_tokens
-        .filter(|value| *value > 0)
-        .or(output_limit.filter(|value| *value > 0))
-}
-
 /// Emit the thinking fields on a Messages body.
 ///
 /// `level` is the resolved canonical level. Returns `true` when the body was
@@ -454,18 +443,7 @@ pub(crate) struct NativeThinking {
     wire: ThinkingWire,
     profile: ThinkingProfile,
     level: ThinkingLevel,
-    allowance: Option<u64>,
-}
-
-impl NativeThinking {
-    /// The same plan with a different reply allowance. Used when the bridge
-    /// lowered `max_tokens` before the level was emitted
-    /// (`protocol_bridge::fit_output_to_context`), so a budget derived from
-    /// that allowance follows the cap the upstream actually receives.
-    pub(crate) fn with_allowance(mut self, allowance: Option<u64>) -> Self {
-        self.allowance = allowance;
-        self
-    }
+    strip_effort: bool,
 }
 
 /// Resolve the client's level for a wire that has no level field, when
@@ -509,12 +487,11 @@ pub(crate) fn native_thinking(
     } else {
         applied_level(Some(&profile), entry.thinking_rounding, requested)?
     };
-    let allowance = reply_allowance(client_max_tokens(object), entry.output_limit);
     Some(NativeThinking {
         wire,
         profile,
         level,
-        allowance,
+        strip_effort: protocol == crate::protocol_bridge::WireProtocol::Messages,
     })
 }
 
@@ -560,23 +537,12 @@ pub(crate) fn gemini_native_thinking(
     } else {
         applied_level(Some(&profile), entry.thinking_rounding, requested)?
     };
-    let allowance = reply_allowance(client_max_tokens(object), entry.output_limit);
     Some(NativeThinking {
         wire,
         profile,
         level,
-        allowance,
+        strip_effort: false,
     })
-}
-
-/// The client's own reply allowance (`max_tokens`/`max_completion_tokens`).
-fn client_max_tokens(object: &Map<String, Value>) -> Option<u64> {
-    object
-        .get("max_tokens")
-        .or_else(|| object.get("max_completion_tokens"))
-        .or_else(|| object.get("max_output_tokens"))
-        .and_then(Value::as_u64)
-        .filter(|value| *value > 0)
 }
 
 /// Write the resolved emission onto the converted Messages body.
@@ -587,11 +553,19 @@ pub(crate) fn emit_prepared(native: &NativeThinking, converted: &mut Value) {
     let Some(object) = converted.as_object_mut() else {
         return;
     };
-    // A chat/responses target keeps its own effort field untouched.
     if !object.contains_key("messages") {
         return;
     }
-    let allowance = native.allowance;
+    // Conversion can supply a default max_tokens or fit it to this binding.
+    // Only the cap actually sent alongside the budget can constrain it.
+    let allowance = object
+        .get("max_tokens")
+        .or_else(|| object.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    if native.strip_effort {
+        crate::thinking_profiles::strip_effort_fields(object);
+    }
     emit_messages(
         &native.wire,
         &native.profile,
@@ -609,6 +583,49 @@ pub(crate) fn emit_gemini_native(native: &NativeThinking, body: &mut Value) {
 /// The binding's wire plan, as route resolution stored it.
 pub(crate) fn plan_for(entry: &mw_core::types::ProviderEntry) -> Option<ThinkingWire> {
     entry.thinking_wire
+}
+
+/// A proved exact level on the binding's effective wire, rather than a
+/// level that the forward path would have to round to another setting.
+pub(crate) fn natively_supports_level(
+    entry: &mw_core::types::ProviderEntry,
+    level: ThinkingLevel,
+) -> bool {
+    if entry.transparent_forward
+        || !entry
+            .thinking_profile
+            .as_ref()
+            .is_some_and(|profile| profile.supported.contains_key(&level))
+        || entry.parameter_overrides.as_ref().is_some_and(|overrides| {
+            overrides.mode == mw_core::config::ParameterOverrideMode::ForceOverride
+                && overrides
+                    .parameters
+                    .reasoning_effort
+                    .is_some_and(|forced| forced != level)
+        })
+    {
+        return false;
+    }
+    let can_emit =
+        |wire: ThinkingWire| level != ThinkingLevel::Off || wire.off != ThinkingOff::LowestLevel;
+    if crate::native_gemini::native_endpoint(entry) {
+        return plan_for(entry).is_some_and(|wire| {
+            can_emit(wire) && (wire.kind == ThinkingKind::Levels || entry.native_thinking_budgets)
+        });
+    }
+    if crate::native_ollama::native_endpoint(entry) {
+        return matches!(
+            level,
+            ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Max
+        );
+    }
+    match crate::protocol_bridge::effective_provider_protocol(entry) {
+        crate::protocol_bridge::WireProtocol::Messages => {
+            entry.native_thinking_budgets && plan_for(entry).is_some_and(can_emit)
+        }
+        crate::protocol_bridge::WireProtocol::ChatCompletions
+        | crate::protocol_bridge::WireProtocol::Responses => true,
+    }
 }
 
 /// The operator's kind for a binding, used by route resolution.
@@ -976,13 +993,5 @@ mod tests {
             native["generationConfig"]["thinkingConfig"],
             json!({"thinkingBudget": 1_024})
         );
-    }
-
-    #[test]
-    fn reply_allowance_prefers_the_clients_own_limit() {
-        assert_eq!(reply_allowance(Some(8_000), Some(64_000)), Some(8_000));
-        assert_eq!(reply_allowance(None, Some(64_000)), Some(64_000));
-        assert_eq!(reply_allowance(None, None), None);
-        assert_eq!(reply_allowance(Some(0), Some(64_000)), Some(64_000));
     }
 }

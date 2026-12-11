@@ -326,7 +326,7 @@ fn installs_read_the_manifest_and_project_config() {
         "yarn install",
         "yarn add left-pad",
         // npm's info and read-only calls are not this reader's (a yarn or
-        // pnpm one is: Reviewer, Orchestrator #28425 item 1).
+        // pnpm one is: Reviewer, review #28425 item 1).
         "npm --version",
         "npm view left-pad",
     ] {
@@ -955,7 +955,7 @@ fn script_runs_are_judged_when_what_they_read_may_change() {
     }
     // An ASCII escape gives the same word in every shell and locale probed,
     // but the facts' decoding of `$'…'` is no proof of the word run (Reviewer,
-    // Orchestrator #28425 item 2), so it goes to the judge too.
+    // review #28425 item 2), so it goes to the judge too.
     assert_eq!(
         run(
             &engine,
@@ -1060,7 +1060,7 @@ fn an_inert_step_is_no_prior_writer_of_what_the_call_runs_after_it() {
     }
 }
 
-/// Reviewer (Orchestrator #28425): calls the reader left to the heuristic that may
+/// Reviewer (review #28425): calls the reader left to the heuristic that may
 /// run code. (1) A bun, bunx or pnpm call of options alone (`bun -e1`,
 /// `pnpm --pnpmfile=…`), and any pnpm or yarn info call (a project file runs
 /// first); (2) a `$'…'` word, which the facts may decode otherwise than the
@@ -1269,7 +1269,7 @@ fn calls_that_may_run_code_are_judged_and_only_info_or_reads_are_left() {
     }
 }
 
-/// Reviewer edc33e6d (Orchestrator #28454): two more ways a run's name was not the
+/// Reviewer edc33e6d (review #28454): two more ways a run's name was not the
 /// name read. (1) A program gets its name only up to a NUL, so
 /// `$'npm<NUL>xyz' install` runs npm while the facts name another program: a
 /// name cut there is read as its first part. (2) fish, tcsh, cmd and
@@ -1313,7 +1313,7 @@ fn a_name_cut_at_a_nul_or_joined_from_quoted_pieces_is_read_as_run() {
         format!("$'npm{backslash}x00xyz' --version"),
         format!("env $'npm{backslash}x00xyz' install"),
         // A slash after the NUL: the facts name the part after it (Reviewer
-        // edc33e6d, Orchestrator #28457).
+        // edc33e6d, review #28457).
         format!("$'npm{backslash}x00/x' install"),
         format!("$'/usr/bin/npm{backslash}x00/nope' install"),
         format!("npm$'{backslash}x00/install'"),
@@ -3010,7 +3010,7 @@ fn seeded_sweep_a_word_the_shell_expands_never_skips_a_script_run() {
 /// and prefixes of them, with an option before the command or words after it;
 /// bun's code-carrying and info options; pnpm's and yarn's info options and
 /// commands. The folder has no `package.json`, so no proof applies.
-/// Invariant (Reviewer, Orchestrator #28425 items 1 and 3): a call is left to the
+/// Invariant (Reviewer, review #28425 items 1 and 3): a call is left to the
 /// heuristic only when it asks for the tool's version or help alone, or is
 /// npm with a read-only command first; every other one is this reader's.
 /// Prints the seed and every wrong case.
@@ -3289,7 +3289,7 @@ fn seeded_sweep_only_info_and_npm_read_calls_are_left_to_the_heuristic() {
 }
 
 /// Seeded sweep (`MW_SWEEP_SEED`, `MW_SWEEP_CASES`) over program words with a
-/// NUL escape (Reviewer edc33e6d, Orchestrator #28454, #28457): program x path
+/// NUL escape (Reviewer edc33e6d, review #28454, #28457): program x path
 /// before it x what follows the NUL (a slash or not) x behind `env` or not x
 /// the whole word ANSI-C quoted or only its end x a variable part after it
 /// (then the facts list no run, only a gap: review #28468) x `$` and the quote

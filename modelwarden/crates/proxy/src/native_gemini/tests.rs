@@ -457,7 +457,7 @@ fn opencode_captured_chat_shape_converts_without_the_refused_defaults() {
     assert_eq!(keys, ["contents", "generationConfig", "tools"], "{native}");
 }
 
-/// Defect 1 amendment 1 (Coordinator #6654, Ledger #6657): `strict: false` is
+/// Defect 1 amendment 1 (Coordinator #6654, review #6657): `strict: false` is
 /// the OpenAI default and is dropped; `strict: true` asks for schema
 /// enforcement Gemini cannot provide, so it stays refused.
 ///
@@ -564,7 +564,7 @@ fn every_non_noop_value_stays_refused() {
     }
 }
 
-/// Ledger's rule (Worker/Gemini-Live, 2026-11-01): the two OpenAI spellings of
+/// the baseline's rule (Worker/Gemini-Live, 2026-11-01): the two OpenAI spellings of
 /// the output cap are one control, so the smaller wins instead of refusing.
 #[test]
 fn both_output_caps_keep_the_smaller_one() {

@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import re
 import copy
-import fcntl
 import hashlib
 import importlib.util
 import os
@@ -30,6 +29,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+try:
+    import fcntl
+except ImportError:  # native Windows (Codex Windows port, ADO Run 67: this file could not load there)
+    fcntl = None  # type: ignore[assignment]
+POSIX_FLOCK = unittest.skipIf(fcntl is None, "POSIX flock: this platform has no fcntl")
+
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = PLUGIN_DIR / "scripts" / "modelwarden-codex.py"
@@ -46,6 +51,15 @@ assert _CONTROLLER_SPEC is not None and _CONTROLLER_SPEC.loader is not None
 CONTROLLER = importlib.util.module_from_spec(_CONTROLLER_SPEC)
 sys.modules[_CONTROLLER_SPEC.name] = CONTROLLER
 _CONTROLLER_SPEC.loader.exec_module(CONTROLLER)
+
+
+def actions_refused_here(*actions: str):
+    """Codex Windows port: skip while any of these actions refuses here (the win32 allow-list, plan I0), keyed on the
+    controller's own check so the row runs again once its actions are enabled there; test_windows_port asserts the
+    refusal natively."""
+    refused = [action for action in actions if CONTROLLER._refused_on_this_platform(action)]
+    reason = f"{', '.join(refused)} refuse with unsupported_platform on native Windows (plan I0)"
+    return unittest.skipIf(bool(refused), reason)
 
 _BASE_INSTRUCTIONS = (
     "You are Codex, a coding agent running in the Codex CLI. "
@@ -384,6 +398,7 @@ model = "profile-model"
         for path in (self.codex_home, *[candidate for candidate in self.codex_home.rglob("*") if candidate.is_dir()]):
             self.assertEqual(path.stat().st_mode & 0o077, 0, path)
 
+    @actions_refused_here("setup")
     def test_setup_validates_catalog_writes_provider_and_preserves_user_toml(self) -> None:
         self.write_original_config()
         before_unrelated = self.config_path.read_text(encoding="utf-8")
@@ -436,6 +451,7 @@ model = "profile-model"
         self.assertNotEqual(before_unrelated, self.config_path.read_text(encoding="utf-8"))
         self.assert_restrictive_tree(self.managed_files())
 
+    @actions_refused_here("setup")
     def test_setup_writes_display_only_identity_headers(self) -> None:
         """0.4.4 (user04 S7): routed calls name the client and this machine's host."""
         result = self.setup()
@@ -449,6 +465,7 @@ model = "profile-model"
         self.assertEqual(text.count("x-modelwarden-client"), 1)
         self.assertIn("x-modelwarden-client", managed)
 
+    @actions_refused_here("setup")
     def test_setup_host_identity_opt_out_by_environment_keeps_the_client(self) -> None:
         for value in ("0", "false", "NO", " off "):
             with self.subTest(value=value):
@@ -457,6 +474,7 @@ model = "profile-model"
                 provider = self.read_config()["model_providers"]["modelwarden"]  # type: ignore[index]
                 self.assertEqual(provider["http_headers"], {"x-modelwarden-client": "codex"})  # type: ignore[index]
 
+    @actions_refused_here("setup")
     def test_setup_host_identity_opt_out_by_hooks_state_keeps_the_client(self) -> None:
         managed = self.codex_home / "modelwarden"
         managed.mkdir(mode=0o700)
@@ -472,6 +490,7 @@ model = "profile-model"
         provider = self.read_config()["model_providers"]["modelwarden"]  # type: ignore[index]
         self.assertEqual(provider["http_headers"], {"x-modelwarden-client": "codex"})  # type: ignore[index]
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_rerun_setup_refreshes_identity_headers_and_active_setup_keeps_them(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         opted_out = self.setup(extra_env={"MODELWARDEN_HOOKS_SEND_HOST_IDENTITY": "0"})
@@ -496,6 +515,7 @@ model = "profile-model"
         deactivated = self.run_controller("deactivate", key=None)
         self.assertEqual(deactivated.returncode, 0, deactivated.stderr)
 
+    @actions_refused_here("refresh", "select", "setup")
     def test_profile_lifecycle_keeps_native_root_and_cache_bytes_unchanged(self) -> None:
         native_root = b'# native Codex root\nmodel = "gpt-6-astra"\napproval_policy = "on-request"\n'
         native_cache = b'{"fetched_at":"fixture","models":[{"slug":"gpt-6-astra","supported_reasoning_levels":[{"effort":"max"},{"effort":"ultra"}]}]}\n'
@@ -520,6 +540,7 @@ model = "profile-model"
         self.assertEqual(self.native_config_path.read_bytes(), native_root)
         self.assertEqual((self.codex_home / "models_cache.json").read_bytes(), native_cache)
 
+    @actions_refused_here("activate", "deactivate", "setup", "uninstall")
     def test_activate_deactivate_restores_exact_native_bytes_and_preserves_unrelated_edits(self) -> None:
         native_root = (
             b"# native config\r\nmodel = 'gpt-6-astra'  # preserve spacing\r\n"
@@ -561,6 +582,7 @@ model = "profile-model"
         self.assertFalse((self.codex_home / "modelwarden.config.toml").exists())
         self.assertEqual(tomllib.loads(self.native_config_path.read_text(encoding="utf-8"))["unrelated"], "keep")
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_deactivate_accepts_marker_stripped_canonicalized_root_and_restores_exact_native(self) -> None:
         native_root = (
             b"# native config\r\nmodel = 'gpt-6-astra'\r\n"
@@ -590,6 +612,7 @@ model = "profile-model"
         self.assertEqual(self.native_config_path.read_bytes(), native_root)
         self.assertEqual(restored["model_providers"]["modelwarden-extra"]["name"], "Unrelated provider")  # type: ignore[index]
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_preserves_provider_and_root_edits_added_while_active(self) -> None:
         self.native_config_path.write_text(
             'model = "native"\n\n[model_providers.original]\nname = "Original provider"\n',
@@ -613,6 +636,7 @@ model = "profile-model"
         self.assertEqual(restored["model_providers"]["original"]["name"], "Original provider")  # type: ignore[index]
         self.assertEqual(restored["model_providers"]["user-added"]["name"], "Added while active")  # type: ignore[index]
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_preserves_unrelated_root_number_type_edits(self) -> None:
         self.native_config_path.write_text(
             'model = "native"\nunrelated_flag = false\nunrelated_count = 5000\n',
@@ -634,6 +658,7 @@ model = "profile-model"
         self.assertIs(type(restored["unrelated_count"]), float)
         self.assertEqual(restored["unrelated_count"], 5000.0)
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_preserves_quoted_bracket_table_after_managed_provider(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -649,6 +674,7 @@ model = "profile-model"
         restored = tomllib.loads(self.native_config_path.read_text(encoding="utf-8"))
         self.assertEqual(restored["odd]table"]["value"], "preserve this table")  # type: ignore[index]
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_treats_array_of_tables_as_a_provider_boundary(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -668,6 +694,7 @@ model = "profile-model"
             ["first", "second"],
         )
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_fails_closed_on_unparsed_table_boundary_without_mutation(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -691,6 +718,7 @@ model = "profile-model"
         self.assertEqual(rejected.exception.code, "config_conflict")
         self.assertEqual(self.native_config_path.read_bytes(), before)
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_rejects_semantically_equivalent_inline_provider_without_mutation(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -722,6 +750,7 @@ model = "profile-model"
         self.assertIn("config_conflict", rejected.stderr)
         self.assertEqual(self.native_config_path.read_bytes(), before)
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_active_root_rejects_owned_provider_semantic_tampering(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -739,6 +768,7 @@ model = "profile-model"
         self.assertIn("config_conflict", deactivated.stderr)
         self.assertEqual(self.native_config_path.read_text(encoding="utf-8"), tampered)
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_active_root_rejects_boolean_to_integer_provider_tampering(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -757,6 +787,7 @@ model = "profile-model"
         self.assertIn("config_conflict", deactivated.stderr)
         self.assertEqual(self.native_config_path.read_text(encoding="utf-8"), tampered)
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_active_root_rejects_integer_to_float_provider_tampering(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -775,6 +806,7 @@ model = "profile-model"
         self.assertIn("config_conflict", deactivated.stderr)
         self.assertEqual(self.native_config_path.read_text(encoding="utf-8"), tampered)
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_active_root_rejects_boolean_model_vs_integer_activation_state(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -805,6 +837,7 @@ model = "profile-model"
                 self.assertEqual(self.config_path.read_bytes(), profile_before)
                 self.assertEqual(state_path.read_bytes(), state_before)
 
+    @actions_refused_here("activate", "setup", "status")
     def test_active_root_rejects_missing_key_when_activation_state_value_is_null(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -833,6 +866,7 @@ model = "profile-model"
         self.assertEqual(self.config_path.read_bytes(), profile_before)
         self.assertEqual(state_path.read_bytes(), state_before)
 
+    @actions_refused_here("activate", "setup", "status")
     def test_marker_like_text_in_multiline_string_and_similarly_named_provider_are_not_owned(self) -> None:
         self.native_config_path.write_text(
             'note = """\n'
@@ -854,6 +888,7 @@ model = "profile-model"
         self.assertIn("config_conflict", rejected.stderr)
         self.assertIn('model_providers.modelwarden', tomllib.loads(self.native_config_path.read_text(encoding="utf-8"))["note"])
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_client_model_and_effort_choice_is_not_a_conflict_and_deactivate_restores_native(self) -> None:
         # The Codex App's own picker writes model and effort into the root config (owner decision 2026-10-06).
         self.native_config_path.write_text('model = "native"\nmodel_reasoning_effort = "low"\n', encoding="utf-8")
@@ -875,6 +910,7 @@ model = "profile-model"
         self.assertIn('model_reasoning_effort = "low"', restored)
         self.assertNotIn("modelwarden", restored)
 
+    @actions_refused_here("activate", "deactivate", "setup", "status")
     def test_deactivate_rejects_external_provider_or_catalog_root_edit_without_partial_restore(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -895,6 +931,7 @@ model = "profile-model"
                 self.assertTrue((self.codex_home / "modelwarden.config.toml").exists())
         self.native_config_path.write_bytes(active_bytes)
 
+    @actions_refused_here("activate", "setup", "status")
     def test_client_choice_must_stay_a_plain_string(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         self.assertEqual(self.setup().returncode, 0)
@@ -908,6 +945,7 @@ model = "profile-model"
                 self.assertIn("config_conflict", failed.stderr)
         self.native_config_path.write_text(root, encoding="utf-8")
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_rejects_external_native_root_mode_edit(self) -> None:
         self.native_config_path.write_text('model = "native"\n', encoding="utf-8")
         original_mode = stat.S_IMODE(self.native_config_path.stat().st_mode)
@@ -922,6 +960,7 @@ model = "profile-model"
         self.assertIn("config_conflict", failed.stderr)
         self.assertEqual(stat.S_IMODE(self.native_config_path.stat().st_mode), changed_mode)
 
+    @actions_refused_here("activate", "setup")
     def test_active_setup_preserves_existing_auth_mode_without_hybrid_root_write(self) -> None:
         self.assertEqual(self.setup().returncode, 0)
         self.assertEqual(self.run_controller("activate", key=None).returncode, 0)
@@ -941,6 +980,7 @@ model = "profile-model"
         self.assertEqual(self.config_path.read_bytes(), profile_before)
         self.assertEqual(self.native_config_path.read_bytes(), root_before)
 
+    @actions_refused_here("activate", "setup")
     def test_active_setup_rejects_auth_mode_change_before_profile_mutation(self) -> None:
         self.assertEqual(self.setup().returncode, 0)
         self.assertEqual(self.run_controller("activate", key=None).returncode, 0)
@@ -962,6 +1002,7 @@ model = "profile-model"
         self.assertEqual(self.config_path.read_bytes(), profile_before)
         self.assertEqual(self.native_config_path.read_bytes(), root_before)
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_activate_deactivate_removes_root_when_native_root_was_absent(self) -> None:
         self.assertFalse(self.native_config_path.exists())
         self.assertEqual(self.setup().returncode, 0)
@@ -971,6 +1012,7 @@ model = "profile-model"
         self.assertEqual(deactivated.returncode, 0, deactivated.stderr)
         self.assertFalse(self.native_config_path.exists())
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_deactivate_keeps_unrelated_setting_when_original_root_was_absent(self) -> None:
         self.assertFalse(self.native_config_path.exists())
         self.assertEqual(self.setup().returncode, 0)
@@ -990,6 +1032,7 @@ model = "profile-model"
             "keep",
         )
 
+    @actions_refused_here("setup")
     def test_setup_accepts_file_credential_without_copying_secret(self) -> None:
         key_file = self.root / "client-api-key"
         key_file.write_text(FILE_API_KEY + "\n", encoding="utf-8")
@@ -1023,6 +1066,7 @@ model = "profile-model"
         self.assertNotIn(FILE_API_KEY, result.stdout + result.stderr)
         self.assert_restrictive_tree(self.managed_files())
 
+    @actions_refused_here("setup")
     def test_setup_validates_before_writing_on_catalog_failure(self) -> None:
         self.write_original_config()
         original = self.config_path.read_bytes()
@@ -1038,6 +1082,7 @@ model = "profile-model"
         )
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
 
+    @actions_refused_here("setup")
     def test_setup_rejects_command_line_credentials(self) -> None:
         argv_key = "argv-credential-is-not-a-supported-input"
         result = self.run_controller(
@@ -1058,6 +1103,7 @@ model = "profile-model"
         self.assertEqual(self.managed_files(), [])
         self.assertIn("unrecognized arguments", result.stderr)
 
+    @actions_refused_here("select", "setup")
     def test_select_rejects_absent_wildcard_and_unsupported_effort_without_fetching(self) -> None:
         result = self.setup()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1090,6 +1136,7 @@ model = "profile-model"
                 self.assertEqual(selected_effort.returncode, 0, selected_effort.stderr)
                 self.assertEqual(tomllib.loads(self.config_path.read_text(encoding="utf-8"))["model_reasoning_effort"], effort)
 
+    @actions_refused_here("setup")
     def test_ultra_is_selectable_only_when_catalog_advertises_it(self) -> None:
         payload = catalog_payload()
         payload["models"][0]["supported_reasoning_levels"] = [
@@ -1117,6 +1164,7 @@ model = "profile-model"
             CONTROLLER._selectable(without_ultra, "deep", "provider-secret-effort")
         self.assertEqual(arbitrary.exception.code, "invalid_selection")
 
+    @actions_refused_here("activate", "deactivate", "refresh", "select", "setup")
     def test_actual_hidden_catalog_producer_setup_activation_hash_readback_and_refresh(self) -> None:
         FixtureHandler.payload = hidden_api_payload()
         expected, rendered = CONTROLLER._fetch_catalog(self.base_url, API_KEY, 2.0)
@@ -1187,6 +1235,7 @@ model = "profile-model"
         self.assertEqual(stat.S_IMODE(paths.catalog.stat().st_mode), 0o600)
         self.assertNotIn(API_KEY, paths.catalog.read_text(encoding="utf-8"))
 
+    @actions_refused_here("refresh", "setup")
     def test_hidden_catalog_rejected_refresh_keeps_managed_hash_rows_and_selection(self) -> None:
         FixtureHandler.payload = hidden_api_payload()
         installed = self.setup()
@@ -1219,6 +1268,7 @@ model = "profile-model"
                 self.assertEqual(state["catalog_sha256"], initial_state["catalog_sha256"])
                 self.assertEqual(CONTROLLER._load_catalog_file(paths, state), expected)
 
+    @actions_refused_here("setup")
     def test_hidden_catalog_readback_rejects_changed_visibility_under_old_hash(self) -> None:
         FixtureHandler.payload = hidden_api_payload()
         installed = self.setup()
@@ -1234,6 +1284,7 @@ model = "profile-model"
             CONTROLLER._load_catalog_file(paths, state)
         self.assertEqual(rejected.exception.code, "catalog_error")
 
+    @actions_refused_here("refresh", "setup")
     def test_refresh_force_updates_catalog_but_never_changes_selection(self) -> None:
         result = self.setup()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1255,6 +1306,7 @@ model = "profile-model"
         self.assertNotEqual(catalog.read_bytes(), old_catalog)
         self.assertIn("refreshed", catalog.read_text(encoding="utf-8"))
 
+    @actions_refused_here("setup")
     def test_concurrent_due_refreshes_coordinate_to_one_fetch_and_write(self) -> None:
         result = self.setup(interval=300)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1304,6 +1356,8 @@ model = "profile-model"
         self.assertEqual(FixtureHandler.request_count(), 1)
         self.assertNotIn(API_KEY, first_stdout + first_stderr + second_stdout + second_stderr)
 
+    @POSIX_FLOCK
+    @actions_refused_here("setup")
     def test_background_workers_share_one_worker_lock_and_due_fetch(self) -> None:
         result = self.setup(interval=300)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1379,6 +1433,7 @@ model = "profile-model"
         self.assertEqual([process.returncode for process in processes], [0, 0])
         self.assertEqual(FixtureHandler.request_count(), 1)
 
+    @actions_refused_here("setup", "status")
     def test_status_does_not_reveal_credential(self) -> None:
         result = self.setup()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1389,6 +1444,7 @@ model = "profile-model"
         self.assertNotIn(API_KEY, status.stdout + status.stderr)
         self.assertIn("modelwarden", (status.stdout + status.stderr).lower())
 
+    @actions_refused_here("setup", "status")
     def test_status_reports_native_quota_unavailable_without_native_evidence(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1400,6 +1456,7 @@ model = "profile-model"
         self.assertFalse(data["native_cache_available"])
         self.assertIn("not both available", data["native_status_note"])
 
+    @actions_refused_here("activate", "setup", "status")
     def test_status_preserves_schema1_legacy_state_bytes_and_modes(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1442,6 +1499,7 @@ model = "profile-model"
             self.assertEqual(path.read_bytes(), content, path)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
 
+    @actions_refused_here("setup", "uninstall")
     def test_uninstall_rejects_edited_profile_and_preserves_all_artifacts(self) -> None:
         self.write_original_config()
         result = self.setup()
@@ -1471,6 +1529,7 @@ model = "profile-model"
         self.assertTrue(helper.exists())
         self.assertIn("later-user-model", self.config_path.read_text(encoding="utf-8"))
 
+    @actions_refused_here("select", "setup", "uninstall")
     def test_uninstall_removes_only_recorded_controller_backups(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1494,6 +1553,7 @@ model = "profile-model"
         for path in owned:
             self.assertFalse(path.exists(), path)
 
+    @actions_refused_here("setup", "uninstall")
     def test_multiline_toml_content_cannot_impersonate_root_keys_or_markers(self) -> None:
         original_note = '''note = """
 model = "inside-note"
@@ -1535,6 +1595,7 @@ model = "profile-model"
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertFalse(self.config_path.exists())
 
+    @actions_refused_here("setup")
     def test_setup_rolls_back_every_active_file_and_mode_after_late_failure(self) -> None:
         self.write_original_config()
         os.chmod(self.config_path, 0o640)
@@ -1564,6 +1625,7 @@ model = "profile-model"
         for path in (paths.catalog, paths.auth_helper, paths.credential, paths.state):
             self.assertFalse(path.exists(), path)
 
+    @actions_refused_here("refresh", "setup")
     def test_refresh_rolls_back_catalog_credential_and_state_after_late_failure(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1590,6 +1652,7 @@ model = "profile-model"
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
         self.assertEqual(set(paths.catalog.parent.glob(f"{paths.catalog.name}.bak-*")), backups_before)
 
+    @actions_refused_here("select", "setup")
     def test_select_rolls_back_config_and_state_after_late_failure(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1619,6 +1682,7 @@ model = "profile-model"
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
         self.assertEqual(set(paths.config.parent.glob(f"{paths.config.name}.bak-*")), backups_before)
 
+    @actions_refused_here("select", "setup")
     def test_select_preserves_external_config_edit_detected_before_replacement(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1644,6 +1708,7 @@ model = "profile-model"
         self.assertEqual(paths.config.read_bytes(), external)
         self.assertEqual(paths.state.read_bytes(), state_before)
 
+    @actions_refused_here("select", "setup")
     def test_select_destination_cas_rejects_edit_after_preflight_and_preserves_it(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1671,6 +1736,7 @@ model = "profile-model"
         self.assertEqual(raised.exception.code, "config_conflict")
         self.assertEqual(paths.config.read_bytes(), external)
 
+    @actions_refused_here("select", "setup")
     def test_rollback_preserves_external_edit_after_publication(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1693,6 +1759,7 @@ model = "profile-model"
         self.assertEqual(raised.exception.code, "config_conflict")
         self.assertEqual(paths.config.read_bytes(), external)
 
+    @actions_refused_here("setup")
     def test_auth_helper_rejects_non_ascii_and_whitespace_credentials(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1714,6 +1781,7 @@ model = "profile-model"
                 self.assertIn("credential is unavailable", result.stderr)
                 self.assertNotIn(credential, result.stderr)
 
+    @actions_refused_here("setup", "uninstall")
     def test_uninstall_rolls_back_config_and_managed_files_after_write_failure(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1739,6 +1807,7 @@ model = "profile-model"
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
         self.assertEqual(set(paths.config.parent.glob(f"{paths.config.name}.bak-*")), backups_before)
 
+    @actions_refused_here("activate", "setup")
     def test_schema_v2_global_state_is_adopted_only_when_root_ownership_matches(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1770,6 +1839,7 @@ model = "profile-model"
         self.assertTrue(migrated_state["active"])
         self.assertEqual(migrated_state["config_path"], str(paths.config))
 
+    @actions_refused_here("activate", "setup", "status")
     def test_schema_v2_global_migration_refuses_external_root_edit_without_hybrid_profile(self) -> None:
         self.assertEqual(self.setup().returncode, 0)
         paths = CONTROLLER._paths(self.codex_home)
@@ -1790,6 +1860,7 @@ model = "profile-model"
         self.assertFalse(paths.config.exists())
         self.assertIn(b'model = "external"', paths.root_config.read_bytes())
 
+    @actions_refused_here("activate", "deactivate", "setup")
     def test_schema_v2_global_migration_refuses_incomplete_restore_snapshot(self) -> None:
         self.assertEqual(self.setup().returncode, 0)
         paths = CONTROLLER._paths(self.codex_home)
@@ -1814,6 +1885,7 @@ model = "profile-model"
         self.assertFalse(paths.config.exists())
         self.assertEqual(json.loads(paths.state.read_text(encoding="utf-8"))["schema_version"], 2)
 
+    @actions_refused_here("setup")
     def test_non_ascii_http_bearer_is_rejected_without_reflection_or_request(self) -> None:
         result = self.setup_with_key("clé")
 
@@ -1841,6 +1913,8 @@ model = "profile-model"
         self.assertEqual(delays[6], 300)
         self.assertEqual(CONTROLLER._refresh_backoff_seconds(5, 1), 5)
 
+    @POSIX_FLOCK
+    @actions_refused_here("setup", "status")
     def test_controller_deadline_covers_state_lock_wait(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1858,6 +1932,7 @@ model = "profile-model"
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
+    @actions_refused_here("setup")
     def test_disable_auth_is_explicit_and_removes_the_managed_credential(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1896,6 +1971,7 @@ model = "profile-model"
         self.assertNotEqual(conflicted.returncode, 0)
         self.assertIn("credential_error", conflicted.stderr)
 
+    @actions_refused_here("setup")
     def test_disable_auth_is_refused_while_the_proxy_requires_a_client_key(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1921,6 +1997,7 @@ model = "profile-model"
         self.assertEqual(FixtureHandler.requests, [("/v1/models", None)])
         self.assertEqual({path: path.read_bytes() for path in self.managed_files()}, before)
 
+    @actions_refused_here("refresh", "setup")
     def test_authenticated_refresh_fails_closed_when_managed_key_is_missing(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1938,6 +2015,7 @@ model = "profile-model"
         self.assertTrue(state_after["auth_enabled"])
         self.assertEqual(state_after["last_refresh_error"]["code"], "credential_error")
 
+    @actions_refused_here("select", "setup", "status")
     def test_catalog_tampering_is_rejected_before_status_or_selection(self) -> None:
         installed = self.setup()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1961,6 +2039,7 @@ model = "profile-model"
         self.assertIn("integrity check", selected.stderr)
         self.assertEqual(FixtureHandler.request_count(), 0)
 
+    @actions_refused_here("status", "uninstall")
     def test_read_only_absent_status_and_uninstall_create_no_artifacts(self) -> None:
         status = self.run_controller("status", key=None)
         removed = self.run_controller("uninstall", key=None)

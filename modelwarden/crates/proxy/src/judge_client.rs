@@ -2022,6 +2022,8 @@ mod tests {
             legacy_window: None,
             legacy_items: None,
             run_scripts: Vec::new(),
+            active_session_goal: None,
+            session_ledger_summary: None,
         }
     }
 

@@ -7,7 +7,8 @@ import { describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, "..");
+// The release test points this at the unpacked dashboard downloads.
+const ROOT = process.env.MW_TEST_PLUGIN_ROOT || path.resolve(HERE, "..");
 const VECTORS = JSON.parse(readFileSync(path.join(HERE, "plugin_contract_vectors.json"), "utf8"));
 
 const importPlugin = (rel) => import(pathToFileURL(path.join(ROOT, rel)).href);
@@ -31,6 +32,28 @@ const piMod = await importPlugin("plugins/pi_plugin/modelwarden-pi.ts");
 const pi = piMod._contract;
 
 describe("plugin_contract_vectors.json cross-JS/TS parity", () => {
+  test("native command and skill manifests expose each shared owner control", () => {
+    const cc = path.join(ROOT, "plugins/claude_code_plugin/modelwarden-cc");
+    const zcode = path.join(ROOT, "plugins/zcode_plugin/modelwarden-zcode");
+    const agy = path.join(ROOT, "plugins/agy_plugin/modelwarden-agy");
+    const codex = process.env.MW_TEST_CODEX_PLUGIN_ROOT || path.join(ROOT, "plugins/codex_plugin");
+    const hooks = JSON.parse(readFileSync(path.join(cc, "hooks/hooks.json"), "utf8")).hooks;
+    for (const { command } of VECTORS.space_form_session_mode_commands.accepted) {
+      for (const base of [cc, zcode]) {
+        const definition = readFileSync(path.join(base, "commands", command + ".md"), "utf8");
+        assert.match(definition, /^disable-model-invocation: true$/m, base + " owner command " + command);
+      }
+      assert.ok(hooks.UserPromptExpansion.some(({ matcher, hooks }) =>
+        new RegExp(matcher).test("modelwarden-cc:" + command) && hooks.length > 0),
+        "Claude Code must dispatch its namespaced " + command + " command to a hook");
+      for (const base of [agy, codex]) {
+        const name = "modelwarden-" + command;
+        const skill = readFileSync(path.join(base, "skills", name, "SKILL.md"), "utf8");
+        assert.ok(skill.split(/\r?\n/).includes("name: " + name), base + " skill " + name);
+      }
+    }
+  });
+
   test("1. duration caps (60s..86400s) match across CC, Agy, ZCode, OpenCode, Pi", () => {
     const parsers = [
       ["cc", ccPrompt.parseDuration],
@@ -68,7 +91,7 @@ describe("plugin_contract_vectors.json cross-JS/TS parity", () => {
     }
   });
 
-  test("3. subagent MODELWARDEN_PARENT_SESSION refusal in Vibe, Agy, Pi", () => {
+  test("3. Vibe Offline uses native parent attribution and Agy keeps the child agent ID", () => {
     const { parent_session_id: parent, child_session_id: child } = VECTORS.subagent_parent_mode_refusal;
     // Vibe: env-only parent NEVER unlocks local Offline; native parent does.
     assert.equal(vibeHook.resolveOfflineSessionId({ session_id: child, parent_session_id: null }), child);

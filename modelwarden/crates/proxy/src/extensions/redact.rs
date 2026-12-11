@@ -278,6 +278,9 @@ pub fn redact_client_context(
         terminal_generation: sanitized
             .terminal_generation
             .map(|s| redact_ipc_text(&s, redact_keys, dlp)),
+        parent_session_id: sanitized
+            .parent_session_id
+            .map(|s| redact_ipc_text(&s, redact_keys, dlp)),
         run_id: sanitized
             .run_id
             .map(|s| redact_ipc_text(&s, redact_keys, dlp)),
@@ -473,6 +476,40 @@ pub fn build_audit_sink_payload(
         "harness": harness,
         "session_id": session_id,
         "client_context": client_context,
+    })
+}
+
+/// Build the strictly redacted `params` object for `stop_evaluate`
+/// (`mw.extension.stop_evaluate.v1`).
+///
+/// Unconditionally scrubs secrets, credentials, URLs-with-secrets, and
+/// canonical ModelWarden license tokens from the user prompt, final response,
+/// execution ledger snapshot, and correlation context before IPC serialization.
+#[allow(clippy::too_many_arguments)]
+pub fn build_stop_evaluate_payload(
+    client: &str,
+    session_id: &str,
+    user_prompt: Option<&str>,
+    final_response: &str,
+    ledger: &mw_core::session_ledger::SessionLedgerSnapshot,
+    policy: &mw_core::session_ledger::CompletionGatePolicy,
+    client_context: Option<&ClientContext>,
+    redact_keys: &[String],
+    dlp: &DlpEngine,
+) -> Value {
+    let ledger_json = serde_json::to_value(ledger).unwrap_or(Value::Null);
+    let redacted_ledger = redact_ipc_json(&ledger_json, redact_keys, dlp);
+    let redacted_prompt = user_prompt.map(|p| redact_ipc_text(p, redact_keys, dlp));
+    let redacted_response = redact_ipc_text(final_response, redact_keys, dlp);
+    let redacted_client_context = redact_client_context(client_context, redact_keys, dlp);
+    json!({
+        "client": redact_ipc_text(client, redact_keys, dlp),
+        "session_id": redact_ipc_text(session_id, redact_keys, dlp),
+        "user_prompt": redacted_prompt,
+        "final_response": redacted_response,
+        "ledger": redacted_ledger,
+        "policy": policy,
+        "client_context": redacted_client_context,
     })
 }
 

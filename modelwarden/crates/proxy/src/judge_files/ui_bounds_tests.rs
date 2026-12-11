@@ -915,7 +915,7 @@ async fn a_script_run_in_a_systemd_run_scope_is_shown_whole() {
         "withlock --shared -- systemd-run --scope -p BindPaths=/a:/b",
         "withlock --shared -- systemd-run --scope -E PYTHONPATH=/w",
         "withlock --shared -- systemd-run --scope --uid=1000",
-        // Reviewer (Orchestrator #28423): systemd-run rewrites `'$W'` first.
+        // Reviewer (review #28423): systemd-run rewrites `'$W'` first.
         "withlock --shared -- systemd-run --user --scope -E W=x python3 -W '$W'",
     ] {
         let command = format!("{prefix} python3 {quoted}");

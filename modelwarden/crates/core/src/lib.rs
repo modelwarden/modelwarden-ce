@@ -75,6 +75,7 @@ pub mod secret_containers;
 pub mod secret_corpus;
 pub mod self_protection;
 pub mod sensitive_file;
+pub mod session_ledger;
 pub mod session_modes;
 pub mod session_tracker;
 pub mod thinking;

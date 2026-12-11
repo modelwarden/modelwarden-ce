@@ -120,6 +120,20 @@ impl ProviderGroup {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    fn prefer_fallbacks(&mut self, preferred: impl Fn(&ProviderEntry) -> bool) {
+        if self.entries.len() < 3 || self.entries.len() != self.record_health.len() {
+            return;
+        }
+        let mut pairs: Vec<_> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .zip(std::mem::take(&mut self.record_health))
+            .collect();
+        // The selected primary stays first, and configured order survives
+        // within each fallback class. Health flags move with their entries.
+        pairs[1..].sort_by_cached_key(|(entry, _)| !preferred(entry));
+        (self.entries, self.record_health) = pairs.into_iter().unzip();
+    }
 }
 
 pub(crate) struct ImageCapabilityPartition {
@@ -515,6 +529,35 @@ pub(crate) enum ImageRoutingPlan {
     },
     /// No image constraints — route to all providers in priority order.
     All { providers: ProviderGroup },
+}
+
+impl ImageRoutingPlan {
+    pub(crate) fn prefer_native_thinking(
+        &mut self,
+        level: mw_core::thinking::ThinkingLevel,
+        is_healthy: impl Fn(&ProviderEntry) -> bool,
+    ) {
+        let preferred = |entry: &ProviderEntry| {
+            is_healthy(entry) && crate::thinking_wire::natively_supports_level(entry, level)
+        };
+        match self {
+            Self::CurrentImage {
+                image_capable,
+                unknown_capable,
+            } => {
+                image_capable.prefer_fallbacks(preferred);
+                unknown_capable.prefer_fallbacks(preferred);
+            }
+            Self::HistoricalFallback {
+                image_capable,
+                non_image_capable,
+            } => {
+                image_capable.prefer_fallbacks(preferred);
+                non_image_capable.prefer_fallbacks(preferred);
+            }
+            Self::All { providers } => providers.prefer_fallbacks(preferred),
+        }
+    }
 }
 
 /// Resolve a model binding's image tier for the shared entry classifier.
@@ -997,6 +1040,67 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn seeded_thinking_preference_is_a_stable_fallback_partition() {
+        use mw_core::thinking::{ThinkingLevel, ThinkingProfile, WireLevel};
+
+        const SEED: u64 = 29_242_044;
+        let mut sample = SEED;
+        for case in 0..128 {
+            let count = 3 + case % 12;
+            let mut identities = Vec::new();
+            let mut entries = Vec::new();
+            let mut records = Vec::new();
+            for index in 0..count {
+                sample = sample.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let exact = sample >> 63 != 0;
+                let healthy = (sample >> 62) & 1 != 0;
+                let record = (sample >> 61) & 1 != 0;
+                let level = if exact {
+                    ThinkingLevel::High
+                } else {
+                    ThinkingLevel::Low
+                };
+                entries.push(ProviderEntry {
+                    priority: index as u32,
+                    thinking_profile: Some(ThinkingProfile::new(
+                        [(level, WireLevel::Str(level.as_str().into()))]
+                            .into_iter()
+                            .collect(),
+                    )),
+                    ..Default::default()
+                });
+                records.push(record);
+                identities.push((healthy, exact));
+            }
+            let mut plan = ImageRoutingPlan::All {
+                providers: ProviderGroup::new(entries, records.clone()),
+            };
+            plan.prefer_native_thinking(ThinkingLevel::High, |entry| {
+                identities[entry.priority as usize].0
+            });
+            let ImageRoutingPlan::All { providers } = plan else {
+                unreachable!()
+            };
+            let preferred = |index: &usize| identities[*index] == (true, true);
+            let expected: Vec<_> = std::iter::once(0)
+                .chain((1..count).filter(preferred))
+                .chain((1..count).filter(|index| !preferred(index)))
+                .map(|index| (index as u32, records[index]))
+                .collect();
+            let actual: Vec<_> = providers
+                .entries
+                .iter()
+                .map(|entry| entry.priority)
+                .zip(providers.record_health)
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "seed={SEED} case={case} eligibility={identities:?}"
+            );
+        }
+    }
 
     #[test]
     fn detects_images_in_each_supported_protocol() {

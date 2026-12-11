@@ -181,6 +181,8 @@ pub struct ClientContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
@@ -194,6 +196,7 @@ impl ClientContext {
     pub fn is_empty(&self) -> bool {
         self.terminal_id.is_none()
             && self.terminal_generation.is_none()
+            && self.parent_session_id.is_none()
             && self.run_id.is_none()
             && self.agent_label.is_none()
             && self.client_pid.is_none()
@@ -217,6 +220,7 @@ impl ClientContext {
         let out = Self {
             terminal_id: clean(&self.terminal_id),
             terminal_generation: clean(&self.terminal_generation),
+            parent_session_id: clean(&self.parent_session_id),
             run_id: clean(&self.run_id),
             agent_label: clean(&self.agent_label),
             client_pid: self.client_pid.filter(|&pid| pid > 0),
@@ -233,6 +237,7 @@ impl ClientContext {
         Self {
             terminal_id: self.terminal_id.or(other.terminal_id),
             terminal_generation: self.terminal_generation.or(other.terminal_generation),
+            parent_session_id: self.parent_session_id.or(other.parent_session_id),
             run_id: self.run_id.or(other.run_id),
             agent_label: self.agent_label.or(other.agent_label),
             client_pid: self.client_pid.or(other.client_pid),
@@ -800,6 +805,18 @@ pub struct AuditEvent {
     /// The `approval_pending` event a terminal decision event references.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref_event_id: Option<Uuid>,
+    /// Redacted principal label for a delegated/external approval decision.
+    /// Omitted when absent so existing audit-chain hashes remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_actor_principal: Option<String>,
+    /// Redacted actor session ID for a delegated/external approval decision.
+    /// Omitted when absent so existing audit-chain hashes remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_actor_session_id: Option<String>,
+    /// Redacted short rationale recorded on a delegated/external approval decision.
+    /// Omitted when absent so existing audit-chain hashes remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_rationale: Option<String>,
     /// Opaque normalized identity of the provider tool call that produced this
     /// event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,6 +842,11 @@ pub struct AuditEvent {
     /// hashes remain byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<ClientContext>,
+    /// Compact Proof-of-Work / Integrity Receipt emitted by the completion
+    /// guard (`user05`). Omitted when absent so existing audit-chain hashes
+    /// remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_of_work: Option<crate::session_ledger::ProofOfWorkReceipt>,
 }
 
 fn is_zero(value: &u32) -> bool {

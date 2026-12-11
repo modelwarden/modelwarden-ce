@@ -93,6 +93,10 @@ pub(crate) struct TemplateParts {
     pub(crate) kill_switch: Option<Arc<KillSwitchState>>,
     /// What each session's allowed calls wrote (P1), shared by every pipeline.
     pub(crate) session_files: Option<Arc<crate::session_files::SessionFiles>>,
+    /// Persistent per-session user-authored `/goal` directives pinned across compaction.
+    pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
+    /// Proxy-verified ground-truth per-session execution ledger (`user05`).
+    pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
     /// The repeat floor's shared memory for explicit sessions.
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     /// Shared hot-reloadable out-of-process server-side extension runner.
@@ -191,6 +195,8 @@ impl PipelineTemplate {
         pipeline.observability_store = self.parts.observability_store.clone();
         pipeline.trace_store = self.parts.trace_store.clone();
         pipeline.session_files = self.parts.session_files.clone();
+        pipeline.session_goals = self.parts.session_goals.clone();
+        pipeline.session_ledger = self.parts.session_ledger.clone();
         pipeline.repeat_floor = self.parts.repeat_floor.clone();
         pipeline.extension_runner = self.parts.extension_runner.clone();
         if let Some(store) = &self.parts.error_store {
@@ -206,6 +212,16 @@ impl PipelineTemplate {
     pub(crate) fn session_gates(&self) -> &Arc<SessionGates> {
         &self.session_gates
     }
+
+    pub(crate) fn session_goals(&self) -> Option<&Arc<crate::session_goal::SessionGoalStore>> {
+        self.parts.session_goals.as_ref()
+    }
+
+    pub(crate) fn session_ledger(
+        &self,
+    ) -> Option<&Arc<mw_core::session_ledger::SessionLedgerStore>> {
+        self.parts.session_ledger.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +234,8 @@ impl TemplateParts {
             error_store: Some(state.error_store.clone()),
             kill_switch: Some(state.kill_switch.clone()),
             session_files: Some(state.session_files.clone()),
+            session_goals: Some(state.session_goals.clone()),
+            session_ledger: Some(state.session_ledger.clone()),
             repeat_floor: state.repeat_floor.clone(),
             extension_runner: Some(state.extension_runner.clone()),
             ..Self::default()

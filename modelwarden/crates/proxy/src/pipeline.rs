@@ -185,6 +185,14 @@ pub struct SafetyPipeline<
     /// What each session's allowed calls wrote (P1): recorded on Allow,
     /// shown to the judge when a later call removes such a path.
     session_files: Option<Arc<crate::session_files::SessionFiles>>,
+    /// Persistent per-session user-authored `/goal` directives pinned across compaction.
+    pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
+    pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
+    /// Explicit hook client label for session-goal scoping (`None` on proxy-only `/v1/*`).
+    session_goal_client: Option<String>,
+    /// True when this evaluation is executing on behalf of a subagent (`agent_id` present);
+    /// subagents may read a parent session's pinned goal but never set/widen/clear it.
+    is_subagent: bool,
     /// The repeat floor's shared memory for explicit sessions
     /// (`judge-repeat-floor.md`); header-less calls use their conversation
     /// scope's own. `None`: the floor is not wired (legacy constructors).
@@ -782,6 +790,10 @@ impl SafetyPipeline {
             wrapper_peer: None,
             remote_peer_ip: None,
             session_files: None,
+            session_goals: None,
+            session_ledger: None,
+            session_goal_client: None,
+            is_subagent: false,
             repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
@@ -852,6 +864,10 @@ impl SafetyPipeline {
             wrapper_peer: None,
             remote_peer_ip: None,
             session_files: None,
+            session_goals: None,
+            session_ledger: None,
+            session_goal_client: None,
+            is_subagent: false,
             repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
@@ -922,6 +938,10 @@ impl SafetyPipeline {
             wrapper_peer: None,
             remote_peer_ip: None,
             session_files: None,
+            session_goals: None,
+            session_ledger: None,
+            session_goal_client: None,
+            is_subagent: false,
             repeat_floor: None,
             client_identity: None,
             enforcement_mode: None,
@@ -1880,6 +1900,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     /// The session-file tracker for this evaluation. Its notes and records
     /// read this machine's disk, which is the wrong machine for a remote
     /// wrapper's paths, so it is off in remote mode.
+    pub(crate) fn set_session_goal_context(&mut self, client: Option<String>, is_subagent: bool) {
+        self.session_goal_client = client;
+        self.is_subagent = is_subagent;
+    }
+
     fn session_files_for(
         &self,
         config: &ModelWardenConfig,
@@ -2835,6 +2860,76 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         .await
     }
 
+    /// Evaluate a DLP-flagged request directly through the Safety Judge chain
+    /// (idea 028), bypassing tool-specific danger tiers, circuit-breaker
+    /// repetition checks, and duplicate tool-call audit emission, and returning
+    /// `None` when no Judge is eligible (`heuristics_only` or no configured
+    /// providers), or `Some(raw_pre_audit_only_action)` (`Allow`, `Ask`, or
+    /// `Deny`) so `dlp_gate` can enforce `audit_only` and record a single
+    /// truthful `"dlp_judge"` (or `"dlp"` when `None`) audit event.
+    pub(crate) async fn evaluate_dlp_flag_with_judge(
+        &mut self,
+        session_id: &str,
+        synthetic_call: &ToolCall,
+        config: &ModelWardenConfig,
+        redacted_request_body: Option<&serde_json::Value>,
+    ) -> Option<FinalAction> {
+        let flag_verdict = HeuristicVerdict::Flag("dlp_flag_escalation".into());
+        if !flagged_needs_judge(&flag_verdict, config) {
+            return None;
+        }
+        let wrapper = mw_wrapper::LoopbackWrapper::new();
+        let sinks = ContextSinks::new(
+            ContextSinkConfig::default(),
+            WrapperContextSinkCollector::new(&wrapper),
+        );
+        let facts = mw_core::command_facts::FactsCache::default();
+        let stage = self
+            .judge_stage(JudgeStageInput {
+                session_id,
+                tool_call: synthetic_call,
+                config,
+                request_body: redacted_request_body,
+                sinks: &sinks,
+                wrapper: &wrapper,
+                facts: &facts,
+                judge_prompt_verdict: &flag_verdict,
+                chain_match: None,
+                origin: EvaluationOrigin::Runtime,
+                evaluation_start: Instant::now(),
+            })
+            .await;
+        if let Some(skip) = stage.capacity.skip {
+            return Some(FinalAction::Deny(skip.deny_reason(&flag_verdict)));
+        }
+        let judge_verdict = stage
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.verdict.clone());
+        if judge_verdict.is_none() {
+            let action = if config.audit_only {
+                let mut pre_audit = config.clone();
+                pre_audit.audit_only = false;
+                no_judge_action(&flag_verdict, &pre_audit).0
+            } else {
+                no_judge_action(&flag_verdict, config).0
+            };
+            return Some(action);
+        }
+        Some(
+            A::arbitrate(
+                &self.arbitrator,
+                &flag_verdict,
+                judge_verdict.as_ref(),
+                &config.thresholds,
+                false,
+                true,
+                config.heuristics.unjudged_flag_action,
+            )
+            .0,
+        )
+    }
+
     pub async fn evaluate_with_context(
         &mut self,
         trace_id: &str,
@@ -3388,7 +3483,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
         }
 
-        // U1 Offline (review #12690, review #12684, Ledger #12674): the kill
+        // U1 Offline (review #12690, review #12684, review #12674): the kill
         // switch, licence and circuit breaker have already had their say
         // above and in the handlers; Offline records this call without
         // evaluating it. One neutral Allow row per call, no heuristic verdict
@@ -5012,6 +5107,51 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             if let Some(chain_match) = chain_match {
                 context.chain_evidence = Some(chain_judge_evidence(chain_match));
             }
+            if let Some(goals) = self.session_goals.as_ref() {
+                let is_hook = self.session_goal_client.is_some();
+                let client_label = self
+                    .session_goal_client
+                    .as_deref()
+                    .or_else(|| {
+                        (!self.upstream_provider_name.is_empty())
+                            .then_some(self.upstream_provider_name.as_str())
+                    })
+                    .unwrap_or("proxy");
+                let scope = if is_hook {
+                    crate::session_goal::SessionGoalStore::scope_key(client_label, session_id)
+                } else {
+                    crate::session_goal::SessionGoalStore::proxy_scope_key(
+                        self.allocation_session_explicit,
+                        client_label,
+                        session_id,
+                        request_body,
+                    )
+                };
+                if let Some(active_goal) = goals.observe_and_resolve(
+                    &scope,
+                    client_label,
+                    session_id,
+                    request_body,
+                    is_hook,
+                    !self.is_subagent,
+                    config,
+                    unix_now_secs(),
+                ) {
+                    context.active_session_goal = Some(active_goal);
+                }
+            }
+            if let Some(ledger) = self.session_ledger.as_ref()
+                && let Some(snap) = ledger.snapshot(session_id)
+            {
+                let rendered = snap.render_for_judge_prompt_redacted(&config.redact_keys);
+                let dlp = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+                let safe_rendered = crate::extensions::redact::redact_ipc_text(
+                    &rendered,
+                    &config.redact_keys,
+                    &dlp,
+                );
+                context.session_ledger_summary = Some(safe_rendered);
+            }
             context.working_directory_note = self
                 .judge_relative_caveat
                 .map(crate::judge_files::RelativePathCaveat::judge_note);
@@ -5851,6 +5991,40 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             );
         }
         let audit_event_id = Uuid::new_v4();
+        if let Some(ledger) = self.session_ledger.as_ref() {
+            let outcome = match &effective.final_action {
+                FinalAction::Allow => mw_core::session_ledger::LedgerOutcome::Allowed,
+                FinalAction::Ask => mw_core::session_ledger::LedgerOutcome::Asked,
+                FinalAction::Deny(_) => mw_core::session_ledger::LedgerOutcome::Denied,
+            };
+            let client_label = self
+                .session_goal_client
+                .as_deref()
+                .or_else(|| self.client_identity.as_deref().map(|id| id.client.as_str()))
+                .or_else(|| {
+                    (!self.upstream_provider_name.is_empty())
+                        .then_some(self.upstream_provider_name.as_str())
+                })
+                .unwrap_or("proxy");
+            let terminal_key = mw_core::client_identity::terminal_view(
+                self.client_identity.as_deref(),
+                session_id,
+                &self.upstream_provider_name,
+                &effective.wire_format,
+            )
+            .key;
+            ledger.record_tool_call(
+                client_label,
+                session_id,
+                Some(&terminal_key),
+                &effective.tool_call,
+                outcome,
+                Some(&effective.tool_call.call_id),
+                Some(audit_event_id),
+                &config.redact_keys,
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
         if self.should_skip_stage(&evaluation.tool_call, "audit", config) {
             return true;
         }
@@ -6450,6 +6624,7 @@ fn audit_event(
         .audit_provider
         .unwrap_or(evaluation.tool_call.provider.as_str());
     AuditEvent {
+        proof_of_work: None,
         route_canonical: String::new(),
         tool_args_cut: Vec::new(),
         allocation_id: evaluation
@@ -6595,6 +6770,9 @@ fn audit_event(
         approval_state: None,
         approval_token: None,
         approval_ref_event_id: None,
+        approval_actor_principal: None,
+        approval_actor_session_id: None,
+        approval_rationale: None,
         client_identity: context
             .client_identity
             .map(|identity| Box::new(identity.clone())),

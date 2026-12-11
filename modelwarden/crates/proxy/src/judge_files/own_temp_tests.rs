@@ -458,7 +458,7 @@ async fn a_link_a_hard_link_or_an_open_folder_in_temp_is_refused() {
         );
         assert!(!error.contains(body), "{}: {error}", path.display());
     }
-    // Each refusal is counted under its own reason key (Ledger #12815).
+    // Each refusal is counted under its own reason key (review #12815).
     let causes = guard.unavailable_by_cause();
     assert_eq!(causes.len(), 1, "{causes:?}");
     let (key, count) = causes.iter().next().unwrap();

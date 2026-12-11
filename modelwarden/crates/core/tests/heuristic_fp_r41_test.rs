@@ -2,7 +2,7 @@
 //! the file"). The live judge reviews flagged calls only. False flags sent
 //! everyday test loops to it, and it asked because it could not read the
 //! file the command runs:
-//! - Ledger's browser loop: `IFS=: read label … <<< "$spec"` (the here-string
+//! - the baseline's browser loop: `IFS=: read label … <<< "$spec"` (the here-string
 //!   variant `"$spec"` read as a command with a dynamic program,
 //!   `unresolved_dynamic_execution`);
 //! - reviewer's fixture run: `env TMPDIR=… $S/about-fixture` with `S=` bound to

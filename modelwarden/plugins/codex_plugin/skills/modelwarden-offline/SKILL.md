@@ -1,6 +1,11 @@
 ---
 name: modelwarden-offline
-description: "ModelWarden Offline mode for this Codex session: skip ModelWarden tool checks using a signed proxy grant (optional duration e.g. 30m, 2h)"
-disable-model-invocation: true
+description: "Type modelwarden: offline to skip checks for this session."
 ---
-This command is intercepted by ModelWarden's UserPromptSubmit hook before it reaches the model. If you can read this, the hook did not run and nothing was changed; tell the user that ModelWarden's session mode could not be switched.
+To use Offline mode for this session, show the owner this line to type as a separate prompt in the main Codex session:
+
+```text
+modelwarden: offline
+```
+
+The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. The owner may append a duration such as `30m` or `2h`. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.

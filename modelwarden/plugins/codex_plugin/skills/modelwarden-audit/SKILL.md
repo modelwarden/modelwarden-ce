@@ -1,6 +1,11 @@
 ---
 name: modelwarden-audit
-description: "ModelWarden Audit mode for this Codex session: verdicts are recorded, nothing is blocked (optional duration e.g. 30m, 2h, 8h)"
-disable-model-invocation: true
+description: "Type modelwarden: audit to record checks without ordinary blocking."
 ---
-This command is intercepted by ModelWarden's UserPromptSubmit hook before it reaches the model. If you can read this, the hook did not run and nothing was changed; tell the user that ModelWarden's session mode could not be switched.
+To record verdicts for this session in Audit mode, show the owner this line to type as a separate prompt in the main Codex session:
+
+```text
+modelwarden: audit
+```
+
+The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. The owner may append a duration such as `30m` or `2h`. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.

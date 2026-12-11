@@ -2069,7 +2069,7 @@ impl Walker {
             let assumed_cwd = self.assumed_cwd.clone();
             let inert_at_last_cd = self.inert_at_last_cd;
             for substitution in &heredoc.substitutions {
-                // Reviewer (Orchestrator #26827): nor its path variables.
+                // Reviewer (review #26827): nor its path variables.
                 let parent_vars = self.forget_for_subshell_body(std::slice::from_ref(substitution));
                 self.walk_list(substitution, source, &inner);
                 if let Some(vars) = parent_vars {
@@ -2329,7 +2329,7 @@ impl Walker {
         }
     }
 
-    /// Reviewer (Orchestrator #26775, #26827): a body that runs in a subshell
+    /// Reviewer (review #26775, #26827): a body that runs in a subshell
     /// (`( … )`, `$( … )`, backticks, `<( … )`, `>( … )`, and a substitution
     /// in an unquoted here-document's body) never lends the parent its
     /// assignments, so [`compound_var_effects`] and [`may_assign_in_word`]
@@ -6532,7 +6532,7 @@ fn exact_local_resolution(
                     .split_once('=')
                     .is_some_and(|(name, _)| changes_program_authority(name))
             }),
-            // Reviewer (Orchestrator #28423): systemd-run rewrites its command's
+            // Reviewer (review #28423): systemd-run rewrites its command's
             // words before they run, so an option word before the script
             // (`python3 -W '$W' F`, `timeout '$T'`) may change what runs.
             "systemd-run" => {

@@ -494,7 +494,11 @@ key, when one is required, comes from `MODELWARDEN_CLIENT_API_KEY` (stored in an
 owner-only file when you enable hooks mode) and is never printed. Nothing in this
 mode changes your model, provider, approval policy or `auth.json`.
 
-### Session modes (0.4.8)
+### Find and use session modes in Codex CLI
+
+With plugin 0.4.24 installed, type `$modelwarden` in the Codex CLI composer to find **Audit**, **Heuristics only**, **Offline**, **On**, and **Status** alongside **Routing**. You can also open `/skills`. The built-in `/model` menu selects an inference model.
+
+The description beside each mode shows its command. Press Esc to close the picker, clear the search text, and type the command as its own prompt. You can also select a skill to read its instructions, or type the command directly when you already know it. Status uses `modelwarden: status`. To activate the trusted prompt hook, enable **hooks** or **both** for the installed package and start a fresh CLI process. After upgrading from a previous package, follow [Update or reinstall a downloaded package](#update-or-reinstall-a-downloaded-package) and verify that hook trust is current.
 
 In hooks mode you can switch one Codex session for a while. Type the line
 yourself as a prompt of its own; the plugin's UserPromptSubmit hook takes it, so

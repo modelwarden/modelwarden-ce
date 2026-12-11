@@ -1,6 +1,11 @@
 ---
 name: modelwarden-status
-description: "Show ModelWarden Codex plugin status, proxy health, active session mode, and local config/approvals guidance"
-disable-model-invocation: true
+description: "Type modelwarden: status to show session and proxy status."
 ---
-This command is intercepted by ModelWarden's UserPromptSubmit hook before it reaches the model. If you can read this, the hook did not run; tell the user that ModelWarden's Codex hooks mode is not active.
+To show the session status, show the owner this line to type as a separate prompt in the main Codex session:
+
+```text
+modelwarden: status
+```
+
+The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.

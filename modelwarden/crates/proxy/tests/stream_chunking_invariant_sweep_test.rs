@@ -1,5 +1,5 @@
 //! Seeded invariant sweeps for SSE stream framing at the stateful consumer,
-//! `StreamPipeline` (standing testing rule, Orchestrator #26227; property
+//! `StreamPipeline` (standing testing rule, review #26227; property
 //! backfill Batch A (b), #26391).
 //!
 //! - Any chunking of an upstream stream (one-byte chunks, splits inside a
@@ -812,7 +812,7 @@ async fn a_cr_at_the_end_of_the_input_waits_for_the_next_byte() {
 /// same events. With `blocked_call`, the stream carries a blocked call, so no
 /// output (the LF one included) may hold its command or be empty. Each stream
 /// form runs once and is held to both, so the binary stays inside its default
-/// time (Orchestrator #26227).
+/// time (review #26227).
 async fn line_end_parity(
     streams: Vec<(&'static str, ProviderFormat, Vec<Event>)>,
     blocked_call: bool,
@@ -886,7 +886,7 @@ async fn a_blocked_call_never_reaches_the_client_in_any_sse_format_under_any_lin
 /// The same for Responses, the call's events mid-stream or last: the blocked call
 /// never reaches the client, and the client reads what the LF stream gives it
 /// (the safety decision, the rewritten terminal). A test of its own, so each
-/// stays inside the default time (Orchestrator #26227).
+/// stays inside the default time (review #26227).
 #[tokio::test]
 async fn a_blocked_call_never_reaches_a_responses_client_under_any_line_end() {
     let streams = blocked_streams()

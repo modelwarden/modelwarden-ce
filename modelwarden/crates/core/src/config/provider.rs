@@ -613,8 +613,32 @@ impl ThinkingOverride {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_binding_enabled() -> bool {
+    true
+}
+
+fn is_binding_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
+/// Returns `true` when a route has at least one configured binding and every
+/// binding in the route has `enabled == false`.
+pub fn all_route_bindings_disabled(providers: &[ProviderConfig]) -> bool {
+    !providers.is_empty() && providers.iter().all(|provider| !provider.enabled)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
+    /// Operator switch for this route binding. Absent in JSON means `true`;
+    /// written only when `false` so existing configs stay byte-identical.
+    /// Disabled bindings remain in the route with their priority, schedule,
+    /// thinking map, and parameter overrides intact, while runtime routing,
+    /// failover, health cooldowns, and capability aggregation skip them.
+    #[serde(
+        default = "default_binding_enabled",
+        skip_serializing_if = "is_binding_enabled"
+    )]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_ref: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -700,6 +724,38 @@ pub struct ProviderConfig {
     /// exchange (`X25519MLKEM768`). `None` inherits `proxy.tls.post_quantum_key_exchange`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
+}
+
+/// Written by hand: a derived `Default` would make every new binding disabled.
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider_ref: None,
+            name: String::new(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            api_key_ref: None,
+            auth: None,
+            format: ProviderFormat::default(),
+            priority: 0,
+            model: String::new(),
+            auth_style: None,
+            time_schedule: None,
+            api_keys: Vec::new(),
+            context_window: None,
+            judge_reasoning_effort: None,
+            resolved_parameters: None,
+            judge_parameters: None,
+            judge_custom_instructions: None,
+            judge_instruction_mode: super::JudgeInstructionMode::default(),
+            transport_inferred: false,
+            thinking: None,
+            parameter_overrides: None,
+            models_dev_provider: None,
+            post_quantum_key_exchange: None,
+        }
+    }
 }
 
 impl ProviderConfig {
@@ -805,6 +861,7 @@ impl std::fmt::Debug for ProviderConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProviderConfig")
+            .field("enabled", &self.enabled)
             .field("provider_ref", &self.provider_ref)
             .field("name", &self.name)
             .field("format", &self.format)
@@ -1207,5 +1264,197 @@ mod tests {
         let cfg: ProviderModelConfig =
             serde_json::from_value(json).expect("null context_window deserializes");
         assert_eq!(cfg.context_window, None);
+    }
+
+    #[test]
+    fn provider_config_default_and_reference_start_enabled() {
+        assert!(ProviderConfig::default().enabled);
+        assert!(ProviderConfig::reference("model_a", 1).enabled);
+    }
+
+    #[test]
+    fn provider_config_enabled_serde_omits_true_and_persists_false() {
+        // Absent -> enabled == true, re-serialized without "enabled" key.
+        let legacy = serde_json::json!({
+            "provider_ref": "acct_model",
+            "priority": 1
+        });
+        let parsed: ProviderConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(parsed.enabled);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized, legacy);
+        assert!(serialized.get("enabled").is_none());
+
+        // Explicit true -> enabled == true, re-serialized without "enabled" key.
+        let explicit_true = serde_json::json!({
+            "provider_ref": "acct_model",
+            "priority": 2,
+            "enabled": true
+        });
+        let parsed_true: ProviderConfig = serde_json::from_value(explicit_true).unwrap();
+        assert!(parsed_true.enabled);
+        let serialized_true = serde_json::to_value(&parsed_true).unwrap();
+        assert!(serialized_true.get("enabled").is_none());
+
+        // Explicit false -> enabled == false, re-serialized WITH "enabled": false.
+        let explicit_false = serde_json::json!({
+            "provider_ref": "acct_model",
+            "priority": 3,
+            "enabled": false
+        });
+        let parsed_false: ProviderConfig = serde_json::from_value(explicit_false.clone()).unwrap();
+        assert!(!parsed_false.enabled);
+        let serialized_false = serde_json::to_value(&parsed_false).unwrap();
+        assert_eq!(serialized_false, explicit_false);
+        assert_eq!(
+            serialized_false.get("enabled"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn provider_config_enabled_seeded_property_roundtrip_invariant() {
+        // Deterministic seeded PRNG (SplitMix64) sweeping random ProviderConfig
+        // shapes and enabled encodings (absent / explicit true / explicit false).
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn next_bool(&mut self) -> bool {
+                (self.next_u64() & 1) == 1
+            }
+            fn next_range(&mut self, upper: u64) -> u64 {
+                self.next_u64() % upper
+            }
+        }
+
+        let seed: u64 = 0x5EED_B1D1_E4AB_1E01;
+        let mut rng = SplitMix64(seed);
+        let formats = ["openai", "openai_responses", "anthropic"];
+        let levels = ["off", "low", "medium", "high", "xhigh", "max"];
+
+        for case_idx in 0..256u32 {
+            let mode = rng.next_range(3); // 0 = absent, 1 = true, 2 = false
+            let expected_enabled = mode != 2;
+            let is_ref = rng.next_bool();
+            let priority = rng.next_range(100) as u32;
+
+            let mut obj = serde_json::Map::new();
+            obj.insert("priority".to_string(), serde_json::json!(priority));
+            match mode {
+                0 => {}
+                1 => {
+                    obj.insert("enabled".to_string(), serde_json::json!(true));
+                }
+                _ => {
+                    obj.insert("enabled".to_string(), serde_json::json!(false));
+                }
+            }
+            if is_ref {
+                obj.insert(
+                    "provider_ref".to_string(),
+                    serde_json::json!(format!("model_{case_idx}")),
+                );
+            } else {
+                obj.insert(
+                    "name".to_string(),
+                    serde_json::json!(format!("inline_{case_idx}")),
+                );
+                obj.insert(
+                    "endpoint".to_string(),
+                    serde_json::json!(format!("https://provider-{case_idx}.example.test/v1")),
+                );
+                obj.insert(
+                    "model".to_string(),
+                    serde_json::json!(format!("upstream-{case_idx}")),
+                );
+                let fmt = formats[rng.next_range(formats.len() as u64) as usize];
+                if fmt != "openai" {
+                    obj.insert("format".to_string(), serde_json::json!(fmt));
+                }
+            }
+            if rng.next_bool() {
+                let mut thinking = serde_json::Map::new();
+                for level in levels {
+                    if rng.next_bool() {
+                        thinking.insert(level.to_string(), serde_json::json!(level));
+                    }
+                }
+                if !thinking.is_empty() {
+                    obj.insert("thinking".to_string(), serde_json::Value::Object(thinking));
+                }
+            }
+            if rng.next_bool() {
+                obj.insert(
+                    "models_dev_provider".to_string(),
+                    serde_json::json!("openai"),
+                );
+            }
+            if rng.next_bool() {
+                obj.insert(
+                    "post_quantum_key_exchange".to_string(),
+                    serde_json::json!(rng.next_bool()),
+                );
+            }
+            if rng.next_bool() {
+                obj.insert(
+                    "parameter_overrides".to_string(),
+                    serde_json::json!({
+                        "parameters": { "temperature": 0.5 },
+                        "mode": if rng.next_bool() { "force_override" } else { "default_if_omitted" }
+                    }),
+                );
+            }
+
+            let input = serde_json::Value::Object(obj.clone());
+            let decoded: ProviderConfig = serde_json::from_value(input.clone()).unwrap_or_else(|e| {
+                panic!(
+                    "seed={seed:#x} case={case_idx} counterexample={input}: deserialize failed: {e}"
+                )
+            });
+            assert_eq!(
+                decoded.enabled, expected_enabled,
+                "seed={seed:#x} case={case_idx} counterexample={input}: enabled mismatch"
+            );
+            assert_eq!(
+                decoded.priority, priority,
+                "seed={seed:#x} case={case_idx} counterexample={input}: priority mismatch"
+            );
+
+            let encoded = serde_json::to_value(&decoded).unwrap_or_else(|e| {
+                panic!(
+                    "seed={seed:#x} case={case_idx} counterexample={input}: serialize failed: {e}"
+                )
+            });
+            if expected_enabled {
+                assert!(
+                    encoded.get("enabled").is_none(),
+                    "seed={seed:#x} case={case_idx} counterexample={input}: enabled=true must be omitted, got {encoded}"
+                );
+            } else {
+                assert_eq!(
+                    encoded.get("enabled"),
+                    Some(&serde_json::Value::Bool(false)),
+                    "seed={seed:#x} case={case_idx} counterexample={input}: enabled=false must be persisted, got {encoded}"
+                );
+            }
+
+            // Re-decoding the serialized form must yield an identical canonical encoding.
+            let redecoded: ProviderConfig = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(
+                redecoded.enabled, expected_enabled,
+                "seed={seed:#x} case={case_idx} counterexample={input}: second round-trip enabled mismatch"
+            );
+            let reencoded = serde_json::to_value(&redecoded).unwrap();
+            assert_eq!(
+                reencoded, encoded,
+                "seed={seed:#x} case={case_idx} counterexample={input}: serialization not idempotent"
+            );
+        }
     }
 }

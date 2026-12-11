@@ -2948,6 +2948,8 @@ struct BridgeFinalizerCtx {
     route_canonical: Option<String>,
     route_key: Option<String>,
     session_id: String,
+    session_is_explicit: bool,
+    session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
     trace_id: Uuid,
     started_at: i64,
     status: axum::http::StatusCode,
@@ -2960,7 +2962,10 @@ struct BridgeFinalizerCtx {
 
 impl BridgeFinalizerCtx {
     async fn record_dlp_egress_event(&self, summary: crate::dlp_inspect::OutboundDlpAuditSummary) {
-        let verdict = if summary.redacted_span_count > 0 {
+        let outbound_blocked = summary.action == mw_core::dlp::DlpScanAction::Block;
+        let verdict = if outbound_blocked {
+            "blocked"
+        } else if summary.redacted_span_count > 0 {
             "redacted"
         } else {
             "flagged"
@@ -2975,6 +2980,12 @@ impl BridgeFinalizerCtx {
             .iter()
             .map(|cat| cat.as_str().to_string())
             .collect();
+        let final_action = if outbound_blocked {
+            format!("Deny (outbound DLP block: {})", categories.join(", "))
+        } else {
+            "Allow".into()
+        };
+        let risk_level = if outbound_blocked { "high" } else { "low" };
         let event = mw_core::types::AuditEvent {
             timestamp: chrono::Utc::now().to_rfc3339(),
             event_id: Uuid::new_v4(),
@@ -2994,10 +3005,11 @@ impl BridgeFinalizerCtx {
                 "streaming": true,
                 "bridge": "responses_to_chat",
                 "matched_rules": summary.matched_rules,
+                "outbound_blocked": outbound_blocked,
             }),
             heuristic_result: format!("dlp_{verdict}"),
-            final_action: "Allow".into(),
-            risk_level: "low".into(),
+            final_action,
+            risk_level: risk_level.into(),
             wire_format: "openai".into(),
             decision_source: "dlp_egress".into(),
             dlp_verdict: Some(verdict.to_string()),
@@ -3217,11 +3229,22 @@ impl BridgeFinalizerCtx {
             if let Some(summary) = dlp_summary {
                 context.record_dlp_egress_event(summary).await;
             }
+            let estimated_context_tokens = token_usage.estimated_context_tokens();
             if context.config.enabled {
                 token_usage
                     .record_success_once(&context.token_usage_attribution())
                     .await;
             }
+            crate::token_usage::record_session_context_usage(
+                context.session_ledger.as_ref(),
+                context.session_is_explicit,
+                context.client_identity.as_deref(),
+                &context.provider_name,
+                &context.session_id,
+                estimated_context_tokens,
+                context.entry.context_window,
+                context.config.completion_guard.mid_context_saturation_pct,
+            );
             if let Some(tracker) = &context.health_outcome {
                 tracker.heal();
             }
@@ -4096,6 +4119,11 @@ struct BridgeLoopParams {
 struct BridgeStreamLoopState {
     stream_state: Box<BridgeStreamState>,
     params: Arc<BridgeLoopParams>,
+    goal_clear: Option<(
+        Arc<crate::session_goal::SessionGoalStore>,
+        String,
+        crate::session_goal::SessionGoalMarkerScanner,
+    )>,
 }
 
 type BridgeStepOutput = Option<(Result<Vec<u8>, std::io::Error>, Box<BridgeStreamLoopState>)>;
@@ -4182,11 +4210,28 @@ fn bridge_streaming_body_with_limits(
     let config_clone = config.clone();
     let status_for_replay = status;
     let chat_metadata = ChatChunkMetadata::fallback(entry, request_body, trace_id);
+    let stream_goal_clear = template.session_goals().map(|goals| {
+        let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+            session_is_explicit,
+            &entry.name,
+            &session_id,
+            request_body,
+        );
+        (
+            Arc::clone(goals),
+            scope,
+            crate::session_goal::SessionGoalMarkerScanner::default(),
+        )
+    });
     let outbound_dlp = if !bypass && config.dlp.enabled {
         let dlp_engine = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+        let mut bridge_dlp_cfg = config.dlp.clone();
+        if config.audit_only {
+            bridge_dlp_cfg.block_outbound_responses = false;
+        }
         crate::dlp_inspect::OutboundDlpStreamFilter::new(
             dlp_engine,
-            config.dlp.clone(),
+            bridge_dlp_cfg,
             ProviderFormat::OpenAI,
         )
     } else {
@@ -4206,6 +4251,8 @@ fn bridge_streaming_body_with_limits(
         route_canonical: route_canonical.clone(),
         route_key: route_key.clone(),
         session_id: session_id_clone.clone(),
+        session_is_explicit,
+        session_ledger: template.session_ledger().cloned(),
         trace_id,
         started_at: stream_started_at,
         status: status_for_replay,
@@ -4327,6 +4374,8 @@ fn bridge_streaming_body_with_limits(
             route_canonical,
             route_key,
             session_id: session_id_clone,
+            session_is_explicit,
+            session_ledger: template.session_ledger().cloned(),
             trace_id,
             started_at: stream_started_at,
             status: status_for_replay,
@@ -4383,6 +4432,7 @@ fn bridge_streaming_body_with_limits(
                 terminal_resume: None,
             }),
             params: loop_params,
+            goal_clear: stream_goal_clear,
         }),
         bridge_streaming_step,
     );
@@ -4406,6 +4456,14 @@ async fn bridge_streaming_step_inner(
         params.fctx.bypass,
     )
     .await?;
+    if let Ok(bytes) = &outcome
+        && let Some((goals, scope, scanner)) = loop_state.goal_clear.as_mut()
+        && scanner.push_sse_chunk(bytes)
+    {
+        let _ = goals
+            .observe_assistant_response_text(scope, crate::session_goal::GOAL_COMPLETE_SENTINEL);
+        loop_state.goal_clear = None;
+    }
     Some((outcome, loop_state))
 }
 
@@ -8044,6 +8102,9 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
                 use tokio::io::AsyncWriteExt;
+                if read_fixture_request_headers(&mut stream).await.is_err() {
+                    return;
+                }
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.ok();
                 if !initial_body.is_empty() {
                     let header = format!("{:x}\r\n", initial_body.len());
@@ -8071,6 +8132,9 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
                 use tokio::io::AsyncWriteExt;
+                if read_fixture_request_headers(&mut stream).await.is_err() {
+                    return;
+                }
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.ok();
                 for _ in 0..count {
                     let header = format!("{:x}\r\n", event.len());

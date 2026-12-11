@@ -20,7 +20,18 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     config.policy_profile = "default".to_owned();
     config.thresholds = ModelWardenConfig::default_valid().thresholds;
     for bindings in config.route.values_mut() {
-        bindings.truncate(1);
+        if bindings.len() > 1 {
+            let keep_index = bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, provider)| provider.enabled)
+                .min_by_key(|(index, provider)| (provider.priority, *index))
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let kept = bindings.swap_remove(keep_index);
+            bindings.clear();
+            bindings.push(kept);
+        }
     }
     if !config.heuristics_only && config.judge.provider_chain.is_empty() {
         config.heuristics_only = true;
@@ -71,6 +82,7 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     }
     config.dlp.pii_patterns_extras.clear();
     config.dlp.scan_tool_results = false;
+    config.dlp.block_outbound_responses = false;
     // Community Edition supports Email and Webhook notification channels only;
     // Pro-only channel kinds (Slack, Discord, PagerDuty) stay inert.
     config.alerting.notification_channels.retain(|channel| {
@@ -80,11 +92,15 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
                 | mw_core::observability::AlertChannel::Email
         )
     });
-    // Desktop approval cards require a desktop session notifier outside CE;
-    // CE uses local CLI approvals (`mw-proxy approvals list|approve|deny`).
+    // Desktop approval cards and remote approval push/Slack bridges require
+    // commercial Pro/Enterprise; CE uses local CLI approvals
+    // (`mw-proxy approvals list|approve|deny`) plus opt-in buffered holds.
     config.approvals.desktop_notifications = false;
+    config.approvals.push_channels.clear();
+    config.approvals.slack_signing_secret_ref = None;
+    config.approvals.slack_allowed_user_ids.clear();
     // Out-of-process extensions (`pre_tool_evaluate`, `post_tool_result`,
-    // `audit_sink`) run in CE; out-of-band remote approval bridges
+    // `stop_evaluate`, `audit_sink`) run in CE; out-of-band remote approval bridges
     // (`approval_notifier` + signed remote decision callbacks) are Pro/Enterprise-only.
     config
         .extensions
@@ -533,10 +549,18 @@ mod tests {
             callback_secret_ref: with_cb.then(|| SecretReference::Environment {
                 name: "EXT_CB_SECRET".into(),
             }),
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         };
         cfg.extensions.hooks = vec![
             mk("pre-hook", ExtensionPoint::PreToolEvaluate, true),
             mk("post-hook", ExtensionPoint::PostToolResult, false),
+            mk("stop-hook", ExtensionPoint::StopEvaluate, false),
             mk("remote-approvals", ExtensionPoint::ApprovalNotifier, true),
             mk("siem-sink", ExtensionPoint::AuditSink, false),
         ];
@@ -549,7 +573,10 @@ mod tests {
             .iter()
             .map(|h| h.name.as_str())
             .collect();
-        assert_eq!(names, vec!["pre-hook", "post-hook", "siem-sink"]);
+        assert_eq!(
+            names,
+            vec!["pre-hook", "post-hook", "stop-hook", "siem-sink"]
+        );
         assert!(
             effective
                 .extensions
@@ -558,5 +585,109 @@ mod tests {
                 .all(|h| h.callback_secret_ref.is_none()),
             "CE projection strips remote approval callback secrets"
         );
+    }
+
+    #[test]
+    fn effective_config_keeps_highest_priority_enabled_binding_and_strips_commercial_v030_fields() {
+        use mw_core::config::ProviderConfig;
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.route.insert(
+            "mixed".to_string(),
+            vec![
+                ProviderConfig {
+                    name: "disabled-primary".to_string(),
+                    priority: 1,
+                    enabled: false,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    name: "enabled-lower".to_string(),
+                    priority: 3,
+                    enabled: true,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    name: "enabled-best".to_string(),
+                    priority: 2,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        );
+        cfg.route.insert(
+            "tied".to_string(),
+            vec![
+                ProviderConfig {
+                    name: "disabled-zero".to_string(),
+                    priority: 1,
+                    enabled: false,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    name: "enabled-first-tie".to_string(),
+                    priority: 2,
+                    enabled: true,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    name: "enabled-second-tie".to_string(),
+                    priority: 2,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        );
+        cfg.route.insert(
+            "all-off".to_string(),
+            vec![
+                ProviderConfig {
+                    name: "off-a".to_string(),
+                    priority: 1,
+                    enabled: false,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    name: "off-b".to_string(),
+                    priority: 2,
+                    enabled: false,
+                    ..Default::default()
+                },
+            ],
+        );
+        cfg.dlp.block_outbound_responses = true;
+        cfg.dlp.escalate_flag_to_judge = true;
+        cfg.approvals.buffered_hold_enabled = true;
+        cfg.approvals.buffered_hold_max_secs = 45;
+        cfg.approvals.push_channels = vec!["ops-slack".to_string()];
+        cfg.approvals.slack_signing_secret_ref = Some(SecretReference::Environment {
+            name: "SLACK_SIGNING_SECRET".to_string(),
+        });
+        cfg.approvals.slack_allowed_user_ids = vec!["U12345".to_string()];
+
+        let effective = effective_config(&cfg);
+
+        let mixed = effective.route.get("mixed").expect("mixed route");
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].name, "enabled-best");
+        assert!(mixed[0].enabled);
+
+        let tied = effective.route.get("tied").expect("tied route");
+        assert_eq!(tied.len(), 1);
+        assert_eq!(tied[0].name, "enabled-first-tie");
+        assert!(tied[0].enabled);
+
+        let all_off = effective.route.get("all-off").expect("all-off route");
+        assert_eq!(all_off.len(), 1);
+        assert!(!all_off[0].enabled);
+        assert!(mw_core::config::all_route_bindings_disabled(all_off));
+
+        assert!(!effective.dlp.block_outbound_responses);
+        assert!(effective.dlp.escalate_flag_to_judge);
+        assert!(effective.approvals.buffered_hold_enabled);
+        assert_eq!(effective.approvals.buffered_hold_max_secs, 45);
+        assert!(effective.approvals.push_channels.is_empty());
+        assert!(effective.approvals.slack_signing_secret_ref.is_none());
+        assert!(effective.approvals.slack_allowed_user_ids.is_empty());
     }
 }

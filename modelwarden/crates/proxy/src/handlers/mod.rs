@@ -568,13 +568,31 @@ pub(crate) fn cool_failed_binding_stores(
             crate::route::CooldownOrigin::Health,
         )
     };
-    provider_health.record_failure_with_origin(
-        &entry.name,
-        entry.account_ref.as_deref(),
-        now,
-        std::time::Duration::from_secs(ttl_secs.max(1)),
-        origin,
-    );
+    let ttl = std::time::Duration::from_secs(ttl_secs.max(1));
+    if transient_recall_eligible(error) {
+        provider_health.record_transient_failure(
+            &entry.name,
+            entry.account_ref.as_deref(),
+            now,
+            ttl,
+        );
+    } else {
+        provider_health.record_failure_with_origin(
+            &entry.name,
+            entry.account_ref.as_deref(),
+            now,
+            ttl,
+            origin,
+        );
+    }
+}
+
+fn transient_recall_eligible(error: &crate::forward::UpstreamFailure) -> bool {
+    !error.non_retryable
+        && !error.quota_exhausted
+        && !error.html_body
+        && error.retry_after_secs().is_none()
+        && matches!(error.status, 0 | 408 | 500 | 502 | 503 | 504 | 529)
 }
 
 pub(crate) enum OpeningOrPrecollectOutcome {
@@ -908,8 +926,36 @@ pub(crate) fn client_login_rate_limited(
 
 #[cfg(test)]
 mod client_login_cooldown_tests {
-    use super::client_login_failure_is_per_client;
+    use super::{client_login_failure_is_per_client, transient_recall_eligible};
     use crate::forward::UpstreamFailure;
+
+    #[test]
+    fn transient_recall_keeps_retry_after_quota_and_deterministic_refusals() {
+        for status in [0, 408, 500, 502, 503, 504, 529] {
+            let mut error = failure(status, "fixture");
+            assert!(transient_recall_eligible(&error), "status={status}");
+            error.retry_after_secs = Some(0);
+            assert!(
+                !transient_recall_eligible(&error),
+                "status={status}: provider header"
+            );
+            error.retry_after_secs = None;
+            error.non_retryable = true;
+            assert!(
+                !transient_recall_eligible(&error),
+                "status={status}: deterministic"
+            );
+            error.non_retryable = false;
+            error.html_body = true;
+            assert!(!transient_recall_eligible(&error), "status={status}: HTML");
+        }
+        for status in [400, 401, 402, 403, 404, 429, 501] {
+            assert!(
+                !transient_recall_eligible(&failure(status, "fixture")),
+                "status={status}"
+            );
+        }
+    }
 
     fn failure(status: u16, message: &str) -> UpstreamFailure {
         UpstreamFailure {

@@ -233,7 +233,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_initialize_lists_bounded_diagnostics_and_codex_controls(self) -> None:
         responses = self.initialize({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(responses[0]["result"]["serverInfo"], {"name": "modelwarden-codex", "version": "0.4.23"})
+        self.assertEqual(responses[0]["result"]["serverInfo"], {"name": "modelwarden-codex", "version": "0.4.24"})
         tools = responses[1]["result"]["tools"]
         names = {entry["name"] for entry in tools}
         self.assertEqual(
@@ -273,7 +273,7 @@ class McpServerTests(unittest.TestCase):
     def test_package_identity_and_manifest_launch_keep_codex_controls_available(self) -> None:
         plugin = json.loads((PLUGIN_DIR / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "modelwarden-codex")
-        self.assertEqual(plugin["version"], "0.4.23")
+        self.assertEqual(plugin["version"], "0.4.24")
         self.assertEqual(plugin["interface"]["displayName"], "ModelWarden for Codex")
         # Hooks are found at the conventional hooks/hooks.json (no manifest field) and stay
         # inert until hooks mode is enabled (Codex ignores untrusted hooks).

@@ -1,4 +1,4 @@
-//! Array-form commands on the proxy wire (VerifyE2E on Wave C, Orchestrator
+//! Array-form commands on the proxy wire (VerifyE2E on Wave C, workflow
 //! #23832, review #23835/#23846): a shell `function_call` whose `command` is
 //! an argv array, as Codex's `shell` function sends it, was read as no
 //! command, so every shell rule skipped it on every wire format. Each format

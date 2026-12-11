@@ -308,6 +308,52 @@ pub enum HoldClass {
     ClaudeCode,
 }
 
+impl HoldClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::ClaudeCode => "claude_code",
+        }
+    }
+}
+
+/// Redacted actor attribution recorded on delegated/external approval decisions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
+impl DecisionAttribution {
+    /// Sanitize and redact every field (single-line, bounded, default secret
+    /// redaction). Returns `None` when all fields are empty.
+    pub fn sanitized(&self) -> Option<Self> {
+        let out = Self {
+            actor_principal: self
+                .actor_principal
+                .as_deref()
+                .map(|s| sanitize_bounded_text(s, 128))
+                .filter(|s| !s.is_empty()),
+            actor_session_id: self
+                .actor_session_id
+                .as_deref()
+                .map(|s| sanitize_bounded_text(s, 128))
+                .filter(|s| !s.is_empty()),
+            rationale: self
+                .rationale
+                .as_deref()
+                .map(|s| sanitize_bounded_text(s, 500))
+                .filter(|s| !s.is_empty()),
+        };
+        (out.actor_principal.is_some() || out.actor_session_id.is_some() || out.rationale.is_some())
+            .then_some(out)
+    }
+}
+
 /// Read-only metadata snapshot for a registered approval token used to validate
 /// signed extension callbacks before mutating the replay cache or registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +362,17 @@ pub struct CallbackTargetInfo {
     pub tool_name: String,
     pub state: PendingState,
     pub is_live: bool,
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub terminal_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub rule_id: Option<String>,
+    pub verdict_source: Option<String>,
+    pub floored: bool,
+    pub project_root: Option<String>,
+    pub cwd: Option<String>,
+    pub target_paths: Vec<String>,
+    pub waiter_closed: bool,
 }
 
 /// Operator decision submitted through the decision API.
@@ -345,23 +402,29 @@ pub enum DecisionSource {
     /// (`POST /v1/extensions/approvals/{token}/decision`). Never an operator
     /// surface for the repeat floor and never resolves queued entries (`M2`).
     Extension,
+    /// A signed, distinct-actor delegated supervisor/coordinator decision from
+    /// an opt-in `approval_notifier` hook with `require_distinct_actor_session`.
+    /// Never an operator surface for the repeat floor and never resolves queued
+    /// entries (`M2`) or `HoldClass::ClaudeCode` holds (`D5`).
+    CoordinatorDelegated,
 }
 
 impl DecisionSource {
     /// The audit row's `decision_source`. Every dashboard source stays
     /// `approvals` until the approval-deciders change names them (its D4).
-    fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProtectedSession | Self::Bearer | Self::LegacySession => "approvals",
             Self::Desktop => "desktop",
             Self::Extension => "extension",
+            Self::CoordinatorDelegated => "coordinator_delegated",
         }
     }
 
     /// An operator surface for the repeat floor (judge-repeat-floor.md r5
     /// F2, review #16461 (3), #16467): a protected dashboard session or the
-    /// desktop card, never a bearer, a legacy login, an extension callback or
-    /// a client prompt.
+    /// desktop card, never a bearer, a legacy login, an extension callback,
+    /// a delegated coordinator, or a client prompt.
     fn is_operator_surface(self) -> bool {
         matches!(self, Self::ProtectedSession | Self::Desktop)
     }
@@ -378,6 +441,7 @@ pub enum ApprovalLifecycleEvent {
         view: Box<PendingApprovalView>,
         status: TerminalStatus,
         decision_source: Option<String>,
+        attribution: Option<DecisionAttribution>,
     },
 }
 
@@ -502,6 +566,8 @@ pub trait DecisionEventSink: Send + Sync {
 pub struct PendingApprovalView {
     pub token: String,
     pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub terminal_id: Option<String>,
     pub trace_id: Option<String>,
     pub tool_name: String,
     pub call_id: String,
@@ -510,6 +576,14 @@ pub struct PendingApprovalView {
     pub args_redacted: Value,
     pub judge_reasoning: String,
     pub state: PendingState,
+    pub hold_class: HoldClass,
+    pub risk_level: Option<String>,
+    pub rule_id: Option<String>,
+    pub verdict_source: Option<String>,
+    pub floored: bool,
+    pub project_root: Option<String>,
+    pub cwd: Option<String>,
+    pub target_paths: Vec<String>,
     pub created_at: i64,
     pub expires_at: i64,
     pub pending_event_id: Uuid,
@@ -803,7 +877,7 @@ pub fn reconcile_queued_retry_status<'a>(
 /// tombstone, or nothing (unknown/swept token).
 #[derive(Debug, Clone)]
 pub enum TokenStatus {
-    Pending(PendingApprovalView),
+    Pending(Box<PendingApprovalView>),
     Decided {
         token: String,
         status: TerminalStatus,
@@ -825,6 +899,11 @@ pub enum TokenStatus {
         /// Exact Unix expiry timestamp of that consume-once retry grant (`None`
         /// if no grant was issued or the grant has no TTL expiry).
         retry_grant_expires_at: Option<i64>,
+        /// Trusted decision surface that resolved this entry (`None` for
+        /// automatic expiry, withdrawal, or sweeps).
+        decision_source: Option<DecisionSource>,
+        /// Redacted actor attribution recorded on delegated/external decisions.
+        decision_attribution: Option<DecisionAttribution>,
     },
     Missing,
 }
@@ -860,6 +939,10 @@ struct Entry {
     /// Exact Unix expiry timestamp of the consume-once retry grant inserted
     /// when this queued entry was approved (`None` if none / non-expiring).
     retry_grant_expires_at: Option<i64>,
+    /// Trusted decision surface that resolved this entry (`None` for expiry/sweeps).
+    decision_source: Option<DecisionSource>,
+    /// Redacted actor attribution for delegated/external decisions.
+    decision_attribution: Option<DecisionAttribution>,
 }
 
 impl Entry {
@@ -882,6 +965,8 @@ pub struct DecidedApproval {
     /// Exact Unix expiry timestamp of the consume-once retry grant (`None` if
     /// no grant was issued or the grant does not expire).
     pub retry_grant_expires_at: Option<i64>,
+    pub decision_source: Option<DecisionSource>,
+    pub decision_attribution: Option<DecisionAttribution>,
     pub view: PendingApprovalView,
 }
 
@@ -1684,6 +1769,9 @@ impl DecisionRegistry {
         audit_context.approval_token = None;
         audit_context.approval_state = None;
         audit_context.approval_ref_event_id = None;
+        audit_context.approval_actor_principal = None;
+        audit_context.approval_actor_session_id = None;
+        audit_context.approval_rationale = None;
         audit_context.enforced_outcome = None;
         let token = Uuid::new_v4().to_string();
         let now = self.now();
@@ -1717,15 +1805,66 @@ impl DecisionRegistry {
         // copied credentials in pending memory or audit events.
         let args_redacted = crate::redaction::redact_json(&request.args_redacted, &[]);
         let judge_reasoning = crate::redaction::redact_text(&request.judge_reasoning);
+        let parent_session_id = audit_context
+            .client_context
+            .as_ref()
+            .and_then(|ctx| ctx.parent_session_id.clone())
+            .map(|s| crate::redaction::redact_text(s.trim()))
+            .filter(|s| !s.is_empty());
+        let terminal_id = audit_context
+            .client_context
+            .as_ref()
+            .and_then(|ctx| ctx.terminal_id.clone())
+            .map(|s| crate::redaction::redact_text(s.trim()))
+            .filter(|s| !s.is_empty());
+        let risk_level = (!audit_context.risk_level.trim().is_empty())
+            .then(|| crate::redaction::redact_text(audit_context.risk_level.trim()));
+        let rule_id = derive_rule_id(&audit_context)
+            .map(|s| crate::redaction::redact_text(s.trim()))
+            .filter(|s| !s.is_empty());
+        let verdict_source = derive_verdict_source(&audit_context)
+            .map(|s| crate::redaction::redact_text(s.trim()))
+            .filter(|s| !s.is_empty());
+        let project_root = audit_context
+            .client_identity
+            .as_deref()
+            .and_then(|id| id.project_dir.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::redaction::redact_text);
+        let cwd = audit_context
+            .client_identity
+            .as_deref()
+            .and_then(|id| id.cwd.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::redaction::redact_text);
+        let base_cwd = cwd.as_deref().or(project_root.as_deref()).map(Path::new);
+        let target_paths = extract_approval_target_paths(
+            &request.tool_name,
+            &audit_context.provider,
+            &args_redacted,
+            base_cwd,
+        );
         let view = PendingApprovalView {
             token: token.clone(),
             session_id: request.session_id,
+            parent_session_id,
+            terminal_id,
             trace_id: request.trace_id,
             tool_name: request.tool_name,
             call_id: request.call_id,
             args_redacted,
             judge_reasoning,
             state,
+            hold_class: class,
+            risk_level,
+            rule_id,
+            verdict_source,
+            floored,
+            project_root,
+            cwd,
+            target_paths,
             created_at: now,
             expires_at,
             pending_event_id,
@@ -1749,6 +1888,8 @@ impl DecisionRegistry {
                 expiry_released: false,
                 retry_grant_issued: false,
                 retry_grant_expires_at: None,
+                decision_source: None,
+                decision_attribution: None,
                 view: view.clone(),
             },
         );
@@ -1804,7 +1945,20 @@ impl DecisionRegistry {
         decision: OperatorDecision,
         source: DecisionSource,
     ) -> DecideOutcome {
-        self.decide_with_source(token, decision, source)
+        self.decide_with_source_and_attribution(token, decision, source, None)
+    }
+
+    /// [`Self::decide_as`] attaching redacted actor attribution (principal,
+    /// actor session ID, rationale) to the terminal audit row and approval
+    /// history while strictly preserving the held-only queued gate (`M2`).
+    pub fn decide_as_with_attribution(
+        &self,
+        token: &str,
+        decision: OperatorDecision,
+        source: DecisionSource,
+        attribution: Option<DecisionAttribution>,
+    ) -> DecideOutcome {
+        self.decide_with_source_and_attribution(token, decision, source, attribution)
     }
 
     /// [`Self::operator_decide`] saying who decided (see [`Self::decide_as`]).
@@ -1835,6 +1989,16 @@ impl DecisionRegistry {
         decision: OperatorDecision,
         source: DecisionSource,
     ) -> DecideOutcome {
+        self.decide_with_source_and_attribution(token, decision, source, None)
+    }
+
+    fn decide_with_source_and_attribution(
+        &self,
+        token: &str,
+        decision: OperatorDecision,
+        source: DecisionSource,
+        attribution: Option<DecisionAttribution>,
+    ) -> DecideOutcome {
         // Gate BEFORE the CAS: a queued entry must not resolve via URL POST.
         {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1845,7 +2009,13 @@ impl DecisionRegistry {
                 return DecideOutcome::QueuedReadOnly;
             }
         }
-        self.operator_decide_with_source(token, decision, source)
+        self.operator_decide_with_source_reason_and_attribution(
+            token,
+            decision,
+            source,
+            None,
+            attribution,
+        )
     }
 
     /// Operator decision through the authenticated DASHBOARD surface. This is
@@ -1864,15 +2034,35 @@ impl DecisionRegistry {
         source: DecisionSource,
         reason: Option<&str>,
     ) -> DecideOutcome {
+        self.operator_decide_with_source_reason_and_attribution(
+            token, decision, source, reason, None,
+        )
+    }
+
+    fn operator_decide_with_source_reason_and_attribution(
+        &self,
+        token: &str,
+        decision: OperatorDecision,
+        source: DecisionSource,
+        reason: Option<&str>,
+        attribution: Option<DecisionAttribution>,
+    ) -> DecideOutcome {
         let cleaned_reason = reason
             .map(sanitize_operator_reason)
             .filter(|text| !text.is_empty());
+        let cleaned_attribution = attribution.and_then(|attr| attr.sanitized());
+        let deny_reason = cleaned_reason
+            .clone()
+            .or_else(|| {
+                cleaned_attribution
+                    .as_ref()
+                    .and_then(|attr| attr.rationale.clone())
+            })
+            .unwrap_or_else(|| "operator denied".into());
         let resolution = match decision {
             OperatorDecision::Approve => ApprovalResolution::Approved,
             OperatorDecision::Deny => ApprovalResolution::Denied {
-                reason: cleaned_reason
-                    .clone()
-                    .unwrap_or_else(|| "operator denied".into()),
+                reason: deny_reason,
             },
         };
         let want_status = match decision {
@@ -1882,8 +2072,8 @@ impl DecisionRegistry {
         let approving = matches!(decision, OperatorDecision::Approve);
         // Antinomy #012 Bug 2: enforce `check_deadline = true` unconditionally
         // for ALL `DecisionSource` variants (Dashboard, Bearer, Desktop,
-        // Extension), and perform CAS + `ApprovedNoClient` + queued
-        // `pre_approvals` insertion atomically under ONE `self.inner.lock()`.
+        // Extension, CoordinatorDelegated), and perform CAS + `ApprovedNoClient`
+        // + queued `pre_approvals` insertion atomically under ONE `self.inner.lock()`.
         match self.cas_resolve_inner(
             token,
             want_status,
@@ -1892,6 +2082,7 @@ impl DecisionRegistry {
             approving,
             true,
             Some(source),
+            cleaned_attribution.clone(),
         ) {
             CasOutcome::Won {
                 view,
@@ -1902,9 +2093,12 @@ impl DecisionRegistry {
                 ..
             } => {
                 let mut event = self.decision_event(&view, final_status, pending_event_id);
-                // A late decision can discover an expiry before the TTL wheel
-                // runs. Preserve the automatic transition's source.
-                let emitted_source = if final_status != TerminalStatus::Expired {
+                // A late decision can discover an expiry or authority sweep
+                // before the TTL wheel runs. Preserve the automatic transition's source.
+                let (emitted_source, emitted_attribution) = if !matches!(
+                    final_status,
+                    TerminalStatus::Expired | TerminalStatus::SweptAuthority
+                ) {
                     event.decision_source = source.as_str().into();
                     if let Some(reason_text) = &cleaned_reason {
                         if event.heuristic_result.is_empty() {
@@ -1916,15 +2110,24 @@ impl DecisionRegistry {
                             );
                         }
                     }
-                    Some(source.as_str().to_string())
+                    if let Some(attr) = &cleaned_attribution {
+                        event.approval_actor_principal = attr.actor_principal.clone();
+                        event.approval_actor_session_id = attr.actor_session_id.clone();
+                        event.approval_rationale = attr.rationale.clone();
+                    }
+                    (
+                        Some(source.as_str().to_string()),
+                        cleaned_attribution.clone(),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
                 self.sink.record(event);
                 let _ = self.lifecycle_tx.send(ApprovalLifecycleEvent::Resolved {
                     view: view.clone(),
                     status: final_status,
                     decision_source: emitted_source,
+                    attribution: emitted_attribution,
                 });
                 // The repeat floor ends for this exact call only when an
                 // operator surface approved it AND it was NOT a Held
@@ -1998,6 +2201,7 @@ impl DecisionRegistry {
                 view,
                 status,
                 decision_source: None,
+                attribution: None,
             });
         }
     }
@@ -2028,6 +2232,7 @@ impl DecisionRegistry {
                     view,
                     status,
                     decision_source: None,
+                    attribution: None,
                 });
                 DecideOutcome::Resolved(status)
             }
@@ -2146,6 +2351,7 @@ impl DecisionRegistry {
                     view,
                     status: resolved,
                     decision_source: None,
+                    attribution: None,
                 });
             }
         }
@@ -2566,7 +2772,7 @@ impl DecisionRegistry {
                     let mut view = entry.view.clone();
                     view.waiter_closed =
                         entry.view.state == PendingState::Held && sender.is_closed();
-                    TokenStatus::Pending(view)
+                    TokenStatus::Pending(Box::new(view))
                 }
                 EntryStatus::Terminal(status) => TokenStatus::Decided {
                     token: token.to_string(),
@@ -2578,6 +2784,8 @@ impl DecisionRegistry {
                     released_on_expiry: entry.released_on_expiry(*status),
                     retry_grant_issued: entry.retry_grant_issued,
                     retry_grant_expires_at: entry.retry_grant_expires_at,
+                    decision_source: entry.decision_source,
+                    decision_attribution: entry.decision_attribution.clone(),
                 },
             },
             None => TokenStatus::Missing,
@@ -2612,6 +2820,8 @@ impl DecisionRegistry {
                     released_on_expiry: entry.released_on_expiry(status),
                     retry_grant_issued: entry.retry_grant_issued,
                     retry_grant_expires_at: entry.retry_grant_expires_at,
+                    decision_source: entry.decision_source,
+                    decision_attribution: entry.decision_attribution.clone(),
                     view: entry.view.clone(),
                 })
             })
@@ -2633,16 +2843,37 @@ impl DecisionRegistry {
     }
 
     /// Inspect an approval entry's metadata (`HoldClass`, `tool_name`,
-    /// `PendingState`, and liveness) without mutating registry state. Used by
-    /// signed extension callbacks to verify token existence, `HoldClass`, and
-    /// `tool_filter` scope before recording into the replay cache.
+    /// `PendingState`, liveness, and supervisor enforcement/inspection fields)
+    /// without mutating registry state. Used by signed extension callbacks to
+    /// verify token existence, `HoldClass`, `tool_filter`, and supervisor
+    /// guardrails before recording into the replay cache.
     pub fn callback_target(&self, token: &str) -> Option<CallbackTargetInfo> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.get(token).map(|entry| CallbackTargetInfo {
-            class: entry.class,
-            tool_name: entry.view.tool_name.clone(),
-            state: entry.view.state,
-            is_live: matches!(entry.status, EntryStatus::Live(_)),
+        inner.entries.get(token).map(|entry| {
+            let (is_live, waiter_closed) = match &entry.status {
+                EntryStatus::Live(sender) => (
+                    true,
+                    entry.view.state == PendingState::Held && sender.is_closed(),
+                ),
+                EntryStatus::Terminal(_) => (false, false),
+            };
+            CallbackTargetInfo {
+                class: entry.class,
+                tool_name: entry.view.tool_name.clone(),
+                state: entry.view.state,
+                is_live,
+                session_id: entry.view.session_id.clone(),
+                parent_session_id: entry.view.parent_session_id.clone(),
+                terminal_id: entry.view.terminal_id.clone(),
+                risk_level: entry.view.risk_level.clone(),
+                rule_id: entry.view.rule_id.clone(),
+                verdict_source: entry.view.verdict_source.clone(),
+                floored: entry.floored,
+                project_root: entry.view.project_root.clone(),
+                cwd: entry.view.cwd.clone(),
+                target_paths: entry.view.target_paths.clone(),
+                waiter_closed,
+            }
         })
     }
 
@@ -2688,7 +2919,9 @@ impl DecisionRegistry {
         attempted: TerminalStatus,
         approving: bool,
     ) -> CasOutcome {
-        self.cas_resolve_inner(token, want, resolution, attempted, approving, false, None)
+        self.cas_resolve_inner(
+            token, want, resolution, attempted, approving, false, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2701,6 +2934,7 @@ impl DecisionRegistry {
         approving: bool,
         check_deadline: bool,
         operator_source: Option<DecisionSource>,
+        attribution: Option<DecisionAttribution>,
     ) -> CasOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let current = inner.authority_generation;
@@ -2759,6 +2993,13 @@ impl DecisionRegistry {
                 };
                 entry.status = EntryStatus::Terminal(final_status);
                 entry.resolved_at = Some(now);
+                if !matches!(
+                    final_status,
+                    TerminalStatus::Expired | TerminalStatus::SweptAuthority
+                ) {
+                    entry.decision_source = operator_source;
+                    entry.decision_attribution = attribution;
+                }
                 entry.expiry_released = final_status == TerminalStatus::Expired
                     && approves
                     && delivered
@@ -2921,7 +3162,7 @@ enum CasOutcome {
 
 /// convenience wrapper around [`crate::redaction::redact_text`] that collapses
 /// control characters onto a single bounded line.
-fn sanitize_operator_reason(raw: &str) -> String {
+fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
     let single_line: String = raw
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -2932,10 +3173,343 @@ fn sanitize_operator_reason(raw: &str) -> String {
     }
     let redacted = crate::redaction::redact_text(trimmed);
     let mut out = String::new();
-    for ch in redacted.chars().take(240) {
+    for ch in redacted.chars().take(max_chars) {
         out.push(ch);
     }
     out.trim().to_string()
+}
+
+fn sanitize_operator_reason(raw: &str) -> String {
+    sanitize_bounded_text(raw, 240)
+}
+
+fn derive_rule_id(event: &AuditEvent) -> Option<String> {
+    if let Some(rule_id) = event.extension_annotations.iter().find_map(|ann| {
+        ann.rule_id
+            .as_deref()
+            .or(ann.code.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        return Some(rule_id.to_string());
+    }
+    let h = event.heuristic_result.trim();
+    if h.is_empty() || h.eq_ignore_ascii_case("allow") {
+        return None;
+    }
+    if let Some(inner) = h
+        .strip_prefix("Block(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| h.strip_prefix("Flag(").and_then(|s| s.strip_suffix(')')))
+        .or_else(|| h.strip_prefix("block:"))
+        .or_else(|| h.strip_prefix("flag:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(inner.to_string());
+    }
+    Some(h.to_string())
+}
+
+fn derive_verdict_source(event: &AuditEvent) -> Option<String> {
+    if let Some(src) = event
+        .judge_verdict_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(src.to_string());
+    }
+    let src = event.decision_source.trim();
+    if !src.is_empty() && src != "approvals" {
+        return Some(src.to_string());
+    }
+    None
+}
+
+fn extract_approval_target_paths(
+    tool_name: &str,
+    provider: &str,
+    args: &Value,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let mut pre_resolved_paths: Vec<String> = Vec::new();
+    let mut raw_paths: Vec<String> = Vec::new();
+    let mut effective_cwd: Option<PathBuf> = cwd.map(Path::to_path_buf);
+    let mut effective_cwd_overridden = false;
+
+    if let Some(obj) = args.as_object() {
+        // Capture explicit workdir/cwd from tool args (e.g. `exec_command`)
+        // both as a target path (resolved ONCE against client `cwd`) and as
+        // base directory for relative command paths. Never push the raw relative
+        // workdir back into `raw_paths`, or it would be double-resolved against
+        // itself.
+        for key in ["workdir", "cwd"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !trimmed.contains("://") && trimmed != "/dev/null" {
+                    let resolved = resolve_lexical_or_canonical(trimmed, cwd);
+                    if !effective_cwd_overridden {
+                        effective_cwd = Some(PathBuf::from(&resolved));
+                        effective_cwd_overridden = true;
+                    }
+                    pre_resolved_paths.push(resolved);
+                }
+            }
+        }
+        const PATH_KEYS: &[&str] = &[
+            "path",
+            "file_path",
+            "filepath",
+            "target_file",
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchPath",
+            "directory",
+            "dir",
+            "src",
+            "dst",
+            "source",
+            "destination",
+            "notebook_path",
+            "filename",
+        ];
+        for key in PATH_KEYS {
+            if let Some(val) = obj.get(*key) {
+                match val {
+                    Value::String(s) if !s.trim().is_empty() => raw_paths.push(s.clone()),
+                    Value::Array(items) => {
+                        for item in items {
+                            if let Some(s) = item.as_str()
+                                && !s.trim().is_empty()
+                            {
+                                raw_paths.push(s.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(Value::Array(paths)) = obj.get("paths") {
+            for item in paths {
+                if let Some(s) = item.as_str()
+                    && !s.trim().is_empty()
+                {
+                    raw_paths.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let tool_call = crate::types::ToolCall {
+        provider: provider.to_string(),
+        call_id: String::new(),
+        name: tool_name.to_string(),
+        arguments: args.clone(),
+        index: None,
+    };
+    if let Some((dialect, text)) = crate::command_facts::heuristic_input(&tool_call) {
+        let facts = crate::command_facts::FactsCache::new();
+        let cmd_facts = facts.get(dialect, &text);
+        for target in crate::file_effects::file_effects(&cmd_facts) {
+            if !target.path.trim().is_empty() {
+                raw_paths.push(target.path);
+            }
+            if let Some(dest) = target.destination
+                && !dest.trim().is_empty()
+            {
+                raw_paths.push(dest);
+            }
+        }
+        for read_path in &cmd_facts.derived.files_read {
+            if !read_path.trim().is_empty() {
+                raw_paths.push(read_path.clone());
+            }
+        }
+        for script in &cmd_facts.derived.script_files_executed {
+            if !script.trim().is_empty() {
+                raw_paths.push(script.clone());
+            }
+        }
+        for redirect in &cmd_facts.derived.redirect_targets {
+            if !redirect.target.trim().is_empty()
+                && redirect.target != "-"
+                && !redirect.target.bytes().all(|b| b.is_ascii_digit())
+            {
+                raw_paths.push(redirect.target.clone());
+            }
+        }
+    }
+
+    let base_dir = effective_cwd.as_deref().or(cwd);
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for canonical in pre_resolved_paths {
+        let redacted = crate::redaction::redact_text(&canonical);
+        if !redacted.is_empty() && seen.insert(redacted.clone()) {
+            resolved.push(redacted);
+        }
+        if resolved.len() >= 64 {
+            return resolved;
+        }
+    }
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.contains("://")
+            || trimmed == "/dev/null"
+        {
+            continue;
+        }
+        let canonical = resolve_lexical_or_canonical(trimmed, base_dir);
+        let redacted = crate::redaction::redact_text(&canonical);
+        if !redacted.is_empty() && seen.insert(redacted.clone()) {
+            resolved.push(redacted);
+        }
+        if resolved.len() >= 64 {
+            break;
+        }
+    }
+    resolved
+}
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+///
+/// - `CurDir` (`.`) is dropped (returning `"."` if a non-empty relative path
+///   collapses completely).
+/// - `ParentDir` (`..`) pops a preceding `Normal(_)` component, is ignored at
+///   `RootDir` / `Prefix(_)` (cannot ascend above filesystem root), and is
+///   preserved when leading or following another `ParentDir` on a relative path.
+pub fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut components: Vec<std::path::Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match components.last() {
+                Some(std::path::Component::Normal(_)) => {
+                    components.pop();
+                }
+                Some(std::path::Component::RootDir) | Some(std::path::Component::Prefix(_)) => {
+                    // Cannot ascend above root or volume prefix.
+                }
+                _ => components.push(component),
+            },
+            other => components.push(other),
+        }
+    }
+    if components.is_empty() && !path.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for component in components {
+        out.push(component.as_os_str());
+    }
+    out
+}
+
+fn build_abs_path(
+    prefix: Option<&std::ffi::OsStr>,
+    has_root: bool,
+    segments: &[std::ffi::OsString],
+) -> PathBuf {
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if has_root {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    for seg in segments {
+        out.push(seg);
+    }
+    out
+}
+
+/// Resolve symlinks on the longest existing prefix of an absolute `path` using
+/// POSIX left-to-right symlink semantics (resolving symlinks before applying
+/// subsequent `..`) and lexically normalizing any non-existent tail components.
+///
+/// Relative paths are normalized lexically without resolving against the
+/// proxy process's own current working directory.
+pub fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return lexical_normalize_path(path);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut unresolved_tail_depth: usize = 0;
+
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_os_string());
+                segments.clear();
+                unresolved_tail_depth = 0;
+            }
+            std::path::Component::RootDir => {
+                has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if segments.pop().is_some() {
+                    unresolved_tail_depth = unresolved_tail_depth.saturating_sub(1);
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                segments.push(seg.to_os_string());
+                if unresolved_tail_depth > 0 {
+                    unresolved_tail_depth += 1;
+                } else {
+                    let probe = build_abs_path(prefix.as_deref(), has_root, &segments);
+                    if let Ok(canon) = std::fs::canonicalize(&probe) {
+                        prefix = None;
+                        has_root = false;
+                        segments.clear();
+                        for c in canon.components() {
+                            match c {
+                                std::path::Component::Prefix(p) => {
+                                    prefix = Some(p.as_os_str().to_os_string());
+                                }
+                                std::path::Component::RootDir => has_root = true,
+                                std::path::Component::Normal(s) => {
+                                    segments.push(s.to_os_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        unresolved_tail_depth = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    build_abs_path(prefix.as_deref(), has_root, &segments)
+}
+
+/// Resolve `raw` against optional `cwd`, canonicalizing any existing symlinked
+/// prefix for absolute paths and normalizing `.`/`..` lexically.
+pub fn resolve_lexical_or_canonical(raw: &str, cwd: Option<&Path>) -> String {
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+    canonicalize_existing_prefix(&joined)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Convenience sink for tests and simple embedders: in-memory store only.
@@ -5033,6 +5607,98 @@ mod tests {
         }));
         reloaded.enable_persistence(dir.path()).unwrap();
         assert_eq!(reloaded.pre_approval_count(), 0);
+    }
+
+    #[test]
+    fn lexical_normalize_handles_root_escape_and_consecutive_relative_parent_dirs() {
+        assert_eq!(
+            lexical_normalize_path(Path::new("/../secret/a/b")),
+            PathBuf::from("/secret/a/b")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("/a/../../secret/b")),
+            PathBuf::from("/secret/b")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("/../../..")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("../../secrets/key")),
+            PathBuf::from("../../secrets/key")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("../../../secrets/key")),
+            PathBuf::from("../../../secrets/key")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/../../secrets/key")),
+            PathBuf::from("../secrets/key")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            resolve_lexical_or_canonical("/../secret/a/b", None),
+            "/secret/a/b"
+        );
+        assert_eq!(
+            resolve_lexical_or_canonical("../../secrets/key", None),
+            "../../secrets/key"
+        );
+    }
+
+    #[test]
+    fn extract_approval_target_paths_resolves_relative_workdir_and_cwd_once() {
+        let client_cwd = Path::new("/workspace/repo");
+
+        // Relative `workdir` must resolve once against client `cwd` to
+        // `/workspace/repo/secrets` (never double-resolved to `/workspace/repo/repo/secrets`).
+        let paths_workdir = extract_approval_target_paths(
+            "exec_command",
+            "hook:codex",
+            &serde_json::json!({
+                "workdir": "../repo/secrets",
+                "command": "cat key.txt"
+            }),
+            Some(client_cwd),
+        );
+        assert!(
+            paths_workdir.contains(&"/workspace/repo/secrets".to_string()),
+            "expected /workspace/repo/secrets in {paths_workdir:?}"
+        );
+        assert!(
+            paths_workdir.contains(&"/workspace/repo/secrets/key.txt".to_string()),
+            "expected /workspace/repo/secrets/key.txt in {paths_workdir:?}"
+        );
+        assert!(
+            !paths_workdir.iter().any(|p| p.contains("/repo/repo/")),
+            "workdir was double-resolved: {paths_workdir:?}"
+        );
+
+        // Same check for `args.cwd`.
+        let paths_cwd = extract_approval_target_paths(
+            "Bash",
+            "hook:codex",
+            &serde_json::json!({
+                "cwd": "../repo/secrets",
+                "command": "cat token.env"
+            }),
+            Some(client_cwd),
+        );
+        assert!(
+            paths_cwd.contains(&"/workspace/repo/secrets".to_string()),
+            "expected /workspace/repo/secrets in {paths_cwd:?}"
+        );
+        assert!(
+            paths_cwd.contains(&"/workspace/repo/secrets/token.env".to_string()),
+            "expected /workspace/repo/secrets/token.env in {paths_cwd:?}"
+        );
+        assert!(
+            !paths_cwd.iter().any(|p| p.contains("/repo/repo/")),
+            "cwd was double-resolved: {paths_cwd:?}"
+        );
     }
 }
 

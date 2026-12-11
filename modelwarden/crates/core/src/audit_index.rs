@@ -3520,6 +3520,445 @@ fn hydrate(
     Ok((event, bytes))
 }
 
+/// Request for retained stored audit events matching an exact `tool_name` (and
+/// optional exact `session_id`) via the derived `events_tool_ts` index.
+pub struct ToolAuditHistoryRequest<'a> {
+    pub log_dir: &'a Path,
+    pub retention_days: u32,
+    pub tool_name: &'a str,
+    pub session_id: Option<&'a str>,
+    pub redact_keys: &'a [String],
+    /// Event IDs already held in memory; stored copies are skipped.
+    pub skip_ids: &'a HashSet<uuid::Uuid>,
+    /// Maximum matched stored rows to return.
+    pub limit: usize,
+}
+
+#[derive(Debug)]
+pub struct ToolAuditHistoryPage {
+    /// Matching stored events redacted under `redact_keys`, newest first by
+    /// `(ts_ms, event_id)`.
+    pub events: Vec<AuditEvent>,
+    /// True when every matching retained stored row was returned (neither
+    /// `limit` nor `MAX_HYDRATE_BYTES` truncated the read).
+    pub complete: bool,
+    /// Stored rows re-read from daily files.
+    pub rows_read: usize,
+    /// Matched rows read from unindexed daily-file tails.
+    pub tail_rows: usize,
+    /// Malformed lines observed in retained daily files (indexed cursors plus
+    /// unindexed tails).
+    pub malformed_records: usize,
+}
+
+/// Read retained stored audit events matching `request.tool_name` (and optional
+/// `request.session_id`) using the derived `events_tool_ts` index, re-reading
+/// every returned row from its protected daily file under current redaction.
+/// Blocking: run off the async executor. `persist_enabled` is the EFFECTIVE
+/// paid-history gate; when false nothing is inspected or opened.
+pub fn read_tool_audit_events(
+    persist_enabled: bool,
+    request: &ToolAuditHistoryRequest<'_>,
+) -> Result<ToolAuditHistoryPage, AuditIndexFallback> {
+    use AuditIndexFallback as Fallback;
+    if !persist_enabled {
+        return Err(Fallback::Disabled);
+    }
+    if request.limit == 0 {
+        return Ok(ToolAuditHistoryPage {
+            events: Vec::new(),
+            complete: true,
+            rows_read: 0,
+            tail_rows: 0,
+            malformed_records: 0,
+        });
+    }
+    READER_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::fs::canonicalize(request.log_dir).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Fallback::Missing
+        } else {
+            Fallback::Unhealthy
+        }
+    })?;
+    let Some(_lease) = ReaderLease::acquire(&dir).map_err(unhealthy)? else {
+        return Err(Fallback::Rebuilding);
+    };
+    let (pinned, mut conn) = open_reader_database(&dir)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(unhealthy)?;
+    let version: i64 = tx
+        .query_row(
+            "SELECT schema_version FROM meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(unhealthy)?;
+    if version != SCHEMA_VERSION {
+        return Err(Fallback::Rebuilding);
+    }
+    let page = read_tool_snapshot(&tx, &dir, request)?;
+    drop(tx);
+    for (path, handle) in &pinned {
+        handle
+            .revalidate_current_path(path)
+            .map_err(|_| Fallback::Rebuilding)?;
+    }
+    Ok(page)
+}
+
+fn tool_candidate_query(
+    tool_name: &str,
+    sql_session_id: Option<&str>,
+    bound: Option<&AuditKeyset>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut sql = String::from(
+        "SELECT event_id,ts_ms,file,byte_offset,byte_len,terminal_key,client,provider,model,route,action_bucket,source_bucket,event_date FROM events WHERE tool_name=?1",
+    );
+    let mut values = vec![Value::Text(tool_name.to_owned())];
+    if let Some(session_id) = sql_session_id {
+        values.push(Value::Text(session_id.to_owned()));
+        let n = values.len();
+        sql.push_str(&format!(" AND session_id=?{n}"));
+    }
+    if let Some(bound) = bound {
+        values.push(Value::Integer(bound.ts_ms));
+        let ts = values.len();
+        values.push(Value::Text(bound.event_key.clone()));
+        let key = values.len();
+        sql.push_str(&format!(
+            " AND ts_ms<=?{ts} AND (ts_ms<?{ts} OR event_id<?{key})"
+        ));
+    }
+    sql.push_str(&format!(
+        " ORDER BY ts_ms DESC,event_id DESC LIMIT {CANDIDATE_BATCH}"
+    ));
+    (sql, values)
+}
+
+struct ToolCandidateStream<'a> {
+    tool_name: &'a str,
+    sql_session_id: Option<&'a str>,
+    bound: Option<AuditKeyset>,
+    buffer: VecDeque<Candidate>,
+    done: bool,
+}
+
+impl ToolCandidateStream<'_> {
+    fn fill(&mut self, tx: &rusqlite::Transaction<'_>) -> Result<(), AuditIndexFallback> {
+        if self.done || !self.buffer.is_empty() {
+            return Ok(());
+        }
+        let (sql, values) =
+            tool_candidate_query(self.tool_name, self.sql_session_id, self.bound.as_ref());
+        let mut statement = tx.prepare_cached(&sql).map_err(unhealthy)?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(values.iter()))
+            .map_err(unhealthy)?;
+        let mut fetched = 0;
+        while let Some(row) = rows.next().map_err(unhealthy)? {
+            let candidate = Candidate::from_row(row)?;
+            self.bound = Some(candidate.key.clone());
+            self.buffer.push_back(candidate);
+            fetched += 1;
+        }
+        self.done = fetched < CANDIDATE_BATCH;
+        Ok(())
+    }
+}
+
+fn read_tool_tails(
+    tx: &rusqlite::Transaction<'_>,
+    sources: &[ReaderSource],
+    request: &ToolAuditHistoryRequest<'_>,
+) -> Result<(VecDeque<(AuditKeyset, AuditEvent)>, usize), AuditIndexFallback> {
+    use AuditIndexFallback as Fallback;
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut malformed = 0_usize;
+    for source in sources {
+        if source.len <= source.indexed_end {
+            continue;
+        }
+        let length = usize::try_from(source.len - source.indexed_end).map_err(unhealthy)?;
+        let mut bytes = Zeroizing::new(vec![0_u8; length]);
+        source.read_exact_at(source.indexed_end, &mut bytes)?;
+        let mut start = 0_usize;
+        while let Some(newline) = bytes[start..].iter().position(|byte| *byte == b'\n') {
+            let end = start + newline + 1;
+            let line = &bytes[start..end];
+            let offset = source.indexed_end + start as u64;
+            start = end;
+            if line.len() > MAX_LINE_BYTES {
+                return Err(Fallback::Uncovered);
+            }
+            if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+                continue;
+            }
+            let Ok(event) = serde_json::from_slice::<AuditEvent>(line) else {
+                malformed = malformed.saturating_add(1);
+                continue;
+            };
+            let Some(key) = AuditKeyset::for_stored(&event, &source.name, offset) else {
+                return Err(Fallback::Uncovered);
+            };
+            if !event.event_id.is_nil() {
+                let indexed: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM events WHERE event_id=?1",
+                        [&key.event_key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(unhealthy)?;
+                if indexed.is_some() || !seen.insert(event.event_id) {
+                    return Err(Fallback::Uncovered);
+                }
+            }
+            if !event.event_id.is_nil() && request.skip_ids.contains(&event.event_id) {
+                continue;
+            }
+            let event = crate::redaction::redact_audit_event(&event, request.redact_keys);
+            if event.tool_name != request.tool_name
+                || request
+                    .session_id
+                    .is_some_and(|expected| event.session_id != expected)
+            {
+                continue;
+            }
+            rows.push((key, event));
+        }
+    }
+    rows.sort_by(|left, right| right.0.cmp(&left.0));
+    Ok((rows.into(), malformed))
+}
+
+/// Re-read one candidate row through the file held open, prove the index row
+/// matches the physical JSONL line on disk (exact bounds, key, and stored
+/// projection), and apply the caller's current `redact_keys` to the returned
+/// event.
+fn hydrate_tool_row(
+    source: &ReaderSource,
+    candidate: &Candidate,
+    redact_keys: &[String],
+) -> Result<AuditEvent, AuditIndexFallback> {
+    use AuditIndexFallback as Fallback;
+    let end = candidate
+        .byte_offset
+        .checked_add(candidate.byte_len)
+        .ok_or(Fallback::Unhealthy)?;
+    if end > source.indexed_end {
+        return Err(Fallback::Unhealthy);
+    }
+    let lead = u64::from(candidate.byte_offset > 0);
+    let length = usize::try_from(candidate.byte_len + lead).map_err(unhealthy)?;
+    let mut bytes = Zeroizing::new(vec![0_u8; length]);
+    source.read_exact_at(candidate.byte_offset - lead, &mut bytes)?;
+    if lead == 1 {
+        if bytes[0] != b'\n' {
+            return Err(Fallback::Unhealthy);
+        }
+        bytes.remove(0);
+    }
+    if bytes.last() != Some(&b'\n') {
+        return Err(Fallback::Unhealthy);
+    }
+    let raw_event: AuditEvent = serde_json::from_slice(&bytes).map_err(unhealthy)?;
+    if AuditKeyset::for_stored(&raw_event, &source.name, candidate.byte_offset).as_ref()
+        != Some(&candidate.key)
+    {
+        return Err(Fallback::Unhealthy);
+    }
+    let projected = projection_view(raw_event.clone());
+    if !candidate.stored.equals(&AuditProjection::of(&projected)) {
+        return Err(Fallback::Unhealthy);
+    }
+    Ok(crate::redaction::redact_audit_event(
+        &raw_event,
+        redact_keys,
+    ))
+}
+
+fn session_filter_has_redaction_marker(session: &str) -> bool {
+    crate::secret_corpus::is_redaction_marker(session)
+        || session.contains("<redacted")
+        || session.contains("[REDACTED]")
+        || session.to_ascii_lowercase().contains("[redacted]")
+}
+
+fn read_tool_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    dir: &Path,
+    request: &ToolAuditHistoryRequest<'_>,
+) -> Result<ToolAuditHistoryPage, AuditIndexFallback> {
+    use AuditIndexFallback as Fallback;
+    let cursors = read_cursors(tx)?;
+    let names = reader_retained_files(dir, request.retention_days)?;
+    let retained: HashSet<&str> = names.iter().map(String::as_str).collect();
+    if cursors.keys().any(|file| !retained.contains(file.as_str())) {
+        return Err(Fallback::Behind);
+    }
+    let cache = BlockCache::new(audit_day_file::REQUEST_CACHE_MEMBERS);
+    let mut sources = Vec::with_capacity(names.len());
+    let mut tail_bytes = 0_u64;
+    let mut malformed_records = 0_usize;
+    for name in &names {
+        if let Some(cursor) = cursors.get(name) {
+            if cursor.unindexed_rows != 0 || cursor.logs_uncovered != 0 {
+                return Err(Fallback::Uncovered);
+            }
+            malformed_records = malformed_records
+                .saturating_add(usize::try_from(cursor.logs_malformed).unwrap_or(usize::MAX));
+        }
+        let source = observe_source(dir, name, cursors.get(name), &cache)?;
+        tail_bytes = tail_bytes.saturating_add(source.len - source.indexed_end);
+        if tail_bytes > MAX_TAIL_BYTES {
+            return Err(Fallback::Behind);
+        }
+        sources.push(source);
+    }
+    // Every indexed non-blank line with `unindexed_rows == 0` and
+    // `logs_uncovered == 0` is either non-JSON (`logs_malformed`) or stored in
+    // `logs_rows`; valid-JSON lines that fail `AuditEvent` deserialization (for
+    // example `{}`) appear in `logs_rows` but not `events`. Counting the
+    // difference keeps `malformed_records` consistent across indexed, tail, and
+    // fallback scans.
+    let indexed_json_rows: i64 = tx
+        .query_row("SELECT COUNT(*) FROM logs_rows", [], |r| r.get(0))
+        .map_err(unhealthy)?;
+    let indexed_audit_rows: i64 = tx
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .map_err(unhealthy)?;
+    if indexed_json_rows < indexed_audit_rows {
+        return Err(Fallback::Unhealthy);
+    }
+    malformed_records = malformed_records.saturating_add(
+        usize::try_from(indexed_json_rows - indexed_audit_rows).unwrap_or(usize::MAX),
+    );
+    let positions: HashMap<&str, usize> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.name.as_str(), index))
+        .collect();
+    let (mut tail, tail_malformed) = read_tool_tails(tx, &sources, request)?;
+    malformed_records = malformed_records.saturating_add(tail_malformed);
+    let mut used: Vec<bool> = sources
+        .iter()
+        .map(|source| source.len > source.indexed_end)
+        .collect();
+
+    // If the session filter contains a ModelWarden redaction marker (`<redacted>`,
+    // typed `<redacted:...>`, or legacy `[REDACTED]`), caller `redact_keys` could
+    // rewrite a stored `session_id` to match it; skip SQL pushdown and filter
+    // after hydration.
+    let sql_session_id = request
+        .session_id
+        .filter(|session| !session_filter_has_redaction_marker(session));
+    let mut stream = ToolCandidateStream {
+        tool_name: request.tool_name,
+        sql_session_id,
+        bound: None,
+        buffer: VecDeque::new(),
+        done: false,
+    };
+
+    let mut events = Vec::new();
+    let mut seen_ids: HashSet<uuid::Uuid> = request
+        .skip_ids
+        .iter()
+        .copied()
+        .filter(|id| !id.is_nil())
+        .collect();
+    let mut complete = true;
+    let mut rows_read = 0_usize;
+    let mut tail_rows = 0_usize;
+    let mut hydrated = 0_u64;
+
+    loop {
+        stream.fill(tx)?;
+        let stream_key = stream.buffer.front().map(|c| c.key.clone());
+        let tail_key = tail.front().map(|(key, _)| key.clone());
+        let from_tail = match (stream_key, tail_key) {
+            (None, None) => break,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some(sk), Some(tk)) => tk > sk,
+        };
+        if from_tail {
+            let Some((_, event)) = tail.pop_front() else {
+                break;
+            };
+            if !event.event_id.is_nil() && !seen_ids.insert(event.event_id) {
+                continue;
+            }
+            if events.len() >= request.limit {
+                complete = false;
+                break;
+            }
+            events.push(event);
+            tail_rows += 1;
+            continue;
+        }
+        let Some(candidate) = stream.buffer.pop_front() else {
+            break;
+        };
+        let display_id = candidate.key.display_id().ok_or(Fallback::Unhealthy)?;
+        if !display_id.is_nil()
+            && (seen_ids.contains(&display_id) || request.skip_ids.contains(&display_id))
+        {
+            continue;
+        }
+        if candidate.byte_len == 0 || candidate.byte_len > MAX_LINE_BYTES as u64 {
+            return Err(Fallback::Unhealthy);
+        }
+        if hydrated.saturating_add(candidate.byte_len) > MAX_HYDRATE_BYTES {
+            complete = false;
+            break;
+        }
+        let Some(&position) = positions.get(candidate.file.as_str()) else {
+            return Err(Fallback::Behind);
+        };
+        let source = &sources[position];
+        used[position] = true;
+        let event = hydrate_tool_row(source, &candidate, request.redact_keys)?;
+        hydrated = hydrated.saturating_add(candidate.byte_len);
+        rows_read += 1;
+        READER_ROWS.fetch_add(1, Ordering::Relaxed);
+        if event.tool_name != request.tool_name {
+            return Err(Fallback::Unhealthy);
+        }
+        if request
+            .session_id
+            .is_some_and(|expected| event.session_id != expected)
+        {
+            continue;
+        }
+        if !event.event_id.is_nil() && !seen_ids.insert(event.event_id) {
+            continue;
+        }
+        if events.len() >= request.limit {
+            complete = false;
+            break;
+        }
+        events.push(event);
+    }
+
+    for (source, was_used) in sources.iter().zip(used) {
+        if was_used {
+            source.revalidate_if_open()?;
+        }
+    }
+    Ok(ToolAuditHistoryPage {
+        events,
+        complete,
+        rows_read,
+        tail_rows,
+        malformed_records,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Logs projection (P2b). The Logs search lists every physical line of a daily
 // audit file: it parses the line as any JSON value, redacts it with the

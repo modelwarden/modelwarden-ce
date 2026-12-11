@@ -1,4 +1,4 @@
-//! Array-form commands (VerifyE2E on Wave C, Orchestrator #23832, Reviewer
+//! Array-form commands (VerifyE2E on Wave C, review #23832, Reviewer
 //! #23835): a shell wrapper whose command argument is an argv array, as
 //! Codex's `shell` function sends it (`command: ["bash", "-lc", "…"]`), was
 //! read as no command at all. `extract_wrapped_command` took strings only, so
@@ -191,7 +191,7 @@ fn a_benign_argv_stays_allowed() {
     }
 }
 
-/// Orchestrator #23841, review #23844: an empty argv, a non-string or NUL
+/// review #23841, review #23844: an empty argv, a non-string or NUL
 /// element, a NUL in the command, and a `command` that is neither text nor an
 /// argv each reach the judge through `wrapper_command_unreadable`; none is a
 /// silent Allow. The rules still read the coerced text, so a hard row can

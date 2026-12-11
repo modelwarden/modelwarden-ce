@@ -74,8 +74,8 @@ jobs:
               print("cargo-deny license check passed with zero errors.")
               sys.exit(0)
 
-          workspace_crates = {"mw-core", "mw-proxy", "mw-wrapper"}
-          exact_crate_re = re.compile(r"(?:^|[^A-Za-z0-9_-])(mw-core|mw-proxy|mw-wrapper)(?:$|[^A-Za-z0-9_-])")
+          workspace_crates = {"mw-core", "mw-proxy", "mw-wrapper", "mw-ext-completion-guard"}
+          exact_crate_re = re.compile(r"(?:^|[^A-Za-z0-9_-])(mw-core|mw-proxy|mw-wrapper|mw-ext-completion-guard)(?:$|[^A-Za-z0-9_-])")
           expected_workspace_errors = 0
           unexpected = []
           unparsed_lines = []

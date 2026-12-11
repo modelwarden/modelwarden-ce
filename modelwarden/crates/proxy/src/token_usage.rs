@@ -48,6 +48,48 @@ impl TokenUsageAttribution {
     }
 }
 
+/// Record soft mid-context saturation telemetry for an explicit proxied session
+/// into `SessionLedgerStore` across buffered, native streaming, and bridged
+/// streaming response paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_session_context_usage(
+    ledger: Option<&Arc<mw_core::session_ledger::SessionLedgerStore>>,
+    session_is_explicit: bool,
+    client_identity: Option<&mw_core::client_identity::ClientIdentity>,
+    provider_name: &str,
+    session_id: &str,
+    estimated_tokens: Option<u64>,
+    context_window: Option<u64>,
+    mid_context_saturation_pct: u8,
+) {
+    if !session_is_explicit {
+        return;
+    }
+    let Some(ledger) = ledger else {
+        return;
+    };
+    let Some(tokens) = estimated_tokens.filter(|t| *t > 0) else {
+        return;
+    };
+    let client_label = client_identity
+        .map(|id| id.client.as_str())
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .unwrap_or(provider_name);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ledger.record_context_usage(
+        client_label,
+        session_id,
+        None,
+        tokens,
+        context_window.unwrap_or(0),
+        mid_context_saturation_pct,
+        now_unix,
+    );
+}
+
 /// A validated, once-only usage write that may outlive its response body.
 pub(crate) struct OwnedTokenUsageWrite {
     store: Arc<RwLock<ObservabilityStore>>,
@@ -437,6 +479,29 @@ impl StreamTokenUsage {
             None
         } else {
             self.counters.cache_read_input.filter(|value| *value > 0)
+        }
+    }
+
+    /// Estimated active context-window token occupancy observed in this
+    /// response (prompt tokens including Anthropic cache buckets when separate,
+    /// falling back to total tokens).
+    pub(crate) fn estimated_context_tokens(&self) -> Option<u64> {
+        if self.invalid {
+            return None;
+        }
+        let mut prompt = u64::from(self.counters.input.unwrap_or(0));
+        if self.counters.cache_in_prompt == Some(false) {
+            prompt = prompt
+                .saturating_add(u64::from(self.counters.cache_creation_input.unwrap_or(0)))
+                .saturating_add(u64::from(self.counters.cache_read_input.unwrap_or(0)));
+        }
+        if prompt > 0 {
+            Some(prompt)
+        } else {
+            self.counters
+                .total
+                .map(u64::from)
+                .filter(|&value| value > 0)
         }
     }
 

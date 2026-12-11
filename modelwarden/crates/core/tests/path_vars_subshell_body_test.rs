@@ -1,4 +1,4 @@
-//! Reviewer (Orchestrator #26775): F5 resolves `$NAME/…` through the path
+//! Reviewer (review #26775): F5 resolves `$NAME/…` through the path
 //! variables the outermost list assigned (`RD=/abs`). Inside a body that runs
 //! in a subshell (`( … )`, `$( … )`, backticks, `<( … )`, `>( … )`, a
 //! substitution in an unquoted here-document's body) the

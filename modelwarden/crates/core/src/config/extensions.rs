@@ -660,6 +660,34 @@ impl ExtensionsConfig {
                     "{prefix}.callback_secret_ref is not a valid secret reference"
                 ));
             }
+            if let Some(expires_at) = hook.expires_at
+                && expires_at <= 0
+            {
+                errors.push(format!(
+                    "{prefix}.expires_at must be a positive Unix timestamp"
+                ));
+            }
+            if let Some(limit) = hook.max_decisions_per_hour
+                && limit == 0
+            {
+                errors.push(format!(
+                    "{prefix}.max_decisions_per_hour must be at least 1"
+                ));
+            }
+            for (field_name, list) in [
+                ("allowed_workdirs", &hook.allowed_workdirs),
+                ("denied_paths", &hook.denied_paths),
+                ("denied_target_sessions", &hook.denied_target_sessions),
+            ] {
+                if list
+                    .iter()
+                    .any(|entry| entry.trim().is_empty() || entry.contains('\0'))
+                {
+                    errors.push(format!(
+                        "{prefix}.{field_name} entries must be non-empty and must not contain NUL bytes"
+                    ));
+                }
+            }
         }
         errors
     }
@@ -671,6 +699,7 @@ impl ExtensionsConfig {
 pub enum ExtensionPoint {
     PreToolEvaluate,
     PostToolResult,
+    StopEvaluate,
     ApprovalNotifier,
     AuditSink,
 }
@@ -680,6 +709,7 @@ impl ExtensionPoint {
         match self {
             Self::PreToolEvaluate => "pre_tool_evaluate",
             Self::PostToolResult => "post_tool_result",
+            Self::StopEvaluate => "stop_evaluate",
             Self::ApprovalNotifier => "approval_notifier",
             Self::AuditSink => "audit_sink",
         }
@@ -690,6 +720,7 @@ impl ExtensionPoint {
         match self {
             Self::PreToolEvaluate => "mw.extension.pre_tool_evaluate.v1",
             Self::PostToolResult => "mw.extension.post_tool_result.v1",
+            Self::StopEvaluate => "mw.extension.stop_evaluate.v1",
             Self::ApprovalNotifier => "mw.extension.approval_notifier.v1",
             Self::AuditSink => "mw.extension.audit_sink.v1",
         }
@@ -786,6 +817,37 @@ pub struct ExtensionHookConfig {
     pub tool_filter: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_secret_ref: Option<SecretReference>,
+    /// Opt-in delegated supervisor guardrail: require verified actor session
+    /// identity distinct from the target approval's session/parent/terminal,
+    /// require a bounded rationale, and record `decision_source = "coordinator_delegated"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_distinct_actor_session: bool,
+    /// Optional Unix timestamp (seconds) after which delegated callbacks and
+    /// snapshot pulls for this hook fail closed with `403 delegation_expired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Optional sliding-window (3600s) blast-radius cap on callback decisions
+    /// per hour; exceeding it fails closed with `429 delegation_rate_limited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_decisions_per_hour: Option<u32>,
+    /// Optional guardrail refusing callbacks on repeat-floored cards (`403 scope_denied`).
+    /// Defaults to `true` when `require_distinct_actor_session == true` and
+    /// `false` otherwise unless explicitly overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_floored: Option<bool>,
+    /// Optional workspace prefix allowlist for delegated callbacks; when
+    /// non-empty, the target call's workspace and all `target_paths` must stay
+    /// inside an allowed workdir (`403 scope_denied` otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_workdirs: Vec<String>,
+    /// Optional denied path prefixes / globs for delegated callbacks; deny
+    /// strictly wins over `allowed_workdirs` (`403 scope_denied`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<String>,
+    /// Optional target session IDs / wildcard patterns this hook may never
+    /// decide (`403 self_approval_forbidden`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_target_sessions: Vec<String>,
 }
 
 impl ExtensionHookConfig {
@@ -808,6 +870,31 @@ impl ExtensionHookConfig {
         } else {
             clamp_timeout_ms(self.timeout_ms)
         }
+    }
+
+    /// Effective repeat-floor refusal policy: defaults to `true` for
+    /// distinct-actor supervisor hooks and `false` for ordinary hooks unless
+    /// explicitly set.
+    pub fn effective_deny_floored(&self) -> bool {
+        self.deny_floored
+            .unwrap_or(self.require_distinct_actor_session)
+    }
+
+    /// Returns `true` when `expires_at` is set and `now_secs >= expires_at`.
+    pub fn is_expired(&self, now_secs: i64) -> bool {
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
+    }
+
+    /// Returns `true` if `session_id` matches any configured entry in
+    /// `denied_target_sessions` (case-insensitive, whitespace-trimmed, `*`/`?` wildcard).
+    pub fn matches_denied_target_session(&self, session_id: &str) -> bool {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() || self.denied_target_sessions.is_empty() {
+            return false;
+        }
+        self.denied_target_sessions
+            .iter()
+            .any(|pattern| wildcard_match(pattern, trimmed))
     }
 
     /// Returns `true` if `tool_name` matches `tool_filter` (or if `tool_filter` is empty).
@@ -951,10 +1038,82 @@ mod tests {
             on_error: ExtensionOnError::Deny,
             tool_filter: vec!["mcp:*".into(), "WebSearch".into()],
             callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         };
         assert!(hook.matches_tool("mcp:github:get_issue"));
         assert!(hook.matches_tool("websearch"));
         assert!(!hook.matches_tool("Bash"));
+    }
+
+    #[test]
+    fn supervisor_guardrails_roundtrip_and_omit_defaults() {
+        let plain: ExtensionHookConfig = serde_json::from_str(
+            r#"{
+                "name": "plain-notifier",
+                "point": "approval_notifier",
+                "transport": { "kind": "http", "url": "http://127.0.0.1:9001/hook" }
+            }"#,
+        )
+        .unwrap();
+        assert!(!plain.require_distinct_actor_session);
+        assert!(!plain.effective_deny_floored());
+        assert!(!plain.is_expired(1_700_000_000));
+        let serialized_plain = serde_json::to_value(&plain).unwrap();
+        for omitted in [
+            "require_distinct_actor_session",
+            "expires_at",
+            "max_decisions_per_hour",
+            "deny_floored",
+            "allowed_workdirs",
+            "denied_paths",
+            "denied_target_sessions",
+        ] {
+            assert!(
+                serialized_plain.get(omitted).is_none(),
+                "default supervisor guardrail {omitted} must be omitted when unset"
+            );
+        }
+
+        let sup: ExtensionHookConfig = serde_json::from_str(
+            r#"{
+                "name": "supervisor-bridge",
+                "point": "approval_notifier",
+                "transport": { "kind": "http", "url": "http://127.0.0.1:9002/hook" },
+                "require_distinct_actor_session": true,
+                "expires_at": 1800000000,
+                "max_decisions_per_hour": 25,
+                "allowed_workdirs": ["/workspace/project"],
+                "denied_paths": ["/workspace/project/.env", "/etc"],
+                "denied_target_sessions": ["coord-*"]
+            }"#,
+        )
+        .unwrap();
+        assert!(sup.require_distinct_actor_session);
+        assert!(sup.effective_deny_floored());
+        assert!(!sup.is_expired(1_799_999_999));
+        assert!(sup.is_expired(1_800_000_000));
+        assert!(sup.matches_denied_target_session("COORD-MAIN"));
+        assert!(!sup.matches_denied_target_session("worker-1"));
+        let mut cfg = ExtensionsConfig {
+            enabled: true,
+            hooks: vec![sup.clone()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_empty());
+
+        cfg.hooks[0].max_decisions_per_hour = Some(0);
+        cfg.hooks[0].expires_at = Some(0);
+        cfg.hooks[0].allowed_workdirs.push("  ".into());
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("max_decisions_per_hour")));
+        assert!(errs.iter().any(|e| e.contains("expires_at")));
+        assert!(errs.iter().any(|e| e.contains("allowed_workdirs")));
     }
 
     #[test]
@@ -975,6 +1134,13 @@ mod tests {
             on_error: ExtensionOnError::Deny,
             tool_filter: vec![],
             callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         });
         cfg.hooks.push(ExtensionHookConfig {
             name: "cleartext-secret".into(),
@@ -993,6 +1159,13 @@ mod tests {
             on_error: ExtensionOnError::Deny,
             tool_filter: vec![],
             callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         });
         cfg.hooks.push(ExtensionHookConfig {
             name: "bad-env".into(),
@@ -1016,6 +1189,13 @@ mod tests {
             on_error: ExtensionOnError::Deny,
             tool_filter: vec![],
             callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         });
         let errs = cfg.validate();
         assert!(errs.iter().any(|e| e.contains("cloud metadata")));

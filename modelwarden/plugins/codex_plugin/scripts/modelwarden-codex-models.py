@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import http.client
 import importlib.util
 import io
@@ -26,6 +25,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit, urlunsplit
+
+# Native Windows has no fcntl. The controller loads this module at import time, so the import is
+# optional; catalog writes (setup and refresh, both refused on Windows for now) need it and refuse
+# without it (Codex Windows port C1, plan codex-hooks-windows.md D3).
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+
+def _on_windows() -> bool:
+    return sys.platform == "win32"
 
 MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_TIMEOUT_SECONDS = 10.0
@@ -689,6 +700,12 @@ def _merge_catalogs(
     return {"models": output}, provenance
 
 
+def _set_mode(descriptor: int, mode: int) -> None:
+    # Native Windows has no POSIX mode bits (and no os.fchmod before Python 3.13); POSIX keeps the exact mode.
+    if not _on_windows():
+        os.fchmod(descriptor, mode)
+
+
 def _backup_candidates(path: Path) -> Any:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for suffix in range(1, 1001):
@@ -714,7 +731,7 @@ def _write_backup(path: Path, existing: bytes, mode: int) -> Path:
                 continue
             raise
         try:
-            os.fchmod(descriptor, mode)
+            _set_mode(descriptor, mode)
             with os.fdopen(descriptor, "wb") as handle:
                 descriptor = None
                 handle.write(existing)
@@ -733,6 +750,8 @@ def _write_backup(path: Path, existing: bytes, mode: int) -> Path:
 
 
 def _acquire_directory_lock(directory: Path) -> int:
+    if fcntl is None:
+        raise _fail("catalog output cannot be locked on this platform")
     try:
         descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
@@ -815,7 +834,7 @@ def _write_temporary(path: Path, rendered: bytes, mode: int) -> Path:
             delete=False,
         ) as handle:
             temporary = Path(handle.name)
-            os.fchmod(handle.fileno(), mode)
+            _set_mode(handle.fileno(), mode)
             handle.write(rendered)
             handle.flush()
             os.fsync(handle.fileno())
@@ -905,6 +924,7 @@ def _write_atomic(
     expected: DestinationSnapshot | None = None,
     expected_exists: bool | None = None,
     mode: int | None = None,
+    directory_lock: bool = True,
 ) -> str:
     if not path.is_absolute():
         path = path.absolute()
@@ -912,6 +932,16 @@ def _write_atomic(
         raise _fail("catalog output must not be a symlink")
     if not path.parent.is_dir():
         raise _fail("catalog output parent directory does not exist")
+    if not directory_lock:
+        # The caller holds its own lock for this file: the Codex controller's state lock, used on
+        # native Windows, where a folder cannot be locked.
+        return _write_atomic_locked(
+            path,
+            rendered,
+            expected=expected,
+            expected_exists=expected_exists,
+            mode=mode,
+        )
     lock = _acquire_directory_lock(path.parent)
     try:
         return _write_atomic_locked(

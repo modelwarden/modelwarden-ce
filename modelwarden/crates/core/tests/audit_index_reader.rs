@@ -964,3 +964,424 @@ fn the_workers_wal_lock_survives_its_checks_and_page_reads() {
     assert!(another_process_sees_read_lock(&shm, DEAD_MAN_BYTE));
     worker.shutdown().unwrap();
 }
+
+#[test]
+fn tool_audit_reader_respects_persist_gate_filters_skips_and_tails() {
+    use mw_core::audit_index::{ToolAuditHistoryRequest, read_tool_audit_events};
+
+    // Disabled returns immediately without opening or inspecting any directory.
+    let disabled_skip = HashSet::new();
+    let disabled = read_tool_audit_events(
+        false,
+        &ToolAuditHistoryRequest {
+            log_dir: Path::new("/nonexistent/should-never-be-opened"),
+            retention_days: RETENTION,
+            tool_name: "__leakage_detection__",
+            session_id: None,
+            redact_keys: &[],
+            skip_ids: &disabled_skip,
+            limit: 100,
+        },
+    );
+    assert!(matches!(disabled, Err(AuditIndexFallback::Disabled)));
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::remove_dir(dir.path()).unwrap();
+    mw_core::sensitive_file::create_private_directory(dir.path()).unwrap();
+    let today = chrono::Local::now().date_naive();
+    let id_1 = uuid::Uuid::new_v4();
+    let id_2 = uuid::Uuid::new_v4();
+    let id_3 = uuid::Uuid::new_v4();
+    let id_tail = uuid::Uuid::new_v4();
+    let id_other = uuid::Uuid::new_v4();
+
+    let mk = |id, minute, tool: &str, session: &str| AuditEvent {
+        event_id: id,
+        timestamp: format!("{today}T10:{minute:02}:00Z"),
+        session_id: session.into(),
+        tool_name: tool.into(),
+        heuristic_result: "leakage_detected".into(),
+        final_action: "Allow".into(),
+        upstream_provider_name: "prov-a".into(),
+        upstream_model: "model-a".into(),
+        ..Default::default()
+    };
+
+    let daily = dir.path().join(format!("audit-{today}.jsonl"));
+    let mut initial = String::new();
+    for ev in [
+        mk(id_1, 1, "__leakage_detection__", "sess-a"),
+        mk(id_other, 2, "bash", "sess-a"),
+        mk(id_2, 3, "__leakage_detection__", "sess-b"),
+        mk(id_3, 4, "__leakage_detection__", "sess-a"),
+    ] {
+        initial.push_str(&serde_json::to_string(&ev).unwrap());
+        initial.push('\n');
+    }
+    mw_core::sensitive_file::write_protected_file_sync(&daily, initial.as_bytes()).unwrap();
+    index(dir.path());
+
+    // Append an unindexed tail leakage event and a malformed tail line after the cursor.
+    let tail_ev = mk(id_tail, 5, "__leakage_detection__", "sess-a");
+    let mut file = open_protected_file_for_append(&daily).unwrap().into_file();
+    writeln!(file, "{}", serde_json::to_string(&tail_ev).unwrap()).unwrap();
+    writeln!(file, "{{broken tail line").unwrap();
+    file.flush().unwrap();
+
+    let skip = HashSet::from([id_3]);
+    let page = read_tool_audit_events(
+        true,
+        &ToolAuditHistoryRequest {
+            log_dir: dir.path(),
+            retention_days: RETENTION,
+            tool_name: "__leakage_detection__",
+            session_id: Some("sess-a"),
+            redact_keys: &[],
+            skip_ids: &skip,
+            limit: 100,
+        },
+    )
+    .unwrap();
+    let ids: Vec<uuid::Uuid> = page.events.iter().map(|e| e.event_id).collect();
+    assert_eq!(ids, vec![id_tail, id_1]);
+    assert!(page.complete);
+    assert_eq!(page.tail_rows, 1);
+    assert_eq!(page.malformed_records, 1);
+}
+
+#[test]
+fn tool_audit_reader_redacted_session_filter_and_legacy_default_secrets_hydrate_cleanly() {
+    use mw_core::audit_index::{ToolAuditHistoryRequest, read_tool_audit_events};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::remove_dir(dir.path()).unwrap();
+    mw_core::sensitive_file::create_private_directory(dir.path()).unwrap();
+    let today = chrono::Local::now().date_naive();
+
+    let id_custom_session = uuid::Uuid::new_v4();
+    let id_default_secret_session = uuid::Uuid::new_v4();
+    let id_legacy_provider_secret = uuid::Uuid::new_v4();
+
+    // 1. Stored unredacted session_id whose secret is only masked by caller `redact_keys`
+    //    (not in `default_effective_redact_keys`), so SQLite `events.session_id` holds
+    //    the raw text while `redact_audit_event` turns it into `tenant_tag=<redacted>`.
+    let ev_custom_session = AuditEvent {
+        event_id: id_custom_session,
+        timestamp: format!("{today}T11:01:00Z"),
+        session_id: "tenant_tag=CUSTOM_SESSION_SECRET_77".into(),
+        tool_name: "__leakage_detection__".into(),
+        heuristic_result: "leakage_detected".into(),
+        final_action: "Allow".into(),
+        upstream_provider_name: "prov-custom".into(),
+        upstream_model: "model-a".into(),
+        ..Default::default()
+    };
+
+    // 2. Stored unredacted session_id containing a raw verifier secret that redacts to `<redacted>`
+    //    under caller `redact_keys` (`custom_key`).
+    let ev_default_secret_session = AuditEvent {
+        event_id: id_default_secret_session,
+        timestamp: format!("{today}T11:02:00Z"),
+        session_id: "sk-proj-RAWSECRETVALUE12345678901234567890".into(),
+        tool_name: "__leakage_detection__".into(),
+        heuristic_result: "leakage_detected".into(),
+        final_action: "Allow".into(),
+        upstream_provider_name: "prov-sk".into(),
+        upstream_model: "model-b".into(),
+        ..Default::default()
+    };
+
+    // 3. Legacy/unredacted JSONL row containing a default-redactable secret in a
+    //    projected column (`upstream_provider_name`), indexed via `projection_view`.
+    let ev_legacy_provider_secret = AuditEvent {
+        event_id: id_legacy_provider_secret,
+        timestamp: format!("{today}T11:03:00Z"),
+        session_id: "sess-legacy-secret".into(),
+        tool_name: "__leakage_detection__".into(),
+        heuristic_result: "leakage_detected".into(),
+        final_action: "Allow".into(),
+        upstream_provider_name: "prov-legacy password=LEGACY_DEFAULT_SECRET_42".into(),
+        upstream_model: "model-c".into(),
+        ..Default::default()
+    };
+
+    let daily = dir.path().join(format!("audit-{today}.jsonl"));
+    let mut body = String::new();
+    for ev in [
+        &ev_custom_session,
+        &ev_default_secret_session,
+        &ev_legacy_provider_secret,
+    ] {
+        body.push_str(&serde_json::to_string(ev).unwrap());
+        body.push('\n');
+    }
+    mw_core::sensitive_file::write_protected_file_sync(&daily, body.as_bytes()).unwrap();
+    index(dir.path());
+
+    let skip = HashSet::new();
+    let custom_keys = vec!["tenant_tag".to_owned()];
+
+    // Bug #1: filtering by redacted `session_id` (`tenant_tag=<redacted>`) MUST NOT push down
+    // `AND session_id=?` against the unredacted stored column and return 0 rows.
+    let redacted_custom_sid =
+        mw_core::redaction::redact_audit_event(&ev_custom_session, &custom_keys).session_id;
+    assert!(
+        redacted_custom_sid.contains("<redacted"),
+        "expected <redacted marker in {redacted_custom_sid:?}"
+    );
+    let page_custom = read_tool_audit_events(
+        true,
+        &ToolAuditHistoryRequest {
+            log_dir: dir.path(),
+            retention_days: RETENTION,
+            tool_name: "__leakage_detection__",
+            session_id: Some(&redacted_custom_sid),
+            redact_keys: &custom_keys,
+            skip_ids: &skip,
+            limit: 100,
+        },
+    )
+    .expect("indexed read with redacted custom session filter must succeed");
+    assert_eq!(
+        page_custom
+            .events
+            .iter()
+            .map(|e| e.event_id)
+            .collect::<Vec<_>>(),
+        vec![id_custom_session]
+    );
+    assert_eq!(page_custom.events[0].session_id, redacted_custom_sid);
+    assert!(
+        !page_custom.events[0]
+            .session_id
+            .contains("CUSTOM_SESSION_SECRET_77")
+    );
+    assert_eq!(page_custom.malformed_records, 0);
+
+    // Also verify `<redacted>` / default-redacted session filter matches cleanly.
+    let redacted_sk_sid =
+        mw_core::redaction::redact_audit_event(&ev_default_secret_session, &[]).session_id;
+    assert!(
+        redacted_sk_sid.contains("<redacted"),
+        "expected <redacted marker in {redacted_sk_sid:?}"
+    );
+    let page_sk = read_tool_audit_events(
+        true,
+        &ToolAuditHistoryRequest {
+            log_dir: dir.path(),
+            retention_days: RETENTION,
+            tool_name: "__leakage_detection__",
+            session_id: Some(&redacted_sk_sid),
+            redact_keys: &[],
+            skip_ids: &skip,
+            limit: 100,
+        },
+    )
+    .expect("indexed read with default-redacted session filter must succeed");
+    assert_eq!(
+        page_sk
+            .events
+            .iter()
+            .map(|e| e.event_id)
+            .collect::<Vec<_>>(),
+        vec![id_default_secret_session]
+    );
+    assert_eq!(page_sk.malformed_records, 0);
+
+    // Bug #2: legacy/unredacted JSONL row containing default-redactable secret in
+    // `upstream_provider_name` hydrates cleanly without `AuditIndexFallback::Unhealthy`.
+    let page_legacy = read_tool_audit_events(
+        true,
+        &ToolAuditHistoryRequest {
+            log_dir: dir.path(),
+            retention_days: RETENTION,
+            tool_name: "__leakage_detection__",
+            session_id: Some("sess-legacy-secret"),
+            redact_keys: &[],
+            skip_ids: &skip,
+            limit: 100,
+        },
+    )
+    .expect("legacy unredacted row with default-redactable secret must not trigger Unhealthy");
+    assert_eq!(
+        page_legacy
+            .events
+            .iter()
+            .map(|e| e.event_id)
+            .collect::<Vec<_>>(),
+        vec![id_legacy_provider_secret]
+    );
+    assert!(
+        !page_legacy.events[0]
+            .upstream_provider_name
+            .contains("LEGACY_DEFAULT_SECRET_42")
+    );
+    assert!(
+        page_legacy.events[0]
+            .upstream_provider_name
+            .contains("<redacted>")
+    );
+    assert_eq!(page_legacy.malformed_records, 0);
+}
+
+#[test]
+fn tool_audit_reader_counts_valid_json_non_audit_lines_consistently_with_fallback_and_tails() {
+    use mw_core::audit_index::{ToolAuditHistoryRequest, read_tool_audit_events};
+
+    // Seeded invariant sweep across indexed, tail, and fallback paths mixing
+    // valid AuditEvents, valid-JSON non-AuditEvent lines (e.g. `{}`), broken JSON,
+    // custom-redacted sessions, and legacy default-redactable secrets.
+    let seed: u64 = 0x739_2925_0001;
+    let mut state = seed;
+    let mut next = || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 32
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let today = chrono::Local::now().date_naive();
+    let custom_keys = vec!["tenant_tag".to_owned()];
+    let non_audit_lines = [
+        "{}",
+        "{\"event\":\"startup\",\"level\":\"info\"}",
+        "[1,2,3]",
+        "\"plain\"",
+    ];
+
+    for case in 0..24 {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::remove_dir(dir.path()).unwrap();
+        mw_core::sensitive_file::create_private_directory(dir.path()).unwrap();
+
+        let indexed_non_audit = (next() % 3) as usize;
+        let indexed_broken = (next() % 2) as usize;
+        let tail_non_audit = (next() % 2) as usize;
+        let tail_broken = (next() % 2) as usize;
+        let use_custom_session = (next() % 2) == 1;
+        let use_legacy_secret = (next() % 2) == 1;
+        let filter_mode = (next() % 3) as usize;
+
+        let target_sid_raw = if use_custom_session {
+            format!("tenant_tag=SECRET_CASE_{case}")
+        } else {
+            format!("sess-plain-{case}")
+        };
+        let target_prov_raw = if use_legacy_secret {
+            format!("prov-{case} password=LEGACY_PASS_{case}")
+        } else {
+            format!("prov-{case}")
+        };
+
+        let id_indexed = uuid::Uuid::new_v4();
+        let id_tail = uuid::Uuid::new_v4();
+        let ev_indexed = AuditEvent {
+            event_id: id_indexed,
+            timestamp: format!("{today}T12:01:{:02}Z", case % 60),
+            session_id: target_sid_raw.clone(),
+            tool_name: "__leakage_detection__".into(),
+            heuristic_result: "leakage_detected".into(),
+            final_action: "Allow".into(),
+            upstream_provider_name: target_prov_raw.clone(),
+            upstream_model: "model-a".into(),
+            ..Default::default()
+        };
+        let ev_tail = AuditEvent {
+            event_id: id_tail,
+            timestamp: format!("{today}T12:02:{:02}Z", case % 60),
+            session_id: target_sid_raw.clone(),
+            tool_name: "__leakage_detection__".into(),
+            heuristic_result: "leakage_detected".into(),
+            final_action: "Allow".into(),
+            upstream_provider_name: target_prov_raw,
+            upstream_model: "model-a".into(),
+            ..Default::default()
+        };
+
+        let daily = dir.path().join(format!("audit-{today}.jsonl"));
+        let mut initial = String::new();
+        initial.push_str(&serde_json::to_string(&ev_indexed).unwrap());
+        initial.push('\n');
+        for i in 0..indexed_non_audit {
+            initial.push_str(non_audit_lines[(case + i) % non_audit_lines.len()]);
+            initial.push('\n');
+        }
+        for _ in 0..indexed_broken {
+            initial.push_str("{broken indexed json\n");
+        }
+        mw_core::sensitive_file::write_protected_file_sync(&daily, initial.as_bytes()).unwrap();
+        index(dir.path());
+
+        let mut file = open_protected_file_for_append(&daily).unwrap().into_file();
+        writeln!(file, "{}", serde_json::to_string(&ev_tail).unwrap()).unwrap();
+        for i in 0..tail_non_audit {
+            writeln!(
+                file,
+                "{}",
+                non_audit_lines[(case + i + 1) % non_audit_lines.len()]
+            )
+            .unwrap();
+        }
+        for _ in 0..tail_broken {
+            writeln!(file, "{{broken tail json").unwrap();
+        }
+        file.flush().unwrap();
+
+        let redacted_sid =
+            mw_core::redaction::redact_audit_event(&ev_indexed, &custom_keys).session_id;
+        let filter_session = match filter_mode {
+            0 => None,
+            1 => Some(redacted_sid.as_str()),
+            _ => Some("sess-no-match"),
+        };
+
+        let skip = HashSet::new();
+        let indexed_page = read_tool_audit_events(
+            true,
+            &ToolAuditHistoryRequest {
+                log_dir: dir.path(),
+                retention_days: RETENTION,
+                tool_name: "__leakage_detection__",
+                session_id: filter_session,
+                redact_keys: &custom_keys,
+                skip_ids: &skip,
+                limit: 100,
+            },
+        )
+        .unwrap_or_else(|err| {
+            panic!("seed={seed:#x} case={case} indexed read unexpectedly fell back: {err:?}")
+        });
+
+        let fallback = rt
+            .block_on(mw_core::audit::load_tool_audit_history(
+                dir.path(),
+                RETENTION,
+                "__leakage_detection__",
+                filter_session,
+                &[],
+                100,
+                &custom_keys,
+            ))
+            .unwrap();
+
+        let indexed_ids: Vec<uuid::Uuid> = indexed_page.events.iter().map(|e| e.event_id).collect();
+        let fallback_ids: Vec<uuid::Uuid> = fallback.events.iter().map(|e| e.event_id).collect();
+        assert_eq!(
+            indexed_ids, fallback_ids,
+            "seed={seed:#x} case={case} filter={filter_session:?} indexed vs fallback events diverged"
+        );
+        let expected_malformed = indexed_non_audit + indexed_broken + tail_non_audit + tail_broken;
+        assert_eq!(
+            indexed_page.malformed_records, expected_malformed,
+            "seed={seed:#x} case={case} indexed malformed count mismatch"
+        );
+        assert_eq!(
+            fallback.malformed_records, expected_malformed,
+            "seed={seed:#x} case={case} fallback malformed count mismatch"
+        );
+    }
+}

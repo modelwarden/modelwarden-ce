@@ -263,6 +263,7 @@ fn decision_source_label(source: DecisionSource) -> &'static str {
         DecisionSource::Bearer => "bearer",
         DecisionSource::LegacySession => "legacy_session",
         DecisionSource::Extension => "extension",
+        DecisionSource::CoordinatorDelegated => "coordinator_delegated",
     }
 }
 

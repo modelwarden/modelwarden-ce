@@ -33,6 +33,50 @@ _REPORT_GUARD = None
 # B3: every report a test's watch sends, recorded instead of sent (base, kind, state, reason, thread).
 REPORTS: list[tuple] = []
 VERSION = "0.4.21"
+
+
+# Codex Windows port. While no hook launcher is proven here (native Windows), the
+# start verdict is amber hooks_launcher_unproven before any file check. Rows that test the file checks run with that
+# predicate off (file_checks_only), LauncherUnproven has the launcher's own rows, and the native rows expect it
+# (assert_start_ok). Others' access is granted with an access entry on Windows (D6), mode bits elsewhere.
+LAUNCHER_REASON_TEXT = "no hook launcher has been proven to start on native Windows"
+# Codex gives its children SystemRoot on Windows (Run 67 W9); without it a child cannot open a socket (WinError 10106).
+WINDOWS_ENV = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" and "SystemRoot" in os.environ else {}
+
+
+def file_checks_only(test: unittest.TestCase) -> None:
+    patcher = mock.patch.object(controller, "_hooks_launcher_unproven", return_value=False)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+def assert_start_ok(test: unittest.TestCase, verdict) -> None:
+    """The start verdict when every file check passes: current, or amber hooks_launcher_unproven while no launcher
+    is proven here."""
+    if controller._hooks_launcher_unproven():
+        test.assertEqual((verdict[0], getattr(verdict[1], "reason", None)), ("unconfirmed", "hooks_launcher_unproven"))
+    else:
+        test.assertEqual(verdict, ("current", None))
+
+
+def loosen(path: Path, *, read: bool, mode: int | None = None) -> None:
+    """Let other users read (read=True) or write the file: ``mode`` (default 0o644 or 0o666) on POSIX, an access
+    entry on Windows (D6)."""
+    if os.name == "nt":
+        grant = "*S-1-5-32-545:(R)" if read else "*S-1-1-0:(W)"
+        subprocess.run(["icacls", str(path), "/grant", grant], check=True, capture_output=True)
+    else:
+        os.chmod(path, mode if mode is not None else 0o644 if read else 0o666)
+
+
+def other_owner():
+    """This process no longer owns its files: its uid moved (POSIX), or SYSTEM put in the owner's place through the
+    real D6 reader (Windows)."""
+    if os.name == "nt":
+        rules = controller._hook_rules()
+        real = rules.windows_security
+        return mock.patch.object(rules, "windows_security", lambda handle: ("S-1-5-18", *real(handle)[1:]))
+    return mock.patch.object(controller.os, "getuid", return_value=os.getuid() + 1)
 FILES = {
     ".codex-plugin/plugin.json": '{"name": "modelwarden-codex", "version": "@V@"}\n',
     "hooks/hooks.json": "{}\n",
@@ -121,11 +165,11 @@ class Lab:
 
 class Facts(unittest.TestCase):
     def test_the_hook_home_is_the_one_the_hook_reads(self):
-        self.assertEqual(controller.hook_home({"CODEX_HOME": "/x/c", "HOME": "/x/h"}), Path("/x/c"))
-        self.assertEqual(controller.hook_home({"HOME": "/x/h"}), Path("/x/h/.codex"))
+        self.assertEqual(controller.hook_home({"CODEX_HOME": "/x/c", "HOME": "/x/h"}), Path("/x/c").absolute())
+        self.assertEqual(controller.hook_home({"HOME": "/x/h"}), Path("/x/h/.codex").absolute())
         self.assertIsNone(controller.hook_home({}))
         # MODELWARDEN_CODEX_HOME steers the controller, not the hook: the watch ignores it.
-        self.assertEqual(controller.hook_home({"MODELWARDEN_CODEX_HOME": "/x/m", "HOME": "/x/h"}), Path("/x/h/.codex"))
+        self.assertEqual(controller.hook_home({"MODELWARDEN_CODEX_HOME": "/x/m", "HOME": "/x/h"}), Path("/x/h/.codex").absolute())
 
     def test_state_files_read_as_missing_invalid_or_ok(self):
         lab = Lab(self)
@@ -174,6 +218,9 @@ class Facts(unittest.TestCase):
 
 
 class StartVerdict(unittest.TestCase):
+    def setUp(self) -> None:
+        file_checks_only(self)
+
     def verdict(self, lab: Lab, served) -> tuple[str, str | None]:
         return controller.hook_watch_start(lab.facts(), served)
 
@@ -384,6 +431,47 @@ class Capture:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
 
+class LauncherUnproven(unittest.TestCase):
+    """While no hook launcher is proven here, the start verdict is amber hooks_launcher_unproven
+    and never current; a refused state and hooks mode off keep their own verdicts, and the files are not looked at."""
+
+    def verdict(self, lab: Lab, served, *, windows: bool = True) -> tuple[str, str | None]:
+        facts = lab.facts()
+        with mock.patch.object(controller, "_on_windows", return_value=windows):
+            return controller.hook_watch_start(facts, served)
+
+    def assert_unproven(self, verdict) -> None:
+        state, line = verdict
+        self.assertEqual((state, line.reason), ("unconfirmed", "hooks_launcher_unproven"))
+        self.assertIn(LAUNCHER_REASON_TEXT, line)
+
+    def test_matching_files_and_proxy_are_amber_and_current_only_elsewhere(self):
+        lab = Lab(self)
+        lab.state()
+        self.assert_unproven(self.verdict(lab, lab.served()))
+        self.assertEqual(self.verdict(lab, lab.served(), windows=False), ("current", None))
+
+    def test_a_refused_state_is_still_state_refused(self):
+        lab = Lab(self)
+        lab.state()
+        facts = {**lab.facts(), "state": "refused"}
+        with mock.patch.object(controller, "_on_windows", return_value=True):
+            state, line = controller.hook_watch_start(facts, lab.served())
+        self.assertEqual((state, line.reason), ("unconfirmed", "state_refused"))
+
+    def test_hooks_mode_off_is_still_inactive(self):
+        lab = Lab(self)
+        lab.state("proxy")
+        self.assertEqual(self.verdict(lab, lab.served()), ("inactive", None))
+
+    def test_changed_files_still_read_as_launcher_unproven(self):
+        lab = Lab(self)
+        lab.state()
+        (lab.root / "hooks" / "run-hook.sh").write_text("#!/bin/sh\n# changed\n")
+        self.assert_unproven(self.verdict(lab, lab.served()))
+        self.assertEqual(self.verdict(lab, lab.served(), windows=False)[1].reason, "files_changed_since_enable")
+
+
 class FileRules(unittest.TestCase):
     """review #23589: the state and key are read with the hook's own rules, so the key never goes
     where the hook would not send it."""
@@ -409,11 +497,11 @@ class FileRules(unittest.TestCase):
         return controller.hook_watch_start(facts, controller.hook_watch_served(facts, self.lab.home))
 
     def test_control_a_private_state_and_key_fetch_once_with_the_key(self):
-        self.assertEqual(self.run_start(), ("current", None))
+        assert_start_ok(self, self.run_start())  # native row: amber where no launcher is proven
         self.assertEqual(self.capture.requests, ["Bearer mw-test-key"])
 
     def test_a_group_writable_state_is_not_trusted(self):
-        os.chmod(self.state, 0o664)
+        loosen(self.state, read=False, mode=0o664)  # group write only on POSIX
         state, line = self.run_start()
         self.assertEqual(state, "unconfirmed")
         self.assertIn("isn't trusted", line)
@@ -427,35 +515,33 @@ class FileRules(unittest.TestCase):
         self.assertEqual(self.capture.requests, [])
 
     def test_a_key_others_can_read_is_never_sent(self):
-        os.chmod(self.key, 0o644)
+        loosen(self.key, read=True)
         state, line = self.run_start()
         self.assertEqual(state, "unconfirmed")
         self.assertEqual(self.capture.requests, [])
 
     def test_files_owned_by_another_user_are_not_trusted(self):
-        # review #23598: the owner rule without root, by moving this process's uid.
-        other = os.getuid() + 1
-        with mock.patch.object(controller.os, "getuid", return_value=other):
+        # review #23598: the owner rule without root (other_owner: the uid moved, or SYSTEM as the owner on Windows).
+        with other_owner():
             state, line = self.run_start()
         self.assertEqual(state, "unconfirmed")
         self.assertIn("isn't trusted", line)
         self.assertEqual(self.capture.requests, [])
-        with self.assertRaises(controller.ControllerError) as raised, \
-                mock.patch.object(controller.os, "getuid", return_value=other):
+        with self.assertRaises(controller.ControllerError) as raised, other_owner():
             controller._owned_file_bytes(self.key, controller.HOOK_MAX_KEY_BYTES, private=True)
-        self.assertIn("owned by another user", raised.exception.message)
+        self.assertRegex(raised.exception.message, "owned by (another user|S-1-5-18)")
 
     def test_the_second_key_name_is_read_as_the_hook_reads_it(self):
         self.key.unlink()
         other = self.lab.home / "modelwarden" / "client-api-key"
         other.write_text("mw-other-key\n")
         os.chmod(other, 0o600)
-        self.assertEqual(self.run_start(), ("current", None))
+        assert_start_ok(self, self.run_start())
         self.assertEqual(self.capture.requests, ["Bearer mw-other-key"])
 
     def test_a_state_made_writable_mid_session_is_off(self):
         start = self.lab.facts()
-        os.chmod(self.state, 0o666)
+        loosen(self.state, read=False)
         state, line = controller.hook_watch_change(start, self.lab.facts())
         self.assertEqual(state, "off")
         self.assertIn("changeable by others", line)
@@ -475,6 +561,7 @@ class McpWiring(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        file_checks_only(self)
 
     def initialize(self) -> dict:
         response, _ = mcp._dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -603,6 +690,9 @@ class McpWiring(unittest.TestCase):
 class ReportReasons(unittest.TestCase):
     """B3: every session line carries the one wire reason the endpoint accepts for it."""
 
+    def setUp(self) -> None:
+        file_checks_only(self)
+
     def test_each_start_verdict_has_its_reason(self):
         lab = Lab(self)
         lab.state()
@@ -722,6 +812,8 @@ class ReportBody(unittest.TestCase):
         self.assertEqual((body_missing["state"], body_missing["mode"]), ("off", "hooks"))
         self.assertIn(body_missing["mode"], ("hooks", "both"))
 
+    @unittest.skipIf(controller._on_windows(), "D5: MODELWARDEN_CODEX_HOME is refused on native Windows "
+                                               "(test_windows_port's WindowsHomeRule asserts it)")
     def test_the_resolved_home_differs_only_when_the_controller_reads_another_home(self):
         lab = Lab(self)
         lab.state()
@@ -757,7 +849,7 @@ class ReportSend(unittest.TestCase):
                                                "type": "application/json", "body": self.body}])
 
     def test_a_key_others_can_read_is_never_sent(self):
-        os.chmod(self.key, 0o644)
+        loosen(self.key, read=True)
         self.assertIsNone(self.send())
         self.assertEqual(self.capture.posts, [])
 
@@ -771,6 +863,7 @@ class ReportWatch(unittest.TestCase):
     """B3 in the MCP watch: the start verdict, each transition, heartbeats and ended, on the watch thread."""
 
     def setUp(self) -> None:
+        file_checks_only(self)
         self.lab = Lab(self)
         self.out = io.StringIO()
         for patcher in (
@@ -857,6 +950,18 @@ class ReportWatch(unittest.TestCase):
             watch.report("heartbeat")
         self.assertEqual(calls, ["state", "state", "heartbeat"])
 
+    def test_with_no_launcher_proven_the_watch_never_turns_current(self):
+        # check_once never sets current, so the start's amber stays.
+        self.lab.state()
+        with mock.patch.object(controller, "_hooks_launcher_unproven", return_value=True), \
+                mock.patch.object(controller, "hook_report_send", lambda *_a: 204):
+            watch = self.watch(self.lab.served())
+            watch.check_start()
+            for _ in range(3):
+                watch.check_once()
+        state, line = watch.snapshot()
+        self.assertEqual((state, line.reason), ("unconfirmed", "hooks_launcher_unproven"))
+
     def test_a_reporter_fault_never_changes_the_sessions_line(self):
         self.lab.state()
         watch = self.watch(self.lab.served())
@@ -877,6 +982,10 @@ class ServerProcess(unittest.TestCase):
             for source in sorted((PLUGIN_DIR / "scripts").iterdir()):
                 if source.is_file():
                     (root / "scripts" / source.name).write_bytes(source.read_bytes())
+            (root / "hooks").mkdir()  # the controller reads files with the hook's own rules (D6 on Windows)
+            for source in sorted((PLUGIN_DIR / "hooks").iterdir()):
+                if source.is_file():
+                    (root / "hooks" / source.name).write_bytes(source.read_bytes())
             (root / ".codex-plugin").mkdir()
             (root / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "modelwarden-codex", "version": VERSION}))
             home = base / "codex"
@@ -889,7 +998,8 @@ class ServerProcess(unittest.TestCase):
             # The background refresh goes to a closed port, never a real proxy.
             env = {"PATH": os.environ.get("PATH", ""), "CODEX_HOME": str(home), "HOME": str(base),
                    "MODELWARDEN_BASE_URL": f"http://127.0.0.1:{closed_port()}",
-                   "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+                   "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8",
+                   **WINDOWS_ENV}
             messages = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -898,8 +1008,9 @@ class ServerProcess(unittest.TestCase):
                                   input="\n".join(json.dumps(m) for m in messages) + "\n", capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 0, done.stderr)
         bodies = [post["body"] for post in capture.posts]
+        reason = "hooks_launcher_unproven" if controller._hooks_launcher_unproven() else "older_enable"
         self.assertEqual([(b["kind"], b["state"], b["reason"]) for b in bodies],
-                         [("state", "unconfirmed", "older_enable"), ("ended", "unconfirmed", "older_enable")])
+                         [("state", "unconfirmed", reason), ("ended", "unconfirmed", reason)])
         self.assertEqual({post["path"] for post in capture.posts}, {"/v1/hooks/client-status"})
         self.assertEqual(len({(b["instance"], b["secret"]) for b in bodies}), 1, "one identity per process")
         self.assertEqual(bodies[0]["home"], bodies[0]["resolved_home"])
@@ -913,6 +1024,10 @@ class ServerProcess(unittest.TestCase):
             for source in sorted((PLUGIN_DIR / "scripts").iterdir()):
                 if source.is_file():
                     (root / "scripts" / source.name).write_bytes(source.read_bytes())
+            (root / "hooks").mkdir()  # the controller reads files with the hook's own rules (D6 on Windows)
+            for source in sorted((PLUGIN_DIR / "hooks").iterdir()):
+                if source.is_file():
+                    (root / "hooks" / source.name).write_bytes(source.read_bytes())
             (root / ".codex-plugin").mkdir()
             (root / ".codex-plugin" / "plugin.json").write_text(json.dumps({"name": "modelwarden-codex", "version": VERSION}))
             home = base / "codex"
@@ -923,7 +1038,8 @@ class ServerProcess(unittest.TestCase):
             )
             os.chmod(home / "modelwarden" / "hooks.json", 0o600)
             env = {"PATH": os.environ.get("PATH", ""), "CODEX_HOME": str(home), "HOME": str(base),
-                   "MODELWARDEN_BASE_URL": closed, "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+                   "MODELWARDEN_BASE_URL": closed, "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8",
+                   **WINDOWS_ENV}
             messages = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -936,7 +1052,8 @@ class ServerProcess(unittest.TestCase):
         lines = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
         self.assertEqual(lines[0]["id"], 1, "the initialize result comes before any notice")
         self.assertEqual(lines[0]["result"]["capabilities"]["logging"], {})
-        self.assertIn("enable it again", lines[0]["result"]["instructions"])
+        hint = LAUNCHER_REASON_TEXT if controller._hooks_launcher_unproven() else "enable it again"
+        self.assertIn(hint, lines[0]["result"]["instructions"])
         self.assertIn(2, [line.get("id") for line in lines])
 
 

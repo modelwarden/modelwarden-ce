@@ -357,6 +357,7 @@ pub struct StreamPipeline {
     /// The output cap the bridge lowered so this request fits the binding's
     /// window (Worker/Routing #6081); copied onto this stream's trace.
     context_fit: Option<mw_core::observability::ContextFit>,
+    context_window: Option<u64>,
     upstream_model: String,
     route_model: String,
     /// Canonical route key from alias-aware resolution (mirrored onto the
@@ -550,20 +551,9 @@ fn judge_reasoning(evaluation: &Evaluation, config: &ModelWardenConfig) -> Strin
 /// (`dlp_egress`, BUG-014-06).
 fn filter_sse_bytes_with_outbound_dlp(
     filter: &mut crate::dlp_inspect::OutboundDlpStreamFilter,
-    mut bytes: Vec<u8>,
+    bytes: Vec<u8>,
 ) -> Vec<u8> {
-    let frames = crate::stream_sse::drain_complete_sse_events(&mut bytes);
-    if frames.is_empty() {
-        return filter.filter_sse_event(bytes);
-    }
-    let mut out = Vec::with_capacity(frames.iter().map(Vec::len).sum::<usize>() + bytes.len());
-    for frame in frames {
-        out.extend(filter.filter_sse_event(frame));
-    }
-    if !bytes.is_empty() {
-        out.extend(filter.filter_sse_event(bytes));
-    }
-    out
+    filter.filter_sse_bytes(bytes)
 }
 
 pub use mw_core::approvals::ask_args_hash;
@@ -828,6 +818,7 @@ impl StreamPipeline {
             upstream_provider_name: String::new(),
             reasoning_effort: None,
             context_fit: None,
+            context_window: None,
             upstream_model: String::new(),
             route_model: String::new(),
             route_canonical: None,
@@ -885,6 +876,11 @@ impl StreamPipeline {
         observer: Option<crate::output_leakage::runtime::LeakageObserver>,
     ) -> Self {
         self.leakage = observer;
+        self
+    }
+
+    pub(crate) fn with_context_window(mut self, window: Option<u64>) -> Self {
+        self.context_window = window;
         self
     }
 
@@ -954,7 +950,10 @@ impl StreamPipeline {
         config: &ModelWardenConfig,
         summary: crate::dlp_inspect::OutboundDlpAuditSummary,
     ) {
-        let verdict = if summary.redacted_span_count > 0 {
+        let outbound_blocked = summary.action == mw_core::dlp::DlpScanAction::Block;
+        let verdict = if outbound_blocked {
+            "blocked"
+        } else if summary.redacted_span_count > 0 {
             "redacted"
         } else {
             "flagged"
@@ -969,6 +968,12 @@ impl StreamPipeline {
             .iter()
             .map(|cat| cat.as_str().to_string())
             .collect();
+        let final_action = if outbound_blocked {
+            format!("Deny (outbound DLP block: {})", categories.join(", "))
+        } else {
+            "Allow".into()
+        };
+        let risk_level = if outbound_blocked { "high" } else { "low" };
         let event = mw_core::types::AuditEvent {
             timestamp: chrono::Utc::now().to_rfc3339(),
             event_id: uuid::Uuid::new_v4(),
@@ -987,10 +992,11 @@ impl StreamPipeline {
             tool_args_redacted: json!({
                 "streaming": true,
                 "matched_rules": summary.matched_rules,
+                "outbound_blocked": outbound_blocked,
             }),
             heuristic_result: format!("dlp_{verdict}"),
-            final_action: "Allow".into(),
-            risk_level: "low".into(),
+            final_action,
+            risk_level: risk_level.into(),
             wire_format: self.wire_format.clone(),
             decision_source: "dlp_egress".into(),
             dlp_verdict: Some(verdict.to_string()),
@@ -1936,6 +1942,17 @@ impl StreamPipeline {
                 self.route_canonical
                     .clone()
                     .or_else(|| self.journal_route.clone()),
+            );
+            let estimated_context_tokens = self.token_usage.estimated_context_tokens();
+            crate::token_usage::record_session_context_usage(
+                self.safety.as_ref().and_then(|s| s.session_ledger.as_ref()),
+                self.allocation_session_explicit,
+                self.client_identity.as_deref(),
+                &self.upstream_provider_name,
+                &self.session_id,
+                estimated_context_tokens,
+                self.context_window,
+                config.completion_guard.mid_context_saturation_pct,
             );
             if let Some(write) = self.token_usage.prepare_success_write(&attribution) {
                 let completed = Arc::new(AtomicBool::new(false));

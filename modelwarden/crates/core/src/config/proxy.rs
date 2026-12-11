@@ -256,6 +256,10 @@ pub struct ProxyConfig {
     /// exactly as before.
     #[serde(default)]
     pub native_thinking_budgets: bool,
+    /// Once the first eligible binding in a routing group fails, prefer
+    /// healthy fallbacks that can send the exact requested thinking level.
+    #[serde(default)]
+    pub prefer_native_thinking_on_failover: bool,
     /// What a failover route presents to clients when its bindings support
     /// different levels (owner decision 2026-10-20, S8). `user_vocabulary` (the
     /// default) offers the six canonical levels and lets each binding round the
@@ -341,6 +345,7 @@ impl Default for ProxyConfig {
             thinking_rounding_tie: crate::thinking::RoundingTie::default(),
             thinking_vocabulary: crate::thinking::ThinkingVocabulary::default(),
             native_thinking_budgets: false,
+            prefer_native_thinking_on_failover: false,
             client_discovery: ClientDiscoveryConfig::default(),
             session_modes: SessionModesConfig::default(),
         }
@@ -413,6 +418,26 @@ mod tests {
         assert!(round_tripped.native_thinking_budgets);
         assert!(
             serde_json::from_str::<ProxyConfig>(r#"{"native_thinking_budgets": "yes"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn prefer_native_thinking_on_failover_defaults_off_and_round_trips() {
+        let omitted: ProxyConfig = serde_json::from_str("{}").unwrap();
+        assert!(!omitted.prefer_native_thinking_on_failover);
+        assert!(!ProxyConfig::default().prefer_native_thinking_on_failover);
+        let saved = serde_json::to_value(&omitted).unwrap();
+        assert_eq!(saved["prefer_native_thinking_on_failover"], false);
+
+        let on: ProxyConfig =
+            serde_json::from_str(r#"{"prefer_native_thinking_on_failover": true}"#).unwrap();
+        assert!(on.prefer_native_thinking_on_failover);
+        let serialized = serde_json::to_string(&on).unwrap();
+        let round_tripped: ProxyConfig = serde_json::from_str(&serialized).unwrap();
+        assert!(round_tripped.prefer_native_thinking_on_failover);
+        assert!(
+            serde_json::from_str::<ProxyConfig>(r#"{"prefer_native_thinking_on_failover": "yes"}"#)
+                .is_err()
         );
     }
 

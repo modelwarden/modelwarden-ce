@@ -2506,7 +2506,7 @@ impl JudgeFileGuard<'_> {
     }
 
     /// §0a step 5's refusal: in a shared temporary folder, but not provably
-    /// the agent's own plain file (its own reason key, Ledger #12815).
+    /// the agent's own plain file (its own reason key, review #12815).
     fn refuse_not_own_temp(&self, requested: &str) -> WrapperAccessError {
         self.refuse_requested_as(
             JudgeFileRefusal::NotOwnTempFile,
@@ -2953,7 +2953,10 @@ impl JudgeFileGuard<'_> {
             (content, cut || forced_tail_cut, Some(kept))
         } else {
             (
-                mw_core::redaction::nested_field_overlay(&redacted_base, &self.redact_keys),
+                mw_core::redaction::nested_field_overlay_for_judge(
+                    &redacted_base,
+                    &self.redact_keys,
+                ),
                 false,
                 None,
             )
@@ -4996,7 +4999,8 @@ fn bounded_overlay_kept_with(
     // `bounded` is a prefix of `joined`: its first lines, cut at a character
     // boundary.
     debug_assert!(joined.starts_with(bounded.as_str()));
-    let content = mw_core::redaction::nested_field_overlay_prefix(&joined, redact_keys, kept);
+    let content =
+        mw_core::redaction::nested_field_overlay_prefix_for_judge(&joined, redact_keys, kept);
     (content, cut, kept)
 }
 

@@ -494,7 +494,7 @@ pub struct CommandFacts {
     pub executions: Vec<Execution>,
     pub derived: DerivedFacts,
     pub completeness: Completeness,
-    /// D-10 repair (2026-11-10, Ledger #14556, review #14646 and #14665): the
+    /// D-10 repair (2026-11-10, review #14556, review #14646 and #14665): the
     /// operands of the command's `cd`s when every command the walker reads
     /// that can move the shell's folder is a `cd` with one literal absolute
     /// operand; empty when nothing can move the folder. `None` when anything

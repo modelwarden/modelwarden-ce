@@ -278,6 +278,7 @@ async fn messages_completion(
             cooldown_excluded,
             time_excluded_entries,
             capability_snapshots,
+            all_bindings_disabled,
             ..
         } = resolution;
         // Never-attempted bindings, classified ONCE at resolution time so the
@@ -296,6 +297,12 @@ async fn messages_completion(
         );
 
         if providers.is_empty() {
+            if all_bindings_disabled {
+                return crate::response::all_bindings_disabled_response(
+                    route_canonical.as_deref().unwrap_or(&model),
+                    WireProtocol::Messages,
+                );
+            }
             if !time_excluded_names.is_empty() {
                 crate::handlers::record_exclusion_skips(
                     &state,

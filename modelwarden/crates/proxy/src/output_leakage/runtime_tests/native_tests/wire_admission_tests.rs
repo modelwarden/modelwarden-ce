@@ -248,10 +248,10 @@ async fn output_leakage_wire_admission_keeps_selected_source_policy_and_one_sign
                     let entries = config.route.get_mut("fixture").unwrap();
                     entries[0].name = "selected".into();
                     entries[0].model = format!("selected-{}", uuid::Uuid::new_v4());
-                    entries[0].priority = 2;
+                    entries[0].priority = 1;
                     let mut dormant = entries[0].clone();
                     dormant.name = "unselected-binding".into();
-                    dormant.priority = 1;
+                    dormant.priority = 2;
                     dormant.format = serde_json::from_value(json!(alternate)).unwrap();
                     dormant.endpoint.push_str("/unavailable");
                     entries.push(dormant);

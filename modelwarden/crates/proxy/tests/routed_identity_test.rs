@@ -482,6 +482,77 @@ async fn routed_explicit_session_rows_carry_identity() {
     }
 }
 
+#[tokio::test]
+async fn every_hook_client_keeps_its_terminals_distinct_in_audit_and_logs() {
+    let fixture = start().await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut terminals = Vec::new();
+    for (index, client) in [
+        "claude-code",
+        "codex",
+        "opencode",
+        "pi",
+        "zcode",
+        "vibe",
+        "antigravity",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cwd = native_dir(&format!("/var/tmp/mw-wavec/{client}"));
+        let host = format!("fixture-{client}");
+        for terminal in 0..2 {
+            let session_id = format!(
+                "{:08x}-0000-4000-8000-000000000001",
+                index * 2 + terminal + 1
+            );
+            let (tool, input) = if client == "codex" {
+                ("exec_command", json!({"cmd": "echo wave-c"}))
+            } else {
+                ("Read", json!({"file_path": "wave-c.txt"}))
+            };
+            let response = http
+                .post(format!("{}/v1/hooks/tool-call", fixture.proxy_url))
+                .bearer_auth(CLIENT_KEY)
+                .json(&json!({
+                    "client": client,
+                    "session_id": session_id,
+                    "tool_use_id": "wave-c-terminal-fixture",
+                    "tool_name": tool,
+                    "tool_input": input,
+                    "cwd": cwd,
+                    "host": host
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{client}");
+            terminals.push((session_id, client, cwd.clone(), host.clone()));
+        }
+    }
+
+    let audit_events = settled(&fixture.built.audit_store).await;
+    let mut seen_keys = std::collections::HashSet::new();
+    for (session_id, client, cwd, host) in terminals {
+        let rows = rows_for(&audit_events, &session_id);
+        assert_eq!(rows.len(), 1, "{client} terminal {session_id}");
+        let row = rows[0];
+        let identity = identity_json(row);
+        assert_eq!(identity["client"], client);
+        assert_eq!(identity["cwd"], cwd);
+        assert_eq!(identity["host"], host);
+        let key = format!("s:{session_id}");
+        assert!(
+            seen_keys.insert(key.clone()),
+            "distinct terminal key expected for {client} terminal {session_id}"
+        );
+    }
+}
+
 /// The display-only identity headers stay with ModelWarden: the provider
 /// never learns the client's machine, folder or terminal name from them.
 /// Before the fix every `x-modelwarden-*` header was forwarded (found

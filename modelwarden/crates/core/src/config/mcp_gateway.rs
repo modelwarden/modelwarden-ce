@@ -2,7 +2,54 @@ use crate::credentials::SecretReference;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Per-server entry for the MCP stdio gateway.
+/// Transport used by the MCP gateway to reach a configured MCP server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerTransport {
+    /// Local child process communicating over newline-delimited JSON-RPC stdio.
+    #[default]
+    Stdio,
+    /// Remote MCP server speaking Streamable HTTP (`POST` JSON or `text/event-stream`,
+    /// tracking `Mcp-Session-Id` and sending `DELETE` on session close).
+    StreamableHttp,
+    /// Legacy remote MCP server speaking HTTP SSE (`GET` SSE stream advertising
+    /// a same-origin `event: endpoint` + `POST` JSON-RPC requests).
+    Sse,
+}
+
+impl McpServerTransport {
+    pub fn is_stdio(&self) -> bool {
+        matches!(self, Self::Stdio)
+    }
+
+    pub fn is_remote(&self) -> bool {
+        !self.is_stdio()
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Redact query/fragment components of a URL for safe `Debug` output.
+pub(crate) fn redacted_url_for_debug(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(mut url) => {
+            if url.query().is_some() {
+                url.set_query(Some("[REDACTED]"));
+            }
+            if url.fragment().is_some() {
+                url.set_fragment(None);
+            }
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        Err(_) => "[INVALID_URL]".to_string(),
+    }
+}
+
+/// Per-server entry for the MCP gateway (stdio child or remote HTTP/SSE).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerConfig {
@@ -10,22 +57,55 @@ pub struct McpServerConfig {
     /// and in the qualified tool name `{name}:{tool}`.
     pub name: String,
 
-    /// Child argv. `command[0]` is the executable; the rest are arguments.
+    /// Transport mode (`stdio` default, `streamable_http`, or `sse`).
+    #[serde(default, skip_serializing_if = "McpServerTransport::is_stdio")]
+    pub transport: McpServerTransport,
+
+    /// Child argv (`stdio` transport only). `command[0]` is the executable;
+    /// the rest are arguments.
     pub command: Vec<String>,
 
-    /// External values for selected argv indices. Referenced positions in
-    /// `command` must contain an empty placeholder. Applied at child startup.
+    /// External values for selected argv indices (`stdio` transport only).
+    /// Referenced positions in `command` must contain an empty placeholder.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub command_refs: BTreeMap<usize, SecretReference>,
 
-    /// Explicit environment allowlist passed to the child on top of a
-    /// minimal PATH/HOME base. The child NEVER inherits the gateway's full
-    /// environment (no `MW_*` or license state leakage).
+    /// Explicit environment allowlist passed to the child (`stdio` transport
+    /// only) on top of a minimal PATH/HOME base. The child NEVER inherits the
+    /// gateway's full environment (no `MW_*` or license state leakage).
     pub env: BTreeMap<String, String>,
 
-    /// External environment values. A key must not also occur in `env`.
+    /// External environment values (`stdio` transport only). A key must not
+    /// also occur in `env`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env_refs: BTreeMap<String, SecretReference>,
+
+    /// Remote MCP endpoint URL (`streamable_http` or `sse` transport only).
+    /// Must use `https://` unless `allow_loopback` is true and the target is
+    /// a loopback host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+
+    /// Optional Bearer authentication secret reference for remote transports.
+    /// Applied as `Authorization: Bearer <secret>` at session startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_ref: Option<SecretReference>,
+
+    /// Additional literal HTTP headers sent on remote MCP requests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+
+    /// External secret-backed HTTP headers sent on remote MCP requests.
+    /// Header names must not collide case-insensitively with `headers` or
+    /// `auth_ref`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers_refs: BTreeMap<String, SecretReference>,
+
+    /// Explicitly opt in to loopback remote MCP URLs (including local
+    /// `http://127.0.0.1:...` / `http://localhost:...`). Disabled by default
+    /// so remote MCP configs fail closed against localhost SSRF.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_loopback: bool,
 
     /// Tool name denylist for this server (denylist wildcard style: `*` is
     /// a wildcard segment, everything else is a literal match). Denied
@@ -41,12 +121,19 @@ pub struct McpServerConfig {
 
 impl std::fmt::Debug for McpServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let debug_url = self.url.as_deref().map(redacted_url_for_debug);
         f.debug_struct("McpServerConfig")
             .field("name", &self.name)
+            .field("transport", &self.transport)
             .field("command", &"[REDACTED]")
             .field("command_refs", &"[REFERENCES]")
             .field("env", &"[REDACTED]")
             .field("env_refs", &"[REFERENCES]")
+            .field("url", &debug_url)
+            .field("auth_ref", &self.auth_ref.as_ref().map(|_| "[REFERENCE]"))
+            .field("headers", &"[REDACTED]")
+            .field("headers_refs", &"[REFERENCES]")
+            .field("allow_loopback", &self.allow_loopback)
             .field("tools_deny", &self.tools_deny)
             .field("evaluate", &self.evaluate)
             .finish()
@@ -57,10 +144,16 @@ impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            transport: McpServerTransport::Stdio,
             command: Vec::new(),
             command_refs: BTreeMap::new(),
             env: BTreeMap::new(),
             env_refs: BTreeMap::new(),
+            url: None,
+            auth_ref: None,
+            headers: BTreeMap::new(),
+            headers_refs: BTreeMap::new(),
+            allow_loopback: false,
             tools_deny: Vec::new(),
             evaluate: "pipeline".to_string(),
         }
@@ -372,5 +465,56 @@ mod tests {
         )
         .unwrap();
         assert!(config.validate().is_empty());
+    }
+
+    #[test]
+    fn remote_transport_configs_validate_and_redact_debug() {
+        let config: McpGatewayConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "servers": [
+                    {
+                        "name": "remote-http",
+                        "transport": "streamable_http",
+                        "url": "https://mcp.example.test/v1?api_key=super-secret-token",
+                        "auth_ref": {"kind": "environment", "name": "MCP_TOKEN"},
+                        "headers": {"X-Custom": "secret-header-val"},
+                        "headers_refs": {"X-Api-Key": {"kind": "environment", "name": "MCP_KEY"}}
+                    },
+                    {
+                        "name": "local-sse",
+                        "transport": "sse",
+                        "url": "http://127.0.0.1:8090/sse",
+                        "allow_loopback": true
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(config.validate().is_empty(), "{:?}", config.validate());
+        let debug_text = format!("{:?}", config.servers[0]);
+        assert!(!debug_text.contains("super-secret-token"), "{debug_text}");
+        assert!(!debug_text.contains("secret-header-val"), "{debug_text}");
+        assert!(!debug_text.contains("MCP_TOKEN"), "{debug_text}");
+        assert!(!debug_text.contains("MCP_KEY"), "{debug_text}");
+    }
+
+    #[test]
+    fn remote_transport_rejects_imds_loopback_and_plaintext_http() {
+        for bad in [
+            r#"{"name":"a","transport":"streamable_http","url":"http://mcp.example.test/mcp"}"#,
+            r#"{"name":"b","transport":"streamable_http","url":"https://169.254.169.254/latest"}"#,
+            r#"{"name":"c","transport":"sse","url":"http://127.0.0.1:8080/sse"}"#,
+            r#"{"name":"d","transport":"sse","url":"https://127.0.0.1:8080/sse"}"#,
+            r#"{"name":"e","transport":"streamable_http","url":"https://mcp.example.test/mcp","command":["echo"]}"#,
+            r#"{"name":"f","transport":"stdio","command":["echo"],"url":"https://mcp.example.test/mcp"}"#,
+        ] {
+            let config: McpGatewayConfig =
+                serde_json::from_str(&format!(r#"{{"enabled":true,"servers":[{bad}]}}"#)).unwrap();
+            assert!(
+                !config.validate().is_empty(),
+                "expected validation failure for {bad}"
+            );
+        }
     }
 }

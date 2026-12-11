@@ -1,6 +1,6 @@
 {
   "name": "modelwarden-codex",
-  "version": "0.4.23",
+  "version": "0.4.24",
   "description": "Use ModelWarden models in Codex, inspect redacted status, and run explicit preview-confirmed management actions.",
   "author": {
     "name": "ModelWarden"

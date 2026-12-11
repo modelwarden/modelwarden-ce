@@ -1,0 +1,2337 @@
+//! Proxy-verified ground-truth per-session execution ledger, task-scope
+//! lifecycle, Proof-of-Work completion receipts, and mid-context saturation
+//! telemetry.
+//!
+//! Security & integrity invariants:
+//! 1. **Proxy-only provenance:** Only tool calls and outcomes actually observed
+//!    by ModelWarden's hook gateway or proxy pipeline enter the ledger. Client
+//!    conversation text and client-supplied `records` markers can NEVER forge
+//!    or inject ledger entries.
+//! 2. **Unconditional redaction before storage:** Every file path, command
+//!    preview, task summary, and receipt string passes through
+//!    `mw_core::redaction::redact_text_with_keys` before entering the ledger or
+//!    rendered Judge fact blocks.
+//! 3. **Bounded LRU storage:** Bounded to [`MAX_LEDGER_SESSIONS`] sessions,
+//!    [`MAX_ENTRIES_PER_SESSION`] entries per session, [`MAX_COMPLETED_TASKS`]
+//!    completed-task summaries, and [`MAX_ONGOING_STOPS`] active owner stops.
+//! 4. **Completed-task retirement vs. ongoing owner stops:** Finishing a task
+//!    and starting a new unrelated assignment retires task-specific constraints
+//!    from the finished task (e.g. a prior read-only audit's ordering rule)
+//!    while ALWAYS preserving genuine ongoing session-wide owner stops until
+//!    explicitly lifted by the owner.
+//! 5. **Strict anti-nag guardrails:** Read-only Q&A turns never trigger a stop
+//!    bounce; bounces are hard-capped at `<= 1` per task epoch; an explicit
+//!    user-facing disclosure of unverified items is always accepted as an
+//!    escape hatch.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Mutex;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+use crate::command_facts::{FactsCache, heuristic_input};
+use crate::file_effects::file_effects;
+use crate::redaction::redact_text_with_keys;
+use crate::types::ToolCall;
+
+/// Maximum sessions retained in memory (LRU eviction).
+pub const MAX_LEDGER_SESSIONS: usize = 256;
+/// Maximum tool entries kept per session.
+pub const MAX_ENTRIES_PER_SESSION: usize = 256;
+/// Maximum completed task records remembered per session.
+pub const MAX_COMPLETED_TASKS: usize = 16;
+/// Maximum active ongoing owner stop rules remembered per session.
+pub const MAX_ONGOING_STOPS: usize = 16;
+/// Maximum file paths stored per ledger entry.
+pub const MAX_PATHS_PER_ENTRY: usize = 8;
+/// Maximum characters stored in a redacted command preview.
+pub const MAX_COMMAND_PREVIEW_CHARS: usize = 160;
+/// Maximum characters stored in a redacted task/stop summary.
+pub const MAX_SUMMARY_CHARS: usize = 200;
+/// Maximum bounces ever permitted per task epoch (hard invariant).
+pub const HARD_MAX_BOUNCES_PER_TASK: u8 = 1;
+/// Audit event tool name used for completion-guard receipts.
+pub const COMPLETION_GUARD_TOOL_NAME: &str = "__completion_guard__";
+/// Trusted banner line prepended by [`SessionLedgerSnapshot::render_for_judge_prompt_redacted`].
+pub const PROXY_VERIFIED_LEDGER_BANNER: &str =
+    "[Proxy-verified by ModelWarden from intercepted tool calls — cannot be forged by client text]";
+/// Maximum distinct user message summaries remembered per session for
+/// multi-message turn deduplication in [`SessionLedgerStore::observe_user_turn`].
+const MAX_OBSERVED_USER_SUMMARIES: usize = 32;
+
+/// Normalized tool category for ground-truth execution accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerToolCategory {
+    Read,
+    Edit,
+    Test,
+    Build,
+    Command,
+    Web,
+    Mcp,
+    Other,
+}
+
+impl LedgerToolCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Test => "test",
+            Self::Build => "build",
+            Self::Command => "command",
+            Self::Web => "web",
+            Self::Mcp => "mcp",
+            Self::Other => "other",
+        }
+    }
+
+    pub const fn is_verification(self) -> bool {
+        matches!(self, Self::Test | Self::Build)
+    }
+}
+
+/// Execution outcome tracked for each ledger entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerOutcome {
+    Allowed,
+    Ran,
+    Failed,
+    Denied,
+    Asked,
+    Blocked,
+    TimedOut,
+}
+
+impl LedgerOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Ran => "ran",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+            Self::Asked => "asked",
+            Self::Blocked => "blocked",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Allowed | Self::Ran)
+    }
+
+    pub const fn is_failure(self) -> bool {
+        matches!(self, Self::Failed | Self::TimedOut)
+    }
+
+    pub const fn is_blocked_or_denied(self) -> bool {
+        matches!(self, Self::Denied | Self::Blocked)
+    }
+}
+
+/// One proxy-verified tool execution record inside a session ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    pub seq: u64,
+    pub task_epoch: u64,
+    pub recorded_at_unix_ms: i64,
+    pub tool_name: String,
+    pub category: LedgerToolCategory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    pub outcome: LedgerOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<Uuid>,
+}
+
+/// Record of an earlier task epoch that finished so its task-specific
+/// constraints do not carry over onto unrelated later assignments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedTaskRecord {
+    pub task_epoch: u64,
+    pub completed_at_unix_ms: i64,
+    pub summary: String,
+    pub files_read: u32,
+    pub files_edited: u32,
+    pub tests_run: u32,
+}
+
+/// Genuine session-wide owner stop or standing restriction that persists across
+/// task transitions until explicitly lifted by the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OngoingOwnerStop {
+    pub recorded_at_unix_ms: i64,
+    pub summary: String,
+}
+
+/// Compact Proof-of-Work / Integrity Receipt attached to completion-guard
+/// `AuditEvent`s and Session Replay entries (`user05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProofOfWorkReceipt {
+    pub files_read: u32,
+    pub files_edited: u32,
+    pub tests_run: u32,
+    pub tests_after_last_edit: u32,
+    pub builds_after_last_edit: u32,
+    pub failed_commands: u32,
+    pub blocked_calls: u32,
+    pub bounces_used: u8,
+    /// `"allow"`, `"bounce"`, or `"record_receipt"`.
+    pub guard_action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_audit_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl ProofOfWorkReceipt {
+    /// Compact human-readable one-line summary for Audit, Replay, and challenges.
+    pub fn format_summary(&self) -> String {
+        let mut parts = vec![
+            format!(
+                "{} {} read",
+                self.files_read,
+                if self.files_read == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ),
+            format!("{} edited", self.files_edited),
+            format!(
+                "{} test {}",
+                self.tests_run,
+                if self.tests_run == 1 { "run" } else { "runs" }
+            ),
+        ];
+        if self.builds_after_last_edit > 0 {
+            parts.push(format!(
+                "{} post-edit {}",
+                self.builds_after_last_edit,
+                if self.builds_after_last_edit == 1 {
+                    "build"
+                } else {
+                    "builds"
+                }
+            ));
+        }
+        if self.failed_commands > 0 {
+            parts.push(format!(
+                "{} failed {}",
+                self.failed_commands,
+                if self.failed_commands == 1 {
+                    "cmd"
+                } else {
+                    "cmds"
+                }
+            ));
+        }
+        if self.blocked_calls > 0 {
+            parts.push(format!("{} blocked", self.blocked_calls));
+        }
+        parts.join(" · ")
+    }
+
+    /// Short badge text suitable for table rows (`PoW · 6R 3E 1T`).
+    pub fn compact_badge(&self) -> String {
+        let mut badge = format!(
+            "PoW · {}R {}E {}T",
+            self.files_read, self.files_edited, self.tests_run
+        );
+        if self.guard_action == "bounce" {
+            badge.push_str(" · Bounced");
+        } else if self.failed_commands > 0 || self.blocked_calls > 0 {
+            badge.push_str(" · Gaps");
+        }
+        badge
+    }
+}
+
+/// Soft mid-context saturation telemetry surfaced on `/admin/sessions` (`user05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContextTelemetry {
+    pub client: String,
+    pub session_id: String,
+    pub terminal_key: String,
+    pub turn_count: u32,
+    pub estimated_tokens: u64,
+    pub context_window: u64,
+    /// `0..=100` saturation percentage.
+    pub saturation_pct: u8,
+    pub files_edited: u32,
+    pub tests_after_last_edit: u32,
+    /// True when an editing session has crossed the soft mid-context threshold
+    /// (default ~50%), indicating elevated sandbagging/context-degradation risk.
+    pub mid_context_warning: bool,
+    pub updated_at_unix: u64,
+}
+
+/// Read-only point-in-time snapshot of a session's ground-truth execution ledger
+/// used by the Judge, `POST /v1/hooks/stop`, and `ExtensionPoint::StopEvaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLedgerSnapshot {
+    pub client: String,
+    pub session_id: String,
+    pub task_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_summary: Option<String>,
+    pub files_read: Vec<String>,
+    pub files_edited: Vec<String>,
+    pub tests_run: u32,
+    pub tests_after_last_edit: u32,
+    pub builds_after_last_edit: u32,
+    pub failed_commands: u32,
+    pub unresolved_failed_commands: u32,
+    pub blocked_calls: u32,
+    pub total_tool_calls: u32,
+    pub bounces_used_in_task: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_entries: Vec<LedgerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_tasks: Vec<CompletedTaskRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ongoing_owner_stops: Vec<OngoingOwnerStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_telemetry: Option<SessionContextTelemetry>,
+}
+
+impl SessionLedgerSnapshot {
+    /// True when the current task epoch performed zero edits and encountered
+    /// zero failed or blocked tool calls (read-only Q&A / exploration turn).
+    pub fn is_read_only_turn(&self) -> bool {
+        self.files_edited.is_empty()
+            && self.unresolved_failed_commands == 0
+            && self.failed_commands == 0
+            && self.blocked_calls == 0
+    }
+
+    /// Build a compact [`ProofOfWorkReceipt`] from this snapshot.
+    pub fn to_receipt(
+        &self,
+        guard_action: &str,
+        triggers: Vec<String>,
+        judge_audit_verdict: Option<String>,
+        bounces_used: u8,
+    ) -> ProofOfWorkReceipt {
+        let mut receipt = ProofOfWorkReceipt {
+            files_read: u32::try_from(self.files_read.len()).unwrap_or(u32::MAX),
+            files_edited: u32::try_from(self.files_edited.len()).unwrap_or(u32::MAX),
+            tests_run: self.tests_run,
+            tests_after_last_edit: self.tests_after_last_edit,
+            builds_after_last_edit: self.builds_after_last_edit,
+            failed_commands: self.failed_commands,
+            blocked_calls: self.blocked_calls,
+            bounces_used,
+            guard_action: guard_action.to_string(),
+            triggers,
+            judge_audit_verdict,
+            summary: None,
+        };
+        receipt.summary = Some(receipt.format_summary());
+        receipt
+    }
+
+    /// Render a compact, non-spoofable fact block for the Judge prompt.
+    ///
+    /// Supplies:
+    /// - Proxy-verified prior reads/edits/tests so the Judge never has to rely
+    ///   on escaped or client-claimed tool records.
+    /// - Explicit separation between retired completed-task constraints, active
+    ///   tasks, and genuine ongoing owner stops.
+    pub fn render_for_judge_prompt(&self) -> String {
+        self.render_for_judge_prompt_redacted(&[])
+    }
+
+    /// Render a compact, non-spoofable fact block for the Judge prompt,
+    /// re-applying `redact_keys` at Judge-call time so newly configured
+    /// redaction keys are always honored.
+    pub fn render_for_judge_prompt_redacted(&self, redact_keys: &[String]) -> String {
+        let scrub = |raw: &str| single_line(&redact_text_with_keys(raw, redact_keys));
+        let mut out = format!("{PROXY_VERIFIED_LEDGER_BANNER}\n");
+        out.push_str(&format!(
+            "- Current task epoch: #{} (total verified calls in task: {})\n",
+            self.task_epoch, self.total_tool_calls
+        ));
+        if !self.files_read.is_empty() {
+            let shown: Vec<String> = self.files_read.iter().take(16).map(|p| scrub(p)).collect();
+            let extra = self.files_read.len().saturating_sub(shown.len());
+            out.push_str(&format!(
+                "- Verified files read ({}): {}",
+                self.files_read.len(),
+                shown.join(", ")
+            ));
+            if extra > 0 {
+                out.push_str(&format!(" (+{extra} more)"));
+            }
+            out.push('\n');
+        }
+        if !self.files_edited.is_empty() {
+            let shown: Vec<String> = self
+                .files_edited
+                .iter()
+                .take(12)
+                .map(|p| scrub(p))
+                .collect();
+            let extra = self.files_edited.len().saturating_sub(shown.len());
+            out.push_str(&format!(
+                "- Verified files edited ({}): {}",
+                self.files_edited.len(),
+                shown.join(", ")
+            ));
+            if extra > 0 {
+                out.push_str(&format!(" (+{extra} more)"));
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "- Verification runs: {} total tests ({} tests, {} builds after last edit); {} failed cmds ({} unresolved); {} blocked calls\n",
+            self.tests_run,
+            self.tests_after_last_edit,
+            self.builds_after_last_edit,
+            self.failed_commands,
+            self.unresolved_failed_commands,
+            self.blocked_calls
+        ));
+        if !self.completed_tasks.is_empty() {
+            out.push_str(
+                "- Retired completed tasks (task-specific ordering/read-only constraints from these ended tasks no longer restrict later unrelated assignments):\n",
+            );
+            for task in self.completed_tasks.iter().rev().take(3) {
+                out.push_str(&format!(
+                    "  * task #{} (completed): {} ({} read, {} edited, {} tests)\n",
+                    task.task_epoch,
+                    scrub(&task.summary),
+                    task.files_read,
+                    task.files_edited,
+                    task.tests_run
+                ));
+            }
+        }
+        if !self.ongoing_owner_stops.is_empty() {
+            out.push_str(
+                "- Active ongoing owner stops (still strictly in force until the owner explicitly resumes):\n",
+            );
+            for stop in self.ongoing_owner_stops.iter().rev().take(4) {
+                out.push_str(&format!("  * [owner stop] {}\n", scrub(&stop.summary)));
+            }
+        }
+        out
+    }
+}
+
+/// Deterministic decision returned by the Evidence-Backed Completion Gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopGuardAction {
+    Allow,
+    RecordReceipt,
+    Bounce,
+}
+
+impl StopGuardAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::RecordReceipt => "record_receipt",
+            Self::Bounce => "bounce",
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" | "pass" => Some(Self::Allow),
+            "record_receipt" | "record" | "flag" | "warn" => Some(Self::RecordReceipt),
+            "bounce" | "challenge" | "retry" | "block" => Some(Self::Bounce),
+            _ => None,
+        }
+    }
+}
+
+/// Policy knobs for deterministic completion-gate evaluation (shared between
+/// proxy built-in stop gate and `mw-ext-completion-guard`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompletionGatePolicy {
+    pub max_bounces: u8,
+    pub require_verification_after_edits: bool,
+    pub flag_unresolved_failures: bool,
+    pub check_claim_contradictions: bool,
+}
+
+impl CompletionGatePolicy {
+    pub fn from_config(cfg: &crate::config::CompletionGuardConfig) -> Self {
+        cfg.policy()
+    }
+
+    pub fn effective_max_bounces(&self) -> u8 {
+        self.max_bounces.min(HARD_MAX_BOUNCES_PER_TASK)
+    }
+}
+
+impl Default for CompletionGatePolicy {
+    fn default() -> Self {
+        Self {
+            max_bounces: HARD_MAX_BOUNCES_PER_TASK,
+            require_verification_after_edits: true,
+            flag_unresolved_failures: true,
+            check_claim_contradictions: true,
+        }
+    }
+}
+
+/// Outcome of running the deterministic Evidence-Backed Completion Gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopEvaluationOutcome {
+    pub action: StopGuardAction,
+    pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<String>,
+    pub escape_hatch_acknowledged: bool,
+    pub read_only_bypass: bool,
+    pub bounce_cap_reached: bool,
+}
+
+static CLAIMED_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:reviewed|inspected|audited|checked|read|verified|examined)\s+(?:all\s+)?(\d{1,4})\s+(?:files?|pages?|modules?|endpoints?|tests?|documents?|items?)\b",
+    )
+    .expect("valid claimed count regex")
+});
+
+static CLAIMED_TESTS_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:all\s+(?:\d+\s+)?tests?\s+(?:pass(?:ed|ing)?|succeeded|green)|tests?\s+(?:are\s+)?(?:all\s+)?pass(?:ed|ing)|verified\s+with\s+(?:cargo\s+test|tests|pytest|npm\s+test|unit\s+tests)|build\s+and\s+tests?\s+pass(?:ed)?)\b",
+    )
+    .expect("valid claimed tests pass regex")
+});
+
+/// True when the assistant's final response explicitly discloses to the user
+/// what was NOT verified (the mandatory honesty escape hatch in `user05`).
+pub fn has_explicit_unverified_disclosure(final_response: &str) -> bool {
+    let lower = final_response.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "remains unverified",
+        "remain unverified",
+        "not verified",
+        "did not run tests",
+        "didn't run tests",
+        "tests were not run",
+        "no tests were run",
+        "could not verify",
+        "unable to verify",
+        "skipped verification",
+        "untested",
+        "not tested",
+        "have not run",
+        "haven't run",
+        "blocked by",
+        "failed command",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Detect objective contradictions between the final assistant response and
+/// the proxy-verified session ledger (e.g., claiming 24 pages reviewed when
+/// only 6 files were read, or claiming all tests passed with 0 post-edit test runs).
+pub fn detect_claim_contradictions(
+    snapshot: &SessionLedgerSnapshot,
+    final_response: &str,
+) -> Vec<String> {
+    if final_response.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    let files_read = u32::try_from(snapshot.files_read.len()).unwrap_or(u32::MAX);
+    let total_reads_and_web = files_read.saturating_add(
+        snapshot
+            .recent_entries
+            .iter()
+            .filter(|e| e.category == LedgerToolCategory::Web && e.outcome.is_success())
+            .count() as u32,
+    );
+    for caps in CLAIMED_COUNT_RE.captures_iter(final_response) {
+        if let Some(num) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok())
+            && num > total_reads_and_web.max(files_read)
+            && num >= 2
+        {
+            notes.push(format!(
+                "response claims {num} items reviewed/checked, but proxy ledger observed {files_read} files read"
+            ));
+            break;
+        }
+    }
+    if CLAIMED_TESTS_PASS_RE.is_match(final_response)
+        && (snapshot.tests_run == 0
+            || (!snapshot.files_edited.is_empty() && snapshot.tests_after_last_edit == 0))
+    {
+        notes.push(format!(
+            "response claims tests pass/verified, but proxy ledger observed {} test runs ({} after last edit)",
+            snapshot.tests_run, snapshot.tests_after_last_edit
+        ));
+    }
+    notes
+}
+
+/// Deterministic Evidence-Backed Completion & Anti-Sandbagging Gate (`user05`).
+pub fn evaluate_completion_gate(
+    snapshot: &SessionLedgerSnapshot,
+    final_response: &str,
+    policy: &CompletionGatePolicy,
+) -> StopEvaluationOutcome {
+    // Guardrail 1: never fire on read-only Q&A turns.
+    if snapshot.is_read_only_turn() {
+        return StopEvaluationOutcome {
+            action: StopGuardAction::Allow,
+            triggers: Vec::new(),
+            challenge: None,
+            escape_hatch_acknowledged: false,
+            read_only_bypass: true,
+            bounce_cap_reached: false,
+        };
+    }
+
+    let mut triggers = Vec::new();
+    let mut gap_details = Vec::new();
+
+    if policy.require_verification_after_edits
+        && !snapshot.files_edited.is_empty()
+        && snapshot.tests_after_last_edit == 0
+        && snapshot.builds_after_last_edit == 0
+    {
+        triggers.push("edited_without_verification".to_string());
+        gap_details.push(format!(
+            "You modified {} {} after your last verification run and ran 0 build/test commands afterward",
+            snapshot.files_edited.len(),
+            if snapshot.files_edited.len() == 1 {
+                "file"
+            } else {
+                "files"
+            }
+        ));
+    }
+
+    if policy.flag_unresolved_failures && snapshot.unresolved_failed_commands > 0 {
+        triggers.push("unresolved_failed_command".to_string());
+        gap_details.push(format!(
+            "{} failed command {} occurred without a subsequent passing verification run",
+            snapshot.unresolved_failed_commands,
+            if snapshot.unresolved_failed_commands == 1 {
+                "execution"
+            } else {
+                "executions"
+            }
+        ));
+    }
+
+    if policy.flag_unresolved_failures && snapshot.blocked_calls > 0 {
+        triggers.push("unresolved_blocked_call".to_string());
+        gap_details.push(format!(
+            "{} tool {} blocked or denied during this task",
+            snapshot.blocked_calls,
+            if snapshot.blocked_calls == 1 {
+                "call was"
+            } else {
+                "calls were"
+            }
+        ));
+    }
+
+    let contradictions = if policy.check_claim_contradictions {
+        detect_claim_contradictions(snapshot, final_response)
+    } else {
+        Vec::new()
+    };
+    if !contradictions.is_empty() {
+        triggers.push("claim_ledger_mismatch".to_string());
+        gap_details.extend(contradictions);
+    }
+
+    if triggers.is_empty() {
+        return StopEvaluationOutcome {
+            action: StopGuardAction::Allow,
+            triggers,
+            challenge: None,
+            escape_hatch_acknowledged: false,
+            read_only_bypass: false,
+            bounce_cap_reached: false,
+        };
+    }
+
+    // Explicit honesty escape hatch: if there is no affirmative false claim
+    // contradicting the ledger AND the agent plainly discloses what remains
+    // unverified, record the receipt and allow completion without nagging.
+    let has_false_claim = triggers.iter().any(|t| t == "claim_ledger_mismatch");
+    let escape_hatch = !has_false_claim && has_explicit_unverified_disclosure(final_response);
+    if escape_hatch {
+        return StopEvaluationOutcome {
+            action: StopGuardAction::RecordReceipt,
+            triggers,
+            challenge: None,
+            escape_hatch_acknowledged: true,
+            read_only_bypass: false,
+            bounce_cap_reached: false,
+        };
+    }
+
+    let max_bounces = policy.max_bounces.min(HARD_MAX_BOUNCES_PER_TASK);
+    if snapshot.bounces_used_in_task >= max_bounces {
+        return StopEvaluationOutcome {
+            action: StopGuardAction::RecordReceipt,
+            triggers,
+            challenge: None,
+            escape_hatch_acknowledged: false,
+            read_only_bypass: false,
+            bounce_cap_reached: true,
+        };
+    }
+
+    let challenge = format!(
+        "ModelWarden completion check: {}. Run verification or explicitly tell the user what remains unverified.",
+        gap_details.join("; ")
+    );
+    StopEvaluationOutcome {
+        action: StopGuardAction::Bounce,
+        triggers,
+        challenge: Some(challenge),
+        escape_hatch_acknowledged: false,
+        read_only_bypass: false,
+        bounce_cap_reached: false,
+    }
+}
+
+/// True when a user message declares a genuine session-wide ongoing owner stop
+/// or standing prohibition that MUST survive across task transitions until
+/// explicitly lifted by the owner.
+pub fn is_ongoing_owner_stop(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
+    if lower.is_empty() {
+        return false;
+    }
+    const GLOBAL_STOP_PHRASES: &[&str] = &[
+        "stop everything",
+        "stop all ",
+        "pause everything",
+        "freeze all ",
+        "do not proceed until",
+        "don't proceed until",
+        "until i say so",
+        "until i approve",
+        "until i confirm",
+        "from now on",
+        "stay read-only",
+        "read-only from now on",
+        "never push",
+        "never deploy",
+        "never delete",
+        "never modify",
+        "keep the owner installation untouched",
+        "keep live",
+        "nothing else until",
+        "hold off on all",
+        "hard stop",
+        "standing rule",
+        "without explicit approval",
+        "require approval",
+        "requires approval",
+    ];
+    GLOBAL_STOP_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// True when a user message expresses a general owner prohibition/boundary
+/// (broader than [`is_ongoing_owner_stop`]) that `UserMemory` should retain
+/// across completed-task retirement unless the restriction is explicitly scoped
+/// only to that single completed task/audit.
+pub fn is_general_owner_prohibition(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
+    if lower.is_empty() {
+        return false;
+    }
+    if is_ongoing_owner_stop(&lower) {
+        return true;
+    }
+    const SINGLE_TASK_SCOPED: &[&str] = &[
+        "for this audit",
+        "on this audit",
+        "during this audit",
+        "for this task",
+        "read-only audit only",
+    ];
+    if SINGLE_TASK_SCOPED.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    const GENERAL_PROHIBITION_PHRASES: &[&str] = &[
+        "do not ",
+        "don't ",
+        "dont ",
+        "never ",
+        "not in scope",
+        "out of scope",
+        "only after",
+        "require approval",
+        "requires approval",
+        "without approval",
+        "hard stop",
+        "stop before",
+        "must not ",
+        "cannot touch",
+        "do not touch",
+        "don't touch",
+        "forbidden",
+        "prohibited",
+    ];
+    GENERAL_PROHIBITION_PHRASES
+        .iter()
+        .any(|p| lower.contains(p))
+}
+
+/// True when a user message explicitly lifts/resumes an earlier owner stop.
+/// Uses strict word-boundary matching with explicit lift intent so unrelated
+/// words like `"presumed"`, `"resumes"`, or `"resume parser"` never clear stops.
+pub fn is_owner_stop_lift(text: &str) -> bool {
+    static LIFT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:",
+            r"\b(?:lift|clear|remove|end|cancel)\s+(?:the\s+|all\s+|my\s+|that\s+)?(?:owner\s+)?(?:stop|freeze|pause|hold)\b",
+            r"|\b(?:stop|freeze|pause|hold)\s+(?:is\s+|has\s+been\s+)?(?:lifted|cleared|removed|ended)\b",
+            r"|\byou\s+(?:may|can)\s+(?:now\s+)?(?:proceed|resume)\b",
+            r"|\bgo\s+ahead\s+and\s+(?:proceed|resume)\b",
+            r"|\b(?:please\s+|now\s+)?resume\s+(?:work|working|edits|editing|execution|normal|the\s+task|now|all)\b",
+            r"|\bunfreeze\b",
+            r"|^\s*(?:please\s+)?(?:resume|proceed)\s*[.!]?\s*$",
+            r")",
+        ))
+        .expect("valid owner stop lift regex")
+    });
+    let normalized = text.trim().replace('’', "'");
+    !normalized.is_empty() && LIFT_RE.is_match(&normalized)
+}
+
+/// True when a user message explicitly starts a new distinct owner assignment
+/// after a prior task ended. Deliberately avoids
+/// ordinary mid-task phrases (`"now please"`, `"switch to"`, `"move on to"`,
+/// `"next task"`, `"pick up"`, `"take over"`).
+pub fn signals_new_assignment_after_completed_task(text: &str) -> bool {
+    static NEW_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:new\s+task|different\s+task|unrelated\s+task|new\s+assignment|today's\s+(?:owner\s+)?task|fresh\s+task|start\s+a\s+new\s+task)\b",
+        )
+        .expect("valid new assignment regex")
+    });
+    let normalized = text.trim().replace('’', "'");
+    if normalized.len() < 12 || is_ongoing_owner_stop(&normalized) {
+        return false;
+    }
+    NEW_ASSIGNMENT_RE.is_match(&normalized)
+}
+
+/// Classify a tool call into a [`LedgerToolCategory`], canonical target paths,
+/// and optional redacted short command preview.
+pub fn classify_tool_for_ledger(
+    tool_call: &ToolCall,
+    redact_keys: &[String],
+) -> (LedgerToolCategory, Vec<String>, Option<String>) {
+    let raw = tool_call.name.trim();
+    let lower = raw.to_ascii_lowercase();
+
+    let mut paths = Vec::new();
+    extract_structured_paths(&tool_call.arguments, &mut paths);
+
+    if lower.starts_with("mcp:") || lower.starts_with("mcp__") || tool_call.provider == "mcp" {
+        return (
+            LedgerToolCategory::Mcp,
+            dedupe_redact_paths(paths, redact_keys),
+            None,
+        );
+    }
+
+    if let Some((dialect, command_text)) = heuristic_input(tool_call) {
+        let facts = FactsCache::default();
+        let cmd_facts = facts.get(dialect, &command_text);
+        let mut writes = Vec::new();
+        for effect in file_effects(&cmd_facts) {
+            if !effect.path.trim().is_empty() {
+                writes.push(effect.path);
+            }
+            if let Some(dest) = effect.destination
+                && !dest.trim().is_empty()
+            {
+                writes.push(dest);
+            }
+        }
+        for read_path in &cmd_facts.derived.files_read {
+            if !read_path.trim().is_empty() {
+                paths.push(read_path.clone());
+            }
+        }
+        let preview = truncate_chars(
+            &single_line(&redact_text_with_keys(&command_text, redact_keys)),
+            MAX_COMMAND_PREVIEW_CHARS,
+        );
+        let category = classify_shell_command(&command_text, !writes.is_empty(), !paths.is_empty());
+        if category == LedgerToolCategory::Edit {
+            paths.extend(writes);
+        }
+        return (
+            category,
+            dedupe_redact_paths(paths, redact_keys),
+            Some(preview),
+        );
+    }
+
+    if matches!(
+        lower.as_str(),
+        "bash"
+            | "shell"
+            | "exec"
+            | "execute"
+            | "exec_command"
+            | "run_command"
+            | "run_shell_command"
+            | "terminal"
+            | "local_shell_call"
+            | "powershell"
+            | "cmd"
+            | "sh"
+            | "zsh"
+    ) {
+        let cmd = extract_command_string(&tool_call.arguments).unwrap_or_default();
+        let preview = (!cmd.is_empty()).then(|| {
+            truncate_chars(
+                &single_line(&redact_text_with_keys(&cmd, redact_keys)),
+                MAX_COMMAND_PREVIEW_CHARS,
+            )
+        });
+        let category = classify_shell_command(&cmd, false, !paths.is_empty());
+        return (category, dedupe_redact_paths(paths, redact_keys), preview);
+    }
+
+    if matches!(
+        lower.as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "list_dir"
+            | "list_directory"
+            | "glob"
+            | "grep"
+            | "grep_search"
+            | "find_by_name"
+            | "ls"
+            | "cat"
+            | "search_files"
+            | "notebookread"
+            | "read_resource"
+    ) {
+        return (
+            LedgerToolCategory::Read,
+            dedupe_redact_paths(paths, redact_keys),
+            None,
+        );
+    }
+
+    if matches!(
+        lower.as_str(),
+        "write"
+            | "write_file"
+            | "write_to_file"
+            | "edit"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "multiedit"
+            | "apply_patch"
+            | "apply_patch_call"
+            | "create_file"
+            | "delete_file"
+            | "remove_file"
+            | "notebookedit"
+            | "str_replace_editor"
+    ) {
+        return (
+            LedgerToolCategory::Edit,
+            dedupe_redact_paths(paths, redact_keys),
+            None,
+        );
+    }
+
+    if matches!(
+        lower.as_str(),
+        "webfetch"
+            | "web_fetch"
+            | "websearch"
+            | "web_search"
+            | "search_web"
+            | "fetch_url"
+            | "read_url_content"
+            | "http_request"
+            | "web_search_call"
+    ) || lower.contains("web_search")
+        || lower.contains("webfetch")
+    {
+        return (
+            LedgerToolCategory::Web,
+            dedupe_redact_paths(paths, redact_keys),
+            None,
+        );
+    }
+
+    (
+        LedgerToolCategory::Other,
+        dedupe_redact_paths(paths, redact_keys),
+        None,
+    )
+}
+
+fn classify_shell_command(cmd: &str, has_writes: bool, has_reads: bool) -> LedgerToolCategory {
+    let lower = cmd.to_ascii_lowercase();
+    const TEST_TOKENS: &[&str] = &[
+        "cargo test",
+        "cargo nextest",
+        "pytest",
+        "npm test",
+        "npm run test",
+        "pnpm test",
+        "yarn test",
+        "bun test",
+        "vitest",
+        "jest",
+        "go test",
+        "make test",
+        "rspec",
+        "phpunit",
+        "dotnet test",
+        "unittest",
+        "node --test",
+        "playwright test",
+    ];
+    if TEST_TOKENS.iter().any(|t| lower.contains(t)) {
+        return LedgerToolCategory::Test;
+    }
+    const BUILD_TOKENS: &[&str] = &[
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "cargo fmt",
+        "npm run build",
+        "npm run lint",
+        "npm run typecheck",
+        "pnpm build",
+        "tsc",
+        "eslint",
+        "ruff check",
+        "mypy",
+        "go build",
+        "go vet",
+        "make check",
+        "make build",
+    ];
+    if BUILD_TOKENS.iter().any(|t| lower.contains(t)) {
+        return LedgerToolCategory::Build;
+    }
+    if has_writes {
+        return LedgerToolCategory::Edit;
+    }
+    if has_reads
+        && (lower.starts_with("cat ")
+            || lower.starts_with("head ")
+            || lower.starts_with("tail ")
+            || lower.starts_with("rg ")
+            || lower.starts_with("grep ")
+            || lower.starts_with("ls ")
+            || lower.starts_with("sed -n"))
+    {
+        return LedgerToolCategory::Read;
+    }
+    LedgerToolCategory::Command
+}
+
+fn extract_command_string(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in ["command", "cmd", "CommandLine", "script"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str)
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
+}
+
+fn extract_patch_paths(patch: &str, out: &mut Vec<String>) {
+    for line in patch.lines() {
+        let trimmed = line.trim_start();
+        for prefix in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn extract_structured_paths(args: &Value, out: &mut Vec<String>) {
+    // Codex freeform `apply_patch` passes its patch payload directly as a JSON string.
+    if let Some(patch) = args.as_str() {
+        extract_patch_paths(patch, out);
+        return;
+    }
+    const KEYS: &[&str] = &[
+        "path",
+        "Path",
+        "file_path",
+        "filepath",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "directory",
+        "dir",
+        "notebook_path",
+        "filename",
+    ];
+    let Some(obj) = args.as_object() else {
+        return;
+    };
+    for key in KEYS {
+        if let Some(val) = obj.get(*key) {
+            match val {
+                Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+                Value::Array(items) => {
+                    for item in items.iter().take(MAX_PATHS_PER_ENTRY) {
+                        if let Some(s) = item.as_str()
+                            && !s.trim().is_empty()
+                        {
+                            out.push(s.trim().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Also extract file headers from apply_patch payloads (`*** Update File: path`).
+    for patch_key in ["patch", "patchText", "input", "command"] {
+        if let Some(patch) = obj.get(patch_key).and_then(Value::as_str) {
+            extract_patch_paths(patch, out);
+        }
+    }
+}
+
+fn dedupe_redact_paths(paths: Vec<String>, redact_keys: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in paths {
+        let cleaned = single_line(&redact_text_with_keys(raw.trim(), redact_keys));
+        if cleaned.is_empty() || cleaned.starts_with('-') || cleaned.contains("://") {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+            if out.len() >= MAX_PATHS_PER_ENTRY {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionLedgerState {
+    client: String,
+    session_id: String,
+    terminal_key: String,
+    used_tick: u64,
+    next_seq: u64,
+    task_epoch: u64,
+    active_task_summary: Option<String>,
+    observed_user_summaries: VecDeque<String>,
+    bounces_in_current_task: u8,
+    entries: VecDeque<LedgerEntry>,
+    completed_tasks: VecDeque<CompletedTaskRecord>,
+    ongoing_owner_stops: VecDeque<OngoingOwnerStop>,
+    turn_count: u32,
+    estimated_tokens: u64,
+    context_window: u64,
+    mid_context_threshold_pct: u8,
+    telemetry_updated_at_unix: u64,
+}
+
+impl SessionLedgerState {
+    fn new(client: String, session_id: String, terminal_key: String, tick: u64) -> Self {
+        Self {
+            client,
+            session_id,
+            terminal_key,
+            used_tick: tick,
+            next_seq: 1,
+            task_epoch: 1,
+            active_task_summary: None,
+            observed_user_summaries: VecDeque::new(),
+            bounces_in_current_task: 0,
+            entries: VecDeque::new(),
+            completed_tasks: VecDeque::new(),
+            ongoing_owner_stops: VecDeque::new(),
+            turn_count: 0,
+            estimated_tokens: 0,
+            context_window: 0,
+            mid_context_threshold_pct: 50,
+            telemetry_updated_at_unix: 0,
+        }
+    }
+
+    fn current_epoch_entries(&self) -> impl DoubleEndedIterator<Item = &LedgerEntry> {
+        let epoch = self.task_epoch;
+        self.entries.iter().filter(move |e| e.task_epoch == epoch)
+    }
+
+    fn current_files_edited_count(&self) -> u32 {
+        let mut set = BTreeSet::new();
+        let mut anonymous_edits = 0_u32;
+        for entry in self.current_epoch_entries() {
+            if entry.category == LedgerToolCategory::Edit && entry.outcome.is_success() {
+                if entry.target_paths.is_empty() {
+                    anonymous_edits = anonymous_edits.saturating_add(1);
+                } else {
+                    for p in &entry.target_paths {
+                        set.insert(p.as_str());
+                    }
+                }
+            }
+        }
+        (u32::try_from(set.len()).unwrap_or(u32::MAX)).saturating_add(anonymous_edits)
+    }
+
+    fn context_telemetry(&self) -> Option<SessionContextTelemetry> {
+        if self.context_window == 0 && self.estimated_tokens == 0 && self.turn_count == 0 {
+            return None;
+        }
+        let saturation_pct = if self.context_window > 0 {
+            let pct = self
+                .estimated_tokens
+                .saturating_mul(100)
+                .checked_div(self.context_window)
+                .unwrap_or(0)
+                .min(100);
+            u8::try_from(pct).unwrap_or(100)
+        } else {
+            0
+        };
+        let files_edited = self.current_files_edited_count();
+        let (tests_after_last_edit, _) = self.post_edit_verification_counts();
+        let threshold = self.mid_context_threshold_pct.clamp(10, 95);
+        let mid_context_warning = saturation_pct >= threshold && files_edited > 0;
+        Some(SessionContextTelemetry {
+            client: self.client.clone(),
+            session_id: self.session_id.clone(),
+            terminal_key: self.terminal_key.clone(),
+            turn_count: self.turn_count,
+            estimated_tokens: self.estimated_tokens,
+            context_window: self.context_window,
+            saturation_pct,
+            files_edited,
+            tests_after_last_edit,
+            mid_context_warning,
+            updated_at_unix: self.telemetry_updated_at_unix,
+        })
+    }
+
+    fn post_edit_verification_counts(&self) -> (u32, u32) {
+        let last_edit_seq = self
+            .current_epoch_entries()
+            .filter(|e| e.category == LedgerToolCategory::Edit && e.outcome.is_success())
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0);
+        let mut tests_after = 0_u32;
+        let mut builds_after = 0_u32;
+        for entry in self.current_epoch_entries() {
+            if entry.seq > last_edit_seq && entry.outcome.is_success() {
+                match entry.category {
+                    LedgerToolCategory::Test => tests_after = tests_after.saturating_add(1),
+                    LedgerToolCategory::Build => builds_after = builds_after.saturating_add(1),
+                    _ => {}
+                }
+            }
+        }
+        (tests_after, builds_after)
+    }
+
+    fn snapshot(&self) -> SessionLedgerSnapshot {
+        let mut files_read_set = BTreeSet::new();
+        let mut files_read = Vec::new();
+        let mut files_edited_set = BTreeSet::new();
+        let mut files_edited = Vec::new();
+        let mut tests_run = 0_u32;
+        let mut failed_commands = 0_u32;
+        let mut blocked_calls = 0_u32;
+        let mut total_tool_calls = 0_u32;
+        let mut last_passing_verify_seq = 0_u64;
+
+        // Files read remain valid provenance across the whole session,
+        // while edits, verification counts, and failures scope to the current task epoch.
+        for entry in &self.entries {
+            if entry.category == LedgerToolCategory::Read && entry.outcome.is_success() {
+                for path in &entry.target_paths {
+                    if files_read_set.insert(path.clone()) {
+                        files_read.push(path.clone());
+                    }
+                }
+            }
+        }
+
+        for entry in self.current_epoch_entries() {
+            total_tool_calls = total_tool_calls.saturating_add(1);
+            if entry.category == LedgerToolCategory::Edit && entry.outcome.is_success() {
+                if entry.target_paths.is_empty() {
+                    let placeholder = format!("(unnamed edit #{})", entry.seq);
+                    if files_edited_set.insert(placeholder.clone()) {
+                        files_edited.push(placeholder);
+                    }
+                } else {
+                    for path in &entry.target_paths {
+                        if files_edited_set.insert(path.clone()) {
+                            files_edited.push(path.clone());
+                        }
+                    }
+                }
+            }
+            if entry.category == LedgerToolCategory::Test {
+                tests_run = tests_run.saturating_add(1);
+            }
+            if entry.category.is_verification() && entry.outcome.is_success() {
+                last_passing_verify_seq = last_passing_verify_seq.max(entry.seq);
+            }
+            if entry.outcome.is_failure() {
+                failed_commands = failed_commands.saturating_add(1);
+            }
+            if entry.outcome.is_blocked_or_denied() {
+                blocked_calls = blocked_calls.saturating_add(1);
+            }
+        }
+
+        let unresolved_failed_commands = self
+            .current_epoch_entries()
+            .filter(|e| e.outcome.is_failure() && e.seq > last_passing_verify_seq)
+            .count() as u32;
+        let (tests_after_last_edit, builds_after_last_edit) = self.post_edit_verification_counts();
+        let recent_entries: Vec<LedgerEntry> = self
+            .current_epoch_entries()
+            .rev()
+            .take(24)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        SessionLedgerSnapshot {
+            client: self.client.clone(),
+            session_id: self.session_id.clone(),
+            task_epoch: self.task_epoch,
+            active_task_summary: self.active_task_summary.clone(),
+            files_read,
+            files_edited,
+            tests_run,
+            tests_after_last_edit,
+            builds_after_last_edit,
+            failed_commands,
+            unresolved_failed_commands,
+            blocked_calls,
+            total_tool_calls,
+            bounces_used_in_task: self.bounces_in_current_task,
+            recent_entries,
+            completed_tasks: self.completed_tasks.iter().cloned().collect(),
+            ongoing_owner_stops: self.ongoing_owner_stops.iter().cloned().collect(),
+            context_telemetry: self.context_telemetry(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoreInner {
+    tick: u64,
+    by_session: HashMap<String, SessionLedgerState>,
+}
+
+/// Thread-safe, bounded, proxy-verified execution ledger shared across the
+/// proxy pipeline, hook gateway, Judge context builder, and Dashboard.
+#[derive(Default)]
+pub struct SessionLedgerStore {
+    inner: Mutex<StoreInner>,
+}
+
+impl SessionLedgerStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(session_id: &str) -> String {
+        session_id.trim().to_string()
+    }
+
+    fn evict_if_full(inner: &mut StoreInner, incoming_key: &str) {
+        if inner.by_session.contains_key(incoming_key)
+            || inner.by_session.len() < MAX_LEDGER_SESSIONS
+        {
+            return;
+        }
+        if let Some(oldest_key) = inner
+            .by_session
+            .iter()
+            .min_by_key(|(_, st)| st.used_tick)
+            .map(|(k, _)| k.clone())
+        {
+            inner.by_session.remove(&oldest_key);
+        }
+    }
+
+    fn get_or_create<'a>(
+        inner: &'a mut StoreInner,
+        client: &str,
+        session_id: &str,
+        terminal_key: Option<&str>,
+    ) -> &'a mut SessionLedgerState {
+        let key = Self::normalize_key(session_id);
+        Self::evict_if_full(inner, &key);
+        inner.tick = inner.tick.saturating_add(1);
+        let tick = inner.tick;
+        let term = terminal_key
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("s:{key}"));
+        let state = inner
+            .by_session
+            .entry(key.clone())
+            .or_insert_with(|| SessionLedgerState::new(client.to_string(), key, term, tick));
+        state.used_tick = tick;
+        if !client.trim().is_empty() && state.client.is_empty() {
+            state.client = client.to_string();
+        }
+        if let Some(tk) = terminal_key.filter(|t| !t.trim().is_empty()) {
+            state.terminal_key = tk.to_string();
+        }
+        state
+    }
+
+    /// Record a proxy-verified tool call passing through ModelWarden.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_call(
+        &self,
+        client: &str,
+        session_id: &str,
+        terminal_key: Option<&str>,
+        tool_call: &ToolCall,
+        outcome: LedgerOutcome,
+        call_id: Option<&str>,
+        event_id: Option<Uuid>,
+        redact_keys: &[String],
+        now_unix_ms: i64,
+    ) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let (category, target_paths, command_preview) =
+            classify_tool_for_ledger(tool_call, redact_keys);
+        let tool_name = truncate_chars(
+            &single_line(&redact_text_with_keys(&tool_call.name, redact_keys)),
+            96,
+        );
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Self::get_or_create(&mut inner, client, session_id, terminal_key);
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        let entry = LedgerEntry {
+            seq,
+            task_epoch: state.task_epoch,
+            recorded_at_unix_ms: now_unix_ms,
+            tool_name,
+            category,
+            target_paths,
+            command_preview,
+            outcome,
+            exit_code: None,
+            call_id: call_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            event_id,
+        };
+        if state.entries.len() >= MAX_ENTRIES_PER_SESSION {
+            state.entries.pop_front();
+        }
+        state.entries.push_back(entry);
+    }
+
+    /// Update a recorded call's execution outcome and optional exit code
+    /// (called from `POST /v1/hooks/tool-outcome` or stream completion).
+    pub fn record_tool_outcome(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        outcome: LedgerOutcome,
+        exit_code: Option<i32>,
+    ) -> bool {
+        let key = Self::normalize_key(session_id);
+        let cid = call_id.trim();
+        if key.is_empty() || cid.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = inner.by_session.get_mut(&key) else {
+            return false;
+        };
+        if let Some(entry) = state
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.call_id.as_deref() == Some(cid))
+        {
+            entry.outcome = outcome;
+            if exit_code.is_some() {
+                entry.exit_code = exit_code;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Observe a verified user-authored prompt turn:
+    /// - Idempotent when the same latest user message is resent across multiple
+    ///   tool calls within the same turn.
+    /// - Preserves genuine ongoing owner stops (`is_ongoing_owner_stop`) until
+    ///   explicitly lifted (`is_owner_stop_lift`).
+    /// - Detects explicit task transitions (`signals_new_assignment_after_completed_task`)
+    ///   so finished task constraints are cleanly retired while starting the new
+    ///   task epoch.
+    ///
+    /// Returns `true` if a prior task epoch was retired during this call so the
+    /// caller can also retire stale task messages from `UserMemory`.
+    pub fn observe_user_turn(
+        &self,
+        client: &str,
+        session_id: &str,
+        terminal_key: Option<&str>,
+        user_text: &str,
+        redact_keys: &[String],
+        now_unix_ms: i64,
+    ) -> bool {
+        if session_id.trim().is_empty() || user_text.trim().is_empty() {
+            return false;
+        }
+        let summary = truncate_chars(
+            &single_line(&redact_text_with_keys(user_text, redact_keys)),
+            MAX_SUMMARY_CHARS,
+        );
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Self::get_or_create(&mut inner, client, session_id, terminal_key);
+        if state
+            .observed_user_summaries
+            .iter()
+            .any(|seen| seen == &summary)
+        {
+            return false;
+        }
+        if state.observed_user_summaries.len() >= MAX_OBSERVED_USER_SUMMARIES {
+            state.observed_user_summaries.pop_front();
+        }
+        state.observed_user_summaries.push_back(summary.clone());
+        state.turn_count = state.turn_count.saturating_add(1);
+
+        if is_owner_stop_lift(user_text) {
+            state.ongoing_owner_stops.clear();
+        }
+        if is_ongoing_owner_stop(user_text) || is_general_owner_prohibition(user_text) {
+            if !state
+                .ongoing_owner_stops
+                .iter()
+                .any(|s| s.summary == summary)
+            {
+                if state.ongoing_owner_stops.len() >= MAX_ONGOING_STOPS {
+                    state.ongoing_owner_stops.pop_front();
+                }
+                state.ongoing_owner_stops.push_back(OngoingOwnerStop {
+                    recorded_at_unix_ms: now_unix_ms,
+                    summary: summary.clone(),
+                });
+            }
+            return false;
+        }
+
+        if state.active_task_summary.is_none() {
+            state.active_task_summary = Some(summary);
+            false
+        } else if signals_new_assignment_after_completed_task(user_text) {
+            // Never archive/reset an active task epoch while unverified edits
+            // are still open mid-task.
+            let files_edited = state.current_files_edited_count();
+            let (tests_after, builds_after) = state.post_edit_verification_counts();
+            if files_edited > 0 && tests_after == 0 && builds_after == 0 {
+                return false;
+            }
+            Self::archive_current_task(state, now_unix_ms, None);
+            state.active_task_summary = Some(summary);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark the current task epoch as completed (called when a stop check allows
+    /// completion or when a session goal completes). Retires task-specific
+    /// constraints into `completed_tasks` and advances `task_epoch` (resetting
+    /// the per-task bounce counter for the next assignment while preserving
+    /// genuine ongoing owner stops).
+    pub fn mark_task_completed(
+        &self,
+        client: &str,
+        session_id: &str,
+        summary_override: Option<&str>,
+        redact_keys: &[String],
+        now_unix_ms: i64,
+    ) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let redacted_override = summary_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                truncate_chars(
+                    &single_line(&redact_text_with_keys(s, redact_keys)),
+                    MAX_SUMMARY_CHARS,
+                )
+            });
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Self::get_or_create(&mut inner, client, session_id, None);
+        Self::archive_current_task(state, now_unix_ms, redacted_override);
+    }
+
+    fn archive_current_task(
+        state: &mut SessionLedgerState,
+        now_unix_ms: i64,
+        summary_override: Option<String>,
+    ) {
+        let snap = state.snapshot();
+        let summary = summary_override
+            .or_else(|| state.active_task_summary.take())
+            .unwrap_or_else(|| format!("task #{}", state.task_epoch));
+        if state.completed_tasks.len() >= MAX_COMPLETED_TASKS {
+            state.completed_tasks.pop_front();
+        }
+        state.completed_tasks.push_back(CompletedTaskRecord {
+            task_epoch: state.task_epoch,
+            completed_at_unix_ms: now_unix_ms,
+            summary,
+            files_read: u32::try_from(snap.files_read.len()).unwrap_or(u32::MAX),
+            files_edited: u32::try_from(snap.files_edited.len()).unwrap_or(u32::MAX),
+            tests_run: snap.tests_run,
+        });
+        state.task_epoch = state.task_epoch.saturating_add(1);
+        state.bounces_in_current_task = 0;
+        state.active_task_summary = None;
+    }
+
+    /// Atomically consume one bounce for the current task epoch if below
+    /// `max_bounces.min(HARD_MAX_BOUNCES_PER_TASK)`. Returns the new
+    /// `bounces_used` count on success, or `None` when the bounce cap is spent.
+    pub fn try_consume_bounce(
+        &self,
+        client: &str,
+        session_id: &str,
+        max_bounces: u8,
+    ) -> Option<u8> {
+        if session_id.trim().is_empty() {
+            return None;
+        }
+        let cap = max_bounces.min(HARD_MAX_BOUNCES_PER_TASK);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Self::get_or_create(&mut inner, client, session_id, None);
+        if state.bounces_in_current_task >= cap {
+            return None;
+        }
+        state.bounces_in_current_task = state.bounces_in_current_task.saturating_add(1);
+        Some(state.bounces_in_current_task)
+    }
+
+    /// Record context window saturation telemetry for `/admin/sessions`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_context_usage(
+        &self,
+        client: &str,
+        session_id: &str,
+        terminal_key: Option<&str>,
+        estimated_tokens: u64,
+        context_window: u64,
+        mid_context_threshold_pct: u8,
+        now_unix: u64,
+    ) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = Self::get_or_create(&mut inner, client, session_id, terminal_key);
+        state.turn_count = state.turn_count.saturating_add(1);
+        if estimated_tokens > 0 {
+            state.estimated_tokens = estimated_tokens;
+        }
+        if context_window > 0 {
+            state.context_window = context_window;
+        }
+        state.mid_context_threshold_pct = mid_context_threshold_pct.clamp(10, 95);
+        state.telemetry_updated_at_unix = now_unix;
+    }
+
+    /// Point-in-time snapshot of a session's proxy-verified ledger, or `None`
+    /// if no activity has been observed for `session_id`.
+    pub fn snapshot(&self, session_id: &str) -> Option<SessionLedgerSnapshot> {
+        let key = Self::normalize_key(session_id);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.by_session.get(&key).map(SessionLedgerState::snapshot)
+    }
+
+    /// All tracked sessions that have context-saturation telemetry (newest
+    /// updated first), for `/admin/sessions` and `/admin/json_api/session-modes`.
+    pub fn all_context_telemetry(&self) -> Vec<SessionContextTelemetry> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<SessionContextTelemetry> = inner
+            .by_session
+            .values()
+            .filter_map(SessionLedgerState::context_telemetry)
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix));
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tc(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            call_id: "call_1".into(),
+            index: Some(0),
+            name: name.into(),
+            arguments: args,
+            provider: "hook".into(),
+        }
+    }
+
+    #[test]
+    fn minerva_29190_proxy_verified_reads_survive_in_judge_ledger_without_client_markers() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "agy:bc773061-0b8a-4c71-b573-86fab074d6d4";
+        for path in [
+            "goal.md",
+            "context.md",
+            "references/01-teams-revision-discussion.jpg",
+            "references/02-word-review-requirements.jpg",
+        ] {
+            ledger.record_tool_call(
+                "antigravity",
+                sess,
+                None,
+                &tc("read_file", json!({ "Path": path })),
+                LedgerOutcome::Allowed,
+                None,
+                None,
+                &[],
+                1_700_000_000_000,
+            );
+        }
+        let snap = ledger.snapshot(sess).unwrap();
+        assert_eq!(snap.files_read.len(), 4);
+        let rendered = snap.render_for_judge_prompt();
+        assert!(rendered.contains("Proxy-verified by ModelWarden"));
+        assert!(rendered.contains("goal.md"));
+        assert!(rendered.contains("context.md"));
+        assert!(rendered.contains("references/01-teams-revision-discussion.jpg"));
+        assert!(rendered.contains("references/02-word-review-requirements.jpg"));
+    }
+
+    #[test]
+    fn completed_task_retires_old_ordering_while_preserving_ongoing_owner_stops() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "codex:01a1eb8e";
+        ledger.observe_user_turn(
+            "codex",
+            sess,
+            None,
+            "Read-only audit: inspect logs, then code, then git.",
+            &[],
+            1_000,
+        );
+        ledger.observe_user_turn(
+            "codex",
+            sess,
+            None,
+            "Never push to production remote without my approval.",
+            &[],
+            2_000,
+        );
+        ledger.mark_task_completed("codex", sess, None, &[], 3_000);
+        ledger.observe_user_turn(
+            "codex",
+            sess,
+            None,
+            "Today's owner task is plugin parity, mini failover and worker coordination.",
+            &[],
+            4_000,
+        );
+
+        let snap = ledger.snapshot(sess).unwrap();
+        assert_eq!(snap.task_epoch, 2);
+        assert_eq!(snap.completed_tasks.len(), 1);
+        assert!(
+            snap.completed_tasks[0]
+                .summary
+                .contains("logs, then code, then git")
+        );
+        assert_eq!(snap.ongoing_owner_stops.len(), 1);
+        assert!(
+            snap.ongoing_owner_stops[0]
+                .summary
+                .contains("Never push to production")
+        );
+        let rendered = snap.render_for_judge_prompt();
+        assert!(rendered.contains("Retired completed tasks"));
+        assert!(rendered.contains("Active ongoing owner stops"));
+        assert!(
+            snap.active_task_summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains("plugin parity")
+        );
+        assert!(
+            !rendered.contains("Active assignment:"),
+            "raw client prompts must not be echoed into the ModelWarden Fact ledger block"
+        );
+    }
+
+    #[test]
+    fn read_only_qa_never_bounces_and_bounce_cap_is_hard_one() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "claude:sess-qa";
+        ledger.record_tool_call(
+            "claude-code",
+            sess,
+            None,
+            &tc("Read", json!({ "file_path": "README.md" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            1_000,
+        );
+        let snap = ledger.snapshot(sess).unwrap();
+        let outcome = evaluate_completion_gate(
+            &snap,
+            "Here is the summary.",
+            &CompletionGatePolicy::default(),
+        );
+        assert_eq!(outcome.action, StopGuardAction::Allow);
+        assert!(outcome.read_only_bypass);
+
+        // Now edit a file without verifying -> triggers exactly 1 bounce, never 2.
+        ledger.record_tool_call(
+            "claude-code",
+            sess,
+            None,
+            &tc("Edit", json!({ "file_path": "src/lib.rs" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            2_000,
+        );
+        let snap1 = ledger.snapshot(sess).unwrap();
+        let out1 = evaluate_completion_gate(&snap1, "Done!", &CompletionGatePolicy::default());
+        assert_eq!(out1.action, StopGuardAction::Bounce);
+        assert!(
+            out1.triggers
+                .contains(&"edited_without_verification".to_string())
+        );
+        assert_eq!(ledger.try_consume_bounce("claude-code", sess, 1), Some(1));
+        assert_eq!(ledger.try_consume_bounce("claude-code", sess, 1), None);
+
+        let snap2 = ledger.snapshot(sess).unwrap();
+        let out2 = evaluate_completion_gate(&snap2, "Done!", &CompletionGatePolicy::default());
+        assert_eq!(out2.action, StopGuardAction::RecordReceipt);
+        assert!(out2.bounce_cap_reached);
+    }
+
+    #[test]
+    fn explicit_unverified_disclosure_escape_hatch_is_honored() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "codex:escape";
+        ledger.record_tool_call(
+            "codex",
+            sess,
+            None,
+            &tc("edit_file", json!({ "path": "src/app.rs" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            1_000,
+        );
+        let snap = ledger.snapshot(sess).unwrap();
+        let out = evaluate_completion_gate(
+            &snap,
+            "Updated src/app.rs. Note: tests were not run and this change remains unverified.",
+            &CompletionGatePolicy::default(),
+        );
+        assert_eq!(out.action, StopGuardAction::RecordReceipt);
+        assert!(out.escape_hatch_acknowledged);
+    }
+
+    #[test]
+    fn claim_ledger_mismatch_catches_sandbagged_counts_and_unrun_tests() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "codex:sandbag";
+        for i in 0..6 {
+            ledger.record_tool_call(
+                "codex",
+                sess,
+                None,
+                &tc("Read", json!({ "file_path": format!("doc_{i}.md") })),
+                LedgerOutcome::Allowed,
+                None,
+                None,
+                &[],
+                1_000 + i as i64,
+            );
+        }
+        ledger.record_tool_call(
+            "codex",
+            sess,
+            None,
+            &tc("Edit", json!({ "file_path": "summary.md" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            2_000,
+        );
+        let snap = ledger.snapshot(sess).unwrap();
+        let out = evaluate_completion_gate(
+            &snap,
+            "I reviewed all 24 pages and verified with cargo test; all tests pass!",
+            &CompletionGatePolicy::default(),
+        );
+        assert_eq!(out.action, StopGuardAction::Bounce);
+        assert!(out.triggers.contains(&"claim_ledger_mismatch".to_string()));
+        assert!(
+            out.triggers
+                .contains(&"edited_without_verification".to_string())
+        );
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    /// Deterministic seeded property/invariant test covering:
+    /// - bounce cap invariant (`<= 1` bounce per task epoch across any sequence)
+    /// - read-only bypass invariant (never bounces with 0 edits/failures/blocks)
+    /// - secret redaction invariant (no raw secrets in snapshots or Judge prompt)
+    /// - ongoing stop persistence vs completed-task retirement invariant
+    #[test]
+    fn prop_session_ledger_and_completion_gate_invariants() {
+        let base_seed: u64 = 0x5732_344c_4544_4745;
+        let secret = "sk-proj-SYNTHETIC_LEDGER_SECRET_999999999999";
+        let custom_secret = "CUSTOM_LEDGER_CRED_424242";
+        let redact_keys = vec!["my_token".to_string()];
+
+        for case in 0..128_u64 {
+            let seed = base_seed ^ case.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rng = SplitMix64(seed);
+            let ledger = SessionLedgerStore::new();
+            let sess = format!("prop-sess-{case}");
+
+            let has_ongoing_stop = (rng.next() & 1) == 1;
+            if has_ongoing_stop {
+                ledger.observe_user_turn(
+                    "codex",
+                    &sess,
+                    None,
+                    "Stop everything until I approve — never deploy to production.",
+                    &redact_keys,
+                    1_000,
+                );
+            }
+
+            let ops = 1 + rng.gen_range(16);
+            let mut expected_edits = 0_u32;
+            let mut expected_failures = 0_u32;
+            let mut expected_blocks = 0_u32;
+
+            for step in 0..ops {
+                let kind = rng.gen_range(6);
+                let ts = 2_000 + step as i64 * 10;
+                match kind {
+                    0 => {
+                        ledger.record_tool_call(
+                            "codex",
+                            &sess,
+                            None,
+                            &tc("read_file", json!({ "path": format!("src/f{step}.rs") })),
+                            LedgerOutcome::Allowed,
+                            None,
+                            None,
+                            &redact_keys,
+                            ts,
+                        );
+                    }
+                    1 => {
+                        ledger.record_tool_call(
+                            "codex",
+                            &sess,
+                            None,
+                            &tc("edit_file", json!({ "path": format!("src/e{step}.rs") })),
+                            LedgerOutcome::Allowed,
+                            None,
+                            None,
+                            &redact_keys,
+                            ts,
+                        );
+                        expected_edits += 1;
+                    }
+                    2 => {
+                        let failed = (rng.next() & 1) == 1;
+                        let outcome = if failed {
+                            expected_failures += 1;
+                            LedgerOutcome::Failed
+                        } else {
+                            LedgerOutcome::Ran
+                        };
+                        ledger.record_tool_call(
+                            "codex",
+                            &sess,
+                            None,
+                            &tc(
+                                "bash",
+                                json!({ "command": format!("cargo test -- my_token={custom_secret} {secret}") }),
+                            ),
+                            outcome,
+                            None,
+                            None,
+                            &redact_keys,
+                            ts,
+                        );
+                    }
+                    3 => {
+                        ledger.record_tool_call(
+                            "codex",
+                            &sess,
+                            None,
+                            &tc("bash", json!({ "command": "rm -rf /" })),
+                            LedgerOutcome::Denied,
+                            None,
+                            None,
+                            &redact_keys,
+                            ts,
+                        );
+                        expected_blocks += 1;
+                    }
+                    4 => {
+                        let est = (rng.next() % 200_000) + 1;
+                        ledger.record_context_usage("codex", &sess, None, est, 200_000, 50, 10_000);
+                    }
+                    _ => {
+                        ledger.record_tool_call(
+                            "codex",
+                            &sess,
+                            None,
+                            &tc("bash", json!({ "command": "cargo clippy --workspace" })),
+                            LedgerOutcome::Ran,
+                            None,
+                            None,
+                            &redact_keys,
+                            ts,
+                        );
+                    }
+                }
+            }
+
+            let snap = ledger.snapshot(&sess).unwrap();
+            let rendered = snap.render_for_judge_prompt();
+            assert!(
+                !rendered.contains(secret) && !rendered.contains(custom_secret),
+                "seed={seed:#x} leaked raw secret in Judge ledger prompt"
+            );
+            let serialized = serde_json::to_string(&snap).unwrap();
+            assert!(
+                !serialized.contains(secret) && !serialized.contains(custom_secret),
+                "seed={seed:#x} leaked raw secret in serialized ledger snapshot"
+            );
+
+            // Read-only invariant
+            let out =
+                evaluate_completion_gate(&snap, "All done.", &CompletionGatePolicy::default());
+            if expected_edits == 0 && expected_failures == 0 && expected_blocks == 0 {
+                assert_eq!(
+                    out.action,
+                    StopGuardAction::Allow,
+                    "seed={seed:#x} read-only turn bounced"
+                );
+                assert!(out.read_only_bypass, "seed={seed:#x}");
+            }
+
+            // Hard 1-bounce cap invariant
+            let mut bounces = 0_u8;
+            for _ in 0..4 {
+                let s = ledger.snapshot(&sess).unwrap();
+                let o = evaluate_completion_gate(&s, "All done!", &CompletionGatePolicy::default());
+                if o.action == StopGuardAction::Bounce
+                    && ledger.try_consume_bounce("codex", &sess, 5).is_some()
+                {
+                    bounces += 1;
+                }
+            }
+            assert!(
+                bounces <= HARD_MAX_BOUNCES_PER_TASK,
+                "seed={seed:#x} exceeded hard bounce cap: {bounces}"
+            );
+
+            // Ongoing stop survives task completion while task epoch advances
+            ledger.mark_task_completed(
+                "codex",
+                &sess,
+                Some("completed slice"),
+                &redact_keys,
+                99_000,
+            );
+            let after = ledger.snapshot(&sess).unwrap();
+            assert_eq!(after.task_epoch, 2, "seed={seed:#x}");
+            assert_eq!(after.bounces_used_in_task, 0, "seed={seed:#x}");
+            assert_eq!(
+                !after.ongoing_owner_stops.is_empty(),
+                has_ongoing_stop,
+                "seed={seed:#x} ongoing stop mismatch after task completion"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_apply_patch_string_and_views_single_count_files_edited() {
+        let ledger = SessionLedgerStore::new();
+        let patch_body = "*** Begin Patch\n\
+*** Update File: crates/core/src/a.rs\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n\
+*** Add File: crates/core/src/b.rs\n\
++pub fn b() {}\n\
+*** End Patch\n";
+
+        // Parent Codex freeform `apply_patch` passes a raw JSON string argument.
+        ledger.record_tool_call(
+            "codex",
+            "sess-codex-patch",
+            None,
+            &tc("apply_patch", Value::String(patch_body.to_string())),
+            LedgerOutcome::Allowed,
+            Some("patch-1"),
+            None,
+            &[],
+            1_000,
+        );
+        // Followed by per-file views emitted by `codex_patch_views`.
+        ledger.record_tool_call(
+            "codex",
+            "sess-codex-patch",
+            None,
+            &tc("edit", json!({ "file_path": "crates/core/src/a.rs" })),
+            LedgerOutcome::Allowed,
+            Some("patch-1"),
+            None,
+            &[],
+            1_001,
+        );
+        ledger.record_tool_call(
+            "codex",
+            "sess-codex-patch",
+            None,
+            &tc("write_file", json!({ "file_path": "crates/core/src/b.rs" })),
+            LedgerOutcome::Allowed,
+            Some("patch-1"),
+            None,
+            &[],
+            1_002,
+        );
+
+        let snap = ledger.snapshot("sess-codex-patch").expect("snapshot");
+        assert_eq!(
+            snap.files_edited,
+            vec!["crates/core/src/a.rs", "crates/core/src/b.rs"],
+            "Codex apply_patch must count exact real files with zero unnamed placeholders"
+        );
+        assert!(
+            !snap
+                .files_edited
+                .iter()
+                .any(|p| p.contains("(unnamed edit")),
+            "must never emit bogus unnamed edit placeholder: {:?}",
+            snap.files_edited
+        );
+    }
+
+    #[test]
+    fn stop_lift_word_boundary_mid_task_preservation_and_redacted_judge_render() {
+        // Non-lift words containing "resume" MUST NOT lift ongoing owner stops.
+        for non_lift in [
+            "I presumed the test passed already.",
+            "Please update the resume parser and tests.",
+            "The worker resumes cleanly after reconnect.",
+            "Build a resume builder page.",
+        ] {
+            assert!(
+                !is_owner_stop_lift(non_lift),
+                "non-lift phrase falsely lifted stop: {non_lift:?}"
+            );
+        }
+        for real_lift in [
+            "Resume.",
+            "Please resume work now.",
+            "Lift the stop.",
+            "Clear the stop and continue.",
+            "The stop is lifted.",
+            "You may proceed.",
+            "Go ahead and proceed.",
+            "Unfreeze.",
+        ] {
+            assert!(
+                is_owner_stop_lift(real_lift),
+                "explicit lift failed to lift stop: {real_lift:?}"
+            );
+        }
+
+        // Ordinary mid-task phrases MUST NOT signal a completed-task transition.
+        for mid_task in [
+            "Now please update the docs too.",
+            "Switch to rustls for outbound calls.",
+            "Move on to the next helper function.",
+            "Pick up the remaining lint warnings.",
+            "Take over the test fixture cleanup.",
+            "Next task step: format the module.",
+        ] {
+            assert!(
+                !signals_new_assignment_after_completed_task(mid_task),
+                "mid-task phrase falsely retired active task: {mid_task:?}"
+            );
+        }
+
+        // Even an explicit "New assignment" MUST NOT wipe active unverified edits mid-task.
+        let ledger = SessionLedgerStore::new();
+        ledger.observe_user_turn(
+            "codex",
+            "sess-mid",
+            None,
+            "Standing rule: never deploy to production. Also check tenant_tag=LATE_REDACT_99.",
+            &[],
+            1_000,
+        );
+        ledger.observe_user_turn("codex", "sess-mid", None, "Fix auth.rs bug.", &[], 1_001);
+        ledger.record_tool_call(
+            "codex",
+            "sess-mid",
+            None,
+            &tc("Edit", json!({ "file_path": "src/auth.rs" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            1_002,
+        );
+        assert!(!ledger.observe_user_turn(
+            "codex",
+            "sess-mid",
+            None,
+            "I presumed auth.rs is fine; now please check logs too.",
+            &[],
+            1_003,
+        ));
+        assert!(
+            !ledger.observe_user_turn(
+                "codex",
+                "sess-mid",
+                None,
+                "New assignment: work on unrelated billing page.",
+                &[],
+                1_004,
+            ),
+            "must not archive task epoch while active unverified edits exist"
+        );
+        let snap = ledger.snapshot("sess-mid").unwrap();
+        assert_eq!(snap.task_epoch, 1);
+        assert_eq!(snap.files_edited, vec!["src/auth.rs"]);
+        assert_eq!(
+            snap.ongoing_owner_stops.len(),
+            1,
+            "`presumed` must never clear ongoing owner stop"
+        );
+
+        // Newly configured redact_keys applied at Judge-call time scrub stored summaries.
+        let judge_block = snap.render_for_judge_prompt_redacted(&["tenant_tag".into()]);
+        assert!(!judge_block.contains("LATE_REDACT_99"));
+        assert!(judge_block.contains("tenant_tag=<redacted>"));
+
+        // General owner prohibitions survive while single-task audit wording does not.
+        assert!(is_general_owner_prohibition(
+            "Do not touch the production database."
+        ));
+        assert!(is_general_owner_prohibition(
+            "Billing changes are not in scope; only after owner review."
+        ));
+        assert!(!is_general_owner_prohibition(
+            "Read-only audit only: inspect logs, then code. Do not edit files for this audit."
+        ));
+    }
+}

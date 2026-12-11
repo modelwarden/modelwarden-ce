@@ -1,0 +1,4 @@
+interface:
+  short_description: "Type modelwarden: status to show session and proxy status."
+policy:
+  allow_implicit_invocation: false

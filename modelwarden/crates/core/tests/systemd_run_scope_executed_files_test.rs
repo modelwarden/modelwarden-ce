@@ -75,7 +75,7 @@ fn a_run_the_scope_rule_cannot_place_stays_unknown() {
         // a whole word; probed, systemd 259): not the file named.
         "systemd-run --scope python3 '/w/${X}/x.py'",
         "systemd-run --scope python3 '$X'",
-        // Reviewer (Orchestrator #28423, review #28424): a rewritten word before
+        // Reviewer (review #28423, review #28424): a rewritten word before
         // the script may change what runs, from `-E` or an inherited value.
         "systemd-run --user --scope -E W=x python3 -W '$W' /w/x.py",
         "systemd-run --user --scope python3 -W '$W' /w/x.py",

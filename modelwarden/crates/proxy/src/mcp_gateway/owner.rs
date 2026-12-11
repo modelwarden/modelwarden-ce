@@ -127,6 +127,8 @@ fn sanitize_owner_audit_decision_source(raw: &str) -> String {
     if matches!(
         raw,
         "mcp_tools_list_scanner"
+            | "mcp_resources_list_scanner"
+            | "mcp_prompts_list_scanner"
             | "mcp_gateway:poisoned_tool"
             | "mcp_gateway:invalid_tool_name"
             | "mcp_gateway:undeclared_tool"
@@ -286,6 +288,8 @@ impl OwnerRequest {
                         let source_ok = matches!(
                             report.decision_source.as_str(),
                             "mcp_tools_list_scanner"
+                                | "mcp_resources_list_scanner"
+                                | "mcp_prompts_list_scanner"
                                 | "mcp_gateway:poisoned_tool"
                                 | "mcp_gateway:invalid_tool_name"
                                 | "mcp_gateway:undeclared_tool"

@@ -2614,7 +2614,7 @@ pub(crate) fn redact_all_for_judge<'t>(
     texts
         .into_iter()
         .map(|text| {
-            mw_core::redaction::nested_field_overlay(
+            mw_core::redaction::nested_field_overlay_for_judge(
                 &redact_with(text, &config.redact_keys, dlp.as_ref(), true),
                 &config.redact_keys,
             )
@@ -2681,7 +2681,7 @@ pub(crate) fn redact_file_text(
     redact_keys: &[String],
     dlp: &mw_core::dlp::DlpEngine,
 ) -> String {
-    mw_core::redaction::nested_field_overlay(
+    mw_core::redaction::nested_field_overlay_for_judge(
         &redact_file_text_base(text, redact_keys, dlp),
         redact_keys,
     )
@@ -2760,7 +2760,8 @@ fn redact_and_bound_remote(
         let (bounded, cut) = bound_text(&redacted_base, slice_bounds);
         let kept = bounded.len();
         let joined = redacted_base.lines().collect::<Vec<_>>().join("\n");
-        let content = mw_core::redaction::nested_field_overlay_prefix(&joined, redact_keys, kept);
+        let content =
+            mw_core::redaction::nested_field_overlay_prefix_for_judge(&joined, redact_keys, kept);
         let truncated = if cut || forced_tail_cut {
             Some(true)
         } else {
@@ -2769,7 +2770,8 @@ fn redact_and_bound_remote(
         let source_shown_bytes = (truncated == Some(true)).then_some(kept.min(raw_kept_bytes));
         (content, truncated, source_shown_bytes)
     } else {
-        let content = mw_core::redaction::nested_field_overlay(&redacted_base, redact_keys);
+        let content =
+            mw_core::redaction::nested_field_overlay_for_judge(&redacted_base, redact_keys);
         let source_shown_bytes = (wrapper_truncated == Some(true)).then_some(raw.len());
         (content, wrapper_truncated, source_shown_bytes)
     }

@@ -52,7 +52,7 @@ fn a_word_systemd_run_expands_is_read_as_one_the_shell_expands() {
         r#"find . -name x -execdir systemd-run --scope sh -c '${V}' {} +"#,
         r#"find . -exec systemd-run --scope '${P}' {} \;"#,
         r#"find . -exec true \; -exec systemd-run --scope sh -c '${V}' \;"#,
-        // Reviewer 0a6e764d (Orchestrator #28438), as written, and `-ok`/`-okdir`.
+        // Reviewer 0a6e764d (review #28438), as written, and `-ok`/`-okdir`.
         r#"find /tmp -maxdepth 0 -exec systemd-run --scope bash -c 'echo ${V}' \;"#,
         r#"find /tmp -maxdepth 0 -exec systemd-run --scope '${P}' x \;"#,
         r#"find /tmp -maxdepth 0 -exec systemd-run --scope '$P' x \;"#,

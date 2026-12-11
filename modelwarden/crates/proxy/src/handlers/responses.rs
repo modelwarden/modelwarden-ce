@@ -488,13 +488,15 @@ async fn send_websocket_event_text(socket: &mut WebSocket, event: String) -> WsE
 }
 
 fn responses_websocket_events(body: &[u8]) -> Result<Vec<String>, String> {
-    let stream = if serde_json::from_slice::<serde_json::Value>(body).is_ok() {
-        let value = serde_json::from_slice::<serde_json::Value>(body)
-            .map_err(|error| format!("invalid Responses JSON: {error}"))?;
-        crate::protocol_bridge::encode_stream(WireProtocol::Responses, &value)?
-    } else {
-        body.to_vec()
-    };
+    let stream: std::borrow::Cow<'_, [u8]> =
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+            std::borrow::Cow::Owned(crate::protocol_bridge::encode_stream(
+                WireProtocol::Responses,
+                &value,
+            )?)
+        } else {
+            std::borrow::Cow::Borrowed(body)
+        };
     let mut events = Vec::new();
     let mut offset = 0;
     while let Some((start, end)) = crate::stream_sse::next_closed_sse_event_bounds(&stream, offset)
@@ -910,6 +912,7 @@ async fn responses_with_transport(
             cooldown_excluded,
             time_excluded_entries,
             capability_snapshots,
+            all_bindings_disabled,
             ..
         } = resolution;
         // Never-attempted bindings, classified ONCE at resolution time so the
@@ -928,6 +931,12 @@ async fn responses_with_transport(
         );
 
         if providers.is_empty() {
+            if all_bindings_disabled {
+                return crate::response::all_bindings_disabled_response(
+                    route_canonical.as_deref().unwrap_or(&model),
+                    WireProtocol::Responses,
+                );
+            }
             if !time_excluded_names.is_empty() {
                 crate::handlers::record_exclusion_skips(
                     &state,
@@ -2071,6 +2080,24 @@ mod websocket_tests {
                 .iter()
                 .any(|event| event.contains("response.completed"))
         );
+    }
+
+    #[test]
+    fn extracts_raw_sse_frames_for_websocket_without_json_reparse() {
+        let raw_sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_raw\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: [DONE]\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_raw\"}}"
+        );
+        let events = responses_websocket_events(raw_sse.as_bytes()).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].contains("response.created"));
+        assert!(events[1].contains("response.output_text.delta"));
+        assert!(events[2].contains("response.completed"));
     }
 
     fn disposition_entry(name: &str, priority: u32) -> ProviderEntry {

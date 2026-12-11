@@ -1068,7 +1068,7 @@ async fn permits_overlap_and_their_usage_adds_up() {
     assert_eq!(runtime.inner.error_store.lock().unwrap().len(), 0);
 }
 
-/// Ledger's edge (owner #3535, fix 2): a disabling config still waits for
+/// the baseline's edge (owner #3535, fix 2): a disabling config still waits for
 /// every admitted evaluation, not only the first, and flushes the usage of
 /// all of them. Its wait holds no operation guard, so the evaluations' usage
 /// updates, dashboard reads and publications go on meanwhile. A permit

@@ -218,6 +218,32 @@ pub(crate) fn time_exclusion_response(
     response
 }
 
+/// HTTP 503 emitted BEFORE any upstream request when every configured binding
+/// in the matched route has `enabled == false`. Mirrors `time_exclusion_response`
+/// in status and protocol-aware JSON envelope without a spurious `Retry-After`,
+/// since operator intervention (enabling a binding) is required.
+pub(crate) fn all_bindings_disabled_response(
+    route_display: &str,
+    target_protocol: crate::protocol_bridge::WireProtocol,
+) -> Response {
+    let message =
+        format!("No provider available for route '{route_display}': all bindings are disabled");
+    let body = wire_error_body(
+        &message,
+        "server_error",
+        "service_unavailable",
+        "overloaded_error",
+        target_protocol,
+    );
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
 // ── Rate-limit responses ──
 
 /// HTTP 503 emitted BEFORE any streaming starts when the context-aware
@@ -1514,6 +1540,31 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
         &approvals_kill_switch,
         &approvals_entitled,
     );
+    // Passively observe `/goal ...`, `/goal cancel`, and fresh-conversation
+    // resets on EVERY proxied turn (including non-tool and heuristic-allowed turns).
+    let proxy_goal_scope = pipeline.session_goals().map(|goals| {
+        let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+            session_is_explicit,
+            &entry.name,
+            &session_id,
+            request_body,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = goals.observe_and_resolve(
+            &scope,
+            &entry.name,
+            &session_id,
+            request_body,
+            false,
+            true,
+            config,
+            now,
+        );
+        (Arc::clone(goals), scope)
+    });
     let ForwardedResponse {
         status,
         headers,
@@ -1588,6 +1639,15 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                     .await;
                 }
             };
+            if let Some((goals, scope)) = &proxy_goal_scope
+                && status.is_success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&body_bytes)
+            {
+                let text = crate::session_goal::extract_assistant_text_from_response_value(&val);
+                if !text.is_empty() {
+                    let _ = goals.observe_assistant_response_text(scope, &text);
+                }
+            }
             if limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit {
                 return session_denial_dropped_response();
             }
@@ -2521,6 +2581,32 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
             health_outcome,
         } = context;
         let _ = (&approvals_runtime, &approvals_entitled);
+        // Passively observe `/goal ...`, `/goal cancel`, and fresh-conversation
+        // resets on ALL cross-protocol bridged & buffered-SSE turns (including
+        // non-tool and heuristic-allowed turns).
+        let bridged_goal_scope = pipeline.session_goals().map(|goals| {
+            let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+                session_is_explicit,
+                &entry.name,
+                &session_id,
+                request_body,
+            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = goals.observe_and_resolve(
+                &scope,
+                &entry.name,
+                &session_id,
+                request_body,
+                false,
+                true,
+                config,
+                now,
+            );
+            (Arc::clone(goals), scope)
+        });
         let ForwardedResponse {
             status,
             headers,
@@ -2992,6 +3078,15 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                 );
             }
         };
+        if let Some((goals, scope)) = &bridged_goal_scope
+            && status.is_success()
+        {
+            let text =
+                crate::session_goal::extract_assistant_text_from_response_value(&source_value);
+            if !text.is_empty() {
+                let _ = goals.observe_assistant_response_text(scope, &text);
+            }
+        }
         let converted = if client_request_body.is_some() {
             crate::protocol_bridge::convert_response_with_request(
                 source_protocol,
@@ -3781,9 +3876,7 @@ struct BufferedProviderResponse<'a> {
     provider_credentials: Option<Arc<mw_core::provider_credentials::PreparedProviderCredentials>>,
     wrapper_credentials: Option<Arc<mw_core::wrapper_credentials::PreparedWrapperCredentials>>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
-    #[expect(dead_code, reason = "buffered path never holds (plan T12.2)")]
     approvals_kill_switch: Option<Arc<mw_core::kill_switch::KillSwitchState>>,
-    #[expect(dead_code, reason = "buffered path never holds (plan T12.2)")]
     approvals_entitled: Option<Arc<RwLock<bool>>>,
     pub(crate) session_denial_tracker: Option<Arc<mw_core::SessionDenialTracker>>,
     pub(crate) session_is_explicit: bool,
@@ -3902,8 +3995,8 @@ async fn provider_buffered_body(
         provider_credentials,
         wrapper_credentials,
         logging_snapshot,
-        approvals_kill_switch: _,
-        approvals_entitled: _,
+        approvals_kill_switch,
+        approvals_entitled,
         session_denial_tracker,
         session_is_explicit,
         judge_client_root,
@@ -3984,6 +4077,16 @@ async fn provider_buffered_body(
             &observability_store,
         )
         .await;
+        crate::token_usage::record_session_context_usage(
+            pipeline.session_ledger(),
+            session_is_explicit,
+            client_identity.as_deref(),
+            &entry.name,
+            session_id,
+            cache_summary.estimated_context_tokens,
+            entry.context_window,
+            config.completion_guard.mid_context_saturation_pct,
+        );
 
         let original_response_body = body.clone();
         let (mut body, evaluations, builtin_items, legacy_call) = {
@@ -4032,6 +4135,7 @@ async fn provider_buffered_body(
         // BUG-014-06: outbound model-response DLP (`dlp_egress`) runs AFTER
         // `apply_pipeline` so safety evaluation sees raw tool calls while
         // emitted model responses never leak configured secrets/PII.
+        let mut outbound_dlp_blocked = false;
         if config.dlp.enabled
             && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
         {
@@ -4041,7 +4145,22 @@ async fn provider_buffered_body(
                 &config.dlp,
                 &mut value,
             );
-            if scan.redacted_span_count > 0
+            let outbound_blocked = !config.audit_only
+                && config.dlp.block_outbound_responses
+                && !scan.result.is_clear()
+                && scan.result.action == mw_core::dlp::DlpScanAction::Block;
+            outbound_dlp_blocked = outbound_blocked;
+            if outbound_blocked {
+                let cats = scan.category_strs();
+                crate::dlp_inspect::replace_buffered_response_with_dlp_block(
+                    &mut value,
+                    &parser_format,
+                    &cats,
+                );
+                if let Ok(serialized) = serde_json::to_vec(&value) {
+                    body = serialized;
+                }
+            } else if scan.redacted_span_count > 0
                 && let Ok(serialized) = serde_json::to_vec(&value)
             {
                 body = serialized;
@@ -4051,6 +4170,12 @@ async fn provider_buffered_body(
             {
                 let categories: Vec<String> =
                     scan.category_strs().into_iter().map(String::from).collect();
+                let final_action = if outbound_blocked {
+                    format!("Deny (outbound DLP block: {})", categories.join(", "))
+                } else {
+                    "Allow".into()
+                };
+                let risk_level = if outbound_blocked { "high" } else { "low" };
                 let event = mw_core::types::AuditEvent {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     event_id: Uuid::new_v4(),
@@ -4064,10 +4189,11 @@ async fn provider_buffered_body(
                     tool_args_redacted: serde_json::json!({
                         "truncated": scan.result.truncated,
                         "matched_fields": scan.matched_pointers,
+                        "outbound_blocked": outbound_blocked,
                     }),
                     heuristic_result: format!("dlp_{}", scan.verdict_str()),
-                    final_action: "Allow".into(),
-                    risk_level: "low".into(),
+                    final_action,
+                    risk_level: risk_level.into(),
                     wire_format: format!("{:?}", parser_format),
                     decision_source: "dlp_egress".into(),
                     dlp_verdict: Some(scan.verdict_str().to_string()),
@@ -4085,6 +4211,12 @@ async fn provider_buffered_body(
                     logging.as_ref(),
                 )
                 .await;
+                if let Some(store) = pipeline.audit_store() {
+                    store.record_event(event.clone());
+                }
+                if let Some(runner) = pipeline.extension_runner() {
+                    runner.try_enqueue_audit_event(&event, &config.redact_keys);
+                }
             }
         }
 
@@ -4130,18 +4262,30 @@ async fn provider_buffered_body(
         // dashboard entry). Register a queue entry (dashboard visibility +
         // pre-approve cache for the retry) and make the removal explanation
         // a RECEIPT carrying the approval URL.
+        let kill_switch_blocking = approvals_kill_switch
+            .as_ref()
+            .is_some_and(|ks| ks.is_active_blocking());
+        let approvals_entitlement_active = match approvals_entitled.as_ref() {
+            Some(flag) => *flag.read().await,
+            None => true,
+        };
         if config.enabled
             && !config.audit_only
+            && !outbound_dlp_blocked
+            && !kill_switch_blocking
+            && approvals_entitlement_active
             && config.approvals.mode != mw_core::config::ApprovalsMode::Off
             && evaluations
                 .iter()
                 .any(|e| matches!(e.final_action, mw_core::types::FinalAction::Ask))
             && let Some(approvals_runtime) = approvals_runtime_ref.as_ref()
+            && approvals_runtime.approval_admitted()
         {
             let mut body_value = match serde_json::from_slice::<Value>(&body) {
                 Ok(value) => value,
                 Err(_) => Value::Null,
             };
+            let mut restored_any_tool_call = false;
             if !body_value.is_null() {
                 // Built-in items (plan §7, S1b): the Ask views of one item
                 // share one item-level approval, keyed by the item.
@@ -4224,6 +4368,7 @@ async fn provider_buffered_body(
                                 tool_call,
                             ),
                         };
+                        restored_any_tool_call = true;
                         continue;
                     }
                     let redacted_judge_reasoning =
@@ -4232,6 +4377,19 @@ async fn provider_buffered_body(
                             &config.redact_keys,
                             "Flagged; requires operator confirmation",
                         );
+                    let held_plan =
+                        crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope);
+                    let want_buffered_hold =
+                        config.approvals.buffered_hold_enabled && held_plan.parks_stream;
+                    let effective_ttl = if want_buffered_hold {
+                        config
+                            .approvals
+                            .buffered_hold_max_secs
+                            .min(config.approvals.hold_ttl_secs)
+                            .max(1)
+                    } else {
+                        config.approvals.hold_ttl_secs
+                    };
                     let registered = crate::approvals::register_or_refuse_repeat(
                         &approvals_runtime.registry,
                         mw_core::approvals::RegisterRequest {
@@ -4244,9 +4402,9 @@ async fn provider_buffered_body(
                                 &config.redact_keys,
                             ),
                             judge_reasoning: redacted_judge_reasoning.clone(),
-                            ttl_secs: config.approvals.hold_ttl_secs,
+                            ttl_secs: effective_ttl,
                             expiry_action: config.approvals.expiry_action,
-                            want_hold: false,
+                            want_hold: want_buffered_hold,
                             max_concurrent_holds: config.approvals.max_concurrent_holds,
                             // C2: hash over the ORIGINAL pre-DLP args —
                             // the SAME (bound) digest the retry's cache
@@ -4257,54 +4415,183 @@ async fn provider_buffered_body(
                         context,
                         floors.iter().copied(),
                     );
-                    // A repeat while its card is pending gets no second card.
-                    // U10: with `held_call: end_turn` a registered card ends
-                    // the turn: its stub is removed and ModelWarden's text
-                    // takes its place (stop when no other call is left).
-                    let ends_turn =
-                        crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope)
-                            .ends_turn
-                            && registered.is_ok();
-                    let receipt = match registered {
-                        Ok(registered) if ends_turn => crate::approvals::held_turn_notice(
-                            &approvals_runtime.registry,
-                            &registered.token,
-                            &crate::approvals::HeldTurnCall {
-                                tool_name: &tool_call.name,
-                                call_id: &tool_call.call_id,
-                                reason: &redacted_judge_reasoning,
-                            },
-                            &config.approvals,
-                        ),
-                        Ok(registered) => crate::approvals::approval_notice(
-                            &approvals_runtime.registry,
-                            &registered.token,
-                            config.approvals.hold_ttl_secs,
-                            config.approvals.developer_urls,
-                            true,
-                        ),
-                        Err(pending) => crate::approvals::pending_repeat_reason(&pending),
-                    };
-                    body_value = match builtin {
-                        Some(record) => crate::block::replace_builtin_receipt(
-                            body_value,
-                            record.index,
-                            &record.call_id,
-                            &receipt,
-                        ),
-                        None if ends_turn => crate::block::end_turn_on_held_call(
-                            body_value,
-                            parser_format.clone(),
-                            tool_call,
-                            &receipt,
-                        ),
-                        None => crate::block::replace_removed_call_explanation(
-                            body_value,
-                            parser_format.clone(),
-                            tool_call,
-                            &receipt,
-                        ),
-                    };
+                    // Idea 032: Opt-in synchronous hold on buffered responses when
+                    // `buffered_hold_enabled && mode == Hold && held_call == Continue`
+                    // and a live hold slot was granted (capacity saturation still
+                    // degrades cleanly to a consume-once queued receipt below).
+                    match registered {
+                        Ok(mut reg)
+                            if want_buffered_hold
+                                && reg.state == mw_core::approvals::PendingState::Held =>
+                        {
+                            struct BufferedHoldWithdrawGuard {
+                                registry: Arc<mw_core::approvals::DecisionRegistry>,
+                                token: String,
+                                armed: bool,
+                            }
+                            impl Drop for BufferedHoldWithdrawGuard {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.registry.withdraw(&self.token);
+                                    }
+                                }
+                            }
+                            let mut withdraw_guard = BufferedHoldWithdrawGuard {
+                                registry: approvals_runtime.registry.clone(),
+                                token: reg.token.clone(),
+                                armed: true,
+                            };
+                            let wait_duration = std::time::Duration::from_secs(effective_ttl);
+                            let outcome = match tokio::time::timeout(
+                                wait_duration,
+                                &mut reg.receiver,
+                            )
+                            .await
+                            {
+                                Ok(Ok(resolution)) => {
+                                    withdraw_guard.armed = false;
+                                    resolution
+                                }
+                                Err(_elapsed) => {
+                                    // Keep `reg.receiver` alive across `resolve_expiry` so a racing
+                                    // approval delivers cleanly without a false ApprovedNoClient.
+                                    approvals_runtime.registry.resolve_expiry(&reg.token);
+                                    withdraw_guard.armed = false;
+                                    reg.receiver.try_recv().unwrap_or(
+                                        mw_core::approvals::ApprovalResolution::Denied {
+                                            reason: "approval hold timed out".to_string(),
+                                        },
+                                    )
+                                }
+                                Ok(Err(_closed)) => {
+                                    withdraw_guard.armed = false;
+                                    mw_core::approvals::ApprovalResolution::Denied {
+                                        reason: "approval hold closed".to_string(),
+                                    }
+                                }
+                            };
+                            drop(withdraw_guard);
+                            // Re-check live admission before releasing an approved
+                            // buffered call (matches streaming.rs:3680-3695).
+                            let outcome = match outcome {
+                                mw_core::approvals::ApprovalResolution::Approved
+                                    if !approvals_runtime.approval_admitted() =>
+                                {
+                                    mw_core::approvals::ApprovalResolution::Denied {
+                                        reason: "approval flow is unavailable".into(),
+                                    }
+                                }
+                                other => other,
+                            };
+                            match outcome {
+                                mw_core::approvals::ApprovalResolution::Approved => {
+                                    body_value = match builtin {
+                                        Some(record) => crate::block::restore_builtin_item(
+                                            body_value,
+                                            record.index,
+                                            &record.call_id,
+                                            &record.original_item,
+                                        ),
+                                        None => crate::block::restore_removed_tool_call(
+                                            body_value,
+                                            parser_format.clone(),
+                                            tool_call,
+                                        ),
+                                    };
+                                    restored_any_tool_call = true;
+                                    continue;
+                                }
+                                mw_core::approvals::ApprovalResolution::Denied { reason } => {
+                                    let denied_notice =
+                                        format!("[ModelWarden] tool call blocked: {reason}");
+                                    body_value = match builtin {
+                                        Some(record) => crate::block::replace_builtin_receipt(
+                                            body_value,
+                                            record.index,
+                                            &record.call_id,
+                                            &denied_notice,
+                                        ),
+                                        None => crate::block::replace_removed_call_explanation(
+                                            body_value,
+                                            parser_format.clone(),
+                                            tool_call,
+                                            &denied_notice,
+                                        ),
+                                    };
+                                    continue;
+                                }
+                            }
+                        }
+                        other => {
+                            // A repeat while its card is pending gets no second card.
+                            // U10: with `held_call: end_turn` a registered card ends
+                            // the turn: its stub is removed and ModelWarden's text
+                            // takes its place (stop when no other call is left).
+                            let ends_turn = held_plan.ends_turn && other.is_ok();
+                            let receipt = match other {
+                                Ok(registered) if ends_turn => crate::approvals::held_turn_notice(
+                                    &approvals_runtime.registry,
+                                    &registered.token,
+                                    &crate::approvals::HeldTurnCall {
+                                        tool_name: &tool_call.name,
+                                        call_id: &tool_call.call_id,
+                                        reason: &redacted_judge_reasoning,
+                                    },
+                                    &config.approvals,
+                                ),
+                                Ok(registered) => crate::approvals::approval_notice(
+                                    &approvals_runtime.registry,
+                                    &registered.token,
+                                    config.approvals.hold_ttl_secs,
+                                    config.approvals.developer_urls,
+                                    true,
+                                ),
+                                Err(pending) => crate::approvals::pending_repeat_reason(&pending),
+                            };
+                            body_value = match builtin {
+                                Some(record) => crate::block::replace_builtin_receipt(
+                                    body_value,
+                                    record.index,
+                                    &record.call_id,
+                                    &receipt,
+                                ),
+                                None if ends_turn => crate::block::end_turn_on_held_call(
+                                    body_value,
+                                    parser_format.clone(),
+                                    tool_call,
+                                    &receipt,
+                                ),
+                                None => crate::block::replace_removed_call_explanation(
+                                    body_value,
+                                    parser_format.clone(),
+                                    tool_call,
+                                    &receipt,
+                                ),
+                            };
+                        }
+                    }
+                }
+                // Re-apply policy-gated outbound DLP egress to any restored tool call
+                // arguments so approved calls never bypass secret/PII redaction.
+                if restored_any_tool_call && config.dlp.enabled {
+                    let engine = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+                    let scan = crate::dlp_inspect::inspect_outbound_response(
+                        engine.as_ref(),
+                        &config.dlp,
+                        &mut body_value,
+                    );
+                    if !config.audit_only
+                        && config.dlp.block_outbound_responses
+                        && !scan.result.is_clear()
+                        && scan.result.action == mw_core::dlp::DlpScanAction::Block
+                    {
+                        let cats = scan.category_strs();
+                        crate::dlp_inspect::replace_buffered_response_with_dlp_block(
+                            &mut body_value,
+                            &parser_format,
+                            &cats,
+                        );
+                    }
                 }
                 body = serde_json::to_vec(&body_value).unwrap_or(body);
             }
@@ -4452,7 +4739,7 @@ async fn provider_buffered_body(
             limit_exceeded,
         )
     } else if status.is_success() {
-        record_token_usage_from_body_with_journal_route(
+        let cache_summary = record_token_usage_from_body_with_journal_route(
             &body,
             entry,
             request_body,
@@ -4461,6 +4748,16 @@ async fn provider_buffered_body(
             &observability_store,
         )
         .await;
+        crate::token_usage::record_session_context_usage(
+            pipeline.session_ledger(),
+            session_is_explicit,
+            client_identity.as_deref(),
+            &entry.name,
+            session_id,
+            cache_summary.estimated_context_tokens,
+            entry.context_window,
+            config.completion_guard.mid_context_saturation_pct,
+        );
         (body, false)
     } else {
         (body, false)
@@ -4473,6 +4770,7 @@ async fn provider_buffered_body(
 struct CacheUsageSummary {
     cache_creation_input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
+    estimated_context_tokens: Option<u64>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4509,6 +4807,7 @@ async fn record_token_usage_from_body_with_journal_route(
     let summary = CacheUsageSummary {
         cache_creation_input_tokens: capture.cache_creation_input_tokens(),
         cache_read_input_tokens: capture.cache_read_input_tokens(),
+        estimated_context_tokens: capture.estimated_context_tokens(),
     };
     let model = route_canonical
         .map(str::to_string)
@@ -5208,9 +5507,13 @@ fn provider_streaming_body_with_health(
     .with_output_leakage(leakage)
     .with_outbound_dlp(if config.dlp.enabled {
         let engine = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+        let mut stream_dlp_cfg = config.dlp.clone();
+        if config.audit_only {
+            stream_dlp_cfg.block_outbound_responses = false;
+        }
         crate::dlp_inspect::OutboundDlpStreamFilter::new(
             engine,
-            config.dlp.clone(),
+            stream_dlp_cfg,
             parser_format.clone(),
         )
     } else {
@@ -5241,6 +5544,7 @@ fn provider_streaming_body_with_health(
         request_body,
     ))
     .with_context_fit(context_fit)
+    .with_context_window(entry.context_window)
     .with_audit_wire_format(&audit_format)
     .with_capacity_kill_switch(approvals_kill_switch.clone())
     .with_health_outcome(health_outcome);
@@ -5297,6 +5601,19 @@ fn provider_streaming_body_with_health(
     // Provider format snapshot for the replay ping-filter (owned clone; the
     // unfold closure must be 'static and `entry` borrows the caller's ctx).
     let stream_entry_format = parser_format.clone();
+    let stream_goal_clear = template.session_goals().map(|goals| {
+        let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+            session_is_explicit,
+            &entry.name,
+            &session_id,
+            request_body,
+        );
+        (
+            Arc::clone(goals),
+            scope,
+            crate::session_goal::SessionGoalMarkerScanner::default(),
+        )
+    });
     let native_source = native_terminal_closes_source(entry);
     fn stream_finish_recording<'a>(
         replay_bytes: &'a mut CancellationReplayBuffer,
@@ -5324,6 +5641,11 @@ fn provider_streaming_body_with_health(
         trace_id: Uuid,
         native_source: bool,
         status: StatusCode,
+        goal_clear: Option<(
+            Arc<crate::session_goal::SessionGoalStore>,
+            String,
+            crate::session_goal::SessionGoalMarkerScanner,
+        )>,
     }
 
     type ProviderStepOutput =
@@ -5332,7 +5654,20 @@ fn provider_streaming_body_with_health(
         std::pin::Pin<Box<dyn Future<Output = ProviderStepOutput> + Send>>;
 
     fn provider_streaming_step(state: Box<ProviderStreamingState>) -> BoxedProviderStepFuture {
-        Box::pin(provider_streaming_step_inner(state))
+        Box::pin(async move {
+            let (outcome, mut state) = provider_streaming_step_inner(state).await?;
+            if let Ok(bytes) = &outcome
+                && let Some((goals, scope, scanner)) = state.goal_clear.as_mut()
+                && scanner.push_sse_chunk(bytes)
+            {
+                let _ = goals.observe_assistant_response_text(
+                    scope,
+                    crate::session_goal::GOAL_COMPLETE_SENTINEL,
+                );
+                state.goal_clear = None;
+            }
+            Some((outcome, state))
+        })
     }
 
     async fn provider_streaming_step_inner(
@@ -5869,6 +6204,7 @@ fn provider_streaming_body_with_health(
             trace_id,
             native_source,
             status,
+            goal_clear: stream_goal_clear,
         }),
         provider_streaming_step,
     );
@@ -14496,7 +14832,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
 
     #[tokio::test]
     async fn bridge_routing_ineligible_buffered_route_ends_at_the_stream_idle_bound() {
-        // Item 5 (option A, review #25572, Orchestrator #25575): a buffered
+        // Item 5 (option A, review #25572, review #25575): a buffered
         // bridge bounds a stream by its idle gap and a 600 s total, not by
         // `buffered_body_timeout_secs`. This test used to pin a 0 s buffered
         // budget killing the stream, the cut item 5 removes; it now pins the

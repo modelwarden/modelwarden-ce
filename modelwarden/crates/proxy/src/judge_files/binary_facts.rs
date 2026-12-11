@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(usr_aliases("/usr/binx/tool", merged), ["/usr/binx/tool"]);
     }
 
-    /// Orchestrator #23095: a package manager still open for writing somewhere
+    /// review #23095: a package manager still open for writing somewhere
     /// (here by this test, as by a concurrently forked child in a parallel
     /// test run) is retried, not taken as "unknown". The control proves this
     /// kernel refuses the spawn while the write handle is open; the handle

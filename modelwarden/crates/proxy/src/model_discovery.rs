@@ -1169,6 +1169,7 @@ struct RouteBinding {
     binding_index: usize,
     provider_ref: String,
     priority: u32,
+    enabled: bool,
     configured_model: Option<String>,
     declared_capabilities: Option<Value>,
     declared_context_window: Option<u64>,
@@ -1582,7 +1583,7 @@ pub(crate) fn persisted_discovery_seed(
     let mut per_route: HashMap<String, Vec<(u32, ModelLimitConfig)>> = HashMap::new();
     let mut snapshots: HashMap<String, Vec<RouteProviderDiscoverySnapshot>> = HashMap::new();
     for binding in &bindings {
-        if binding.source_key.is_none() {
+        if !binding.enabled || binding.source_key.is_none() {
             continue;
         }
         let Some(identity) = binding_identity(config, binding) else {
@@ -1727,7 +1728,7 @@ fn compute_route_limits_with_diagnostics<T>(
     for route_key in route_keys {
         let bindings_for_route: Vec<&RouteBinding> = route_bindings
             .iter()
-            .filter(|binding| binding.route_key == *route_key)
+            .filter(|binding| binding.route_key == *route_key && binding.enabled)
             .collect();
         if bindings_for_route.is_empty() {
             continue;
@@ -2962,8 +2963,9 @@ pub fn discovery_identity_fingerprint(config: &ModelWardenConfig) -> String {
             .as_ref()
             .and_then(|override_| serde_json::to_string(override_).ok())
             .unwrap_or_default();
+        let disabled_suffix = if provider.enabled { "" } else { "\0disabled" };
         format!(
-            "{route_key}\0{binding_index}\0{provider_ref}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{credential}\0{auth_ref}\0{}\0{declaration}\0{thinking}",
+            "{route_key}\0{binding_index}\0{provider_ref}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{credential}\0{auth_ref}\0{}\0{declaration}\0{thinking}{disabled_suffix}",
             provider.priority,
             provider.name,
             provider.model,
@@ -3024,7 +3026,9 @@ fn build_source_registry_with_credentials(
                 )
                 .ok();
             let source_key = resolved.as_ref().map(|p| discovery_source_key(config, p));
-            if let (Some(key), Some(resolved)) = (&source_key, &resolved) {
+            if provider.enabled
+                && let (Some(key), Some(resolved)) = (&source_key, &resolved)
+            {
                 source_registry
                     .entry(key.clone())
                     .or_insert_with(|| resolved.clone());
@@ -3051,6 +3055,7 @@ fn build_source_registry_with_credentials(
                 binding_index,
                 provider_ref,
                 priority: provider.priority,
+                enabled: provider.enabled,
                 configured_model,
                 declared_capabilities,
                 declared_context_window: provider_model.and_then(|model| model.context_window),
@@ -6983,6 +6988,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "wildcard".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("gpt-a".into()),
             declared_capabilities: Some(serde_json::json!({
                 "input": {"text": true, "image": true},
@@ -7634,6 +7640,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "wildcard".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("gpt-a".into()),
             declared_capabilities: Some(serde_json::json!({
                 "input": {"text": true, "image": true},
@@ -9772,6 +9779,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "p".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("m".into()),
             declared_capabilities: None,
             declared_context_window: Some(1_000_000),
@@ -9799,6 +9807,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "p".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("m".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -9826,6 +9835,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "p".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("m".into()),
             declared_capabilities: declared,
             declared_context_window: context_window,
@@ -9913,6 +9923,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "chatgpt-sol".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("gpt-5.6-sol".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -10110,6 +10121,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "missing".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("absent".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -10122,6 +10134,7 @@ mod tests {
             binding_index: 1,
             provider_ref: "wildcard".into(),
             priority: 2,
+            enabled: true,
             configured_model: Some("gpt-a".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -10134,6 +10147,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "shared-a".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("gpt-a".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -10146,6 +10160,7 @@ mod tests {
             binding_index: 1,
             provider_ref: "shared-b".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("gpt-b".into()),
             declared_capabilities: None,
             declared_context_window: None,
@@ -10158,6 +10173,7 @@ mod tests {
             binding_index: 2,
             provider_ref: "dangling".into(),
             priority: 3,
+            enabled: true,
             configured_model: None,
             declared_capabilities: None,
             declared_context_window: None,
@@ -10448,6 +10464,7 @@ mod tests {
             binding_index: 0,
             provider_ref: "provider".into(),
             priority: 1,
+            enabled: true,
             configured_model: Some("model".into()),
             declared_capabilities: None,
             declared_context_window: None,

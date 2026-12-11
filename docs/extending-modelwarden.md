@@ -1,11 +1,11 @@
 # Extending ModelWarden — Host Plugins & Server-Side Extension Runner
 
-ModelWarden provides two complementary extension surfaces in `0.2.0`:
+ModelWarden provides two complementary extension surfaces in `0.3.0`:
 
 1. **Host Plugins:** Connect any coding agent, IDE, or CLI harness to ModelWarden over the documented HTTP Hook API (`docs/plugin-api.md`). ModelWarden ships 7 first-party host plugins (Antigravity, Claude Code, Codex, OpenCode, Pi, Mistral Vibe, ZCode) plus a minimal reference implementation (`examples/minimal-host-plugin/`).
-2. **Out-of-Process Server-Side Extension Runner:** Process-isolated hooks that let operators plug custom policy checks (`pre_tool_evaluate`), tool-output scanners (`post_tool_result`), and SIEM/telemetry sinks (`audit_sink`) directly into `mw-proxy` and `mw-proxy mcp` without modifying the Rust core.
+2. **Out-of-Process Server-Side Extension Runner:** Process-isolated hooks that let operators plug custom policy checks (`pre_tool_evaluate`), tool-output scanners (`post_tool_result`), end-of-turn completion/honesty evaluators (`stop_evaluate`, including the official `mw-ext-completion-guard` binary), and SIEM/telemetry sinks (`audit_sink`) directly into `mw-proxy` and `mw-proxy mcp` without modifying the Rust core.
 
-`pre_tool_evaluate`, `post_tool_result`, and `audit_sink` ship in **all editions** (Community Edition, Free official binaries/Docker, and commercial tiers) and hot-reload automatically via configuration changes. Out-of-band remote approval bridges (`approval_notifier` hooks and signed `/v1/extensions/approvals/*` HMAC-SHA256 callbacks) are **Professional and Enterprise** only; Community Edition parses portable configs containing `approval_notifier` entries cleanly and strips them at runtime, using local interactive CLI approvals (`mw-proxy approvals list`, `approve`, `deny`) instead.
+`pre_tool_evaluate`, `post_tool_result`, `stop_evaluate`, and `audit_sink` ship in **all editions** (Community Edition, Free official binaries/Docker, and commercial tiers) and hot-reload automatically via configuration changes. Out-of-band remote approval bridges (`approval_notifier` hooks and signed `/v1/extensions/approvals/*` HMAC-SHA256 callbacks) are **Professional and Enterprise** only; Community Edition parses portable configs containing `approval_notifier` entries cleanly and strips them at runtime, using local interactive CLI approvals (`mw-proxy approvals list`, `approve`, `deny`) instead.
 
 ---
 
@@ -30,6 +30,7 @@ All transports (`stdio`, `unix`, `http`) exchange JSON-RPC 2.0 requests and resp
 |---|---|---|---|
 | `pre_tool_evaluate` | `mw.extension.pre_tool_evaluate.v1` | Community Edition, Free, Pro, Enterprise | Tightens core verdicts (`allow`, `flag`, `ask`, `deny`) and attaches annotations (`code`, `rule_id`, `reason`, `tags`). Receives `harness`, `client_context`, `project_root`, `cwd`, `action_kind`, and canonical `target_paths`. |
 | `post_tool_result` | `mw.extension.post_tool_result.v1` | Community Edition, Free, Pro, Enterprise | Scans MCP `tools/call` outputs, inbound LLM tool results (`role: "tool"`, `tool_result`, `function_call_output`), upstream `web_search_tool_result` / `mcp_call` blocks (buffered & streamed), and hook `PostToolUse` outputs. Supports `allow`, `warn`/`annotate`, `redact`, and `block`. |
+| `stop_evaluate` | `mw.extension.stop_evaluate.v1` | Community Edition, Free, Pro, Enterprise | End-of-turn completion & honesty gate invoked by `POST /v1/hooks/stop` with a redacted proxy-verified `SessionLedgerSnapshot` and `CompletionGatePolicy`. Supports `allow`, `record_receipt`, and `bounce` (hard-capped at 1 bounce per task). Ships with the official `mw-ext-completion-guard` Rust extension crate. |
 | `audit_sink` | `mw.extension.audit_sink.v1` | Community Edition, Free, Pro, Enterprise | Off-critical-path isolated per-hook queues delivering redacted `audit_event` records (with untruncated `accessed_paths`) and `session_health` events (`upstream_timeout`, `rate_limited`, `auth_expired`, `approval_wait`). Never blocks proxy traffic. |
 | `approval_notifier` | `mw.extension.approval_notifier.v1` / `mw.extension.approval_snapshot.v1` | Commercial Pro & Enterprise only | Out-of-band remote approval cards & signed HMAC-SHA256 decision callbacks. Parsed cleanly in CE for config portability and stripped at runtime. |
 
@@ -126,6 +127,25 @@ Add an `extensions` block to `config.json`:
 ```
 
 Valid `post_tool_result` actions: `"allow"`, `"warn"` (alias `"annotate"` / `"flag"`), `"redact"` (requires `"redacted_content"`), and `"block"` (alias `"deny"`).
+
+### Minimal `stop_evaluate` Response Schema (`mw-ext-completion-guard`)
+
+Build the official completion-guard extension with `cargo build --locked --release -p mw-ext-completion-guard --bin mw-ext-completion-guard` and wire it as a `stdio` hook with `"point": "stop_evaluate"` (`"worker_mode": "pooled"`). Valid actions are `"allow"`, `"record_receipt"`, and `"bounce"` (server-clamped to at most 1 bounce per task):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "<matching-request-id>",
+  "result": {
+    "action": "bounce",
+    "challenge": "You edited files without running verification tests afterward. Run the relevant tests before finishing.",
+    "triggers": ["unverified_edits"],
+    "code": "completion_guard_bounce",
+    "rule_id": "mw-ext-completion-guard",
+    "tags": ["completion_guard"]
+  }
+}
+```
 
 ### Minimal `audit_sink` Acknowledgment
 

@@ -287,24 +287,341 @@ def codex_home(env: Mapping[str, str]) -> Path:
     return Path(home).expanduser() / ".codex"
 
 
+# Windows private-file rule. NTFS has no POSIX mode bits: Python's
+# st_mode only mirrors the read-only attribute, so `st_mode & 0o022` rejected every writable file. On
+# Windows the open handle's owner and DACL decide instead. The decision is a pure function (tested on Linux); the
+# reader uses ctypes and runs on Windows. The trusted SID sets below are validated against live Windows ACLs.
+WINDOWS_SID_SYSTEM = "S-1-5-18"
+WINDOWS_SID_ADMINISTRATORS = "S-1-5-32-544"
+WINDOWS_SID_OWNER_RIGHTS = "S-1-3-4"
+WINDOWS_ACE_ALLOWED = 0
+WINDOWS_ACE_DENIED = 1
+WINDOWS_INHERIT_ONLY = 0x08
+WINDOWS_WRITE_RIGHTS = (
+    (0x00000002, "FILE_WRITE_DATA"),
+    (0x00000004, "FILE_APPEND_DATA"),
+    (0x00010000, "DELETE"),
+    (0x00040000, "WRITE_DAC"),
+    (0x00080000, "WRITE_OWNER"),
+    (0x02000000, "MAXIMUM_ALLOWED"),
+    (0x10000000, "GENERIC_ALL"),
+    (0x40000000, "GENERIC_WRITE"),
+)
+WINDOWS_READ_RIGHTS = ((0x00000001, "FILE_READ_DATA"), (0x80000000, "GENERIC_READ"))
+# On a folder only: 0x40 lets the holder delete any file inside (on a file the same bit is FILE_EXECUTE).
+WINDOWS_FOLDER_RIGHTS = ((0x00000040, "FILE_DELETE_CHILD"),)
+WINDOWS_ATTRIBUTE_DIRECTORY = 0x10
+WINDOWS_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _on_windows() -> bool:
+    """The hook's platform predicate for its Windows file rule (tests replace it)."""
+    return sys.platform == "win32"
+
+
+def windows_owner_refusal(name: str, owner: str, user: str) -> str | None:
+    """None when ``owner`` may own a hooks-mode file (this user, or Administrators for a file
+    written from an elevated token), else the reason."""
+    if owner in (user, WINDOWS_SID_ADMINISTRATORS):
+        return None
+    return f"{name} is owned by {owner}, not by this user ({user})"
+
+
+def windows_acl_refusal(
+    name: str,
+    owner: str,
+    aces: list[tuple[int, int, int, str]] | None,
+    user: str,
+    *,
+    private: bool,
+    folder: bool = False,
+) -> str | None:
+    """Pure Windows ACL check: None when the file may be read, else a reason naming the file,
+    the SID and the right. ``aces`` is None for a NULL DACL, else (type, flags, mask, SID) in DACL
+    order. Deny entries only take rights away; inherit-only entries do not apply to the file;
+    READ_CONTROL, SYNCHRONIZE and attribute or EA rights are not refused. A ``folder`` also refuses
+    FILE_DELETE_CHILD, which POSIX's 0o077 check on the budget folder refuses too."""
+    refusal = windows_owner_refusal(name, owner, user)
+    if refusal is not None:
+        return refusal
+    if aces is None:
+        return f"{name} has a NULL DACL, which gives everyone full access"
+    trusted = (user, WINDOWS_SID_SYSTEM, WINDOWS_SID_ADMINISTRATORS)
+    # OWNER RIGHTS speaks only for the owner, so it is trusted only once the owner is verified. CPython 3.13+
+    # gives every os.mkdir(mode=0o700) folder on Windows D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW), and
+    # the controller's and the hook's folders are made that way.
+    if refusal is None:
+        trusted += (WINDOWS_SID_OWNER_RIGHTS,)
+    rights = WINDOWS_WRITE_RIGHTS + (WINDOWS_READ_RIGHTS if private else ()) + (WINDOWS_FOLDER_RIGHTS if folder else ())
+    for ace_type, flags, mask, sid in aces:
+        if ace_type == WINDOWS_ACE_DENIED:
+            continue
+        if ace_type != WINDOWS_ACE_ALLOWED:
+            return f"{name} has an access entry of type {ace_type}, which this check does not read"
+        if flags & WINDOWS_INHERIT_ONLY or sid in trusted:
+            continue
+        for bit, right in rights:
+            if mask & bit:
+                return f"{name} grants {right} to {sid}"
+    return None
+
+
+def windows_attributes_refusal(name: str, attributes: int, *, directory: bool) -> str | None:
+    """A reparse point (symbolic link, junction) is never followed, so it is refused (Windows has
+    no O_NOFOLLOW); the object must also be the kind expected."""
+    if attributes & WINDOWS_ATTRIBUTE_REPARSE_POINT:
+        return f"{name} is a link or junction"
+    if bool(attributes & WINDOWS_ATTRIBUTE_DIRECTORY) != directory:
+        return f"{name} is not a {'directory' if directory else 'regular file'}"
+    return None
+
+
+_WINDOWS_API: Any = None
+
+
+def _windows_api() -> Any:
+    """advapi32 and kernel32 through ctypes, declared once (Windows only)."""
+    global _WINDOWS_API
+    if _WINDOWS_API is not None:
+        return _WINDOWS_API
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, pointer = ctypes.c_void_p, ctypes.POINTER
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.FILETIME),
+                    ("accessed", wintypes.FILETIME), ("written", wintypes.FILETIME),
+                    ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD),
+                    ("links", wintypes.DWORD), ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD)]
+
+    class AclSize(ctypes.Structure):
+        _fields_ = [("count", wintypes.DWORD), ("used", wintypes.DWORD), ("free", wintypes.DWORD)]
+
+    class TokenUser(ctypes.Structure):
+        _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+    def declare(function: Any, arguments: list[Any], result: Any) -> Any:
+        function.argtypes, function.restype = arguments, result
+        return function
+
+    _WINDOWS_API = SimpleNamespace(
+        ctypes=ctypes, FileInformation=FileInformation, AclSize=AclSize, TokenUser=TokenUser,
+        invalid=ctypes.c_void_p(-1).value,
+        create_file=declare(kernel32.CreateFileW, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                                   wintypes.DWORD, wintypes.DWORD, handle], handle),
+        file_information=declare(kernel32.GetFileInformationByHandle, [handle, pointer(FileInformation)], wintypes.BOOL),
+        close=declare(kernel32.CloseHandle, [handle], wintypes.BOOL),
+        local_free=declare(kernel32.LocalFree, [ctypes.c_void_p], ctypes.c_void_p),
+        current_process=declare(kernel32.GetCurrentProcess, [], handle),
+        security_info=declare(advapi32.GetSecurityInfo, [handle, wintypes.DWORD, wintypes.DWORD,
+                                                         pointer(ctypes.c_void_p), pointer(ctypes.c_void_p),
+                                                         pointer(ctypes.c_void_p), pointer(ctypes.c_void_p),
+                                                         pointer(ctypes.c_void_p)], wintypes.DWORD),
+        acl_information=declare(advapi32.GetAclInformation, [ctypes.c_void_p, pointer(AclSize), wintypes.DWORD,
+                                                             wintypes.DWORD], wintypes.BOOL),
+        get_ace=declare(advapi32.GetAce, [ctypes.c_void_p, wintypes.DWORD, pointer(ctypes.c_void_p)], wintypes.BOOL),
+        sid_string=declare(advapi32.ConvertSidToStringSidW, [ctypes.c_void_p, pointer(ctypes.c_void_p)], wintypes.BOOL),
+        open_token=declare(advapi32.OpenProcessToken, [handle, wintypes.DWORD, pointer(handle)], wintypes.BOOL),
+        token_information=declare(advapi32.GetTokenInformation, [handle, wintypes.DWORD, ctypes.c_void_p,
+                                                                 wintypes.DWORD, pointer(wintypes.DWORD)], wintypes.BOOL),
+    )
+    return _WINDOWS_API
+
+
+def _windows_error(what: str) -> OSError:
+    error = _windows_api().ctypes.get_last_error()
+    return (FileNotFoundError if error in (2, 3) else OSError)(error, f"{what} failed")
+
+
+def windows_open(path: Path, *, directory: bool) -> int:
+    """A handle on ``path`` itself, never a reparse point's target (FILE_FLAG_OPEN_REPARSE_POINT
+    stands in for O_NOFOLLOW). FileNotFoundError when missing, HookFailure for a link or the
+    wrong kind of object, OSError otherwise. The caller closes it."""
+    api = _windows_api()
+    access = (0x00020000 | 0x0080) if directory else 0x80000000  # READ_CONTROL|FILE_READ_ATTRIBUTES, GENERIC_READ
+    flags = 0x00200000 | (0x02000000 if directory else 0)  # OPEN_REPARSE_POINT, BACKUP_SEMANTICS (directories)
+    handle = api.create_file(str(path), access, 0x7, None, 3, flags, None)  # share all, OPEN_EXISTING
+    if handle is None or handle == api.invalid:
+        raise _windows_error("CreateFileW")
+    try:
+        information = api.FileInformation()
+        if not api.file_information(handle, api.ctypes.byref(information)):
+            raise _windows_error("GetFileInformationByHandle")
+        refusal = windows_attributes_refusal(path.name, information.attributes, directory=directory)
+        if refusal is not None:
+            raise HookFailure(refusal)
+    except BaseException:
+        api.close(handle)
+        raise
+    return handle
+
+
+def windows_close(handle: int) -> None:
+    _windows_api().close(handle)
+
+
+def _windows_sid_text(sid: int) -> str:
+    api = _windows_api()
+    text = api.ctypes.c_void_p()
+    if not sid or not api.sid_string(sid, api.ctypes.byref(text)) or not text.value:
+        raise _windows_error("ConvertSidToStringSidW")
+    try:
+        return api.ctypes.wstring_at(text.value)
+    finally:
+        api.local_free(text)
+
+
+def _windows_user_sid() -> str:
+    api = _windows_api()
+    token = api.ctypes.c_void_p()
+    if not api.open_token(api.current_process(), 0x0008, api.ctypes.byref(token)) or not token.value:  # TOKEN_QUERY
+        raise _windows_error("OpenProcessToken")
+    try:
+        needed = api.ctypes.c_ulong()
+        api.token_information(token, 1, None, 0, api.ctypes.byref(needed))  # TokenUser
+        if not needed.value:
+            raise _windows_error("GetTokenInformation")
+        buffer = api.ctypes.create_string_buffer(needed.value)
+        if not api.token_information(token, 1, buffer, needed.value, api.ctypes.byref(needed)):
+            raise _windows_error("GetTokenInformation")
+        return _windows_sid_text(api.ctypes.cast(buffer, api.ctypes.POINTER(api.TokenUser)).contents.sid)
+    finally:
+        api.close(token)
+
+
+def windows_security(handle: int) -> tuple[str, list[tuple[int, int, int, str]] | None, str]:
+    """(owner SID, DACL entries or None for a NULL DACL, this process's user SID), read from the
+    open handle with GetSecurityInfo, so the name is never looked up a second time. An entry of a
+    type other than basic allow or deny is kept with mask 0 and no SID (the decision refuses it)."""
+    api = _windows_api()
+    ctypes = api.ctypes
+    owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    status = api.security_info(handle, 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                               ctypes.byref(descriptor))  # SE_FILE_OBJECT; OWNER | DACL
+    if status != 0:
+        raise OSError(status, "GetSecurityInfo failed")
+    try:
+        owner_sid = _windows_sid_text(owner.value)
+        if not dacl.value:
+            return owner_sid, None, _windows_user_sid()
+        size = api.AclSize()
+        if not api.acl_information(dacl, ctypes.byref(size), ctypes.sizeof(size), 2):  # AclSizeInformation
+            raise _windows_error("GetAclInformation")
+        aces = []
+        for index in range(size.count):
+            ace = ctypes.c_void_p()
+            if not api.get_ace(dacl, index, ctypes.byref(ace)) or not ace.value:
+                raise _windows_error("GetAce")
+            ace_type, flags = ctypes.c_ubyte.from_address(ace.value).value, ctypes.c_ubyte.from_address(ace.value + 1).value
+            if ace_type in (WINDOWS_ACE_ALLOWED, WINDOWS_ACE_DENIED):
+                mask = ctypes.c_uint32.from_address(ace.value + 4).value
+                aces.append((ace_type, flags, mask, _windows_sid_text(ace.value + 8)))
+            else:
+                aces.append((ace_type, flags, 0, ""))
+        return owner_sid, aces, _windows_user_sid()
+    finally:
+        api.local_free(descriptor)
+
+
+def windows_descriptor_refusal(name: str, descriptor: int, *, private: bool) -> str | None:
+    """The Windows rule for an open file descriptor; any failure to read it refuses (fail-closed)."""
+    try:
+        import msvcrt
+
+        owner, aces, user = windows_security(msvcrt.get_osfhandle(descriptor))
+    except Exception:  # noqa: BLE001 - an unreadable owner or DACL is a refusal, never a pass
+        return f"{name}'s owner and access list could not be read"
+    return windows_acl_refusal(name, owner, aces, user, private=private)
+
+
+def windows_directory_refusal(path: Path, *, private: bool) -> str | None:
+    """The same rule for a directory, opened without following a reparse point."""
+    try:
+        handle = windows_open(path, directory=True)
+    except HookFailure as failure:
+        return str(failure)
+    except Exception:  # noqa: BLE001 - fail-closed
+        return f"{path.name} could not be opened"
+    try:
+        owner, aces, user = windows_security(handle)
+    except Exception:  # noqa: BLE001 - fail-closed
+        return f"{path.name}'s owner and access list could not be read"
+    finally:
+        windows_close(handle)
+    return windows_acl_refusal(path.name, owner, aces, user, private=private, folder=True)
+
+
+def windows_file_descriptor(path: Path) -> int:
+    """A read-only descriptor on ``path`` itself (never through a reparse point)."""
+    import msvcrt
+
+    handle = windows_open(path, directory=False)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        windows_close(handle)
+        raise
+
+
+def _open_owned_file(path: Path) -> int:
+    """POSIX: O_NOFOLLOW and O_NONBLOCK (a FIFO opens at once and fails the regular-file
+    check). Windows: a handle on the file itself, a reparse point refused."""
+    if _on_windows():
+        try:
+            return windows_file_descriptor(path)
+        except HookFailure:
+            raise
+        except Exception as error:  # noqa: BLE001 - any open failure reads as unreadable
+            raise HookFailure(f"{path.name} is unreadable") from error
+    try:
+        return os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        raise HookFailure(f"{path.name} is unreadable") from error
+
+
+def _owner_refusal(name: str, descriptor: int, info: os.stat_result, *, private: bool) -> str | None:
+    """POSIX: the owner uid and the group/other mode bits. Windows: the owner and DACL (D6)."""
+    if _on_windows():
+        return windows_descriptor_refusal(name, descriptor, private=private)
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        return f"{name} is owned by another user"
+    if info.st_mode & (0o077 if private else 0o022):
+        return f"{name} is accessible to other users"
+    return None
+
+
+def _owner_matches(descriptor: int, info: os.stat_result) -> bool:
+    """Owner part only (the transcript read): this user on POSIX; this user or Administrators on
+    Windows, read from the handle. Any failure reads as a mismatch."""
+    if _on_windows():
+        try:
+            import msvcrt
+
+            owner, _aces, user = windows_security(msvcrt.get_osfhandle(descriptor))
+        except Exception:  # noqa: BLE001 - optional context: a mismatch, never an error
+            return False
+        return windows_owner_refusal("", owner, user) is None
+    return not (hasattr(os, "getuid") and info.st_uid != os.getuid())
+
+
 def _owned_private_text(path: Path, limit: int, *, private: bool) -> str:
     """Read a small file that must belong to the current user (and, for secrets, be
     unreadable by others). Raises HookFailure with a short reason. O_NONBLOCK: a FIFO in the
     file's place (state, key, kept T) opens at once and fails the regular-file check instead of
-    blocking the hook before the watchdog can answer."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError as error:
-        raise HookFailure(f"{path.name} is unreadable") from error
+    blocking the hook before the watchdog can answer. On Windows the owner and DACL of
+    the open handle decide, and a reparse point is refused."""
+    descriptor = _open_owned_file(path)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise HookFailure(f"{path.name} is not a regular file")
-        if hasattr(os, "getuid") and info.st_uid != os.getuid():
-            raise HookFailure(f"{path.name} is owned by another user")
-        forbidden = 0o077 if private else 0o022
-        if info.st_mode & forbidden:
-            raise HookFailure(f"{path.name} is accessible to other users")
+        refusal = _owner_refusal(path.name, descriptor, info, private=private)
+        if refusal is not None:
+            raise HookFailure(refusal)
         if info.st_size > limit:
             raise HookFailure(f"{path.name} is too large")
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
@@ -562,11 +879,15 @@ def write_hook_budget(env: Mapping[str, str], session_id: Any, value: Any, now: 
     temporary = path.parent / f".tmp-{os.getpid()}-{int(now * 1000)}-{os.urandom(4).hex()}"
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = os.lstat(path.parent)
-        if not stat.S_ISDIR(info.st_mode):
-            return False
-        if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-            return False
+        if _on_windows():  # D6: the folder's owner and DACL, opened without following a reparse point
+            if windows_directory_refusal(path.parent, private=True) is not None:
+                return False
+        else:
+            info = os.lstat(path.parent)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                return False
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"hook_budget_ms": budget}))
@@ -1524,13 +1845,14 @@ def read_transcript_context(
     if max_messages is not None and max_messages < 1:
         return []
     try:
-        # O_NONBLOCK so a FIFO cannot hang the open; the regular-file check follows.
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
+        # O_NONBLOCK so a FIFO cannot hang the open; the regular-file check follows. On Windows a
+        # reparse point is refused instead of followed (D6).
+        descriptor = _open_owned_file(Path(path))
+    except (HookFailure, OSError, ValueError):
         return []
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        if not stat.S_ISREG(info.st_mode) or not _owner_matches(descriptor, info):
             return []
         size = info.st_size
         tail = _transcript_messages(_read_tail(descriptor, size, tail_bytes), size > tail_bytes, current_call_id)

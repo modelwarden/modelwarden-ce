@@ -2,15 +2,32 @@
 
 All seven ModelWarden host plugins (**Antigravity**, **Claude Code**, **Codex**, **Mistral Vibe**, **OpenCode**, **pi**, and **ZCode**) share three runtime contracts for observability, upgrade resilience, and clear policy boundaries.
 
+## Shared capabilities and host controls
+
+The seven plugins submit tool calls for a verdict before the host executes them. They carry session and call identity, can include conversation context, and default to blocking a call when its check fails. With approvals enabled, Claude Code and ZCode can present their native permission dialog alongside local approvals, interactive pi can present its own confirmation while an approval hold is active, and Codex, OpenCode, Mistral Vibe, and Antigravity can wait for the proxy to resolve an `Ask`. The host retains its own permission checks after ModelWarden releases a call.
+
+The session-mode ledger supports Audit, Heuristics only, and signed Offline for all seven hosts, and owners can return a session to normal enforcement with On:
+
+| Host | Owner controls | Model routing provided by the plugin |
+|---|---|---|
+| Claude Code | Namespaced commands in Claude Code | Hook-only integration using the host's own provider |
+| Codex | Whole-message commands (`$modelwarden` / `/skills`) with native hooks enabled | Managed route profile and model catalog |
+| OpenCode | Registered `/modelwarden-*` commands | ModelWarden provider and model catalog |
+| pi | Registered `/modelwarden-*` commands | ModelWarden provider and model catalog |
+| ZCode | Plugin commands and whole-message commands | ModelWarden model synchronization |
+| Antigravity | Plugin skills and whole-message commands | Hook-only integration using the host's own provider |
+| Mistral Vibe | Signed Offline is checked locally per session. Vibe 3.0.4 exposes tool and agent hooks only. | Hook-only integration using the host's own provider |
+
 ## 1. Generic Correlation Context Headers
 
-Every hook request (`POST /v1/hooks/tool-call`, `POST /v1/hooks/tool-outcome`, `POST /v1/hooks/session-mode`, and `POST /v1/hooks/permission-hold` where supported) can carry up to six optional correlation headers so terminal multiplexers (`tmux`, WezTerm), CI runners (GitHub Actions, GitLab CI), and custom orchestrators can correlate tool checks across panes, restarts, and runs without hardcoding any host-specific software.
+Every hook request (`POST /v1/hooks/tool-call`, `POST /v1/hooks/tool-outcome`, `POST /v1/hooks/session-mode`, `POST /v1/hooks/session-goal`, `POST /v1/hooks/stop`, and `POST /v1/hooks/permission-hold` where supported) can carry optional correlation headers so terminal multiplexers (`tmux`, WezTerm), CI runners (GitHub Actions, GitLab CI), and custom orchestrators can correlate tool checks across panes, restarts, and runs without hardcoding any host-specific software.
 
 | HTTP Header | Direct Env Var (Highest Priority) | Optional `client.json` `env_context_map` Key | Notes |
 |---|---|---|---|
 | `X-ModelWarden-Terminal-Id` | `MODELWARDEN_TERMINAL_ID` | `terminal_id` | Stable pane/window identifier (for example `TMUX_PANE` or `WEZTERM_PANE`). |
 | `X-ModelWarden-Terminal-Generation` | `MODELWARDEN_TERMINAL_GENERATION` | `terminal_generation` | Monotonic restart/respawn generation counter for a reused terminal ID. |
-| `X-ModelWarden-Run-Id` | `MODELWARDEN_RUN_ID` | `run_id` | Orchestrator or CI execution identifier (for example `GITHUB_RUN_ID` or `CI_JOB_ID`). |
+| `X-ModelWarden-Parent-Session-Id` | — | — | Optional parent session correlation identifier for subagent isolation and attribution. |
+| `X-ModelWarden-Run-Id` | `MODELWARDEN_RUN_ID` | `run_id` | Workflow or CI execution identifier (for example `GITHUB_RUN_ID` or `CI_JOB_ID`). |
 | `X-ModelWarden-Agent-Label` | `MODELWARDEN_AGENT_LABEL` | `agent_label` | Human- or machine-readable worker label. |
 | `X-ModelWarden-Client-Pid` | `MODELWARDEN_CLIENT_PID` | `client_pid` | Numeric positive integer PID; falls back to the host process/parent PID when unset or non-numeric. |
 | `X-ModelWarden-Tty-Dev` | `MODELWARDEN_TTY_DEV` | `tty_dev` | Controlling TTY device path when available (for example `SSH_TTY` or `/dev/pts/3`). |

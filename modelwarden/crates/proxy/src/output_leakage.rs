@@ -222,30 +222,44 @@ impl OutputLeakageScan {
             }
         }
         let bytes = text.as_bytes();
-        let mut tail = self.tails.remove(&channel).unwrap_or_default();
-        // Only a bounded prefix is copied for matches crossing the boundary.
-        // The rest of even a very large text delta is scanned by borrowing it.
-        let mut boundary = tail.clone();
-        boundary.extend_from_slice(&bytes[..bytes.len().min(self.token_len)]);
-        if self.contains_known(&boundary) {
+        let keep = self.token_len - 1;
+        let tail = self.tails.entry(channel).or_default();
+        // Reuse the channel's bounded tail buffer in place instead of cloning
+        // it per delta; the rest of any large delta was already scanned above.
+        let boundary_hit = if bytes.len() < keep {
+            tail.extend_from_slice(bytes);
+            if Self::contains_known_bytes(&self.known, &self.marker, self.token_len, tail) {
+                true
+            } else {
+                if tail.len() > keep {
+                    tail.drain(..tail.len() - keep);
+                }
+                false
+            }
+        } else {
+            let hit = if tail.is_empty() {
+                false
+            } else {
+                let prefix_len = bytes.len().min(self.token_len);
+                tail.extend_from_slice(&bytes[..prefix_len]);
+                Self::contains_known_bytes(&self.known, &self.marker, self.token_len, tail)
+            };
+            if hit {
+                true
+            } else {
+                tail.clear();
+                tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+                false
+            }
+        };
+        if boundary_hit {
             self.detected = true;
             self.tails.clear();
             self.channel_lru.clear();
             return true;
         }
-        let keep = self.token_len - 1;
-        if bytes.len() >= keep {
-            tail.clear();
-            tail.extend_from_slice(&bytes[bytes.len() - keep..]);
-        } else {
-            tail.extend_from_slice(bytes);
-            if tail.len() > keep {
-                tail.drain(..tail.len() - keep);
-            }
-        }
         self.lru_seq = self.lru_seq.wrapping_add(1);
         self.channel_lru.insert(channel, self.lru_seq);
-        self.tails.insert(channel, tail);
         false
     }
 
@@ -265,19 +279,34 @@ impl OutputLeakageScan {
     }
 
     fn contains_known(&self, bytes: &[u8]) -> bool {
-        if bytes.len() < self.token_len {
+        Self::contains_known_bytes(&self.known, &self.marker, self.token_len, bytes)
+    }
+
+    fn contains_known_bytes(
+        known: &HashSet<Arc<str>>,
+        marker: &[u8],
+        token_len: usize,
+        bytes: &[u8],
+    ) -> bool {
+        if bytes.len() < token_len {
             return false;
         }
-        bytes
-            .iter()
-            .take(bytes.len() - self.token_len + 1)
-            .enumerate()
-            .filter(|(_, byte)| **byte == self.marker[0])
-            .any(|(start, _)| {
-                bytes[start..].starts_with(&self.marker)
-                    && std::str::from_utf8(&bytes[start..start + self.token_len])
-                        .is_ok_and(|candidate| self.known.contains(candidate))
-            })
+        let Some(&first) = marker.first() else {
+            return false;
+        };
+        let search_end = bytes.len() - token_len + 1;
+        let mut pos = 0;
+        while let Some(rel) = memchr::memchr(first, &bytes[pos..search_end]) {
+            let start = pos + rel;
+            if bytes[start..].starts_with(marker)
+                && std::str::from_utf8(&bytes[start..start + token_len])
+                    .is_ok_and(|candidate| known.contains(candidate))
+            {
+                return true;
+            }
+            pos = start + 1;
+        }
+        false
     }
 }
 

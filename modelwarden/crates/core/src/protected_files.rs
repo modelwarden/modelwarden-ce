@@ -27,6 +27,11 @@ use std::sync::{Arc, RwLock};
 /// 2026-10-19). The proxy's hook gateway reads and writes it.
 pub const JUDGE_USER_MEMORY_FILE: &str = "judge-user-memory.json";
 
+/// Persistent per-session user-authored `/goal` directives pinned across
+/// compaction and context scroll-off. Kept beside the client discovery file as
+/// a protected secret so evaluated tool calls can neither read nor forge goals.
+pub const SESSION_GOALS_FILE: &str = "session-goals.json";
+
 /// Dashboard sign-ins that survive a proxy restart (U1), kept beside the
 /// client discovery file. It holds only digests of the session tokens, never
 /// a cookie or a signing key, but an agent that could write it could add a
@@ -105,6 +110,7 @@ impl ProtectedFiles {
         // could write it could plant owner lines, and it holds other
         // sessions' messages, so it is read and written only by ModelWarden.
         set.add_secret(&ledger_dir.join(JUDGE_USER_MEMORY_FILE));
+        set.add_secret(&ledger_dir.join(SESSION_GOALS_FILE));
         set.add_secret(&ledger_dir.join(DASHBOARD_SESSIONS_FILE));
         // The plugins' hook-check reports (Codex stale-trust B3): deleting it would silently clear
         // red reports, so it is kept like the sessions file (review #23675).
@@ -132,6 +138,7 @@ impl ProtectedFiles {
             set.add_secret(&directory.join(crate::session_modes::KEY_FILE));
             // Judge user memory holds cross-session owner prompts (Bug #8).
             set.add_secret(&directory.join(JUDGE_USER_MEMORY_FILE));
+            set.add_secret(&directory.join(SESSION_GOALS_FILE));
             // Always on, unlike the broad install set: a written entry signs
             // an agent in to the dashboard.
             set.add_secret(&directory.join(DASHBOARD_SESSIONS_FILE));

@@ -243,10 +243,10 @@ async fn tool_access_runtime_uses_the_single_admitted_provider_source() {
                 }]}))
                 .unwrap();
                 let entries = cfg.route.get_mut("fixture").unwrap();
-                entries[0].priority = 2;
+                entries[0].priority = 1;
                 let mut alternate = entries[0].clone();
                 alternate.name = "unselected-binding".into();
-                alternate.priority = 1;
+                alternate.priority = 2;
                 alternate.format = alternate_format;
                 alternate.endpoint = format!(
                     "{}/unavailable",

@@ -18,8 +18,7 @@ pub struct SessionReplayConfig {
     /// Disk budget for persisted Replay sidecars in bytes. Defaults to
     /// [`DEFAULT_MAX_DISK_BYTES`] (256 MiB); zero in legacy config files falls
     /// back to [`DEFAULT_MAX_DISK_BYTES`] at runtime so disk growth stays
-    /// bounded. A positive budget prunes oldest Replay files and applies after
-    /// a proxy restart.
+    /// bounded. A positive budget prunes oldest Replay files as needed.
     #[serde(default = "default_max_disk_bytes")]
     pub max_disk_bytes: u64,
     /// "Largest replay record": a record whose stored form would be larger than this many bytes is stored with

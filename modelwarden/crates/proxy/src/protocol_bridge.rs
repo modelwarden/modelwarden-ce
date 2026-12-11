@@ -1280,16 +1280,11 @@ fn prepare_request_for_protocol(
         },
     );
     if let Some(native) = native {
-        // `native_thinking` is a read-only plan computed from the client wire;
-        // only its reply allowance depends on the cap, so re-derive it when the
-        // fit lowered that cap.
-        let native = match &context_fit {
-            Some(fit) => native.with_allowance(crate::thinking_wire::reply_allowance(
-                Some(fit.forwarded_cap),
-                entry.output_limit,
-            )),
-            None => native,
-        };
+        // A Messages converter may add max_tokens even when the client did
+        // not supply it. Apply the same binding limit to that generated cap.
+        if stated_cap.is_none() {
+            clamp_output_tokens(&mut converted, entry.output_limit);
+        }
         crate::thinking_wire::emit_prepared(&native, &mut converted);
     }
     if (clamped || pre_overrides.modified_max_tokens) && protocol == WireProtocol::Messages {
@@ -4945,6 +4940,92 @@ fn arguments_as_value(value: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_anthropic_native_budgets_follow_the_outgoing_cap() {
+        use mw_core::thinking::{ThinkingOff, ThinkingWire};
+
+        const SEED: u64 = 29_242_041;
+        let mut sample = SEED;
+        let model = "claude-haiku-4-5";
+        let mut entry = ProviderEntry {
+            endpoint: "https://anthropic.example.test".into(),
+            format: ProviderFormat::Anthropic,
+            model: model.into(),
+            thinking_profile: crate::thinking_wire::row_profile(model),
+            thinking_wire: Some(ThinkingWire::budget_ratio(ThinkingOff::Disabled)),
+            native_thinking_budgets: true,
+            ..Default::default()
+        };
+        let levels = [
+            ("off", 0),
+            ("low", 20),
+            ("medium", 50),
+            ("high", 80),
+            ("xhigh", 95),
+            ("max", 95),
+        ];
+        let caps = [1, 1024, 1025, 2048, 4096, 32_000, 180_000];
+        for case in 0..144 {
+            sample = sample.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (effort, percent) = levels[case / 3 % levels.len()];
+            let protocol = [
+                WireProtocol::ChatCompletions,
+                WireProtocol::Messages,
+                WireProtocol::Responses,
+            ][case % 3];
+            let requested_cap = caps[(sample >> 32) as usize % caps.len()];
+            entry.output_limit = (case % 4 == 0).then_some(caps[case % caps.len()]);
+            let mut body = match protocol {
+                WireProtocol::Responses => json!({"input": "hi", "reasoning": {"effort": effort}}),
+                _ => {
+                    json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort})
+                }
+            };
+            if protocol == WireProtocol::Messages || case % 5 != 0 {
+                let key = if protocol == WireProtocol::Responses {
+                    "max_output_tokens"
+                } else {
+                    "max_tokens"
+                };
+                body[key] = json!(requested_cap);
+            }
+            let outbound = prepare_request(protocol, &entry, body).unwrap().body;
+            let cap = outbound["max_tokens"].as_u64().unwrap();
+            let case_label =
+                format!("seed={SEED} case={case} protocol={protocol:?} effort={effort} cap={cap}");
+            assert!(
+                entry.output_limit.is_none_or(|limit| cap <= limit),
+                "{case_label}"
+            );
+            assert!(outbound.get("reasoning_effort").is_none(), "{case_label}");
+            let expected = if percent == 0 {
+                json!({"type": "disabled"})
+            } else if cap > 1024 {
+                let budget = (cap * percent / 100).clamp(1024, 128_000).min(cap - 1);
+                json!({"type": "enabled", "budget_tokens": budget})
+            } else {
+                Value::Null
+            };
+            assert_eq!(outbound["thinking"], expected, "{case_label}");
+        }
+
+        entry.output_limit = None;
+        for (field, explicit) in [
+            (
+                "thinking",
+                json!({"type": "enabled", "budget_tokens": 1750}),
+            ),
+            ("output_config", json!({"effort": "low"})),
+        ] {
+            let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4096, "reasoning_effort": "max"});
+            body[field] = explicit.clone();
+            let outbound = prepare_request(WireProtocol::Messages, &entry, body)
+                .unwrap()
+                .body;
+            assert_eq!(outbound[field], explicit);
+        }
+    }
 
     /// C7: with `proxy.native_thinking_budgets` off (the shipped default) the
     /// prepared Messages body is byte-identical to the plain conversion, so no

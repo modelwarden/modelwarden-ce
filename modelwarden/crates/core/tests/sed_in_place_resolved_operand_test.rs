@@ -62,7 +62,7 @@ fn opaque_or_unresolved_forms_keep_the_prior_writer() {
         // F5 gave it no value, so it may still be `-f prog` or `-e '1e …'`.
         "RD=/var/tmp/x/rd; sed -i 's/a/b/' $X $RD/gen.py && python3 $RD/gen.py",
         "RD=/var/tmp/x/rd; sed -i -e 's/a/b/' $OPT \"$RD/gen.py\" && python3 $RD/gen.py",
-        // Reviewer (Orchestrator #26775): a subshell-run body that changes the
+        // Reviewer (review #26775): a subshell-run body that changes the
         // variable (or IFS) before the edit; `$RD` there is `-f`, not `/…`.
         "RD=/var/tmp/x/rd; ( RD=-f; sed -i 's/a/b/' $RD edit.sed /var/tmp/x/rd/gen.py && python3 /var/tmp/x/rd/gen.py )",
         "RD=/var/tmp/x/rd; echo $(RD=-f; sed -i 's/a/b/' $RD edit.sed /var/tmp/x/rd/gen.py) && python3 /var/tmp/x/rd/gen.py",

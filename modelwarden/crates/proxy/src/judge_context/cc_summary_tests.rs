@@ -1,4 +1,4 @@
-//! Ask `8efca5bf` (2026-11-09, reviewer's session; review #13278, Ledger #13279):
+//! Ask `8efca5bf` (2026-11-09, reviewer's session; review #13278, review #13279):
 //! after Claude Code compacts a session it sends the summary as a `user`
 //! message that starts with a fixed header, and the judge read that summary as
 //! "the user's latest message", taking its last "next step" as the whole scope
@@ -123,7 +123,7 @@ fn the_users_own_words_after_the_summary_keep_the_marker() {
     );
 }
 
-/// Ledger #13287: the summary quotes the user's earlier words, an approval
+/// review #13287: the summary quotes the user's earlier words, an approval
 /// among them. Inside the one labelled turn it is the summary's text, never a
 /// separate user message and never the marked request.
 #[test]

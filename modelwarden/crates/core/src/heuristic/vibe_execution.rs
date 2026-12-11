@@ -4,7 +4,7 @@
 //!
 //! Vibe 3.0.4 exposes `run_typescript` (`code`) to the model and reaches its
 //! `process_*` tools from inside that code through the `tools.*` bridge, where
-//! each inner call fires its own `pre_tool` hook (Ledger #5008, from Vibe's own
+//! each inner call fires its own `pre_tool` hook (review #5008, from Vibe's own
 //! models). `process_start`'s `command` and each line of `process_write`'s
 //! `text` are shell text and go through every shell rule
 //! (`command_facts::dialect`, `wrapper_tools`). This row adds what those rules
@@ -47,7 +47,7 @@
 //! `nu`).
 //!
 //! `process_output`, `process_list` and `process_stop` take Vibe's own process
-//! handle, not an OS pid (Ledger #5008), and are left to the other rules.
+//! handle, not an OS pid (review #5008), and are left to the other rules.
 //!
 //! Residuals (gap table): no per-handle tracking, so after a REPL started
 //! indirectly only lines that read as code are judged; shell state that

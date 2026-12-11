@@ -813,8 +813,8 @@ async fn the_script_reader_resolves_scripts_from_the_cd_base() {
     // D-10: a bare `cd inner/` is Unknown, so the script is not read, where
     // the reader's join before step 9 read inner/x.sh. An inherited CDPATH
     // the guard can't see may choose another folder even when ./inner exists
-    // (Coordinator #13233; review #13236, Ledger #13240 withdrew the widening).
-    // The cost is measured after the switch (Ledger #13240).
+    // (Coordinator #13233; review #13236, review #13240 withdrew the widening).
+    // The cost is measured after the switch (review #13240).
     let shown = hydrated(&tree, "cd inner/ && bash x.sh").await;
     assert_eq!(count(&shown, "mw-cd-inner-run"), 0, "{shown:?}");
     assert!(
@@ -1480,7 +1480,7 @@ async fn the_judge_tool_takes_the_leading_cd_base() {
     assert!(shown(&cwd, CWD_X), "{cwd:?}");
 }
 
-/// 2026-11-10 repair (Ledger #14556, rows `3cd6a8d4` and `6a02d612`): when
+/// 2026-11-10 repair (review #14556, rows `3cd6a8d4` and `6a02d612`): when
 /// every command that can move the folder is a `cd` to the starting folder
 /// itself, nothing moves whichever `cd` succeeds. A relative name is then the
 /// starting folder's, as before step 9, also after a writer, a function

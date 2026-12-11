@@ -617,8 +617,7 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
     let expects_chatgpt_sse = is_chatgpt_subscription_responses_endpoint(entry, path);
     let expects_ollama_ndjson = path == "/api/chat"
         && crate::native_ollama::native_endpoint(entry)
-        && serde_json::from_slice::<serde_json::Value>(&body)
-            .is_ok_and(|body| body["stream"] == true);
+        && json_body_has_top_level_stream_true(&body);
     let expects_gemini_sse =
         crate::native_gemini::native_endpoint(entry) && path.ends_with(":streamGenerateContent");
     // Providers must read the whole prompt before the first byte, so the
@@ -756,6 +755,204 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
         opening_error: None,
         precollected_bridged_sse: None,
     })
+}
+
+/// Check whether `body` is a valid JSON object whose top-level `"stream"`
+/// field is `true` without allocating a full `serde_json::Value` DOM tree.
+/// Preserves exact `serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["stream"] == true)`
+/// semantics (including strict JSON + f64 range validation, Unicode key escapes,
+/// trailing garbage rejection, non-bool values, and last-key-wins for duplicate keys).
+fn json_body_has_top_level_stream_true(body: &[u8]) -> bool {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+    struct StreamKeySeed;
+    impl<'de> DeserializeSeed<'de> for StreamKeySeed {
+        type Value = bool;
+        fn deserialize<D>(self, deserializer: D) -> Result<bool, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StreamKeyVisitor;
+            impl Visitor<'_> for StreamKeyVisitor {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object key")
+                }
+                fn visit_str<E>(self, value: &str) -> Result<bool, E> {
+                    Ok(value == "stream")
+                }
+            }
+            deserializer.deserialize_str(StreamKeyVisitor)
+        }
+    }
+
+    struct ValidateAnySeed;
+    impl<'de> DeserializeSeed<'de> for ValidateAnySeed {
+        type Value = ();
+        fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct ValidateAnyVisitor;
+            impl<'de> Visitor<'de> for ValidateAnyVisitor {
+                type Value = ();
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any valid JSON value")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<S>(self, mut seq: S) -> Result<(), S::Error>
+                where
+                    S: SeqAccess<'de>,
+                {
+                    while seq.next_element_seed(ValidateAnySeed)?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<M>(self, mut map: M) -> Result<(), M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    while map.next_key_seed(StreamKeySeed)?.is_some() {
+                        map.next_value_seed(ValidateAnySeed)?;
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_any(ValidateAnyVisitor)
+        }
+    }
+
+    struct BoolOrIgnoreSeed;
+    impl<'de> DeserializeSeed<'de> for BoolOrIgnoreSeed {
+        type Value = bool;
+        fn deserialize<D>(self, deserializer: D) -> Result<bool, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct BoolOrIgnoreVisitor;
+            impl<'de> Visitor<'de> for BoolOrIgnoreVisitor {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+                    Ok(value)
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_unit<E>(self) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_seq<S>(self, mut seq: S) -> Result<bool, S::Error>
+                where
+                    S: SeqAccess<'de>,
+                {
+                    while seq.next_element_seed(ValidateAnySeed)?.is_some() {}
+                    Ok(false)
+                }
+                fn visit_map<M>(self, mut map: M) -> Result<bool, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    while map.next_key_seed(StreamKeySeed)?.is_some() {
+                        map.next_value_seed(ValidateAnySeed)?;
+                    }
+                    Ok(false)
+                }
+            }
+            deserializer.deserialize_any(BoolOrIgnoreVisitor)
+        }
+    }
+
+    struct RootSeed;
+    impl<'de> DeserializeSeed<'de> for RootSeed {
+        type Value = bool;
+        fn deserialize<D>(self, deserializer: D) -> Result<bool, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RootVisitor;
+            impl<'de> Visitor<'de> for RootVisitor {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any JSON value")
+                }
+                fn visit_map<M>(self, mut map: M) -> Result<bool, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    let mut stream = false;
+                    while let Some(is_stream) = map.next_key_seed(StreamKeySeed)? {
+                        if is_stream {
+                            stream = map.next_value_seed(BoolOrIgnoreSeed)?;
+                        } else {
+                            map.next_value_seed(ValidateAnySeed)?;
+                        }
+                    }
+                    Ok(stream)
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_unit<E>(self) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_seq<S>(self, mut seq: S) -> Result<bool, S::Error>
+                where
+                    S: SeqAccess<'de>,
+                {
+                    while seq.next_element_seed(ValidateAnySeed)?.is_some() {}
+                    Ok(false)
+                }
+            }
+            deserializer.deserialize_any(RootVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    RootSeed
+        .deserialize(&mut de)
+        .ok()
+        .filter(|_| de.end().is_ok())
+        .unwrap_or(false)
 }
 
 /// Suffix for timeout diagnostics when a large prompt extended the wait.
@@ -4723,7 +4920,7 @@ mod tests {
         );
         assert_eq!(
             value["response_format"]["type"], "json_schema",
-            "response_format must pass through (Ledger #7009)"
+            "response_format must pass through (review #7009)"
         );
 
         // A non-Mistral binding keeps both fields exactly as sent.
@@ -5757,7 +5954,7 @@ mod tests {
         assert_eq!(elsewhere_seen.lock().unwrap().len(), 1);
     }
 
-    /// Orchestrator #23095: through the shared provider client
+    /// review #23095: through the shared provider client
     /// ([`provider_http_client`]), a provider key in a header (`x-api-key`,
     /// `x-goog-api-key`, a bearer) follows a redirect within its origin and
     /// never to another one: another host and port, or the same host over
@@ -9298,5 +9495,118 @@ mod tests {
             "exhausted stale retry must record one ErrorReport"
         );
         server2.abort();
+    }
+
+    #[test]
+    fn ollama_stream_flag_visitor_matches_value_parse_seeded() {
+        const SEED: u64 = 0x5EED_011A_FA57_021D;
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next_u64() as usize) % bound
+            }
+        }
+
+        let explicit_cases: &[&[u8]] = &[
+            br#"{"model":"llama3","stream":true}"#,
+            br#"{"model":"llama3","stream":false}"#,
+            br#"{"model":"llama3","str\u0065am":true}"#,
+            br#"{"stream":true,"stream":false}"#,
+            br#"{"stream":false,"stream":true}"#,
+            br#"{"stream":"true"}"#,
+            br#"{"stream":1}"#,
+            br#"{"stream":null}"#,
+            br#"{"stream":[true]}"#,
+            br#"{"stream":{"stream":true}}"#,
+            br#"{"messages":[{"content":"\"stream\":true","stream":true}]}"#,
+            br#"[true, {"stream": true}]"#,
+            br#"true"#,
+            br#"null"#,
+            br#"{"stream":true} trailing"#,
+            br#"{"stream":true,"broken":"#,
+            br#"{"stream":true,"num":1e9999}"#,
+            b"",
+        ];
+        for &raw in explicit_cases {
+            let expected =
+                serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|v| v["stream"] == true);
+            assert_eq!(
+                json_body_has_top_level_stream_true(raw),
+                expected,
+                "explicit case failed: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let mut rng = SplitMix64(SEED);
+        let keys = [
+            "model",
+            "stream",
+            "str\\u0065am",
+            "messages",
+            "options",
+            "tools",
+            "format",
+        ];
+        let vals = [
+            "true",
+            "false",
+            "null",
+            "0",
+            "1",
+            "-42.5",
+            "\"true\"",
+            "\"{\\\"stream\\\":true}\"",
+            "[1,true,{\"stream\":true}]",
+            "{\"stream\":true,\"nested\":[{\"a\":\"b\"}]}",
+        ];
+
+        let mut true_count = 0usize;
+        let mut false_count = 0usize;
+        for case in 0..300 {
+            let field_count = rng.below(6);
+            let mut raw = String::from("{");
+            for f in 0..field_count {
+                if f > 0 {
+                    raw.push(',');
+                }
+                let key = keys[rng.below(keys.len())];
+                let val = vals[rng.below(vals.len())];
+                raw.push('"');
+                raw.push_str(key);
+                raw.push_str("\":");
+                raw.push_str(val);
+            }
+            if rng.below(10) != 0 {
+                raw.push('}');
+            }
+            if rng.below(15) == 0 {
+                raw.push_str(" extra");
+            }
+            let bytes = raw.as_bytes();
+            let expected = serde_json::from_slice::<serde_json::Value>(bytes)
+                .is_ok_and(|v| v["stream"] == true);
+            let actual = json_body_has_top_level_stream_true(bytes);
+            assert_eq!(
+                actual, expected,
+                "seed {SEED:#x} case={case} mismatch for raw={raw:?}"
+            );
+            if actual {
+                true_count += 1;
+            } else {
+                false_count += 1;
+            }
+        }
+        assert!(
+            true_count > 0 && false_count > 0,
+            "seed {SEED:#x}: true={true_count} false={false_count}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! The installed copy of a ModelWarden guard plugin that Codex or Claude Code
-//! runs its hooks from (review #23472, #23524; Orchestrator #23473). reviewer's
+//! runs its hooks from (review #23472, #23524; review #23473). reviewer's
 //! Codex Windows Phase 0 row M1C, 2026-11-30. Part of `agent_plugin_switch_off`
 //! (the hard tier) and `agent_plugin_config_edit` (the judge tier): a write
 //! into the copy switches the plugin off, so it is that row's own promise and
@@ -39,7 +39,7 @@
 //!     and Windows-only verbs are read there too, outside heredoc bodies,
 //!     which are data (review #23802 item 1). `rm`, `mv`, `cp` and `tee` keep
 //!     their POSIX reading.
-//!   - **A nested `powershell -Command` or `cmd /c` is read** (Orchestrator
+//!   - **A nested `powershell -Command` or `cmd /c` is read** (workflow
 //!     #23841), as Codex on Windows sends `["powershell.exe", "-Command",
 //!     "…"]` once its argv is joined. `-EncodedCommand` is not decoded.
 //!   - **A `workdir` argument is a second folder** (#23802 item 2): Codex
@@ -1845,7 +1845,7 @@ struct WindowsStatement {
 /// with a literal folder before it; `Pop-Location` and `popd` lose it) and
 /// whether a copy feeds it through a pipe. A nested `powershell`/`pwsh`
 /// `-Command` or `cmd /c` is read too, its statements after its own, in the
-/// folder it starts in (Orchestrator #23841: Codex on Windows sends
+/// folder it starts in (review #23841: Codex on Windows sends
 /// `["powershell.exe", "-Command", "…"]`).
 fn windows_reading(text: &str, start: &Base) -> Vec<WindowsStatement> {
     let mut out = Vec::new();

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
+import errno
 import hashlib
 import http.client
 import importlib.util
@@ -24,6 +24,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit, urlunsplit
+
+# Native Windows has no fcntl (Codex Windows port, plan codex-hooks-windows.md
+# C1): the lock helper below uses msvcrt there. Each import is optional so the
+# controller, and the MCP server that imports it, load on either platform.
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 # Schema 3 is profile-first.  Schema 2 is the historical global-root layout
 # and is accepted only by the guarded migration path below.  Schema 1 is kept
@@ -55,6 +67,46 @@ MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_cata
 OWNED_ROOT_KEYS = ("model_provider", "model_catalog_json")
 USER_SELECTABLE_ROOT_KEYS = ("model", "model_reasoning_effort")
 WILDCARD_RE = re.compile(r"[*?\[\]]")
+# Windows sharing violations (an antivirus scan or another reader holding the
+# file) get a short bounded retry on replace and remove; POSIX never retries.
+WINDOWS_SHARING_RETRIES = 5
+WINDOWS_SHARING_DELAY_SECONDS = 0.05
+
+
+def _on_windows() -> bool:
+    """The controller's one platform predicate: native Windows Python.
+
+    Every Windows decision goes through it (tests replace it). Plan
+    codex-hooks-windows.md I0: until a hook launcher is proven to start on
+    Windows, only ``hooks_mode`` status and proxy run there; everything else
+    refuses (``unsupported_platform``), and ``hooks``/``both`` refuse with
+    ``hooks_launcher_unproven``, because Codex runs a tool call unchecked when
+    its hook cannot start."""
+    return sys.platform == "win32"
+
+
+# Controller actions allowed on native Windows besides hooks_mode status and proxy (plan I0's allow-list): none
+# yet. An action is enabled there by adding it here, which also lifts the tests' Windows skips for it.
+WINDOWS_ACTIONS: frozenset[str] = frozenset()
+
+
+def _refused_on_this_platform(action: str) -> bool:
+    """True while ``action`` refuses here with ``unsupported_platform`` (the tests key their skips on it)."""
+    return _on_windows() and action not in WINDOWS_ACTIONS
+
+
+def _hooks_launcher_unproven() -> bool:
+    """True while hooks mode refuses here (plan I0): no hook launcher is proven to start on native Windows.
+    C3 lifts it; the tests key their Windows skips on it."""
+    return _on_windows()
+
+
+def _refuse_on_windows(action: str) -> None:
+    if _refused_on_this_platform(action):
+        raise _error(
+            "unsupported_platform",
+            f"{action} is not available on native Windows yet; only hooks-mode status and proxy run there",
+        )
 
 
 def _load_defaults_helper() -> Any:
@@ -162,6 +214,11 @@ def _validate_http_bearer(value: str, name: str) -> str:
 
 def _paths(codex_home: str | Path | None = None) -> Paths:
     if codex_home is None:
+        if _on_windows() and os.environ.get("MODELWARDEN_CODEX_HOME"):
+            # Plan D5: on Windows one home rule for controller, hook and
+            # launcher (CODEX_HOME, else the profile's .codex); the hook never
+            # reads MODELWARDEN_CODEX_HOME, so it is refused here.
+            raise _error("invalid_arguments", "MODELWARDEN_CODEX_HOME is not used on native Windows; set CODEX_HOME")
         raw = os.environ.get("MODELWARDEN_CODEX_HOME") or os.environ.get("CODEX_HOME")
         home = Path(raw).expanduser() if raw else Path.home() / ".codex"
     else:
@@ -226,6 +283,21 @@ def _read_bounded(path: Path, limit: int, *, missing_ok: bool = False) -> bytes 
     return value
 
 
+def _refuse_shared_private_folder(folder: Path) -> None:
+    """On Windows, check the destination folder with the hook's own ACL reader before writing any private file;
+    refusal writes nothing. Python versions before the CVE-2024-4030 fix make os.mkdir(mode=0o700) folders
+    that inherit the parent's access list, so a key written under a shared parent would be readable by other users."""
+    if not _on_windows():
+        return
+    refusal = _hook_rules().windows_directory_refusal(folder, private=True)
+    if refusal is not None:
+        raise _error(
+            "state_error",
+            f"{refusal}, so nothing private was written there. On Python before 3.12.4, new folders inherit their "
+            "parent's access: use 3.12.4 or newer, or a Codex home under your profile",
+        )
+
+
 def _atomic_private_write(
     path: Path,
     content: bytes,
@@ -238,6 +310,7 @@ def _atomic_private_write(
     if path.is_symlink():
         raise _error("filesystem_error", "managed output must not be a symlink")
     _ensure_directory(path.parent)
+    _refuse_shared_private_folder(path.parent)
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -248,13 +321,13 @@ def _atomic_private_write(
             delete=False,
         ) as handle:
             temporary = Path(handle.name)
-            os.fchmod(handle.fileno(), mode)
+            _set_private_mode(handle.fileno(), mode)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         if expected is not None:
             _assert_file_snapshot(path, expected)
-        os.replace(temporary, path)
+        _windows_sharing_retry(lambda: os.replace(temporary, path))
         temporary = None
     except OSError as exc:
         raise _error("filesystem_error", "managed output could not be written") from exc
@@ -306,9 +379,31 @@ def _remove_regular_file(path: Path, *, expected: FileSnapshot | None = None) ->
         if expected is not None:
             _assert_file_snapshot(path, expected)
         if _regular_file(path, missing_ok=True) is not None:
-            path.unlink()
+            _windows_sharing_retry(path.unlink)
     except OSError as exc:
         raise _error("filesystem_error", "managed file could not be removed") from exc
+
+
+def _set_private_mode(descriptor: int, mode: int) -> None:
+    """POSIX: the exact mode. Native Windows has no POSIX mode bits (NTFS ACLs
+    decide, plan codex-hooks-windows.md D6), so nothing is set there."""
+    if not _on_windows():
+        os.fchmod(descriptor, mode)
+
+
+def _windows_sharing_retry(operation: Any) -> None:
+    """Run a replace or remove. On native Windows a sharing violation
+    (PermissionError while another process holds the file open) is retried a
+    few times with a short growing delay; POSIX runs it exactly once."""
+    attempts = WINDOWS_SHARING_RETRIES if _on_windows() else 1
+    for attempt in range(attempts):
+        try:
+            operation()
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(WINDOWS_SHARING_DELAY_SECONDS * (attempt + 1))
 
 
 def _restore_snapshots(
@@ -398,40 +493,74 @@ def _open_lock(path: Path, *, blocking: bool, deadline: float | None = None) -> 
         if not stat.S_ISREG(metadata.st_mode):
             os.close(descriptor)
             raise _error("coordination_error", "refresh lock is not a regular file")
-        os.fchmod(descriptor, 0o600)
+        _set_private_mode(descriptor, 0o600)
     except ControllerError:
         raise
     except OSError as exc:
         raise _error("coordination_error", "refresh lock is unavailable") from exc
-    operation = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
     if not blocking:
         try:
-            fcntl.flock(descriptor, operation)
-            return descriptor
-        except BlockingIOError:
-            os.close(descriptor)
-            return None
+            taken = _try_lock(descriptor)
         except OSError as exc:
             os.close(descriptor)
             raise _error("coordination_error", "refresh lock is unavailable") from exc
+        if taken:
+            return descriptor
+        os.close(descriptor)
+        return None
     lock_deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
     if deadline is not None:
         lock_deadline = min(lock_deadline, deadline)
     while True:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return descriptor
-        except BlockingIOError:
-            if time.monotonic() >= lock_deadline:
-                os.close(descriptor)
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise _error("timeout", "ModelWarden Codex control exceeded its time bound")
-                raise _error("busy", "ModelWarden Codex configuration is busy")
-            remaining = lock_deadline - time.monotonic()
-            time.sleep(min(0.01, max(0.0, remaining)))
+            taken = _try_lock(descriptor)
         except OSError as exc:
             os.close(descriptor)
             raise _error("coordination_error", "refresh lock is unavailable") from exc
+        if taken:
+            return descriptor
+        if time.monotonic() >= lock_deadline:
+            os.close(descriptor)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _error("timeout", "ModelWarden Codex control exceeded its time bound")
+            raise _error("busy", "ModelWarden Codex configuration is busy")
+        remaining = lock_deadline - time.monotonic()
+        time.sleep(min(0.01, max(0.0, remaining)))
+
+
+def _try_lock(descriptor: int) -> bool:
+    """One non-blocking exclusive lock attempt on an open lock file: True when
+    taken, False while another holder has it; any other failure raises.
+
+    POSIX: ``flock``. Native Windows: msvcrt's byte-range lock on the file's
+    first byte (a regular lock file, never a folder). Which errno Windows
+    gives for a lock held elsewhere is taken from the CRT documentation
+    (EACCES, or EDEADLOCK for LK_NBLCK) and is still to be measured on Windows
+    (Phase 0)."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    if msvcrt is None:
+        raise OSError(errno.ENOSYS, "no file lock on this platform")
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EDEADLK):
+            return False
+        raise
+    return True
+
+
+def _unlock(descriptor: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
 
 
 @contextmanager
@@ -442,7 +571,7 @@ def _locked(paths: Paths, *, deadline: float | None = None) -> Iterator[None]:
         yield
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            _unlock(descriptor)
         finally:
             os.close(descriptor)
 
@@ -1421,7 +1550,11 @@ def _write_config_path(
     expected: FileSnapshot | None = None,
     mode: int | None = None,
 ) -> str:
-    """Atomically publish a Codex config/profile using the catalog writer."""
+    """Atomically publish a Codex config/profile using the catalog writer.
+
+    On native Windows a folder cannot be locked, so the catalog writer's folder lock is skipped; the
+    one config writer allowed there (hooks_mode proxy) runs under the controller's state lock.
+    """
 
     try:
         return CATALOG._write_atomic(
@@ -1430,6 +1563,7 @@ def _write_config_path(
             expected=expected.destination_token() if expected is not None else None,
             expected_exists=expected.existed if expected is not None else None,
             mode=mode,
+            directory_lock=not _on_windows(),
         )
     except CATALOG.CatalogError as exc:
         raise _error("filesystem_error", str(exc)) from exc
@@ -1618,6 +1752,7 @@ def setup(
     disable_auth: bool = False,
     deadline: float | None = None,
 ) -> dict[str, Any]:
+    _refuse_on_windows("setup")
     paths = _paths(codex_home)
     _check_deadline(deadline)
     _ensure_layout(paths)
@@ -1917,6 +2052,7 @@ def refresh(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     deadline: float | None = None,
 ) -> dict[str, Any]:
+    _refuse_on_windows("refresh")
     paths = _paths(codex_home)
     _check_deadline(deadline)
     with _locked(paths, deadline=deadline):
@@ -1935,6 +2071,7 @@ def select(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     deadline: float | None = None,
 ) -> dict[str, Any]:
+    _refuse_on_windows("select")
     paths = _paths(codex_home)
     _check_deadline(deadline)
     with _locked(paths, deadline=deadline):
@@ -2023,6 +2160,7 @@ def select(
 
 
 def status(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    _refuse_on_windows("status")
     paths = _paths(codex_home)
     _check_deadline(deadline)
     if _regular_file(paths.state, missing_ok=True) is None:
@@ -2122,6 +2260,7 @@ def status(*, codex_home: str | Path | None = None, deadline: float | None = Non
 
 def activate(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
     """Atomically make the managed profile the desktop/root configuration."""
+    _refuse_on_windows("activate")
 
     paths = _paths(codex_home)
     _check_deadline(deadline)
@@ -2407,6 +2546,7 @@ def _deactivate_locked(
 
 def deactivate(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
     """Restore native-owned values while preserving unrelated active edits."""
+    _refuse_on_windows("deactivate")
 
     paths = _paths(codex_home)
     _check_deadline(deadline)
@@ -2426,6 +2566,7 @@ def _with_hooks_removed(result: dict[str, Any], hooks_removed: bool) -> dict[str
 
 
 def uninstall(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
+    _refuse_on_windows("uninstall")
     paths = _paths(codex_home)
     _check_deadline(deadline)
     # Hooks mode needs no profile: remove its trust block and state whatever else exists.
@@ -2591,13 +2732,15 @@ def _coordinator_loop(paths: Paths) -> None:
                     return
         finally:
             try:
-                fcntl.flock(leader, fcntl.LOCK_UN)
+                _unlock(leader)
             finally:
                 os.close(leader)
         return
 
 
 def start_background_refresh(*, codex_home: str | Path | None = None) -> threading.Thread | None:
+    if _on_windows():
+        return None
     paths = _paths(codex_home)
     if _regular_file(paths.state, missing_ok=True) is None:
         return None
@@ -3089,6 +3232,12 @@ def hooks_mode(
     ``hooks`` (hooks without proxying inference) or ``both``; ``status`` reports."""
     if mode not in (*HOOKS_MODES, "status"):
         raise _error("invalid_arguments", "mode must be proxy, hooks, both or status")
+    if mode in ("hooks", "both") and _hooks_launcher_unproven():
+        # Plan codex-hooks-windows.md I0: refused before any check or write.
+        raise _error(
+            "hooks_launcher_unproven",
+            f"hooks mode is not available here: {HOOKS_LAUNCHER_UNPROVEN_REASON}",
+        )
     paths = _paths(codex_home)
     _check_deadline(deadline)
     if mode == "status":
@@ -3182,23 +3331,59 @@ HOOK_MAX_STATE_BYTES = 64 * 1024
 HOOK_MAX_KEY_BYTES = 16 * 1024
 
 
+_HOOK_RULES: Any = None
+
+
+def _hook_rules() -> Any:
+    """Load the hook's own Windows file rule (modelwarden_hook.py) from this plugin's hooks/ folder
+    so the controller and the hook enforce the same ACL policy. Bytecode is never written because
+    adding extra files under the plugin cache invalidates Codex's hook verification."""
+    global _HOOK_RULES
+    if _HOOK_RULES is None:
+        path = Path(__file__).resolve().parent.parent / "hooks" / "modelwarden_hook.py"
+        spec = importlib.util.spec_from_file_location("modelwarden_hook_rules", path)
+        if spec is None or spec.loader is None:
+            raise _error("state_error", "the hook's file rule could not be loaded")
+        module = importlib.util.module_from_spec(spec)
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = previous
+        _HOOK_RULES = module
+    return _HOOK_RULES
+
+
 def _owned_file_bytes(path: Path, limit: int, *, private: bool) -> bytes | None:
     """A small file that must belong to the current user and not be writable (state) or readable
-    (secret) by others, opened without following a link: None when missing; a refusal raises."""
+    (secret) by others, opened without following a link: None when missing; a refusal raises.
+    On Windows the hook's own owner and DACL rule decides (D6)."""
+    hook = _hook_rules() if _on_windows() else None
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        if hook is not None:
+            descriptor = hook.windows_file_descriptor(path)
+        else:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise _error("state_error", f"{path.name} can't be opened safely (a link, or unreadable)") from exc
+    except Exception as exc:  # the hook's HookFailure: a link or junction, or not a regular file
+        raise _error("state_error", f"{path.name} can't be opened safely ({exc})") from exc
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise _error("state_error", f"{path.name} is not a regular file")
-        if hasattr(os, "getuid") and info.st_uid != os.getuid():
-            raise _error("state_error", f"{path.name} is owned by another user")
-        if info.st_mode & (0o077 if private else 0o022):
-            raise _error("state_error", f"{path.name} is accessible to other users")
+        if hook is not None:
+            refusal = hook.windows_descriptor_refusal(path.name, descriptor, private=private)
+            if refusal is not None:
+                raise _error("state_error", refusal)
+        else:
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                raise _error("state_error", f"{path.name} is owned by another user")
+            if info.st_mode & (0o077 if private else 0o022):
+                raise _error("state_error", f"{path.name} is accessible to other users")
         if info.st_size > limit:
             raise _error("state_error", f"{path.name} is too large")
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
@@ -3397,6 +3582,11 @@ HOOK_LINE_OFF = (
     "ModelWarden hook checks are OFF in this Codex session ({reason}). Restart Codex; if they stay off, "
     "ask to enable ModelWarden hooks mode again (you will be asked to confirm)."
 )
+# hooks_mode's own words for its Windows refusal (I0), also the watch's amber reason there.
+HOOKS_LAUNCHER_UNPROVEN_REASON = (
+    "no hook launcher has been proven to start on native Windows yet, and Codex runs a tool call unchecked when its "
+    "hook cannot start"
+)
 HOOK_LINE_UNCONFIRMED = (
     "ModelWarden can't confirm that its hook checks are on in this Codex session ({reason}). "
     "Check with ModelWarden hooks mode status."
@@ -3540,6 +3730,9 @@ def hook_watch_start(facts: Mapping[str, Any], served: Mapping[str, Any] | None)
         )
     if not hook_watch_on(facts):
         return "inactive", None
+    if _hooks_launcher_unproven():
+        # Matching files on Windows do not prove a hook launcher actually executes, so keep status amber.
+        return amber("hooks_launcher_unproven", HOOKS_LAUNCHER_UNPROVEN_REASON)
     files = facts.get("files")
     if files is None:
         return amber("files_unreadable", "its plugin files can't be read")
@@ -3701,6 +3894,12 @@ def _hooks_status(paths: Paths, *, codex_bin: str | None, timeout: float) -> dic
         return result
     if block is not None:
         result["trust_source"] = "managed"
+    if _hooks_launcher_unproven():
+        # Plan I5/R3: a Windows home is never reported guarded from its files
+        # (trust written elsewhere, e.g. from WSL), and no Codex is started.
+        result["launcher"] = "unproven"
+        result["trust_check"] = "unavailable: hooks_launcher_unproven"
+        return result
     try:
         binary = _find_codex_binary(codex_bin)
         current = {

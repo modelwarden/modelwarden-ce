@@ -21,22 +21,25 @@ No license key, no telemetry, no embedded web server — just one Rust binary, y
   Coding Agent (Claude Code, Codex, OpenCode, Pi, Vibe, ZCode, Antigravity, Cursor, ...)
         │
         ├── Model API (HTTP / SSE / WebSocket) ──┐
-        ├── Host Hook (POST /v1/hooks/tool-call) ├──▶  mw-proxy (127.0.0.1:3758)
-        └── MCP Stdio (mw-proxy mcp -- <cmd>) ───┘         │
-                                                           ├── 1. Auth, Kill Switch & Basic DLP
-                                                           ├── 2. Shell/Python AST & Heuristics (`mw-core`)
+        ├── Host Hook (/v1/hooks/tool-call,      │
+        │              /v1/hooks/session-goal,   ├──▶  mw-proxy (127.0.0.1:3758)
+        │              /v1/hooks/stop)           │         │
+        └── MCP Gateway (stdio / HTTP / SSE) ────┘         ├── 1. Auth, Kill Switch & DLP (+ Flag Judge Escalation)
+                                                           ├── 2. Shell/Python/OS AST & Heuristics (`mw-core`)
                                                            ├── 3. Read-Only File Guard (`mw-wrapper`)
-                                                           ├── 4. Single-Slot BYO LLM Judge (secret-masked)
-                                                           ├── 5. Local CLI Approvals (`mw-proxy approvals list|approve|deny`)
-                                                           └── 6. Bounded Hash-Chained Evidence & In-Memory Live Audit Events
+                                                           ├── 4. Single-Slot BYO LLM Judge + Verified Session Ledger & Goal Pinning
+                                                           ├── 5. Local CLI Approvals & Opt-In Buffered Holds (`mw-proxy approvals ...`)
+                                                           ├── 6. Server-Side Extensions (`pre_tool_evaluate`, `post_tool_result`, `stop_evaluate`, `audit_sink`)
+                                                           └── 7. Bounded Hash-Chained Evidence & In-Memory Live Audit Events
                                                            │
                                                            ▼
-                                            Upstream LLM / Local Tools & MCP Servers
+                                            Upstream LLM / Local Tools & Local/Remote MCP Servers
 ```
 
-1. **Deterministic AST & Heuristic Engine (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `nohup`), heredocs, and inline Python without executing them, catching obfuscation, destructive deletes, and credential exfiltration in microseconds (`Allow`, `Flag`, or `Block`).
-2. **Read-Only File Guard (`mw-wrapper`) & BYO Judge:** When a call is flagged and a bring-your-own (BYO) judge is configured, `mw-proxy` reads referenced local scripts safely inside the workspace root, masks literal secrets before egress, and requests a structured verdict (`Allow`, `Ask`, or `Deny`).
-3. **Local Interactive Approvals & MCP Live Holds:** Both model/hook calls and `mw-proxy mcp` stdio tool calls support live `Ask` holds/queues resolved from your terminal via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds fail closed to `Deny` on TTL expiry (or immediately when `approvals.mode` is `"off"`).
+1. **Deterministic AST & Heuristic Engine (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `nohup`), heredocs, inline Python, and native Windows/macOS commands without executing them, catching obfuscation, destructive deletes, and credential exfiltration in microseconds (`Allow`, `Flag`, or `Block`), with hot-path prefilters and optional `dlp.escalate_flag_to_judge`.
+2. **Read-Only File Guard (`mw-wrapper`), Session Execution Ledger & BYO Judge:** When a call is flagged and a bring-your-own (BYO) judge is configured, `mw-proxy` reads referenced local scripts safely inside the workspace root, masks literal secrets before egress, attaches the proxy-verified Session Execution Ledger and pinned `/goal` directives (which client text cannot forge), and requests a structured verdict (`Allow`, `Ask`, or `Deny`).
+3. **Local Interactive Approvals, Opt-In Buffered Holds & MCP Gateway:** Streaming/hook calls, opt-in buffered responses (`approvals.buffered_hold_enabled`), and `mw-proxy mcp` (`stdio`, `streamable_http`, and legacy `sse` with deep catalog poisoning defense) support live `Ask` holds/queues resolved from your terminal via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds fail closed to `Deny` on TTL expiry (or immediately when `approvals.mode` is `"off"`).
+4. **Opt-In Completion Guard & `mw-ext-completion-guard`:** End-of-turn `POST /v1/hooks/stop` checks agent claims against the proxy-verified execution ledger (`files_read`, `files_edited`, `tests_after_last_edit`, unresolved failures), bounces unverified edits at most once per task, and supports out-of-process `stop_evaluate` extensions including the bundled `mw-ext-completion-guard` binary.
 
 For crate boundaries and detailed data flow, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -54,13 +57,13 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 
 | Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
 | --- | --- | --- | --- |
-| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.2.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + Docker Hub / GHCR images (`mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
-| **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway) | Full engine | Full engine + advanced DLP egress & tool-result scanning |
-| **LLM Judge Pipeline** | Single-slot BYO Judge, default constitution | Single-slot BYO Judge, default constitution | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
-| **MCP Stdio Gateway** | `mw-proxy mcp`, tool-poisoning scan, live holds | Included | Included |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.3.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway, `dlp.escalate_flag_to_judge`, per-binding `enabled`) | Full engine | Full engine + advanced DLP egress (`block_outbound_responses`, redaction, PII & tool-result scanning) |
+| **LLM Judge, Session Ledger & Completion Guard** | Single-slot BYO Judge, default constitution, Proxy-Verified Session Ledger, `/goal` pinning & Completion Guard | Included | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
+| **MCP Gateway (Local & Remote)** | `mw-proxy mcp` (`stdio`, `streamable_http`, legacy `sse`), deep catalog poisoning defense, live holds | Included | Included |
 | **All 7 Host Plugins** | Included (`modelwarden/plugins/`) | Included | Included |
-| **Server-Side Extensions** | `pre_tool_evaluate`, `post_tool_result`, `audit_sink` (`stdio`/`unix`/`http` JSON-RPC 2.0) | Included | Included + `approval_notifier` & signed HMAC-SHA256 remote callbacks |
-| **Interactive Approvals** | Local CLI (`mw-proxy approvals list`, `approve`, `deny`) | Embedded Web Dashboard (`/admin/approvals`), desktop cards & local CLI | Out-of-band remote approvals via `approval_notifier` extension hooks (`stdio`/`unix`/`http` JSON-RPC) + signed HMAC-SHA256 decision callbacks (for Slack, Teams, Telegram, Email, or custom bridges) + Web UI + CLI |
+| **Server-Side Extensions** | `pre_tool_evaluate`, `post_tool_result`, `stop_evaluate` (`mw-ext-completion-guard`), `audit_sink` (`stdio`/`unix`/`http` JSON-RPC 2.0) | Included | Included + `approval_notifier` & signed HMAC-SHA256 remote callbacks |
+| **Interactive Approvals** | Local CLI (`mw-proxy approvals list`, `approve`, `deny`) + opt-in buffered holds (`buffered_hold_enabled`) | Embedded Web Dashboard (`/admin/approvals`), desktop cards, opt-in buffered holds & local CLI | Out-of-band remote approvals (push channels, Slack interactive callbacks, `approval_notifier` + signed HMAC-SHA256 callbacks) + Web UI + CLI |
 | **Web Dashboard & Audit** | Headless (CLI & JSON config) | Embedded Web Dashboard (live audit events, approvals, config editor, notifications) | Full Web Dashboard, Replay UI, persistent audit logs & log drains (SIEM/webhook) |
 | **Policy, Fleet & Support** | Loopback only (`127.0.0.1`/`::1`/`localhost`), in-process `mw-wrapper` | Loopback only, in-process `mw-wrapper` | Signed Owner Standing Grants, non-loopback bind, remote `wss://` `mw-wrapper`, SSO/managed keys & SLA |
 
@@ -75,9 +78,11 @@ Requires **Rust 1.95.0** and a standard C toolchain (`build-essential` on Debian
 ```sh
 cd modelwarden
 cargo build --locked --release -p mw-proxy --bin mw-proxy
+# Optional: build the official completion-guard stdio extension
+cargo build --locked --release -p mw-ext-completion-guard --bin mw-ext-completion-guard
 ```
 
-The binary lands at `modelwarden/target/release/mw-proxy` (or install it with `cargo install --locked --path crates/proxy --bin mw-proxy`).
+The binaries land at `modelwarden/target/release/mw-proxy` (and `mw-ext-completion-guard`), or install with `cargo install --locked --path crates/proxy --bin mw-proxy`.
 
 ### 2. Configure with `api_key_ref` (no literal secrets in JSON)
 
@@ -139,7 +144,7 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 
 ## Official Binaries, Docker & Portal Links
 
-Official `0.2.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside official Docker images (signed `.msi` / `.pkg` installers are planned next):
+Official `0.3.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
 
 - **Portal, Account Keys (`mwf_` / Pro / Enterprise) & Native Downloads:** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Docker Guide](https://modelwarden.ai/docs/docker) · [Pricing](https://modelwarden.ai/pricing)
 - **Official Docker Images & Templates:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest` · [Docker Compose / Unraid / Kubernetes repo (`modelwarden-docker`)](https://github.com/modelwarden/modelwarden-docker)
@@ -161,7 +166,7 @@ cargo test --locked --workspace -- --test-threads=2
 - [Example configuration](examples/config.example.json) — validated starter config with local approvals, MCP gateway, and BYO judge
 - [Wrapper file inspection & TLS](docs/wrapper-file-access.md) — read-only script inspection and pure-Rust TLS internals
 - [Host Plugin API (`v1`)](docs/plugin-api.md), [plugin correlation & resilience](docs/plugin-correlation-and-resilience.md), and [minimal starter plugin](examples/minimal-host-plugin/) — wire any custom agent to `/v1/hooks/tool-call`
-- [Out-of-process server-side extensions](docs/extending-modelwarden.md) — `pre_tool_evaluate`, `post_tool_result`, and `audit_sink` hooks (JSON-RPC 2.0 over `stdio`/`unix`/`http`)
+- [Out-of-process server-side extensions](docs/extending-modelwarden.md) — `pre_tool_evaluate`, `post_tool_result`, `stop_evaluate` (`mw-ext-completion-guard`), and `audit_sink` hooks (JSON-RPC 2.0 over `stdio`/`unix`/`http`)
 
 ---
 

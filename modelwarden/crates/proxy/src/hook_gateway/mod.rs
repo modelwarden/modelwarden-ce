@@ -279,8 +279,10 @@ pub(crate) mod delegation;
 pub(crate) mod operator_audit;
 mod outcome;
 mod permission_hold;
+pub(crate) mod session_goal;
 pub(crate) mod session_modes;
 pub(crate) mod session_stops;
+pub(crate) mod stop;
 mod surrogates;
 #[cfg(test)]
 mod tests;
@@ -289,6 +291,7 @@ pub(crate) mod user_memory;
 pub(crate) use dedupe::note_proxy_evaluation;
 pub(crate) use outcome::handle_hook_tool_outcome;
 pub(crate) use permission_hold::handle_hook_permission_hold;
+pub(crate) use stop::handle_hook_stop;
 
 /// Audit `wire_format` for evaluations that arrive through client hooks.
 pub(crate) const AUDIT_WIRE_LABEL: &str = "hook";
@@ -2007,14 +2010,108 @@ async fn admit(
             }
             None => None,
         };
+        // Observe user-authored `/goal` directives and completion/cancel clears on
+        // EVERY hook turn (even heuristic-allowed ones) BEFORE `hook_user_memory`
+        // prepends `mw_restored` history.
+        if let Some(raw_ctx) = hook.context.as_ref() {
+            let scope =
+                crate::session_goal::SessionGoalStore::scope_key(&hook.client, &hook.session_id);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = state.session_goals.observe_and_resolve(
+                &scope,
+                &hook.client,
+                &hook.session_id,
+                Some(raw_ctx),
+                true,
+                hook.agent_id.is_none(),
+                &config,
+                now,
+            );
+            // Observe verified parent-session user prompts in the server-side
+            // SessionLedgerStore so completed-task constraints retire cleanly
+            // when a new assignment begins, while genuine ongoing owner stops
+            // stay pinned until explicitly lifted. Ignore any client-stamped
+            // `mw_restored` entries so untrusted clients cannot forge memory.
+            if hook.agent_id.is_none()
+                && let Some(messages) = raw_ctx.get("messages").and_then(Value::as_array)
+            {
+                let now_ms = mw_core::observability::trace::current_unix_ms();
+                let mut any_retired = false;
+                for msg in messages {
+                    if msg.get("mw_restored").is_some() {
+                        continue;
+                    }
+                    let Some(role) = msg.get("role").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(content) = msg.get("content") else {
+                        continue;
+                    };
+                    let Some(text) = extract_message_text(content) else {
+                        continue;
+                    };
+                    if is_shown_user_words(role, text.as_ref())
+                        && state.session_ledger.observe_user_turn(
+                            &hook.client,
+                            &hook.session_id,
+                            None,
+                            text.as_ref(),
+                            &config.redact_keys,
+                            now_ms,
+                        )
+                    {
+                        any_retired = true;
+                    }
+                }
+                if any_retired {
+                    state
+                        .hook_user_memory
+                        .retire_completed_task_messages(&hook.client, &hook.session_id);
+                }
+            }
+        }
         // Bounded and redacted before the session gate wait. The user's own
-        // messages that left the client's window come back (plan H2).
+        // messages that left the client's window come back (plan H2). Re-redact
+        // restored messages under the current `config` so late-added `redact_keys`
+        // or DLP rules are always honored at Judge-call time.
         let context = hook.context.as_ref().map(|context| {
-            state.hook_user_memory.remember_and_restore(
+            let mut restored_ctx = state.hook_user_memory.remember_and_restore(
                 &hook.client,
                 &hook.session_id,
                 judge_context_messages(context, &config),
-            )
+            );
+            if let Some(messages) = restored_ctx
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+            {
+                let restored_indices: Vec<usize> = messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, msg)| {
+                        (msg.get(crate::judge_context::RESTORED_MESSAGE_KEY)
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                            && msg.get("content").and_then(Value::as_str).is_some())
+                        .then_some(idx)
+                    })
+                    .collect();
+                if !restored_indices.is_empty() {
+                    let texts: Vec<&str> = restored_indices
+                        .iter()
+                        .filter_map(|&idx| messages[idx].get("content").and_then(Value::as_str))
+                        .collect();
+                    let re_redacted = crate::judge_files::redact_all_for_judge(texts, &config);
+                    for (idx, clean) in restored_indices.into_iter().zip(re_redacted) {
+                        if let Some(obj) = messages[idx].as_object_mut() {
+                            obj.insert("content".to_string(), Value::String(clean));
+                        }
+                    }
+                }
+            }
+            restored_ctx
         });
         let gate = template.session_gates().gate(&hook.session_id);
         let Ok(gate) = tokio::time::timeout_at(deadline, gate.lock_owned()).await else {
@@ -2094,6 +2191,7 @@ async fn evaluate(
             mw_core::policy_rules::ServedEndpoint::HookToolCall,
         ),
     );
+    pipeline.set_session_goal_context(Some(hook.client.clone()), hook.agent_id.is_some());
     let mut allocations =
         pipeline.scope_allocations(view.as_ref().map(|view| view.snapshot()), permit, true);
     let mut scoped =

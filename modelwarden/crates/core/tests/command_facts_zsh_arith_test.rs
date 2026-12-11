@@ -150,7 +150,7 @@ fn qualifiers_outside_arithmetic_flag_in_every_form() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Seeded sweeps (standing testing rule, Orchestrator #26227): a failure
+/// Seeded sweeps (standing testing rule, review #26227): a failure
 /// prints its seed and case. `MW_SWEEP_SEED` and `MW_SWEEP_CASES` scale them.
 struct SplitMix64(u64);
 

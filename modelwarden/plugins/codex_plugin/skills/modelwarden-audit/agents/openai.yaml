@@ -1,0 +1,4 @@
+interface:
+  short_description: "Type modelwarden: audit to record checks without ordinary blocking."
+policy:
+  allow_implicit_invocation: false

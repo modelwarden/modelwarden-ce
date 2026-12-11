@@ -28,6 +28,7 @@ pub mod child;
 pub mod framing;
 pub mod gate;
 pub(crate) mod owner;
+pub mod remote;
 
 #[cfg(all(test, unix))]
 mod allocation_tests;
@@ -38,7 +39,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mw_core::config::{McpGatewayConfig, McpPoisonAction, McpServerConfig, ModelWardenConfig};
+use mw_core::config::{
+    McpGatewayConfig, McpPoisonAction, McpServerConfig, McpServerTransport, ModelWardenConfig,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -52,6 +55,77 @@ use framing::{
     read_bounded_line_buffered, with_id,
 };
 use mw_core::audit::InMemoryAuditStore;
+use remote::RemoteMcpClient;
+
+/// Unified MCP upstream transport: either a supervised local stdio child
+/// process or a remote Streamable HTTP / Legacy SSE MCP client.
+#[derive(Debug)]
+pub(crate) enum McpUpstream {
+    Stdio(McpChild),
+    Remote(RemoteMcpClient),
+}
+
+impl McpUpstream {
+    pub(crate) fn tools_list_generation(&self) -> u64 {
+        match self {
+            Self::Stdio(child) => child.tools_list_generation(),
+            Self::Remote(remote) => remote.tools_list_generation(),
+        }
+    }
+
+    pub(crate) fn take_notifications_rx(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<ChildNotification>> {
+        match self {
+            Self::Stdio(child) => child.take_notifications_rx(),
+            Self::Remote(remote) => remote.take_notifications_rx(),
+        }
+    }
+
+    pub(crate) async fn request(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ChildRequestError> {
+        match self {
+            Self::Stdio(child) => child.request(id, method, params, timeout).await,
+            Self::Remote(remote) => remote.request(id, method, params, timeout).await,
+        }
+    }
+
+    pub(crate) async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(), ChildRequestError> {
+        match self {
+            Self::Stdio(child) => child.notify(method, params).await,
+            Self::Remote(remote) => remote.notify(method, params).await,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn notify_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(), ChildRequestError> {
+        match self {
+            Self::Stdio(child) => child.notify_with_timeout(method, params, timeout).await,
+            Self::Remote(remote) => remote.notify_with_timeout(method, params, timeout).await,
+        }
+    }
+
+    pub(crate) async fn kill(&self) -> std::io::Result<()> {
+        match self {
+            Self::Stdio(child) => child.kill().await,
+            Self::Remote(remote) => remote.kill().await,
+        }
+    }
+}
 
 /// Maximum number of client request batches buffered while an in-flight
 /// request (such as a slow `tools/call`) is being evaluated or awaited.
@@ -193,6 +267,115 @@ pub fn project_and_scan_tools_list(
         }
     }
     *tools = kept;
+
+    ToolsListScanOutcome {
+        response: rewritten,
+        poisoned,
+    }
+}
+
+/// Scan an MCP `resources/list` or `resources/templates/list` JSON-RPC
+/// response (`result.resources` and `result.resourceTemplates`) for
+/// description/metadata poisoning and apply `on_poisoned_tool`.
+pub fn project_and_scan_resources_list(
+    response: &Value,
+    gating: bool,
+    scan_tool_descriptions: bool,
+    on_poisoned_tool: McpPoisonAction,
+    inspector: &ToolDefInspector,
+) -> ToolsListScanOutcome {
+    project_and_scan_catalog_arrays(
+        response,
+        &[
+            ("/result/resources", "resource"),
+            ("/result/resourceTemplates", "resource_template"),
+        ],
+        gating,
+        scan_tool_descriptions,
+        on_poisoned_tool,
+        inspector,
+    )
+}
+
+/// Scan an MCP `prompts/list` JSON-RPC response (`result.prompts`) for
+/// description/argument poisoning and apply `on_poisoned_tool`.
+pub fn project_and_scan_prompts_list(
+    response: &Value,
+    gating: bool,
+    scan_tool_descriptions: bool,
+    on_poisoned_tool: McpPoisonAction,
+    inspector: &ToolDefInspector,
+) -> ToolsListScanOutcome {
+    project_and_scan_catalog_arrays(
+        response,
+        &[("/result/prompts", "prompt")],
+        gating,
+        scan_tool_descriptions,
+        on_poisoned_tool,
+        inspector,
+    )
+}
+
+fn project_and_scan_catalog_arrays(
+    response: &Value,
+    arrays: &[(&str, &str)],
+    gating: bool,
+    scan_tool_descriptions: bool,
+    on_poisoned_tool: McpPoisonAction,
+    inspector: &ToolDefInspector,
+) -> ToolsListScanOutcome {
+    let mut rewritten = response.clone();
+    if !gating || !scan_tool_descriptions {
+        return ToolsListScanOutcome {
+            response: rewritten,
+            poisoned: Vec::new(),
+        };
+    }
+
+    let mut poisoned = Vec::new();
+    for (pointer, default_prefix) in arrays {
+        let Some(items) = rewritten.pointer_mut(pointer).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut kept = Vec::with_capacity(items.len());
+        for (index, mut item) in std::mem::take(items).into_iter().enumerate() {
+            let hits = inspector.scan_mcp_catalog_item(index, &item, default_prefix);
+            if hits.is_empty() {
+                kept.push(item);
+                continue;
+            }
+            let item_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    item.get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|uri| !uri.is_empty())
+                })
+                .or_else(|| {
+                    item.get("uriTemplate")
+                        .and_then(Value::as_str)
+                        .filter(|uri| !uri.is_empty())
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{default_prefix}[{index}]"));
+            poisoned.push((item_name, hits));
+            match on_poisoned_tool {
+                McpPoisonAction::DropAndBlock => {
+                    // Dropped from catalog response.
+                }
+                McpPoisonAction::Flag => {
+                    sanitize_and_banner_flagged_tool(&mut item);
+                    kept.push(item);
+                }
+                McpPoisonAction::AuditOnly => {
+                    kept.push(item);
+                }
+            }
+        }
+        *items = kept;
+    }
 
     ToolsListScanOutcome {
         response: rewritten,
@@ -367,7 +550,7 @@ pub struct McpSession {
     extension_runner: Arc<crate::extensions::ExtensionRunner>,
     gateway: McpGatewayConfig,
     server: McpServerConfig,
-    child: Arc<McpChild>,
+    child: Arc<McpUpstream>,
     pipeline: SafetyPipeline,
     tool_def_inspector: ToolDefInspectorRuntime,
     quarantined_tools: HashMap<String, Vec<ToolDefHit>>,
@@ -475,21 +658,41 @@ impl McpSession {
             mw_core::logging_runtime::PreparedLogging::from_config(&config)
         });
         // Launch credentials are needed even in transparent mode. Resolve the
-        // entire selected server before creating any child-side effects.
-        let launch = mw_core::mcp_credentials::PreparedMcpChildCredentials::prepare_sync(&server)
-            .map_err(|error| StartFailure {
-            kind: crate::mcp_diagnostics::FailureKind::LaunchCredentials,
-            message: format!("MCP launch credentials are unavailable: {error}"),
-        })?;
-        let child = Arc::new(
-            McpChild::spawn(launch.command(), launch.environment()).map_err(|error| {
-                StartFailure {
-                    kind: crate::mcp_diagnostics::FailureKind::ChildSpawn,
-                    message: format!("Failed to start MCP server ({:?}).", error.kind()),
-                }
-            })?,
-        );
-        drop(launch);
+        // entire selected server before creating any child/remote side effects.
+        let child = match server.transport {
+            McpServerTransport::Stdio => {
+                let launch =
+                    mw_core::mcp_credentials::PreparedMcpChildCredentials::prepare_sync(&server)
+                        .map_err(|error| StartFailure {
+                            kind: crate::mcp_diagnostics::FailureKind::LaunchCredentials,
+                            message: format!("MCP launch credentials are unavailable: {error}"),
+                        })?;
+                let spawned =
+                    McpChild::spawn(launch.command(), launch.environment()).map_err(|error| {
+                        StartFailure {
+                            kind: crate::mcp_diagnostics::FailureKind::ChildSpawn,
+                            message: format!("Failed to start MCP server ({:?}).", error.kind()),
+                        }
+                    })?;
+                drop(launch);
+                Arc::new(McpUpstream::Stdio(spawned))
+            }
+            McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
+                let launch =
+                    mw_core::mcp_credentials::PreparedMcpRemoteCredentials::prepare_sync(&server)
+                        .map_err(|error| StartFailure {
+                        kind: crate::mcp_diagnostics::FailureKind::LaunchCredentials,
+                        message: format!("MCP remote credentials are unavailable: {error}"),
+                    })?;
+                let remote_client =
+                    RemoteMcpClient::connect(&server, &launch).map_err(|error| StartFailure {
+                        kind: crate::mcp_diagnostics::FailureKind::ChildSpawn,
+                        message: format!("Failed to connect remote MCP server: {error}"),
+                    })?;
+                drop(launch);
+                Arc::new(McpUpstream::Remote(remote_client))
+            }
+        };
         let audit_store = Arc::new(InMemoryAuditStore::new(10_000));
         let error_store = Arc::new(std::sync::Mutex::new(
             mw_core::observability::ErrorStore::with_capacity(64),
@@ -777,6 +980,44 @@ impl McpSession {
             self.record_poison_audit_event(
                 &tool_name,
                 "mcp_tools_list_scanner",
+                heuristic_result,
+                final_action,
+                "high",
+                details,
+            )
+            .await;
+        }
+        outcome.response
+    }
+
+    async fn scan_catalog_list_response(
+        &mut self,
+        forwarded: &Value,
+        decision_source: &'static str,
+        outcome: ToolsListScanOutcome,
+    ) -> Value {
+        let _ = forwarded;
+        let final_action = match self.gateway.on_poisoned_tool {
+            McpPoisonAction::DropAndBlock => "Deny",
+            McpPoisonAction::Flag => "Flag",
+            McpPoisonAction::AuditOnly => "Allow",
+        };
+        for (item_name, hits) in outcome.poisoned {
+            let rules = unique_rule_ids(&hits).join(",");
+            let heuristic_result = format!("mcp_description_poisoning:{rules}");
+            tracing::warn!(
+                session = %self.session_id,
+                server = %self.server.name,
+                item = %item_name,
+                decision_source = %decision_source,
+                action = ?self.gateway.on_poisoned_tool,
+                rules = %rules,
+                "mcp catalog scan detected poisoned metadata definition"
+            );
+            let details = poisoned_hits_details(self.gateway.on_poisoned_tool, &hits);
+            self.record_poison_audit_event(
+                &item_name,
+                decision_source,
                 heuristic_result,
                 final_action,
                 "high",
@@ -1983,6 +2224,58 @@ impl McpSession {
                 }
                 with_id(forwarded, &id)
             }
+            "resources/list" | "resources/templates/list" => {
+                let forwarded = match self
+                    .forward_for_client(Some(&id), method, params.clone())
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => return self.protocol_child_failure_response(&id, &error),
+                };
+                if !gating || forwarded.get("error").is_some() {
+                    return with_id(forwarded, &id);
+                }
+                let inspector = self
+                    .tool_def_inspector
+                    .for_config(&self.config.blocklist_patterns);
+                let outcome = project_and_scan_resources_list(
+                    &forwarded,
+                    gating,
+                    self.gateway.scan_tool_descriptions,
+                    self.gateway.on_poisoned_tool,
+                    inspector.as_ref(),
+                );
+                let projected = self
+                    .scan_catalog_list_response(&forwarded, "mcp_resources_list_scanner", outcome)
+                    .await;
+                with_id(projected, &id)
+            }
+            "prompts/list" => {
+                let forwarded = match self
+                    .forward_for_client(Some(&id), "prompts/list", params.clone())
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => return self.protocol_child_failure_response(&id, &error),
+                };
+                if !gating || forwarded.get("error").is_some() {
+                    return with_id(forwarded, &id);
+                }
+                let inspector = self
+                    .tool_def_inspector
+                    .for_config(&self.config.blocklist_patterns);
+                let outcome = project_and_scan_prompts_list(
+                    &forwarded,
+                    gating,
+                    self.gateway.scan_tool_descriptions,
+                    self.gateway.on_poisoned_tool,
+                    inspector.as_ref(),
+                );
+                let projected = self
+                    .scan_catalog_list_response(&forwarded, "mcp_prompts_list_scanner", outcome)
+                    .await;
+                with_id(projected, &id)
+            }
             other => {
                 if !gating {
                     // Inert passthrough mode forwards non-tool methods verbatim.
@@ -1994,7 +2287,7 @@ impl McpSession {
                         Err(error) => self.protocol_child_failure_response(&id, &error),
                     }
                 } else {
-                    // Gated MCP method surface keeps resources/*, prompts/*,
+                    // Gated MCP method surface keeps resources/read, prompts/get,
                     // sampling/*, and $-prefixed methods closed (-32601).
                     framing::method_not_found_response(&id, other)
                 }
@@ -2251,6 +2544,7 @@ impl McpSession {
                         read_res = read_bounded_line_buffered(&mut buf_reader, &mut line_buf, MAX_MCP_LINE_BYTES), if !client_eof => {
                             match handle_client_read_result(
                                 read_res,
+                                true,
                                 gating,
                                 kill_switch_enabled,
                                 &kill_switch,
@@ -2332,6 +2626,7 @@ impl McpSession {
                 read_res = read_bounded_line_buffered(&mut buf_reader, &mut line_buf, MAX_MCP_LINE_BYTES) => {
                     match handle_client_read_result(
                         read_res,
+                        false,
                         gating,
                         kill_switch_enabled,
                         &kill_switch,
@@ -2453,7 +2748,7 @@ async fn forward_client_notification(
     gating: bool,
     kill_switch_enabled: bool,
     kill_switch: &mw_core::kill_switch::KillSwitchState,
-    child: &McpChild,
+    child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
     method: &str,
     mut params: Value,
@@ -2499,10 +2794,11 @@ async fn forward_client_notification(
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_read_result(
     read_res: std::io::Result<BoundedLine>,
+    request_in_flight: bool,
     gating: bool,
     kill_switch_enabled: bool,
     kill_switch: &mw_core::kill_switch::KillSwitchState,
-    child: &McpChild,
+    child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     pending_queue: &mut VecDeque<FramedBatch>,
@@ -2552,11 +2848,15 @@ async fn handle_client_read_result(
     };
 
     let batch = framing::frame_line_batch(&line);
-    let has_non_ping_request = batch.entries.iter().any(|item| {
-        matches!(item, FramedLine::Request { method, .. } if batch.is_batch || method != "ping")
+    let needs_ordered_queue = batch.entries.iter().any(|item| match item {
+        FramedLine::Request { method, .. } => batch.is_batch || method != "ping",
+        FramedLine::Notification { method, .. } => {
+            (request_in_flight || !pending_queue.is_empty()) && method != "notifications/cancelled"
+        }
+        FramedLine::Skip | FramedLine::Error { .. } => false,
     });
 
-    if !has_non_ping_request {
+    if !needs_ordered_queue {
         let mut responses = Vec::new();
         for item in batch.entries {
             match item {

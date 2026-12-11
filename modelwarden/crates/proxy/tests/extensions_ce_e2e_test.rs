@@ -70,6 +70,13 @@ fn stdio_hook(
         on_error,
         tool_filter: Vec::new(),
         callback_secret_ref: None,
+        require_distinct_actor_session: false,
+        expires_at: None,
+        max_decisions_per_hour: None,
+        deny_floored: None,
+        allowed_workdirs: vec![],
+        denied_paths: vec![],
+        denied_target_sessions: vec![],
     }
 }
 
@@ -91,6 +98,13 @@ fn http_hook(
         on_error,
         tool_filter: Vec::new(),
         callback_secret_ref: None,
+        require_distinct_actor_session: false,
+        expires_at: None,
+        max_decisions_per_hour: None,
+        deny_floored: None,
+        allowed_workdirs: vec![],
+        denied_paths: vec![],
+        denied_target_sessions: vec![],
     }
 }
 
@@ -778,6 +792,13 @@ async fn ce_audit_sink_unix_socket_and_hot_reload_work_end_to_end() {
             on_error: ExtensionOnError::Allow,
             tool_filter: Vec::new(),
             callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
         }],
         ..Default::default()
     };

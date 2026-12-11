@@ -486,6 +486,41 @@ impl UserMemory {
     /// to [`RESTORED`] recent and [`PINNED_RESTORED`] additional pinned ones
     /// it no longer holds, placed first in their original order. Downstream
     /// judge message and token caps still apply.
+    pub(crate) fn retire_completed_task_messages(&self, client: &str, session: &str) -> bool {
+        let changed = {
+            let mut sessions = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(state) = sessions
+                .by_key
+                .get_mut(&(client.to_string(), session.to_string()))
+            else {
+                return false;
+            };
+            let before_msgs = state.messages.len();
+            // Never wipe `state.pinned` standing authorizations. In recent
+            // messages, retain standing authorizations, ongoing owner stops,
+            // and general owner prohibitions while retiring stale single-task
+            // prompts.
+            state.messages.retain(|m| {
+                is_standing_authorization(&m.text)
+                    || mw_core::session_ledger::is_ongoing_owner_stop(&m.text)
+                    || mw_core::session_ledger::is_general_owner_prohibition(&m.text)
+            });
+            state.messages.len() != before_msgs
+        };
+        if changed {
+            self.persist();
+        }
+        changed
+    }
+
+    /// Remembers the user messages of `context` (a bounded, redacted
+    /// `{"messages": [...]}`) for this client session, and returns it with up
+    /// to [`RESTORED`] recent and [`PINNED_RESTORED`] additional pinned ones
+    /// it no longer holds, placed first in their original order. Downstream
+    /// judge message and token caps still apply.
     pub(crate) fn remember_and_restore(
         &self,
         client: &str,

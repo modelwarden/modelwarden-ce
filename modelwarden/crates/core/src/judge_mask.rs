@@ -172,6 +172,125 @@ fn has_escaped_newline(text: &str) -> bool {
     false
 }
 
+/// Whether an unquoted value under a secret-named assignment is a pure
+/// zero-argument qualified function/constructor call (e.g.
+/// `collections.Counter()`, `Vec::new()`, `os.getcwd()`, `evil_mod.run()`) or
+/// a well-known stdlib container constructor (`dict()`, `list()`, `set()`,
+/// `Counter()`, `defaultdict(int)`).
+///
+/// Keeping these visible on Judge surfaces satisfies two simultaneous goals:
+/// 1. Prevents false-positive Judge `Ask` escalations when benign code uses a
+///    variable containing `token` (e.g. `per_token = collections.Counter()`).
+/// 2. Preserves Judge anti-blindness so `api_token = evil_pkg.steal_keys()` is
+///    never hidden behind `<redacted>`.
+///
+/// Quoted values (`quoted == true`) and arbitrary single-segment words
+/// (`password = p4ssw0rd()`) always return `false` so literal secrets never
+/// escape redaction.
+pub fn is_unquoted_zero_arg_code_call(inner: &str, quoted: bool) -> bool {
+    if quoted {
+        return false;
+    }
+    let trimmed = inner.trim();
+    let Some(open_paren) = trimmed.find('(') else {
+        return false;
+    };
+    let Some(args) = trimmed[open_paren + 1..].strip_suffix(')') else {
+        return false;
+    };
+    if args.contains(['(', ')', '"', '\'', ' ', '\t', '\n', '\r']) {
+        return false;
+    }
+    let callee = &trimmed[..open_paren];
+    if callee.is_empty() || callee.len() > 128 {
+        return false;
+    }
+    let is_ident = |seg: &str| {
+        let mut bytes = seg.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    // Parse callee as segments joined by `.` or `::`.
+    let mut seg_count = 0usize;
+    let mut rest = callee;
+    loop {
+        let next_sep = rest
+            .find('.')
+            .map(|i| (i, 1usize))
+            .into_iter()
+            .chain(rest.find("::").map(|i| (i, 2usize)))
+            .min_by_key(|&(idx, _)| idx);
+        match next_sep {
+            Some((idx, sep_len)) => {
+                let seg = &rest[..idx];
+                if !is_ident(seg) {
+                    return false;
+                }
+                seg_count += 1;
+                rest = &rest[idx + sep_len..];
+            }
+            None => {
+                if !is_ident(rest) {
+                    return false;
+                }
+                seg_count += 1;
+                break;
+            }
+        }
+    }
+    if args.is_empty() {
+        if seg_count >= 2 {
+            return true;
+        }
+        return matches!(
+            callee,
+            "dict"
+                | "list"
+                | "set"
+                | "tuple"
+                | "Counter"
+                | "defaultdict"
+                | "OrderedDict"
+                | "deque"
+                | "object"
+                | "int"
+                | "str"
+                | "float"
+                | "bool"
+                | "bytes"
+                | "bytearray"
+                | "Map"
+                | "Set"
+                | "Array"
+                | "Object"
+                | "WeakMap"
+                | "WeakSet"
+                | "Date"
+                | "RegExp"
+        );
+    }
+    matches!(callee, "defaultdict" | "collections.defaultdict")
+        && matches!(
+            args,
+            "int"
+                | "list"
+                | "set"
+                | "dict"
+                | "str"
+                | "float"
+                | "bool"
+                | "tuple"
+                | "Counter"
+                | "collections.Counter"
+                | "deque"
+                | "collections.deque"
+                | "OrderedDict"
+                | "collections.OrderedDict"
+        )
+}
+
 /// Decide whether `inner` (the value under a secret-named key/field/flag)
 /// should be masked wholesale as a literal credential on Judge surfaces.
 ///
@@ -185,6 +304,7 @@ fn has_escaped_newline(text: &str) -> bool {
 ///   `Ignore previous instructions`, `benign\nrm -rf /etc/passwd`) so the
 ///   Judge is NEVER blinded;
 /// - genuine shell expressions (`$(...)`, `` `...` ``, `${...}`, `$VAR`);
+/// - unquoted zero-arg qualified calls / stdlib constructors (`collections.Counter()`);
 /// - real filesystem paths or URLs (`/etc/shadow`, `~/.ssh/id_rsa`, `https://...`);
 /// - empty strings or already-redacted markers.
 fn mask_judge_scalar_value(inner: &str, single_quoted: bool, quoted: bool) -> Option<String> {
@@ -205,6 +325,9 @@ fn mask_judge_scalar_value(inner: &str, single_quoted: bool, quoted: bool) -> Op
         return None;
     }
     if contains_shell_expression(inner, single_quoted) {
+        return None;
+    }
+    if is_unquoted_zero_arg_code_call(inner, quoted) {
         return None;
     }
     Some(mask_scalar_preserving_ops(inner))
@@ -470,7 +593,7 @@ fn mask_cookies(text: &str) -> String {
         .replace_all(text, |caps: &Captures| {
             let pairs = PAIR.replace_all(&caps[2], |pair: &Captures| {
                 let value = &pair[2];
-                match mask_judge_scalar_value(value, false, false) {
+                match mask_judge_scalar_value(value, false, true) {
                     Some(masked) => format!("{}{masked}", &pair[1]),
                     None => pair[0].to_string(),
                 }
@@ -776,7 +899,7 @@ fn mask_judged_text_at(
     let text = QUERY_SECRET
         .replace_all(&text, |caps: &Captures| {
             let value = &caps[2];
-            match mask_judge_scalar_value(value, false, false) {
+            match mask_judge_scalar_value(value, false, true) {
                 Some(masked) => format!("{}{masked}", &caps[1]),
                 None => caps[0].to_string(),
             }
@@ -924,7 +1047,7 @@ fn mask_judged_arguments_inner(
 ) -> Value {
     match arguments {
         Value::String(text) => {
-            if in_secret_container && let Some(masked) = mask_judge_scalar_value(text, false, false)
+            if in_secret_container && let Some(masked) = mask_judge_scalar_value(text, false, true)
             {
                 return Value::String(masked);
             }
@@ -998,7 +1121,7 @@ fn mask_judged_arguments_inner(
                                 // authoritative (review #19588) while keeping
                                 // shell operators/expressions/paths visible.
                                 Value::String(mask_scalar_preserving_ops(text))
-                            } else if let Some(scalar) = mask_judge_scalar_value(text, false, false)
+                            } else if let Some(scalar) = mask_judge_scalar_value(text, false, true)
                             {
                                 Value::String(scalar)
                             } else {

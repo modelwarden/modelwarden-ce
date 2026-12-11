@@ -270,12 +270,13 @@ fn prop_approvals_cas_expiry_and_grant_replay() {
                     if !cards.is_empty() {
                         let idx = rng.gen_range(cards.len());
                         let card = cards[idx].clone();
-                        let source = match rng.gen_range(5) {
+                        let source = match rng.gen_range(6) {
                             0 => DecisionSource::ProtectedSession,
                             1 => DecisionSource::Desktop,
                             2 => DecisionSource::Bearer,
                             3 => DecisionSource::LegacySession,
-                            _ => DecisionSource::Extension,
+                            4 => DecisionSource::Extension,
+                            _ => DecisionSource::CoordinatorDelegated,
                         };
                         let decision = if rng.gen_bool() {
                             OperatorDecision::Approve
@@ -287,7 +288,7 @@ fn prop_approvals_cas_expiry_and_grant_replay() {
                             DecisionSource::Desktop => {
                                 registry.desktop_decide(&card.token, decision)
                             }
-                            DecisionSource::Extension => {
+                            DecisionSource::Extension | DecisionSource::CoordinatorDelegated => {
                                 registry.decide_as(&card.token, decision, source)
                             }
                             DecisionSource::ProtectedSession

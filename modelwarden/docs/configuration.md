@@ -2,7 +2,7 @@
 
 ModelWarden Community Edition runs on **Linux and macOS (Apple Silicon & Intel)** from a single owner-protected JSON configuration file (`mw-proxy --config <PATH>`). Edits to the file are validated and hot-reloaded automatically when `config_watch.enabled` is `true` (the default); listener host, port, and `proxy.tls` changes require restarting `mw-proxy`.
 
-Official Linux x64 binaries, Docker images with the embedded Web Dashboard (`mwf_` free key), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed Windows & macOS installers in progress) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
+Official `0.3.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, multi-arch (`linux/amd64` + `linux/arm64`) Docker images with the embedded Web Dashboard (`mwf_` free key; [Docker guide](https://modelwarden.ai/docs/docker)), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed `.msi`/`.pkg` installers planned next) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
 
 ---
 
@@ -173,6 +173,8 @@ Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with y
 - `approvals.hold_ttl_secs` (default `240`): seconds before an unanswered approval request expires.
 - `approvals.expiry_action` (default `"deny"`): fail-closed terminal decision when `hold_ttl_secs` elapses.
 - `approvals.held_call` (default `"end_turn"`): ends the model turn cleanly when a held call waits for human confirmation so coding agents pause visibly instead of spinning silently.
+- `approvals.buffered_hold_enabled` (default `false`): opt-in synchronous holds for non-streaming (buffered) LLM responses when `approvals.mode` is `"hold"` and `approvals.held_call` is `"continue"`.
+- `approvals.buffered_hold_max_secs` (default `30`, range `1..=300` and `<= hold_ttl_secs`): maximum seconds a buffered response parks waiting for an operator decision before expiring fail-closed.
 
 Resolve pending calls locally with:
 
@@ -184,11 +186,27 @@ mw-proxy deny <token>
 
 ---
 
-## MCP Stdio Gateway (`mcp_gateway`)
+## MCP Gateway (`mcp_gateway`)
 
-- `mcp_gateway.enabled`: set `true` to enforce `tools_deny`, `tools/list` poisoning scanning (`scan_tool_descriptions: true`, `on_poisoned_tool: "drop_and_block"`), and full `mw-core` + judge + live-hold evaluation on `tools/call`. When `false`, `mw-proxy mcp` acts as an inert framing passthrough.
-- `mcp_gateway.on_error`: `"deny"` (default, fail-closed) or `"allow"` for child process spawn/timeout failures.
-- `mcp_gateway.servers[].env_refs` / `command_refs`: pass environment or CLI secrets to child MCP servers via `SecretReference` (`{"kind": "environment", "name": "..."}` or `{"kind": "file", "path": "..."}`) without embedding secrets in `config.json`.
+- `mcp_gateway.enabled`: set `true` to enforce `tools_deny`, deep catalog poisoning inspection (`tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` with `scan_tool_descriptions: true`, `on_poisoned_tool: "drop_and_block"`), and full `mw-core` + judge + live-hold evaluation on `tools/call`. When `false`, `mw-proxy mcp` acts as an inert framing passthrough.
+- `mcp_gateway.on_error`: `"deny"` (default, fail-closed) or `"allow"` for upstream spawn/connection/timeout failures.
+- **Local & remote transports (`mcp_gateway.servers[].transport`):**
+  - `"stdio"` (default): wraps a local child command (`command`, `env`, `env_refs`, `command_refs`).
+  - `"streamable_http"`: connects to a remote MCP Streamable HTTP endpoint (`url`, optional `auth_ref` and `headers_refs`, SSRF/DNS-pinned egress, loopback opt-in via `allow_loopback`).
+  - `"sse"`: connects to a legacy MCP HTTP+SSE endpoint (`url`, `auth_ref`, `headers_refs`, same SSRF and credential-protection boundaries).
+- `mcp_gateway.servers[].env_refs` / `command_refs` / `auth_ref` / `headers_refs`: pass secrets via `SecretReference` (`{"kind": "environment", "name": "..."}` or `{"kind": "file", "path": "..."}`) without embedding literals in `config.json`.
+
+---
+
+## DLP Escalation, Per-Binding Controls & Completion Guard
+
+- `dlp.escalate_flag_to_judge` (default `false`): opt-in escalation of request-side `DlpAction::Flag` detections to the configured BYO Judge chain via a redacted synthetic review call before forwarding upstream.
+- `route.<name>[].enabled` (default `true`): disable a route binding without deleting it. When a route has multiple bindings configured, Community Edition retains the single highest-priority **enabled** binding (or a single disabled binding returning HTTP 503 if all bindings are off).
+- `proxy.prefer_native_thinking_on_failover` (default `false`): prefer healthy fallbacks supporting the exact requested thinking level on failover routes; isolated transient upstream failures without `Retry-After` can also recover after at most 5 seconds.
+- **Session Execution Ledger & Completion Guard (`completion_guard`):**
+  - `mw-proxy` maintains an in-memory, proxy-verified execution ledger per session (`files_read`, `files_edited`, verification runs, retired completed tasks, and active ongoing owner stops) and supports persistent `/goal` pinning via `/v1/hooks/session-goal`.
+  - Set `completion_guard.enabled: true` (opt-in, off by default) to gate end-of-turn `POST /v1/hooks/stop` calls against the execution ledger (`max_bounces` hard-capped at `1` per task, read-only turns bypass automatically, `judge_audit_enabled` enables an opt-in independent BYO Judge completion audit).
+  - Or attach the out-of-process [`mw-ext-completion-guard`](extending-modelwarden.md) binary as a `stop_evaluate` extension hook.
 
 ---
 
@@ -206,10 +224,10 @@ ModelWarden builds exclusively on pure-Rust `rustls` (`ring` + `fips203`), with 
 ## Community Edition Runtime Scope
 
 - **Loopback only:** `proxy.host` (and `--host`) must be `127.0.0.1`, `::1`, or `localhost`.
-- **Single upstream per route:** Only the first upstream binding per route key is active.
+- **Single upstream per route:** Community Edition retains the single highest-priority enabled upstream binding per route key (or a single disabled binding if all are disabled).
 - **Single-slot BYO judge:** Uses the built-in default constitution, fixed default thresholds (`/thresholds` cannot be overridden), and 1 concurrent judge call.
-- **Local interactive approvals:** Pending `Ask` decisions are inspected and resolved locally via CLI (`mw-proxy approvals list`, `mw-proxy approve <token>`, `mw-proxy deny <token>`), and fail closed to `Deny` on TTL expiry or when `approvals.mode` is `"off"`. Out-of-band remote approvals via `approval_notifier` extension hooks + signed HMAC-SHA256 decision callbacks (for bridging Slack, Teams, Telegram, Email, or custom channels) and Owner Standing Grants live in Commercial Pro/Enterprise at [modelwarden.ai](https://modelwarden.ai).
-- **Basic DLP, evidence chain & built-in alerts:** Request-side secret/prompt-injection DLP, bounded baseline hash-chained evidence (`audit_chain_evidence.jsonl`) + in-memory live audit events, and built-in alert rules (`Email` / `Webhook` delivery channels may be toggled); egress tool-result scanning, persistent daily JSONL audit history (`audit.persist_enabled`), Session Replay/Traces, and external log drains require Commercial Pro/Enterprise.
+- **Local interactive approvals & opt-in buffered holds:** Pending `Ask` decisions are inspected and resolved locally via CLI (`mw-proxy approvals list`, `mw-proxy approve <token>`, `mw-proxy deny <token>`), including opt-in synchronous buffered holds (`approvals.buffered_hold_enabled`), and fail closed to `Deny` on TTL expiry or when `approvals.mode` is `"off"`. Out-of-band remote approval push channels (`approvals.push_channels`, Slack interactive callbacks), `approval_notifier` extension hooks + signed HMAC-SHA256 decision callbacks, and Owner Standing Grants live in Commercial Pro/Enterprise at [modelwarden.ai](https://modelwarden.ai) and are stripped in Community Edition.
+- **Basic DLP, evidence chain & built-in alerts:** Request-side secret/prompt-injection DLP (including opt-in `dlp.escalate_flag_to_judge`), bounded baseline hash-chained evidence (`audit_chain_evidence.jsonl`) + in-memory live audit events, and built-in alert rules (`Email` / `Webhook` delivery channels may be toggled); outbound response blocking (`dlp.block_outbound_responses`), egress tool-result scanning, persistent daily JSONL audit history (`audit.persist_enabled`), Session Replay/Traces, and external log drains require Commercial Pro/Enterprise.
 
 ---
 

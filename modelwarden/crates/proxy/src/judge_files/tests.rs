@@ -1619,7 +1619,7 @@ fn every_refusal_reason_maps_to_one_fixed_cause() {
         // A share or device the root is not on is outside it (#3830).
         (JudgeFileRefusal::NetworkPath, "escapes_root"),
         // In a shared temporary folder, not provably the agent's own file
-        // (judge-e2e §0a step 5; Ledger #12815).
+        // (judge-e2e §0a step 5; review #12815).
         (JudgeFileRefusal::NotOwnTempFile, "not_own_temp_file"),
         // After a `cd` the command may not get through, the name exists in
         // both folders and they differ (§0a step 9, D-10, W-02).

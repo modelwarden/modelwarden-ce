@@ -1,4 +1,4 @@
-//! Orchestrator #26391 item 7 (Reviewer; reviewer's note; probes
+//! review #26391 item 7 (Reviewer; reviewer's note; probes
 //! `.internal/evidence/probe/`). Commands are inert tool-call
 //! strings, never executed; the proxy's names are composed from parts.
 //!

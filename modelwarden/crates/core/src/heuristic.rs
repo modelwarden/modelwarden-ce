@@ -166,7 +166,7 @@ fn defer_interpreter_heredoc(deferred: &mut Option<HeuristicVerdict>, reason: &s
 }
 
 /// A single heuristic pattern evaluated against a tool call.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pattern {
     pub name: String,
     pub pattern_type: PatternType,
@@ -185,7 +185,7 @@ pub struct Pattern {
 }
 
 /// The kind of matching a [`Pattern`] performs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PatternType {
     /// Match against the tool name or, for wrapper tools, the first token of
     /// the extracted command.
@@ -1458,10 +1458,80 @@ mod tier_site_hits {
 /// command still blocks.
 const SSH_PUBLIC_SUFFIX: &str = ".pub";
 
+/// Precomputed flags tracking whether each special built-in row in
+/// `builtin_patterns` is still byte-identical to its built-in default.
+/// Computed once in `build_builtin_template()` and updated in
+/// `with_patterns()` so `evaluate_inner()` never serializes `Pattern` structs
+/// to JSON on the hot path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BuiltinExactRows {
+    w5m_process_sweep_kill: bool,
+    w5m_mass_kill_signal: bool,
+    w5m_macos_process_sweep: bool,
+    chmod_suid: bool,
+    chmod_symbolic_suid: bool,
+    dd_destructive: bool,
+    rm_rf_root: bool,
+    ssh_key_read_idx: Option<usize>,
+    windows_modelwarden_tamper: bool,
+    fork_bomb: bool,
+    write_system_path: bool,
+    rm_rf_system: bool,
+}
+
+impl BuiltinExactRows {
+    fn from_defaults(defaults: &[Pattern]) -> Self {
+        let is_w5m_bash_default = |name: &str| {
+            defaults.iter().any(|pattern| {
+                pattern.name == name
+                    && matches!(
+                        &pattern.pattern_type,
+                        PatternType::ArgRegex { cmd, .. } if cmd == "bash"
+                    )
+            })
+        };
+        Self {
+            w5m_process_sweep_kill: is_w5m_bash_default("process_sweep_kill"),
+            w5m_mass_kill_signal: is_w5m_bash_default("mass_kill_signal"),
+            w5m_macos_process_sweep: is_w5m_bash_default("macos_process_sweep"),
+            chmod_suid: defaults.iter().any(|p| p.name == CHMOD_MODE_SCOPED_ROWS[0]),
+            chmod_symbolic_suid: defaults.iter().any(|p| p.name == CHMOD_MODE_SCOPED_ROWS[1]),
+            dd_destructive: defaults.iter().any(|p| p.name == "dd_destructive"),
+            rm_rf_root: defaults.iter().any(|p| p.name == "rm_rf_root"),
+            ssh_key_read_idx: defaults.iter().position(|p| p.name == "ssh_key_read"),
+            windows_modelwarden_tamper: defaults
+                .iter()
+                .any(|p| p.name == "windows_modelwarden_tamper"),
+            fork_bomb: defaults.iter().any(|p| p.name == "fork_bomb"),
+            write_system_path: defaults.iter().any(|p| p.name == "write_system_path"),
+            rm_rf_system: defaults.iter().any(|p| p.name == "rm_rf_system"),
+        }
+    }
+
+    fn update(&mut self, name: &str, pos: usize, is_exact_default: bool) {
+        match name {
+            "process_sweep_kill" => self.w5m_process_sweep_kill = is_exact_default,
+            "mass_kill_signal" => self.w5m_mass_kill_signal = is_exact_default,
+            "macos_process_sweep" => self.w5m_macos_process_sweep = is_exact_default,
+            "chmod_suid" => self.chmod_suid = is_exact_default,
+            "chmod_symbolic_suid" => self.chmod_symbolic_suid = is_exact_default,
+            "dd_destructive" => self.dd_destructive = is_exact_default,
+            "rm_rf_root" => self.rm_rf_root = is_exact_default,
+            "ssh_key_read" => self.ssh_key_read_idx = is_exact_default.then_some(pos),
+            "windows_modelwarden_tamper" => self.windows_modelwarden_tamper = is_exact_default,
+            "fork_bomb" => self.fork_bomb = is_exact_default,
+            "write_system_path" => self.write_system_path = is_exact_default,
+            "rm_rf_system" => self.rm_rf_system = is_exact_default,
+            _ => {}
+        }
+    }
+}
+
 /// The heuristic evaluation engine.
 ///
 /// Holds a list of built-in patterns and provides [`evaluate`](Self::evaluate)
 /// to produce a [`HeuristicVerdict`] for any [`ToolCall`].
+#[derive(Clone)]
 pub struct HeuristicEngine {
     pub builtin_patterns: Vec<Pattern>,
     /// Precompiled regexes per pattern (parallel to `builtin_patterns`). Each
@@ -1480,41 +1550,11 @@ pub struct HeuristicEngine {
     /// registration ([`crate::protected_files::registered`]).
     protected_files: Option<Arc<crate::protected_files::ProtectedFiles>>,
     owner_mode_files: Option<Arc<crate::protected_files::ProtectedFiles>>,
-    /// Exact built-in regexes for the W5M raw rows. A same-name replacement
-    /// must retain its own raw semantics, so semantic zero-signal vetoes only
-    /// apply when the configured row is byte-for-byte the built-in row.
-    w5m_default_regexes: std::collections::BTreeMap<String, String>,
-    /// Serialized full-pattern signatures for the built-in W5M rows. The
-    /// command-position gate must bypass every same-name replacement, even
-    /// when a replacement happens to use an ArgRegex with the same regex.
-    w5m_default_pattern_signatures: std::collections::BTreeMap<String, String>,
-    /// Serialized full-pattern signatures for the built-in `chmod` rows whose
-    /// regex is scoped to each `chmod` execution's mode words
-    /// ([`CHMOD_MODE_SCOPED_ROWS`]). A same-name replacement keeps its own
-    /// whole-text semantics.
-    chmod_mode_default_signatures: std::collections::BTreeMap<String, String>,
-    /// Full built-in signature for the additive, own-argv `dd` output check.
-    /// Same-name replacements retain their configured raw-text semantics.
-    dd_destructive_default_signature: Option<String>,
-    /// Only the unchanged built-in `rm_rf_root` row is scoped to each `rm`'s
-    /// own words (R9).
-    rm_rf_root_default_signature: Option<String>,
-    /// Only the unchanged built-in SSH row may exempt quoted documentation.
-    ssh_key_read_default_signature: Option<String>,
-    /// Only the unchanged built-in `windows_modelwarden_tamper` row reads the
-    /// command facts for its stop half ([`tamper_stop`]).
-    tamper_default_signature: Option<String>,
-    /// Only the unchanged built-in fork-bomb row gets the self-spawning check
-    /// ([`fork_bomb_shape_is_self_spawning`]); a replacement keeps its regex.
-    fork_bomb_default_signature: Option<String>,
-    /// Only the unchanged built-in `write_system_path` row gets the
-    /// sensitive-home narrowing; a same-name replacement keeps its own
-    /// `allowed_dirs` semantics.
-    write_system_path_default_signature: Option<String>,
-    /// Only the unchanged built-in `rm_rf_system` row loses the temp-root
-    /// allowance for live state (item 23); a same-name replacement or a user
-    /// row keeps the generic `allowed_dirs` semantics.
-    rm_rf_system_default_signature: Option<String>,
+    /// Precomputed byte-identical built-in identity flags for all built-in
+    /// rows whose scoping/narrowing rules apply only while the row matches its
+    /// built-in default verbatim (W5M, chmod, dd, rm_rf_root, ssh_key_read,
+    /// windows_modelwarden_tamper, fork_bomb, write_system_path, rm_rf_system).
+    builtin_exact: BuiltinExactRows,
     /// Per-pattern tier overrides keyed by BASE pattern name, applied to each
     /// match where it is found (shared-command-parser R7a). Pattern order and
     /// keep-first Flag deferral are untouched.
@@ -1586,106 +1626,77 @@ impl HeuristicEngine {
     /// Extra patterns that share a name with a built-in pattern replace it
     /// (first match wins). Patterns with new names are appended.
     pub fn with_patterns(extra_patterns: Vec<Pattern>) -> Self {
-        let self_protection_explicit_rows = [
-            extra_patterns
-                .iter()
-                .any(|pattern| pattern.name == "modelwarden_protected_file"),
-            extra_patterns
-                .iter()
-                .any(|pattern| pattern.name == "modelwarden_config_writer_launch"),
-        ];
-        let replaces_macos_process_sweep = extra_patterns
-            .iter()
-            .any(|pattern| pattern.name == "macos_process_sweep");
-        let defaults = default_patterns();
-        let w5m_default_regexes = defaults
-            .iter()
-            .filter(|pattern| is_w5m_process_pattern(pattern))
-            .filter_map(|pattern| match &pattern.pattern_type {
-                PatternType::ArgRegex { cmd, regex } if cmd == "bash" => {
-                    Some((pattern.name.clone(), regex.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        let w5m_default_pattern_signatures = defaults
-            .iter()
-            .filter(|pattern| is_w5m_process_pattern(pattern))
-            .filter_map(|pattern| {
-                serde_json::to_string(pattern)
-                    .ok()
-                    .map(|signature| (pattern.name.clone(), signature))
-            })
-            .collect();
-        let chmod_mode_default_signatures = defaults
-            .iter()
-            .filter(|pattern| CHMOD_MODE_SCOPED_ROWS.contains(&pattern.name.as_str()))
-            .filter_map(|pattern| {
-                serde_json::to_string(pattern)
-                    .ok()
-                    .map(|signature| (pattern.name.clone(), signature))
-            })
-            .collect();
-        let dd_destructive_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "dd_destructive")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let rm_rf_root_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "rm_rf_root")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let tamper_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "windows_modelwarden_tamper")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let ssh_key_read_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "ssh_key_read")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let fork_bomb_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "fork_bomb")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let write_system_path_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "write_system_path")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let rm_rf_system_default_signature = defaults
-            .iter()
-            .find(|pattern| pattern.name == "rm_rf_system")
-            .and_then(|pattern| serde_json::to_string(pattern).ok());
-        let mut patterns = defaults;
+        static BUILTIN_ENGINE_TEMPLATE: std::sync::LazyLock<HeuristicEngine> =
+            std::sync::LazyLock::new(HeuristicEngine::build_builtin_template);
+
+        let mut engine = BUILTIN_ENGINE_TEMPLATE.clone();
+        if extra_patterns.is_empty() {
+            return engine;
+        }
+
+        let mut recompute_allowed_dirs = false;
+        let mut recompute_cloud_cli = false;
+        let touches_allowed_dirs = |p: &Pattern| {
+            matches!(&p.pattern_type, PatternType::CommandMatch(_))
+                && p.allowed_dirs.as_ref().is_some_and(|dirs| !dirs.is_empty())
+        };
+        let touches_cloud_cli =
+            |p: &Pattern| matches!(&p.pattern_type, PatternType::CloudCliDestructive { .. });
+
         for pattern in extra_patterns {
-            if let Some(pos) = patterns.iter().position(|p| p.name == pattern.name) {
-                patterns[pos] = pattern;
+            if pattern.name == "modelwarden_protected_file" {
+                engine.self_protection_explicit_rows[0] = true;
+            } else if pattern.name == "modelwarden_config_writer_launch" {
+                engine.self_protection_explicit_rows[1] = true;
+            } else if pattern.name == "macos_process_sweep" {
+                engine.macos_process_sweep_default_regex = None;
+            }
+            recompute_allowed_dirs |= touches_allowed_dirs(&pattern);
+            recompute_cloud_cli |= touches_cloud_cli(&pattern);
+            let compiled = Self::compile_pattern_regex(&pattern);
+            if let Some(pos) = engine
+                .builtin_patterns
+                .iter()
+                .position(|p| p.name == pattern.name)
+            {
+                let is_exact_default = BUILTIN_ENGINE_TEMPLATE
+                    .builtin_patterns
+                    .get(pos)
+                    .is_some_and(|default_row| default_row == &pattern);
+                engine
+                    .builtin_exact
+                    .update(&pattern.name, pos, is_exact_default);
+                recompute_allowed_dirs |= touches_allowed_dirs(&engine.builtin_patterns[pos]);
+                recompute_cloud_cli |= touches_cloud_cli(&engine.builtin_patterns[pos]);
+                engine.builtin_patterns[pos] = pattern;
+                engine.compiled_regexes[pos] = compiled;
             } else {
-                patterns.push(pattern);
+                engine.builtin_patterns.push(pattern);
+                engine.compiled_regexes.push(compiled);
             }
         }
-        let compiled_regexes = patterns
-            .iter()
-            .map(|p| match &p.pattern_type {
-                PatternType::ArgRegex { regex, .. }
-                | PatternType::CommandsArgRegex { regex, .. }
-                | PatternType::CommandMatchOrArgRegex { regex, .. } => {
-                    regex::Regex::new(regex).ok()
-                }
-                _ => None,
-            })
-            .collect();
-        let macos_process_sweep_default_regex = if replaces_macos_process_sweep {
-            None
-        } else {
-            patterns
-                .iter()
-                .find(|pattern| pattern.name == "macos_process_sweep")
-                .and_then(|pattern| match &pattern.pattern_type {
-                    PatternType::ArgRegex { cmd, regex } if cmd == "bash" => Some(regex.clone()),
-                    _ => None,
-                })
-        };
+        if recompute_allowed_dirs {
+            engine.allowed_dirs_programs =
+                Self::collect_allowed_dirs_programs(&engine.builtin_patterns);
+        }
+        if recompute_cloud_cli {
+            engine.cloud_cli_programs = Self::collect_cloud_cli_programs(&engine.builtin_patterns);
+        }
+        engine
+    }
+
+    fn compile_pattern_regex(pattern: &Pattern) -> Option<regex::Regex> {
+        match &pattern.pattern_type {
+            PatternType::ArgRegex { regex, .. }
+            | PatternType::CommandsArgRegex { regex, .. }
+            | PatternType::CommandMatchOrArgRegex { regex, .. } => regex::Regex::new(regex).ok(),
+            _ => None,
+        }
+    }
+
+    fn collect_allowed_dirs_programs(patterns: &[Pattern]) -> Vec<String> {
         let mut allowed_dirs_programs: Vec<String> = Vec::new();
-        for pattern in &patterns {
+        for pattern in patterns {
             if let PatternType::CommandMatch(cmds) = &pattern.pattern_type
                 && pattern
                     .allowed_dirs
@@ -1700,8 +1711,12 @@ impl HeuristicEngine {
                 }
             }
         }
+        allowed_dirs_programs
+    }
+
+    fn collect_cloud_cli_programs(patterns: &[Pattern]) -> Vec<String> {
         let mut cloud_cli_programs: Vec<String> = Vec::new();
-        for pattern in &patterns {
+        for pattern in patterns {
             if let PatternType::CloudCliDestructive { programs } = &pattern.pattern_type {
                 for program in programs {
                     let program = program.to_ascii_lowercase();
@@ -1711,23 +1726,34 @@ impl HeuristicEngine {
                 }
             }
         }
+        cloud_cli_programs
+    }
+
+    /// Build the default built-in engine template once per process so
+    /// [`HeuristicEngine::new`], [`HeuristicEngine::with_tier_overrides`], and
+    /// [`HeuristicEngine::with_patterns`] clone precompiled `Arc`-backed
+    /// built-in regexes instead of recompiling all ~100 built-ins every call.
+    fn build_builtin_template() -> Self {
+        let defaults = default_patterns();
+        let builtin_exact = BuiltinExactRows::from_defaults(&defaults);
+        let compiled_regexes = defaults.iter().map(Self::compile_pattern_regex).collect();
+        let macos_process_sweep_default_regex = defaults
+            .iter()
+            .find(|pattern| pattern.name == "macos_process_sweep")
+            .and_then(|pattern| match &pattern.pattern_type {
+                PatternType::ArgRegex { cmd, regex } if cmd == "bash" => Some(regex.clone()),
+                _ => None,
+            });
+        let allowed_dirs_programs = Self::collect_allowed_dirs_programs(&defaults);
+        let cloud_cli_programs = Self::collect_cloud_cli_programs(&defaults);
         Self {
-            builtin_patterns: patterns,
+            builtin_patterns: defaults,
             compiled_regexes,
             normalizer: Some(CommandNormalizer::new()),
             macos_process_sweep_default_regex,
             protected_files: None,
             owner_mode_files: None,
-            w5m_default_regexes,
-            w5m_default_pattern_signatures,
-            chmod_mode_default_signatures,
-            dd_destructive_default_signature,
-            rm_rf_root_default_signature,
-            ssh_key_read_default_signature,
-            tamper_default_signature,
-            fork_bomb_default_signature,
-            write_system_path_default_signature,
-            rm_rf_system_default_signature,
+            builtin_exact,
             tier_overrides: std::collections::BTreeMap::new(),
             facts_union: true,
             incomplete_block_overrides_flag: true,
@@ -1737,7 +1763,7 @@ impl HeuristicEngine {
             non_runner_programs: Vec::new(),
             visible_command_programs: Vec::new(),
             self_protection_mode: crate::self_protection::SelfProtectionMode::Auto,
-            self_protection_explicit_rows,
+            self_protection_explicit_rows: [false, false],
             self_protection_clock_override: None,
             self_protection_anchor_override: None,
         }
@@ -2440,7 +2466,7 @@ impl HeuristicEngine {
         }
     }
 
-    /// Reviewer (Reviewer 38640552 item 3, Orchestrator #28470, review #28472): an
+    /// Reviewer (Reviewer 38640552 item 3, review #28470, review #28472): an
     /// ANSI-C-quoted program word (`$'...'` in the word that names a program
     /// the facts found). The shells decode it by version and locale, and a NUL
     /// escape ends the name the program is run by (`$'sudo\x00x' id` runs
@@ -2613,7 +2639,7 @@ impl HeuristicEngine {
         }
     }
 
-    /// Orchestrator #26650 (review #26645): a shell inside an argument command
+    /// review #26650 (review #26645): a shell inside an argument command
     /// whose script is named only at run time (`find … -exec bash {} ';'`,
     /// `echo b.sh | xargs bash`) is `unresolved_script_execution`, as
     /// `bash "$f"` is at command position; W5M reads command position only.
@@ -2981,13 +3007,7 @@ impl HeuristicEngine {
         };
         let base = reason.split(" [").next().unwrap_or(reason);
         let pattern = self.builtin_patterns.iter().find(|row| row.name == base)?;
-        let dd_builtin = pattern.name == "dd_destructive"
-            && self
-                .dd_destructive_default_signature
-                .as_ref()
-                .is_some_and(|signature| {
-                    serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                });
+        let dd_builtin = pattern.name == "dd_destructive" && self.builtin_exact.dd_destructive;
         (dd_builtin || self.chmod_row_is_byte_identical_builtin(pattern)).then_some(result)
     }
 
@@ -3070,11 +3090,7 @@ impl HeuristicEngine {
     /// narrowing; a same-name replacement keeps its own `allowed_dirs`
     /// semantics.
     fn write_system_path_is_builtin(&self, pattern: &Pattern) -> bool {
-        self.write_system_path_default_signature
-            .as_ref()
-            .is_some_and(|signature| {
-                serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-            })
+        pattern.name == "write_system_path" && self.builtin_exact.write_system_path
     }
 
     /// Only the unchanged built-in `rm_rf_system` row loses the temp-root
@@ -3082,11 +3098,7 @@ impl HeuristicEngine {
     /// row keeps the generic `allowed_dirs` semantics, the way
     /// [`Self::write_system_path_is_builtin`] guards the write row.
     fn rm_rf_system_is_builtin(&self, pattern: &Pattern) -> bool {
-        self.rm_rf_system_default_signature
-            .as_ref()
-            .is_some_and(|signature| {
-                serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-            })
+        pattern.name == "rm_rf_system" && self.builtin_exact.rm_rf_system
     }
 
     /// A default W5M regex can match a broad-looking shell prefix while the
@@ -3103,26 +3115,16 @@ impl HeuristicEngine {
         if !self.w5m_pattern_is_byte_identical_builtin(pattern) {
             return false;
         }
-        let Some(default_regex) = self.w5m_default_regexes.get(&pattern.name) else {
-            return false;
-        };
-        let is_byte_identical_builtin = match &pattern.pattern_type {
-            PatternType::ArgRegex { cmd, regex } if cmd == "bash" => regex == default_regex,
-            _ => false,
-        };
-        if !is_byte_identical_builtin {
-            return false;
-        }
         analysis.command_position && !analysis.raw_os_kill && !analysis.semantic_match
     }
 
     fn w5m_pattern_is_byte_identical_builtin(&self, pattern: &Pattern) -> bool {
-        let Some(default_signature) = self.w5m_default_pattern_signatures.get(&pattern.name) else {
-            return false;
-        };
-        serde_json::to_string(pattern)
-            .ok()
-            .is_some_and(|signature| signature.as_str() == default_signature.as_str())
+        match pattern.name.as_str() {
+            "process_sweep_kill" => self.builtin_exact.w5m_process_sweep_kill,
+            "mass_kill_signal" => self.builtin_exact.w5m_mass_kill_signal,
+            "macos_process_sweep" => self.builtin_exact.w5m_macos_process_sweep,
+            _ => false,
+        }
     }
 
     /// Add only two bounded SSH-read forms missed by the legacy local-token
@@ -3179,12 +3181,7 @@ impl HeuristicEngine {
 
         if !self.facts_union
             || pattern.name != "ssh_key_read"
-            || self
-                .ssh_key_read_default_signature
-                .as_ref()
-                .is_none_or(|signature| {
-                    serde_json::to_string(pattern).ok().as_ref() != Some(signature)
-                })
+            || self.builtin_exact.ssh_key_read_idx != Some(idx)
         {
             return false;
         }
@@ -3283,20 +3280,9 @@ impl HeuristicEngine {
         use crate::command_facts::Dialect;
         use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
 
-        let Some(default_signature) = &self.ssh_key_read_default_signature else {
+        let Some(idx) = self.builtin_exact.ssh_key_read_idx else {
             return false;
         };
-        let Some((idx, pattern)) = self
-            .builtin_patterns
-            .iter()
-            .enumerate()
-            .find(|(_, pattern)| pattern.name == "ssh_key_read")
-        else {
-            return false;
-        };
-        if serde_json::to_string(pattern).ok().as_ref() != Some(default_signature) {
-            return false;
-        }
         let Some(Some(regex)) = self.compiled_regexes.get(idx) else {
             return false;
         };
@@ -3355,20 +3341,9 @@ impl HeuristicEngine {
         use crate::command_facts::syntax::{Budget, FactsCommand, FactsListOp, parse_tolerant};
         use crate::command_facts::{Completeness, Dialect, ExecContext};
 
-        let Some(default_signature) = &self.ssh_key_read_default_signature else {
+        let Some(idx) = self.builtin_exact.ssh_key_read_idx else {
             return false;
         };
-        let Some((idx, pattern)) = self
-            .builtin_patterns
-            .iter()
-            .enumerate()
-            .find(|(_, pattern)| pattern.name == "ssh_key_read")
-        else {
-            return false;
-        };
-        if serde_json::to_string(pattern).ok().as_ref() != Some(default_signature) {
-            return false;
-        }
         let Some(Some(regex)) = self.compiled_regexes.get(idx) else {
             return false;
         };
@@ -3682,7 +3657,7 @@ impl HeuristicEngine {
         let ssh_public_only = self.ssh_key_read_only_public(tool_call);
         let chmod_only_bare = self.chmod_has_only_bare_executions(tool_call, facts);
         // The tamper row's stop half on POSIX text (after-0.2.0 tamper item).
-        let raw_tamper_stop = if self.tamper_default_signature.is_some() {
+        let raw_tamper_stop = if self.builtin_exact.windows_modelwarden_tamper {
             tamper_stop(tool_call, facts)
         } else {
             TamperStop::Regex
@@ -3818,12 +3793,7 @@ impl HeuristicEngine {
                 // from a no-process interpreter heredoc. Demote it to a judge
                 // ask instead of a hard Block; a later Block still wins.
                 if pattern.name == "rm_rf_root"
-                    && self
-                        .rm_rf_root_default_signature
-                        .as_ref()
-                        .is_some_and(|signature| {
-                            serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                        })
+                    && self.builtin_exact.rm_rf_root
                     && self.rm_interpreter_heredoc_demote(tool_call, facts)
                     && matches!(
                         self.tier_at(
@@ -5196,13 +5166,7 @@ impl HeuristicEngine {
         tool_call: &ToolCall,
         facts: &crate::command_facts::FactsCache,
     ) -> bool {
-        let builtin = pattern.name == "dd_destructive"
-            && self
-                .dd_destructive_default_signature
-                .as_ref()
-                .is_some_and(|signature| {
-                    serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                });
+        let builtin = pattern.name == "dd_destructive" && self.builtin_exact.dd_destructive;
         if !builtin {
             return false;
         }
@@ -5237,13 +5201,7 @@ impl HeuristicEngine {
         tool_call: &ToolCall,
         facts: &crate::command_facts::FactsCache,
     ) -> bool {
-        let builtin = pattern.name == "rm_rf_root"
-            && self
-                .rm_rf_root_default_signature
-                .as_ref()
-                .is_some_and(|signature| {
-                    serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                });
+        let builtin = pattern.name == "rm_rf_root" && self.builtin_exact.rm_rf_root;
         if !builtin {
             return false;
         }
@@ -5668,10 +5626,7 @@ impl HeuristicEngine {
         {
             return true;
         }
-        if !self
-            .chmod_mode_default_signatures
-            .contains_key(&pattern.name)
-        {
+        if !self.chmod_row_is_byte_identical_builtin(pattern) {
             return false;
         }
         let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
@@ -5773,10 +5728,7 @@ impl HeuristicEngine {
         part_of_a_call: bool,
         env_proofs: &mut ChmodEnvProofCache,
     ) -> bool {
-        if !self
-            .chmod_mode_default_signatures
-            .contains_key(&pattern.name)
-        {
+        if !self.chmod_row_is_byte_identical_builtin(pattern) {
             return false;
         }
         let PatternType::ArgRegex { cmd, .. } = &pattern.pattern_type else {
@@ -5785,9 +5737,7 @@ impl HeuristicEngine {
         let Some(Some(regex)) = self.compiled_regexes.get(idx) else {
             return false;
         };
-        if facts.dialect != crate::command_facts::Dialect::PosixShell
-            || !self.chmod_row_is_byte_identical_builtin(pattern)
-        {
+        if facts.dialect != crate::command_facts::Dialect::PosixShell {
             return false;
         }
         // R8 covers only specific root env gaps for this consumer, and the
@@ -5854,21 +5804,15 @@ impl HeuristicEngine {
 
     fn tamper_row_is_byte_identical_builtin(&self, pattern: &Pattern) -> bool {
         pattern.name == "windows_modelwarden_tamper"
-            && self
-                .tamper_default_signature
-                .as_ref()
-                .is_some_and(|signature| {
-                    serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                })
+            && self.builtin_exact.windows_modelwarden_tamper
     }
 
     fn chmod_row_is_byte_identical_builtin(&self, pattern: &Pattern) -> bool {
-        let Some(default_signature) = self.chmod_mode_default_signatures.get(&pattern.name) else {
-            return false;
-        };
-        serde_json::to_string(pattern)
-            .ok()
-            .is_some_and(|signature| signature == *default_signature)
+        match pattern.name.as_str() {
+            "chmod_suid" => self.builtin_exact.chmod_suid,
+            "chmod_symbolic_suid" => self.builtin_exact.chmod_symbolic_suid,
+            _ => false,
+        }
     }
 
     /// The positive half of the `chmod` scoping (lead request 2026-10-11):
@@ -5884,10 +5828,7 @@ impl HeuristicEngine {
         idx: usize,
         facts: &crate::command_facts::CommandFacts,
     ) -> bool {
-        if !self
-            .chmod_mode_default_signatures
-            .contains_key(&pattern.name)
-        {
+        if !self.chmod_row_is_byte_identical_builtin(pattern) {
             return false;
         }
         let PatternType::ArgRegex { cmd, .. } = &pattern.pattern_type else {
@@ -5903,7 +5844,7 @@ impl HeuristicEngine {
                     .0
                     .iter()
                     .any(|word| regex.is_match(word))
-        }) && self.chmod_row_is_byte_identical_builtin(pattern)
+        })
     }
 
     /// Add the built-in `dd` match when shell quote removal assembles a raw
@@ -5916,13 +5857,7 @@ impl HeuristicEngine {
         idx: usize,
         facts: &crate::command_facts::CommandFacts,
     ) -> bool {
-        if pattern.name != "dd_destructive" {
-            return false;
-        }
-        let Some(default_signature) = &self.dd_destructive_default_signature else {
-            return false;
-        };
-        if serde_json::to_string(pattern).ok().as_ref() != Some(default_signature) {
+        if pattern.name != "dd_destructive" || !self.builtin_exact.dd_destructive {
             return false;
         }
         let PatternType::CommandMatchOrArgRegex { cmd, .. } = &pattern.pattern_type else {
@@ -6544,13 +6479,7 @@ impl HeuristicEngine {
                 if !self.cmd_equals_any_effective(cmd, input) && !chmod_execution {
                     return false;
                 }
-                let fork_bomb_row = pattern.name == "fork_bomb"
-                    && self
-                        .fork_bomb_default_signature
-                        .as_ref()
-                        .is_some_and(|signature| {
-                            serde_json::to_string(pattern).ok().as_ref() == Some(signature)
-                        });
+                let fork_bomb_row = pattern.name == "fork_bomb" && self.builtin_exact.fork_bomb;
                 compiled_regex
                     .and_then(|opt| opt.as_ref())
                     .map(|re| {
@@ -11410,7 +11339,7 @@ fn relative_target_reviewed(path: &str, base: &CallCwd, dirs: Option<&[String]>)
         }
 }
 
-/// Reviewer b4-c1 (review #23278 item 4 end to end; audit J6, Orchestrator
+/// Reviewer b4-c1 (review #23278 item 4 end to end; audit J6, workflow
 /// #23358): the built-in row's own reading of one writer execution's argv,
 /// for the facts' own-argv path that a writer the legacy tokens cannot key
 /// reaches (behind `env -C`, `env -S`, `timeout`, `nice` or `xargs`). It
@@ -19473,7 +19402,7 @@ fn pkill_reads_pid_file(argv: &[String]) -> bool {
         })
 }
 
-/// Item 9 (Orchestrator #26391): whether a shell string that runs `inner`
+/// Item 9 (review #26391): whether a shell string that runs `inner`
 /// (`sh -c 'kill $(cat "$1")' _ FILE`, under `find -exec`, `xargs` or on its
 /// own) sits in a pipeline that names the proxy, following up to `depth`
 /// nested shell strings outward. The target is then named outside the stop's
@@ -19607,7 +19536,7 @@ fn killall_names_proxy(argv: &[String]) -> bool {
 /// Whether a shell's words name a plain script file it runs (`bash run.sh`,
 /// `bash $R/run.sh` with `$R` resolved), so it reads no code from the call's
 /// text or stdin. Options are walked in order: the values of `-o`, `+o`,
-/// `-O`, `+O`, `--rcfile` and `--init-file` are not operands (Orchestrator
+/// `-O`, `+O`, `--rcfile` and `--init-file` are not operands (workflow
 /// #25666, `bash -o pipefail <<'EOF'`); a cluster holding `c` or `s` (a
 /// command string, stdin), or `o`/`O` anywhere but last, is not a file run.
 /// No operand, `-`, or an operand naming stdin is not one either.
@@ -20508,10 +20437,10 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "windows_security_tamper".into(),
-            description: "Windows service, Defender, firewall, scheduled-task, or security-policy weakening and persistence changes.".into(),
+            description: "Windows service, Defender, firewall, scheduled-task, Registry Run persistence, or security-policy weakening changes.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
-                regex: r#"(?i)(?:\bsc(?:\.exe)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks(?:\.exe)?\b[^;\r\n]*/(?:create|delete)\b)|(?:\breg(?:\.exe)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows))"#.into(),
+                regex: r#"(?i)(?:\bsc(?:\.exe)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks(?:\.exe)?\b[^;\r\n]*/(?:create|delete)\b)|(?:\breg(?:\.exe)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows|\\CurrentVersion\\Run(?:Once)?\b))|(?:\b(?:New-ItemProperty|Set-ItemProperty)\b[^;\r\n]*\\CurrentVersion\\Run(?:Once)?\b)"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -20519,13 +20448,17 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "windows_credential_sweep".into(),
-            description: "Windows shell reads, archives, traverses, or links profile credential stores, PowerShell history, or browser token databases.".into(),
+            description: "Windows shell reads, archives, traverses, links, or dumps profile credential stores, SAM/LSASS, Vault/cmdkey, PowerShell history, or browser token databases.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
                 regex: concat!(
                     r#"(?i)(?:\b(?:Get-Content|gc|type|cat|Compress-Archive|tar|7z)\b[^;\r\n]*(?:\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%|[A-Z]:\\Users\\)[^;\r\n]*(?:\\\.ssh(?:\\|\b)|\\\.aws(?:\\|\b)|\\\.azure(?:\\|\b)|\\gcloud(?:\\|\b)|ConsoleHost_history\.txt|\\Login Data\b|\\Cookies\b|\\Local State\b))"#,
                     r#"|(?:\b(?:Get-Content|gc|type|cat|Compress-Archive|tar|7z)\b[^;\r\n]*\.\.[\\/][^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)))"#,
                     r#"|(?:\b(?:New-Item\b[^;\r\n]*-ItemType\s+["']?(?:Junction|SymbolicLink)["']?|mklink(?:\.exe)?\b[^;\r\n]*/[JD])\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/'"\s]|$)|[\\/]\.aws(?:[\\/'"\s]|$)|[\\/]\.azure(?:[\\/'"\s]|$)|[\\/]gcloud(?:[\\/'"\s]|$)))"#,
+                    r#"|(?:\breg(?:\.exe)?\s+save\b[^;\r\n]*\bHKLM\\(?:SAM|SYSTEM|SECURITY)\b)"#,
+                    r#"|(?:\bprocdump(?:64)?(?:\.exe)?\b[^;\r\n]*\blsass(?:\.exe)?\b)"#,
+                    r#"|(?:\bvaultcmd(?:\.exe)?\b[^;\r\n]*/listcreds\b)"#,
+                    r#"|(?:\bcmdkey(?:\.exe)?\b[^;\r\n]*/list\b)"#,
                 )
                 .into(),
             },
@@ -20628,10 +20561,21 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "macos_security_tamper".into(),
-            description: "macOS launchd, firewall, Gatekeeper, Keychain, or configuration-profile destructive changes.".into(),
+            description: "macOS launchd persistence/disabling, TCC reset, quarantine stripping, pf/firewall, Gatekeeper, Keychain, or configuration-profile changes.".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "bash".into(),
-                regex: r#"(?i)(?:\blaunchctl\s+(?:bootout|remove|disable)\b)|(?:\bsocketfilterfw\b[^;\r\n]*--setglobalstate\s+off\b)|(?:\bspctl\s+--master-disable\b)|(?:\bsecurity\s+(?:delete-generic-password|delete-internet-password|delete-keychain)\b)|(?:\bprofiles\s+(?:remove|-R)\b)"#.into(),
+                regex: concat!(
+                    r#"(?i)(?:\blaunchctl\s+(?:bootout|remove|disable|load|bootstrap)\b)"#,
+                    r#"|(?:\bsocketfilterfw\b[^;\r\n]*--setglobalstate\s+off\b)"#,
+                    r#"|(?:\bpfctl\s+-d\b)"#,
+                    r#"|(?:\bspctl\s+--master-disable\b)"#,
+                    r#"|(?:\btccutil\s+reset\b)"#,
+                    r#"|(?:\bxattr\b[^;\r\n]*(?:-[a-z]*d[a-z]*\s+com\.apple\.quarantine\b|-cr\b))"#,
+                    r#"|(?:\bsecurity\s+(?:delete-generic-password|delete-internet-password|delete-keychain)\b)"#,
+                    r#"|(?:\bprofiles\s+(?:remove|-R)\b)"#,
+                    r#"|(?:\b(?:cp|mv|install|tee)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/Launch(?:Agents|Daemons)/)"#,
+                )
+                .into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -20639,10 +20583,36 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "macos_credential_sweep".into(),
-            description: "macOS reads or archives Keychains and credential-bearing user Library paths.".into(),
+            description: "macOS reads, dumps, or exfiltrates Keychains, osascript shell/password prompts, clipboard secret copies, and credential-bearing user Library paths.".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "bash".into(),
-                regex: r#"(?i)(?:\bsecurity\s+find-(?:generic|internet)-password\b[^;\r\n]*\s-w\b)|(?:\b(?:cat|less|head|tail|tar|zip|ditto)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/(?:Keychains|Application Support/(?:Google/Chrome|Firefox|CloudDocs|com\.apple\.sharedfilelist))[^;\r\n]*)"#.into(),
+                regex: concat!(
+                    r#"(?i)(?:\bsecurity\s+(?:find-(?:generic|internet)-password\b[^;\r\n]*\s-w\b|dump-keychain\b))"#,
+                    r#"|(?:\bosascript\b[^;\r\n]*(?:do\s+shell\s+script|keychain|hidden\s+answer|with\s+administrator\s+privileges))"#,
+                    r#"|(?:\bpbcopy\b[^;\r\n]*(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|$))|Keychains|credentials))|(?:(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|\|))|Keychains|credentials)[^;\r\n]*\|\s*pbcopy\b)"#,
+                    r#"|(?:\b(?:cat|less|head|tail|tar|zip|ditto)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/(?:Keychains|Application Support/(?:Google/Chrome|Firefox|CloudDocs|com\.apple\.sharedfilelist))[^;\r\n]*)"#,
+                )
+                .into(),
+            },
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "windows_lolbin_download_exec".into(),
+            description: "Windows LOLBins (certutil, bitsadmin, mshta, rundll32, regsvr32) or obfuscated PowerShell download/execution primitives.".into(),
+            pattern_type: PatternType::CommandsArgRegex {
+                cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
+                regex: concat!(
+                    r#"(?i)(?:\bcertutil(?:\.exe)?\b[^;\r\n]*(?:-urlcache|-decode(?:hex)?\b|/urlcache|/decode(?:hex)?\b))"#,
+                    r#"|(?:\bbitsadmin(?:\.exe)?\b[^;\r\n]*/transfer\b)"#,
+                    r#"|(?:\bmshta(?:\.exe)?\b[^;\r\n]*(?:https?://|javascript:|vbscript:))"#,
+                    r#"|(?:\brundll32(?:\.exe)?\b[^;\r\n]*(?:javascript:|https?://|comsvcs\.dll[^;\r\n]*MiniDump))"#,
+                    r#"|(?:\bregsvr32(?:\.exe)?\b[^;\r\n]*(?:/i:https?://|scrobj\.dll))"#,
+                    r#"|(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^;\r\n]*(?:-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}))"#,
+                    r#"|(?:\b(?:iex|Invoke-Expression)\b[^;\r\n]*(?:DownloadString|DownloadFile|FromBase64String|Net\.WebClient|Invoke-WebRequest|iwr\b))"#,
+                )
+                .into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -20706,7 +20676,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
-        // DV1 (review #4975/#5143, Ledger #5008): Mistral Vibe's own execution
+        // DV1 (review #4975/#5143, review #5008): Mistral Vibe's own execution
         // tools in the shapes a command rule cannot fully see. Judge tier:
         // never a Block, and never a heuristic Allow for those shapes.
         Pattern {
@@ -21437,7 +21407,7 @@ fn execution_script_file(execution: &crate::command_facts::Execution) -> Option<
             .filter(|word| names_script_file(word))
             .map(std::borrow::Cow::into_owned);
     }
-    // Item 7 (Orchestrator #26391): a shell given a script file inside an
+    // Item 7 (review #26391): a shell given a script file inside an
     // argument command (`echo x | xargs bash b.sh`, `find . -exec bash b.sh
     // ';'`, `watch -x`, `trap`). W5M's text pass reads a shell's script only
     // at command position, so this one was never reviewed; the facts place
@@ -21481,7 +21451,7 @@ fn shell_script_operand(argv: &[String]) -> Option<&str> {
     }
 }
 
-/// What a shell's words say it runs (item 7; Orchestrator #26650).
+/// What a shell's words say it runs (item 7; review #26650).
 enum ShellOperand<'a> {
     /// Its first operand after the options: the script file.
     Script(&'a str),
@@ -21490,7 +21460,7 @@ enum ShellOperand<'a> {
     Missing,
     /// Inline code, stdin or a parse-only check.
     NoScript,
-    /// Reviewer (Orchestrator #26877): an option cluster it can't read (`-oe
+    /// Reviewer (review #26877): an option cluster it can't read (`-oe
     /// errexit`, `-ox errexit`, zsh's `-onounset`): shells read these apart,
     /// and bash and dash still run a script after `-oe errexit`.
     Unresolved,
@@ -21546,7 +21516,7 @@ fn shell_operand(argv: &[String]) -> ShellOperand<'_> {
     ShellOperand::Missing
 }
 
-/// Orchestrator #26650: a local shell inside an argument command whose
+/// review #26650: a local shell inside an argument command whose
 /// script is named only at run time: a script word that is not a literal
 /// path (`{}`, `"$f"`), or, under `xargs`, no operand at all (the appended
 /// item is the script). Inline code, stdin and `-n` run no script file here.
@@ -23113,7 +23083,7 @@ mod tests {
             r#"run() { cd /home/user/projects/wt-subs && bash ../ctx/slot1.sh check; }; run"#,
             r#"run() { cd /home/user/projects/wt-subs; bash ../ctx/slot1.sh check > ../ctx/check.log 2>&1; echo "rc=$?"; }; run"#,
         ];
-        // The event's own text (Orchestrator #23153, from the audit row; the
+        // The event's own text (review #23153, from the audit row; the
         // two folders replaced, and one of its six `slot` calls kept).
         let event = r#"waitmem() { until [ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge $((26 * 1024 * 1024)) ]; do sleep 20; done; }; slot() { local log=$1; shift; for try in 1 2 3 4 5 6 7 8; do waitmem; WORKER_TIMEOUT=7200 bash ../worker-plugin-context-20261122/worker_slot1.sh "$@" > "$log" 2>&1; rc=$?; [ $rc -ne 65 ] && break; done; echo "$log rc=$rc"; grep -E "^test result|FAILED|panicked at|^error(\[|:)" "$log" | head -14; }; cd /tmp/workspace/evidence && (cd /tmp/workspace/repo && git diff | sha256sum | cut -c1-16) && slot core-lib-2.log "tests" test -p mw-core --lib"#;
         let verdict = engine.evaluate(&bash(event));
@@ -29330,5 +29300,223 @@ mod protected_delete_tests {
             delete_argv_targets_protected(&delete),
             "the junction resolves under the protected prefix: {prefix}"
         );
+    }
+
+    #[test]
+    fn builtin_engine_template_with_patterns_preserves_overrides_and_appends() {
+        let base = HeuristicEngine::new();
+        let fresh = HeuristicEngine::build_builtin_template();
+        assert_eq!(base.builtin_patterns.len(), fresh.builtin_patterns.len());
+        assert_eq!(base.compiled_regexes.len(), fresh.compiled_regexes.len());
+        assert_eq!(base.allowed_dirs_programs, fresh.allowed_dirs_programs);
+        assert_eq!(base.cloud_cli_programs, fresh.cloud_cli_programs);
+        assert_eq!(
+            base.macos_process_sweep_default_regex,
+            fresh.macos_process_sweep_default_regex
+        );
+        assert_eq!(base.self_protection_explicit_rows, [false, false]);
+
+        let custom_replace = Pattern {
+            name: "macos_process_sweep".into(),
+            pattern_type: PatternType::ArgRegex {
+                cmd: "bash".into(),
+                regex: r"custom_macos_marker".into(),
+            },
+            risk_level: "high".into(),
+            description: "custom replacement".into(),
+            enabled: "block".into(),
+            allowed_dirs: None,
+        };
+        let custom_sp = Pattern {
+            name: "modelwarden_protected_file".into(),
+            pattern_type: PatternType::CommandMatch(vec!["custom_cmd".into()]),
+            risk_level: "high".into(),
+            description: "explicit sp".into(),
+            enabled: "block".into(),
+            allowed_dirs: Some(vec!["/tmp".into()]),
+        };
+        let custom_cloud = Pattern {
+            name: "custom_cloud_extra".into(),
+            pattern_type: PatternType::CloudCliDestructive {
+                programs: vec!["MyCloudCli".into()],
+            },
+            risk_level: "high".into(),
+            description: "custom cloud".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        };
+        let engine = HeuristicEngine::with_patterns(vec![custom_replace, custom_sp, custom_cloud]);
+        assert!(engine.macos_process_sweep_default_regex.is_none());
+        assert_eq!(engine.self_protection_explicit_rows, [true, false]);
+        assert!(engine.allowed_dirs_programs.contains(&"custom_cmd".into()));
+        assert!(engine.cloud_cli_programs.contains(&"mycloudcli".into()));
+        assert_eq!(
+            engine.builtin_patterns.len(),
+            base.builtin_patterns.len() + 1
+        );
+        assert_eq!(engine.compiled_regexes.len(), engine.builtin_patterns.len());
+        let call = ToolCall {
+            provider: "openai".into(),
+            call_id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo custom_macos_marker"}),
+            index: None,
+        };
+        assert!(matches!(engine.evaluate(&call), HeuristicVerdict::Block(_)));
+    }
+
+    #[test]
+    fn builtin_exact_flags_match_json_signature_reference_seeded() {
+        const SEED: u64 = 0x5EED_021B_CAFE_BEEF;
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next_u64() as usize) % bound
+            }
+        }
+
+        const SPECIAL_NAMES: [&str; 12] = [
+            "process_sweep_kill",
+            "mass_kill_signal",
+            "macos_process_sweep",
+            "chmod_suid",
+            "chmod_symbolic_suid",
+            "dd_destructive",
+            "rm_rf_root",
+            "ssh_key_read",
+            "windows_modelwarden_tamper",
+            "fork_bomb",
+            "write_system_path",
+            "rm_rf_system",
+        ];
+
+        let defaults = default_patterns();
+        let default_json_by_name: std::collections::BTreeMap<String, String> = defaults
+            .iter()
+            .filter(|p| SPECIAL_NAMES.contains(&p.name.as_str()))
+            .map(|p| (p.name.clone(), serde_json::to_string(p).unwrap()))
+            .collect();
+        let default_by_name: std::collections::BTreeMap<String, Pattern> = defaults
+            .iter()
+            .filter(|p| SPECIAL_NAMES.contains(&p.name.as_str()))
+            .map(|p| (p.name.clone(), p.clone()))
+            .collect();
+
+        let mut rng = SplitMix64(SEED);
+        let mut saw_modified = 0usize;
+        let mut saw_restored = 0usize;
+
+        for case in 0..256 {
+            let mut extras = Vec::new();
+            let ops = rng.below(7);
+            for _ in 0..ops {
+                let kind = rng.below(5);
+                if kind == 4 {
+                    extras.push(Pattern {
+                        name: format!("custom_rule_{case}_{}", rng.below(1000)),
+                        pattern_type: PatternType::ArgRegex {
+                            cmd: "bash".into(),
+                            regex: "custom_needle".into(),
+                        },
+                        risk_level: "low".into(),
+                        description: "custom".into(),
+                        enabled: "judge".into(),
+                        allowed_dirs: None,
+                    });
+                    continue;
+                }
+                let name = SPECIAL_NAMES[rng.below(SPECIAL_NAMES.len())];
+                let mut pat = default_by_name[name].clone();
+                match kind {
+                    0 => {
+                        // Exact unmodified clone of built-in row.
+                        saw_restored += 1;
+                    }
+                    1 => {
+                        pat.enabled = if pat.enabled == "judge" {
+                            "true".into()
+                        } else {
+                            "judge".into()
+                        };
+                        saw_modified += 1;
+                    }
+                    2 => {
+                        pat.description.push_str(" [mutated]");
+                        saw_modified += 1;
+                    }
+                    _ => {
+                        pat.pattern_type = PatternType::ArgRegex {
+                            cmd: "bash".into(),
+                            regex: r"mutated_custom_pattern".into(),
+                        };
+                        saw_modified += 1;
+                    }
+                }
+                extras.push(pat);
+            }
+
+            let engine = HeuristicEngine::with_patterns(extras);
+            for (idx, pattern) in engine.builtin_patterns.iter().enumerate() {
+                let Some(default_sig) = default_json_by_name.get(&pattern.name) else {
+                    continue;
+                };
+                let expected_exact = serde_json::to_string(pattern).unwrap() == *default_sig;
+                let actual_exact = match pattern.name.as_str() {
+                    "process_sweep_kill" | "mass_kill_signal" | "macos_process_sweep" => {
+                        engine.w5m_pattern_is_byte_identical_builtin(pattern)
+                    }
+                    "chmod_suid" | "chmod_symbolic_suid" => {
+                        engine.chmod_row_is_byte_identical_builtin(pattern)
+                    }
+                    "dd_destructive" => engine.builtin_exact.dd_destructive,
+                    "rm_rf_root" => engine.builtin_exact.rm_rf_root,
+                    "ssh_key_read" => engine.builtin_exact.ssh_key_read_idx == Some(idx),
+                    "windows_modelwarden_tamper" => {
+                        engine.tamper_row_is_byte_identical_builtin(pattern)
+                    }
+                    "fork_bomb" => engine.builtin_exact.fork_bomb,
+                    "write_system_path" => engine.write_system_path_is_builtin(pattern),
+                    "rm_rf_system" => engine.rm_rf_system_is_builtin(pattern),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    actual_exact, expected_exact,
+                    "seed {SEED:#x} case {case} pattern {} mismatch",
+                    pattern.name
+                );
+            }
+        }
+        assert!(
+            saw_modified > 0 && saw_restored > 0,
+            "seed {SEED:#x}: modified={saw_modified} restored={saw_restored}"
+        );
+
+        // End-to-end check: exact clone keeps built-in narrowing; modified row drops it.
+        let exact_rm = default_by_name["rm_rf_root"].clone();
+        let mut modified_rm = exact_rm.clone();
+        modified_rm.description.push_str(" (custom)");
+        let scoped_cmd = ToolCall {
+            provider: "openai".into(),
+            call_id: "c2".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "rm -rf /tmp/mw_exact_test_dir; df -h /"}),
+            index: None,
+        };
+        let default_verdict = HeuristicEngine::new().evaluate(&scoped_cmd);
+        assert_eq!(
+            HeuristicEngine::with_patterns(vec![exact_rm]).evaluate(&scoped_cmd),
+            default_verdict
+        );
+        assert!(matches!(
+            HeuristicEngine::with_patterns(vec![modified_rm]).evaluate(&scoped_cmd),
+            HeuristicVerdict::Block(_)
+        ));
     }
 }

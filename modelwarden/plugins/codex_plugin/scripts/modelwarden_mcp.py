@@ -44,7 +44,7 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-10-07",
 )
 SERVER_NAME = "modelwarden-codex"
-SERVER_VERSION = "0.4.23"
+SERVER_VERSION = "0.4.24"
 DEFAULT_BASE_URL = modelwarden_codex.DEFAULT_BASE_URL
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_RESULT_BYTES = 96 * 1024
@@ -616,6 +616,9 @@ def _safe_result(value: Any, settings: Settings) -> dict[str, Any]:
     return sanitized
 
 
+# The only tool served on native Windows (see _platform_tool_specs).
+WINDOWS_TOOL_NAMES = frozenset({"modelwarden_codex_hooks_mode"})
+
 TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "modelwarden_health",
@@ -993,10 +996,28 @@ def _controller_tool(action: str, arguments: Mapping[str, Any], *, deadline: flo
         raise McpFailure(failure.code, failure.message) from failure
 
 
+def _platform_tool_specs() -> tuple[dict[str, Any], ...]:
+    """The tools this platform serves. On native Windows only the hooks-mode
+    tool is exposed until the remaining tools are verified on Windows."""
+    if modelwarden_codex._on_windows():
+        return tuple(spec for spec in TOOL_SPECS if spec["name"] in WINDOWS_TOOL_NAMES)
+    return TOOL_SPECS
+
+
+def _tool_refused_here(name: str) -> bool:
+    """True while tool ``name`` refuses here with ``unsupported_platform``."""
+    return modelwarden_codex._on_windows() and name not in WINDOWS_TOOL_NAMES
+
+
 def _call_tool(name: str, arguments: Any) -> dict[str, Any]:
     spec = next((candidate for candidate in TOOL_SPECS if candidate["name"] == name), None)
     if spec is None:
         raise McpFailure("unknown_tool", "tool is not available")
+    if _tool_refused_here(name):
+        raise McpFailure(
+            "unsupported_platform",
+            "this tool is not available on native Windows yet; only modelwarden_codex_hooks_mode runs there",
+        )
     if not isinstance(arguments, dict):
         raise McpFailure("invalid_arguments", "tool arguments must be an object")
     deadline = time.monotonic() + _tool_deadline_seconds()
@@ -1162,7 +1183,7 @@ def _dispatch(message: Any) -> tuple[dict[str, Any] | None, bool]:
         if not isinstance(params, dict):
             response = _error(request_id, -32602, "Invalid params")
         else:
-            response = _response(request_id, {"tools": [_public_tool(spec) for spec in TOOL_SPECS]})
+            response = _response(request_id, {"tools": [_public_tool(spec) for spec in _platform_tool_specs()]})
         return (None if is_notification else response), False
     if method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):

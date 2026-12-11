@@ -824,7 +824,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 if crate::secret_corpus::is_telemetry_key(key) {
                     return caps[0].to_owned();
                 }
-                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
                 if crate::secret_corpus::is_redaction_marker(inner) {
                     return caps[0].to_owned();
                 }
@@ -835,6 +835,10 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                             || crate::secret_corpus::is_excluded_judge_name(key)
                             || crate::secret_corpus::looks_like_path_or_url(inner)
                             || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                            || crate::judge_mask::is_unquoted_zero_arg_code_call(
+                                inner,
+                                !open.is_empty(),
+                            )
                         {
                             return caps[0].to_owned();
                         }
@@ -972,7 +976,7 @@ pub fn redact_text_with_keys_base(input: &str, keys: &[String]) -> String {
 /// is (review #15700, review #15701). The conversation context and the audit
 /// keep [`redact_text_with_keys`].
 pub fn redact_file_text_with_keys(input: &str, keys: &[String]) -> String {
-    nested_field_overlay(&redact_file_text_with_keys_base(input, keys), keys)
+    nested_field_overlay_for_judge(&redact_file_text_with_keys_base(input, keys), keys)
 }
 
 /// [`redact_file_text_with_keys`] without the nested field overlay (Reviewer
@@ -1265,14 +1269,18 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
             }
             let value_at = capture[1].len() + capture[2].len();
             let value = &capture[0][value_at..];
-            let (_, inner, _, single_quoted) = split_value_quotes(value);
+            let (open, inner, _, single_quoted) = split_value_quotes(value);
             if is_sensitive_key(key, context)
                 && !crate::secret_corpus::is_redaction_marker(inner)
                 && (operators == Operators::Mask
                     || (!blank_quoted(value)
                         && !crate::secret_corpus::is_excluded_judge_name(key)
                         && !crate::secret_corpus::looks_like_path_or_url(inner)
-                        && !crate::judge_mask::contains_shell_expression(inner, single_quoted)))
+                        && !crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                        && !crate::judge_mask::is_unquoted_zero_arg_code_call(
+                            inner,
+                            !open.is_empty(),
+                        )))
             {
                 let masked = match operators {
                     Operators::Mask => MASK.to_owned(),
@@ -1796,7 +1804,14 @@ fn nested_decisions(text: &str, context: &RedactionContext) -> Vec<NestedDecisio
 /// and the judge's conversation and file text after its DLP and secret-named
 /// passes. With no keys it returns `text` unchanged, as master's field rules do.
 pub fn nested_field_overlay(text: &str, keys: &[String]) -> String {
-    overlay_with_context(text, &RedactionContext::new(keys), text.len())
+    overlay_with_context(text, &RedactionContext::new(keys), text.len(), false)
+}
+
+/// Judge-surface variant of [`nested_field_overlay`] that preserves unquoted
+/// zero-argument code calls (`collections.Counter()`, `Vec::new()`) so the
+/// Safety Judge is not blinded on code variables whose names include `token`.
+pub fn nested_field_overlay_for_judge(text: &str, keys: &[String]) -> String {
+    overlay_with_context(text, &RedactionContext::new(keys), text.len(), true)
 }
 
 /// [`nested_field_overlay`] decided on all of `text`, written for its first
@@ -1807,10 +1822,21 @@ pub fn nested_field_overlay(text: &str, keys: &[String]) -> String {
 /// character boundary via `floor_char_boundary` (BUG-014-15).
 pub fn nested_field_overlay_prefix(text: &str, keys: &[String], keep: usize) -> String {
     let keep = text.floor_char_boundary(keep.min(text.len()));
-    overlay_with_context(text, &RedactionContext::new(keys), keep)
+    overlay_with_context(text, &RedactionContext::new(keys), keep, false)
 }
 
-fn overlay_with_context(text: &str, context: &RedactionContext, keep: usize) -> String {
+/// Judge-surface prefix variant of [`nested_field_overlay_prefix`].
+pub fn nested_field_overlay_prefix_for_judge(text: &str, keys: &[String], keep: usize) -> String {
+    let keep = text.floor_char_boundary(keep.min(text.len()));
+    overlay_with_context(text, &RedactionContext::new(keys), keep, true)
+}
+
+fn overlay_with_context(
+    text: &str,
+    context: &RedactionContext,
+    keep: usize,
+    keep_code_calls: bool,
+) -> String {
     if !context.configured_keys_active || !has_field_syntax(text) {
         return text[..keep].to_owned();
     }
@@ -1820,6 +1846,12 @@ fn overlay_with_context(text: &str, context: &RedactionContext, keep: usize) -> 
         if let Ok(token) = decision.outcome
             && token.start < keep
         {
+            if keep_code_calls
+                && !decision.field.quoted
+                && crate::judge_mask::is_unquoted_zero_arg_code_call(&text[token.clone()], false)
+            {
+                continue;
+            }
             out.push_str(&text[copied..token.start]);
             out.push_str(MASK);
             copied = token.end.min(keep);
@@ -1864,7 +1896,7 @@ pub fn redact_text_with_keys_and_dlp(
 ) -> String {
     let context = RedactionContext::new(keys);
     let base = redact_text_with_context(input, &context, Some((dlp, include_pii)));
-    overlay_with_context(&base, &context, base.len())
+    overlay_with_context(&base, &context, base.len(), false)
 }
 
 static DEFAULT_EFFECTIVE_REDACT_KEYS: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -2038,6 +2070,7 @@ pub fn redact_audit_event(
         for text in [
             &mut ctx.terminal_id,
             &mut ctx.terminal_generation,
+            &mut ctx.parent_session_id,
             &mut ctx.run_id,
             &mut ctx.agent_label,
             &mut ctx.tty_dev,
@@ -2046,6 +2079,28 @@ pub fn redact_audit_event(
         .flatten()
         {
             *text = redact_text_with_keys(text, keys);
+        }
+    }
+    for text in [
+        &mut event.approval_actor_principal,
+        &mut event.approval_actor_session_id,
+        &mut event.approval_rationale,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *text = redact_text_with_keys(text, keys);
+    }
+    if let Some(pow) = event.proof_of_work.as_mut() {
+        pow.guard_action = redact_text_with_keys(&pow.guard_action, keys);
+        for trigger in &mut pow.triggers {
+            *trigger = redact_text_with_keys(trigger, keys);
+        }
+        if let Some(verdict) = pow.judge_audit_verdict.as_mut() {
+            *verdict = redact_text_with_keys(verdict, keys);
+        }
+        if let Some(summary) = pow.summary.as_mut() {
+            *summary = redact_text_with_keys(summary, keys);
         }
     }
     // Approval bearer tokens authorize a live registry decision. They are
@@ -2211,7 +2266,7 @@ fn redact_value_with(
             }
             let out = redact_text_with_context(text, context, dlp);
             if overlay {
-                return Value::String(overlay_with_context(&out, context, out.len()));
+                return Value::String(overlay_with_context(&out, context, out.len(), false));
             }
             Value::String(out)
         }

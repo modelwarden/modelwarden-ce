@@ -266,7 +266,7 @@ fn coerced_word(value: &serde_json::Value) -> String {
 }
 
 /// Whether a wrapper tool's command argument is there but is not text the
-/// shell rules can read in full (Orchestrator #23841, review #23844): an
+/// shell rules can read in full (review #23841, review #23844): an
 /// empty argv, an argv element that is not a string (an object, a nested
 /// array, a number, a boolean or `null`), a NUL byte in the command or an
 /// argument, or a `command`/`cmd` that is neither text nor an argv. The

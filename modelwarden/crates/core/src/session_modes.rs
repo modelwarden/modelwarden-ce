@@ -1749,7 +1749,7 @@ mod tests {
         assert_eq!(std::fs::read(&note_path).unwrap(), before);
     }
 
-    /// Ledger #9611: a hard link to a private file outside the folder is
+    /// review #9611: a hard link to a private file outside the folder is
     /// refused before its bytes are read; the link and the outside file stay.
     #[cfg(unix)]
     #[test]

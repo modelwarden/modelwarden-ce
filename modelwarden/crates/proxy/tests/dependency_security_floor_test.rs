@@ -25,7 +25,7 @@ const MIN_SECURITY_FLOORS: &[(&str, (u64, u64, u64), &str)] = &[
     ("webpki-roots", (1, 0, 10), "RUSTSEC-2026-0381"),
     ("serde_json", (1, 0, 157), "RUSTSEC-2026-0649/0650"),
     ("url", (2, 5, 9), "RUSTSEC-2026-0592"),
-    ("lettre", (0, 11, 24), "RUSTSEC-2026-0560..0565"),
+    ("lettre", (0, 11, 26), "RUSTSEC-2026-0560..0565,0665..0669"),
     ("libsqlite3-sys", (0, 39, 0), "RUSTSEC-2026-0459"),
     ("libz-sys", (1, 1, 33), "RUSTSEC-2026-0418/0544"),
     ("quinn-proto", (0, 11, 19), "RUSTSEC-2026-0338..0524"),
@@ -171,6 +171,7 @@ fn security_ci_workflow_and_policies_stay_valid_and_strict() {
         "modelwarden/crates/core/Cargo.toml",
         "modelwarden/crates/wrapper/Cargo.toml",
         "modelwarden/crates/proxy/Cargo.toml",
+        "modelwarden/crates/ext-completion-guard/Cargo.toml",
     ] {
         let manifest = std::fs::read_to_string(repo_root.join(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"));

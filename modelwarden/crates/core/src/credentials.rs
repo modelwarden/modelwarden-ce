@@ -145,9 +145,17 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
                 .find(|old| old.name == server.name)
             {
                 Some(old) => {
-                    old.command_refs != server.command_refs || old.env_refs != server.env_refs
+                    old.command_refs != server.command_refs
+                        || old.env_refs != server.env_refs
+                        || old.auth_ref != server.auth_ref
+                        || old.headers_refs != server.headers_refs
                 }
-                None => !server.command_refs.is_empty() || !server.env_refs.is_empty(),
+                None => {
+                    !server.command_refs.is_empty()
+                        || !server.env_refs.is_empty()
+                        || server.auth_ref.is_some()
+                        || !server.headers_refs.is_empty()
+                }
             }
         })
         || candidate

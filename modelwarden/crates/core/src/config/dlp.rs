@@ -86,6 +86,16 @@ pub struct DlpConfig {
     /// configured action (`Block`/`Redact`/`Flag`), and the audit event records
     /// that an unscanned tail remained.
     pub max_scan_bytes: usize,
+
+    /// When true (opt-in, idea 027), outbound model responses matching a
+    /// `Block`-configured DLP category are blocked and replaced with a policy
+    /// refusal rather than only redacting the matched spans in place.
+    pub block_outbound_responses: bool,
+
+    /// When true (opt-in, idea 028), requests flagged (`DlpAction::Flag`) by
+    /// request-side DLP are escalated to the configured Safety Judge chain via
+    /// a redacted synthetic review call before forwarding upstream.
+    pub escalate_flag_to_judge: bool,
 }
 
 /// Hard upper bound on operator-supplied regex rules per DLP extra list
@@ -106,6 +116,8 @@ impl Default for DlpConfig {
             redaction_placeholder: "[redacted]".to_string(),
             scan_tool_results: false,
             max_scan_bytes: 262_144,
+            block_outbound_responses: false,
+            escalate_flag_to_judge: false,
         }
     }
 }
@@ -209,6 +221,8 @@ mod tests {
             redaction_placeholder: "[REDACTED-MW]".into(),
             scan_tool_results: true,
             max_scan_bytes: 4096,
+            block_outbound_responses: true,
+            escalate_flag_to_judge: true,
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: DlpConfig = serde_json::from_str(&serialized).unwrap();

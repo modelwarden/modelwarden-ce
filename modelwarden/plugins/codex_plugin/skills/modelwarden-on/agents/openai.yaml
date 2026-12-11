@@ -1,0 +1,4 @@
+interface:
+  short_description: "Type modelwarden: on to restore normal checks."
+policy:
+  allow_implicit_invocation: false

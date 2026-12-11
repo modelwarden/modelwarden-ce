@@ -64,9 +64,9 @@ pub(crate) async fn list_models(State(state): State<AppState>) -> Json<serde_jso
             (
                 route_name.clone(),
                 providers
-                    .first()
-                    .and_then(|provider| config.resolve_provider_metadata(provider).ok())
-                    .into_iter()
+                    .iter()
+                    .filter(|provider| provider.enabled)
+                    .filter_map(|provider| config.resolve_provider_metadata(provider).ok())
                     .collect::<Vec<_>>(),
             )
         })
@@ -941,7 +941,13 @@ fn explicit_route_thinking_limit(
     bindings: Option<&[ProviderConfig]>,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
 ) -> Option<ModelLimitConfig> {
-    let bindings = bindings?;
+    let bindings: Vec<&ProviderConfig> = bindings?
+        .iter()
+        .filter(|provider| provider.enabled)
+        .collect();
+    if bindings.is_empty() {
+        return None;
+    }
     let mut common: Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>> = None;
     for provider in bindings {
         let profile = provider.thinking.as_ref()?.to_profile().ok()?;
@@ -1007,9 +1013,21 @@ fn constrain_fallback_reasoning(
         disable_reasoning_advertisement(limit);
         return;
     };
+    let enabled_bindings: Vec<&ProviderConfig> = bindings
+        .iter()
+        .filter(|provider| provider.enabled)
+        .collect();
+    if enabled_bindings.is_empty() {
+        disable_reasoning_advertisement(limit);
+        return;
+    }
+    // Per binding: `Some(levels)` when it names the levels it accepts,
+    // `None` when it supports reasoning but names none (it then offers only
+    // `default` on its own). A veto (not reasoning, or no contract at all)
+    // disables the route advertisement below either way.
     let mut per_binding: Vec<Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>>> =
-        Vec::with_capacity(bindings.len());
-    for provider in bindings {
+        Vec::with_capacity(enabled_bindings.len());
+    for provider in enabled_bindings {
         let binding_model = provider.model.trim();
         if binding_model.is_empty() {
             disable_reasoning_advertisement(limit);
@@ -1146,7 +1164,11 @@ fn primary_route_provider<'a>(
     model: &str,
     route: &'a HashMap<String, Vec<ProviderConfig>>,
 ) -> Option<&'a ProviderConfig> {
-    route.get(model)?.first()
+    route
+        .get(model)?
+        .iter()
+        .filter(|provider| provider.enabled)
+        .min_by_key(|provider| provider.priority)
 }
 
 fn scoped_chatgpt_route_limit(
@@ -1155,9 +1177,18 @@ fn scoped_chatgpt_route_limit(
     route: &HashMap<String, Vec<ProviderConfig>>,
     provider_security: &mw_core::config::ProviderSecurityConfig,
 ) -> Option<ModelLimitConfig> {
-    let provider = route.get(model)?.first()?;
-    let first_model = provider.model.trim();
-    if first_model.is_empty() || !is_chatgpt_subscription_provider(provider, provider_security) {
+    let providers: Vec<&ProviderConfig> = route
+        .get(model)?
+        .iter()
+        .filter(|provider| provider.enabled)
+        .collect();
+    let first_model = providers.first()?.model.trim();
+    if first_model.is_empty()
+        || providers.iter().any(|provider| {
+            provider.model.trim() != first_model
+                || !is_chatgpt_subscription_provider(provider, provider_security)
+        })
+    {
         return None;
     }
     model_discovered.get(first_model).cloned()
@@ -2580,8 +2611,8 @@ pub(crate) mod tests {
             &default_security(),
         );
 
-        assert_eq!(metadata["context"], 500_000);
-        assert_eq!(metadata["output"], 32_768);
+        assert_eq!(metadata["context"], 1_000_000);
+        assert_eq!(metadata["output"], 131_072);
         assert_eq!(metadata["reasoning"], true);
         assert_eq!(
             metadata["variants"]
@@ -2596,8 +2627,8 @@ pub(crate) mod tests {
         // its binding profile (the fallback maps low to "minimal", for example).
         assert_eq!(metadata["variants"]["low"]["reasoning_effort"], "low");
 
-        // The first entry wins even though the second has lower priority.
-        // Intersection keeps only the first entry's named levels.
+        // The highest-priority enabled entry (`primary`, priority 1) supplies CE's
+        // single active route binding; intersection keeps that binding's named levels.
         let intersected = resolve_model_limit_with_vocabulary(
             "primary-route",
             &configured,
@@ -2610,7 +2641,7 @@ pub(crate) mod tests {
         .expect("explicit limit");
         assert_eq!(
             intersected.variants,
-            Some(effort_variants(&["low", "medium", "high"]))
+            Some(effort_variants(&["low", "medium", "high", "max"]))
         );
     }
 
@@ -4917,10 +4948,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn catalog_limits_use_raw_first_binding_despite_priority_inversion() {
+    fn catalog_limits_use_highest_priority_enabled_binding() {
         let mut configured = HashMap::new();
         configured.insert("first-model".into(), limit(128_000, 16_384, None));
         configured.insert("second-model".into(), limit(64_000, 8_192, None));
+        let mut second = provider(
+            "second",
+            "second-model",
+            1,
+            "https://second.example.test/v1",
+            ProviderFormat::OpenAI,
+        );
         let route = HashMap::from([(
             "r".into(),
             vec![
@@ -4931,13 +4969,7 @@ pub(crate) mod tests {
                     "https://first.example.test/v1",
                     ProviderFormat::OpenAI,
                 ),
-                provider(
-                    "second",
-                    "second-model",
-                    1,
-                    "https://second.example.test/v1",
-                    ProviderFormat::OpenAI,
-                ),
+                second.clone(),
             ],
         )]);
         let metadata = model_metadata(
@@ -4948,23 +4980,49 @@ pub(crate) mod tests {
             &route,
             &default_security(),
         );
-        assert_eq!(metadata["context"], 128_000);
-        assert_eq!(metadata["output"], 16_384);
-        let codex = codex_model_metadata("r", &metadata, 1);
+        assert_eq!(metadata["context"], 64_000);
+        assert_eq!(metadata["output"], 8_192);
+
+        // Disabling the priority-1 binding falls back cleanly to the enabled priority-90 binding.
+        second.enabled = false;
+        let disabled_primary_route = HashMap::from([(
+            "r".into(),
+            vec![
+                provider(
+                    "first",
+                    "first-model",
+                    90,
+                    "https://first.example.test/v1",
+                    ProviderFormat::OpenAI,
+                ),
+                second,
+            ],
+        )]);
+        let fallback_metadata = model_metadata(
+            "r",
+            &configured,
+            &HashMap::new(),
+            &HashMap::new(),
+            &disabled_primary_route,
+            &default_security(),
+        );
+        assert_eq!(fallback_metadata["context"], 128_000);
+        assert_eq!(fallback_metadata["output"], 16_384);
+        let codex = codex_model_metadata("r", &fallback_metadata, 1);
         assert_eq!(codex["context_window"], 128_000);
         assert_eq!(codex["max_context_window"], 128_000);
     }
 
     #[test]
     fn invalid_successor_cannot_hide_selected_binding_metadata() {
-        let second = ProviderConfig::reference("missing-unselected-provider", 1);
+        let second = ProviderConfig::reference("missing-unselected-provider", 9);
         let route = HashMap::from([(
             "r".into(),
             vec![
                 provider(
                     "selected",
                     "first-model",
-                    9,
+                    1,
                     "https://first.example.test/v1",
                     ProviderFormat::OpenAI,
                 ),
@@ -5009,8 +5067,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn list_models_invalid_first_binding_does_not_advertise_valid_successor_or_alias() {
         let mut config = alias_listing_config(json!({"alias": "surveyor"}));
-        let valid = config.route["surveyor"][0].clone();
-        let invalid = ProviderConfig::reference("missing-first-provider", 99);
+        let mut valid = config.route["surveyor"][0].clone();
+        valid.priority = 99;
+        let invalid = ProviderConfig::reference("missing-first-provider", 1);
         config.route.insert("surveyor".into(), vec![invalid, valid]);
         let state = crate::server::test_state(config);
         let response = list_models(State(state)).await.0;
@@ -6890,5 +6949,72 @@ mod listed_routes_tests {
         };
         assert_eq!(ids("data", "id"), ["served", "to-served"]);
         assert_eq!(ids("models", "slug"), ["served", "to-served"]);
+    }
+
+    #[tokio::test]
+    async fn list_models_omits_all_disabled_routes_and_ignores_disabled_bindings_in_thinking() {
+        let config: ModelWardenConfig = serde_json::from_value(serde_json::json!({
+            "version": "test",
+            "route": {
+                "all-off": [{
+                    "name": "off-provider",
+                    "enabled": false,
+                    "endpoint": "http://off.example.test",
+                    "api_key": "off-key",
+                    "format": "openai",
+                    "priority": 1,
+                    "model": "off-model"
+                }],
+                "mixed": [
+                    {
+                        "name": "disabled-primary",
+                        "enabled": false,
+                        "endpoint": "http://disabled.example.test",
+                        "api_key": "k1",
+                        "format": "openai",
+                        "priority": 1,
+                        "model": "no-thinking-model"
+                    },
+                    {
+                        "name": "enabled-backup",
+                        "endpoint": "http://enabled.example.test",
+                        "api_key": "k2",
+                        "format": "openai",
+                        "priority": 2,
+                        "model": "thinking-model",
+                        "thinking": { "low": "low", "high": "high" }
+                    }
+                ]
+            },
+            "model_aliases": {"to-off": "all-off", "to-mixed": "mixed"},
+            "judge": {"provider_chain": [{
+                "model": "judge-model",
+                "endpoint": "http://judge.example.test",
+                "api_key": "judge-key"
+            }]},
+            "audit": {"log_dir": "/tmp/modelwarden-disabled-routes-test", "retention_days": 7}
+        }))
+        .expect("test config should deserialize");
+        let state = crate::server::test_state(config);
+
+        let Json(list) = list_models(State(state)).await;
+        let ids: Vec<String> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["mixed", "to-mixed"]);
+        let mixed = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "mixed")
+            .expect("mixed route entry");
+        assert_eq!(
+            mixed["reasoning"],
+            serde_json::json!(true),
+            "disabled binding without a thinking map must not suppress enabled binding reasoning: {mixed}"
+        );
     }
 }
