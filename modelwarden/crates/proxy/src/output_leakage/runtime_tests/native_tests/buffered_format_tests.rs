@@ -84,11 +84,11 @@ async fn output_leakage_wire_safety_retains_declared_buffered_native_envelopes()
     }
 }
 
-#[tokio::test]
-async fn output_leakage_wire_safety_rejects_conflicting_envelopes_before_tool_evaluation() {
+#[test]
+fn output_leakage_wire_safety_rejects_conflicting_envelopes_before_tool_evaluation() {
     for format in ["gemini", "bedrock", "ollama", "mcp"] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
-            for stream in [false, true] {
+            check_wire_modes(|stream| async move {
                 for competing in ["null", "empty", "tools"] {
                     let world = World::new(format, |config| config.audit.log_allowed = true).await;
                     let command = format!("declared-native-{format} competing-{competing}");
@@ -155,7 +155,7 @@ async fn output_leakage_wire_safety_rejects_conflicting_envelopes_before_tool_ev
                             .worker_stopped
                     );
                 }
-            }
+            });
         }
     }
 }

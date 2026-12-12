@@ -281,12 +281,19 @@ impl Start {
 fn shell_parse_only(program: &str, args: &[&FactsWord], at: usize) -> bool {
     let program = program.rsplit('/').next().unwrap_or(program);
     let options = args.get(..at).unwrap_or_default();
-    matches!(program, "bash" | "sh" | "dash" | "zsh")
-        && at + 1 == args.len()
-        && options.iter().all(|word| word.literal)
-        && mw_core::command_facts::shell_options_only_parse(
-            options.iter().map(|word| word.value.as_str()),
-        )
+    if matches!(program, "bash" | "sh" | "dash" | "zsh") {
+        return at + 1 == args.len()
+            && options.iter().all(|word| word.literal)
+            && mw_core::command_facts::shell_options_only_parse(
+                options.iter().map(|word| word.value.as_str()),
+            );
+    }
+    if options.iter().all(|word| word.literal) {
+        let mut synthetic: Vec<&str> = options.iter().map(|word| word.value.as_str()).collect();
+        synthetic.push("script");
+        return mw_core::command_facts::interpreter_options_only_parse(program, &synthetic);
+    }
+    false
 }
 
 /// Round 3, A (review #15333 row 12, review #15564): whether a file runs as
@@ -364,7 +371,7 @@ pub(super) fn owner_and_mode_pass(uid: u32, gid: u32, mode: u32, euid: u32, egid
 /// ([`ids_for_test`]), so a file the test owns reads as someone else's (worker-1
 /// #15985: a row per route for the owner test).
 #[cfg(unix)]
-pub(super) fn effective_ids() -> (u32, u32) {
+pub(crate) fn effective_ids() -> (u32, u32) {
     #[cfg(test)]
     if let Some(ids) = IDS_FOR_TEST.with(std::cell::Cell::get) {
         return ids;
@@ -376,13 +383,30 @@ pub(super) fn effective_ids() -> (u32, u32) {
 #[cfg(all(test, unix))]
 thread_local! {
     static IDS_FOR_TEST: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    static INHERITED_PATH_FOR_TEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Stands `ids` in for the effective ids on this test thread (None: the real
 /// ones).
 #[cfg(all(test, unix))]
-pub(super) fn ids_for_test(ids: Option<(u32, u32)>) {
+pub(crate) fn ids_for_test(ids: Option<(u32, u32)>) {
     IDS_FOR_TEST.with(|cell| cell.set(ids));
+}
+
+/// Stands `path` in for the inherited `$PATH` on this test thread without
+/// mutating process-global environment variables across parallel test threads.
+#[cfg(all(test, unix))]
+pub(crate) fn inherited_path_for_test(path: Option<String>) {
+    INHERITED_PATH_FOR_TEST.with(|cell| *cell.borrow_mut() = path);
+}
+
+#[cfg(unix)]
+fn inherited_path_value() -> Option<String> {
+    #[cfg(test)]
+    if let Some(override_path) = INHERITED_PATH_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        return Some(override_path);
+    }
+    std::env::var("PATH").ok()
 }
 
 /// Round 3 (review #15953 B) + Bug 7: whether the regular file at `path` starts
@@ -545,6 +569,9 @@ pub(super) struct CommandScope {
     /// Round 3, commit 6: the operands of this call's syntax checks that may
     /// carry the "only parses this file" note.
     checked: Vec<super::checked::Checked>,
+    /// Bug 5: verified installed npm package metadata for direct
+    /// `node .../node_modules/<pkg>/...` runner invocations.
+    node_packages: Vec<super::node_pkg::VerifiedNodePackage>,
     /// Round 3 (review #20378, option A): the script files this call runs
     /// that the facts could not place, as the command spells them
     /// (`mw_core::heuristic::unrecorded_local_script_runs`). Each is named
@@ -559,6 +586,10 @@ pub(super) struct CommandScope {
     /// scan's "not looked up" entry for a spelling with a file is replaced by
     /// that file's whole read, never shown beside it.
     assigned_spellings: Vec<(String, Option<PathBuf>)>,
+    /// Bug 3b: `UnsafePath` runs proven on local disk to resolve their
+    /// interpreter identically to a safe system directory (always empty in
+    /// remote mode or off Unix).
+    waived_unsafe_paths: Vec<mw_core::command_facts::UnplacedRun>,
 }
 
 struct Admission {
@@ -704,13 +735,7 @@ impl CommandScope {
 
     /// The file this command writes at `candidate`, if any.
     fn written_at(&self, candidate: &Path) -> Option<&super::written::WrittenFile> {
-        // A read spelled through `..` may open another file than the
-        // lexical match (review #13312 (B)); it reads as before.
-        if super::written::through_dot_dot(candidate) {
-            return None;
-        }
-        let candidate = super::written::normal(candidate);
-        self.written.iter().find(|file| file.path == candidate)
+        written_at_slice(&self.written, candidate)
     }
 
     /// The command writes `candidate` (for the written-too note), under
@@ -748,6 +773,19 @@ impl CommandScope {
     pub(super) fn note_written_for_test(&mut self, path: PathBuf) {
         self.written_noted.push(path);
     }
+}
+
+/// Find the command-written file matching `candidate`, refusing any `..`
+/// spelling (review #13312 (B)).
+fn written_at_slice<'a>(
+    written: &'a [super::written::WrittenFile],
+    candidate: &Path,
+) -> Option<&'a super::written::WrittenFile> {
+    if super::written::through_dot_dot(candidate) {
+        return None;
+    }
+    let candidate = super::written::normal(candidate);
+    written.iter().find(|file| file.path == candidate)
 }
 
 /// How the files a command writes relate to one existing file: a link or a
@@ -870,8 +908,10 @@ impl JudgeFileGuard<'_> {
         let mut cd = None;
         let mut configured = Vec::new();
         let mut checked = Vec::new();
+        let mut node_packages = Vec::new();
         let mut not_pre_read = Vec::new();
         let mut assigned_spellings = Vec::new();
+        let mut waived_unsafe_paths = Vec::new();
         if self.share
             && let Some((Dialect::PosixShell, text)) = heuristic_input(call)
         {
@@ -908,9 +948,77 @@ impl JudgeFileGuard<'_> {
             // command facts need not be complete for: a dynamic program word
             // is exactly what makes them incomplete, and the scope is proved
             // by the command text itself.
-            assigned_spellings = self.collect_assigned_files(&text, &facts, &mut files);
+            assigned_spellings = self.collect_assigned_files(&text, &facts, &written, &mut files);
             if facts.completeness == Completeness::Complete {
-                self.collect_executed(&text, &facts, &mut files, &mut passed);
+                self.collect_executed(&text, &facts, &written, &mut files, &mut passed);
+                // Bug 3a: admit literal heredoc/here-string scripts written
+                // earlier in the same command when `shown` yields
+                // `WRITTEN_FROM_COMMAND` up to `executed_max_bytes`, so they
+                // hydrate whole even if the file does not exist on disk yet or
+                // was gated behind `PriorWriter` in `local_executed_files`.
+                for unplaced in facts.derived.unplaced_runs.iter().take(64) {
+                    if unplaced.cause != mw_core::command_facts::UnplacedRunCause::PriorWriter {
+                        continue;
+                    }
+                    let source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
+                    let Some(candidate) = self.candidate(source) else {
+                        continue;
+                    };
+                    let exists = std::fs::symlink_metadata(&candidate).is_ok();
+                    if written_at_slice(&written, &candidate)
+                        .and_then(|file| super::written::shown(file, exists))
+                        .is_some_and(|shown_text| {
+                            shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                                && shown_text.len() <= self.executed_max_bytes
+                        })
+                    {
+                        let start = Start::new(ScriptRun::Direct, "", CdBase::Start);
+                        self.admit_executed_file(&mut files, &written, source, &[start]);
+                    }
+                }
+                // Bug 3b: in strictly local Unix mode (`!remote_mode && !inner.is_remote()`),
+                // verify `UnsafePath` interpreter invocations on disk. Only when every
+                // preceding `PATH` entry passes ownership/mode/boundary/non-write/NotFound
+                // checks AND both effective and inherited `PATH` resolve the interpreter
+                // to a safe system dir do we admit the script and waive `UnsafePath`.
+                #[cfg(unix)]
+                if !self.remote_mode && !self.inner.is_remote() {
+                    for unplaced in facts.derived.unplaced_runs.iter().take(64) {
+                        let mw_core::command_facts::UnplacedRunCause::UnsafePath { .. } =
+                            &unplaced.cause
+                        else {
+                            continue;
+                        };
+                        let Some(detail) = &unplaced.unsafe_path_proof else {
+                            continue;
+                        };
+                        let source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
+                        let base_ok = source.starts_with('/')
+                            || matches!(detail.base, CdBase::Start | CdBase::Proved(_));
+                        if !base_ok
+                            || !self.verify_unsafe_path_detail(
+                                detail,
+                                &written,
+                                &written_noted,
+                                unnamed_write,
+                            )
+                        {
+                            continue;
+                        }
+                        let interpreter = detail
+                            .programs
+                            .last()
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let start = Start::new(detail.run, interpreter, detail.base.clone());
+                        self.admit_executed_file(&mut files, &written, source, &[start]);
+                        waived_unsafe_paths.push(unplaced.clone());
+                        not_pre_read.retain(|script| {
+                            script.path != unplaced.path
+                                && Some(script.path.as_str()) != unplaced.joined.as_deref()
+                        });
+                    }
+                }
                 // Local wrapper only (review #15585); compiled cross-platform (Bug 13).
                 if !self.inner.is_remote()
                     && let Ok(root) = &self.root
@@ -919,6 +1027,22 @@ impl JudgeFileGuard<'_> {
                         super::configured::collect(&text, &facts, root, self.home.as_deref());
                 }
                 checked = super::checked::checked(&text, &facts);
+                if !self.inner.is_remote() {
+                    let writes_node_modules = unnamed_write
+                        || written
+                            .iter()
+                            .any(|w| super::node_pkg::path_touches_node_modules(&w.path))
+                        || written_noted
+                            .iter()
+                            .any(|p| super::node_pkg::path_touches_node_modules(p));
+                    node_packages = super::node_pkg::collect(
+                        &text,
+                        &facts,
+                        self.root.as_ref().ok().map(PathBuf::as_path),
+                        self.relative_caveat.is_some(),
+                        writes_node_modules,
+                    );
+                }
                 // A listed runner's command after `--` is an executed
                 // command of its own: its program word and its script
                 // operands get the same grant as a top-level command.
@@ -944,7 +1068,13 @@ impl JudgeFileGuard<'_> {
                     for inner in &level {
                         let inner_facts = cache.get(Dialect::PosixShell, inner);
                         if inner_facts.completeness == Completeness::Complete {
-                            self.collect_executed(inner, &inner_facts, &mut files, &mut passed);
+                            self.collect_executed(
+                                inner,
+                                &inner_facts,
+                                &written,
+                                &mut files,
+                                &mut passed,
+                            );
                             next.extend(unwrap(&inner_facts));
                         }
                     }
@@ -953,7 +1083,7 @@ impl JudgeFileGuard<'_> {
             } else {
                 // §0a step 4 (W-21): one part the facts can't follow no
                 // longer drops every executed file the command visibly runs.
-                self.collect_executed_incomplete(&text, &facts, &mut files);
+                self.collect_executed_incomplete(&text, &facts, &written, &mut files);
             }
             // Round 3 (review #20378, option A): an absolute file the facts
             // could not place names that file wherever the command runs. It
@@ -1010,6 +1140,7 @@ impl JudgeFileGuard<'_> {
                     {
                         self.admit_executed_file(
                             &mut files,
+                            &[],
                             script,
                             &[Start::new(ScriptRun::Direct, script, CdBase::Start)],
                         );
@@ -1048,10 +1179,279 @@ impl JudgeFileGuard<'_> {
             cd,
             configured,
             checked,
+            node_packages,
             not_pre_read,
             assigned_spellings,
+            waived_unsafe_paths,
         });
         self
+    }
+
+    /// Bug 3b: `UnsafePath` entries verified on local disk as resolving to the
+    /// exact same safe system interpreter.
+    pub(crate) fn waived_unsafe_paths(&self) -> &[mw_core::command_facts::UnplacedRun] {
+        if self.remote_mode || self.inner.is_remote() {
+            return &[];
+        }
+        self.command_scope
+            .as_ref()
+            .map_or(&[], |scope| scope.waived_unsafe_paths.as_slice())
+    }
+
+    /// Bug 3b: strictly local Unix verification that an `UnsafePath`
+    /// interpreter invocation resolves every `PATH`-looked-up program
+    /// identically to a safe system directory (`SAFE_INTERPRETER_PATH_DIRS`).
+    #[cfg(unix)]
+    fn verify_unsafe_path_detail(
+        &self,
+        detail: &mw_core::command_facts::UnsafePathDetail,
+        written: &[super::written::WrittenFile],
+        written_noted: &[PathBuf],
+        unnamed_write: bool,
+    ) -> bool {
+        use mw_core::command_facts::{SAFE_INTERPRETER_PATH_DIRS, UnsafePathEntry};
+        use std::os::unix::fs::MetadataExt;
+
+        if self.remote_mode || self.inner.is_remote() {
+            return false;
+        }
+        if detail.other_authority_tainted
+            || detail.prior_write_hits_entry
+            || unnamed_write
+            || detail.run != ScriptRun::Interpreter
+            || detail.programs.is_empty()
+            || detail.entries.is_empty()
+        {
+            return false;
+        }
+        if detail.programs.iter().any(|prog| {
+            prog.is_empty() || prog == "." || prog == ".." || prog.contains(['/', '\0'])
+        }) {
+            return false;
+        }
+        let Ok(root) = self.root.as_ref() else {
+            return false;
+        };
+        let (uid, gid) = effective_ids();
+        let mut active_dirs: Vec<PathBuf> = vec![root.clone()];
+        let limit = self.containment(root);
+        if limit != root.as_path() {
+            active_dirs.push(limit.to_path_buf());
+        }
+        if let Some(active) = detail.active_dir.as_deref().filter(|d| !d.is_empty()) {
+            let active_path = if Path::new(active).is_absolute() {
+                PathBuf::from(active)
+            } else {
+                root.join(active)
+            };
+            let norm = super::written::normal(&active_path);
+            if !active_dirs.contains(&norm) {
+                active_dirs.push(norm.clone());
+            }
+            if let Ok(canon) = active_path.canonicalize()
+                && !active_dirs.contains(&canon)
+            {
+                active_dirs.push(canon);
+            }
+        }
+        let inside_active = |path: &Path| {
+            active_dirs
+                .iter()
+                .any(|active| path == active || path.starts_with(active))
+        };
+        let written_touches = |dir: &Path, canon: Option<&Path>| {
+            written
+                .iter()
+                .map(|file| file.path.as_path())
+                .chain(written_noted.iter().map(PathBuf::as_path))
+                .any(|w| {
+                    if w == dir || w.starts_with(dir) || dir.starts_with(w) {
+                        return true;
+                    }
+                    if let Some(c) = canon {
+                        if w == c || w.starts_with(c) || c.starts_with(w) {
+                            return true;
+                        }
+                        if let Ok(wc) = w.canonicalize()
+                            && (wc == c || wc.starts_with(c) || c.starts_with(&wc))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                })
+        };
+        let inherited_path = inherited_path_value();
+        let mut effective_entries: Vec<(String, bool)> = Vec::new();
+        for entry in &detail.entries {
+            match entry {
+                UnsafePathEntry::Dynamic(_) => return false,
+                UnsafePathEntry::Literal(dir) => {
+                    // Reject any explicit relative, empty, or dot-segment PATH
+                    // entry anywhere in the explicit PATH (e.g. single-quoted
+                    // `PATH='/usr/bin:$PATH'` or `PATH='/usr/bin:.'`): even if
+                    // an earlier safe system dir holds the top-level interpreter,
+                    // child commands inherit the unsafe relative entry.
+                    if dir.is_empty()
+                        || !dir.starts_with('/')
+                        || dir.split('/').any(|part| part == "." || part == "..")
+                    {
+                        return false;
+                    }
+                    effective_entries.push((dir.clone(), true));
+                }
+                UnsafePathEntry::InheritedPath => {
+                    let Some(host_path) = inherited_path.as_deref().filter(|p| !p.is_empty())
+                    else {
+                        return false;
+                    };
+                    for dir in host_path.split(':') {
+                        effective_entries.push((dir.to_string(), false));
+                    }
+                }
+            }
+        }
+        let Some(host_path) = inherited_path.as_deref().filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let host_entries: Vec<(String, bool)> = host_path
+            .split(':')
+            .map(|dir| (dir.to_string(), false))
+            .collect();
+
+        let resolve_safe_bin = |entries: &[(String, bool)], prog: &str| -> Option<PathBuf> {
+            for (raw_entry, is_explicit) in entries {
+                if raw_entry.is_empty()
+                    || !raw_entry.starts_with('/')
+                    || raw_entry.split('/').any(|part| part == "." || part == "..")
+                {
+                    return None;
+                }
+                let dir = Path::new(raw_entry);
+                let norm = super::written::normal(dir);
+                if inside_active(&norm) || written_touches(&norm, None) {
+                    return None;
+                }
+                let trimmed = raw_entry.trim_end_matches('/');
+                let is_safe_system = SAFE_INTERPRETER_PATH_DIRS.contains(&trimmed);
+                match std::fs::symlink_metadata(dir) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // Explicit PATH entries must exist on disk and pass
+                        // ownership/mode checks (keeps `PATH=/tmp/AKIA...:/usr/bin`
+                        // capped). Absent inherited host entries (e.g. `$HOME/bin`)
+                        // are allowed only when their nearest existing ancestor is
+                        // outside `cwd`, untouched by writes, and passes ownership/mode.
+                        if *is_explicit {
+                            return None;
+                        }
+                        let mut ancestor = dir.parent();
+                        let mut verified_ancestor = false;
+                        while let Some(parent) = ancestor {
+                            if let Ok(meta) = std::fs::metadata(parent) {
+                                let canon = parent.canonicalize().ok();
+                                if inside_active(parent)
+                                    || canon.as_deref().is_some_and(inside_active)
+                                    || written_touches(parent, canon.as_deref())
+                                    || !meta.is_dir()
+                                    || !owner_and_mode_pass(
+                                        meta.uid(),
+                                        meta.gid(),
+                                        meta.mode(),
+                                        uid,
+                                        gid,
+                                    )
+                                {
+                                    return None;
+                                }
+                                verified_ancestor = true;
+                                break;
+                            }
+                            ancestor = parent.parent();
+                        }
+                        if !verified_ancestor {
+                            return None;
+                        }
+                        continue;
+                    }
+                    Err(_) => return None,
+                    Ok(link_meta) => {
+                        if link_meta.file_type().is_symlink()
+                            && link_meta.uid() != uid
+                            && link_meta.uid() != 0
+                        {
+                            return None;
+                        }
+                        let Ok(meta) = std::fs::metadata(dir) else {
+                            return None;
+                        };
+                        if !meta.is_dir() {
+                            return None;
+                        }
+                        let Ok(canon) = dir.canonicalize() else {
+                            return None;
+                        };
+                        if inside_active(&canon) || written_touches(&norm, Some(&canon)) {
+                            return None;
+                        }
+                        if !owner_and_mode_pass(meta.uid(), meta.gid(), meta.mode(), uid, gid) {
+                            return None;
+                        }
+                        let bin = dir.join(prog);
+                        if is_safe_system {
+                            match std::fs::symlink_metadata(&bin) {
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    continue;
+                                }
+                                Err(_) => return None,
+                                Ok(bin_link) => {
+                                    if bin_link.file_type().is_symlink()
+                                        && bin_link.uid() != uid
+                                        && bin_link.uid() != 0
+                                    {
+                                        return None;
+                                    }
+                                    let Ok(bin_meta) = std::fs::metadata(&bin) else {
+                                        return None;
+                                    };
+                                    if !bin_meta.is_file()
+                                        || (bin_meta.mode() & 0o111) == 0
+                                        || !owner_and_mode_pass(
+                                            bin_meta.uid(),
+                                            bin_meta.gid(),
+                                            bin_meta.mode(),
+                                            uid,
+                                            gid,
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    return bin.canonicalize().ok();
+                                }
+                            }
+                        } else {
+                            match std::fs::symlink_metadata(&bin) {
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        for prog in &detail.programs {
+            let Some(effective_bin) = resolve_safe_bin(&effective_entries, prog) else {
+                return false;
+            };
+            let Some(inherited_bin) = resolve_safe_bin(&host_entries, prog) else {
+                return false;
+            };
+            if effective_bin != inherited_bin {
+                return false;
+            }
+        }
+        true
     }
 
     /// The exact files a variable word names, through the heuristics' literal
@@ -1078,6 +1478,7 @@ impl JudgeFileGuard<'_> {
         &self,
         text: &str,
         facts: &CommandFacts,
+        written: &[super::written::WrittenFile],
         files: &mut Vec<ExecutedFile>,
     ) -> Vec<(String, Option<PathBuf>)> {
         let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
@@ -1106,11 +1507,11 @@ impl JudgeFileGuard<'_> {
                 let path = self.assigned_word_path(text, facts, program, &base, true);
                 if let Some(path) = &path {
                     let start = Start::new(ScriptRun::Direct, "", CdBase::Unknown);
-                    self.admit_executed_file(files, path, &[start]);
+                    self.admit_executed_file(files, written, path, &[start]);
                 }
                 tried.push((
                     scan_spelling(&program.raw).to_string(),
-                    self.admitted_canonical(files, path.as_deref()),
+                    self.admitted_canonical(files, written, path.as_deref()),
                 ));
                 continue;
             }
@@ -1146,21 +1547,21 @@ impl JudgeFileGuard<'_> {
                     &args,
                     at,
                 ));
-                self.admit_executed_file(files, path, &[start]);
+                self.admit_executed_file(files, written, path, &[start]);
             }
             tried.push((
                 scan_spelling(&operand.raw).to_string(),
-                self.admitted_canonical(files, path.as_deref()),
+                self.admitted_canonical(files, written, path.as_deref()),
             ));
         }
         for (operand, start) in wrapped_script_operands(facts, &parsed.list) {
             let path = self.assigned_word_path(text, facts, operand, &start.base, false);
             if let Some(path) = &path {
-                self.admit_executed_file(files, path, &[start]);
+                self.admit_executed_file(files, written, path, &[start]);
             }
             tried.push((
                 scan_spelling(&operand.raw).to_string(),
-                self.admitted_canonical(files, path.as_deref()),
+                self.admitted_canonical(files, written, path.as_deref()),
             ));
         }
         // Round 3 (review #15745): a variable program or script operand
@@ -1219,8 +1620,16 @@ impl JudgeFileGuard<'_> {
     }
 
     /// The canonical path of `path` when it is among the admitted `files`.
-    fn admitted_canonical(&self, files: &[ExecutedFile], path: Option<&str>) -> Option<PathBuf> {
-        let canonical = self.candidate(path?)?.canonicalize().ok()?;
+    fn admitted_canonical(
+        &self,
+        files: &[ExecutedFile],
+        written: &[super::written::WrittenFile],
+        path: Option<&str>,
+    ) -> Option<PathBuf> {
+        let candidate = self.candidate(path?)?;
+        let canonical = candidate.canonicalize().ok().or_else(|| {
+            written_at_slice(written, &candidate).map(|_| super::written::normal(&candidate))
+        })?;
         files
             .iter()
             .any(|file| file.canonical == canonical)
@@ -1238,6 +1647,7 @@ impl JudgeFileGuard<'_> {
         &self,
         text: &str,
         facts: &CommandFacts,
+        written: &[super::written::WrittenFile],
         files: &mut Vec<ExecutedFile>,
         passed: &mut Vec<PassedScript>,
     ) {
@@ -1255,7 +1665,7 @@ impl JudgeFileGuard<'_> {
                     prior_writer: start.prior_writer.clone(),
                 })
                 .collect();
-            self.admit_executed_file(files, source, &starts);
+            self.admit_executed_file(files, written, source, &starts);
         }
         // Round 3, A (review #15581): a relative file run after `cd X;`.
         #[cfg(unix)]
@@ -1576,6 +1986,7 @@ impl JudgeFileGuard<'_> {
         &self,
         text: &str,
         facts: &CommandFacts,
+        written: &[super::written::WrittenFile],
         files: &mut Vec<ExecutedFile>,
     ) {
         let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
@@ -1603,7 +2014,7 @@ impl JudgeFileGuard<'_> {
             {
                 continue;
             }
-            self.admit_incomplete_interpreter_operands(&words, facts, files);
+            self.admit_incomplete_interpreter_operands(&words, facts, written, files);
             let (receiver_at, run) = match super::nested::shell_operand(
                 &execution.program.normalized,
                 &execution.argv,
@@ -1629,7 +2040,7 @@ impl JudgeFileGuard<'_> {
                 continue;
             }
             let start = Start::new(run, "", execution.cd_base.clone());
-            self.admit_executed_file(files, &receiver.value, &[start]);
+            self.admit_executed_file(files, written, &receiver.value, &[start]);
         }
     }
 
@@ -1648,6 +2059,7 @@ impl JudgeFileGuard<'_> {
         &self,
         words: &[&FactsWord],
         facts: &CommandFacts,
+        written: &[super::written::WrittenFile],
         files: &mut Vec<ExecutedFile>,
     ) {
         for (at, word) in words.iter().enumerate().skip(1) {
@@ -1676,27 +2088,52 @@ impl JudgeFileGuard<'_> {
                 })
                 .collect();
             if !starts.is_empty() {
-                self.admit_executed_file(files, &word.value, &starts);
+                self.admit_executed_file(files, written, &word.value, &starts);
             }
         }
     }
 
-    /// One exact file the command executes, when it is a real file. A
-    /// network share or device path is counted as refused and never opened.
-    /// A file run more than one way keeps every way it runs.
-    fn admit_executed_file(&self, files: &mut Vec<ExecutedFile>, source: &str, starts: &[Start]) {
+    /// One exact file the command executes, when it is a real file or a
+    /// non-existing literal heredoc/here-string script written by this command
+    /// whose `WRITTEN_FROM_COMMAND` body fits within `executed_max_bytes`
+    /// (Bug 3a). A network share or device path is counted as refused and never
+    /// opened. A file run more than one way keeps every way it runs.
+    fn admit_executed_file(
+        &self,
+        files: &mut Vec<ExecutedFile>,
+        written: &[super::written::WrittenFile],
+        source: &str,
+        starts: &[Start],
+    ) {
         if self.refuse_network(source).is_err() {
             return;
         }
         let Some(candidate) = self.candidate(source) else {
             return;
         };
-        let Ok(canonical) = candidate.canonicalize() else {
-            return;
+        let canonical = match candidate.canonicalize() {
+            Ok(canonical) if canonical.is_file() => canonical,
+            Ok(_) => return,
+            Err(_) => {
+                // Bug 3a: non-existing literal heredoc/here-string script written
+                // earlier in the same command. Never bypasses `..` refusal or
+                // `executed_max_bytes`, and `admit_scoped_candidate` still runs
+                // the sensitive-path and blocked-prefix checks before returning
+                // the inline body.
+                let Some(file) = written_at_slice(written, &candidate) else {
+                    return;
+                };
+                let Some(shown_text) = super::written::shown(file, false) else {
+                    return;
+                };
+                if !shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                    || shown_text.len() > self.executed_max_bytes
+                {
+                    return;
+                }
+                super::written::normal(&candidate)
+            }
         };
-        if !canonical.is_file() {
-            return;
-        }
         let index = match files.iter().position(|file| file.canonical == canonical) {
             Some(index) => index,
             None => {
@@ -1806,7 +2243,7 @@ impl JudgeFileGuard<'_> {
             parse_only: start.parse_only,
             prior_writer: start.prior_writer.clone(),
         };
-        self.admit_executed_file(files, &join, &[way]);
+        self.admit_executed_file(files, &[], &join, &[way]);
         if let Some(file) = files.get_mut(before) {
             file.read_as = Some(start.path.clone());
         }
@@ -1884,7 +2321,7 @@ impl JudgeFileGuard<'_> {
             parse_only: start.parse_only,
             prior_writer: start.prior_writer.clone(),
         };
-        self.admit_executed_file(files, source, &[way]);
+        self.admit_executed_file(files, &[], source, &[way]);
         if let Some(file) = files.get_mut(before) {
             file.read_as = Some(start.path.clone());
         }
@@ -3123,6 +3560,22 @@ impl JudgeFileGuard<'_> {
     ) -> Result<JudgeToolResponse, WrapperAccessError> {
         let admission = self.admit_scoped_candidate(requested, true, additional)?;
         self.scoped_lists(requested, &admission).await?;
+        if admission
+            .written
+            .as_deref()
+            .is_some_and(|text| text.starts_with(super::written::WRITTEN_FROM_COMMAND))
+            && !self.inner.is_remote()
+        {
+            return self
+                .read_scoped_with_bounds(
+                    requested,
+                    crate::wrapper_client::FileReadBounds {
+                        max_lines: None,
+                        max_bytes: self.executed_max_bytes,
+                    },
+                )
+                .await;
+        }
         if admission.written.is_some()
             || admission.own_temp
             || admission.data
@@ -3337,6 +3790,14 @@ impl JudgeFileGuard<'_> {
     ) {
         self.hydrate_executed_files_shown(context, counts, max_lines)
             .await;
+        if let Some(scope) = &self.command_scope
+            && !scope.waived_unsafe_paths.is_empty()
+            && !self.remote_mode
+            && !self.inner.is_remote()
+        {
+            context
+                .clear_waived_unsafe_paths(&scope.waived_unsafe_paths, self.root.as_deref().ok());
+        }
         self.note_not_pre_read(context);
     }
 
@@ -3408,6 +3869,11 @@ impl JudgeFileGuard<'_> {
             self.hydrate_configured(scope, context, counts).await;
             // `node --check F` starts no file of its own.
             note_checked(scope, context);
+            super::node_pkg::annotate_context(
+                &scope.node_packages,
+                self.relative_caveat.is_some(),
+                context,
+            );
             return;
         }
         let mut seen: Vec<PathBuf> = context
@@ -3427,9 +3893,12 @@ impl JudgeFileGuard<'_> {
                 let resolved = self.cd_resolved_path(path);
                 #[cfg(not(unix))]
                 let resolved: Option<String> = None;
-                self.candidate(resolved.as_deref().unwrap_or(path))?
-                    .canonicalize()
-                    .ok()
+                let candidate = self.candidate(resolved.as_deref().unwrap_or(path))?;
+                candidate.canonicalize().ok().or_else(|| {
+                    scope
+                        .written_at(&candidate)
+                        .map(|_| super::written::normal(&candidate))
+                })
             })
             .collect();
         // Landing 6's first regression (review #16150/#16160, review #16153): a
@@ -3457,7 +3926,13 @@ impl JudgeFileGuard<'_> {
             #[cfg(not(unix))]
             let resolved: Option<String> = None;
             self.candidate(resolved.as_deref().unwrap_or(path))
-                .and_then(|path| path.canonicalize().ok())
+                .and_then(|candidate| {
+                    candidate.canonicalize().ok().or_else(|| {
+                        scope
+                            .written_at(&candidate)
+                            .map(|_| super::written::normal(&candidate))
+                    })
+                })
                 .is_some_and(|path| path == canonical)
         };
         // Round 3 (review #15747 (4)): every file the call surely runs comes
@@ -3693,6 +4168,11 @@ impl JudgeFileGuard<'_> {
             script_count += 1;
         }
         note_checked(scope, context);
+        super::node_pkg::annotate_context(
+            &scope.node_packages,
+            self.relative_caveat.is_some(),
+            context,
+        );
         // The command's executed shell scripts form the original parent
         // set. Reuse only guarded, shown text, including an existing file
         // snippet; never read it again just to discover children. Round 3, A

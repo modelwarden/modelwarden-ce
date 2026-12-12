@@ -1543,25 +1543,14 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
     // Passively observe `/goal ...`, `/goal cancel`, and fresh-conversation
     // resets on EVERY proxied turn (including non-tool and heuristic-allowed turns).
     let proxy_goal_scope = pipeline.session_goals().map(|goals| {
-        let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+        let (scope, _) = goals.observe_proxy_turn(
             session_is_explicit,
             &entry.name,
             &session_id,
             request_body,
-        );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = goals.observe_and_resolve(
-            &scope,
-            &entry.name,
-            &session_id,
-            request_body,
-            false,
             true,
             config,
-            now,
+            current_unix_time().try_into().unwrap_or_default(),
         );
         (Arc::clone(goals), scope)
     });
@@ -2585,25 +2574,14 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
         // resets on ALL cross-protocol bridged & buffered-SSE turns (including
         // non-tool and heuristic-allowed turns).
         let bridged_goal_scope = pipeline.session_goals().map(|goals| {
-            let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+            let (scope, _) = goals.observe_proxy_turn(
                 session_is_explicit,
                 &entry.name,
                 &session_id,
                 request_body,
-            );
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = goals.observe_and_resolve(
-                &scope,
-                &entry.name,
-                &session_id,
-                request_body,
-                false,
                 true,
                 config,
-                now,
+                current_unix_time().try_into().unwrap_or_default(),
             );
             (Arc::clone(goals), scope)
         });

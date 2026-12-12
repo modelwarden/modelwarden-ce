@@ -15,17 +15,19 @@ mod walk;
 pub mod wrappers;
 
 pub use cache::FactsCache;
-pub use derived::is_python_interpreter;
 /// The walker's test for a literal file word it records
 /// (`derived::literal_path`), shared with the `script_file_execution` vote.
 pub(crate) use derived::literal_path as literal_script_path;
 pub(crate) use derived::{PythonCluster, python_option_cluster};
+pub use derived::{interpreter_options_only_parse, is_python_interpreter};
 pub use model::{
     CdBase, CommandFacts, Completeness, CompoundKind, DerivedFacts, Dialect, ExecContext,
     Execution, Gap, GapKind, InterpreterSourceOrigin, InterpreterSourceText, LocalStart,
     PriorWriterDetail, PriorWriterMatch, ProgramName, RawWriteRedirect, RedirectTarget, ScriptRun,
-    StdinScriptText, UnlistedWriteTarget, UnplacedRun, UnplacedRunCause, WrapperHop,
+    StdinScriptText, UnlistedWriteTarget, UnplacedRun, UnplacedRunCause, UnsafePathDetail,
+    UnsafePathEntry, WrapperHop,
 };
+pub use walk::SAFE_INTERPRETER_PATH_DIRS;
 /// The walker's list of variables that move program lookup or load code,
 /// for a rule that refuses a call naming one (Reviewer, review #27073 1).
 pub(crate) use walk::changes_program_authority;

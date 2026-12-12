@@ -150,7 +150,7 @@ pub struct Execution {
 /// D-10 (PLAN judge-e2e §0a step 9, owner #12565): the folder an execution
 /// runs in, from syntax only. Nothing is looked up: a consumer that reads
 /// files checks it (W-02's checks for [`CdBase::Assumed`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum CdBase {
     /// The folder the command starts in: no `cd` before it in this shell.
     Start,
@@ -381,6 +381,46 @@ pub struct PriorWriterDetail {
     pub writer_path: Option<String>,
 }
 
+/// One entry in a modified `PATH` value captured by the disk-free command
+/// walker so the local proxy can verify interpreter resolution on disk
+/// (Bug 3b).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UnsafePathEntry {
+    /// A literal directory spelling (may still be empty, relative, or contain
+    /// `.`/`..`, all of which fail closed on proxy verification).
+    Literal(String),
+    /// An inherited `$PATH` / `${PATH}` reference to the process environment.
+    InheritedPath,
+    /// Any other unexpanded or command-substituted component (always fails closed).
+    Dynamic(String),
+}
+
+/// Disk-free metadata attached to an [`UnplacedRunCause::UnsafePath`] entry on
+/// an interpreter invocation so strictly local proxy verification can prove
+/// identical system interpreter resolution without moving filesystem access
+/// into `mw-core` (Bug 3b).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnsafePathDetail {
+    /// Bare program names resolved via `PATH` in this invocation (the invoked
+    /// interpreter and any outer `PATH`-affected wrapper hops lacking `/`).
+    pub programs: Vec<String>,
+    /// Effective `PATH` entries in search order.
+    pub entries: Vec<UnsafePathEntry>,
+    /// Active directory (`cd`) tracked by the walker, if any.
+    pub active_dir: Option<String>,
+    /// Whether `PriorWriteTracker` saw any earlier write/extraction that may
+    /// touch one of the `PATH` entries or create one of `programs`.
+    pub prior_write_hits_entry: bool,
+    /// Whether any non-`PATH` program-authority mutation (`PYTHONPATH`,
+    /// `LD_PRELOAD`, `NODE_OPTIONS`, `alias`, `eval`, `source`, function def,
+    /// unknown wrapper, etc.) also disabled placement.
+    pub other_authority_tainted: bool,
+    /// How the script is run (`ScriptRun::Interpreter` only for waiver).
+    pub run: ScriptRun,
+    /// Directory base for resolving a relative script path when admitted.
+    pub base: CdBase,
+}
+
 /// A script run that the command facts refused to place for one of the four
 /// [`UnplacedRunCause`] security reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -393,6 +433,9 @@ pub struct UnplacedRun {
     /// Diagnostic metadata for [`UnplacedRunCause::PriorWriter`] (never shown
     /// in judge reason text).
     pub prior_writer: Option<PriorWriterDetail>,
+    /// Disk-free metadata for [`UnplacedRunCause::UnsafePath`] (never shown
+    /// in judge reason text; verified strictly locally by `mw-proxy`).
+    pub unsafe_path_proof: Option<UnsafePathDetail>,
 }
 
 /// Facts derived from the executions (filled from plan task T7.1).

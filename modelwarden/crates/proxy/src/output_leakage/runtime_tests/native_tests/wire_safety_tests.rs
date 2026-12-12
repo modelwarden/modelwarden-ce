@@ -1,7 +1,7 @@
 use super::*;
 
-#[tokio::test]
-async fn output_leakage_wire_safety_uses_actual_protocol_for_all_provider_labels() {
+#[test]
+fn output_leakage_wire_safety_uses_actual_protocol_for_all_provider_labels() {
     for source in [
         "openai",
         "ollama",
@@ -12,7 +12,7 @@ async fn output_leakage_wire_safety_uses_actual_protocol_for_all_provider_labels
         "openai_responses",
     ] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
-            for stream in [false, true] {
+            check_wire_modes(|stream| async move {
                 let world = World::new(source, |config| {
                     config.audit.log_allowed = true;
                     let policy_source = if source == "mcp" {
@@ -125,13 +125,13 @@ async fn output_leakage_wire_safety_uses_actual_protocol_for_all_provider_labels
                     "{case}"
                 );
                 assert!(world.build.error_store.lock().unwrap().is_empty(), "{case}");
-            }
+            });
         }
     }
 }
 
-#[tokio::test]
-async fn output_leakage_wire_safety_after_transport_flip_preserves_policy_source() {
+#[test]
+fn output_leakage_wire_safety_after_transport_flip_preserves_policy_source() {
     for (source, command, initial_path, final_path, final_format) in [
         (
             "openai",
@@ -149,7 +149,7 @@ async fn output_leakage_wire_safety_after_transport_flip_preserves_policy_source
         ),
     ] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
-            for stream in [false, true] {
+            check_wire_modes(|stream| async move {
                 for deny_source in [false, true] {
                     // Transport learning is model-scoped; each case starts cold.
                     let model = format!("wire-safety-flip-{}", uuid::Uuid::new_v4());
@@ -260,7 +260,7 @@ async fn output_leakage_wire_safety_after_transport_flip_preserves_policy_source
                     );
                     assert!(world.build.error_store.lock().unwrap().is_empty(), "{case}");
                 }
-            }
+            });
         }
     }
 }

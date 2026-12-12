@@ -2336,14 +2336,63 @@ fn transcript_conversation_bytes(transcript: &[JudgeMessage]) -> usize {
     non_system.saturating_add(excess_system.saturating_sub(24 * 1024))
 }
 
+/// Dedicated per-read cap when drawing from the tool-loop inspection headroom
+/// reserve (Bug 5: prevents Turn-1+ `read_file` calls from starving down to
+/// <= 8 KiB when the Turn-0 prompt already fills most of
+/// `judge.context_token_budget * 4`).
+const RESERVED_TOOL_READ_PER_CALL_BYTES: usize = 64 * 1024;
+/// Maximum total bytes reserved for Turn-1+ judge tool-loop reads on top of the
+/// base `judge.context_token_budget * 4` conversation budget. Bounded overall
+/// by `EXECUTED_FILE_BACKSTOP_BYTES` so judge memory and token usage stay
+/// strictly bounded across multi-turn evaluations.
+const MAX_TOOL_LOOP_INSPECTION_POOL_BYTES: usize = 256 * 1024;
+
+/// Bytes already consumed by Turn-1+ tool-loop messages (`assistant` and
+/// `tool` roles) in `transcript`.
+fn transcript_tool_loop_bytes(transcript: &[JudgeMessage]) -> usize {
+    let mut total = 0usize;
+    for message in transcript {
+        if message.role == "system" || message.role == "user" {
+            continue;
+        }
+        let content_len = message.content.as_deref().map_or(0, str::len);
+        let calls_len = message
+            .tool_calls
+            .as_ref()
+            .map_or(0, |calls| calls.to_string().len());
+        let responses_len = message.responses_output.as_ref().map_or(0, |items| {
+            items.iter().map(|item| item.to_string().len()).sum()
+        });
+        total = total
+            .saturating_add(content_len)
+            .saturating_add(calls_len)
+            .saturating_add(responses_len);
+    }
+    total
+}
+
 fn judge_tool_read_remaining_bytes(
     config: &ModelWardenConfig,
     transcript: &[JudgeMessage],
 ) -> usize {
+    let backstop = crate::judge_files::executed::EXECUTED_FILE_BACKSTOP_BYTES;
     let budget_bytes = (config.judge.context_token_budget as usize)
         .saturating_mul(4)
-        .min(crate::judge_files::executed::EXECUTED_FILE_BACKSTOP_BYTES);
-    budget_bytes.saturating_sub(transcript_conversation_bytes(transcript))
+        .min(backstop);
+    let used_total = transcript_conversation_bytes(transcript);
+    let backstop_remaining = backstop.saturating_sub(used_total);
+    let base_remaining = budget_bytes.saturating_sub(used_total);
+
+    let ui_max_bytes = crate::judge_files::executed::scoped_file_read_bounds(config).max_bytes;
+    let dedicated_pool = budget_bytes.min(MAX_TOOL_LOOP_INSPECTION_POOL_BYTES);
+    let pool_remaining = dedicated_pool.saturating_sub(transcript_tool_loop_bytes(transcript));
+    let reserved_per_read = pool_remaining
+        .min(RESERVED_TOOL_READ_PER_CALL_BYTES)
+        .min(ui_max_bytes);
+
+    base_remaining
+        .max(reserved_per_read)
+        .min(backstop_remaining)
 }
 
 #[cfg(test)]
@@ -3240,7 +3289,7 @@ mod tests {
     fn judge_tools_include_only_read_only_descriptions() {
         assert_eq!(JUDGE_TOOLS.len(), 2);
         assert!(JUDGE_TOOLS.iter().any(|(name, description)| {
-            *name == "read_file" && description.contains("Capped at 200 lines or 8KB")
+            *name == "read_file" && description.contains("Capped at 800 lines or 32KB")
         }));
         assert!(JUDGE_TOOLS.iter().any(|(name, description)| {
             *name == "list_directory" && description.contains("Capped at 100 entries")
@@ -5550,14 +5599,15 @@ mod antinomy_019_prop_tests {
                     | JudgeUnavailableCause::NotFound
                     | JudgeUnavailableCause::OnRequest
             );
+            let expect_gap = !keeps_verdict || unplaced.is_some();
             assert_eq!(
                 !shape.cut_scripts.is_empty(),
-                !keeps_verdict,
+                expect_gap,
                 "SEED={seed:#x} case={case_idx} unread script ({cause:?}, {unplaced:?}) mismatch in cut_scripts"
             );
             assert_eq!(
                 decisive_prompt_leaves_a_gap(&shape, &ctx, &[]),
-                !keeps_verdict,
+                expect_gap,
                 "SEED={seed:#x} case={case_idx} unread script ({cause:?}, {unplaced:?}) mismatch in decisive_prompt_leaves_a_gap"
             );
 
@@ -5638,5 +5688,124 @@ mod antinomy_019_prop_tests {
                 );
             }
         }
+    }
+
+    /// Bug 5 deterministic seeded sweep:
+    /// When the Turn-0 prompt already fills ~115 KiB–128 KiB of the default
+    /// `context_token_budget * 4` (128 KiB), Turn-1+ `read_file` calls MUST NOT
+    /// starve down to `<= 8 KiB`; they receive dedicated per-read inspection
+    /// headroom (up to `RESERVED_TOOL_READ_PER_CALL_BYTES`, at least 32 KiB
+    /// under standard budgets) while still enforcing a strict overall total
+    /// tool-loop cap and `EXECUTED_FILE_BACKSTOP_BYTES`.
+    #[tokio::test]
+    async fn bug5_seeded_read_file_headroom_under_heavy_turn0_prompt() {
+        const SEED: u64 = 0xB065_4EAD_5EED_0005;
+        let mut rng = SEED;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.judge.context_token_budget = 32_000; // 128_000 B base budget
+        config.judge.script_inspection_lines = 0;
+
+        // Create a 40 KiB fixture file (> old 8 KiB default, < 64 KiB reserved headroom).
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let body: String = (0..800)
+            .map(|i| format!("// line {i:04}: const value_{i} = 'modelwarden_fixture_padding';\n"))
+            .collect();
+        assert!(body.len() > 36 * 1024 && body.len() < 60 * 1024);
+        let file_path = root.join("admin.js");
+        std::fs::write(&file_path, &body).unwrap();
+        let wrapper = crate::wrapper_client::LoopbackWrapper::with_config(
+            crate::wrapper_client::WrapperConfig::for_workspace(root.clone()),
+        );
+
+        for case_idx in 0..16 {
+            // Sweep Turn-0 prompt sizes between 114 KiB and 128 KiB (previously left 0..11 KiB!).
+            let turn0_bytes = (114 * 1024) + ((next_u64() as usize) % (14 * 1024 + 1));
+            let mut transcript = vec![
+                JudgeMessage::system("constitution"),
+                JudgeMessage::user("u".repeat(turn0_bytes)),
+                JudgeMessage {
+                    role: "assistant".into(),
+                    content: None,
+                    tool_call_id: None,
+                    tool_calls: Some(
+                        json!([{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"admin.js\"}"}}]),
+                    ),
+                    responses_output: None,
+                },
+            ];
+
+            let rem1 = judge_tool_read_remaining_bytes(&config, &transcript);
+            assert!(
+                (32 * 1024..=RESERVED_TOOL_READ_PER_CALL_BYTES).contains(&rem1),
+                "seed={SEED:#x} case={case_idx} turn0={turn0_bytes} expected Turn-1 headroom in [32KiB, 64KiB], got {rem1}"
+            );
+
+            let resp = execute_judge_tool_with_budget(
+                &JudgeToolRequest::ReadFile {
+                    path: "admin.js".into(),
+                },
+                &config,
+                &wrapper,
+                Some(rem1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resp.truncated,
+                Some(false),
+                "seed={SEED:#x} case={case_idx} turn0={turn0_bytes} 40 KiB read_file must not be starved/truncated"
+            );
+            assert_eq!(
+                resp.content,
+                body.trim_end_matches('\n'),
+                "seed={SEED:#x} case={case_idx} full 40 KiB file content expected"
+            );
+
+            // Repeated tool-loop reads MUST eventually hit the bounded total tool-loop cap
+            // (never grow unboundedly!).
+            for _ in 0..8 {
+                let rem = judge_tool_read_remaining_bytes(&config, &transcript);
+                if rem == 0 {
+                    break;
+                }
+                transcript.push(JudgeMessage::tool_result("c", &"t".repeat(rem)));
+            }
+            let exhausted = judge_tool_read_remaining_bytes(&config, &transcript);
+            assert_eq!(
+                exhausted, 0,
+                "seed={SEED:#x} case={case_idx} tool-loop headroom must exhaust at a strict bounded total cap"
+            );
+            let skipped = execute_judge_tool_with_budget(
+                &JudgeToolRequest::ReadFile {
+                    path: "admin.js".into(),
+                },
+                &config,
+                &wrapper,
+                Some(0),
+            )
+            .await
+            .unwrap();
+            assert!(
+                skipped.content.contains("budget exhausted") && skipped.truncated == Some(true),
+                "seed={SEED:#x} case={case_idx} exhausted budget must return skip notice: {skipped:?}"
+            );
+        }
+
+        // Hard backstop invariant: even with a huge configured context_token_budget,
+        // remaining bytes NEVER exceed EXECUTED_FILE_BACKSTOP_BYTES - used_total.
+        let mut huge_cfg = config.clone();
+        huge_cfg.judge.context_token_budget = 4_000_000;
+        let at_backstop = vec![JudgeMessage::user(
+            "x".repeat(crate::judge_files::executed::EXECUTED_FILE_BACKSTOP_BYTES),
+        )];
+        assert_eq!(judge_tool_read_remaining_bytes(&huge_cfg, &at_backstop), 0);
     }
 }

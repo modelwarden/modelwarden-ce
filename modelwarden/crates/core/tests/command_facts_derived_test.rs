@@ -421,3 +421,234 @@ fn executed_files_record_how_they_run() {
     let files = derived("python3 /tmp/mw-r/x.sh; bash /tmp/mw-r/x.sh").local_executed_files;
     assert_eq!(files, ["/tmp/mw-r/x.sh"]);
 }
+
+/// Bug 3c deterministic seeded property/invariant sweep: verifies
+/// `interpreter_options_only_parse` and `script_words_run` classify safe
+/// syntax-check invocations (`node --check`/`-c`, isolated `python3 -I/-P -m
+/// py_compile` & `-m compileall -q`, `ruby -c`, `php -l`) as `parse_only`
+/// (`script_words_run` empty), while ALWAYS failing closed (`parse_only == false`)
+/// on `perl -c`, non-isolated Python, preload/eval/test/env-file flags, and
+/// authority-mutating prefixes (`NODE_OPTIONS`, `RUBYOPT`).
+#[test]
+fn sweep_bug3c_interpreter_parse_only_vs_executing_flags() {
+    use mw_core::command_facts::{Dialect, analyze, interpreter_options_only_parse};
+
+    let seed: u64 = std::env::var("MW_SWEEP_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20261233);
+    let mut state = seed;
+    let mut next = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let node_safe_flags = [
+        "--no-warnings",
+        "--use-strict",
+        "--experimental-strip-types",
+        "--input-type=module",
+        "--trace-warnings",
+    ];
+    let node_unsafe_flags: &[&[&str]] = &[
+        &["-r", "./preload.js"],
+        &["--require", "./preload.js"],
+        &["--require=./preload.js"],
+        &["--import", "./preload.mjs"],
+        &["--import=./preload.mjs"],
+        &["--loader", "./loader.mjs"],
+        &["--experimental-loader", "./loader.mjs"],
+        &["-e", "process.exit(0)"],
+        &["--eval", "1+1"],
+        &["-p", "1+1"],
+        &["--print", "1+1"],
+        &["--test"],
+        &["--env-file", ".env"],
+        &["--env-file=.env"],
+    ];
+    let py_progs = ["python", "python3", "python3.12"];
+    let py_iso = ["-I", "-P", "-IB", "-PO", "-Is", "-PB"];
+    let py_safe = ["-B", "-O", "-OO", "-q", "-s", "-S", "-u"];
+    let ruby_safe = ["-w", "-W2", "-v", "--verbose"];
+    let ruby_unsafe: &[&[&str]] = &[
+        &["-r", "./evil.rb"],
+        &["-e", "system('id')"],
+        &["-E", "utf-8"],
+        &["-I", "."],
+    ];
+    let php_safe: &[&[&str]] = &[
+        &["-n"],
+        &["-q"],
+        &["-d", "display_errors=1"],
+        &["-d", "error_reporting=E_ALL"],
+    ];
+    let php_unsafe: &[&[&str]] = &[
+        &["-r", "echo 1;"],
+        &["-B", "echo 1;"],
+        &["-E", "echo 1;"],
+        &["-F", "evil.php"],
+        &["-d", "auto_prepend_file=evil.php"],
+        &["-d", "auto_append_file=evil.php"],
+        &["-dauto_prepend_file=evil.php"],
+        &["-d", "extension=evil.so"],
+        &["-c", "evil.ini"],
+    ];
+
+    for case in 0..120 {
+        // 1. Safe node --check / -c -> parse_only == true, script_words_run empty.
+        let check_flag = if next().is_multiple_of(2) {
+            "--check"
+        } else {
+            "-c"
+        };
+        let extra = node_safe_flags[(next() as usize) % node_safe_flags.len()];
+        let file = format!("admin_{case}.js");
+        let node_args = [extra, check_flag, file.as_str()];
+        assert!(
+            interpreter_options_only_parse("node", &node_args),
+            "seed={seed} case={case}: node safe args rejected: {node_args:?}"
+        );
+        let facts = analyze(
+            Dialect::PosixShell,
+            &format!("node {extra} {check_flag} {file}"),
+        );
+        assert!(
+            facts.derived.script_words_executed.contains(&file)
+                && !facts.derived.script_words_run.contains(&file),
+            "seed={seed} case={case}: node check must be parse_only: {:#?}",
+            facts.derived
+        );
+
+        // Unsafe node preload/eval/test/env-file -> parse_only == false!
+        let bad = node_unsafe_flags[(next() as usize) % node_unsafe_flags.len()];
+        let mut bad_args: Vec<&str> = bad.to_vec();
+        bad_args.push(check_flag);
+        bad_args.push(&file);
+        assert!(
+            !interpreter_options_only_parse("node", &bad_args),
+            "seed={seed} case={case}: node unsafe args accepted: {bad_args:?}"
+        );
+        let bad_cmd = format!("node {} {check_flag} {file}", bad.join(" "));
+        let bad_facts = analyze(Dialect::PosixShell, &bad_cmd);
+        assert!(
+            !bad_facts.derived.script_words_executed.contains(&file)
+                || bad_facts.derived.script_words_run.contains(&file),
+            "seed={seed} case={case}: unsafe node check marked parse_only: {bad_cmd}"
+        );
+        // NODE_OPTIONS authority taint forces parse_only = false.
+        let tainted_node = analyze(
+            Dialect::PosixShell,
+            &format!("NODE_OPTIONS=--require=./x.js node {check_flag} {file}"),
+        );
+        assert!(
+            tainted_node.derived.script_words_run.contains(&file),
+            "seed={seed} case={case}: NODE_OPTIONS node check must stay run"
+        );
+
+        // 2. Python isolated -I/-P -m py_compile / compileall -q -> parse_only == true;
+        //    WITHOUT -I/-P -> ALWAYS false!
+        let py = py_progs[(next() as usize) % py_progs.len()];
+        let iso = py_iso[(next() as usize) % py_iso.len()];
+        let ps = py_safe[(next() as usize) % py_safe.len()];
+        let py_file = format!("mod_{case}.py");
+        let use_compileall = next().is_multiple_of(2);
+        let py_cmd = if use_compileall {
+            let args = [iso, ps, "-m", "compileall", "-q", py_file.as_str()];
+            assert!(
+                interpreter_options_only_parse(py, &args),
+                "seed={seed} case={case}: isolated compileall rejected: {py} {args:?}"
+            );
+            let uniso = [ps, "-m", "compileall", "-q", py_file.as_str()];
+            assert!(
+                !interpreter_options_only_parse(py, &uniso),
+                "seed={seed} case={case}: unisolated compileall accepted: {py} {uniso:?}"
+            );
+            format!("{py} {iso} {ps} -m compileall -q {py_file}")
+        } else {
+            let args = [iso, ps, "-m", "py_compile", py_file.as_str()];
+            assert!(
+                interpreter_options_only_parse(py, &args),
+                "seed={seed} case={case}: isolated py_compile rejected: {py} {args:?}"
+            );
+            let uniso = [ps, "-m", "py_compile", py_file.as_str()];
+            assert!(
+                !interpreter_options_only_parse(py, &uniso),
+                "seed={seed} case={case}: unisolated py_compile accepted: {py} {uniso:?}"
+            );
+            format!("{py} {iso} {ps} -m py_compile {py_file}")
+        };
+        let py_facts = analyze(Dialect::PosixShell, &py_cmd);
+        assert!(
+            py_facts.derived.script_words_executed.contains(&py_file)
+                && !py_facts.derived.script_words_run.contains(&py_file),
+            "seed={seed} case={case}: isolated python check must be parse_only: {py_cmd}"
+        );
+
+        // 3. Ruby -c safe vs unsafe (-r/-e/-E/-I).
+        let rs = ruby_safe[(next() as usize) % ruby_safe.len()];
+        let rb_file = format!("app_{case}.rb");
+        assert!(
+            interpreter_options_only_parse("ruby", &[rs, "-c", &rb_file]),
+            "seed={seed} case={case}: ruby safe -c rejected"
+        );
+        let rb_facts = analyze(Dialect::PosixShell, &format!("ruby {rs} -c {rb_file}"));
+        assert!(
+            rb_facts.derived.script_words_executed.contains(&rb_file)
+                && !rb_facts.derived.script_words_run.contains(&rb_file),
+            "seed={seed} case={case}: ruby -c must be parse_only"
+        );
+        let rbad = ruby_unsafe[(next() as usize) % ruby_unsafe.len()];
+        let mut rbad_args: Vec<&str> = rbad.to_vec();
+        rbad_args.push("-c");
+        rbad_args.push(&rb_file);
+        assert!(
+            !interpreter_options_only_parse("ruby", &rbad_args),
+            "seed={seed} case={case}: ruby unsafe accepted: {rbad_args:?}"
+        );
+
+        // 4. PHP -l safe vs unsafe (-r/-B/-E/-F/-d auto_prepend_file/...).
+        let phps = php_safe[(next() as usize) % php_safe.len()];
+        let php_file = format!("index_{case}.php");
+        let mut php_args: Vec<&str> = phps.to_vec();
+        php_args.push("-l");
+        php_args.push(&php_file);
+        assert!(
+            interpreter_options_only_parse("php", &php_args),
+            "seed={seed} case={case}: php safe -l rejected: {php_args:?}"
+        );
+        let php_facts = analyze(
+            Dialect::PosixShell,
+            &format!("php {} -l {php_file}", phps.join(" ")),
+        );
+        assert!(
+            php_facts.derived.script_words_executed.contains(&php_file)
+                && !php_facts.derived.script_words_run.contains(&php_file),
+            "seed={seed} case={case}: php -l must be parse_only"
+        );
+        let pbad = php_unsafe[(next() as usize) % php_unsafe.len()];
+        let mut pbad_args: Vec<&str> = pbad.to_vec();
+        pbad_args.push("-l");
+        pbad_args.push(&php_file);
+        assert!(
+            !interpreter_options_only_parse("php", &pbad_args),
+            "seed={seed} case={case}: php unsafe accepted: {pbad_args:?}"
+        );
+
+        // 5. `perl -c` MUST ALWAYS STAY `parse_only == false`!
+        let pl_file = format!("check_{case}.pl");
+        assert!(
+            !interpreter_options_only_parse("perl", &["-c", &pl_file]),
+            "seed={seed} case={case}: perl -c MUST NEVER be parse_only!"
+        );
+        let pl_facts = analyze(Dialect::PosixShell, &format!("perl -c {pl_file}"));
+        assert!(
+            pl_facts.derived.script_words_run.contains(&pl_file)
+                && pl_facts.derived.local_executed_files.contains(&pl_file),
+            "seed={seed} case={case}: perl -c must remain executed: {:#?}",
+            pl_facts.derived
+        );
+    }
+}

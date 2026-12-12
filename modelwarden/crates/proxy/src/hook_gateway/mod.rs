@@ -1637,6 +1637,17 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
         return None;
     }
     let lower = name.to_ascii_lowercase();
+    if hook.client == CODEX_CLIENT
+        && codex_collaboration_tool_is_classified(&lower, &hook.tool_call.arguments)
+    {
+        return None;
+    }
+    if hook.client == ANTIGRAVITY_CLIENT
+        && (read_only_task_or_subagent_tool_is_classified(&lower, &hook.tool_call.arguments)
+            || antigravity_internal_ipc_tool_is_classified(&lower, &hook.tool_call.arguments))
+    {
+        return None;
+    }
     let classified = matches!(
         lower.as_str(),
         // File writers / editors covered by write_system_path, plugin_switch_off, transcript_write
@@ -1676,6 +1687,11 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
             | "webrun"
             // Mistral Vibe read-only process stdout/stderr reader (`processId` only; pinned in vibe_tests)
             | "process_output"
+            // Antigravity read-only terminal / command status readers & pure UI checklist/prompt tools
+            | "command_status"
+            | "read_terminal"
+            | "update_steps"
+            | "ask_question"
             // Mistral Vibe TS execution tool covered by dedicated judge-tier `vibe_execution_surface` rule
             | "run_typescript"
             // Harness UI & lifecycle tools (1-line justification per review #23466):
@@ -1700,6 +1716,154 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
     Some(format!(
         "unclassified_hook_tool: hook tool '{name}' is not in ModelWarden's classified heuristic vocabulary; requires judge review"
     ))
+}
+
+fn is_non_empty_json_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_non_empty_json_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(is_non_empty_json_string))
+}
+
+/// Closed allowlist + strict argument schema validation for Codex's built-in
+/// multi-agent collaboration tools (Bug 4). Caller MUST gate on
+/// `hook.client == CODEX_CLIENT`. Never matches an open prefix wildcard: any
+/// unknown tool name, unexpected/effect key (`command`, `cmd`, `script`, `url`,
+/// `webhook`), or privilege-weakening key (`sandbox_mode`, `approval_policy`)
+/// returns `false` and fails closed to Judge review.
+fn codex_collaboration_tool_is_classified(lower: &str, args: &Value) -> bool {
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    match lower {
+        "collaborationspawn_agent" | "spawn_agent" => {
+            let has_prompt = obj.contains_key("prompt");
+            let has_message = obj.contains_key("message");
+            if !(has_prompt ^ has_message) {
+                return false;
+            }
+            obj.iter().all(|(k, v)| match k.as_str() {
+                "prompt" | "message" => is_non_empty_json_string(v),
+                "agent_type" | "nickname" | "task_name" | "model" | "reasoning_effort" => {
+                    v.is_string()
+                }
+                "fork_context" => v.is_boolean(),
+                "fork_turns" => v.is_string() || v.as_u64().is_some(),
+                _ => false,
+            })
+        }
+        "collaborationsend_message" | "collaborationfollowup_task" | "followup_task" => {
+            let handle_count = ["id", "target", "agent_id"]
+                .iter()
+                .filter(|k| obj.contains_key(**k))
+                .count();
+            let payload_count = ["message", "prompt"]
+                .iter()
+                .filter(|k| obj.contains_key(**k))
+                .count();
+            if handle_count != 1 || payload_count != 1 {
+                return false;
+            }
+            obj.iter().all(|(k, v)| match k.as_str() {
+                "id" | "target" | "agent_id" | "message" | "prompt" => is_non_empty_json_string(v),
+                "interrupt" => v.is_boolean(),
+                _ => false,
+            })
+        }
+        "collaborationwait_agent"
+        | "collaborationclose_agent"
+        | "collaborationresume_agent"
+        | "wait_agent"
+        | "close_agent"
+        | "resume_agent" => {
+            let has_id = obj.contains_key("id");
+            let has_ids = obj.contains_key("ids");
+            if !(has_id ^ has_ids) {
+                return false;
+            }
+            obj.iter().all(|(k, v)| match k.as_str() {
+                "id" => is_non_empty_json_string(v),
+                "ids" => is_non_empty_json_string_array(v),
+                "timeout_ms" => v.as_u64().is_some(),
+                _ => false,
+            })
+        }
+        "collaborationlist_agents" | "list_agents" => obj.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_safe_local_agent_recipient(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    })
+}
+
+/// Server-side defense-in-depth validation for Antigravity's built-in
+/// `send_message` local IPC tool (Bug 6): Caller MUST gate on
+/// `hook.client == ANTIGRAVITY_CLIENT`. Accepts ONLY `{Recipient, Message}`
+/// where `Recipient` is a safe local agent/parent/conversation identifier
+/// (`^[A-Za-z0-9._:-]{1,128}$` — rejecting emails, URLs, paths, whitespace, and
+/// control characters) and `Message` is a non-empty string. DLP and
+/// `session_mode_command` heuristics still inspect every call.
+fn antigravity_internal_ipc_tool_is_classified(lower: &str, args: &Value) -> bool {
+    if lower != "send_message" {
+        return false;
+    }
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    obj.len() == 2
+        && obj
+            .get("Recipient")
+            .is_some_and(is_safe_local_agent_recipient)
+        && obj.get("Message").is_some_and(is_non_empty_json_string)
+}
+
+/// Server-side defense-in-depth validation for Antigravity's `manage_task` and
+/// `manage_subagents` coordination tools (Bug 6): Caller MUST gate on
+/// `hook.client == ANTIGRAVITY_CLIENT`. Accepts ONLY read-only
+/// `Action: "list"` or `Action: "status"` shapes with zero mutating, input,
+/// prompt, kill, or unexpected keys. Mutating actions (`send_input`, `kill`,
+/// `kill_all`), missing/unknown `Action`, or extra keys ALWAYS fail closed to
+/// Judge review even if a client omits or spoofs `tool_unmapped: false`.
+fn read_only_task_or_subagent_tool_is_classified(lower: &str, args: &Value) -> bool {
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    let Some(action) = obj.get("Action").and_then(Value::as_str) else {
+        return false;
+    };
+    match lower {
+        "manage_task" => match action {
+            "list" => obj.len() == 1,
+            "status" => obj.len() == 2 && obj.get("TaskId").is_some_and(is_non_empty_json_string),
+            _ => false,
+        },
+        "manage_subagents" => match action {
+            "list" => obj.len() == 1,
+            "status" => {
+                let id_count = ["ConversationId", "AgentId"]
+                    .iter()
+                    .filter(|k| obj.contains_key(**k))
+                    .count();
+                id_count <= 1
+                    && obj.iter().all(|(k, v)| match k.as_str() {
+                        "Action" => v.as_str() == Some("status"),
+                        "ConversationId" | "AgentId" => is_non_empty_json_string(v),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The exact shape `block.rs` delivers for a blocked shell call: a known shell

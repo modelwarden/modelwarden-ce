@@ -499,6 +499,10 @@ struct Walk<'a, 'b> {
     errexit: bool,
 }
 
+/// One recorded read/run mention of a written file: `(byte_span, raw_word,
+/// resolved_basename, top_level_pipeline_index)`.
+type MentionUse = ((usize, usize), String, Option<String>, usize);
+
 /// The files `text` writes: its top-level simple commands' output
 /// redirections, `tee` operands, `cp`/`mv` destinations and the files
 /// `sed -i` edits in place. Nothing when the text parses with a gap or
@@ -511,7 +515,11 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     }
     let list = &parsed.list;
     let mut written = Vec::new();
-    let mut uses: Vec<((usize, usize), String, usize)> = Vec::new();
+    let mut uses: Vec<MentionUse> = Vec::new();
+    let mut var_bindings: Vec<VarBinding> = Vec::new();
+    let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
+    let mut word_mentions: Vec<WordMention> = Vec::new();
+    record_list_word_mentions(text, facts, list, false, &mut word_mentions);
     let mut cwd_settled = true;
     let mut errexit = false;
     // D-10 repair, review F1: under the plain-form condition nothing the
@@ -555,6 +563,10 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
             };
             collect_simple(&walk, simple, &mut written);
             record_uses(text, facts, simple, index, &mut uses);
+            record_var_bindings(simple, &mut var_bindings);
+            if pipeline.commands.len() == 1 && !pipeline.negated {
+                record_post_cleanup(simple, index, &mut post_cleanup);
+            }
             if ordered && !pipeline.negated {
                 update_errexit(simple, &mut errexit);
             } else {
@@ -566,7 +578,16 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
         }
     }
     for file in &mut written {
-        if file.content.is_some() && !mentioned_only_as_uses(text, file, &uses) {
+        if file.content.is_some()
+            && !mentioned_only_as_uses(
+                text,
+                file,
+                &uses,
+                &var_bindings,
+                &post_cleanup,
+                &word_mentions,
+            )
+        {
             file.content = None;
             file.replaces_existing = false;
             file.literal_replace_only = false;
@@ -773,6 +794,27 @@ fn word_is(word: &FactsWord, value: &str) -> bool {
     word.literal && word.value == value
 }
 
+fn resolve_word_basename(text: &str, facts: &CommandFacts, word: &FactsWord) -> Option<String> {
+    if word.literal || !word.expansions.is_empty() {
+        return None;
+    }
+    mw_core::heuristic::resolve_literal_scope_path(text, facts, &word.raw, word.span.start)
+        .or_else(|| {
+            mw_core::heuristic::resolve_literal_scope_relative_path(
+                text,
+                facts,
+                &word.raw,
+                word.span.start,
+            )
+        })
+        .and_then(|path| {
+            Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        })
+}
+
 /// The words through which a later mention of a written file only reads or
 /// runs it: the program word itself, the operands of [`USERS`], and input
 /// redirections. Each with its text and top-level pipeline index, for the name
@@ -784,13 +826,15 @@ fn record_uses(
     facts: &CommandFacts,
     simple: &FactsSimple,
     pipeline_index: usize,
-    uses: &mut Vec<((usize, usize), String, usize)>,
+    uses: &mut Vec<MentionUse>,
 ) {
     let mut add = |word: &FactsWord| {
         if word.expansions.is_empty() {
+            let resolved_name = resolve_word_basename(text, facts, word);
             uses.push((
                 (word.span.start, word.span.end),
                 word.raw.clone(),
+                resolved_name,
                 pipeline_index,
             ));
         }
@@ -798,7 +842,11 @@ fn record_uses(
     if let Some(program) = simple.program.as_ref() {
         add(program);
         let user = match base_name(program) {
-            Some(name) if USERS.contains(&name) => Some((name, simple.args.as_slice())),
+            Some(name)
+                if USERS.contains(&name) || mw_core::command_facts::is_python_interpreter(name) =>
+            {
+                Some((name, simple.args.as_slice()))
+            }
             _ => user_through_plain_wrappers(facts, program, &simple.args),
         };
         if let Some((name, args)) = user {
@@ -814,10 +862,312 @@ fn record_uses(
         .for_each(|redirection| add(&redirection.target));
 }
 
+struct VarBinding {
+    span: (usize, usize),
+    var_name: String,
+    value: String,
+}
+
+struct WordMention {
+    span: (usize, usize),
+    raw: String,
+    resolved_name: Option<String>,
+    in_compound: bool,
+}
+
+fn record_word_mention(
+    text: &str,
+    facts: &CommandFacts,
+    word: &FactsWord,
+    in_compound: bool,
+    mentions: &mut Vec<WordMention>,
+) {
+    if !word.literal || word.raw.contains('$') || !word.expansions.is_empty() {
+        mentions.push(WordMention {
+            span: (word.span.start, word.span.end),
+            raw: word.raw.clone(),
+            resolved_name: resolve_word_basename(text, facts, word),
+            in_compound,
+        });
+    }
+    for expansion in &word.expansions {
+        record_list_word_mentions(text, facts, &expansion.body, true, mentions);
+    }
+}
+
+fn record_list_word_mentions(
+    text: &str,
+    facts: &CommandFacts,
+    list: &FactsList,
+    in_compound: bool,
+    mentions: &mut Vec<WordMention>,
+) {
+    for pipeline in &list.pipelines {
+        for command in &pipeline.commands {
+            match command {
+                FactsCommand::Simple(simple) => {
+                    for assignment in &simple.assignments {
+                        record_word_mention(text, facts, &assignment.value, in_compound, mentions);
+                    }
+                    if let Some(program) = simple.program.as_ref() {
+                        record_word_mention(text, facts, program, in_compound, mentions);
+                    }
+                    for arg in &simple.args {
+                        record_word_mention(text, facts, arg, in_compound, mentions);
+                    }
+                    for redirection in &simple.redirections {
+                        record_word_mention(
+                            text,
+                            facts,
+                            &redirection.target,
+                            in_compound,
+                            mentions,
+                        );
+                    }
+                }
+                FactsCommand::Compound(compound) => {
+                    for assignment in &compound.assignments {
+                        record_word_mention(text, facts, &assignment.value, true, mentions);
+                    }
+                    for word in &compound.words {
+                        record_word_mention(text, facts, word, true, mentions);
+                    }
+                    for redirection in &compound.redirections {
+                        record_word_mention(text, facts, &redirection.target, true, mentions);
+                    }
+                    for body in &compound.bodies {
+                        record_list_word_mentions(text, facts, body, true, mentions);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether raw shell text `raw` references shell variable `$var_name` or
+/// `${var_name...}` on an identifier boundary.
+fn raw_references_var(raw: &str, var_name: &str) -> bool {
+    if var_name.is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    while let Some(offset) = raw[pos..].find('$') {
+        let after_dollar = pos + offset + 1;
+        if let Some(rest) = raw.get(after_dollar..) {
+            let candidate = rest.strip_prefix('{').unwrap_or(rest);
+            if let Some(tail) = candidate.strip_prefix(var_name) {
+                let boundary_ok = tail
+                    .as_bytes()
+                    .first()
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+                if boundary_ok {
+                    return true;
+                }
+            }
+        }
+        pos = after_dollar;
+        if pos >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Record pure literal shell variable assignment spans (`SCRIPT=script.py`,
+/// `export SCRIPT=/tmp/script.py`) so naming a script in a variable binding
+/// before its heredoc write does not wipe `file.content`. Every `$VAR`
+/// mention of those bound variables is still audited in `mentioned_only_as_uses`.
+fn record_var_bindings(simple: &FactsSimple, bindings: &mut Vec<VarBinding>) {
+    if !simple.redirections.is_empty() {
+        return;
+    }
+    if simple.program.is_none() {
+        for assignment in &simple.assignments {
+            if !assignment.array
+                && assignment.value.literal
+                && assignment.value.expansions.is_empty()
+            {
+                bindings.push(VarBinding {
+                    span: (assignment.value.span.start, assignment.value.span.end),
+                    var_name: assignment.name.clone(),
+                    value: assignment.value.value.clone(),
+                });
+            }
+        }
+        return;
+    }
+    let Some(program) = simple.program.as_ref() else {
+        return;
+    };
+    if simple.assignments.is_empty()
+        && program.literal
+        && matches!(
+            program.value.as_str(),
+            "export" | "local" | "readonly" | "declare" | "typeset"
+        )
+    {
+        for arg in &simple.args {
+            if arg.literal
+                && arg.expansions.is_empty()
+                && let Some((var_name, value)) = arg.value.split_once('=')
+                && !var_name.is_empty()
+                && var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                bindings.push(VarBinding {
+                    span: (arg.span.start, arg.span.end),
+                    var_name: var_name.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// Whether `redirection` cannot write a regular file on disk (only input,
+/// fd copy, or `/dev/null`).
+fn harmless_cleanup_redirection(redirection: &FactsRedirection) -> bool {
+    let target = redirection.target.value.as_str();
+    match redirection.kind {
+        RedirectionKind::Input
+        | RedirectionKind::DuplicateInput
+        | RedirectionKind::Heredoc
+        | RedirectionKind::Herestring => true,
+        RedirectionKind::DuplicateOutput => {
+            target == "-"
+                || (!target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()))
+        }
+        _ => redirection.target.literal && target == "/dev/null",
+    }
+}
+
+/// Whether `simple` is a benign post-execution cleanup or status step
+/// (`rm -f script.py`, `unlink script.py`, `echo done`, `printf ...` without
+/// `-v`, `true`, `:`) with no command substitutions and no file writes.
+fn is_benign_post_simple(simple: &FactsSimple) -> bool {
+    if !simple.assignments.is_empty()
+        || !simple.redirections.iter().all(harmless_cleanup_redirection)
+    {
+        return false;
+    }
+    let Some(program) = simple.program.as_ref() else {
+        return false;
+    };
+    if !program.literal || !program.expansions.is_empty() {
+        return false;
+    }
+    let Some(name) = base_name(program) else {
+        return false;
+    };
+    let allowed = matches!(name, "rm" | "unlink" | "echo" | "printf" | "true" | ":");
+    if !allowed {
+        return false;
+    }
+    if name == "printf"
+        && simple
+            .args
+            .iter()
+            .any(|arg| !arg.literal || arg.value.starts_with("-v"))
+    {
+        return false;
+    }
+    simple.args.iter().all(|arg| arg.expansions.is_empty())
+}
+
+fn record_post_cleanup(
+    simple: &FactsSimple,
+    pipeline_index: usize,
+    cleanup: &mut Vec<((usize, usize), usize)>,
+) {
+    if !is_benign_post_simple(simple) {
+        return;
+    }
+    for arg in &simple.args {
+        if arg.expansions.is_empty() {
+            cleanup.push(((arg.span.start, arg.span.end), pipeline_index));
+        }
+    }
+}
+
 /// Wrappers that only start the command after them and name no file of their
 /// own among its operands (review #27275, event `6de8b74e`: `timeout 10
-/// python3 x.py` after the heredoc that writes `x.py`).
-const PLAIN_WRAPPERS: &[&str] = &["timeout", "nice", "nohup", "stdbuf", "ionice"];
+/// python3 x.py` after the heredoc that writes `x.py`; Bug 3a: plain `env`
+/// without `-C`/`-S` or authority-mutating assignments).
+const PLAIN_WRAPPERS: &[&str] = &["timeout", "nice", "nohup", "stdbuf", "ionice", "env"];
+
+/// Standard system directories that `env PATH=...` may name without mutating
+/// program lookup away from system binaries.
+const SAFE_ENV_PATH_DIRS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+];
+
+/// Whether an `env` hop's own arguments are plain (literal, no expansions, no
+/// `-C`/`--chdir`/`-S`/`--split-string`, and no program-authority variable
+/// mutations like `PYTHONPATH`, `LD_PRELOAD`, `NODE_OPTIONS`, or untrusted `PATH`).
+fn env_hop_is_plain(hop_args: &[&FactsWord]) -> bool {
+    const AUTHORITY_VARS: &[&str] = &[
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "LUA_INIT",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "LD_AUDIT",
+        "GCONV_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PYTHONHOME",
+        "NODE_PATH",
+        "PERL5LIB",
+        "PERLLIB",
+        "RUBYLIB",
+        "LUA_PATH",
+        "LUA_CPATH",
+    ];
+    hop_args.iter().all(|word| {
+        if !word.literal || !word.expansions.is_empty() {
+            return false;
+        }
+        let arg = word.value.as_str();
+        if arg == "--chdir"
+            || arg.starts_with("--chdir=")
+            || arg == "--split-string"
+            || arg.starts_with("--split-string=")
+            || arg.starts_with("-S")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(['C', 'S']))
+        {
+            return false;
+        }
+        if let Some((name, value)) = arg.split_once('=') {
+            if name == "PATH" {
+                return !value.is_empty()
+                    && value.split(':').all(|entry| {
+                        let trimmed = entry.trim_end_matches('/');
+                        SAFE_ENV_PATH_DIRS.contains(&trimmed)
+                    });
+            }
+            if AUTHORITY_VARS.contains(&name) || name.starts_with("BASH_FUNC_") {
+                return false;
+            }
+        }
+        true
+    })
+}
 
 /// review #27202: the command starting at `program` runs one of [`USERS`]
 /// through [`PLAIN_WRAPPERS`] only, by its facts: every execution found there
@@ -834,6 +1184,7 @@ fn user_through_plain_wrappers<'a>(
     args: &'a [FactsWord],
 ) -> Option<(&'a str, &'a [FactsWord])> {
     let start = program.span.start;
+    let all_words: Vec<&FactsWord> = std::iter::once(program).chain(args.iter()).collect();
     let mut user = None;
     for execution in facts
         .executions
@@ -853,7 +1204,25 @@ fn user_through_plain_wrappers<'a>(
         {
             return None;
         }
-        if USERS.contains(&name) {
+        // Verify every `env` hop in `via` carries no `-C`/`-S` or authority mutators.
+        for (hop_idx, hop) in execution.via.iter().enumerate() {
+            if hop.wrapper != "env" {
+                continue;
+            }
+            let hop_span = hop.span?;
+            let from = all_words.iter().position(|w| w.span == hop_span)?;
+            let next_span = execution
+                .via
+                .get(hop_idx + 1)
+                .and_then(|next| next.span)
+                .or(execution.program.span)?;
+            let to = all_words.iter().position(|w| w.span == next_span)?;
+            if to <= from || !env_hop_is_plain(&all_words[from + 1..to]) {
+                return None;
+            }
+        }
+        let is_user = USERS.contains(&name) || mw_core::command_facts::is_python_interpreter(name);
+        if is_user {
             let span = execution.program.span?;
             let at = args.iter().position(|word| word.span == span)?;
             if user.replace((name, &args[at + 1..])).is_some() {
@@ -878,10 +1247,11 @@ fn used_operands<'w>(
     args: &'w [FactsWord],
     known_word: impl Fn(&FactsWord) -> bool,
 ) -> &'w [FactsWord] {
-    if !RUNNERS.contains(&name) {
+    if !RUNNERS.contains(&name) && !mw_core::command_facts::is_python_interpreter(name) {
         return args;
     }
-    let shell = !matches!(name, "python" | "python3" | "node" | "ruby");
+    let shell = !matches!(name, "python" | "python3" | "node" | "ruby")
+        && !mw_core::command_facts::is_python_interpreter(name);
     let mut index = 0;
     while let Some(word) = args.get(index) {
         if !word.literal {
@@ -929,6 +1299,14 @@ fn names_one_known_word(text: &str, facts: &CommandFacts, word: &FactsWord) -> b
                 &word.raw,
                 word.span.start,
             )
+            .or_else(|| {
+                mw_core::heuristic::resolve_literal_scope_relative_path(
+                    text,
+                    facts,
+                    &word.raw,
+                    word.span.start,
+                )
+            })
             .is_some_and(|path| {
                 !path.contains(|ch: char| ch.is_whitespace() || matches!(ch, '*' | '?' | '['))
             }))
@@ -944,35 +1322,72 @@ fn runner_option(name: &str, value: &str, next: Option<&FactsWord>) -> Option<us
             .map(|_| 2)
     };
     match name {
-        "python" | "python3" => match value {
-            "-m" => next_is(&["unittest", "pytest"]),
-            "-W" | "-X" => next.filter(|word| word.literal).map(|_| 2),
-            _ if value.starts_with("-W") || value.starts_with("-X") => Some(1),
-            _ => value[1..]
-                .chars()
-                .all(|flag| matches!(flag, 'u' | 'B' | 'O' | 'I' | 'E' | 's' | 'S' | 'q'))
-                .then_some(1),
+        _ if matches!(name, "python" | "python3")
+            || mw_core::command_facts::is_python_interpreter(name) =>
+        {
+            match value {
+                "-m" => next_is(&["unittest", "pytest"]),
+                "-W" | "-X" => next.filter(|word| word.literal).map(|_| 2),
+                _ if value.starts_with("-W") || value.starts_with("-X") => Some(1),
+                _ => value[1..]
+                    .chars()
+                    .all(|flag| {
+                        matches!(
+                            flag,
+                            'u' | 'B'
+                                | 'O'
+                                | 'I'
+                                | 'E'
+                                | 'P'
+                                | 'b'
+                                | 'd'
+                                | 's'
+                                | 'S'
+                                | 'q'
+                                | 'v'
+                                | 'R'
+                        )
+                    })
+                    .then_some(1),
+            }
+        }
+        "node" => match value {
+            "--max-old-space-size" | "--stack-size" => next.filter(|w| w.literal).map(|_| 2),
+            _ => (matches!(
+                value,
+                "--test"
+                    | "--check"
+                    | "-c"
+                    | "--use-strict"
+                    | "--no-warnings"
+                    | "--enable-source-maps"
+                    | "--trace-warnings"
+                    | "--trace-uncaught"
+                    | "--expose-gc"
+                    | "--no-deprecation"
+                    | "--throw-deprecation"
+                    | "--trace-deprecation"
+                    | "--experimental-strip-types"
+                    | "--no-experimental-strip-types"
+                    | "--preserve-symlinks"
+                    | "--preserve-symlinks-main"
+                    // A reporter by path is a module node loads and runs; the
+                    // built-in ones load nothing of the command's.
+                    | "--test-reporter=spec"
+                    | "--test-reporter=tap"
+                    | "--test-reporter=dot"
+                    | "--test-reporter=junit"
+                    | "--test-reporter=lcov"
+            ) || ["--max-old-space-size=", "--stack-size="]
+                .iter()
+                .any(|prefix| value.starts_with(prefix)))
+            .then_some(1),
         },
-        "node" => (matches!(
+        "ruby" => matches!(
             value,
-            "--test"
-                | "--no-warnings"
-                | "--enable-source-maps"
-                | "--trace-warnings"
-                | "--trace-uncaught"
-                | "--expose-gc"
-                // A reporter by path is a module node loads and runs; the
-                // built-in ones load nothing of the command's.
-                | "--test-reporter=spec"
-                | "--test-reporter=tap"
-                | "--test-reporter=dot"
-                | "--test-reporter=junit"
-                | "--test-reporter=lcov"
-        ) || ["--max-old-space-size=", "--stack-size="]
-            .iter()
-            .any(|prefix| value.starts_with(prefix)))
+            "-c" | "-w" | "-W" | "-W0" | "-W1" | "-W2" | "-v" | "--verbose"
+        )
         .then_some(1),
-        "ruby" => matches!(value, "-w" | "-W" | "-W0" | "-W1" | "-W2").then_some(1),
         _ => match value {
             "--norc" | "--noprofile" | "--posix" => Some(1),
             "-o" | "+o" => next_is(&["pipefail", "errexit", "nounset", "xtrace", "verbose"]),
@@ -984,13 +1399,28 @@ fn runner_option(name: &str, value: &str, next: Option<&FactsWord>) -> Option<us
     }
 }
 
-/// Every mention of the file's name in the command is its own writer's, or a
-/// later read or run of it (Coordinator #13051 (1)): an earlier mention may
-/// run the file before the write, and any other later one may change it.
+fn use_matches_name(raw: &str, resolved_name: Option<&str>, name: &str) -> bool {
+    resolved_name == Some(name)
+        || Path::new(raw.trim_matches(['"', '\'']))
+            .file_name()
+            .is_some_and(|word_name| word_name == name)
+}
+
+/// Every mention of the file's name (literal OR via a resolved/bound `$VAR`
+/// reference) in the command is its own writer's, a pure literal variable
+/// binding (`SCRIPT=script.py`), a later read or run of it, or a benign
+/// post-execution cleanup/status command strictly after the last use
+/// (`&& rm -f script.py`, `; rm -f script.py`, `&& echo done`). Any pre-write
+/// use (`python3 "$SCRIPT"; cat > "$SCRIPT"`), untracked mutator
+/// (`curl -o "$SCRIPT"`), compound mention, or variable alias (`OTHER="$SCRIPT"`)
+/// wipes `file.content` so `PriorWriter` fails closed.
 fn mentioned_only_as_uses(
     text: &str,
     file: &WrittenFile,
-    uses: &[((usize, usize), String, usize)],
+    uses: &[MentionUse],
+    var_bindings: &[VarBinding],
+    post_cleanup: &[((usize, usize), usize)],
+    word_mentions: &[WordMention],
 ) -> bool {
     let Some(name) = file
         .path
@@ -1000,24 +1430,68 @@ fn mentioned_only_as_uses(
     else {
         return false;
     };
-    text.match_indices(name).all(|(start, _)| {
+    let last_use = last_later_use_pipeline(file, uses);
+    // 1. Every literal occurrence of `name` in the command text must be covered.
+    let literals_ok = text.match_indices(name).all(|(start, _)| {
         let end = start + name.len();
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
+            || var_bindings.iter().any(|b| inside(&b.span))
             || (start > file.writer_start
-                && uses.iter().any(|(span, raw, _)| {
-                    inside(span)
-                        && Path::new(raw.trim_matches(['"', '\'']))
-                            .file_name()
-                            .is_some_and(|word_name| word_name == name)
+                && uses.iter().any(|(span, raw, resolved_name, _)| {
+                    inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
                 }))
+            || last_use.is_some_and(|last_p| {
+                post_cleanup
+                    .iter()
+                    .any(|(span, p_idx)| *p_idx > last_p && inside(span))
+            })
+    });
+    if !literals_ok {
+        return false;
+    }
+    // 2. Reject any pre-write read/run of `name` (literal OR resolved `$VAR`).
+    if uses.iter().any(|(span, raw, resolved_name, _)| {
+        span.0 <= file.writer_start && use_matches_name(raw, resolved_name.as_deref(), name)
+    }) {
+        return false;
+    }
+    // 3. Every non-literal / `$VAR` mention that resolves to `name` OR
+    //    references any bound variable whose literal value contains `name`
+    //    must lie strictly in `file.own`, a post-writer `uses` span, or a
+    //    post-`last_use` `post_cleanup` span (never inside a compound).
+    let bound_vars: Vec<&str> = var_bindings
+        .iter()
+        .filter(|b| b.value.contains(name))
+        .map(|b| b.var_name.as_str())
+        .collect();
+    word_mentions.iter().all(|mention| {
+        let matches_file = mention.resolved_name.as_deref() == Some(name)
+            || bound_vars
+                .iter()
+                .any(|var| raw_references_var(&mention.raw, var));
+        if !matches_file {
+            return true;
+        }
+        if mention.in_compound {
+            return false;
+        }
+        let (start, end) = mention.span;
+        let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
+        file.own.iter().any(inside)
+            || (start > file.writer_start
+                && uses.iter().any(|(span, raw, resolved_name, _)| {
+                    inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
+                }))
+            || last_use.is_some_and(|last_p| {
+                post_cleanup
+                    .iter()
+                    .any(|(span, p_idx)| *p_idx > last_p && inside(span))
+            })
     })
 }
 
-fn last_later_use_pipeline(
-    file: &WrittenFile,
-    uses: &[((usize, usize), String, usize)],
-) -> Option<usize> {
+fn last_later_use_pipeline(file: &WrittenFile, uses: &[MentionUse]) -> Option<usize> {
     let writer_idx = file.writer_pipeline?;
     let name = file
         .path
@@ -1025,41 +1499,66 @@ fn last_later_use_pipeline(
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())?;
     uses.iter()
-        .filter(|(span, raw, p_idx)| {
+        .filter(|(span, raw, resolved_name, p_idx)| {
             *p_idx > writer_idx
                 && span.0 > file.writer_start
-                && Path::new(raw.trim_matches(['"', '\'']))
-                    .file_name()
-                    .is_some_and(|word_name| word_name == name)
+                && use_matches_name(raw, resolved_name.as_deref(), name)
         })
-        .map(|(_, _, p_idx)| *p_idx)
+        .map(|(_, _, _, p_idx)| *p_idx)
         .max()
 }
 
-/// review #25391/#25425, review #25393/#25423: a single truncating literal
+/// Whether pipeline `index` in `list` is a single unnegated benign post-execution
+/// cleanup/status command (`rm -f ...`, `unlink ...`, `echo ...`, `printf ...`,
+/// `true`, `:`) that cannot execute the script if the earlier write failed.
+fn is_benign_trailing_pipeline(list: &FactsList, index: usize) -> bool {
+    let Some(pipeline) = list.pipelines.get(index) else {
+        return false;
+    };
+    if pipeline.negated {
+        return false;
+    }
+    let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice() else {
+        return false;
+    };
+    is_benign_post_simple(simple)
+}
+
+/// review #25391/#25425, review #25393/#25423, Bug 3a: a single truncating literal
 /// heredoc/here-string rewrite of an *existing* file may show
-/// `WRITTEN_FROM_COMMAND` only when the rest of the list is gated by `&&`
-/// (`operators[writer_idx..]` all `And`, so a failed write skips every later
-/// step, including globs or helpers that do not name the file) or by active
-/// POSIX `set -e` (where the write is followed by `;`/newline, never `&&`/`||`
-/// which suppress `errexit`).
-fn existing_replace_is_gated(
-    list: &FactsList,
-    file: &WrittenFile,
-    uses: &[((usize, usize), String, usize)],
-) -> bool {
+/// `WRITTEN_FROM_COMMAND` when every step between `writer_idx` and `last_use`
+/// (`operators[writer_idx..last_use]`) is gated by `&&` — AND any trailing step
+/// past `last_use` not gated by `&&` is strictly benign cleanup/status (`; rm -f`,
+/// `; echo done`, `; true`), never an arbitrary runner like `; make` — OR by
+/// active POSIX `set -e` (where the write is followed by `;`/newline, never
+/// `&&`/`||` which suppress `errexit`).
+fn existing_replace_is_gated(list: &FactsList, file: &WrittenFile, uses: &[MentionUse]) -> bool {
     let Some(writer_idx) = file.writer_pipeline else {
         return false;
     };
-    if last_later_use_pipeline(file, uses).is_none() {
+    let Some(last_use) = last_later_use_pipeline(file, uses) else {
         return false;
-    }
-    let all_and = list
+    };
+    let between_all_and = list
         .operators
-        .get(writer_idx..)
+        .get(writer_idx..last_use)
         .is_some_and(|ops| !ops.is_empty() && ops.iter().all(|op| *op == FactsListOp::And));
-    if all_and {
-        return true;
+    if between_all_and {
+        // Any trailing step past `last_use` after a non-`&&` operator (e.g.
+        // `; rm -f script.py`, `; echo done`) must be benign cleanup/status;
+        // ungated `; make` keeps both-versions display (`WRITTEN_REPLACED_ON_DISK_PREFIX`).
+        let trailing_ungated_safe = match list
+            .operators
+            .get(last_use..)
+            .and_then(|ops| ops.iter().position(|op| *op != FactsListOp::And))
+        {
+            None => true,
+            Some(rel_break) => ((last_use + rel_break + 1)..list.pipelines.len())
+                .all(|idx| is_benign_trailing_pipeline(list, idx)),
+        };
+        if trailing_ungated_safe {
+            return true;
+        }
     }
     file.writer_errexit && list.operators.get(writer_idx) == Some(&FactsListOp::Sequence)
 }
@@ -1554,12 +2053,22 @@ fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
     {
         walk.bases.home?.join(rest)
     } else {
-        PathBuf::from(mw_core::heuristic::resolve_literal_scope_path(
-            walk.text,
-            walk.facts,
-            &word.raw,
-            word.span.start,
-        )?)
+        PathBuf::from(
+            mw_core::heuristic::resolve_literal_scope_path(
+                walk.text,
+                walk.facts,
+                &word.raw,
+                word.span.start,
+            )
+            .or_else(|| {
+                mw_core::heuristic::resolve_literal_scope_relative_path(
+                    walk.text,
+                    walk.facts,
+                    &word.raw,
+                    word.span.start,
+                )
+            })?,
+        )
     };
     // review #13312 (B): the kernel resolves `..` after following links, so a
     // lexical `normal()` could name another file; such a target is not

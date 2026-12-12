@@ -87,6 +87,27 @@ impl JudgeClientRoot {
         }
     }
 
+    /// The client-reported session directory string when present (`Known` or
+    /// `Reported` with a non-empty spelling). Returns `None` for `Unknown`.
+    pub(crate) fn reported_session_dir(&self) -> Option<String> {
+        match self {
+            Self::Known(path) => {
+                let rendered = path.display().to_string();
+                let trimmed = rendered.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Self::Reported { local, raw, .. } => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    Some(trimmed.to_string())
+                } else {
+                    local.as_deref().and_then(Self::reported_session_dir)
+                }
+            }
+            Self::Unknown(_) => None,
+        }
+    }
+
     /// Validate a client-reported working directory: it must be an absolute,
     /// existing directory. The canonical form is kept so symlink checks are
     /// meaningful.
@@ -211,26 +232,79 @@ pub(crate) enum RelativePathCaveat {
     CodexWorkdirUnreported,
 }
 
+fn sanitize_single_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}');
+    if text.chars().any(breaks) {
+        text.chars()
+            .map(|c| if breaks(c) { ' ' } else { c })
+            .collect()
+    } else {
+        text.to_string()
+    }
+}
+
+fn sanitize_session_dir(
+    raw_cwd: &str,
+    redact_keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+) -> Option<String> {
+    let masked = mw_core::judge_mask::mask_judged_text(raw_cwd, redact_keys, dlp);
+    let escaped = crate::judge_context::escape_records(&masked);
+    let single = sanitize_single_line(&escaped);
+    let trimmed = single.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 impl RelativePathCaveat {
     /// The judge prompt's working-directory line for this call.
-    pub(crate) fn judge_note(self) -> &'static str {
+    ///
+    /// When `client_root` reports a session directory (`Known` or `Reported`),
+    /// renders the masked, single-line, record-escaped session directory so the
+    /// judge knows where Codex's session lives while keeping the per-command
+    /// `workdir` caveat clear. Emits `"Working directory: not reported."`
+    /// strictly when no valid `cwd` was reported (`None` or `Unknown`).
+    pub(crate) fn judge_note(
+        self,
+        client_root: Option<&JudgeClientRoot>,
+        redact_keys: &[String],
+        dlp: &mw_core::dlp::DlpEngine,
+    ) -> String {
         match self {
-            Self::CodexWorkdirUnreported => {
-                "not reported. Codex hooks send the session's directory, not this call's own \
-                 working directory, so relative paths were resolved against the session \
-                 directory and may name other files if the command runs elsewhere."
-            }
+            Self::CodexWorkdirUnreported => match client_root
+                .and_then(JudgeClientRoot::reported_session_dir)
+                .and_then(|raw| sanitize_session_dir(&raw, redact_keys, dlp))
+            {
+                Some(safe_cwd) => format!(
+                    "Working directory (session directory reported by Codex): {safe_cwd}. \
+                     Codex hooks send the session's directory, not this call's per-command \
+                     `workdir`; relative paths without an explicit `cd` were resolved against \
+                     this session directory and may name other files if the call ran with a \
+                     different `workdir`."
+                ),
+                None => "Working directory: not reported. Codex hooks send the session's \
+                         directory, not this call's own working directory, so relative paths \
+                         were resolved against the session directory and may name other files \
+                         if the command runs elsewhere."
+                    .to_string(),
+            },
         }
     }
 
     /// The read failure for a relative path missing under the session directory.
-    fn missing(self, requested: &str) -> String {
+    fn missing(self, requested: &str, session_dir: Option<&str>) -> String {
         match self {
-            Self::CodexWorkdirUnreported => format!(
-                "relative path {requested:?} does not exist in the session directory; Codex does \
-                 not report this call's working directory, so the command may run elsewhere, \
-                 where the path may exist"
-            ),
+            Self::CodexWorkdirUnreported => match session_dir {
+                Some(dir) => format!(
+                    "relative path {requested:?} does not exist in the session directory ({dir}); \
+                     Codex does not report this call's working directory (`workdir`), so the \
+                     command may run elsewhere, where the path may exist"
+                ),
+                None => format!(
+                    "relative path {requested:?} does not exist in the session directory; \
+                     Codex does not report this call's working directory (`workdir`), so the \
+                     command may run elsewhere, where the path may exist"
+                ),
+            },
         }
     }
 }
@@ -1585,6 +1659,11 @@ pub(crate) struct JudgeFileGuard<'a> {
     /// is not covered: the wrapper protocol carries no platform yet
     /// (Coordinator #4051), so that surface stays open for its follow-up.
     windows_paths: bool,
+    /// Whether `wrapper_runtime.mode` is `Remote` (Bug 3b: strictly disables
+    /// local `PATH` disk-verification waivers even if a local test wrapper is
+    /// attached under a remote config).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    remote_mode: bool,
     /// Which consumer is reading right now: a script, a referenced file or the
     /// judge's own tool. It only names the kind of an unavailable read in
     /// `unavailable_by_cause`; reads through one guard do not overlap, and the
@@ -1659,6 +1738,7 @@ impl<'a> JudgeFileGuard<'a> {
             executed_max_bytes: executed::executed_file_max_bytes(config),
             scoped_bounds: executed::scoped_file_read_bounds(config),
             windows_paths: cfg!(windows),
+            remote_mode: remote_mode(config),
             role: std::sync::atomic::AtomicU8::new(role_index(JudgeUnavailableKind::Tool)),
         }
     }
@@ -1809,7 +1889,14 @@ impl<'a> JudgeFileGuard<'a> {
         // does not exist; never a look at the disk after the read, and never
         // an untyped (transport) failure.
         if relative && error.io_kind() == Some(std::io::ErrorKind::NotFound) {
-            return WrapperAccessError::Transport(caveat.missing(trimmed));
+            let session_dir = self.root.as_ref().ok().and_then(|root| {
+                sanitize_session_dir(
+                    &root.display().to_string(),
+                    &self.redact_keys,
+                    self.dlp.as_ref(),
+                )
+            });
+            return WrapperAccessError::Transport(caveat.missing(trimmed, session_dir.as_deref()));
         }
         error
     }
@@ -2964,6 +3051,15 @@ impl<'a> JudgeStageGuard<'a> {
             Self::Remote(_) => Vec::new(),
         }
     }
+
+    /// Bug 3b: `UnsafePath` entries verified on local disk as resolving to the
+    /// exact same safe system interpreter. Always empty in remote mode.
+    pub(crate) fn waived_unsafe_paths(&self) -> &[mw_core::command_facts::UnplacedRun] {
+        match self {
+            Self::Local(guard) => guard.waived_unsafe_paths(),
+            Self::Remote(_) => &[],
+        }
+    }
 }
 
 /// Whether the effective configuration reads files through a remote wrapper,
@@ -3762,6 +3858,10 @@ mod git_config;
 mod checked;
 #[cfg(all(test, unix))]
 mod checked_tests;
+// Bug 5: verified installed npm package metadata for direct `node .../node_modules/<pkg>/...` runners.
+mod node_pkg;
+#[cfg(all(test, unix))]
+mod node_pkg_tests;
 
 // Round 3, A: what a call and its shown scripts name (review #15355).
 mod data_names;

@@ -689,6 +689,7 @@ async fn judge_tool_loop_redaction_lookahead_masks_token_at_remaining_budget_cut
     let heuristic = escalate_heuristic();
     let context = JudgeContext::empty(&config);
     let initial_prompt_len = build_judge_prompt(&call, &heuristic, &context, &config).len();
+    assert!(initial_prompt_len > 0);
 
     let tool_calls = json!([
         {
@@ -702,7 +703,7 @@ async fn judge_tool_loop_redaction_lookahead_masks_token_at_remaining_budget_cut
     ]);
     let assistant_calls_len = tool_calls.to_string().len();
     let budget_bytes = (config.judge.context_token_budget as usize) * 4;
-    let remaining_bytes = budget_bytes - initial_prompt_len - assistant_calls_len;
+    let remaining_bytes = budget_bytes - assistant_calls_len;
     assert!(
         remaining_bytes > 1_000 && remaining_bytes < budget_bytes,
         "unexpected remaining_bytes={remaining_bytes}"

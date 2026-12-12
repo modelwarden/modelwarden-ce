@@ -132,8 +132,8 @@ fn assert_recorded(world: &World, provider: &str, wire: &str, allowed: usize, pr
     );
 }
 
-#[tokio::test]
-async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_tool_policy() {
+#[test]
+fn output_leakage_wire_admission_saved_source_change_preserves_inflight_tool_policy() {
     for (before, after) in [
         ("gemini", "anthropic"),
         ("mcp", "openai_responses"),
@@ -141,7 +141,7 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
         ("openai_responses", "bedrock"),
     ] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
-            for stream in [false, true] {
+            check_wire_modes(|stream| async move {
                 let world = Arc::new(
                     World::new(before, |config| {
                         config.audit.log_allowed = true;
@@ -227,13 +227,13 @@ async fn output_leakage_wire_admission_saved_source_change_preserves_inflight_to
                 assert_recorded(&world, "before-source", wire_format(before), 1, "MWVERIFY");
                 assert_recorded(&world, "after-source", wire_format(after), 0, "NEXTWIRE");
                 assert!(world.build.error_store.lock().unwrap().is_empty(), "{case}");
-            }
+            });
         }
     }
 }
 
-#[tokio::test]
-async fn output_leakage_wire_admission_keeps_selected_source_policy_and_one_signal() {
+#[test]
+fn output_leakage_wire_admission_keeps_selected_source_policy_and_one_signal() {
     use mw_core::observability::error_monitoring::ErrorSeverity;
     for (alternate, selected) in [
         ("gemini", "openai_responses"),
@@ -241,7 +241,7 @@ async fn output_leakage_wire_admission_keeps_selected_source_policy_and_one_sign
         ("openai_responses", "ollama"),
     ] {
         for ingress in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
-            for stream in [false, true] {
+            check_wire_modes(|stream| async move {
                 let world = World::new(selected, |config| {
                     config.audit.log_allowed = true;
                     config.tool_access = source_policy(selected, "selected", false);
@@ -317,7 +317,7 @@ async fn output_leakage_wire_admission_keeps_selected_source_policy_and_one_sign
                         .all(|report| report.severity != ErrorSeverity::Error),
                     "the selected source reports no terminal Error: {case}"
                 );
-            }
+            });
         }
     }
 }

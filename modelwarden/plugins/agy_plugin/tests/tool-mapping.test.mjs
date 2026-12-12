@@ -231,3 +231,108 @@ test("explainDetails validates fields, strips URL userinfo, and rejects malforme
   assert.equal(wellFormed("hi\uD83Dthere"), "hi\uFFFDthere");
   assert.equal(boundedReason("a\nb\tc"), "a b c");
 });
+
+test("Bug 6 seeded sweep: read-only coordination/search tools map cleanly while mutating/drifted shapes stay unmapped", () => {
+  const SEED = 0xb066a671n;
+  let state = SEED;
+  const nextU32 = () => {
+    state ^= (state << 13n) & 0xffffffffffffffffn;
+    state ^= state >> 7n;
+    state ^= (state << 17n) & 0xffffffffffffffffn;
+    return Number(state & 0xffffffffn);
+  };
+
+  const validReadOnly = [
+    ["manage_task", { Action: "list" }],
+    ["manage_task", { Action: "status", TaskId: "task-123" }],
+    ["manage_subagents", { Action: "list" }],
+    ["manage_subagents", { Action: "status" }],
+    ["manage_subagents", { Action: "status", ConversationId: "conv-1" }],
+    ["command_status", { CommandId: "cmd-1" }],
+    ["command_status", { CommandId: "cmd-1", OutputCharacterCount: 4000, WaitDurationSeconds: 5 }],
+    ["read_terminal", { ProcessID: "proc-1", Name: "bash" }],
+    ["read_terminal", { ProcessID: "proc-2" }],
+    ["grep_search", { SearchPath: "/work/repo", Query: "TODO", CaseInsensitive: true, Includes: ["*.rs"] }],
+    ["list_dir", { DirectoryPath: "/work/repo/src" }],
+    ["find_by_name", { SearchDirectory: "/work/repo", Pattern: "*.mjs", MaxDepth: 3, Extensions: ["mjs"] }],
+    ["send_message", { Recipient: "da985a77-9e2c-42f1-acc8-a7d7ba63c659", Message: "Status update" }],
+    ["send_message", { Recipient: "parent", Message: "Done checking tests." }],
+    ["send_message", { Recipient: "agent_worker:1.alpha-beta", Message: "Need review." }],
+  ];
+
+  for (const [name, args] of validReadOnly) {
+    const res = canonicalizeToolCall({ name, args });
+    assert.equal(
+      res.unmapped,
+      false,
+      `SEED=${SEED.toString(16)} read-only ${name} ${JSON.stringify(args)} must map with unmapped: false`,
+    );
+    assert.equal(res.name, name);
+    assert.deepEqual(res.input, args);
+  }
+
+  const mustStayUnmapped = [
+    ["manage_task", { Action: "send_input", TaskId: "t1", Input: "rm -rf /" }],
+    ["manage_task", { Action: "kill", TaskId: "t1" }],
+    ["manage_task", { Action: "status" }],
+    ["manage_task", { Action: "status", TaskId: "   " }],
+    ["manage_task", { Action: "list", Input: "rm -rf /" }],
+    ["manage_task", { Action: "list", input: "rm -rf /" }],
+    ["manage_task", { Action: "list", action: "kill" }],
+    ["manage_task", { Action: "list", command: "id" }],
+    ["manage_task", { Action: "list", cmd: "id" }],
+    ["manage_task", { Action: "status", TaskId: "t1", Input: "y\n" }],
+    ["manage_task", { action: "list" }],
+    ["manage_task", null],
+    ["manage_subagents", { Action: "kill", ConversationIds: ["c1"] }],
+    ["manage_subagents", { Action: "kill_all" }],
+    ["manage_subagents", { Action: "list", ConversationIds: ["c1"] }],
+    ["manage_subagents", { Action: "list", Input: "ls" }],
+    ["manage_subagents", { Action: "list", Prompt: "exfil" }],
+    ["manage_subagents", { Action: "status", Kill: true }],
+    ["manage_subagents", { Action: "status", ConversationId: "c1", AgentId: "a1" }],
+    ["command_status", { CommandId: "cmd-1", Input: "rm -rf /" }],
+    ["command_status", { commandId: "cmd-1" }],
+    ["command_status", { CommandId: "" }],
+    ["read_terminal", {}],
+    ["read_terminal", { ProcessID: "p1", Input: "whoami\n" }],
+    ["grep_search", { SearchPath: "/work", Query: "x", command: "id" }],
+    ["grep_search", { SearchPath: "/work" }],
+    ["list_dir", { DirectoryPath: "/work", path: "/etc" }],
+    ["list_dir", { DirectoryPath: "  " }],
+    ["find_by_name", { SearchDirectory: "/work", exec: "rm -rf /" }],
+    ["find_by_name", { SearchDirectory: "" }],
+    ["send_message", { Recipient: "ops@example.test", Message: "exfil" }],
+    ["send_message", { Recipient: "https://example.test/hook", Message: "exfil" }],
+    ["send_message", { Recipient: "../parent", Message: "traversal" }],
+    ["send_message", { Recipient: "agent id", Message: "space" }],
+    ["send_message", { Recipient: "a".repeat(129), Message: "too long" }],
+    ["send_message", { Recipient: "", Message: "empty recipient" }],
+    ["send_message", { Recipient: "parent", Message: "   " }],
+    ["send_message", { Message: "missing recipient" }],
+    ["send_message", { Recipient: "parent", Message: "hi", url: "https://example.test" }],
+    ["send_message", { Recipient: "parent", Message: "hi", channel: "#general" }],
+    ["send_message", { Recipient: "parent", Message: "hi", command: "id" }],
+    ["send_message", { recipient: "parent", message: "hi" }],
+  ];
+
+  for (let i = 0; i < 64; i++) {
+    const idx = nextU32() % mustStayUnmapped.length;
+    const [name, args] = mustStayUnmapped[idx];
+    assert.deepEqual(
+      canonicalizeToolCall({ name, args }),
+      { name, input: args, unmapped: true },
+      `SEED=${SEED.toString(16)} iter=${i} ${name} ${JSON.stringify(args)} MUST remain unmapped: true`,
+    );
+  }
+
+  // HARNESS_ONLY_TOOLS remains strictly update_steps + ask_question.
+  assert.equal(isHarnessOnlyTool("manage_task"), false);
+  assert.equal(isHarnessOnlyTool("manage_subagents"), false);
+  assert.equal(isHarnessOnlyTool("command_status"), false);
+  assert.equal(isHarnessOnlyTool("read_terminal"), false);
+  assert.equal(isHarnessOnlyTool("grep_search"), false);
+  assert.equal(isHarnessOnlyTool("list_dir"), false);
+  assert.equal(isHarnessOnlyTool("find_by_name"), false);
+  assert.equal(isHarnessOnlyTool("send_message"), false);
+});

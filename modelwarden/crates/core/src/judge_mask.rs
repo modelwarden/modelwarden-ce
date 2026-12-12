@@ -29,8 +29,9 @@ use crate::dlp::{DlpCategory, DlpEngine};
 use crate::private_key_block::{PemMaskStyle, mask_private_key_blocks};
 use crate::secret_corpus::{
     CANONICAL_TOKEN_RULES, CleanScanView, GENERIC_URL_CREDENTIALS_CORE, PASSWORD_HASH_RE,
-    is_credential_like_scheme_value, is_excluded_judge_name, is_plausible_sk_token,
-    is_redaction_marker, key_segments, looks_like_path_or_url, matches_configured_key,
+    contains_canonical_secret, is_credential_like_scheme_value, is_excluded_judge_name,
+    is_plausible_sk_token, is_python_raw_regex_literal, is_redaction_marker,
+    is_scheme_regex_or_placeholder, key_segments, looks_like_path_or_url, matches_configured_key,
     normalized_key,
 };
 
@@ -291,6 +292,523 @@ pub fn is_unquoted_zero_arg_code_call(inner: &str, quoted: bool) -> bool {
         )
 }
 
+/// Split unbalanced trailing `)` characters off an unquoted bare assignment
+/// value so `fn(token=val)` or `fn(token=cfg.api_token)` keeps the enclosing
+/// closing parenthesis intact while balanced passwords like `My$ecret(1)&2`
+/// or `foo(bar)` stay whole.
+pub fn trim_unbalanced_trailing_parens(value: &str) -> (&str, &str) {
+    let opens = value.bytes().filter(|&b| b == b'(').count();
+    let mut closes = value.bytes().filter(|&b| b == b')').count();
+    if closes <= opens {
+        return (value, "");
+    }
+    let mut cut = value.len();
+    while cut > 0 && closes > opens && value.as_bytes()[cut - 1] == b')' {
+        cut -= 1;
+        closes -= 1;
+    }
+    (&value[..cut], &value[cut..])
+}
+
+/// Whether `seg` is a realistic single code identifier segment (`snake_case`,
+/// `SCREAMING_SNAKE`, `camelCase`, or `PascalCase`) rather than high-entropy
+/// mixed-case+digit credential material (`aB3cD4eF`).
+fn is_clean_code_ident(seg: &str) -> bool {
+    if seg.is_empty() || seg.len() > 64 {
+        return false;
+    }
+    let bytes = seg.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let has_digit = bytes.iter().any(u8::is_ascii_digit);
+    if has_upper && has_lower && has_digit {
+        // Random alphanumeric secrets frequently mix all three classes; real
+        // code identifiers almost never do.
+        return false;
+    }
+    if has_upper && has_lower {
+        // Allow normal camelCase / PascalCase (bounded case transitions, no
+        // alternating single-letter `aBcDeF` random casing).
+        let mut transitions = 0usize;
+        let mut alternating_runs = 0usize;
+        for w in bytes.windows(2) {
+            if w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() {
+                transitions += 1;
+            }
+            if (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+                || (w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase())
+            {
+                alternating_runs += 1;
+            }
+        }
+        if transitions > 4 || (seg.len() >= 8 && alternating_runs * 2 >= seg.len()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text` is a qualified attribute/module identifier chain with >= 2
+/// clean identifier segments (`cfg.api_token`, `obj.attr`, `self._key`,
+/// `this.apiKey`, `a?.b`, `std::env::var`).
+fn is_qualified_code_ident(text: &str) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    let mut rest = text;
+    loop {
+        let next_sep = rest
+            .find("?.")
+            .map(|i| (i, 2usize))
+            .into_iter()
+            .chain(rest.find("::").map(|i| (i, 2usize)))
+            .chain(rest.find('.').map(|i| (i, 1usize)))
+            .min_by_key(|&(idx, _)| idx);
+        match next_sep {
+            Some((idx, sep_len)) => {
+                if !is_clean_code_ident(&rest[..idx]) {
+                    return false;
+                }
+                seg_count += 1;
+                rest = &rest[idx + sep_len..];
+            }
+            None => {
+                if !is_clean_code_ident(rest) {
+                    return false;
+                }
+                seg_count += 1;
+                break;
+            }
+        }
+    }
+    seg_count >= 2
+}
+
+fn is_known_code_callee(callee: &str) -> bool {
+    is_qualified_code_ident(callee)
+        || matches!(
+            callee,
+            "dict"
+                | "list"
+                | "set"
+                | "tuple"
+                | "Counter"
+                | "defaultdict"
+                | "OrderedDict"
+                | "deque"
+                | "object"
+                | "int"
+                | "str"
+                | "float"
+                | "bool"
+                | "bytes"
+                | "bytearray"
+                | "len"
+                | "getattr"
+                | "getenv"
+                | "sorted"
+                | "open"
+                | "Path"
+                | "compile"
+                | "Map"
+                | "Set"
+                | "Array"
+                | "Object"
+                | "WeakMap"
+                | "WeakSet"
+                | "Date"
+                | "RegExp"
+                | "Buffer"
+                | "Promise"
+                | "Symbol"
+                | "String"
+                | "Number"
+                | "Boolean"
+                | "require"
+                | "fetch"
+                | "parseInt"
+                | "parseFloat"
+                | "encodeURIComponent"
+                | "decodeURIComponent"
+        )
+}
+
+pub(crate) fn is_python_string_prefix(text: &str) -> bool {
+    matches!(
+        text,
+        "r" | "R"
+            | "b"
+            | "B"
+            | "u"
+            | "U"
+            | "f"
+            | "F"
+            | "rb"
+            | "rB"
+            | "Rb"
+            | "RB"
+            | "br"
+            | "bR"
+            | "Br"
+            | "BR"
+            | "rf"
+            | "rF"
+            | "Rf"
+            | "RF"
+            | "fr"
+            | "fR"
+            | "Fr"
+            | "FR"
+    )
+}
+
+/// Whether a Python f-string body contains a real non-empty `{expr}`
+/// interpolation (not merely escaped `{{`/`}}`) and no canonical secret token.
+fn is_python_fstring_body_interpolated(body: &str) -> bool {
+    if crate::secret_corpus::contains_canonical_secret(body) {
+        return false;
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if j < bytes.len() && !body[start..j].trim().is_empty() {
+                    return true;
+                }
+                i = j + 1;
+            }
+            b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Split a complete Python-prefixed single-line quoted literal (`r"..."`,
+/// `b'...'`, `rf"..."`, etc.) into `(prefix, open, inner, close, single_quoted)`.
+fn split_python_prefixed_literal(value: &str) -> Option<(&str, &str, &str, &str, bool)> {
+    let bytes = value.as_bytes();
+    let max_prefix = bytes.len().min(2);
+    for prefix_len in (1..=max_prefix).rev() {
+        if !bytes[..prefix_len].iter().all(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let prefix = &value[..prefix_len];
+        if !is_python_string_prefix(prefix) {
+            continue;
+        }
+        let Some(&quote) = bytes.get(prefix_len).filter(|&&b| b == b'"' || b == b'\'') else {
+            continue;
+        };
+        if value.len() < prefix_len + 2 || bytes[bytes.len() - 1] != quote {
+            continue;
+        }
+        return Some((
+            prefix,
+            &value[..prefix_len + 1],
+            &value[prefix_len + 1..value.len() - 1],
+            &value[value.len() - 1..],
+            quote == b'\'',
+        ));
+    }
+    None
+}
+
+/// Whether a complete Python-prefixed literal (`r"..."`, `f"..."`, etc.) is a
+/// benign code construct (a raw regex literal or an interpolated f-string), as
+/// opposed to a plain byte/raw/interpolation-free string literal that may hold
+/// a real secret (`b'MyRealSecret123'`, `r'MyRealSecret123'`, `f'MyRealSecret123'`).
+pub(crate) fn is_benign_python_prefixed_literal(full_literal: &str) -> bool {
+    let Some((prefix, _, inner, _, _)) = split_python_prefixed_literal(full_literal) else {
+        return false;
+    };
+    if prefix.contains(['r', 'R']) && is_python_raw_regex_literal(full_literal) {
+        return true;
+    }
+    if prefix.contains(['f', 'F']) && is_python_fstring_body_interpolated(inner) {
+        return true;
+    }
+    false
+}
+
+/// Check a Python string prefix split right before its opening quote in
+/// `trailing`: closes the quote on the same line (respecting backslash parity)
+/// and applies [`is_benign_python_prefixed_literal`]. Unclosed quotes and
+/// non-regex / interpolation-free literals always return `false`.
+fn is_benign_python_prefixed_split(prefix: &str, trailing: &str) -> bool {
+    let bytes = trailing.as_bytes();
+    let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') else {
+        return false;
+    };
+    let mut pos = 1usize;
+    let mut backslashes = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\r' | b'\n' => return false,
+            b'\\' => backslashes += 1,
+            b if b == quote && backslashes.is_multiple_of(2) => {
+                let mut full = String::with_capacity(prefix.len() + pos + 1);
+                full.push_str(prefix);
+                full.push_str(&trailing[..=pos]);
+                return is_benign_python_prefixed_literal(&full);
+            }
+            _ => backslashes = 0,
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// Whether `text` is a plain numeric literal (`0`, `32000`, `-1`, `3.14`,
+/// `1_000`, `0x10`, `1e6`).
+pub fn is_plain_numeric_literal(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unsigned = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('+'))
+        .unwrap_or(trimmed);
+    if unsigned.is_empty() {
+        return false;
+    }
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
+    }
+    if let Some(bin) = unsigned
+        .strip_prefix("0b")
+        .or_else(|| unsigned.strip_prefix("0B"))
+    {
+        return !bin.is_empty() && bin.bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
+    }
+    if let Some(oct) = unsigned
+        .strip_prefix("0o")
+        .or_else(|| unsigned.strip_prefix("0O"))
+    {
+        return !oct.is_empty() && oct.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    }
+    let mut chars = unsigned.chars().peekable();
+    if !chars.peek().is_some_and(char::is_ascii_digit) {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut seen_exp = false;
+    let mut last_was_exp = false;
+    for ch in chars {
+        if ch.is_ascii_digit() || ch == '_' {
+            last_was_exp = false;
+        } else if ch == '.' && !seen_dot && !seen_exp {
+            seen_dot = true;
+            last_was_exp = false;
+        } else if matches!(ch, 'e' | 'E') && !seen_exp {
+            seen_exp = true;
+            last_was_exp = true;
+        } else if matches!(ch, '+' | '-') && last_was_exp {
+            last_was_exp = false;
+        } else {
+            return false;
+        }
+    }
+    !last_was_exp && !unsigned.ends_with('.')
+}
+
+/// Whether `text` is a JSON literal (`true`, `false`, `null`, or a plain
+/// number), which stays masked under quoted JSON secret keys (`"token": 123456`).
+pub(crate) fn is_json_scalar_literal(text: &str) -> bool {
+    let trimmed = text.trim();
+    matches!(trimmed, "true" | "false" | "null") || is_plain_numeric_literal(trimmed)
+}
+
+/// Whether the tail after `(` or `[` right before an opening quote is a clean
+/// code prefix (`""`, Python string prefix `r`/`b`/`rf`, or keyword argument
+/// `name=` / `name=r`), never random secret characters like `JbSNb=6V0_lk-%(`.
+fn is_clean_call_arg_before_quote(after_open: &str) -> bool {
+    if after_open.is_empty() || is_python_string_prefix(after_open) {
+        return true;
+    }
+    if let Some((kw, rest)) = after_open.split_once('=') {
+        return is_clean_code_ident(kw)
+            && !kw.bytes().any(|b| b.is_ascii_digit())
+            && (rest.is_empty() || is_python_string_prefix(rest));
+    }
+    false
+}
+
+/// Whether an unqualified identifier looks like a genuine code symbol rather
+/// than a short mixed-case secret prefix like `gW`.
+fn is_plausible_code_symbol(ident: &str) -> bool {
+    if !is_clean_code_ident(ident) || ident.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if ident.len() == 1 {
+        return ident.as_bytes()[0].is_ascii_lowercase();
+    }
+    let has_upper = ident.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = ident.bytes().any(|b| b.is_ascii_lowercase());
+    // All-lowercase / snake_case identifiers (`parts`, `get_token`, `fn`) or
+    // PascalCase / camelCase identifiers of >= 3 chars (`fetchToken`, `Config`).
+    has_lower && (!has_upper || ident.len() >= 3)
+}
+
+fn line_has_char(trailing: &str, needle: char) -> bool {
+    let line_end = trailing.find(['\n', '\r']).unwrap_or(trailing.len());
+    trailing[..line_end].contains(needle)
+}
+
+/// Shared Judge-surface classifier for unquoted RHS code expressions in
+/// Python/JS/Rust (`judge_mask.rs` and `redaction.rs` `Operators::Keep`).
+///
+/// Returns `true` ONLY for benign code expressions:
+/// - Bare RHS interrupted right before `"`, `'`, `(`, `[`, `{` (e.g.
+///   `data.get(`, `re.compile(r`, `parts[0`, raw/byte string prefixes
+///   `r`/`b`/`u`/`rb`/`rf` followed by a quote);
+/// - Language constants/keywords (`None`, `True`, `False`, `null`,
+///   `undefined`, `true`, `false`, `self`, `this`, `cls`, plain numeric
+///   literals);
+/// - Qualified attribute/method/index code expressions (`cfg.api_token`,
+///   `obj.attr`, `a.b(...)`, `a[b]`, `re.compile(...)`).
+///
+/// NEVER spares real credentials (`API_KEY=real_val`, `password=hunter2`,
+/// `sk-...`, `AKIA...`, JWTs, PEM keys, `Bearer eyJ...`, `My$ecret(1)&2`,
+/// single-segment `p4ssw0rd()`, or high-entropy mixed-case+digit secrets).
+pub fn is_code_expression_rhs(text: &str, trailing: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || contains_canonical_secret(trimmed) {
+        return false;
+    }
+    // 1. Language constants, keywords, and plain numeric literals.
+    if matches!(
+        trimmed,
+        "None"
+            | "True"
+            | "False"
+            | "null"
+            | "undefined"
+            | "true"
+            | "false"
+            | "self"
+            | "this"
+            | "cls"
+    ) || is_plain_numeric_literal(trimmed)
+    {
+        return true;
+    }
+    // 2. Complete benign Python-prefixed literal (`r"(?i)..."` raw regex or
+    //    interpolated `f"...{expr}..."`; never non-regex `b"..."`/`r"..."` or
+    //    interpolation-free `f"..."` secret literals).
+    if is_benign_python_prefixed_literal(trimmed) {
+        return true;
+    }
+    // 3. Zero-arg qualified calls and stdlib container constructors.
+    if is_unquoted_zero_arg_code_call(trimmed, false) {
+        return true;
+    }
+    // 4. Bare RHS interrupted right before `"`, `'`, `(`, `[`, `{`.
+    let trailing_first = trailing.chars().next();
+    if matches!(trailing_first, Some('"' | '\'')) {
+        // Raw/format string prefix (`r"(?i)..."`, `f"Bearer {tok}"`): only
+        // spare verified raw regexes and interpolated f-strings; never blindly
+        // spare `b'MyRealSecret123'`, `r'MyRealSecret123'`, or `f'MyRealSecret123'`.
+        if is_python_string_prefix(trimmed) {
+            return is_benign_python_prefixed_split(trimmed, trailing);
+        }
+        // Unclosed call/index interrupted at an argument quote (`data.get(`,
+        // `re.compile(r`, `os.environ[`, `compile(pattern=r`).
+        if let Some(open) = trimmed.find(['(', '[']) {
+            let head = &trimmed[..open];
+            let after_open = &trimmed[open + 1..];
+            if is_clean_call_arg_before_quote(after_open)
+                && (is_known_code_callee(head) || is_plausible_code_symbol(head))
+            {
+                return true;
+            }
+        }
+    }
+    if trailing_first == Some('(')
+        && (is_known_code_callee(trimmed)
+            || (is_plausible_code_symbol(trimmed) && line_has_char(trailing, ')')))
+    {
+        return true;
+    }
+    if trailing_first == Some('[')
+        && (is_qualified_code_ident(trimmed) || is_plausible_code_symbol(trimmed))
+        && line_has_char(trailing, ']')
+    {
+        return true;
+    }
+    if trailing_first == Some('{')
+        && (is_qualified_code_ident(trimmed) || is_plausible_code_symbol(trimmed))
+        && line_has_char(trailing, '}')
+    {
+        return true;
+    }
+    // 5. Qualified attribute expression (`cfg.api_token`, `obj.attr`, `a?.b`).
+    if is_qualified_code_ident(trimmed) {
+        return true;
+    }
+    // 6. Call expression (`a.b(...)`, `re.compile(...)`) or interrupted call.
+    if let Some(open) = trimmed.find('(') {
+        let callee = &trimmed[..open];
+        if is_known_code_callee(callee) {
+            let tail = &trimmed[open + 1..];
+            if tail.ends_with(')') {
+                return true;
+            }
+            if matches!(trailing_first, Some('"' | '\'')) && is_clean_call_arg_before_quote(tail) {
+                return true;
+            }
+            if matches!(trailing_first, Some('(' | '[' | '{' | ',')) {
+                return true;
+            }
+        }
+    }
+    // 7. Index expression (`a[b]`, `parts[0]`, `cfg.items[0]`, or interrupted `parts[0`).
+    if let Some(open) = trimmed.find('[') {
+        let base = &trimmed[..open];
+        let base_ok = is_qualified_code_ident(base) || is_plausible_code_symbol(base);
+        if base_ok {
+            let tail = &trimmed[open + 1..];
+            let index_ok = tail.is_empty()
+                || tail
+                    .strip_suffix(']')
+                    .unwrap_or(tail)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'));
+            if index_ok
+                && (tail.ends_with(']')
+                    || matches!(trailing_first, Some(']' | '"' | '\'' | '[' | '(' | '{')))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Decide whether `inner` (the value under a secret-named key/field/flag)
 /// should be masked wholesale as a literal credential on Judge surfaces.
 ///
@@ -308,6 +826,16 @@ pub fn is_unquoted_zero_arg_code_call(inner: &str, quoted: bool) -> bool {
 /// - real filesystem paths or URLs (`/etc/shadow`, `~/.ssh/id_rsa`, `https://...`);
 /// - empty strings or already-redacted markers.
 fn mask_judge_scalar_value(inner: &str, single_quoted: bool, quoted: bool) -> Option<String> {
+    mask_judge_scalar_value_with_context(inner, single_quoted, quoted, "", true)
+}
+
+fn mask_judge_scalar_value_with_context(
+    inner: &str,
+    single_quoted: bool,
+    quoted: bool,
+    trailing: &str,
+    spare_json_literals: bool,
+) -> Option<String> {
     let trimmed = inner.trim();
     if trimmed.is_empty() || is_redaction_marker(trimmed) {
         return None;
@@ -327,10 +855,26 @@ fn mask_judge_scalar_value(inner: &str, single_quoted: bool, quoted: bool) -> Op
     if contains_shell_expression(inner, single_quoted) {
         return None;
     }
-    if is_unquoted_zero_arg_code_call(inner, quoted) {
+    if !quoted
+        && is_code_expression_rhs(inner, trailing)
+        && (spare_json_literals || !is_json_scalar_literal(inner))
+    {
         return None;
     }
     Some(mask_scalar_preserving_ops(inner))
+}
+
+/// Whether a matched assignment prefix (`caps[1]`) is a quoted JSON/dict field
+/// (`"token": `, `'password': `) rather than a code assignment (`token = `,
+/// `token: `). Quoted JSON numeric/boolean/null literals (`"password": 918273645501`)
+/// remain masked so numeric OTPs/PINs never leak.
+fn is_quoted_colon_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    let Some(before_colon) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    let before_colon = before_colon.trim_end_matches([' ', '\t']);
+    before_colon.ends_with(['"', '\''])
 }
 
 /// A quoted value's outer quotes (`"` or `'`) and its inner text.
@@ -402,7 +946,7 @@ static SECRET_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         crate::redaction::credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)[a-z0-9_.-]*)["']?[ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)[a-z0-9_.-]*)["']?[ \t]*[=:][ \t]*)((?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
     ))
     .expect("static secret field")
 });
@@ -568,9 +1112,34 @@ fn mask_secret_fields(text: &str) -> String {
             return None;
         }
         let value = &caps[3];
-        let (open, inner, close, single_quoted) = unquote(value);
-        mask_judge_scalar_value(inner, single_quoted, !open.is_empty())
-            .map(|masked| format!("{}{open}{masked}{close}", &caps[1]))
+        if is_benign_python_prefixed_literal(value) {
+            return None;
+        }
+        let val_end = caps.get(3).map_or(text.len(), |m| m.end());
+        let (open, inner, close, single_quoted) =
+            if let Some((_, open, inner, close, single_quoted)) =
+                split_python_prefixed_literal(value)
+            {
+                (open, inner, close, single_quoted)
+            } else {
+                unquote(value)
+            };
+        let quoted = !open.is_empty();
+        let (effective_inner, trailing_parens) = if quoted {
+            (inner, "")
+        } else {
+            trim_unbalanced_trailing_parens(inner)
+        };
+        let trailing = &text[val_end - trailing_parens.len()..];
+        let spare_json_literals = !is_quoted_colon_prefix(&caps[1]);
+        mask_judge_scalar_value_with_context(
+            effective_inner,
+            single_quoted,
+            quoted,
+            trailing,
+            spare_json_literals,
+        )
+        .map(|masked| format!("{}{open}{masked}{close}{trailing_parens}", &caps[1]))
     })
 }
 
@@ -633,6 +1202,7 @@ fn mask_authorization(text: &str) -> String {
                     if rest_trimmed.chars().any(char::is_whitespace)
                         || contains_shell_expression(rest_trimmed, single_quoted)
                         || is_redaction_marker(rest_trimmed)
+                        || is_scheme_regex_or_placeholder(rest_trimmed)
                     {
                         return caps[0].to_string();
                     }
@@ -671,9 +1241,35 @@ fn mask_configured_keys(text: &str, keys: &[String]) -> String {
         if !matches_any(&caps[2]) {
             return None;
         }
+        let val_end = caps.get(3).map_or(text.len(), |m| m.end());
         let (open, inner, close, single_quoted) = unquote(&caps[3]);
-        mask_judge_scalar_value(inner, single_quoted, !open.is_empty())
-            .map(|masked| format!("{}{open}{masked}{close}", &caps[1]))
+        let quoted = !open.is_empty();
+        let (effective_inner, trailing_parens) = if quoted {
+            (inner, "")
+        } else {
+            trim_unbalanced_trailing_parens(inner)
+        };
+        let trailing = &text[val_end - trailing_parens.len()..];
+        let norm_key = normalized_key(&caps[2]);
+        let exact_non_default = active.iter().any(|conf| {
+            let norm_conf = normalized_key(conf);
+            norm_conf == norm_key
+                && !matches!(
+                    norm_conf.as_str(),
+                    "apikey" | "token" | "secret" | "password" | "authorization"
+                )
+        });
+        let spare_json_literals = !is_quoted_colon_prefix(&caps[1])
+            && !crate::secret_corpus::is_telemetry_key(&caps[2])
+            && !exact_non_default;
+        mask_judge_scalar_value_with_context(
+            effective_inner,
+            single_quoted,
+            quoted,
+            trailing,
+            spare_json_literals,
+        )
+        .map(|masked| format!("{}{open}{masked}{close}{trailing_parens}", &caps[1]))
     });
     replace_fields_resumable(&text, &CONFIGURED_FLAG, |caps| {
         if !matches_any(&caps[2]) {
@@ -858,7 +1454,10 @@ fn mask_judged_text_at(
     let text = SCHEME
         .replace_all(&text, |caps: &Captures| {
             let value = &caps[2];
-            if is_credential_like_scheme_value(value) && !contains_shell_expression(value, false) {
+            if is_credential_like_scheme_value(value)
+                && !contains_shell_expression(value, false)
+                && !is_scheme_regex_or_placeholder(value)
+            {
                 format!("{}{}", &caps[1], mask_scalar_preserving_ops(value))
             } else {
                 caps[0].to_string()
@@ -898,6 +1497,11 @@ fn mask_judged_text_at(
         .into_owned();
     let text = QUERY_SECRET
         .replace_all(&text, |caps: &Captures| {
+            let prefix = &caps[1];
+            let param_name = prefix.trim_start_matches(['?', '&']).trim_end_matches('=');
+            if param_name.contains(['(', ')', '|', '\\', '*']) {
+                return caps[0].to_string();
+            }
             let value = &caps[2];
             match mask_judge_scalar_value(value, false, true) {
                 Some(masked) => format!("{}{masked}", &caps[1]),
@@ -1180,6 +1784,7 @@ fn mask_json_authorization_value(text: &str, redact_keys: &[String], dlp: &DlpEn
         if !rest_trimmed.chars().any(char::is_whitespace)
             && !contains_shell_expression(rest_trimmed, false)
             && !is_redaction_marker(rest_trimmed)
+            && !is_scheme_regex_or_placeholder(rest_trimmed)
         {
             return Value::String(format!(
                 "{scheme} {}",

@@ -339,7 +339,7 @@ async fn read_file_tool_result_is_added_to_transcript_before_final_verdict() {
     assert_eq!(result.action, JudgeAction::Allow);
     assert_eq!(result.risk_level, RiskLevel::Low);
     assert!(JUDGE_TOOLS.iter().any(|(name, description)| {
-        *name == "read_file" && description.contains("Capped at 200 lines or 8KB")
+        *name == "read_file" && description.contains("Capped at 800 lines or 32KB")
     }));
 
     let sent = requests.lock().unwrap();
@@ -940,11 +940,11 @@ fn root_blocked_prefix_matches_all_absolute_paths() {
 #[tokio::test]
 async fn loopback_read_file_cap_is_byte_accurate_for_multibyte_text() {
     let (_workspace, wrapper) = workspace_wrapper();
-    let wrapper = wrapper.with_file("unicode.txt", "é".repeat(10_000));
+    let wrapper = wrapper.with_file("unicode.txt", "é".repeat(20_000));
 
     let response = wrapper.read_file("unicode.txt").await.unwrap();
 
-    assert!(response.content.len() <= 8 * 1024);
+    assert!(response.content.len() <= mw_core::judge_core::DEFAULT_READ_FILE_MAX_BYTES);
     assert!(response.content.is_char_boundary(response.content.len()));
 }
 

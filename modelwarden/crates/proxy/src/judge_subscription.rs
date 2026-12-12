@@ -573,13 +573,18 @@ mod tests {
 
     const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
-    fn subscription_body(terminal: &str) -> String {
+    fn subscription_body(terminal: &str, created_at: Option<i64>) -> String {
         let text = r#"{"verdict":"allow"}"#;
         let status = if terminal == "response.completed" {
             "completed"
         } else {
             "failed"
         };
+        let mut response = json!({"id": "resp_1", "status": status, "output": [],
+            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}});
+        if let Some(timestamp) = created_at {
+            response["created_at"] = json!(timestamp);
+        }
         let events = [
             (
                 "response.output_item.added",
@@ -597,11 +602,7 @@ mod tests {
                     "item": {"type": "message", "id": "msg_1", "role": "assistant",
                         "content": [{"type": "output_text", "text": text}]}}),
             ),
-            (
-                terminal,
-                json!({"type": terminal, "response": {"id": "resp_1", "status": status,
-                    "output": [], "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}}),
-            ),
+            (terminal, json!({"type": terminal, "response": response})),
         ];
         events
             .iter()
@@ -609,20 +610,32 @@ mod tests {
             .collect()
     }
 
-    /// review #27036, the judge subscription's row of the line-end sweep: the
+    #[test]
+    fn completed_subscription_without_a_timestamp_gets_one() {
+        let body = subscription_body("response.completed", None);
+        let wire = collapse_completed_sse(body.as_bytes()).unwrap();
+        let reply: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(reply["created_at"].as_i64().is_some_and(|ts| ts > 0));
+    }
+
+    /// The judge subscription's row of the line-end sweep: the
     /// body is read whole, so it is closed input. Whatever its line ends, and
     /// when its last event ends in a lone CR too, it collapses to the LF form's
     /// verdict body or error.
     #[test]
     fn a_subscription_body_collapses_the_same_under_any_line_end() {
         use crate::stream_sse::line_end_sweep::{mixed, shown, sweep};
-        let completed = subscription_body("response.completed");
-        assert!(
-            collapse_completed_sse(completed.as_bytes()).is_ok(),
-            "the LF fixture collapses"
-        );
+        // Without a time supplied by the upstream, the accumulator fills in
+        // the current second. Keep byte comparisons independent of the clock.
+        let timestamp = 1_700_000_000;
+        let completed = subscription_body("response.completed", Some(timestamp));
+        let wire = collapse_completed_sse(completed.as_bytes()).unwrap();
+        let reply: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(reply["created_at"], timestamp);
+        let failed = subscription_body("response.failed", Some(timestamp));
+        assert!(collapse_completed_sse(failed.as_bytes()).is_err());
         let (seed, mut rng, cases) = sweep(40);
-        for lf in [completed, subscription_body("response.failed")] {
+        for lf in [completed, failed] {
             let expected = collapse_completed_sse(lf.as_bytes());
             for case in 0..cases {
                 let body = mixed(lf.as_bytes(), &mut rng, case % 2 == 0);

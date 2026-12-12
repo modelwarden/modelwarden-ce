@@ -15,6 +15,8 @@ use std::time::Duration;
 mod compatibility;
 
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_GIT_STATUS_LINES: usize = 200;
+const MAX_GIT_STATUS_BYTES: usize = 8 * 1024;
 
 /// The error text of a git inspection that ran past its timeout. Its
 /// blocking worker keeps its slot until it ends, so repeated timeouts can
@@ -154,8 +156,8 @@ fn inspect_repository(
         } else {
             line.push_str(&quoted_path(entry.path_bytes()));
         }
-        if lines >= super::MAX_FILE_LINES - 1
-            || output.len() + line.len() + TRUNCATED.len() > super::MAX_FILE_BYTES
+        if lines >= MAX_GIT_STATUS_LINES - 1
+            || output.len() + line.len() + TRUNCATED.len() > MAX_GIT_STATUS_BYTES
         {
             truncated = true;
             break;

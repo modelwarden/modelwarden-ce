@@ -198,7 +198,7 @@ async fn loopback_enforces_caps_and_blocked_prefixes_before_reads() {
     let root = unique_temp_dir("blocked");
     tokio::fs::create_dir_all(&root).await.unwrap();
     let file_path = root.join("big.txt");
-    tokio::fs::write(&file_path, "é".repeat(10_000))
+    tokio::fs::write(&file_path, "é".repeat(20_000))
         .await
         .unwrap();
 
@@ -211,7 +211,7 @@ async fn loopback_enforces_caps_and_blocked_prefixes_before_reads() {
         .read_file(&file_path.to_string_lossy())
         .await
         .unwrap();
-    assert!(capped.content.len() <= 8 * 1024);
+    assert!(capped.content.len() <= mw_wrapper::file_inspect::FileReadBounds::DEFAULT.max_bytes);
     assert!(capped.content.is_char_boundary(capped.content.len()));
 
     let error = wrapper

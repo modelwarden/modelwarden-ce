@@ -2,8 +2,10 @@
 //! owned, bounded metadata snapshot is exposed to the executable; repository
 //! helper configuration and the process environment are never inherited.
 
-use super::super::{MAX_FILE_BYTES, MAX_FILE_LINES};
-use super::{JudgeToolResponse, WrapperAccessError, quoted_path, unavailable};
+use super::{
+    JudgeToolResponse, MAX_GIT_STATUS_BYTES, MAX_GIT_STATUS_LINES, WrapperAccessError, quoted_path,
+    unavailable,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,7 +55,7 @@ async fn inspect(
         "--",
     ];
     // The literal pathspec is passed separately to preserve non-UTF8 paths.
-    let status = run(&prepared, &args, true, MAX_FILE_BYTES).await?;
+    let status = run(&prepared, &args, true, MAX_GIT_STATUS_BYTES).await?;
     let mut text = String::from_utf8(status.bytes).map_err(|_| unavailable())?;
     if status.truncated {
         text.push('\n');
@@ -289,8 +291,8 @@ fn trusted_command(prepared: &Prepared) -> Result<Command, WrapperAccessError> {
 fn cap_output(text: &str) -> String {
     let mut output = String::new();
     for (index, line) in text.lines().enumerate() {
-        if index >= MAX_FILE_LINES - 1
-            || output.len() + line.len() + TRUNCATED.len() + 2 > MAX_FILE_BYTES
+        if index >= MAX_GIT_STATUS_LINES - 1
+            || output.len() + line.len() + TRUNCATED.len() + 2 > MAX_GIT_STATUS_BYTES
         {
             output.push_str(TRUNCATED);
             return output;

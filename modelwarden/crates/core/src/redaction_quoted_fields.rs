@@ -121,11 +121,39 @@ static JSON_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A field's value: where it ends, what it is, and for a quoted string the run
-/// of backslashes before its opening quote and the quote.
+/// of backslashes before its opening quote and the quote. `descend` also covers
+/// closed Python-prefixed strings (`r"..."`, `b'...'`) so non-secret outer
+/// fields still descend into nested documents inside them.
 struct FieldValue {
     end: usize,
     kind: ValueKind,
     quoted: Option<(usize, u8)>,
+    descend: Option<(usize, u8)>,
+}
+
+/// If `rest` begins with a valid Python string literal prefix (`r`, `b`, `u`,
+/// `f`, `rb`, `br`, `rf`, `fr`, case-insensitive) followed by an optional
+/// backslash run and opening quote — and NOT immediately followed by a quoted
+/// field name (`FIELD_AHEAD`, e.g. `r"password":`) — return
+/// `(prefix_len, backslash_run, quote)`.
+fn python_prefix_before_quote(rest: &str) -> Option<(usize, usize, u8)> {
+    let bytes = rest.as_bytes();
+    let max_prefix = bytes.len().min(2);
+    for prefix_len in (1..=max_prefix).rev() {
+        if !bytes[..prefix_len].iter().all(u8::is_ascii_alphabetic)
+            || !crate::judge_mask::is_python_string_prefix(&rest[..prefix_len])
+        {
+            continue;
+        }
+        let after = &rest[prefix_len..];
+        let run = after.bytes().take_while(|&b| b == b'\\').count();
+        if let Some(&quote @ (b'"' | b'\'')) = after.as_bytes().get(run)
+            && !FIELD_AHEAD.is_match(after)
+        {
+            return Some((prefix_len, run, quote));
+        }
+    }
+    None
 }
 
 /// The value starting at `at`, read no further than `limit`. A quoted string,
@@ -157,6 +185,7 @@ fn field_value(text: &str, at: usize, limit: usize, level: usize) -> Option<Fiel
                     end: close + 1,
                     kind: ValueKind::Text,
                     quoted: Some((run, quote)),
+                    descend: Some((run, quote)),
                 });
             }
         }
@@ -165,9 +194,39 @@ fn field_value(text: &str, at: usize, limit: usize, level: usize) -> Option<Fiel
                 end: at,
                 kind: ValueKind::Container,
                 quoted: None,
+                descend: None,
             });
         }
         _ => {}
+    }
+    if let Some((prefix_len, quote_run, quote)) = python_prefix_before_quote(rest) {
+        if let Some(close) = closing_quote(
+            &text[..limit],
+            at + prefix_len + quote_run + 1,
+            quote,
+            quote_run,
+        ) {
+            return Some(FieldValue {
+                end: close + 1,
+                kind: ValueKind::Text,
+                quoted: None,
+                descend: Some((quote_run, quote)),
+            });
+        }
+        let after_open = prefix_len + quote_run + 1;
+        let ends_run = |c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']');
+        let tail_len = match level {
+            0 => rest[after_open..]
+                .find(ends_run)
+                .unwrap_or(rest.len() - after_open),
+            level => unclosed_run_end(&rest[after_open..], level),
+        };
+        return Some(FieldValue {
+            end: at + after_open + tail_len,
+            kind: ValueKind::Text,
+            quoted: None,
+            descend: None,
+        });
     }
     let ends_run = |c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']');
     let stop = rest
@@ -178,6 +237,7 @@ fn field_value(text: &str, at: usize, limit: usize, level: usize) -> Option<Fiel
             end: at + stop,
             kind: ValueKind::Literal,
             quoted: None,
+            descend: None,
         });
     }
     let len = if matches!(rest.as_bytes().get(run), Some(b'"' | b'\'')) {
@@ -192,6 +252,7 @@ fn field_value(text: &str, at: usize, limit: usize, level: usize) -> Option<Fiel
         end: at + len,
         kind: ValueKind::Text,
         quoted: None,
+        descend: None,
     })
 }
 
@@ -326,6 +387,9 @@ pub struct QuotedField<'t> {
     pub raw: &'t str,
     /// Where the value starts in the text.
     pub at: usize,
+    /// Upper byte bound of the enclosing string (or `text.len()` at depth 0)
+    /// so decisions never scan past the current string's closing quote.
+    pub limit: usize,
     /// For a quoted string, the backslashes before each of its quotes.
     pub escapes: Option<usize>,
 }
@@ -420,10 +484,11 @@ pub fn scan_quoted_fields<'t>(
             kind: value.kind,
             raw: &text[at..value.end],
             at,
+            limit,
             escapes: value.quoted.map(|(k, _)| k),
         };
         match decide(&field) {
-            FieldAction::Descend => match value.quoted {
+            FieldAction::Descend => match value.descend {
                 Some((k, quote)) => inside.push(Inside {
                     limit: value.end - 1 - k,
                     end: value.end,
@@ -455,13 +520,49 @@ pub fn scan_quoted_fields<'t>(
     Cow::Owned(out)
 }
 
+/// If `text[at..limit]` starts with a Python raw string prefix (`r"`, `r'`,
+/// `rb"`, `br'`, etc.) closed on the same line within `limit` whose body is a
+/// regular expression, return `true` so Judge file surfaces keep the regex
+/// readable. Never reads past `limit` so an unclosed `r'` inside a JSON string
+/// cannot bleed into a following field.
+fn is_python_raw_regex_at(text: &str, at: usize, limit: usize) -> bool {
+    let rest = &text[at..limit];
+    let bytes = rest.as_bytes();
+    let prefix_len = bytes
+        .iter()
+        .take(2)
+        .take_while(|&&b| matches!(b, b'r' | b'R' | b'b' | b'B' | b'u' | b'U'))
+        .count();
+    if prefix_len == 0 || !rest[..prefix_len].contains(['r', 'R']) {
+        return false;
+    }
+    let Some(&quote) = bytes.get(prefix_len).filter(|&&b| b == b'"' || b == b'\'') else {
+        return false;
+    };
+    let mut pos = prefix_len + 1;
+    let mut backslashes = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\r' | b'\n' => return false,
+            b'\\' => backslashes += 1,
+            b if b == quote && backslashes.is_multiple_of(2) => {
+                return crate::secret_corpus::is_python_raw_regex_literal(&rest[..=pos]);
+            }
+            _ => backslashes = 0,
+        }
+        pos += 1;
+    }
+    false
+}
+
 /// `text` with the value of every quoted field [`masks_field`] takes masked
 /// ([`scan_quoted_fields`]).
 ///
 /// On a file's contents shown to the judge ([`Operators::Keep`]) the value is
-/// masked as the field rules mask it there: a blank quoted value and a value
-/// holding an operator that starts at a closing quote stay, and a value holding
-/// an operator keeps it ([`file_mask`]).
+/// masked as the field rules mask it there: excluded judge names, paths/URLs,
+/// shell expressions, Python raw regex literals, non-literal code expressions,
+/// blank quoted values, and values holding an operator that starts at a
+/// closing quote stay; a value holding an operator keeps it ([`file_mask`]).
 pub(super) fn mask_quoted_fields<'t>(
     text: &'t str,
     context: &RedactionContext,
@@ -474,30 +575,60 @@ pub(super) fn mask_quoted_fields<'t>(
         }
         match operators {
             Operators::Mask => FieldAction::Replace(MASK.to_owned()),
-            Operators::Keep
+            Operators::Keep => {
+                let lower_name = field.name.to_ascii_lowercase().replace('-', "_");
+                let capability_url_name = (lower_name.ends_with("_url")
+                    || lower_name.ends_with("_uri"))
+                    && !REFERENCE_NAME.is_match(field.name);
+                if crate::secret_corpus::is_excluded_judge_name(field.name) && !capability_url_name
+                {
+                    return FieldAction::Descend;
+                }
                 if blank_quoted(field.raw)
                     || holds_operator(field.raw)
-                        && opens_at_closing_quote(&mut scan, text, field.at, field.raw) =>
-            {
-                FieldAction::Leave
-            }
-            // An earlier pass's cut ([`shell_cut`]): its mask, then the command it
-            // left readable, glued (`<redacted>;date +%s`). The keyed pass reads
-            // that as one bare value. The mask stays, and the scan reads on right
-            // after it, as the cut did, so a field glued after it is read too.
-            Operators::Keep if field.raw.strip_prefix(MASK).is_some_and(runs_a_command) => {
-                FieldAction::ReplaceHead {
-                    len: MASK.len(),
-                    with: MASK.to_owned(),
+                        && opens_at_closing_quote(&mut scan, text, field.at, field.raw)
+                {
+                    return FieldAction::Leave;
                 }
+                // An earlier pass's cut ([`shell_cut`]): its mask, then the command it
+                // left readable, glued (`<redacted>;date +%s`). The keyed pass reads
+                // that as one bare value. The mask stays, and the scan reads on right
+                // after it, as the cut did, so a field glued after it is read too.
+                if field.raw.strip_prefix(MASK).is_some_and(runs_a_command) {
+                    return FieldAction::ReplaceHead {
+                        len: MASK.len(),
+                        with: MASK.to_owned(),
+                    };
+                }
+                if let Some(len) = shell_cut(&mut scan, text, field) {
+                    return FieldAction::ReplaceHead {
+                        len,
+                        with: file_mask(&field.raw[..len]),
+                    };
+                }
+                let inner = field.inner();
+                let single_quoted = match field.escapes {
+                    Some(k) => field.raw.as_bytes().get(k) == Some(&b'\''),
+                    None => field.raw.starts_with('\''),
+                };
+                if crate::secret_corpus::looks_like_path_or_url(inner)
+                    || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                {
+                    return FieldAction::Leave;
+                }
+                if field.escapes.is_none() {
+                    if is_python_raw_regex_at(text, field.at, field.limit) {
+                        return FieldAction::Leave;
+                    }
+                    let trailing = &text[field.at + field.raw.len()..field.limit];
+                    if field.kind != ValueKind::Literal
+                        && crate::judge_mask::is_code_expression_rhs(field.raw, trailing)
+                    {
+                        return FieldAction::Leave;
+                    }
+                }
+                FieldAction::Replace(file_mask(field.raw))
             }
-            Operators::Keep => match shell_cut(&mut scan, text, field) {
-                Some(len) => FieldAction::ReplaceHead {
-                    len,
-                    with: file_mask(&field.raw[..len]),
-                },
-                None => FieldAction::Replace(file_mask(field.raw)),
-            },
         }
     })
 }

@@ -391,7 +391,9 @@ fn installs_read_the_manifest_and_project_config() {
         for command in ["npm install", "pnpm install"] {
             assert_eq!(
                 run(&engine, dir.path(), command).unwrap_or_default(),
-                format!("{REASON}: {command}: the project has {name}"),
+                format!(
+                    "{REASON}: {command}: the project has {name} (presence only; contents not inspected)"
+                ),
                 "{name}"
             );
         }
@@ -399,7 +401,7 @@ fn installs_read_the_manifest_and_project_config() {
         let dir = project(&[("proj/package.json", plain), (name, text)]);
         let reason = run(&engine, &dir.path().join("proj"), "npm install").unwrap_or_default();
         assert!(
-            reason.ends_with(&format!("a folder above the project has {name}")),
+            reason.contains(&format!("the folder 1 level above the project has {name}")),
             "{name}: {reason}"
         );
     }
@@ -621,6 +623,81 @@ fn script_bodies_and_their_hooks_are_read_as_recipe_lines() {
     }
 }
 
+#[test]
+fn package_config_reports_its_observed_location_without_disclosing_values() {
+    use super::super::configured::set_for_test;
+
+    let engine = HeuristicEngine::new();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    // Vary the directory layout, package manager, script name and config
+    // file. The same file in HOME must be identified the same way whether
+    // the checkout is inside HOME or elsewhere.
+    for seed in 0..64_u32 {
+        let depth = 1 + (seed % 4) as usize;
+        let in_home = seed & 4 != 0;
+        let tool = if seed & 8 == 0 { "npm" } else { "pnpm" };
+        let name = if seed & 16 == 0 {
+            ".npmrc"
+        } else {
+            ".yarnrc.yml"
+        };
+        let base = if in_home {
+            home.clone()
+        } else {
+            root.path().join("projects")
+        };
+        let project = (0..depth).fold(base, |p, i| p.join(format!("level-{i}")));
+        let script = format!("check-{seed}");
+        let manifest = json!({"name": "example", "scripts": {&script: "echo ok"}});
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), manifest.to_string()).unwrap();
+        let sensitive = "synthetic-private-value";
+        set_for_test(Some(home.clone()), None);
+        let command = format!("{tool} run {script}");
+        assert_eq!(
+            run(&engine, &project, &command),
+            None,
+            "seed={seed}, no config"
+        );
+        let (location, expected) = if seed & 32 == 0 {
+            (home.clone(), "the home folder".to_owned())
+        } else {
+            let distance = if in_home { depth - 1 } else { depth };
+            let label = match distance {
+                0 => "the project".to_owned(),
+                1 => "the folder 1 level above the project".to_owned(),
+                n => format!("the folder {n} levels above the project"),
+            };
+            (
+                project.ancestors().nth(distance).unwrap().to_path_buf(),
+                label,
+            )
+        };
+        let config = location.join(name);
+        std::fs::write(&config, format!("script-shell={sensitive}\n")).unwrap();
+        let reason = run(&engine, &project, &command)
+            .unwrap_or_else(|| panic!("seed={seed}: a present configuration must reach the judge"));
+        assert!(
+            reason.contains(&format!("{expected} has {name}")),
+            "seed={seed}: {reason}"
+        );
+        assert!(
+            !reason.contains(sensitive),
+            "seed={seed}: configuration value disclosed"
+        );
+        std::fs::write(&config, "progress=false\n").unwrap();
+        assert_eq!(
+            run(&engine, &project, &command).as_deref(),
+            Some(reason.as_str()),
+            "seed={seed}: a presence-only check cannot attest to the file's contents"
+        );
+        std::fs::remove_file(config).unwrap();
+        set_for_test(None, None);
+    }
+}
+
 /// npm and pnpm put `node_modules/.bin` of the folder and each folder above
 /// first on a script's `PATH` (probed), and tool config is read from above
 /// the project too (review #27918 item 3).
@@ -669,8 +746,8 @@ fn script_runs_read_tool_config_and_programs_above_the_project() {
     ] {
         for (place, said) in [
             ("a/proj/", "the project has"),
-            ("a/", "a folder above the project has"),
-            ("", "a folder above the project has"),
+            ("a/", "the folder 1 level above the project has"),
+            ("", "the folder 2 levels above the project has"),
         ] {
             let file = format!("{place}{name}");
             let dir = project(&[("a/proj/package.json", manifest), (&file, "")]);
@@ -678,7 +755,9 @@ fn script_runs_read_tool_config_and_programs_above_the_project() {
                 assert_eq!(
                     run(&engine, &dir.path().join("a/proj"), &format!("{tool} test"))
                         .unwrap_or_default(),
-                    format!("{REASON}: {tool} test: {said} {name}"),
+                    format!(
+                        "{REASON}: {tool} test: {said} {name} (presence only; contents not inspected)"
+                    ),
                     "{file}"
                 );
             }
@@ -723,7 +802,9 @@ fn user_config_and_package_manager_are_read() {
         for command in commands {
             assert_eq!(
                 run(&engine, dir.path(), command).unwrap_or_default(),
-                format!("{REASON}: {command}: the home folder has {name}"),
+                format!(
+                    "{REASON}: {command}: the home folder has {name} (presence only; contents not inspected)"
+                ),
                 "{name}"
             );
         }
@@ -734,7 +815,9 @@ fn user_config_and_package_manager_are_read() {
     for command in commands {
         assert_eq!(
             run(&engine, dir.path(), command).unwrap_or_default(),
-            format!("{REASON}: {command}: the home folder has .npmrc"),
+            format!(
+                "{REASON}: {command}: the home folder has .npmrc (presence only; contents not inspected)"
+            ),
             "a dangling link"
         );
     }
@@ -746,7 +829,9 @@ fn user_config_and_package_manager_are_read() {
         for command in commands {
             assert_eq!(
                 run(&engine, dir.path(), command).unwrap_or_default(),
-                format!("{REASON}: {command}: the user's config folder has pnpm/{file}"),
+                format!(
+                    "{REASON}: {command}: the user's config folder has pnpm/{file} (presence only; contents not inspected)"
+                ),
             );
         }
     }

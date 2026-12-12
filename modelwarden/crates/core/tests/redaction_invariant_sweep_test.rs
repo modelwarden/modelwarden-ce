@@ -2852,3 +2852,410 @@ fn judge_mask_preserves_unquoted_zero_arg_code_calls_while_masking_secrets() {
         );
     }
 }
+
+/// Bug 2 deterministic seeded property/invariant sweep: verifies benign
+/// Python/JS code expressions, `context_token_budget=32000` / compound
+/// telemetry keys, regex-pattern names/values (including exact Dec 10 event
+/// `80cae7f0` lines), and `Bearer` regex/placeholder shapes stay readable on
+/// Judge surfaces while real credentials, JWTs, PEM keys, `Bearer` tokens,
+/// quoted non-regex string literals, and JSON `Value::Number` under secret
+/// containers NEVER survive any redaction surface.
+#[test]
+fn sweep_bug2_code_expressions_telemetry_and_real_secrets() {
+    let seed = sweep_setting("MW_SWEEP_SEED", 20261211);
+    let cases = sweep_setting("MW_SWEEP_CASES", 180);
+    let mut rng = SplitMix64(seed);
+    let dlp = judge_dlp();
+    let default_keys: Vec<String> = ["api_key", "token", "secret", "password", "authorization"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    // 0. Exact Dec 10 event `80cae7f0` regression lines + `context_token_budget=32000`.
+    let event_80cae7f0 = concat!(
+        "\"windows_credential_sweep_new\": r\"(?i)...HKLM\\\\(?:SAM|SYSTEM|SECURITY)\",\n",
+        "\"windows_lolbin_download_exec\": r\"(?i)...[A-Za-z0-9+/=]{20,}\",\n",
+        "context_token_budget=32000\n",
+    );
+    for (surface, out) in [
+        (
+            "mask_judged_text",
+            mask_judged_text(event_80cae7f0, &default_keys, &dlp),
+        ),
+        (
+            "redact_file_text_with_keys",
+            redact_file_text_with_keys(event_80cae7f0, &default_keys),
+        ),
+        (
+            "redact_file_text_with_keys_base",
+            redact_file_text_with_keys_base(event_80cae7f0, &default_keys),
+        ),
+    ] {
+        assert_eq!(
+            out, event_80cae7f0,
+            "seed={seed}: {surface} over-redacted event 80cae7f0 / context_token_budget: {out:?}"
+        );
+    }
+    let arg_80cae7f0 = serde_json::json!({ "content": event_80cae7f0 });
+    let masked_80cae7f0 =
+        mw_core::judge_mask::mask_judged_arguments(&arg_80cae7f0, &default_keys, &dlp);
+    assert_eq!(
+        masked_80cae7f0["content"].as_str(),
+        Some(event_80cae7f0),
+        "seed={seed}: mask_judged_arguments over-redacted event 80cae7f0: {masked_80cae7f0}"
+    );
+
+    let secret_vars = [
+        "token",
+        "api_token",
+        "api_key",
+        "password",
+        "secret",
+        "credential",
+    ];
+    let telemetry_prefixes = ["context", "prompt", "output", "judge", "session", "max"];
+    let telemetry_suffixes = [
+        "budget", "limit", "count", "usage", "max", "min", "total", "used",
+    ];
+    let regex_name_suffixes = ["_re", "_regex", "_pattern", "_pat"];
+    let code_exprs = [
+        r#"data.get("token")"#,
+        r#"re.compile(r"(?i)bearer\s+\S+")"#,
+        "parts[0]",
+        "cfg.api_token",
+        "obj.attr",
+        "a.b()",
+        "a[b]",
+        "None",
+        "True",
+        "False",
+        "null",
+        "undefined",
+        "true",
+        "false",
+        "self",
+        "this",
+        "cls",
+        "32000",
+        "0",
+    ];
+    let bearer_placeholders = [
+        "Bearer [A-Za-z0-9+/=]{20,}",
+        r"Bearer \S+",
+        r"Bearer \w+",
+        "Bearer <token>",
+        "Bearer access_token",
+    ];
+
+    for case in 0..cases {
+        // A. Compound telemetry keys NEVER turn into `<redacted>`.
+        let pref = rng.pick(&telemetry_prefixes);
+        let suff = rng.pick(&telemetry_suffixes);
+        let num = 100 + rng.below(65_000);
+        let telem_line = format!("{pref}_token_{suff}={num}");
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(&telem_line, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(&telem_line, &default_keys),
+            ),
+            (
+                "redact_text_with_keys",
+                redact_text_with_keys(&telem_line, &default_keys),
+            ),
+        ] {
+            assert_eq!(
+                out, telem_line,
+                "seed={seed} case={case}: {surface} over-redacted telemetry key {telem_line:?} -> {out:?}"
+            );
+        }
+
+        // B. Benign Python/JS code expressions + call punctuation preserved on Judge surfaces.
+        let var = rng.pick(&secret_vars);
+        let expr = rng.pick(&code_exprs);
+        let code_line = format!("{var} = {expr}");
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(&code_line, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(&code_line, &default_keys),
+            ),
+        ] {
+            assert_eq!(
+                out, code_line,
+                "seed={seed} case={case}: {surface} mutated benign code {code_line:?} -> {out:?}"
+            );
+        }
+
+        // Call-site bare capture stops at `,` and `)`: `fn(token=val, y=1)` never eats `, y=1)`.
+        let raw_val = format!("fx{}", rng.word(ALNUM, 10, 14));
+        let call_line = format!("fn({var}={raw_val}, y=1)");
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(&call_line, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(&call_line, &default_keys),
+            ),
+        ] {
+            assert!(
+                !out.contains(&raw_val) && out.contains(", y=1)"),
+                "seed={seed} case={case}: {surface} corrupted call punctuation on {call_line:?} -> {out:?}"
+            );
+        }
+
+        // Regex-named judge exclusions (`_re`, `_regex`, `_pattern`, `_pat`) stay readable.
+        let rsuf = rng.pick(&regex_name_suffixes);
+        let rline = format!(r#""{var}{rsuf}": r"(?i)(?:key|pass)\s*=\s*\S+""#);
+        let out_r = redact_file_text_with_keys(&rline, &default_keys);
+        assert_eq!(
+            out_r, rline,
+            "seed={seed} case={case}: regex-named field over-redacted: {rline:?} -> {out_r:?}"
+        );
+
+        // Bearer regex / code placeholders stay readable.
+        let bp = rng.pick(&bearer_placeholders);
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(bp, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(bp, &default_keys),
+            ),
+        ] {
+            assert_eq!(
+                out, bp,
+                "seed={seed} case={case}: {surface} over-redacted bearer placeholder {bp:?} -> {out:?}"
+            );
+        }
+
+        // C. REAL credentials MUST NEVER survive any surface (Judge or Zero-Leak Audit).
+        let rand_secret = format!("Zy9{}", rng.word(ALNUM, 12, 18));
+        let sk = format!("sk-proj-{}", rng.word(ALNUM, 20, 28));
+        let akia = format!(
+            "AKIA{}",
+            rng.word("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 16, 16)
+        );
+        let jwt = format!(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI{}\".{}",
+            rng.word(ALNUM, 12, 16),
+            rng.word(ALNUM, 16, 22)
+        )
+        .replace('"', "");
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            rng.word(ALNUM, 24, 32)
+        );
+        let secret_cases = [
+            (format!("API_KEY={rand_secret}"), rand_secret.clone()),
+            (format!("password={rand_secret}"), rand_secret.clone()),
+            (format!(r#"api_key = "{rand_secret}""#), rand_secret.clone()),
+            (format!("Bearer {jwt}"), jwt.clone()),
+            (format!("Bearer {sk}"), sk.clone()),
+            (format!("token={akia}"), akia.clone()),
+            (pem.clone(), pem[28..44].to_string()),
+        ];
+        for (input, needle) in secret_cases {
+            for (surface, out) in [
+                (
+                    "mask_judged_text",
+                    mask_judged_text(&input, &default_keys, &dlp),
+                ),
+                (
+                    "redact_file_text_with_keys",
+                    redact_file_text_with_keys(&input, &default_keys),
+                ),
+                (
+                    "redact_text_with_keys",
+                    redact_text_with_keys(&input, &default_keys),
+                ),
+            ] {
+                assert!(
+                    !out.contains(&needle),
+                    "seed={seed} case={case}: {surface} LEAKED {needle:?} in {input:?} -> {out:?}"
+                );
+            }
+        }
+
+        // JSON `Value::Number` under `in_secret_container` MUST stay masked in `mask_judged_arguments`.
+        let pin = 100_000_000u64 + (rng.next() % 899_999_999);
+        let json_secret = serde_json::json!({
+            "secrets": [pin],
+            "password": pin,
+        });
+        let masked_json =
+            mw_core::judge_mask::mask_judged_arguments(&json_secret, &default_keys, &dlp);
+        let rendered = masked_json.to_string();
+        assert!(
+            !rendered.contains(&pin.to_string()),
+            "seed={seed} case={case}: JSON secret container/field number LEAKED {pin}: {rendered}"
+        );
+    }
+
+    // D. Positive allowlist for plural `*_tokens` telemetry keys:
+    //    Multi-token security keys MUST stay masked under Zero-Leak (`Operators::Mask`)
+    //    AND Judge surfaces, while known LLM/metering plural `*_tokens` keys stay visible.
+    let secret_plural_token_keys = [
+        "used_reset_tokens",
+        "used_recovery_tokens",
+        "used_invite_tokens",
+        "total_admin_tokens",
+        "max_csrf_tokens",
+        "max_jwt_tokens",
+        "total_github_tokens",
+        "min_signing_tokens",
+    ];
+    for key in secret_plural_token_keys {
+        let secret_val = format!("tok_{}", rng.word(ALNUM, 12, 16));
+        let assign_line = format!("{key}={secret_val}");
+        let json_line = format!(r#"{{"{key}": "{secret_val}"}}"#);
+        let json_val = serde_json::json!({ key: secret_val });
+        for (surface, out) in [
+            ("redact_text(assign)", redact_text(&assign_line)),
+            (
+                "redact_text_with_keys(assign)",
+                redact_text_with_keys(&assign_line, &default_keys),
+            ),
+            ("redact_text(json)", redact_text(&json_line)),
+            (
+                "redact_text_with_keys(json)",
+                redact_text_with_keys(&json_line, &default_keys),
+            ),
+            (
+                "redact_json",
+                redact_json(&json_val, &default_keys).to_string(),
+            ),
+            (
+                "redact_file_text_with_keys(assign)",
+                redact_file_text_with_keys(&assign_line, &default_keys),
+            ),
+            (
+                "redact_file_text_with_keys(json)",
+                redact_file_text_with_keys(&json_line, &default_keys),
+            ),
+            (
+                "mask_judged_text(assign)",
+                mask_judged_text(&assign_line, &default_keys, &dlp),
+            ),
+            (
+                "mask_judged_text(json)",
+                mask_judged_text(&json_line, &default_keys, &dlp),
+            ),
+        ] {
+            assert!(
+                !out.contains(&secret_val),
+                "seed={seed}: {surface} LEAKED multi-token security key {key:?}: {out:?}"
+            );
+        }
+    }
+    for benign_plural in [
+        "max_tokens=4096",
+        "max_output_tokens=8192",
+        "total_reasoning_tokens=1536",
+        "used_prompt_tokens=2048",
+        "max_context_tokens=32000",
+        "cached_input_tokens=512",
+    ] {
+        assert_eq!(
+            redact_text_with_keys(benign_plural, &default_keys),
+            benign_plural,
+            "seed={seed}: benign LLM plural token telemetry over-redacted"
+        );
+        assert_eq!(
+            redact_file_text_with_keys(benign_plural, &default_keys),
+            benign_plural,
+            "seed={seed}: benign LLM plural token telemetry over-redacted on Judge surface"
+        );
+    }
+
+    // E. Cross-field `is_python_raw_regex_at` limit boundary & `level > 0`
+    //    Python string prefix secret literals:
+    //    1. Unclosed `r'` inside a JSON string MUST NOT scan past the string's
+    //       closing quote into a later field (`"other": "' \\s*'"`).
+    let cross_field = r#"{"log": "{'token': r'MY_SECRET", "other": "' \s*'}"}"#;
+    for (surface, out) in [
+        (
+            "redact_file_text_with_keys",
+            redact_file_text_with_keys(cross_field, &default_keys),
+        ),
+        (
+            "redact_text_with_keys",
+            redact_text_with_keys(cross_field, &default_keys),
+        ),
+    ] {
+        assert!(
+            !out.contains("MY_SECRET"),
+            "seed={seed}: {surface} LEAKED cross-field unclosed raw string secret: {out:?}"
+        );
+        assert!(
+            out.contains(r#""other": "' \s*'}"#),
+            "seed={seed}: {surface} corrupted following JSON field: {out:?}"
+        );
+    }
+
+    //    2. Non-regex `b'...'`, `r'...'`, and interpolation-free `f'...'` secret
+    //       literals MUST NEVER be spared at `level > 0` or top-level under
+    //       `Operators::Keep` or `Operators::Mask`.
+    for prefix in [
+        "b", "B", "r", "R", "u", "U", "f", "F", "rb", "br", "rf", "fr",
+    ] {
+        let secret_val = format!("MyRealSecret{}", rng.word(ALNUM, 8, 12));
+        let nested_json = format!(r#"{{"log": "{{'token': {prefix}'{secret_val}'}}"}}"#);
+        let top_assign = format!("token = {prefix}'{secret_val}'");
+        for (label, input) in [("nested_json", &nested_json), ("top_assign", &top_assign)] {
+            for (surface, out) in [
+                (
+                    "redact_file_text_with_keys",
+                    redact_file_text_with_keys(input, &default_keys),
+                ),
+                (
+                    "mask_judged_text",
+                    mask_judged_text(input, &default_keys, &dlp),
+                ),
+                (
+                    "redact_text_with_keys",
+                    redact_text_with_keys(input, &default_keys),
+                ),
+            ] {
+                assert!(
+                    !out.contains(&secret_val),
+                    "seed={seed}: {surface} ({label}, prefix={prefix}) LEAKED {secret_val:?}: {out:?}"
+                );
+            }
+        }
+    }
+
+    //    3. Genuine raw regexes and interpolated f-strings stay readable on Judge surfaces.
+    let nested_raw_regex = r#"{"log": "{'token': r'(?i)HKLM\\\\(?:SAM|SYSTEM)'}"}"#;
+    assert_eq!(
+        redact_file_text_with_keys(nested_raw_regex, &default_keys),
+        nested_raw_regex,
+        "seed={seed}: genuine nested raw regex over-redacted"
+    );
+    let interp_fstring = r#"token = f"Bearer {user_token}""#;
+    for (surface, out) in [
+        (
+            "redact_file_text_with_keys",
+            redact_file_text_with_keys(interp_fstring, &default_keys),
+        ),
+        (
+            "mask_judged_text",
+            mask_judged_text(interp_fstring, &default_keys, &dlp),
+        ),
+    ] {
+        assert_eq!(
+            out, interp_fstring,
+            "seed={seed}: {surface} over-redacted interpolated f-string: {out:?}"
+        );
+    }
+}

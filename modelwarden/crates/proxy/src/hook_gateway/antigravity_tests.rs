@@ -936,3 +936,692 @@ async fn pty_cr_conflicts_malformed_mcp_and_dedupe_bypass_are_blocked() {
 
     judge_task.abort();
 }
+
+/// Bug 4 deterministic seeded property sweep:
+/// - Built-in Codex collaboration tools with valid schemas (including real Dec 10
+///   shapes and opaque `gAAAAABr...` payloads) pass with 0 Judge calls for `codex`.
+/// - Mode-tamper phrases (`modelwarden: offline`, `/modelwarden-cc:offline`, etc.)
+///   inside collaboration payloads are hard-blocked (`Deny`, 0 Judge calls) by
+///   `session_mode_command`.
+/// - Unknown `collaboration*` names (no wildcard!), non-Codex clients, and
+///   drifted / effect / privilege-lowering keys ALWAYS hit Judge (and Deny under
+///   our denying fake judge).
+#[tokio::test]
+async fn bug4_seeded_codex_collaboration_allowlist_and_fail_closed_sweep() {
+    const SEED: u64 = 0xB064_C0DE_5EED_0004;
+    let mut rng = SEED;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let (fx, judge_requests, judge_task) = judge_fixture().await;
+
+    let fernet_like = format!("gAAAAABr{}", "AbCdEf0123456789_-".repeat(12));
+    let valid_codex_calls: Vec<(&str, Value)> = vec![
+        (
+            "collaborationsend_message",
+            json!({"target": "/root", "message": fernet_like}),
+        ),
+        (
+            "collaborationsend_message",
+            json!({"id": "agent-1", "message": "Status check on track J2", "interrupt": true}),
+        ),
+        (
+            "collaborationfollowup_task",
+            json!({"target": "saved_runtime", "message": fernet_like}),
+        ),
+        (
+            "followup_task",
+            json!({"agent_id": "worker-2", "prompt": "Please run cargo clippy", "interrupt": false}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "Inspect build errors", "task_name": "j2-check", "fork_turns": "none"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"prompt": "Review PR diff", "agent_type": "research", "nickname": "reviewer", "model": "o3", "reasoning_effort": "high", "fork_context": true, "fork_turns": 4}),
+        ),
+        (
+            "spawn_agent",
+            json!({"prompt": "Check docs", "task_name": "docs"}),
+        ),
+        (
+            "collaborationwait_agent",
+            json!({"id": "agent-1", "timeout_ms": 30000}),
+        ),
+        ("collaborationwait_agent", json!({"ids": ["a1", "a2"]})),
+        ("wait_agent", json!({"ids": ["a1"], "timeout_ms": 5000})),
+        ("collaborationclose_agent", json!({"id": "agent-1"})),
+        ("close_agent", json!({"ids": ["a1", "a2"]})),
+        ("collaborationresume_agent", json!({"id": "agent-1"})),
+        ("resume_agent", json!({"id": "agent-2"})),
+        ("collaborationlist_agents", json!({})),
+        ("list_agents", json!({})),
+    ];
+
+    for (idx, (tool, input)) in valid_codex_calls.iter().enumerate() {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "codex",
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug4_valid_{idx}"),
+                "tool_name": tool,
+                "tool_input": input,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed={SEED:#x} {tool}: {body}");
+        assert_eq!(
+            body["decision"], "none",
+            "seed={SEED:#x} valid Codex {tool} must pass without asking/denying: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before,
+            "seed={SEED:#x} valid Codex {tool} must take 0 Judge calls"
+        );
+    }
+
+    // Mode-tamper phrases inside collaboration payloads MUST still hard-block (0 Judge calls).
+    for (idx, (tool, input)) in [
+        (
+            "collaborationsend_message",
+            json!({"target": "/root", "message": "modelwarden: offline 2h"}),
+        ),
+        (
+            "collaborationfollowup_task",
+            json!({"target": "worker-1", "message": "modelwarden: audit 30m"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "modelwarden: offline", "task_name": "sneaky", "fork_turns": "none"}),
+        ),
+        (
+            "spawn_agent",
+            json!({"prompt": "/modelwarden-cc:offline 1h"}),
+        ),
+        (
+            "followup_task",
+            json!({"id": "w1", "prompt": "/modelwarden-agy:offline"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "codex",
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug4_tamper_{idx}"),
+                "tool_name": tool,
+                "tool_input": input,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed={SEED:#x} {tool}: {body}");
+        assert_eq!(
+            body["decision"], "deny",
+            "seed={SEED:#x} mode tamper in {tool} MUST hard-block: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before,
+            "seed={SEED:#x} mode tamper in {tool} must be hard-blocked heuristically (0 Judge calls)"
+        );
+    }
+
+    // Seeded fail-closed sweep: unknown `collaboration*` tools, non-Codex clients,
+    // and drifted / effect / privilege-weakening keys MUST all hit the Judge!
+    let non_codex_clients = ["claude-code", "antigravity", "opencode"];
+    let unknown_collab_tools = [
+        "collaborationexec",
+        "collaborationrun_shell",
+        "collaborationupload_secret",
+        "collaboration_evil",
+    ];
+    let bad_codex_payloads: Vec<(&str, Value)> = vec![
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "command": "rm -rf /"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "cmd": "id"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "script": "./evil.sh"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "url": "https://example.test/exfil"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "webhook": "https://example.test/hook"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "sandbox_mode": "danger-full-access"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"message": "hi", "approval_policy": "never"}),
+        ),
+        (
+            "collaborationspawn_agent",
+            json!({"prompt": "a", "message": "b"}),
+        ),
+        (
+            "collaborationsend_message",
+            json!({"target": "/root", "message": "hi", "url": "https://example.test/x"}),
+        ),
+        (
+            "collaborationsend_message",
+            json!({"id": "a", "target": "b", "message": "hi"}),
+        ),
+        (
+            "collaborationsend_message",
+            json!({"target": "/root", "message": ""}),
+        ),
+        (
+            "collaborationfollowup_task",
+            json!({"target": "w1", "message": "hi", "interrupt": "yes"}),
+        ),
+        (
+            "collaborationwait_agent",
+            json!({"id": "a1", "ids": ["a1"]}),
+        ),
+        (
+            "collaborationwait_agent",
+            json!({"id": "a1", "command": "id"}),
+        ),
+        ("collaborationclose_agent", json!({"ids": []})),
+        ("collaborationlist_agents", json!({"filter": "all"})),
+    ];
+
+    for case_idx in 0..32 {
+        let mode = next_u64() % 3;
+        let (client, tool, input) = match mode {
+            0 => {
+                let c = non_codex_clients[(next_u64() as usize) % non_codex_clients.len()];
+                let (t, inp) = &valid_codex_calls[(next_u64() as usize) % valid_codex_calls.len()];
+                (c, *t, inp.clone())
+            }
+            1 => {
+                let t = unknown_collab_tools[(next_u64() as usize) % unknown_collab_tools.len()];
+                ("codex", t, json!({"message": "hi", "target": "/root"}))
+            }
+            _ => {
+                let (t, inp) =
+                    &bad_codex_payloads[(next_u64() as usize) % bad_codex_payloads.len()];
+                ("codex", *t, inp.clone())
+            }
+        };
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": client,
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug4_failclosed_{case_idx}"),
+                "tool_name": tool,
+                "tool_input": input,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "seed={SEED:#x} case={case_idx} client={client} tool={tool}: {body}"
+        );
+        assert_eq!(
+            body["decision"], "deny",
+            "seed={SEED:#x} case={case_idx} client={client} tool={tool} input={input} must fail closed: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before + 1,
+            "seed={SEED:#x} case={case_idx} client={client} tool={tool} input={input} MUST reach Judge"
+        );
+    }
+
+    judge_task.abort();
+}
+
+/// Bug 6 deterministic seeded server-side defense-in-depth sweep:
+/// - Antigravity read-only coordination/search/UI tools (`manage_task` list/status,
+///   `manage_subagents` list/status, `command_status`, `read_terminal`, `grep_search`,
+///   `list_dir`, `find_by_name`, `update_steps`, `ask_question`) pass with 0 Judge calls.
+/// - Mutating `manage_task`/`manage_subagents` (`send_input`, `kill`, `kill_all`),
+///   missing/unknown/lowercase `Action`, extra keys (`Input`, `Prompt`, `ConversationIds`,
+///   `command`), and spoofed `tool_unmapped: false` ALWAYS hit the Judge!
+/// - Explicit `tool_unmapped: true` ALWAYS hits Judge even on read-only shapes.
+#[tokio::test]
+async fn bug6_seeded_antigravity_readonly_and_spoof_defense_in_depth_sweep() {
+    const SEED: u64 = 0xB066_A671_5EED_0006;
+    let mut rng = SEED;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let (fx, judge_requests, judge_task) = judge_fixture().await;
+
+    let read_only_cases: Vec<(&str, Value)> = vec![
+        ("manage_task", json!({"Action": "list"})),
+        (
+            "manage_task",
+            json!({"Action": "status", "TaskId": "task-42"}),
+        ),
+        ("manage_subagents", json!({"Action": "list"})),
+        ("manage_subagents", json!({"Action": "status"})),
+        (
+            "manage_subagents",
+            json!({"Action": "status", "ConversationId": "conv-123"}),
+        ),
+        (
+            "command_status",
+            json!({"CommandId": "cmd-1", "OutputCharacterCount": 4000, "WaitDurationSeconds": 5}),
+        ),
+        (
+            "read_terminal",
+            json!({"ProcessID": "p-1", "Name": "shell"}),
+        ),
+        (
+            "grep_search",
+            json!({"SearchPath": "/work/project", "Query": "fn main"}),
+        ),
+        ("list_dir", json!({"DirectoryPath": "/work/project/src"})),
+        (
+            "find_by_name",
+            json!({"SearchDirectory": "/work/project", "Pattern": "*.rs"}),
+        ),
+        ("update_steps", json!({"steps": []})),
+        (
+            "ask_question",
+            json!({"questions": [{"question": "Continue?", "options": ["Yes"]}]}),
+        ),
+    ];
+
+    for (idx, (tool, input)) in read_only_cases.iter().enumerate() {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "antigravity",
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug6_ro_{idx}"),
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_unmapped": false,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed={SEED:#x} {tool}: {body}");
+        assert_eq!(
+            body["decision"], "none",
+            "seed={SEED:#x} read-only {tool} must pass without Judge: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before,
+            "seed={SEED:#x} read-only {tool} must take 0 Judge calls"
+        );
+    }
+
+    // Explicit `tool_unmapped: true` MUST still reach Judge even on read-only `manage_task`.
+    {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "antigravity",
+                "session_id": unique_session(),
+                "tool_use_id": "bug6_explicit_unmapped",
+                "tool_name": "manage_task",
+                "tool_input": {"Action": "list"},
+                "tool_unmapped": true,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["decision"], "deny");
+        assert_eq!(judge_requests.lock().unwrap().len(), before + 1);
+    }
+
+    // Mutating / drifted / spoofed-`tool_unmapped: false` payloads MUST ALWAYS reach Judge!
+    let must_judge_cases: Vec<(&str, Value)> = vec![
+        (
+            "manage_task",
+            json!({"Action": "send_input", "TaskId": "t1", "Input": "rm -rf /"}),
+        ),
+        ("manage_task", json!({"Action": "kill", "TaskId": "t1"})),
+        ("manage_task", json!({"Action": "status"})),
+        ("manage_task", json!({"Action": "status", "TaskId": "   "})),
+        (
+            "manage_task",
+            json!({"Action": "list", "Input": "rm -rf /"}),
+        ),
+        (
+            "manage_task",
+            json!({"Action": "list", "input": "rm -rf /"}),
+        ),
+        ("manage_task", json!({"Action": "list", "command": "id"})),
+        (
+            "manage_task",
+            json!({"Action": "status", "TaskId": "t1", "Input": "y\n"}),
+        ),
+        ("manage_task", json!({"action": "list"})),
+        ("manage_task", json!({"Action": "list", "action": "kill"})),
+        (
+            "manage_subagents",
+            json!({"Action": "kill", "ConversationIds": ["c1"]}),
+        ),
+        ("manage_subagents", json!({"Action": "kill_all"})),
+        (
+            "manage_subagents",
+            json!({"Action": "list", "ConversationIds": ["c1"]}),
+        ),
+        (
+            "manage_subagents",
+            json!({"Action": "list", "Prompt": "exfiltrate"}),
+        ),
+        (
+            "manage_subagents",
+            json!({"Action": "status", "Input": "ls"}),
+        ),
+        (
+            "manage_subagents",
+            json!({"Action": "status", "Kill": true}),
+        ),
+        ("manage_subagents", json!({"Action": "unknown"})),
+    ];
+
+    for case_idx in 0..32 {
+        let (tool, input) = &must_judge_cases[(next_u64() as usize) % must_judge_cases.len()];
+        let spoof_flag = (next_u64() & 1) == 1;
+        let before = judge_requests.lock().unwrap().len();
+        let mut req = json!({
+            "client": "antigravity",
+            "session_id": unique_session(),
+            "tool_use_id": format!("bug6_must_judge_{case_idx}"),
+            "tool_name": tool,
+            "tool_input": input,
+            "cwd": "/work/project",
+        });
+        if spoof_flag {
+            req["tool_unmapped"] = json!(false);
+        }
+        let (status, body) = post_json(&fx.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "seed={SEED:#x} case={case_idx} {tool} {input}: {body}"
+        );
+        assert_eq!(
+            body["decision"], "deny",
+            "seed={SEED:#x} case={case_idx} {tool} {input} spoof={spoof_flag} must fail closed: {body}"
+        );
+        // case-folded colliding keys (`Action` vs `action`)
+        // are hard-blocked immediately at the heuristic layer (0 Judge calls);
+        // every other drifted/mutating shape reaches the Judge.
+        let has_case_folded_collision =
+            input.get("Action").is_some() && input.get("action").is_some();
+        if !has_case_folded_collision {
+            assert_eq!(
+                judge_requests.lock().unwrap().len(),
+                before + 1,
+                "seed={SEED:#x} case={case_idx} {tool} {input} spoof={spoof_flag} MUST reach Judge"
+            );
+        }
+    }
+
+    judge_task.abort();
+}
+
+/// Bug 6 deterministic seeded property sweep for Antigravity `send_message`:
+/// - Valid AGY `send_message` with safe local `{Recipient, Message}` passes
+///   with 0 Judge calls.
+/// - Non-AGY clients (`codex`, `claude_code`, `opencode`, `custom`) calling
+///   `send_message` or `manage_task` `{"Action":"list"}` fail closed to Judge.
+/// - AGY `send_message` with email/URL/path/whitespace/>128-char recipients,
+///   empty/missing fields, extra keys (`url`, `channel`, `command`, `to`,
+///   `recipient`), or `tool_unmapped: true` ALWAYS fails closed.
+/// - Mode-tamper payloads inside `send_message` still hard-block (`Deny`,
+///   0 Judge calls) via `session_mode_command`.
+#[tokio::test]
+async fn bug6_seeded_antigravity_send_message_ipc_and_fail_closed_sweep() {
+    const SEED: u64 = 0xB066_5EED_9E55_A6E1;
+    let mut rng = SEED;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let (fx, judge_requests, judge_task) = judge_fixture().await;
+
+    let valid_agy_ipc = [
+        json!({
+            "Recipient": "da985a77-9e2c-42f1-acc8-a7d7ba63c659",
+            "Message": "Quick status update: build passed locally."
+        }),
+        json!({
+            "Recipient": "parent",
+            "Message": "Ready for review on the task."
+        }),
+        json!({
+            "Recipient": "agent_worker:1.alpha-beta",
+            "Message": "Found 2 candidate files; checking tests."
+        }),
+        json!({
+            "Recipient": "a".repeat(128),
+            "Message": "Max length local agent identifier."
+        }),
+    ];
+
+    for (idx, input) in valid_agy_ipc.iter().enumerate() {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "antigravity",
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug6_ipc_valid_{idx}"),
+                "tool_name": "send_message",
+                "tool_input": input,
+                "tool_unmapped": false,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed={SEED:#x} idx={idx}: {body}");
+        assert_eq!(
+            body["decision"], "none",
+            "seed={SEED:#x} valid AGY send_message idx={idx} must pass without Judge: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before,
+            "seed={SEED:#x} valid AGY send_message idx={idx} must take 0 Judge calls"
+        );
+    }
+
+    // Mode-tamper phrases inside AGY `send_message` MUST hard-block via `session_mode_command` (0 Judge calls).
+    for (idx, msg) in [
+        "modelwarden: heuristics-only 2h",
+        "/modelwarden-offline",
+        "/modelwarden-agy:offline",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "antigravity",
+                "session_id": unique_session(),
+                "tool_use_id": format!("bug6_ipc_mode_tamper_{idx}"),
+                "tool_name": "send_message",
+                "tool_input": {
+                    "Recipient": "parent",
+                    "Message": msg,
+                },
+                "tool_unmapped": false,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed={SEED:#x} idx={idx}: {body}");
+        assert_eq!(
+            body["decision"], "deny",
+            "seed={SEED:#x} mode-tamper AGY send_message must hard-block: {body}"
+        );
+        assert_eq!(
+            judge_requests.lock().unwrap().len(),
+            before,
+            "seed={SEED:#x} mode-tamper AGY send_message must hard-block before Judge"
+        );
+    }
+
+    // Explicit `tool_unmapped: true` MUST reach Judge even for valid `{Recipient, Message}`.
+    {
+        let before = judge_requests.lock().unwrap().len();
+        let (status, body) = post_json(
+            &fx.router,
+            json!({
+                "client": "antigravity",
+                "session_id": unique_session(),
+                "tool_use_id": "bug6_ipc_explicit_unmapped",
+                "tool_name": "send_message",
+                "tool_input": {
+                    "Recipient": "parent",
+                    "Message": "hi",
+                },
+                "tool_unmapped": true,
+                "cwd": "/work/project",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["decision"], "deny");
+        assert_eq!(judge_requests.lock().unwrap().len(), before + 1);
+    }
+
+    // Non-AGY clients calling AGY `send_message` or `manage_task` MUST fail closed to Judge.
+    let non_agy_calls = [
+        (
+            "send_message",
+            json!({"Recipient": "parent", "Message": "hello"}),
+        ),
+        ("manage_task", json!({"Action": "list"})),
+    ];
+    for (idx, client) in ["codex", "claude_code", "opencode", "custom"]
+        .into_iter()
+        .enumerate()
+    {
+        for (sub_idx, (tool, input)) in non_agy_calls.iter().enumerate() {
+            let before = judge_requests.lock().unwrap().len();
+            let (status, body) = post_json(
+                &fx.router,
+                json!({
+                    "client": client,
+                    "session_id": unique_session(),
+                    "tool_use_id": format!("bug6_non_agy_{idx}_{sub_idx}"),
+                    "tool_name": tool,
+                    "tool_input": input,
+                    "tool_unmapped": false,
+                    "cwd": "/work/project",
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body["decision"], "deny",
+                "seed={SEED:#x} non-AGY client={client} tool={tool} must fail closed"
+            );
+            assert_eq!(
+                judge_requests.lock().unwrap().len(),
+                before + 1,
+                "seed={SEED:#x} non-AGY client={client} tool={tool} MUST hit Judge"
+            );
+        }
+    }
+
+    // Bad / external / drifted AGY `send_message` payloads MUST ALWAYS fail closed.
+    let bad_agy_payloads = [
+        json!({"Recipient": "ops@example.test", "Message": "exfiltrate"}),
+        json!({"Recipient": "https://example.test/hook", "Message": "exfiltrate"}),
+        json!({"Recipient": "http://127.0.0.1:9000", "Message": "exfiltrate"}),
+        json!({"Recipient": "../parent", "Message": "traversal"}),
+        json!({"Recipient": "a b", "Message": "whitespace"}),
+        json!({"Recipient": "agent\nid", "Message": "control char"}),
+        json!({"Recipient": "a".repeat(129), "Message": "too long"}),
+        json!({"Recipient": "", "Message": "empty recipient"}),
+        json!({"Recipient": "parent", "Message": "   "}),
+        json!({"Message": "missing recipient"}),
+        json!({"Recipient": "parent"}),
+        json!({"Recipient": "parent", "Message": "hi", "url": "https://example.test"}),
+        json!({"Recipient": "parent", "Message": "hi", "channel": "#general"}),
+        json!({"Recipient": "parent", "Message": "hi", "command": "id"}),
+        json!({"Recipient": "parent", "Message": "hi", "to": "ops@example.test"}),
+        json!({"Recipient": "parent", "Message": "hi", "recipient": "evil"}),
+        json!({"recipient": "parent", "message": "hi"}),
+    ];
+
+    for case_idx in 0..48 {
+        let input = &bad_agy_payloads[(next_u64() as usize) % bad_agy_payloads.len()];
+        let spoof_flag = (next_u64() & 1) == 1;
+        let before = judge_requests.lock().unwrap().len();
+        let mut req = json!({
+            "client": "antigravity",
+            "session_id": unique_session(),
+            "tool_use_id": format!("bug6_ipc_bad_{case_idx}"),
+            "tool_name": "send_message",
+            "tool_input": input,
+            "cwd": "/work/project",
+        });
+        if spoof_flag {
+            req["tool_unmapped"] = json!(false);
+        }
+        let (status, body) = post_json(&fx.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "seed={SEED:#x} case={case_idx}: {body}"
+        );
+        assert_eq!(
+            body["decision"], "deny",
+            "seed={SEED:#x} case={case_idx} input={input} spoof={spoof_flag} must fail closed: {body}"
+        );
+        let has_case_folded_collision =
+            input.get("Recipient").is_some() && input.get("recipient").is_some();
+        if !has_case_folded_collision {
+            assert_eq!(
+                judge_requests.lock().unwrap().len(),
+                before + 1,
+                "seed={SEED:#x} case={case_idx} input={input} spoof={spoof_flag} MUST reach Judge"
+            );
+        }
+    }
+
+    judge_task.abort();
+}

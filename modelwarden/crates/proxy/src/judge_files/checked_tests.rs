@@ -37,6 +37,8 @@ impl Tree {
         }
         std::fs::write(cwd.join("c.cjs"), "console.log('mw-checked-c')\n").unwrap();
         std::fs::write(cwd.join("m.py"), "print('mw-checked-m')\n").unwrap();
+        std::fs::write(cwd.join("r.rb"), "puts 'mw-checked-r'\n").unwrap();
+        std::fs::write(cwd.join("i.php"), "<?php echo 'mw-checked-i'; ?>\n").unwrap();
         std::fs::write(
             cwd.join("p.sh"),
             format!(
@@ -196,6 +198,16 @@ async fn each_measured_check_names_its_checker() {
             "python3 -I -m compileall -q m.py",
             "m.py",
             "`python3 -I -m compileall` only compiles this file; it does not run it",
+        ),
+        (
+            "ruby -c r.rb",
+            "r.rb",
+            "`ruby -c` only parses this file; it does not run it",
+        ),
+        (
+            "php -l i.php",
+            "i.php",
+            "`php -l` only parses this file; it does not run it",
         ),
     ] {
         let (scripts, _) = shown(&tree, command).await;

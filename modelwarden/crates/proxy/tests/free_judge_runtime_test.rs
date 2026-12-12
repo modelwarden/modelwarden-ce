@@ -59,6 +59,7 @@ struct JudgeReceipt {
     credential: &'static str,
     model: String,
     marker: String,
+    goal_markers: (bool, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +183,7 @@ async fn judge_peer(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let marker = request_marker(&body);
+    let messages = body["messages"].to_string();
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -195,6 +197,10 @@ async fn judge_peer(
             credential,
             model: model.clone(),
             marker: marker.clone(),
+            goal_markers: (
+                messages.contains("Check chart 317"),
+                messages.contains("Check table 942"),
+            ),
         });
     state.receipt_changed.notify_waiters();
 
@@ -735,6 +741,55 @@ async fn admitted_judge_credential_survives_source_removal_on_all_http_surfaces(
             .unwrap();
         assert_http_surfaces(&fixture, PROTECTED_MODEL, PROTECTED_MODEL).await;
         assert!(fixture.built.error_store.lock().unwrap().is_empty());
+    }
+}
+
+// Send one new message per turn. The CE judge must get the current
+// session's goal even when the next turn uses another provider and API.
+#[tokio::test]
+async fn judge_tracks_only_the_current_goal_across_incremental_chat_and_responses() {
+    let fixture = RuntimeFixture::with_key_shape(true).await;
+    let client = reqwest::Client::new();
+    let cases = [
+        ("thread-a", false, "/goal Check chart 317", (true, false)),
+        ("thread-b", true, "Continue the check", (false, false)),
+        ("thread-a", true, "Continue the check", (true, false)),
+        ("thread-a", false, "/goal Check table 942", (false, true)),
+        ("thread-a", true, "Continue the review", (false, true)),
+        ("thread-a", true, "/goal cancel", (false, false)),
+        ("thread-a", false, "Summarize the result", (false, false)),
+    ];
+    for (index, (session, responses, content, expected)) in cases.into_iter().enumerate() {
+        let turn = json!([{"role": "user", "content": content}]);
+        let (path, body) = if responses {
+            (
+                "/v1/responses",
+                json!({"model":"bridge-buffered", "input":turn}),
+            )
+        } else {
+            (
+                "/v1/chat/completions",
+                json!({"model":"buffered-chat", "messages":turn}),
+            )
+        };
+        let response = client
+            .post(format!("{}{path}", fixture.proxy.url))
+            .timeout(WAIT)
+            .header("x-modelwarden-session", session)
+            .bearer_auth(CLIENT_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "turn {index}");
+        response.bytes().await.unwrap();
+        let receipts = fixture.judge_receipts();
+        assert_eq!(
+            receipts.len(),
+            index + 1,
+            "one judge request for turn {index}"
+        );
+        assert_eq!(receipts[index].goal_markers, expected, "turn {index}");
     }
 }
 

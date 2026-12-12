@@ -155,6 +155,7 @@ impl Fixture {
             executed_max_bytes: super::executed::EXECUTED_FILE_MAX_BYTES,
             scoped_bounds: super::executed::scoped_file_read_bounds(&self.config),
             windows_paths: cfg!(windows),
+            remote_mode: super::remote_mode(&self.config),
             role: std::sync::atomic::AtomicU8::new(role_index(JudgeUnavailableKind::Tool)),
         }
         .for_command(&call(command), &FactsCache::new())

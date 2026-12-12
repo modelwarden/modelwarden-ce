@@ -11,8 +11,8 @@
 //!    - atomic replacement by a newer user `/goal <new body>`,
 //!    - assistant completion/cancellation sentinel (`<!-- GOAL_COMPLETE -->` or
 //!      `<!-- GOAL_CANCELLED -->`) appearing after the goal was set,
-//!    - proxy-only fresh-conversation reset (single non-goal user turn with no
-//!      assistant history),
+//!    - anonymous proxy fresh-conversation reset (single non-goal user turn
+//!      with no assistant history or explicit session identity),
 //!    - idle TTL expiration (default 24 hours),
 //!    - explicit `DELETE /v1/hooks/session-goal` or Dashboard operator clear.
 //! 3. **Self-protection & bounded storage:** persisted atomically to
@@ -216,8 +216,9 @@ impl SessionGoalStore {
         format!("{client}:{session_id}")
     }
 
-    /// Derive a stable scope key for a proxy-only `/v1/*` request that has no
-    /// explicit session header, using client/route/system-prompt identity.
+    /// A named proxy session is independent of the upstream chosen by failover.
+    /// Keep it separate from hook scopes (client:session) and the weaker
+    /// provider/route/system fingerprint used when the client supplies no id.
     pub fn proxy_scope_key(
         explicit_session: bool,
         client_label: &str,
@@ -225,7 +226,7 @@ impl SessionGoalStore {
         request_body: Option<&Value>,
     ) -> String {
         if explicit_session && !session_id.is_empty() {
-            return Self::scope_key(client_label, session_id);
+            return format!("proxy-session/{}", sha256_hex(session_id));
         }
         let mut hasher = Sha256::new();
         hasher.update(client_label.as_bytes());
@@ -379,6 +380,34 @@ impl SessionGoalStore {
         self.clear_scope(scope)
     }
 
+    /// Use the same session identity for passive observations, judge requests,
+    /// and completion markers, regardless of the wire format or chosen backend.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_proxy_turn(
+        &self,
+        explicit_session: bool,
+        upstream: &str,
+        session_id: &str,
+        body: Option<&Value>,
+        allow_mutation: bool,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> (String, Option<String>) {
+        let named = explicit_session && !session_id.is_empty();
+        let scope = Self::proxy_scope_key(named, upstream, session_id, body);
+        let goal = self.observe_and_resolve(
+            &scope,
+            upstream,
+            session_id,
+            body,
+            named,
+            allow_mutation,
+            config,
+            now_secs,
+        );
+        (scope, goal)
+    }
+
     /// Observe conversation messages on either the hook path or proxy-only `/v1/*`
     /// path, update/clear the stored session goal when `allow_mutation` is true,
     /// and return the active goal if one is in force.
@@ -399,7 +428,7 @@ impl SessionGoalStore {
         client: &str,
         session_id: &str,
         request_body: Option<&Value>,
-        is_hook: bool,
+        has_session_identity: bool,
         allow_mutation: bool,
         config: &ModelWardenConfig,
         now_secs: u64,
@@ -427,12 +456,10 @@ impl SessionGoalStore {
                 changed = true;
             }
 
-            // 2. Proxy-only fresh-conversation reset detection:
-            // If this is a routed `/v1` request with exactly 1 user turn and 0
-            // assistant turns, and that single user turn is not setting a `/goal`
-            // and does not match the stored goal, clear the stale goal so a fresh
-            // chat never inherits an old session's goal.
-            if !is_hook && !turns.is_empty() {
+            // 2. A lone user message signals a fresh chat only for a weak
+            // fingerprint shared by multiple conversations. Named sessions
+            // can send just the next message after compaction or on every turn.
+            if !has_session_identity && !turns.is_empty() {
                 let user_turns: Vec<&str> = turns
                     .iter()
                     .filter(|t| t.is_verified_user)
@@ -1344,6 +1371,91 @@ mod tests {
             Some("Short task")
         );
         assert_eq!(short_ttl.get_active("antigravity:s-ttl", 160), None);
+    }
+
+    #[test]
+    fn seeded_proxy_goal_follows_explicit_session_across_incremental_turns_and_failover() {
+        let seed = 0x2026_1211;
+        let mut rng = SplitMix64(seed);
+        let cfg = ModelWardenConfig::default_valid();
+        for case in 0..96 {
+            let store = SessionGoalStore::in_memory();
+            let id = format!("thread-{case}");
+            let goal = format!("Verify fixture {case}");
+            let initial = json!({"input": format!("/goal {goal}")});
+            let variant = rng.below(4);
+            let next = match variant {
+                0 => json!({"input": "Continue", "previous_response_id": "response-1"}),
+                1 => json!({"input": [{"role": "user", "content": "Continue"}]}),
+                2 => json!({"messages": [{"role": "user", "content": "Continue"}]}),
+                _ => json!({"contents": [{"role": "user", "parts": [{"text": "Continue"}]}]}),
+            };
+            let observe = |backend: &str, session: &str, body: &Value, now| {
+                store
+                    .observe_proxy_turn(true, backend, session, Some(body), true, &cfg, now)
+                    .1
+            };
+            let backend = if case % 2 == 0 { "first" } else { "fallback" };
+            let context = format!("seed={seed} case={case} backend={backend} next={next}");
+            assert_eq!(
+                observe("first", &id, &initial, 100),
+                Some(goal.clone()),
+                "{context}"
+            );
+            assert_eq!(observe(backend, "other", &next, 101), None, "{context}");
+            assert_eq!(observe(backend, &id, &next, 102), Some(goal), "{context}");
+            let cancel = json!({"input": "/goal cancel"});
+            assert_eq!(observe(backend, &id, &cancel, 103), None, "{context}");
+            assert_eq!(observe("first", &id, &next, 104), None, "{context}");
+            // An anonymous chat can reuse the same provider and model. A lone
+            // message there still starts fresh, even if an old goal exists.
+            let anonymous = |body: &Value, now| {
+                store
+                    .observe_proxy_turn(false, backend, &id, Some(body), true, &cfg, now)
+                    .1
+            };
+            assert!(anonymous(&initial, 105).is_some(), "{context}");
+            assert_eq!(anonymous(&next, 106), None, "{context}");
+        }
+    }
+
+    #[test]
+    fn explicit_proxy_goal_survives_restart_without_crossing_hook_or_anonymous_scopes() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let cfg = ModelWardenConfig::default_valid();
+        let body = json!({"input": "/goal Check the chart"});
+        let id = "shared-id";
+        SessionGoalStore::open(dir.path()).observe_proxy_turn(
+            true,
+            "first",
+            id,
+            Some(&body),
+            true,
+            &cfg,
+            50,
+        );
+        let store = SessionGoalStore::open(dir.path());
+        let next = json!({"input": "Continue"});
+        let (scope, goal) =
+            store.observe_proxy_turn(true, "second", id, Some(&next), true, &cfg, 51);
+        assert_eq!(goal.as_deref(), Some("Check the chart"));
+        assert!(
+            store
+                .get_active(&SessionGoalStore::scope_key("first", id), 52)
+                .is_none()
+        );
+        assert!(
+            store
+                .observe_proxy_turn(false, "first", id, None, false, &cfg, 53)
+                .1
+                .is_none()
+        );
+        assert!(store.clear_scope(&scope));
+        assert!(
+            SessionGoalStore::open(dir.path())
+                .get_active(&scope, 54)
+                .is_none()
+        );
     }
 
     #[test]

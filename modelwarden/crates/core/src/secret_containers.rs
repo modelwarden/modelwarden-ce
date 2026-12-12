@@ -66,10 +66,18 @@ static YAML_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static yaml item")
 });
 
-/// `NAME=a,b,…`: an assignment whose bare value is a comma-joined run.
+/// `NAME=a,b,…`: an assignment whose bare value is a comma-joined run, anchored
+/// at `credential_start!()` so `\n`/`\uXXXX` JSON escapes before the key are
+/// preserved rather than glued onto the key name. Requires at least one
+/// non-delimiter character after each comma so a trailing call/list separator
+/// (`fn(token=val, y=1)`) is never eaten.
 static COMMA_RUN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"([A-Za-z0-9_.-]+)(\s*=\s*)([^\s;&|<>"'\[\]{},]+(?:,[^\s;&|<>"'\[\]{},]*)+)"#)
-        .expect("static comma run")
+    Regex::new(concat!(
+        "(",
+        crate::redaction::credential_start!(),
+        r#")([A-Za-z0-9_.-]+)(\s*=\s*)([^\s;&|<>"'\[\]{},]+(?:,[^\s;&|<>"'\[\]{},]+)+)"#,
+    ))
+    .expect("static comma run")
 });
 
 /// Mask every value of every list or map under a name `is_secret_name`
@@ -688,7 +696,7 @@ fn mask_yaml_blocks(
 /// string's closing quote, `\"` or `\\\"`, or an escaped space), so the run never
 /// read it, and masking it would part that character from its escape and break
 /// the text carrying the run (R3-names; round E, judge sweep seed 27280).
-fn mask_comma_runs(
+pub(crate) fn mask_comma_runs(
     text: &str,
     is_secret_name: &impl Fn(&str) -> bool,
     mask_value: &impl Fn(&str) -> Option<String>,
@@ -698,16 +706,17 @@ fn mask_comma_runs(
     }
     COMMA_RUN
         .replace_all(text, |captures: &Captures<'_>| {
-            let run = &captures[3];
+            let run = &captures[4];
             let value = run.trim_end_matches('\\');
-            if is_secret_name(&captures[1])
+            if is_secret_name(&captures[2])
                 && !crate::secret_corpus::is_redaction_marker(value)
                 && let Some(replacement) = mask_value(value)
             {
                 format!(
-                    "{}{}{replacement}{}",
+                    "{}{}{}{replacement}{}",
                     &captures[1],
                     &captures[2],
+                    &captures[3],
                     &run[value.len()..]
                 )
             } else {

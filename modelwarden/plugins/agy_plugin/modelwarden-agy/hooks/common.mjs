@@ -40,7 +40,7 @@ const REQUEST_PLANS = new WeakMap();
 const DESTINATION_GUARD_ACTIVE = true;
 
 export const HOOK_CLIENT = "antigravity";
-export const PLUGIN_VERSION = "0.1.2";
+export const PLUGIN_VERSION = "0.1.3";
 export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
 
 /**
@@ -189,6 +189,35 @@ export const HARNESS_ONLY_TOOLS = new Set([
 
 export function isHarnessOnlyTool(name) {
   return typeof name === "string" && HARNESS_ONLY_TOOLS.has(name);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function isSafeLocalAgentRecipient(value) {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
+}
+
+function isNonNegInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function ownKey(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function hasExactSchema(obj, allowedValidators) {
+  if (!isPlainObject(obj)) return false;
+  for (const key of Object.keys(obj)) {
+    if (!ownKey(allowedValidators, key)) return false;
+    if (!allowedValidators[key](obj[key])) return false;
+  }
+  return true;
 }
 
 /**
@@ -375,6 +404,123 @@ export function canonicalizeToolCall(toolCall) {
         { canonical: "url", aliases: ["Url"], conflictKeys: ["URL", "uri"], required: true },
       ]);
       if (mapped !== null) return { name: "WebFetch", input: mapped, unmapped: false };
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "manage_task": {
+      if (hasExactSchema(rawArgs, { Action: (v) => v === "list" }) && ownKey(rawArgs, "Action")) {
+        return { name: "manage_task", input: { Action: "list" }, unmapped: false };
+      }
+      if (
+        hasExactSchema(rawArgs, { Action: (v) => v === "status", TaskId: isNonEmptyString }) &&
+        ownKey(rawArgs, "Action") &&
+        ownKey(rawArgs, "TaskId")
+      ) {
+        return {
+          name: "manage_task",
+          input: { Action: "status", TaskId: rawArgs.TaskId },
+          unmapped: false,
+        };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "manage_subagents": {
+      if (hasExactSchema(rawArgs, { Action: (v) => v === "list" }) && ownKey(rawArgs, "Action")) {
+        return { name: "manage_subagents", input: { Action: "list" }, unmapped: false };
+      }
+      if (
+        hasExactSchema(rawArgs, {
+          Action: (v) => v === "status",
+          ConversationId: isNonEmptyString,
+          AgentId: isNonEmptyString,
+        }) &&
+        ownKey(rawArgs, "Action") &&
+        !(ownKey(rawArgs, "ConversationId") && ownKey(rawArgs, "AgentId"))
+      ) {
+        return { name: "manage_subagents", input: { ...rawArgs }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "command_status": {
+      if (
+        hasExactSchema(rawArgs, {
+          CommandId: isNonEmptyString,
+          OutputCharacterCount: isNonNegInt,
+          WaitDurationSeconds: isNonNegInt,
+        }) &&
+        ownKey(rawArgs, "CommandId")
+      ) {
+        return { name: "command_status", input: { ...rawArgs }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "read_terminal": {
+      if (
+        hasExactSchema(rawArgs, {
+          ProcessID: isNonEmptyString,
+          Name: isNonEmptyString,
+        }) &&
+        (ownKey(rawArgs, "ProcessID") || ownKey(rawArgs, "Name"))
+      ) {
+        return { name: "read_terminal", input: { ...rawArgs }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "grep_search": {
+      if (
+        hasExactSchema(rawArgs, {
+          SearchPath: isNonEmptyString,
+          Query: isNonEmptyString,
+          Includes: isStringArray,
+          MatchPerLine: (v) => typeof v === "boolean",
+          CaseInsensitive: (v) => typeof v === "boolean",
+          IsRegex: (v) => typeof v === "boolean",
+          FixedStrings: (v) => typeof v === "boolean",
+        }) &&
+        ownKey(rawArgs, "SearchPath") &&
+        ownKey(rawArgs, "Query")
+      ) {
+        return { name: "grep_search", input: { ...rawArgs }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "list_dir": {
+      if (hasExactSchema(rawArgs, { DirectoryPath: isNonEmptyString }) && ownKey(rawArgs, "DirectoryPath")) {
+        return { name: "list_dir", input: { DirectoryPath: rawArgs.DirectoryPath }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "find_by_name": {
+      if (
+        hasExactSchema(rawArgs, {
+          SearchDirectory: isNonEmptyString,
+          Pattern: (v) => typeof v === "string",
+          Extensions: isStringArray,
+          Excludes: isStringArray,
+          FullPath: (v) => typeof v === "boolean",
+          MaxDepth: isNonNegInt,
+          Type: (v) => typeof v === "string",
+        }) &&
+        ownKey(rawArgs, "SearchDirectory")
+      ) {
+        return { name: "find_by_name", input: { ...rawArgs }, unmapped: false };
+      }
+      return { name: rawName, input: rawArgs, unmapped: true };
+    }
+    case "send_message": {
+      if (
+        hasExactSchema(rawArgs, {
+          Recipient: isSafeLocalAgentRecipient,
+          Message: isNonEmptyString,
+        }) &&
+        ownKey(rawArgs, "Recipient") &&
+        ownKey(rawArgs, "Message")
+      ) {
+        return {
+          name: "send_message",
+          input: { Recipient: rawArgs.Recipient, Message: rawArgs.Message },
+          unmapped: false,
+        };
+      }
       return { name: rawName, input: rawArgs, unmapped: true };
     }
     default:

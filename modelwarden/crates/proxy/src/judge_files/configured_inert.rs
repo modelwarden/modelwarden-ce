@@ -1439,22 +1439,27 @@ pub(super) mod read {
     /// pnpm reads a workspace root's `.npmrc` (review #27918 item 3). A
     /// `~/.npmrc` above the project sends its runs to the judge too.
     fn project_config(folder: &Path) -> Result<(), String> {
-        for dir in folder.ancestors() {
+        let home = super::super::configured::table_home(super::super::home_dir().as_deref());
+        // folder() already canonicalized the checkout. Compare in the same
+        // namespace even if the configured home is reached through a symlink.
+        let physical_home = home.as_deref().and_then(|path| path.canonicalize().ok());
+        for (levels, dir) in folder.ancestors().enumerate() {
             if let Some(name) = NODE_CONFIG
                 .iter()
                 .chain(PNP)
                 .find(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
             {
-                return Err(if dir == folder {
-                    format!("the project has {name}")
-                } else {
-                    format!("a folder above the project has {name}")
-                });
+                let location = match levels {
+                    0 => "the project".to_string(),
+                    _ if Some(dir) == physical_home.as_deref() => "the home folder".to_string(),
+                    1 => "the folder 1 level above the project".to_string(),
+                    n => format!("the folder {n} levels above the project"),
+                };
+                return Err(config_presence(&location, name));
             }
         }
         // The home folder the judge's file reads use: none in unit tests
         // unless one is set, so this machine's own files change no result.
-        let home = super::super::configured::table_home(super::super::home_dir().as_deref());
         // npm and pnpm still read the user's config when this proxy is not
         // told the home folder: a run it cannot read is the judge's (Reviewer
         // #28037). No unit row reaches this: tests have no home unless set.
@@ -1465,7 +1470,7 @@ pub(super) mod read {
         if let Some(home) = &home {
             for name in USER_CONFIG {
                 if std::fs::symlink_metadata(home.join(name)).is_ok() {
-                    return Err(format!("the home folder has {name}"));
+                    return Err(config_presence("the home folder", name));
                 }
             }
         }
@@ -1474,9 +1479,16 @@ pub(super) mod read {
                 .iter()
                 .find(|name| std::fs::symlink_metadata(config.join("pnpm").join(name)).is_ok())
         {
-            return Err(format!("the user's config folder has pnpm/{name}"));
+            return Err(config_presence(
+                "the user's config folder",
+                &format!("pnpm/{name}"),
+            ));
         }
         Ok(())
+    }
+
+    fn config_presence(location: &str, name: &str) -> String {
+        format!("{location} has {name} (presence only; contents not inspected)")
     }
 
     /// `$XDG_CONFIG_HOME`, where pnpm reads `pnpm/rc`; in unit tests a fixed

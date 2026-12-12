@@ -252,6 +252,170 @@ pub fn is_credential_like_scheme_value_for(scheme: &str, value: &str) -> bool {
     has_digit_or_token_punct || trimmed.chars().count() >= 24 || is_mixed_case
 }
 
+/// Whether `value` after `Bearer` / `Basic` on Judge surfaces is a regex
+/// character-class pattern (`[A-Za-z0-9+/=]{20,}`, `\S+`, `\w+`), template
+/// placeholder (`<token>`, `{token}`), or plain lowercase code identifier
+/// (`access_token`, `bearer_token`) rather than an actual credential.
+///
+/// Real tokens (`Bearer eyJ...`, `Bearer sk-...`, `Bearer ghp_...`,
+/// `Bearer abc123def456`, `Bearer dXNlcjpwYXNzd29yZA==`, `Bearer synthetic-bearer`,
+/// mixed-case / digit-bearing / base64 secrets) always return `false`.
+pub fn is_scheme_regex_or_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if contains_canonical_secret(trimmed) {
+        return false;
+    }
+    // RFC 6750 bearer tokens never start with regex metacharacters or brackets.
+    if trimmed.starts_with('[')
+        || trimmed.starts_with(r"\S")
+        || trimmed.starts_with(r"\w")
+        || trimmed.starts_with(r"\d")
+        || trimmed.starts_with(r"\s")
+        || trimmed.starts_with("(?:")
+        || trimmed.starts_with("(?")
+        || trimmed.starts_with("(.+")
+        || trimmed.starts_with("(.*")
+        || trimmed.starts_with("([^")
+        || trimmed.starts_with(".+")
+        || trimmed.starts_with(".*")
+    {
+        return true;
+    }
+    // Template placeholders `<token>`, `<your-token>`, `{token}`, `{{token}}`.
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        && !inner.is_empty()
+        && inner.len() <= 48
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+    {
+        return true;
+    }
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let inner = inner
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(inner)
+            .trim();
+        if !inner.is_empty()
+            && inner.len() <= 64
+            && inner.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '"' | '\'')
+            })
+        {
+            return true;
+        }
+    }
+    // Plain lowercase snake_case code identifier (e.g. `access_token`,
+    // `auth_token`, `my_token`): strictly `[a-z]` + single `_` separators, no
+    // digits, no uppercase, no base64/JWT/hyphen punctuation.
+    if trimmed.len() <= 32
+        && trimmed.contains('_')
+        && !trimmed.contains("__")
+        && trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        && trimmed
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_lowercase)
+        && trimmed.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return true;
+    }
+    false
+}
+
+/// Fast canonical secret token / hash / PEM check used to ensure regex/code
+/// heuristics NEVER spare strings containing an actual canonical credential.
+pub fn contains_canonical_secret(text: &str) -> bool {
+    static CANONICAL_CHECKERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+        CANONICAL_TOKEN_RULES
+            .iter()
+            .map(|&(name, pat)| (name, Regex::new(pat).expect("static canonical token regex")))
+            .collect()
+    });
+    if text.contains("PRIVATE KEY-----") || PASSWORD_HASH_RE.is_match(text) {
+        return true;
+    }
+    for &(name, ref re) in CANONICAL_CHECKERS.iter() {
+        for m in re.find_iter(text) {
+            if name == "openai_api_key" && !is_plausible_sk_token(m.as_str()) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `inner` (the body of a Python raw string `r"..."` / `r'...'`)
+/// contains unambiguous regular-expression syntax and no canonical secret token.
+pub fn is_regex_pattern_literal(inner: &str) -> bool {
+    if inner.is_empty() || contains_canonical_secret(inner) {
+        return false;
+    }
+    let has_group_syntax = [
+        "(?:", "(?i)", "(?m)", "(?s)", "(?x)", "(?i:", "(?m:", "(?s:", "(?x:", "(?=", "(?!",
+        "(?<=", "(?<!", "(?P<",
+    ]
+    .iter()
+    .any(|tok| inner.contains(tok));
+    if has_group_syntax {
+        return true;
+    }
+    let has_shorthand = [r"\b", r"\B", r"\s", r"\S", r"\d", r"\D", r"\w", r"\W"]
+        .iter()
+        .any(|tok| inner.contains(tok));
+    if has_shorthand {
+        return true;
+    }
+    let has_char_class = inner.contains(']')
+        && ["[^", "[A-Z", "[a-z", "[0-9", r"[\"]
+            .iter()
+            .any(|tok| inner.contains(tok));
+    if has_char_class {
+        return true;
+    }
+    let has_quantifier = inner.contains(".*") || inner.contains(".+");
+    let has_anchor = inner.starts_with('^') || inner.ends_with('$');
+    has_quantifier || (has_anchor && inner.contains(['\\', '[', '(', '|', '*', '+', '?']))
+}
+
+/// Whether `raw` is a complete Python raw string literal (`r"..."`, `r'...'`,
+/// `rb"..."`, `br'...'`, etc.) whose body is a regex pattern.
+pub fn is_python_raw_regex_literal(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let prefix_len = bytes
+        .iter()
+        .take(2)
+        .take_while(|&&b| matches!(b, b'r' | b'R' | b'b' | b'B' | b'u' | b'U'))
+        .count();
+    if prefix_len == 0 {
+        return false;
+    }
+    let prefix = &raw[..prefix_len];
+    if !prefix.contains(['r', 'R']) {
+        return false;
+    }
+    let rest = &raw[prefix_len..];
+    let Some(&quote) = rest
+        .as_bytes()
+        .first()
+        .filter(|&&b| b == b'"' || b == b'\'')
+    else {
+        return false;
+    };
+    if rest.len() < 2 || rest.as_bytes().last() != Some(&quote) {
+        return false;
+    }
+    is_regex_pattern_literal(&rest[1..rest.len() - 1])
+}
+
 /// Known Unix top-level filesystem directories used to distinguish genuine
 /// absolute paths (`/etc/shadow`, `/var/tmp/x`, `/home/u/.ssh/id_rsa`) from
 /// leading-`/` base64 tokens (`/9j/4AAQ...`) or slash-prefixed secrets
@@ -332,6 +496,43 @@ pub fn looks_like_unix_path(value: &str) -> bool {
     })
 }
 
+/// Whether `value` looks like a Windows drive path (`C:\Users\name\file.txt`,
+/// `D:/app/config.json`) without illegal Windows filename/shell characters or
+/// random mixed-punctuation secret garbage (`A:\\\\eUiTViv-]>7 37J}Ylg7nrtEs<`).
+fn looks_like_windows_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return false;
+    }
+    let rest = &value[3..];
+    !rest.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '|' | '?' | '*' | ';' | '{' | '}' | '[' | ']'
+            )
+    })
+}
+
+/// Whether `value` looks like a valid URI (`scheme://...`) rather than random
+/// secret noise containing `://`.
+fn looks_like_url(value: &str) -> bool {
+    let Some(idx) = value.find("://") else {
+        return false;
+    };
+    let scheme = &value[..idx];
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Whether `value` names a filesystem path or URL (and therefore says what is
 /// accessed rather than being an opaque literal secret).
 pub fn looks_like_path_or_url(value: &str) -> bool {
@@ -341,10 +542,8 @@ pub fn looks_like_path_or_url(value: &str) -> bool {
         || value.starts_with("~/")
         || value.starts_with("./")
         || value.starts_with("../")
-        || value.contains("://")
-        || value.as_bytes().get(0..3).is_some_and(|head| {
-            head[0].is_ascii_alphabetic() && head[1] == b':' && matches!(head[2], b'\\' | b'/')
-        })
+        || looks_like_url(value)
+        || looks_like_windows_path(value)
 }
 
 /// Normalize a key name by keeping only ASCII alphanumerics in lowercase.
@@ -392,7 +591,7 @@ pub fn key_segments(name: &str) -> Vec<String> {
 /// key itself is explicitly configured by the operator.
 pub fn is_telemetry_key(key: &str) -> bool {
     let normalized = normalized_key(key);
-    matches!(
+    if matches!(
         normalized.as_str(),
         "tokencount"
             | "tokenlimit"
@@ -412,6 +611,7 @@ pub fn is_telemetry_key(key: &str) -> bool {
             | "cachedtokens"
             | "reasoningtokens"
             | "tokenbudget"
+            | "contexttokenbudget"
             | "tokensused"
             | "usedtokens"
             | "cachereadinputtokens"
@@ -419,11 +619,117 @@ pub fn is_telemetry_key(key: &str) -> bool {
             | "maxcompletiontokens"
             | "maxoutputtokens"
             | "tokens"
-    )
+    ) {
+        return true;
+    }
+    let segs = key_segments(key);
+    if segs.len() >= 2 {
+        let last = segs.last().map(String::as_str).unwrap_or("");
+        let last_stem = last.strip_suffix('s').unwrap_or(last);
+        let ends_with_secret_noun = matches!(
+            last_stem,
+            "token"
+                | "password"
+                | "passwd"
+                | "passphrase"
+                | "secret"
+                | "key"
+                | "authorization"
+                | "cookie"
+                | "credential"
+                | "bearer"
+                | "verifier"
+        );
+        let has_token = segs.iter().any(|s| s == "token" || s == "tokens");
+        let is_metric = |s: &str| {
+            matches!(
+                s,
+                "budget"
+                    | "budgets"
+                    | "limit"
+                    | "limits"
+                    | "count"
+                    | "counts"
+                    | "usage"
+                    | "max"
+                    | "min"
+                    | "num"
+                    | "total"
+                    | "used"
+            )
+        };
+        let is_telemetry_token_adj = |s: &str| {
+            matches!(
+                s,
+                "prompt"
+                    | "completion"
+                    | "input"
+                    | "output"
+                    | "cached"
+                    | "cache"
+                    | "read"
+                    | "creation"
+                    | "reasoning"
+                    | "context"
+                    | "eval"
+                    | "judge"
+                    | "model"
+                    | "message"
+                    | "messages"
+                    | "response"
+                    | "request"
+                    | "history"
+                    | "system"
+                    | "tool"
+                    | "tools"
+                    | "chunk"
+                    | "window"
+                    | "thought"
+                    | "thoughts"
+                    | "thinking"
+                    | "text"
+                    | "audio"
+                    | "image"
+                    | "billable"
+                    | "billed"
+                    | "remaining"
+                    | "available"
+                    | "target"
+                    | "soft"
+                    | "hard"
+                    | "default"
+                    | "effective"
+                    | "estimated"
+                    | "actual"
+                    | "current"
+                    | "peak"
+                    | "avg"
+                    | "average"
+                    | "per"
+            )
+        };
+        let has_metric = segs.iter().any(|s| is_metric(s));
+        if has_token && has_metric && !ends_with_secret_noun {
+            return true;
+        }
+        // Positive allowlist for plural `*_tokens` keys: only known LLM /
+        // metering token adjectives and metrics are treated as telemetry so
+        // security multi-token keys (`used_reset_tokens`, `max_csrf_tokens`,
+        // `total_admin_tokens`, `max_jwt_tokens`, `total_github_tokens`,
+        // `min_signing_tokens`, etc.) always stay masked under Zero-Leak.
+        if last == "tokens"
+            && segs
+                .iter()
+                .all(|s| s == "tokens" || is_metric(s) || is_telemetry_token_adj(s))
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Names that only look secret on Judge surfaces: file/path/dir/url/uri/env/name
-/// holders, non-session `_id` holders, and token-count/telemetry fields.
+/// Names that only look secret on Judge surfaces: file/path/dir/url/uri/env/name/
+/// regex/pattern holders, non-session `_id` holders, and token-count/telemetry fields.
 pub fn is_excluded_judge_name(name: &str) -> bool {
     let lower = name
         .trim_matches(['"', '\''])
@@ -432,20 +738,34 @@ pub fn is_excluded_judge_name(name: &str) -> bool {
     if is_telemetry_key(&lower) {
         return true;
     }
-    const SUFFIXES: [&str; 7] = ["_file", "_path", "_dir", "_url", "_uri", "_env", "_name"];
+    const SUFFIXES: [&str; 13] = [
+        "_file",
+        "_path",
+        "_dir",
+        "_url",
+        "_uri",
+        "_env",
+        "_name",
+        "_re",
+        "_regex",
+        "_regexes",
+        "_pattern",
+        "_patterns",
+        "_pat",
+    ];
     if SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return true;
+    }
+    if key_segments(name.trim_matches(['"', '\'']))
+        .last()
+        .is_some_and(|seg| matches!(seg.as_str(), "regex" | "regexes" | "pattern" | "patterns"))
+    {
         return true;
     }
     if lower.ends_with("_id") && !matches!(lower.as_str(), "session_id" | "sessionid") {
         return true;
     }
-    let compact = normalized_key(&lower);
-    compact.contains("token")
-        && [
-            "max", "num", "count", "limit", "budget", "usage", "total", "used", "page",
-        ]
-        .iter()
-        .any(|word| compact.contains(word))
+    lower.ends_with("_page_token") || lower.ends_with("pagetoken")
 }
 
 /// Canonical built-in sensitive key classifier (Zone 3 Zero-Leak Audit/Replay/IPC).

@@ -25,7 +25,8 @@ use crate::command_facts::derived::{self, Collector};
 use crate::command_facts::model::{
     CdBase, CompoundKind, DerivedFacts, ExecContext, Execution, Gap, GapKind,
     InterpreterSourceOrigin, InterpreterSourceText, LocalStart, PriorWriterDetail,
-    PriorWriterMatch, ProgramName, ScriptRun, StdinScriptText, UnplacedRunCause, WrapperHop,
+    PriorWriterMatch, ProgramName, ScriptRun, StdinScriptText, UnplacedRunCause, UnsafePathDetail,
+    UnsafePathEntry, WrapperHop,
 };
 use crate::command_facts::syntax::{
     self, Budget, FactsCommand, FactsCompound, FactsExpansionKind, FactsList, FactsListOp,
@@ -81,6 +82,9 @@ pub(crate) fn walk(text: &str) -> Walked {
         literal_cd_targets: Vec::new(),
         local_files_allowed: true,
         unsafe_path_entry: None,
+        unsafe_path_entries: None,
+        other_authority_tainted: false,
+        path_resolved_programs: None,
         path_vars: Some(std::collections::HashMap::new()),
         leading_assignments: true,
         list_depth: 0,
@@ -252,6 +256,18 @@ struct Walker {
     /// assignment placed an untrusted/workspace/relative entry before the first
     /// safe system interpreter folder, holds that offending entry.
     unsafe_path_entry: Option<String>,
+    /// Bug 3b: parsed effective `PATH` entries corresponding to
+    /// `unsafe_path_entry` so `mw-proxy` can verify interpreter resolution on
+    /// disk in strictly local mode while keeping `mw-core` disk-free.
+    unsafe_path_entries: Option<Vec<UnsafePathEntry>>,
+    /// Bug 3b: true whenever a non-`PATH` program-authority mutation
+    /// (`PYTHONPATH`, `LD_PRELOAD`, `NODE_OPTIONS`, `alias`, `eval`, `source`,
+    /// function definition, unknown wrapper, etc.) disabled `local_files_allowed`.
+    other_authority_tainted: bool,
+    /// Bug 3b: during `emit`, bare program names resolved via the modified
+    /// `PATH` (empty when the invoked interpreter and all `PATH`-affected outer
+    /// hops already carry `/`).
+    path_resolved_programs: Option<Vec<String>>,
     /// F5: literal absolute paths assigned by the leading plain assignments of
     /// the outermost list (`S=/dir; bash $S/x.sh`). None once anything could
     /// have changed a variable: provenance is lost, nothing resolves.
@@ -370,6 +386,8 @@ impl Walker {
         let inert_at_last_cd = self.inert_at_last_cd;
         let local_files_allowed = self.local_files_allowed;
         let unsafe_path_entry = self.unsafe_path_entry.clone();
+        let unsafe_path_entries = self.unsafe_path_entries.clone();
+        let other_authority_tainted = self.other_authority_tainted;
         self.walk_list(&parse.list, source, context);
         self.cwd = cwd;
         self.local_cwd = local_cwd;
@@ -377,6 +395,8 @@ impl Walker {
         self.inert_at_last_cd = inert_at_last_cd;
         self.local_files_allowed = local_files_allowed;
         self.unsafe_path_entry = unsafe_path_entry;
+        self.unsafe_path_entries = unsafe_path_entries;
+        self.other_authority_tainted = other_authority_tainted;
         self.nesting -= 1;
     }
 
@@ -588,6 +608,8 @@ impl Walker {
             let inert_at_last_cd = staged.then_some(self.inert_at_last_cd);
             let local_files_allowed = self.local_files_allowed;
             let unsafe_path_entry = self.unsafe_path_entry.clone();
+            let unsafe_path_entries = self.unsafe_path_entries.clone();
+            let other_authority_tainted = self.other_authority_tainted;
             self.walk_command(command, producer, consumed[index], source, &context, &scope);
             // review #14629 (4): zsh runs a pipeline's last stage in this shell
             // (`true | cd /y` moves it), bash in a subshell. A last stage
@@ -612,6 +634,8 @@ impl Walker {
                 self.local_cwd = local_cwd;
                 self.local_files_allowed = local_files_allowed;
                 self.unsafe_path_entry = unsafe_path_entry;
+                self.unsafe_path_entries = unsafe_path_entries;
+                self.other_authority_tainted = other_authority_tainted;
             }
             if let Some(assumed_cwd) = assumed_cwd {
                 self.assumed_cwd = assumed_cwd;
@@ -654,13 +678,9 @@ impl Walker {
                     if changes_program_authority(&assignment.name) {
                         self.local_files_allowed = false;
                         if assignment.name == "PATH" {
-                            let active = self.active_dir().map(str::to_string);
-                            if let Some(entry) = first_unsafe_env_path_entry(
-                                &assignment.value.value,
-                                active.as_deref(),
-                            ) {
-                                self.unsafe_path_entry = Some(entry);
-                            }
+                            self.record_path_word(&assignment.value);
+                        } else {
+                            self.other_authority_tainted = true;
                         }
                     }
                     if changes_shell_commands(&assignment.name) {
@@ -681,6 +701,8 @@ impl Walker {
                 let inert_at_last_cd = self.inert_at_last_cd;
                 let local_files_allowed = self.local_files_allowed;
                 let unsafe_path_entry = self.unsafe_path_entry.clone();
+                let unsafe_path_entries = self.unsafe_path_entries.clone();
+                let other_authority_tainted = self.other_authority_tainted;
                 let first_execution = self.executions.len();
                 let first_may_run = self.derived.may_run_len();
                 // Review of round 2 item 1 (F1b): a branch, arm or loop body
@@ -742,9 +764,12 @@ impl Walker {
                 };
                 if compound.shape == CompoundKind::FunctionDef {
                     self.local_files_allowed = false;
+                    self.other_authority_tainted = true;
                 } else if compound.shape == CompoundKind::Subshell {
                     self.local_files_allowed = local_files_allowed;
                     self.unsafe_path_entry = unsafe_path_entry;
+                    self.unsafe_path_entries = unsafe_path_entries;
+                    self.other_authority_tainted = other_authority_tainted;
                     // Landing-2 review L5: a cd in the subshell never lends
                     // the parent its flag.
                     self.inert_at_last_cd = inert_at_last_cd;
@@ -812,17 +837,30 @@ impl Walker {
         if !simple.assignments.is_empty() {
             self.derived.note_assigns();
         }
+        // Bug 3b: per-command prefix assignments (`PATH=... cmd1 && cmd2`) are
+        // scoped to `cmd1` whenever `simple.program.is_some()` and the invoked
+        // program is neither a POSIX special builtin nor a role mutator.
+        let saved_before_prefix = simple.program.as_ref().and_then(|prog| {
+            let persists = !literal(prog)
+                || is_posix_special_builtin(&prog.value)
+                || role_mutator(&prog.value, simple.args.iter());
+            (!persists).then(|| {
+                (
+                    self.local_files_allowed,
+                    self.unsafe_path_entry.clone(),
+                    self.unsafe_path_entries.clone(),
+                    self.other_authority_tainted,
+                )
+            })
+        });
         for assignment in &simple.assignments {
             self.walk_word_in(&assignment.value, source, context, assignment.array);
             if changes_program_authority(&assignment.name) {
                 self.local_files_allowed = false;
                 if assignment.name == "PATH" {
-                    let active = self.active_dir().map(str::to_string);
-                    if let Some(entry) =
-                        first_unsafe_env_path_entry(&assignment.value.value, active.as_deref())
-                    {
-                        self.unsafe_path_entry = Some(entry);
-                    }
+                    self.record_path_word(&assignment.value);
+                } else {
+                    self.other_authority_tainted = true;
                 }
             }
             // review #14629 (2): `functions[cd]=…`, `BASH_ALIASES[cd]=…`,
@@ -879,13 +917,29 @@ impl Walker {
         }
         if literal(program) && role_mutator(&program.value, simple.args.iter()) {
             self.local_files_allowed = false;
-            let active = self.active_dir().map(str::to_string);
+            let mut non_path_authority = !matches!(
+                program.value.as_str(),
+                "export" | "readonly" | "declare" | "typeset" | "local"
+            );
             for arg in &simple.args {
-                if let Some(("PATH", value)) = arg.value.split_once('=')
-                    && let Some(entry) = first_unsafe_env_path_entry(value, active.as_deref())
-                {
-                    self.unsafe_path_entry = Some(entry);
+                if let Some((name, value)) = arg.value.split_once('=') {
+                    if name == "PATH" {
+                        self.record_path_str(
+                            value,
+                            arg.literal,
+                            &arg.raw,
+                            !arg.expansions.is_empty(),
+                        );
+                    } else if changes_program_authority(name) {
+                        non_path_authority = true;
+                    }
+                } else if changes_program_authority(&arg.value) {
+                    // e.g. `export PATH` without value or `unset PATH`.
+                    non_path_authority = true;
                 }
+            }
+            if non_path_authority {
+                self.other_authority_tainted = true;
             }
         }
         if program.expansions.is_empty()
@@ -898,6 +952,14 @@ impl Walker {
             let test = with(context, Some(ExecContext::CompoundBody(CompoundKind::Test)));
             for word in &simple.args {
                 self.walk_word(word, source, &test);
+            }
+            if let Some((saved_allowed, saved_entry, saved_entries, saved_other)) =
+                saved_before_prefix
+            {
+                self.local_files_allowed = saved_allowed;
+                self.unsafe_path_entry = saved_entry;
+                self.unsafe_path_entries = saved_entries;
+                self.other_authority_tainted = saved_other;
             }
             return;
         }
@@ -951,11 +1013,25 @@ impl Walker {
             simple,
             producer: &producer,
         };
-        self.emit(&words, &resolution, &[], context, &stdin, source, scope);
+        let invalidated_roles = self.emit(&words, &resolution, &[], context, &stdin, source, scope);
+        if let Some((saved_allowed, saved_entry, saved_entries, saved_other)) = saved_before_prefix
+        {
+            if invalidated_roles {
+                self.local_files_allowed = false;
+                self.other_authority_tainted = true;
+            } else {
+                self.local_files_allowed = saved_allowed;
+                self.unsafe_path_entry = saved_entry;
+                self.unsafe_path_entries = saved_entries;
+                self.other_authority_tainted = saved_other;
+            }
+        }
     }
 
     /// Emits the hops and payloads of one resolution. `via` holds the hops
     /// already passed in the same argv (a `find -exec` continuation).
+    /// Returns whether this command permanently invalidated role/authority
+    /// provenance (`source`/`.`/`eval`/role-mutator).
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -966,12 +1042,12 @@ impl Walker {
         stdin: &Stdin,
         source: Source,
         scope: &Arc<str>,
-    ) {
+    ) -> bool {
         // `find -exec` and `env -S` continuations re-enter `emit`: bound the
         // recursion by its own depth, never by the hops passed.
         if self.continuations >= MAX_CONTINUATIONS {
             self.gap(source, covering(words), GapKind::Budget);
-            return;
+            return false;
         }
         let saved_writer_before = self.writer_before_command.clone();
         if self.continuations == 0 {
@@ -979,17 +1055,39 @@ impl Walker {
         }
         let local_files_allowed = self.local_files_allowed;
         let saved_unsafe_path = self.unsafe_path_entry.clone();
+        let saved_unsafe_path_entries = self.unsafe_path_entries.clone();
+        let saved_other_authority = self.other_authority_tainted;
+        let saved_path_resolved = self.path_resolved_programs.clone();
         let active_dir = self
             .local_cwd
             .as_deref()
             .filter(|dir| !dir.is_empty())
             .or_else(|| self.assumed_cwd.as_deref().filter(|dir| !dir.is_empty()));
-        self.local_files_allowed &= exact_local_resolution(words, resolution, active_dir);
-        if self.unsafe_path_entry.is_none()
-            && let Some(entry) = env_unsafe_path_entry(words, resolution, active_dir)
-        {
-            self.unsafe_path_entry = Some(entry);
+        if !exact_local_resolution_non_path(words, resolution) {
+            self.other_authority_tainted = true;
         }
+        self.local_files_allowed &= exact_local_resolution(words, resolution, active_dir);
+        let env_path_hop_pos = self.record_env_hop_paths(words, resolution);
+        if self.unsafe_path_entry.is_some() {
+            let affected_from = if saved_unsafe_path.is_some() {
+                0
+            } else {
+                env_path_hop_pos.map_or(0, |pos| pos + 1)
+            };
+            let mut progs = Vec::new();
+            for hop in resolution.hops.iter().skip(affected_from) {
+                let word = words[hop.index];
+                if !literal(word) {
+                    self.other_authority_tainted = true;
+                } else if !word.value.contains('/') {
+                    progs.push(word.value.clone());
+                }
+            }
+            self.path_resolved_programs = Some(progs);
+        } else {
+            self.path_resolved_programs = None;
+        }
+        let mut child_invalidated_roles = false;
         // The context of the word at `index`: argument-command hops before
         // it carry it as an argument (at most `MAX_WRAPPER_HOPS` of them).
         // Those hops are collected once, so each call costs at most that
@@ -1280,7 +1378,7 @@ impl Walker {
                         argv
                     };
                     self.continuations += 1;
-                    self.emit(
+                    child_invalidated_roles |= self.emit(
                         argv,
                         &inner,
                         recent(&passed),
@@ -1364,7 +1462,7 @@ impl Walker {
                     }
                     self.continuations += 1;
                     self.foreign_folder += u32::from(split_sets_folder);
-                    self.emit(
+                    child_invalidated_roles |= self.emit(
                         &argv,
                         &inner,
                         recent(&passed),
@@ -1457,10 +1555,26 @@ impl Walker {
                             source.root,
                         );
                         let args = word_values(&words[hop.index + 1..]);
+                        // Bug 3c: syntax-check-only interpreter invocations
+                        // (`node --check`, `python3 -I/-P -m py_compile`,
+                        // `ruby -c`, `php -l`) classify their operand as
+                        // `parse_only` (NonExecutedOperand) when no authority
+                        // mutator is active; `perl -c` always stays `false`.
+                        let all_args_literal =
+                            words[hop.index + 1..].iter().all(|word| literal(word));
+                        let parse_only = self.local_files_allowed
+                            && all_args_literal
+                            && derived::interpreter_options_only_parse(&program, &args);
                         if let Some(script) = derived::interpreter_script(&program, &args) {
                             let path = derived::in_directory(self.cwd.as_deref(), script);
                             self.derived.script(path);
-                            self.derived.script_word(script, false);
+                            self.derived.script_word(script, parse_only);
+                        } else if parse_only {
+                            for script in derived::python_parse_only_scripts(&program, &args) {
+                                let path = derived::in_directory(self.cwd.as_deref(), script);
+                                self.derived.script(path);
+                                self.derived.script_word(script, true);
+                            }
                         }
                         // F5: a `$NAME/…` operand counts when it resolves.
                         // review #21431: only the words up to the script
@@ -1494,7 +1608,7 @@ impl Walker {
                                 &hop_context(),
                                 ScriptRun::Interpreter,
                                 Some(&program),
-                                false,
+                                parse_only,
                             );
                         } else if exact.len() < total_args
                             && !exact_prefix_has_inline_option(&program, &exact)
@@ -1585,6 +1699,48 @@ impl Walker {
                     {
                         self.note_unplaced_run(script, UnplacedRunCause::NonLiteralBeforeOperand);
                     }
+                    // Bug 3b fail-closed: when `env` carries a non-literal `PATH=...`
+                    // word (`env PATH="/tmp/evil:$PATH" ...`), `wrappers::scan` stops
+                    // with `IncompleteWrapper`; still emit an unwaivable `UnsafePath`
+                    // for any following literal script operand so Judge Allow capping
+                    // never misses shadowed `env PATH="...:$PATH"` invocations.
+                    if let Some(hop) = last_hop
+                        && hop.wrapper == "env"
+                        && let Some(path_word) = words
+                            .get(*at)
+                            .filter(|word| word.value.starts_with("PATH="))
+                    {
+                        let value = path_word.value.strip_prefix("PATH=").unwrap_or("");
+                        let active = self.active_dir().map(str::to_string);
+                        let parsed = parse_path_entries(
+                            value,
+                            path_word.literal,
+                            &path_word.raw,
+                            !path_word.expansions.is_empty(),
+                            self.unsafe_path_entries.as_deref(),
+                        );
+                        let entry = self
+                            .unsafe_path_entry
+                            .clone()
+                            .or_else(|| first_unsafe_env_path_entry(&parsed, active.as_deref()));
+                        if let Some(entry) = entry {
+                            for word in &words[*at + 1..] {
+                                if literal(word)
+                                    && !word.value.starts_with('-')
+                                    && derived::literal_path(&word.value)
+                                    && derived::has_any_script_extension(&word.value)
+                                {
+                                    self.note_unplaced_run(
+                                        &word.value,
+                                        UnplacedRunCause::UnsafePath {
+                                            entry: entry.clone(),
+                                        },
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let kind = if *kind == GapKind::IncompleteWrapper
                         && last_hop.is_some_and(|hop| hop.kind == HopKind::Shell)
                         && unresolved_shell_string(words, *at)
@@ -1617,10 +1773,21 @@ impl Walker {
                 &context_at(hop.index),
             );
         }
-        let invalidates_roles = resolution
-            .hops
-            .iter()
-            .any(|hop| matches!(hop.wrapper, "source" | "." | "eval"))
+        let invalidates_non_path_roles = child_invalidated_roles
+            || resolution
+                .hops
+                .iter()
+                .any(|hop| matches!(hop.wrapper, "source" | "." | "eval"))
+            || std::iter::once(&resolution.payload)
+                .chain(&resolution.more)
+                .any(|payload| match payload {
+                    Payload::Program(index) => role_mutator_non_path(
+                        &words[*index].value,
+                        words[index + 1..].iter().copied(),
+                    ),
+                    _ => false,
+                });
+        let invalidates_roles = invalidates_non_path_roles
             || std::iter::once(&resolution.payload)
                 .chain(&resolution.more)
                 .any(|payload| match payload {
@@ -1637,7 +1804,11 @@ impl Walker {
         }
         self.local_files_allowed = local_files_allowed && !invalidates_roles;
         self.unsafe_path_entry = saved_unsafe_path;
+        self.unsafe_path_entries = saved_unsafe_path_entries;
+        self.other_authority_tainted = saved_other_authority || invalidates_non_path_roles;
+        self.path_resolved_programs = saved_path_resolved;
         self.writer_before_command = saved_writer_before;
+        invalidates_roles
     }
 
     /// Arm N: the source an interpreter reads as its program (see
@@ -2577,11 +2748,11 @@ impl Walker {
     }
 
     fn note_unplaced_run(&mut self, path: &str, cause: UnplacedRunCause) {
-        self.note_unplaced_run_with(path, cause, None);
+        self.note_unplaced_run_with(path, cause, None, None);
     }
 
     fn note_prior_writer_run(&mut self, path: &str, detail: PriorWriterDetail) {
-        self.note_unplaced_run_with(path, UnplacedRunCause::PriorWriter, Some(detail));
+        self.note_unplaced_run_with(path, UnplacedRunCause::PriorWriter, Some(detail), None);
     }
 
     fn note_unplaced_run_with(
@@ -2589,6 +2760,7 @@ impl Walker {
         path: &str,
         cause: UnplacedRunCause,
         prior_writer: Option<PriorWriterDetail>,
+        unsafe_path_proof: Option<UnsafePathDetail>,
     ) {
         let joined = (!path.starts_with('/'))
             .then(|| {
@@ -2597,8 +2769,134 @@ impl Walker {
                     .map(|dir| derived::in_directory(Some(dir), path))
             })
             .flatten();
-        self.derived
-            .unplaced_run(path.to_string(), joined, cause, prior_writer);
+        self.derived.unplaced_run(
+            path.to_string(),
+            joined,
+            cause,
+            prior_writer,
+            unsafe_path_proof,
+        );
+    }
+
+    /// Bug 3b: record a `PATH=...` word assignment into `unsafe_path_entry` and
+    /// `unsafe_path_entries` (composing against any prior shell `PATH` entries
+    /// when unquoted/double-quoted `$PATH` / `${PATH}` is referenced).
+    fn record_path_word(&mut self, word: &FactsWord) {
+        self.record_path_str(
+            &word.value,
+            word.literal,
+            &word.raw,
+            !word.expansions.is_empty(),
+        );
+    }
+
+    fn record_path_str(
+        &mut self,
+        value: &str,
+        is_literal: bool,
+        raw: &str,
+        has_command_subst: bool,
+    ) {
+        let active = self.active_dir().map(str::to_string);
+        let parsed = parse_path_entries(
+            value,
+            is_literal,
+            raw,
+            has_command_subst,
+            self.unsafe_path_entries.as_deref(),
+        );
+        if let Some(entry) = first_unsafe_env_path_entry(&parsed, active.as_deref()) {
+            self.unsafe_path_entry = Some(entry);
+            self.unsafe_path_entries = Some(parsed);
+        } else {
+            self.unsafe_path_entry = None;
+            self.unsafe_path_entries = Some(parsed);
+        }
+    }
+
+    /// Record any `env PATH=...` hops in `resolution`, returning the index of
+    /// the first `env` hop that set an unsafe `PATH`.
+    ///
+    /// Fail-closed invariants:
+    /// - Never clear an already-set `self.unsafe_path_entry` (outer `PATH`
+    ///   taint resolves `env` itself before `env` mutates `PATH` for its child).
+    /// - If an outer `PATH` was already unsafe AND an `env` hop mutates `PATH`,
+    ///   or if more than one `PATH=` mutation occurs across `env` hops (e.g.
+    ///   chained `env PATH=... env PATH=...`), mark `other_authority_tainted`
+    ///   and preserve the first offending `unsafe_path_entry` so `UnsafePath`
+    ///   is emitted and never waived.
+    fn record_env_hop_paths(
+        &mut self,
+        words: &[&FactsWord],
+        resolution: &Resolution,
+    ) -> Option<usize> {
+        let outer_had_unsafe = self.unsafe_path_entry.is_some();
+        let mut env_path_mutations = 0usize;
+        let mut first_unsafe_hop = None;
+        for (hop_pos, hop) in resolution.hops.iter().enumerate() {
+            if hop.wrapper != "env" {
+                continue;
+            }
+            let hop_end = next_word_index(resolution, hop_pos, words.len());
+            let hop_args = &words[(hop.index + 1).min(hop_end)..hop_end];
+            for word in hop_args {
+                if let Some(("PATH", value)) = word.value.split_once('=') {
+                    env_path_mutations += 1;
+                    let prior_unsafe_entry = self.unsafe_path_entry.clone();
+                    let prior_unsafe_entries = self.unsafe_path_entries.clone();
+                    self.record_path_str(
+                        value,
+                        word.literal,
+                        &word.raw,
+                        !word.expansions.is_empty(),
+                    );
+                    if prior_unsafe_entry.is_some() {
+                        self.unsafe_path_entry = prior_unsafe_entry;
+                        self.unsafe_path_entries = prior_unsafe_entries;
+                    } else if self.unsafe_path_entry.is_some() && first_unsafe_hop.is_none() {
+                        first_unsafe_hop = Some(hop_pos);
+                    }
+                }
+            }
+        }
+        if (outer_had_unsafe && env_path_mutations > 0) || env_path_mutations > 1 {
+            self.other_authority_tainted = true;
+        }
+        first_unsafe_hop
+    }
+
+    /// Build disk-free `UnsafePathDetail` metadata for an interpreter
+    /// invocation so strictly local `mw-proxy` verification can prove identical
+    /// system interpreter resolution.
+    fn build_unsafe_path_detail(
+        &self,
+        run: ScriptRun,
+        active_dir: Option<&str>,
+        context: &[ExecContext],
+    ) -> Option<UnsafePathDetail> {
+        if run != ScriptRun::Interpreter || self.other_authority_tainted {
+            return None;
+        }
+        let programs = self.path_resolved_programs.as_ref()?;
+        if programs.is_empty() {
+            return None;
+        }
+        let entries = self.unsafe_path_entries.clone()?;
+        let prior_write_hits_entry = entries.iter().any(|entry| match entry {
+            UnsafePathEntry::Literal(dir) if !dir.is_empty() && dir.starts_with('/') => {
+                self.prior_writes.may_write_path_dir(dir, programs)
+            }
+            _ => false,
+        }) || self.prior_writes.may_write_unknown_program(programs);
+        Some(UnsafePathDetail {
+            programs: programs.clone(),
+            entries,
+            active_dir: active_dir.map(str::to_string),
+            prior_write_hits_entry,
+            other_authority_tainted: self.other_authority_tainted,
+            run,
+            base: self.cd_base(context),
+        })
     }
 
     /// `interpreter`: the interpreter word for [`ScriptRun::Interpreter`].
@@ -2636,7 +2934,30 @@ impl Walker {
             return;
         }
         let prior_writer = self.writer_before_command.clone();
-        if !self.files_count_here(context) {
+        // Bug 3b: when the invoked interpreter (or shell with a `/`-containing
+        // script) and all `PATH`-affected outer wrapper hops already contain
+        // `/`, `PATH` does not resolve the program at all (never for
+        // `ScriptRun::Direct`, whose `#!` shebang could be `#!/usr/bin/env`).
+        let path_lookup_bypassed = self.unsafe_path_entry.is_some()
+            && self
+                .path_resolved_programs
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            && (run == ScriptRun::Interpreter || (run == ScriptRun::Shell && path.contains('/')));
+        let counts_here = self.files_count_here(context)
+            || (path_lookup_bypassed
+                && !self.other_authority_tainted
+                && self.foreign_folder == 0
+                && !context.iter().any(|entry| match entry {
+                    ExecContext::FunctionBody
+                    | ExecContext::Remote(_)
+                    | ExecContext::ArgumentCommand(_) => true,
+                    ExecContext::CompoundBody(shape) => {
+                        !matches!(shape, CompoundKind::Subshell | CompoundKind::Brace)
+                    }
+                    _ => false,
+                }));
+        if !counts_here {
             // review #27270: a run that is not placed here (after a function
             // definition, `eval`, `source` or a `PATH` change, or inside an
             // `if`, a loop, a `case` or a function body) may still run what an
@@ -2655,6 +2976,7 @@ impl Walker {
                 }
             }
             if !parse_only
+                && !path_lookup_bypassed
                 && !self.local_files_allowed
                 && self.foreign_folder == 0
                 && !context.iter().any(|entry| {
@@ -2665,7 +2987,13 @@ impl Walker {
                 })
                 && let Some(entry) = self.unsafe_path_entry.clone()
             {
-                self.note_unplaced_run(path, UnplacedRunCause::UnsafePath { entry });
+                let proof = self.build_unsafe_path_detail(run, active_dir, context);
+                self.note_unplaced_run_with(
+                    path,
+                    UnplacedRunCause::UnsafePath { entry },
+                    None,
+                    proof,
+                );
             }
             if self.may_run_here(context) {
                 let base = self.cd_base(context);
@@ -3672,7 +4000,7 @@ impl PriorWriteTracker {
                     self.record_file(val, active_dir, "tee");
                 }
             }
-            "cp" | "mv" | "install" => {
+            "cp" | "mv" | "install" | "ln" => {
                 let mut target_dir: Option<&str> = None;
                 let mut operands: Vec<&str> = Vec::new();
                 let mut after_sep = false;
@@ -4144,6 +4472,49 @@ impl PriorWriteTracker {
             }
             _ => {}
         }
+    }
+
+    /// Bug 3b: whether any earlier write/extraction recorded by this tracker
+    /// could create or modify a file inside `dir` (an absolute `PATH` entry)
+    /// or replace `dir` itself.
+    fn may_write_path_dir(&self, dir: &str, programs: &[String]) -> bool {
+        let norm_dir = normalize_lexical_path(dir);
+        if norm_dir.is_empty() {
+            return true;
+        }
+        for (written, _) in &self.files {
+            if written.starts_with('/') {
+                if written == &norm_dir
+                    || path_covers_dir(&norm_dir, written)
+                    || path_covers_dir(written, &norm_dir)
+                {
+                    return true;
+                }
+            } else if programs
+                .iter()
+                .any(|prog| written == prog || written.ends_with(&format!("/{prog}")))
+            {
+                return true;
+            }
+        }
+        for (written_dir, _) in &self.dirs {
+            if written_dir.starts_with('/')
+                && (written_dir == &norm_dir
+                    || path_covers_dir(written_dir, &norm_dir)
+                    || path_covers_dir(&norm_dir, written_dir))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Bug 3b: whether any earlier write with an unknown directory wrote a
+    /// basename matching one of `programs` (e.g. `> $DIR/python3`).
+    fn may_write_unknown_program(&self, programs: &[String]) -> bool {
+        self.unknown_dir_basenames
+            .iter()
+            .any(|(base, _)| programs.iter().any(|prog| prog == base))
     }
 
     fn match_script(&self, script_path: &str, active_dir: Option<&str>) -> Vec<PriorWriterDetail> {
@@ -6285,6 +6656,113 @@ fn may_assign_in_word(word: &FactsWord, array: bool) -> bool {
         || (!literal(word) && (funsub_in_text(&word.raw) || assigning_expansion(&word.raw)))
 }
 
+/// POSIX special built-ins whose prefix assignments (`VAR=val builtin`) may
+/// persist into the current shell environment under POSIX / dash.
+fn is_posix_special_builtin(program: &str) -> bool {
+    matches!(
+        program,
+        ":" | "."
+            | "source"
+            | "break"
+            | "continue"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "times"
+            | "trap"
+            | "unset"
+    )
+}
+
+/// Whether the raw shell word contains a single-quoted or backslash-escaped
+/// `$PATH` / `${PATH}` (meaning at least one `$PATH` segment is treated as the
+/// literal relative path `./$PATH`, not inherited `$PATH`).
+fn raw_has_literal_path_var(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if let Some(rest) = raw.get(i + 1..)
+                    && (rest.starts_with("$PATH") || rest.starts_with("${PATH}"))
+                {
+                    return true;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b'\'' if !in_double => {
+                let start = i + 1;
+                let end = raw[start..]
+                    .find('\'')
+                    .map_or(bytes.len(), |offset| start + offset);
+                let single_body = &raw[start..end];
+                if single_body.contains("$PATH") || single_body.contains("${PATH}") {
+                    return true;
+                }
+                i = (end + 1).min(bytes.len());
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Parse a `PATH` assignment value into ordered [`UnsafePathEntry`] items.
+/// Expands `$PATH` / `${PATH}` against `prior` ONLY when the word is actually
+/// expanded by the shell (`!is_literal` and not quoted/escaped in `raw`);
+/// literal `'$PATH'` / `"\$PATH"` becomes a relative [`UnsafePathEntry::Literal`]
+/// so verification fails closed. Any command substitution or other dynamic
+/// component produces [`UnsafePathEntry::Dynamic`].
+fn parse_path_entries(
+    value: &str,
+    is_literal: bool,
+    raw: &str,
+    has_command_subst: bool,
+    prior: Option<&[UnsafePathEntry]>,
+) -> Vec<UnsafePathEntry> {
+    const MAX_ENTRIES: usize = 64;
+    if has_command_subst {
+        return vec![UnsafePathEntry::Dynamic(value.to_string())];
+    }
+    if value.is_empty() {
+        return vec![UnsafePathEntry::Literal(String::new())];
+    }
+    let literal_dollar_path = is_literal || raw_has_literal_path_var(raw);
+    let mut out = Vec::new();
+    for part in value.split(':') {
+        if out.len() >= MAX_ENTRIES {
+            return vec![UnsafePathEntry::Dynamic(value.to_string())];
+        }
+        if matches!(part, "$PATH" | "${PATH}") {
+            if literal_dollar_path {
+                out.push(UnsafePathEntry::Literal(part.to_string()));
+            } else if let Some(prev) = prior {
+                if out.len().saturating_add(prev.len()) > MAX_ENTRIES {
+                    return vec![UnsafePathEntry::Dynamic(value.to_string())];
+                }
+                out.extend(prev.iter().cloned());
+            } else {
+                out.push(UnsafePathEntry::InheritedPath);
+            }
+        } else if !is_literal && part.contains(['$', '`', '~', '*', '?', '[', '{', '}']) {
+            out.push(UnsafePathEntry::Dynamic(part.to_string()));
+        } else {
+            out.push(UnsafePathEntry::Literal(part.to_string()));
+        }
+    }
+    out
+}
+
 fn role_mutator<'a>(program: &str, mut args: impl Iterator<Item = &'a FactsWord>) -> bool {
     matches!(program, "alias" | "builtin")
         || (matches!(
@@ -6292,6 +6770,26 @@ fn role_mutator<'a>(program: &str, mut args: impl Iterator<Item = &'a FactsWord>
             "export" | "readonly" | "declare" | "typeset" | "local" | "unset"
         ) && args.any(|word| {
             changes_program_authority(word.value.split('=').next().unwrap_or_default())
+        }))
+}
+
+/// Same as [`role_mutator`] except pure `export PATH=...` (with an explicit
+/// `=`, no other program-authority variables, and no `unset PATH`) returns
+/// `false` so Bug 3b can verify `export PATH="/safe:$PATH"; python3 ...` on
+/// local disk while keeping `export PYTHONPATH=...` / `alias` fail-closed.
+fn role_mutator_non_path<'a>(program: &str, mut args: impl Iterator<Item = &'a FactsWord>) -> bool {
+    matches!(program, "alias" | "builtin")
+        || (program == "unset"
+            && args.any(|word| {
+                changes_program_authority(word.value.split('=').next().unwrap_or_default())
+            }))
+        || (matches!(
+            program,
+            "export" | "readonly" | "declare" | "typeset" | "local"
+        ) && args.any(|word| match word.value.split_once('=') {
+            Some(("PATH", _)) => !word.expansions.is_empty(),
+            Some((name, _)) => changes_program_authority(name),
+            None => changes_program_authority(&word.value),
         }))
 }
 
@@ -6312,40 +6810,60 @@ const SAFE_ENV_PATH_DIRS: &[&str] = &[
 /// `python3`, `node`, …). Once one appears before any untrusted entry in
 /// `PATH`, a later untrusted entry cannot shadow the system interpreter
 /// (review #25321 item 4).
-const SAFE_INTERPRETER_PATH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
+pub const SAFE_INTERPRETER_PATH_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
 
 /// Order-aware `PATH` safety check (review #25321 item 4): returns the first
-/// untrusted/relative/empty/active-dir entry that appears BEFORE a safe system
-/// interpreter directory, or `None` when a safe interpreter directory comes
-/// first (or every entry is a safe system directory).
-fn first_unsafe_env_path_entry(value: &str, active_dir: Option<&str>) -> Option<String> {
-    if value.is_empty() {
+/// untrusted entry that precedes the first safe system interpreter directory,
+/// or any relative / empty / dot-segment literal entry anywhere in `entries`
+/// (including single-quoted `'$PATH'` or `"\$PATH"`), or `None` when a safe
+/// interpreter directory comes first and all later literal entries are clean
+/// absolute paths.
+fn first_unsafe_env_path_entry(
+    entries: &[UnsafePathEntry],
+    active_dir: Option<&str>,
+) -> Option<String> {
+    if entries.is_empty() {
         return Some("(empty)".to_string());
     }
     let active_abs = active_dir.filter(|dir| dir.starts_with('/'));
     let mut saw_safe_interpreter_dir = false;
-    for entry in value.split(':') {
-        let unsafe_shape = entry.is_empty()
-            || !entry.starts_with('/')
-            || entry.split('/').any(|part| part == "." || part == "..");
-        let trimmed = entry.trim_end_matches('/');
-        let is_safe_system = !unsafe_shape
-            && SAFE_ENV_PATH_DIRS.contains(&trimmed)
-            && !active_abs.is_some_and(|dir| path_covers_dir(dir, trimmed));
-        if is_safe_system {
-            if SAFE_INTERPRETER_PATH_DIRS.contains(&trimmed) {
-                saw_safe_interpreter_dir = true;
+    for item in entries {
+        match item {
+            UnsafePathEntry::Literal(entry) => {
+                let unsafe_shape = entry.is_empty()
+                    || !entry.starts_with('/')
+                    || entry.split('/').any(|part| part == "." || part == "..");
+                if unsafe_shape {
+                    return Some(if entry.is_empty() {
+                        "(empty entry)".to_string()
+                    } else {
+                        entry.clone()
+                    });
+                }
+                let trimmed = entry.trim_end_matches('/');
+                let is_safe_system = SAFE_ENV_PATH_DIRS.contains(&trimmed)
+                    && !active_abs.is_some_and(|dir| path_covers_dir(dir, trimmed));
+                if is_safe_system {
+                    if SAFE_INTERPRETER_PATH_DIRS.contains(&trimmed) {
+                        saw_safe_interpreter_dir = true;
+                    }
+                    continue;
+                }
+                if !saw_safe_interpreter_dir {
+                    return Some(entry.clone());
+                }
             }
-            continue;
+            UnsafePathEntry::InheritedPath => {
+                if !saw_safe_interpreter_dir {
+                    return Some("$PATH".to_string());
+                }
+            }
+            UnsafePathEntry::Dynamic(raw) => {
+                if !saw_safe_interpreter_dir {
+                    return Some(raw.clone());
+                }
+            }
         }
-        if saw_safe_interpreter_dir {
-            return None;
-        }
-        return Some(if entry.is_empty() {
-            "(empty entry)".to_string()
-        } else {
-            entry.to_string()
-        });
     }
     None
 }
@@ -6371,31 +6889,6 @@ fn safe_env_path_value(value: &str, active_dir: Option<&str>) -> bool {
         }
     }
     true
-}
-
-/// Returns the first offending `PATH` entry from an `env` hop in `resolution`,
-/// when `env PATH=…` places an untrusted entry before the system interpreter
-/// directories.
-fn env_unsafe_path_entry(
-    words: &[&FactsWord],
-    resolution: &Resolution,
-    active_dir: Option<&str>,
-) -> Option<String> {
-    for (hop_pos, hop) in resolution.hops.iter().enumerate() {
-        if hop.wrapper != "env" {
-            continue;
-        }
-        let hop_end = next_word_index(resolution, hop_pos, words.len());
-        let hop_args = &words[(hop.index + 1).min(hop_end)..hop_end];
-        for word in hop_args {
-            if let Some(("PATH", value)) = word.value.split_once('=')
-                && let Some(entry) = first_unsafe_env_path_entry(value, active_dir)
-            {
-                return Some(entry);
-            }
-        }
-    }
-    None
 }
 
 /// Whether `exact` (the literal prefix before a non-literal word in an
@@ -6478,6 +6971,22 @@ fn exact_local_resolution(
     resolution: &Resolution,
     active_dir: Option<&str>,
 ) -> bool {
+    exact_local_resolution_inner(words, resolution, active_dir, true)
+}
+
+/// Same as [`exact_local_resolution`] except `env PATH=...` (without command
+/// substitutions) is allowed so Bug 3b can distinguish pure `PATH` mutations
+/// from non-`PATH` authority mutations (`PYTHONPATH`, `env -C`, unknown hops).
+fn exact_local_resolution_non_path(words: &[&FactsWord], resolution: &Resolution) -> bool {
+    exact_local_resolution_inner(words, resolution, None, false)
+}
+
+fn exact_local_resolution_inner(
+    words: &[&FactsWord],
+    resolution: &Resolution,
+    active_dir: Option<&str>,
+    check_env_path: bool,
+) -> bool {
     resolution.hops.iter().enumerate().all(|(hop_pos, hop)| {
         let known = matches!(
             hop.wrapper,
@@ -6509,6 +7018,7 @@ fn exact_local_resolution(
                 | "python3"
                 | "perl"
                 | "ruby"
+                | "php"
                 | "node"
                 | "lua"
                 | "pwsh"
@@ -6519,6 +7029,12 @@ fn exact_local_resolution(
             "env" => {
                 literal(words[hop.index])
                     && hop_args.iter().all(|word| {
+                        if !check_env_path
+                            && word.expansions.is_empty()
+                            && word.value.starts_with("PATH=")
+                        {
+                            return true;
+                        }
                         literal(word)
                             && match word.value.split_once('=') {
                                 Some(("PATH", value)) => safe_env_path_value(value, active_dir),

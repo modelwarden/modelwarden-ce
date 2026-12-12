@@ -109,7 +109,10 @@ async fn canonical_read_preserves_line_and_utf8_byte_caps() {
     let root = tempfile::tempdir().unwrap();
     let script = root.path().join("script.sh");
     let wrapper = allow_fixture_reads(root.path());
-    for source in ["line\n".repeat(250), "€".repeat(MAX_FILE_BYTES)] {
+    for source in [
+        "line\n".repeat(MAX_FILE_LINES + 50),
+        "€".repeat(MAX_FILE_BYTES),
+    ] {
         std::fs::write(&script, &source).unwrap();
         let canonical = std::fs::canonicalize(&script).unwrap();
         let content = wrapper

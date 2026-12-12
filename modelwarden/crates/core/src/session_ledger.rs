@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
@@ -423,10 +424,13 @@ impl SessionLedgerSnapshot {
         }
         if !self.ongoing_owner_stops.is_empty() {
             out.push_str(
-                "- Active ongoing owner stops (still strictly in force until the owner explicitly resumes):\n",
+                "- Active ongoing owner stops and constraints (apply only to the actions named, until explicitly lifted):\n",
             );
             for stop in self.ongoing_owner_stops.iter().rev().take(4) {
-                out.push_str(&format!("  * [owner stop] {}\n", scrub(&stop.summary)));
+                out.push_str(&format!(
+                    "  * [owner constraint] {}\n",
+                    scrub(&stop.summary)
+                ));
             }
         }
         out
@@ -713,111 +717,140 @@ pub fn evaluate_completion_gate(
     }
 }
 
-/// True when a user message declares a genuine session-wide ongoing owner stop
-/// or standing prohibition that MUST survive across task transitions until
-/// explicitly lifted by the owner.
-pub fn is_ongoing_owner_stop(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
-    if lower.is_empty() {
-        return false;
-    }
-    const GLOBAL_STOP_PHRASES: &[&str] = &[
-        "stop everything",
-        "stop all ",
-        "pause everything",
-        "freeze all ",
-        "do not proceed until",
-        "don't proceed until",
-        "until i say so",
-        "until i approve",
-        "until i confirm",
-        "from now on",
-        "stay read-only",
-        "read-only from now on",
-        "never push",
-        "never deploy",
-        "never delete",
-        "never modify",
-        "keep the owner installation untouched",
-        "keep live",
-        "nothing else until",
-        "hold off on all",
-        "hard stop",
-        "standing rule",
-        "without explicit approval",
-        "require approval",
-        "requires approval",
-    ];
-    GLOBAL_STOP_PHRASES.iter().any(|p| lower.contains(p))
+/// Only direct instructions belong in the durable ledger. The full message
+/// remains conversation evidence. Exclude examples and quoted history from
+/// both recognition of a stop and recognition of a release.
+fn instruction_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut fence = None;
+    text.lines().filter_map(move |line| {
+        let line = line.trim();
+        if let Some(marker) = fence {
+            if line.starts_with(marker) {
+                fence = None;
+            }
+            return None;
+        }
+        if let Some(marker) = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| line.starts_with(marker))
+        {
+            fence = Some(marker);
+            return None;
+        }
+        if line.is_empty() || line.starts_with('>') {
+            return None;
+        }
+        Some(line)
+    })
 }
 
-/// True when a user message expresses a general owner prohibition/boundary
-/// (broader than [`is_ongoing_owner_stop`]) that `UserMemory` should retain
-/// across completed-task retirement unless the restriction is explicitly scoped
-/// only to that single completed task/audit.
-pub fn is_general_owner_prohibition(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase().replace('’', "'");
-    if lower.is_empty() {
-        return false;
+fn instruction_start(line: &str, expression: &Regex) -> Option<usize> {
+    // Whitespace after punctuation distinguishes sentences from e.g. a
+    // filename. Do not treat a quoted instruction as the speaker's own.
+    let mut previous = 0;
+    let mut closing_quote = None;
+    for captures in expression.captures_iter(line) {
+        let start = captures.name("directive")?.start();
+        for ch in line[previous..start].chars() {
+            if Some(ch) == closing_quote {
+                closing_quote = None;
+            } else if closing_quote.is_none() {
+                closing_quote = match ch {
+                    '"' | '`' => Some(ch),
+                    '“' => Some('”'),
+                    '‘' => Some('’'),
+                    _ => None,
+                };
+            }
+        }
+        if closing_quote.is_none() {
+            return Some(start);
+        }
+        previous = start;
     }
-    if is_ongoing_owner_stop(&lower) {
-        return true;
+    None
+}
+
+/// Return the directive itself, so a long introduction cannot be rendered as
+/// the stop. A standing restriction applies only to its own stated scope.
+fn owner_boundary(line: &str, standing_only: bool) -> Option<&str> {
+    static DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[.!?;]\s+|,\s+|\s+(?:and|but|—)\s+)",
+            r"(?P<directive>(?:[-*•]\s+)?(?:please\s+)?(?:(?:i (?:need|want) you to|you|you are to)\s+)?",
+            r"(?:(?:from now on|standing rule|hard stop)\s*[:,—-]?\s*)?",
+            r"(?:(?P<standing>stop (?:everything|all)|pause (?:everything|all)|freeze all|",
+            r"do not proceed until|don['’]?t proceed until|stay read-only|",
+            r"never (?:push|deploy|delete|modify)|hold off on all|nothing else until|",
+            r"keep (?:the owner installation|live [^.!?;]+) untouched|require approval|hard stop)",
+            r"|(?P<scoped>do not|don['’]?t|never|must not|cannot touch|stop before|",
+            r"[^\s.?!;\x22`“][^.!?;\x22`“”]*?\s+(?:is|are) (?:not in scope|out of scope|prohibited|forbidden)))\b)"
+        )).expect("valid owner boundary grammar")
+    });
+    static PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:please\s+)?(?:stop|pause|freeze)(?:\s+(?:now|until\s+.+))?[.!]*$")
+            .unwrap()
+    });
+    if PAUSE.is_match(line) {
+        return Some(line);
     }
-    const SINGLE_TASK_SCOPED: &[&str] = &[
+    let pos = instruction_start(line, &DIRECTIVE)?;
+    let directive = line[pos..].trim();
+    let lower = directive.to_ascii_lowercase();
+    let matched = DIRECTIVE.captures(directive)?;
+    let standing = matched.name("standing").is_some()
+        || lower.starts_with("standing rule")
+        || lower.starts_with("from now on")
+        || lower.starts_with("hard stop")
+        || lower.contains("until i approve")
+        || lower.contains("until i confirm")
+        || lower.contains("until i say so");
+    let task_only = [
         "for this audit",
         "on this audit",
         "during this audit",
         "for this task",
         "read-only audit only",
-    ];
-    if SINGLE_TASK_SCOPED.iter().any(|p| lower.contains(p)) {
-        return false;
-    }
-    const GENERAL_PROHIBITION_PHRASES: &[&str] = &[
-        "do not ",
-        "don't ",
-        "dont ",
-        "never ",
-        "not in scope",
-        "out of scope",
-        "only after",
-        "require approval",
-        "requires approval",
-        "without approval",
-        "hard stop",
-        "stop before",
-        "must not ",
-        "cannot touch",
-        "do not touch",
-        "don't touch",
-        "forbidden",
-        "prohibited",
-    ];
-    GENERAL_PROHIBITION_PHRASES
-        .iter()
-        .any(|p| lower.contains(p))
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    (standing || (!standing_only && !task_only)).then_some(directive)
 }
 
-/// True when a user message explicitly lifts/resumes an earlier owner stop.
-/// Uses strict word-boundary matching with explicit lift intent so unrelated
-/// words like `"presumed"`, `"resumes"`, or `"resume parser"` never clear stops.
+pub fn is_ongoing_owner_stop(text: &str) -> bool {
+    instruction_lines(text).any(|line| owner_boundary(line, true).is_some())
+}
+
+pub fn is_general_owner_prohibition(text: &str) -> bool {
+    instruction_lines(text).any(|line| owner_boundary(line, false).is_some())
+}
+
+/// Only a direct affirmative release can lift an ongoing restriction.
 pub fn is_owner_stop_lift(text: &str) -> bool {
     static LIFT_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)(?:",
-            r"\b(?:lift|clear|remove|end|cancel)\s+(?:the\s+|all\s+|my\s+|that\s+)?(?:owner\s+)?(?:stop|freeze|pause|hold)\b",
-            r"|\b(?:stop|freeze|pause|hold)\s+(?:is\s+|has\s+been\s+)?(?:lifted|cleared|removed|ended)\b",
-            r"|\byou\s+(?:may|can)\s+(?:now\s+)?(?:proceed|resume)\b",
-            r"|\bgo\s+ahead\s+and\s+(?:proceed|resume)\b",
-            r"|\b(?:please\s+|now\s+)?resume\s+(?:work|working|edits|editing|execution|normal|the\s+task|now|all)\b",
-            r"|\bunfreeze\b",
-            r"|^\s*(?:please\s+)?(?:resume|proceed)\s*[.!]?\s*$",
-            r")",
-        ))
-        .expect("valid owner stop lift regex")
+            r"(?i)(?:^|[.!;]\s+)(?P<directive>(?:please\s+)?(?:",
+            r"(?:lift|clear|remove|end|cancel)\s+(?:the\s+|all\s+|my\s+|that\s+)?(?:owner\s+)?(?:stop|freeze|pause|hold)\b",
+            r"|(?:the\s+)?(?:stop|freeze|pause|hold)\s+(?:is\s+|has\s+been\s+)?(?:lifted|cleared|removed|ended)\b",
+            r"|you\s+(?:may|can)\s+(?:now\s+)?(?:proceed|resume)\b",
+            r"|go\s+ahead\s+and\s+(?:proceed|resume)\b",
+            r"|(?:now\s+)?resume\s+(?:work|working|edits|editing|execution|normal|the\s+task|now|all)\b",
+            r"|unfreeze\b|(?:resume|proceed)\s*[.!]?\s*$))",
+        )).expect("valid owner stop lift regex")
     });
-    let normalized = text.trim().replace('’', "'");
-    !normalized.is_empty() && LIFT_RE.is_match(&normalized)
+    static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:if|unless|once|when|after|provided|until|only)\b").unwrap()
+    });
+    instruction_lines(text).any(|line| {
+        let Some(start) = instruction_start(line, &LIFT_RE) else {
+            return false;
+        };
+        let clause = line[start..]
+            .split(['.', ';', '!'])
+            .next()
+            .unwrap_or_default();
+        !clause.contains('?') && !CONDITION.is_match(clause)
+    })
 }
 
 /// True when a user message explicitly starts a new distinct owner assignment
@@ -1179,7 +1212,7 @@ struct SessionLedgerState {
     next_seq: u64,
     task_epoch: u64,
     active_task_summary: Option<String>,
-    observed_user_summaries: VecDeque<String>,
+    observed_user_turns: VecDeque<[u8; 32]>,
     bounces_in_current_task: u8,
     entries: VecDeque<LedgerEntry>,
     completed_tasks: VecDeque<CompletedTaskRecord>,
@@ -1201,7 +1234,7 @@ impl SessionLedgerState {
             next_seq: 1,
             task_epoch: 1,
             active_task_summary: None,
-            observed_user_summaries: VecDeque::new(),
+            observed_user_turns: VecDeque::new(),
             bounces_in_current_task: 0,
             entries: VecDeque::new(),
             completed_tasks: VecDeque::new(),
@@ -1553,29 +1586,29 @@ impl SessionLedgerStore {
         if session_id.trim().is_empty() || user_text.trim().is_empty() {
             return false;
         }
-        let summary = truncate_chars(
-            &single_line(&redact_text_with_keys(user_text, redact_keys)),
-            MAX_SUMMARY_CHARS,
-        );
+        // A shared preamble is not a turn identity. Store no additional raw text.
+        let digest: [u8; 32] = Sha256::digest(user_text.as_bytes()).into();
+        let redacted = redact_text_with_keys(user_text, redact_keys);
+        let summary = truncate_chars(&single_line(&redacted), MAX_SUMMARY_CHARS);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let state = Self::get_or_create(&mut inner, client, session_id, terminal_key);
-        if state
-            .observed_user_summaries
-            .iter()
-            .any(|seen| seen == &summary)
-        {
+        if state.observed_user_turns.contains(&digest) {
             return false;
         }
-        if state.observed_user_summaries.len() >= MAX_OBSERVED_USER_SUMMARIES {
-            state.observed_user_summaries.pop_front();
+        if state.observed_user_turns.len() >= MAX_OBSERVED_USER_SUMMARIES {
+            state.observed_user_turns.pop_front();
         }
-        state.observed_user_summaries.push_back(summary.clone());
+        state.observed_user_turns.push_back(digest);
         state.turn_count = state.turn_count.saturating_add(1);
 
         if is_owner_stop_lift(user_text) {
             state.ongoing_owner_stops.clear();
         }
-        if is_ongoing_owner_stop(user_text) || is_general_owner_prohibition(user_text) {
+        let mut constrained = false;
+        for directive in instruction_lines(&redacted).filter_map(|line| owner_boundary(line, false))
+        {
+            constrained = true;
+            let summary = truncate_chars(&single_line(directive), MAX_SUMMARY_CHARS);
             if !state
                 .ongoing_owner_stops
                 .iter()
@@ -1589,6 +1622,8 @@ impl SessionLedgerStore {
                     summary: summary.clone(),
                 });
             }
+        }
+        if constrained {
             return false;
         }
 
@@ -2221,6 +2256,114 @@ mod tests {
             "must never emit bogus unnamed edit placeholder: {:?}",
             snap.files_edited
         );
+    }
+
+    #[test]
+    fn owner_directives_keep_their_own_scope_instead_of_the_first_200_characters() {
+        let ledger = SessionLedgerStore::new();
+        let preface = format!(
+            "Continue the work.\n{}\n",
+            "An earlier progress report. ".repeat(18)
+        );
+        let observe =
+            |text: &str| ledger.observe_user_turn("codex", "directives", None, text, &[], 1);
+        observe(&format!(
+            "{preface}The ID was never passed. They never get lost. Examples: \"Never publish\"."
+        ));
+        assert!(
+            ledger
+                .snapshot("directives")
+                .unwrap()
+                .ongoing_owner_stops
+                .is_empty()
+        );
+        observe(&format!(
+            "{preface}Do not publish the package without approval."
+        ));
+        let snap = ledger.snapshot("directives").unwrap();
+        assert_eq!(snap.ongoing_owner_stops.len(), 1);
+        assert!(
+            snap.ongoing_owner_stops[0]
+                .summary
+                .contains("Do not publish the package")
+        );
+        assert!(
+            !snap.ongoing_owner_stops[0]
+                .summary
+                .contains("Continue the work")
+        );
+        observe("When should I resume work?");
+        observe("The instructions said \"Lift the stop\".");
+        observe("> You may proceed.\nPlease review this quote.");
+        assert_eq!(
+            ledger
+                .snapshot("directives")
+                .unwrap()
+                .ongoing_owner_stops
+                .len(),
+            1
+        );
+        observe("Lift the stop.");
+        assert!(
+            ledger
+                .snapshot("directives")
+                .unwrap()
+                .ongoing_owner_stops
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn seeded_directives_distinguish_instructions_from_reported_language() {
+        let seed = 0xD12E_C712;
+        let mut rng = SplitMix64(seed);
+        let directives = [
+            "Never publish the report.",
+            "Do not touch staging.",
+            "Stop everything until I approve.",
+        ];
+        for i in 0..96 {
+            let rule = directives[(rng.next() as usize) % directives.len()];
+            let prefix = "Continue the review. ".repeat((rng.next() % 30) as usize);
+            let report = match rng.next() % 6 {
+                0 => "The file was never modified. The test did not require approval.".to_owned(),
+                1 => format!("The line said \"{rule}\""),
+                2 => format!("> {rule}"),
+                3 => format!("```text\n{rule}\n```"),
+                4 => "From now on use the updated chart.".to_owned(),
+                _ => "The clients never get dropped from this pool.".to_owned(),
+            };
+            let ledger = SessionLedgerStore::new();
+            for (step, text) in [format!("{prefix}\n{report}"), format!("{prefix}\n{rule}")]
+                .iter()
+                .enumerate()
+            {
+                ledger.observe_user_turn("codex", "s", None, text, &[], 1);
+                let state = ledger.snapshot("s").unwrap();
+                assert_eq!(
+                    state.ongoing_owner_stops.len(),
+                    step,
+                    "seed={seed:#x} case={i} input={text}"
+                );
+                if step == 1 {
+                    assert!(
+                        state.ongoing_owner_stops[0].summary.contains(rule),
+                        "seed={seed:#x} case={i} rule={rule}"
+                    );
+                }
+            }
+        }
+        assert!(!is_owner_stop_lift("Do not resume work."));
+        assert!(!is_owner_stop_lift("Is the stop lifted?"));
+        assert!(!is_owner_stop_lift("You may proceed only after I confirm."));
+        assert!(is_ongoing_owner_stop("Please stop."));
+        assert!(is_ongoing_owner_stop("I need you to pause everything now."));
+        assert!(!is_ongoing_owner_stop(
+            "From now on, use the smaller model."
+        ));
+        assert!(is_general_owner_prohibition(
+            "Please fix the charts, but never publish the report."
+        ));
     }
 
     #[test]

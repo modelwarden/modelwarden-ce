@@ -537,7 +537,7 @@ pub(super) fn script_operand(program: &str, argv: &[String]) -> Option<usize> {
         // operand-free flags; script words remain visible as PassedTo.
         let plain_flags = match program {
             "sh" | "bash" | "zsh" | "dash" | "ksh" => "abefhiklnprtuvxBCEHPT",
-            _ if python => "bBdEhiIOqRsSuvVx",
+            _ if python => "bBdEhiIOPqRsSuvVx",
             "node" => "iv",
             "perl" => "stwWT",
             "ruby" => "dwv",

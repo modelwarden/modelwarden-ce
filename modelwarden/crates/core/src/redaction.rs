@@ -65,9 +65,21 @@ static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
     .expect("static secret field rule")
+});
+
+/// Judge-surface (`Operators::Keep`) variant of [`SECRET_FIELD_RULE`]: bare
+/// values also stop at `[`, `]`, `{`, `}`, `,` matching `judge_mask.rs` so
+/// `fn(token=val, y=1)` never eats `,` / `)`.
+static SECRET_FIELD_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(",
+        credential_start!(),
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+    ))
+    .expect("static secret field keep rule")
 });
 
 /// Secret-named CLI flags (`--password ...`, `--token ...`), anchored at
@@ -765,7 +777,8 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                     return caps[0].to_owned();
                 }
                 if operators == Operators::Keep
-                    && crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted)
+                    && (crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted)
+                        || crate::secret_corpus::is_scheme_regex_or_placeholder(rest_trimmed))
                 {
                     return caps[0].to_owned();
                 }
@@ -795,7 +808,8 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 return caps[0].to_owned();
             }
             if operators == Operators::Keep
-                && crate::judge_mask::contains_shell_expression(value, false)
+                && (crate::judge_mask::contains_shell_expression(value, false)
+                    || crate::secret_corpus::is_scheme_regex_or_placeholder(value))
             {
                 return caps[0].to_owned();
             }
@@ -814,9 +828,37 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         Cow::Borrowed(_) => text,
     };
     // 5. Built-in secret-named assignments (`password=...`, `token: ...`, etc.).
+    // On Judge surfaces (`Operators::Keep`), mask comma-joined runs under
+    // built-in secret names BEFORE `SECRET_FIELD_RULE_KEEP` stops at `,`
+    // (mirroring `judge_mask.rs`, so `token = a,b` never leaks `,b` while
+    // `fn(token=val, y=1)` preserves `, y=1)`).
+    let text = if operators == Operators::Keep && text.contains(',') && text.contains('=') {
+        crate::secret_containers::mask_comma_runs(
+            &text,
+            &|name| {
+                !crate::secret_corpus::is_excluded_judge_name(name)
+                    && crate::secret_corpus::is_built_in_sensitive_key(name)
+            },
+            &|value| {
+                if crate::judge_mask::contains_shell_expression(value, false)
+                    || crate::secret_corpus::looks_like_path_or_url(value)
+                {
+                    None
+                } else {
+                    Some(file_mask(value))
+                }
+            },
+        )
+    } else {
+        text
+    };
     let text = {
         let mut scan = QuoteScan::default();
-        SECRET_FIELD_RULE
+        let secret_rule = match operators {
+            Operators::Mask => &*SECRET_FIELD_RULE,
+            Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+        };
+        secret_rule
             .replace_all(&text, |caps: &regex::Captures<'_>| {
                 let prefix = &caps[1];
                 let key = &caps[2];
@@ -825,32 +867,47 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                     return caps[0].to_owned();
                 }
                 let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
-                if crate::secret_corpus::is_redaction_marker(inner) {
+                let quoted = !open.is_empty();
+                let (effective_inner, trailing_parens) = if quoted {
+                    (inner, "")
+                } else {
+                    crate::judge_mask::trim_unbalanced_trailing_parens(inner)
+                };
+                if crate::secret_corpus::is_redaction_marker(effective_inner) {
                     return caps[0].to_owned();
                 }
                 match operators {
                     Operators::Mask => format!("{prefix}{MASK}"),
                     Operators::Keep => {
+                        let val_end = caps.get(3).map_or(text.len(), |m| m.end());
+                        let trailing = &text[val_end - trailing_parens.len()..];
+                        let effective_raw = &raw_val[..raw_val.len() - trailing_parens.len()];
                         if blank_quoted(raw_val)
+                            || effective_inner.is_empty()
                             || crate::secret_corpus::is_excluded_judge_name(key)
-                            || crate::secret_corpus::looks_like_path_or_url(inner)
-                            || crate::judge_mask::contains_shell_expression(inner, single_quoted)
-                            || crate::judge_mask::is_unquoted_zero_arg_code_call(
-                                inner,
-                                !open.is_empty(),
+                            || crate::secret_corpus::looks_like_path_or_url(effective_inner)
+                            || crate::judge_mask::contains_shell_expression(
+                                effective_inner,
+                                single_quoted,
                             )
+                            || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
+                            || (!quoted
+                                && crate::judge_mask::is_code_expression_rhs(
+                                    effective_inner,
+                                    trailing,
+                                ))
                         {
                             return caps[0].to_owned();
                         }
                         let whole_start = caps.get(0).map_or(0, |m| m.start());
                         let value_at = whole_start + prefix.len();
-                        if holds_operator(raw_val) {
-                            if opens_at_closing_quote(&mut scan, &text, value_at, raw_val) {
+                        if holds_operator(effective_raw) {
+                            if opens_at_closing_quote(&mut scan, &text, value_at, effective_raw) {
                                 return caps[0].to_owned();
                             }
-                            format!("{prefix}{}", mask_segments(raw_val))
+                            format!("{prefix}{}{trailing_parens}", mask_segments(effective_raw))
                         } else {
-                            format!("{prefix}{MASK}")
+                            format!("{prefix}{MASK}{trailing_parens}")
                         }
                     }
                 }
@@ -930,7 +987,8 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 return caps[0].to_owned();
             }
             if operators == Operators::Keep
-                && crate::judge_mask::contains_shell_expression(val, false)
+                && (param_name.contains(['(', ')', '|', '\\', '*'])
+                    || crate::judge_mask::contains_shell_expression(val, false))
             {
                 return caps[0].to_owned();
             }
@@ -1004,10 +1062,25 @@ const FIELD_PATTERNS: [&str; 2] = [
     r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
 ];
 
+/// Judge-surface (`Operators::Keep`) variant of [`FIELD_PATTERNS`]: bare
+/// assignment values also stop at `[`, `]`, `{`, `}`, `,` matching
+/// `judge_mask.rs` so `fn(token=val, y=1)` never eats `,` / `)`.
+const FIELD_PATTERNS_KEEP: [&str; 2] = [
+    r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)(?:(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+    r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+];
+
 static FIELDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     FIELD_PATTERNS
         .iter()
         .map(|pattern| Regex::new(pattern).expect("diagnostic field expression"))
+        .collect()
+});
+
+static FIELDS_KEEP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    FIELD_PATTERNS_KEEP
+        .iter()
+        .map(|pattern| Regex::new(pattern).expect("diagnostic keep field expression"))
         .collect()
 });
 
@@ -1250,7 +1323,11 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
     } else {
         text
     };
-    for pattern in FIELDS.iter() {
+    let field_patterns = match operators {
+        Operators::Mask => FIELDS.iter(),
+        Operators::Keep => FIELDS_KEEP.iter(),
+    };
+    for pattern in field_patterns {
         let mut scan = QuoteScan::default();
         if let Cow::Owned(replaced) = pattern.replace_all(&text, |capture: &regex::Captures<'_>| {
             let key = capture[1].trim_start_matches('-');
@@ -1270,34 +1347,54 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
             let value_at = capture[1].len() + capture[2].len();
             let value = &capture[0][value_at..];
             let (open, inner, _, single_quoted) = split_value_quotes(value);
+            let quoted = !open.is_empty();
+            let (effective_inner, trailing_parens) = if quoted {
+                (inner, "")
+            } else {
+                crate::judge_mask::trim_unbalanced_trailing_parens(inner)
+            };
+            let whole_end = capture.get(0).map_or(text.len(), |whole| whole.end());
+            let trailing = &text[whole_end - trailing_parens.len()..];
+            let effective_value = &value[..value.len() - trailing_parens.len()];
             if is_sensitive_key(key, context)
-                && !crate::secret_corpus::is_redaction_marker(inner)
+                && !effective_inner.is_empty()
+                && !crate::secret_corpus::is_redaction_marker(effective_inner)
                 && (operators == Operators::Mask
                     || (!blank_quoted(value)
                         && !crate::secret_corpus::is_excluded_judge_name(key)
-                        && !crate::secret_corpus::looks_like_path_or_url(inner)
-                        && !crate::judge_mask::contains_shell_expression(inner, single_quoted)
-                        && !crate::judge_mask::is_unquoted_zero_arg_code_call(
-                            inner,
-                            !open.is_empty(),
-                        )))
+                        && !crate::secret_corpus::looks_like_path_or_url(effective_inner)
+                        && !crate::judge_mask::contains_shell_expression(
+                            effective_inner,
+                            single_quoted,
+                        )
+                        && !crate::judge_mask::is_benign_python_prefixed_literal(effective_value)
+                        && (quoted
+                            || !crate::judge_mask::is_code_expression_rhs(
+                                effective_inner,
+                                trailing,
+                            ))))
             {
                 let masked = match operators {
                     Operators::Mask => MASK.to_owned(),
                     Operators::Keep
-                        if holds_operator(value)
+                        if holds_operator(effective_value)
                             && opens_at_closing_quote(
                                 &mut scan,
                                 &text,
                                 capture.get(0).map_or(0, |whole| whole.start()) + value_at,
-                                value,
+                                effective_value,
                             ) =>
                     {
                         return capture[0].to_owned();
                     }
-                    Operators::Keep => file_mask(value),
+                    Operators::Keep => file_mask(effective_value),
                 };
-                format!("{}{}{}", &capture[1], &capture[2], masked)
+                match operators {
+                    Operators::Mask => format!("{}{}{}", &capture[1], &capture[2], masked),
+                    Operators::Keep => {
+                        format!("{}{}{}{trailing_parens}", &capture[1], &capture[2], masked)
+                    }
+                }
             } else {
                 capture[0].to_owned()
             }
@@ -1848,7 +1945,10 @@ fn overlay_with_context(
         {
             if keep_code_calls
                 && !decision.field.quoted
-                && crate::judge_mask::is_unquoted_zero_arg_code_call(&text[token.clone()], false)
+                && crate::judge_mask::is_code_expression_rhs(
+                    &text[token.clone()],
+                    &text[token.end..],
+                )
             {
                 continue;
             }
@@ -1866,6 +1966,32 @@ fn parses_as_embedded_json(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
         && serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+/// Per-scan redactor for streams of records with repeated field names.
+/// It never retains values, rewritten keys, or references to a previous row.
+/// A new instance is required for each configuration.
+pub struct JsonBatchRedactor {
+    context: RedactionContext,
+    fields: FieldDecisions,
+}
+
+const MAX_BATCH_FIELDS: usize = 256;
+const MAX_BATCH_NAME_BYTES: usize = 96;
+type FieldDecisions =
+    std::cell::RefCell<std::collections::HashMap<String, (quoted_fields::ValueKind, bool)>>;
+
+impl JsonBatchRedactor {
+    pub fn new(configured_keys: &[String]) -> Self {
+        Self {
+            context: RedactionContext::new(configured_keys),
+            fields: FieldDecisions::default(),
+        }
+    }
+
+    pub fn redact(&self, value: &Value) -> Value {
+        redact_node(value, &self.context, 0, 0, true, None, Some(&self.fields))
+    }
 }
 
 pub fn redact_json(value: &Value, configured_keys: &[String]) -> Value {
@@ -2209,6 +2335,18 @@ fn redact_value_with(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> Value {
+    redact_node(value, context, depth, embedded_depth, overlay, dlp, None)
+}
+
+fn redact_node(
+    value: &Value,
+    context: &RedactionContext,
+    depth: usize,
+    embedded_depth: usize,
+    overlay: bool,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+    fields: Option<&FieldDecisions>,
+) -> Value {
     if depth > 64 || embedded_depth > 16 {
         return Value::String(MASK.into());
     }
@@ -2219,14 +2357,39 @@ fn redact_value_with(
                     // Object keys can themselves contain copied credentials. Classify both the stored key and
                     // its rewritten form, and apply R3-names `quoted_fields::masks_field` so parsed JSON
                     // and text paths classify field names identically.
-                    let rewritten = redact_text_with_context(key, context, dlp);
                     let kind = quoted_fields::ValueKind::of(value);
-                    let sensitive = quoted_fields::masks_field(key, kind, context)
-                        || quoted_fields::masks_field(&rewritten, kind, context);
+                    let cache =
+                        fields.filter(|_| dlp.is_none() && key.len() <= MAX_BATCH_NAME_BYTES);
+                    let cached = cache.and_then(|table| table.borrow().get(key).copied());
+                    let (rewritten, sensitive) = if let Some((prior, mask)) = cached
+                        && prior == kind
+                    {
+                        (key.clone(), mask)
+                    } else {
+                        let rewritten = redact_text_with_context(key, context, dlp);
+                        let mask = quoted_fields::masks_field(key, kind, context)
+                            || (key != &rewritten
+                                && quoted_fields::masks_field(&rewritten, kind, context));
+                        if let Some(table) = cache
+                            && key == &rewritten
+                            && table.borrow().len() < MAX_BATCH_FIELDS
+                        {
+                            table.borrow_mut().insert(key.clone(), (kind, mask));
+                        }
+                        (rewritten, mask)
+                    };
                     let value = if sensitive {
                         Value::String(MASK.into())
                     } else {
-                        redact_value_with(value, context, depth + 1, embedded_depth, overlay, dlp)
+                        redact_node(
+                            value,
+                            context,
+                            depth + 1,
+                            embedded_depth,
+                            overlay,
+                            dlp,
+                            fields,
+                        )
                     };
                     (rewritten, value)
                 })
@@ -2236,7 +2399,15 @@ fn redact_value_with(
             values
                 .iter()
                 .map(|value| {
-                    redact_value_with(value, context, depth + 1, embedded_depth, overlay, dlp)
+                    redact_node(
+                        value,
+                        context,
+                        depth + 1,
+                        embedded_depth,
+                        overlay,
+                        dlp,
+                        fields,
+                    )
                 })
                 .collect(),
         ),
@@ -2247,8 +2418,15 @@ fn redact_value_with(
             {
                 #[cfg(test)]
                 EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
-                let projected =
-                    redact_value_with(&parsed, context, depth + 1, embedded_depth + 1, false, dlp);
+                let projected = redact_node(
+                    &parsed,
+                    context,
+                    depth + 1,
+                    embedded_depth + 1,
+                    false,
+                    dlp,
+                    fields,
+                );
                 let candidate = if projected != parsed {
                     serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into())
                 } else {
@@ -2294,6 +2472,46 @@ mod nested_overlay_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_batch_redaction_matches_independent_rows_for_every_value_kind() {
+        let seed = 0xcafe_1122u64;
+        let mut rng = seed;
+        for keys in [vec![], vec!["custom_value".to_owned()], vec![String::new()]] {
+            let batch = JsonBatchRedactor::new(&keys);
+            for case in 0..96 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let value = match rng % 4 {
+                    0 => serde_json::json!(["text", {"password": "inert-marker"}]),
+                    1 => serde_json::json!(case),
+                    2 => serde_json::json!({"custom_value":"nested", "plain":"label"}),
+                    _ => serde_json::json!("text"),
+                };
+                let record = serde_json::json!({
+                    "api_key": "inert-marker",
+                    "custom_value": value,
+                    "nested": {"token": value, "secret_reference": value},
+                    "embedded": serde_json::json!({"password":"inert-marker"}).to_string(),
+                    "copied password=fictional": "retained value",
+                    "sample": format!("entry {case}"),
+                });
+                let result = batch.redact(&record);
+                assert_eq!(
+                    result,
+                    redact_json(&record, &keys),
+                    "seed={seed:#x} case={case}"
+                );
+                assert!(!result.to_string().contains("inert-marker"));
+            }
+            let many = Value::Object(
+                (0..MAX_BATCH_FIELDS * 2)
+                    .map(|n| (format!("field_{n}"), Value::Null))
+                    .collect(),
+            );
+            assert_eq!(batch.redact(&many), redact_json(&many, &keys));
+            assert!(batch.fields.borrow().len() <= MAX_BATCH_FIELDS);
+        }
+    }
 
     /// review #15700, review #15701: on a file's contents a mask never takes a
     /// shell operator; elsewhere every mask stays.

@@ -239,7 +239,13 @@ fn is_lowercase_env_assignment(text: &str, name_start: usize, sep: &str) -> bool
         || prefix.ends_with(';')
 }
 
-fn kind_with_context(name: &str, value: &str, after: &str, env_style: bool) -> Kind {
+fn kind_with_trailing(
+    name: &str,
+    value: &str,
+    after: &str,
+    env_style: bool,
+    trailing: &str,
+) -> Kind {
     let upper = !name.chars().any(|ch| ch.is_ascii_lowercase());
     let pieces = pieces(value);
     // Python's f-string (`f"{prefix}-x"`, `rf'{x}'`) is an expression.
@@ -252,6 +258,21 @@ fn kind_with_context(name: &str, value: &str, after: &str, env_style: bool) -> K
         && prefix.chars().all(|ch| "rRbBuUfF".contains(ch))
         && prefix.contains(['f', 'F'])
         && text.contains('{')
+    {
+        return Kind::Expression;
+    }
+    // Python raw/regex strings (`r'...'` / `r"..."` containing regex
+    // metacharacters and no canonical secret token) are regex expressions, not
+    // literal secrets (Bug 2 / event `80cae7f0`).
+    if let [
+        Piece::Bare(prefix),
+        Piece::Double(text) | Piece::Single(text),
+    ] = pieces.as_slice()
+        && prefix.len() <= 2
+        && prefix.chars().all(|ch| "rRbBuU".contains(ch))
+        && prefix.contains(['r', 'R'])
+        && text.len() >= 2
+        && mw_core::secret_corpus::is_regex_pattern_literal(&text[1..text.len() - 1])
     {
         return Kind::Expression;
     }
@@ -293,6 +314,18 @@ fn kind_with_context(name: &str, value: &str, after: &str, env_style: bool) -> K
     {
         return Kind::Constant;
     }
+    // Qualified attribute/code expressions (`TOKEN = cfg.api_token`,
+    // `API_KEY = obj.attr`) and spaced code arithmetic (`TOKEN = a + b`,
+    // `TOKEN = n * 2`) stay readable while keeping compact `.env` / base64
+    // literals (`export DB_PASS=fixture*value`, `ENCRYPTION_KEY=a/b+c==`) masked.
+    if mw_core::judge_mask::is_code_expression_rhs(value, trailing)
+        && !mw_core::judge_mask::is_plain_numeric_literal(value)
+    {
+        return Kind::Expression;
+    }
+    if !env_style && has_trailing_arithmetic_operator(trailing) {
+        return Kind::Expression;
+    }
     if name.chars().any(|ch| ch.is_ascii_lowercase()) && !env_style {
         Kind::BareAfterOther
     } else {
@@ -300,9 +333,25 @@ fn kind_with_context(name: &str, value: &str, after: &str, env_style: bool) -> K
     }
 }
 
+/// Whether `trailing` starts with horizontal whitespace followed by a Python/JS
+/// binary arithmetic operator (`+`, `-`, `*`, `/`, `%`, `//`, `**`) and space
+/// (e.g. `TOKEN = a + b`, `TOKEN = n * 2`), distinguishing code expressions from
+/// compact `.env` secrets (`export DB_PASS=fixture*value`).
+fn has_trailing_arithmetic_operator(trailing: &str) -> bool {
+    let trimmed = trailing.trim_start_matches([' ', '\t']);
+    if trimmed.len() == trailing.len() {
+        return false;
+    }
+    ["//", "**", "+", "-", "*", "/", "%"].iter().any(|op| {
+        trimmed
+            .strip_prefix(op)
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    })
+}
+
 #[cfg(test)]
 fn kind(name: &str, value: &str, after: &str) -> Kind {
-    kind_with_context(name, value, after, false)
+    kind_with_trailing(name, value, after, false, "")
 }
 
 /// Unquote a simple single-piece quoted value for path/URL checks.
@@ -318,13 +367,19 @@ fn unquoted_inner(value: &str) -> &str {
 /// Whether the rule masks the value: a quoted literal, a bare word after an
 /// upper-case name, or a `.env`-style lowercase assignment (excluding paths and
 /// URLs so Judge target visibility stays intact).
-fn literal_with_context(name: &str, value: &str, after: &str, env_style: bool) -> bool {
+fn literal_with_context(
+    name: &str,
+    value: &str,
+    after: &str,
+    env_style: bool,
+    trailing: &str,
+) -> bool {
     let inner = unquoted_inner(value);
     if mw_core::secret_corpus::looks_like_path_or_url(inner) {
         return false;
     }
     matches!(
-        kind_with_context(name, value, after, env_style),
+        kind_with_trailing(name, value, after, env_style, trailing),
         Kind::Quoted | Kind::BareAfterUpper
     )
 }
@@ -333,11 +388,17 @@ fn literal_with_context(name: &str, value: &str, after: &str, env_style: bool) -
 /// literal; else its first piece alone when that is one (the run was an
 /// expression only because of a later piece: `"v"\n'` at the end of an
 /// enclosing string, `'lit'"$X"`), as before runs were read; else nothing.
-fn masked_len_with_context(name: &str, value: &str, after: &str, env_style: bool) -> Option<usize> {
+fn masked_len_with_context(
+    name: &str,
+    value: &str,
+    after: &str,
+    env_style: bool,
+    trailing: &str,
+) -> Option<usize> {
     if value.contains(MASK) || !secret_named(name) {
         return None;
     }
-    if literal_with_context(name, value, after, env_style) {
+    if literal_with_context(name, value, after, env_style, trailing) {
         return Some(value.len());
     }
     let first = first_piece_len(value);
@@ -350,7 +411,7 @@ fn masked_len_with_context(name: &str, value: &str, after: &str, env_style: bool
     } else {
         ""
     };
-    literal_with_context(name, &value[..first], after_first, env_style).then_some(first)
+    literal_with_context(name, &value[..first], after_first, env_style, rest).then_some(first)
 }
 
 /// What goes in a masked value's place. review #15700, review #15701: a mask
@@ -487,7 +548,7 @@ fn mask_pass(regex: &Regex, text: &str, mut visit: impl FnMut(&str, &str, &str, 
         let masked = if closes {
             None
         } else {
-            masked_len_with_context(name_str, value, after, env_style)
+            masked_len_with_context(name_str, value, after, env_style, &text[end..])
         };
         if secret_named(name_str) && !value.contains(MASK) {
             visit(name_str, value, after, masked.is_some());
@@ -1133,6 +1194,77 @@ mod tests {
             let took = start.elapsed();
             assert!(!out.is_empty());
             assert!(took < std::time::Duration::from_secs(2), "{unit}: {took:?}");
+        }
+    }
+
+    /// Bug 2 deterministic seeded sweep for `secret_names`: Python raw regex
+    /// strings, qualified attribute accesses (`TOKEN = cfg.api_token`), and
+    /// spaced arithmetic expressions stay `Kind::Expression`, while real
+    /// literals (`b"fixture"`, `API_KEY = "real..."`, raw strings carrying
+    /// canonical tokens) are strictly masked.
+    #[test]
+    fn sweep_bug2_secret_names_raw_regex_and_attr_expressions() {
+        let seed: u64 = std::env::var("MW_SWEEP_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20261212);
+        let mut state = seed;
+        let mut next = || -> u64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let vars = ["TOKEN", "API_KEY", "SECRET_KEY", "PASSWORD", "CREDENTIAL"];
+        let raw_regexes = [
+            r#"r"(?i)HKLM\\(?:SAM|SYSTEM|SECURITY)""#,
+            r#"r'(?i)powershell.*-enc\s+[A-Za-z0-9+/=]{20,}'"#,
+            r#"r"\b(?:bearer|basic)\s+\S+""#,
+            r#"r'^\w+\d+$'"#,
+        ];
+        let expr_rhs = [
+            "cfg.api_token",
+            "self.credentials.token",
+            "a + b",
+            "base * 2",
+            "total - used",
+        ];
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for case in 0..160 {
+            let var = vars[(next() as usize) % vars.len()];
+            let rx = raw_regexes[(next() as usize) % raw_regexes.len()];
+            let rx_line = format!("{var} = {rx}");
+            assert_eq!(
+                redact_secret_named_assignments(&rx_line),
+                rx_line,
+                "seed={seed} case={case}: raw regex mutated: {rx_line:?}"
+            );
+
+            let expr = expr_rhs[(next() as usize) % expr_rhs.len()];
+            let expr_line = format!("{var} = {expr}");
+            assert_eq!(
+                redact_secret_named_assignments(&expr_line),
+                expr_line,
+                "seed={seed} case={case}: code expression mutated: {expr_line:?}"
+            );
+
+            // Real literal secrets + byte strings + raw strings containing canonical tokens MUST mask.
+            let secret: String = (0..18)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()] as char)
+                .collect();
+            for bad in [
+                format!(r#"{var} = "{secret}""#),
+                format!(r#"{var} = b"{secret}""#),
+                format!(r#"{var} = r"(?i)sk-proj-{secret}""#),
+                format!("export {var}={secret}*val"),
+            ] {
+                let out = redact_secret_named_assignments(&bad);
+                assert!(
+                    !out.contains(&secret),
+                    "seed={seed} case={case}: real secret leaked in {bad:?} -> {out:?}"
+                );
+            }
         }
     }
 }

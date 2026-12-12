@@ -19,6 +19,46 @@ mod wire_safety_tests;
 
 use super::*;
 
+fn run_router_case<F: std::future::Future>(case: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(case)
+}
+
+// The router starts background monitors that live until runtime shutdown.
+// Keep them out of the next case, even when running a whole matrix in one test.
+fn check_wire_modes<F: std::future::Future<Output = ()>>(check: impl Fn(bool) -> F) {
+    for stream in [false, true] {
+        run_router_case(check(stream));
+    }
+}
+
+#[test]
+fn dropping_a_router_runtime_releases_approval_and_diagnostic_owners() {
+    let (registry, runner, errors, traces) = run_router_case(async {
+        let world = World::new("openai", |config| config.audit.log_allowed = true).await;
+        let build = &world.build;
+        (
+            std::sync::Arc::downgrade(&build.approvals_registry),
+            std::sync::Arc::downgrade(&build.extension_runner),
+            std::sync::Arc::downgrade(&build.error_store),
+            std::sync::Arc::downgrade(&build.trace_store),
+        )
+    });
+    assert_eq!(
+        (
+            registry.strong_count(),
+            runner.strong_count(),
+            errors.strong_count(),
+            traces.strong_count(),
+        ),
+        (0, 0, 0, 0),
+        "remaining owners of the registry, runner, error store and trace store"
+    );
+}
+
 async fn world() -> World {
     World::new("ollama", |config| {
         config.audit.log_allowed = true;

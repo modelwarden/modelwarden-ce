@@ -42,7 +42,9 @@ use mw_core::command_facts::{CommandFacts, Completeness, CompoundKind, Execution
 const COMPANIONS: [&str; 5] = ["cd", "echo", "printf", "true", ":"];
 
 /// The programs of the measured checks ([`shape`]).
-const CHECKERS: [&str; 7] = ["node", "bash", "sh", "dash", "zsh", "python", "python3"];
+const CHECKERS: [&str; 9] = [
+    "node", "bash", "sh", "dash", "zsh", "python", "python3", "ruby", "php",
+];
 
 /// Words that may stand before a command without changing it.
 const KEYWORDS: [&str; 8] = ["if", "then", "else", "elif", "while", "until", "do", "!"];
@@ -313,6 +315,12 @@ fn shape(execution: &Execution) -> Option<(String, Vec<String>, &'static str)> {
             files.iter().map(|file| (*file).to_string()).collect(),
             "compiles",
         )),
+        ("ruby", ["-c", file]) if operand(file) => {
+            Some(("ruby -c".to_string(), vec![(*file).to_string()], "parses"))
+        }
+        ("php", ["-l", file]) if operand(file) => {
+            Some(("php -l".to_string(), vec![(*file).to_string()], "parses"))
+        }
         _ => None,
     }
 }

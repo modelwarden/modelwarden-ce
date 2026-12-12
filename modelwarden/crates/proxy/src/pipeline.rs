@@ -5108,37 +5108,38 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 context.chain_evidence = Some(chain_judge_evidence(chain_match));
             }
             if let Some(goals) = self.session_goals.as_ref() {
-                let is_hook = self.session_goal_client.is_some();
-                let client_label = self
-                    .session_goal_client
-                    .as_deref()
-                    .or_else(|| {
-                        (!self.upstream_provider_name.is_empty())
-                            .then_some(self.upstream_provider_name.as_str())
-                    })
-                    .unwrap_or("proxy");
-                let scope = if is_hook {
-                    crate::session_goal::SessionGoalStore::scope_key(client_label, session_id)
-                } else {
-                    crate::session_goal::SessionGoalStore::proxy_scope_key(
-                        self.allocation_session_explicit,
-                        client_label,
-                        session_id,
-                        request_body,
-                    )
-                };
-                if let Some(active_goal) = goals.observe_and_resolve(
-                    &scope,
-                    client_label,
-                    session_id,
-                    request_body,
-                    is_hook,
-                    !self.is_subagent,
-                    config,
-                    unix_now_secs(),
-                ) {
-                    context.active_session_goal = Some(active_goal);
-                }
+                context.active_session_goal =
+                    if let Some(client) = self.session_goal_client.as_deref() {
+                        let scope =
+                            crate::session_goal::SessionGoalStore::scope_key(client, session_id);
+                        goals.observe_and_resolve(
+                            &scope,
+                            client,
+                            session_id,
+                            request_body,
+                            true,
+                            !self.is_subagent,
+                            config,
+                            unix_now_secs(),
+                        )
+                    } else {
+                        let upstream = if self.upstream_provider_name.is_empty() {
+                            "proxy"
+                        } else {
+                            self.upstream_provider_name.as_str()
+                        };
+                        goals
+                            .observe_proxy_turn(
+                                self.allocation_session_explicit,
+                                upstream,
+                                session_id,
+                                request_body,
+                                !self.is_subagent,
+                                config,
+                                unix_now_secs(),
+                            )
+                            .1
+                    };
             }
             if let Some(ledger) = self.session_ledger.as_ref()
                 && let Some(snap) = ledger.snapshot(session_id)
@@ -5152,9 +5153,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 );
                 context.session_ledger_summary = Some(safe_rendered);
             }
-            context.working_directory_note = self
-                .judge_relative_caveat
-                .map(crate::judge_files::RelativePathCaveat::judge_note);
+            context.working_directory_note = self.judge_relative_caveat.map(|caveat| {
+                let dlp = mw_core::dlp::DlpEngine::shared_from_config(&config.dlp);
+                caveat.judge_note(
+                    self.judge_client_root.as_ref(),
+                    &config.redact_keys,
+                    dlp.as_ref(),
+                )
+            });
             // Session file notes read this machine's disk: off in remote mode.
             if let Some(files) = self.session_files_for(config) {
                 let root =

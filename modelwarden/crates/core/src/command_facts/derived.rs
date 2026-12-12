@@ -91,22 +91,23 @@ fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static 
 
 /// Script file extensions (`judge_context::hydrate_invoked_scripts`).
 const SCRIPT_EXTENSIONS: &[&str] = &[
-    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".lua", ".ps1", ".js", ".mjs", ".cjs", ".ts",
-    ".mts", ".cts",
+    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".php", ".lua", ".ps1", ".js", ".mjs", ".cjs",
+    ".ts", ".mts", ".cts",
 ];
 
-/// Extended script file extensions including Node/TS scripts, used for
+/// Extended script file extensions including Node/TS/PHP scripts, used for
 /// detecting unplaced script operands after a non-literal option word.
 const ANY_SCRIPT_EXTENSIONS: &[&str] = &[
-    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".lua", ".ps1", ".js", ".mjs", ".cjs", ".ts",
-    ".mts", ".cts",
+    ".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".php", ".lua", ".ps1", ".js", ".mjs", ".cjs",
+    ".ts", ".mts", ".cts",
 ];
 
 /// Interpreters that run a script file named by their first operand
 /// (`judge_context::hydrate_invoked_scripts` runners that are not shells;
 /// shells and `source` are resolved by the wrapper registry).
 const INTERPRETERS: &[&str] = &[
-    "python", "python3", "perl", "ruby", "node", "lua", "pwsh", "bun", "deno", "tsx", "ts-node",
+    "python", "python3", "perl", "ruby", "php", "node", "lua", "pwsh", "bun", "deno", "tsx",
+    "ts-node",
 ];
 
 /// Versioned or suffixed Python interpreters (`python`, `python3`,
@@ -533,21 +534,387 @@ pub(crate) fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<
     {
         iter.next();
     }
+    let mut skip_next = false;
+    let mut after_sep = false;
     for arg in iter {
-        if INLINE_OPTIONS.contains(&arg)
-            || arg == "-p"
-            || arg == "--print"
-            || arg.starts_with("--eval=")
-            || arg.starts_with("--print=")
-        {
-            return None;
-        }
-        if arg.starts_with('-') {
+        if skip_next {
+            skip_next = false;
             continue;
+        }
+        if !after_sep {
+            if arg == "--" {
+                after_sep = true;
+                continue;
+            }
+            let is_inline = if arg == "-c" {
+                // `-c` is inline code for Python (`python -c`), NOT syntax check
+                // (`node -c`, `ruby -c`, `perl -c`) or config (`php -c`, `bun -c`, `deno -c`).
+                is_python_interpreter(program)
+            } else if program == "php" {
+                matches!(arg, "-r" | "-B" | "-E" | "-F" | "-R" | "-a" | "-S")
+                    || arg.starts_with("-r")
+            } else {
+                INLINE_OPTIONS.contains(&arg)
+                    || arg == "-p"
+                    || arg == "--print"
+                    || arg.starts_with("--eval=")
+                    || arg.starts_with("--print=")
+            };
+            if is_inline {
+                return None;
+            }
+            let takes_value = match program {
+                "php" => matches!(arg, "-d" | "-c" | "-z"),
+                "ruby" => matches!(arg, "-I" | "-r" | "-E"),
+                "perl" => matches!(arg, "-I" | "-M" | "-m"),
+                "node" => matches!(
+                    arg,
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "--conditions"
+                        | "-C"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--max-old-space-size"
+                        | "--stack-size"
+                        | "--input-type"
+                ),
+                _ if is_python_interpreter(program) => matches!(arg, "-W" | "-X"),
+                _ => false,
+            };
+            if takes_value {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
         }
         return (literal_path(arg) && has_script_extension(arg)).then_some(arg);
     }
     None
+}
+
+/// Whether a `php -d <setting>` argument names a dangerous code-loading or
+/// include/preload INI directive that can execute code during `php -l`.
+fn php_d_is_unsafe(setting: &str) -> bool {
+    let key = setting
+        .split('=')
+        .next()
+        .unwrap_or(setting)
+        .trim()
+        .to_ascii_lowercase();
+    key.is_empty()
+        || [
+            "auto_prepend_file",
+            "auto_append_file",
+            "extension",
+            "zend_extension",
+            "extension_dir",
+            "include_path",
+            "preload",
+            "opcache.preload",
+            "sendmail_path",
+            "ffi.",
+            "allow_url_include",
+            "disable_functions",
+            "open_basedir",
+        ]
+        .iter()
+        .any(|bad| key == *bad || key.contains(bad))
+}
+
+/// Whether `program` invoked with literal `args` only parses / syntax-checks
+/// its script operand(s) without executing user code (Bug 3c).
+///
+/// Supported fail-closed shapes:
+/// - `node --check` / `node -c` ONLY with safe non-executing flags and NO
+///   preload/eval/test/env-file flags (`-r`, `--require`, `--import`,
+///   `--loader`, `--experimental-loader`, `-e`, `--eval`, `-p`, `--print`,
+///   `--test`, `--env-file`, `--env-file-if-exists`);
+/// - `python` / `python3` / versioned Python ONLY when `-I` or `-P` is present
+///   alongside `-m py_compile` or `-m compileall -q` with only safe flags
+///   (`-B`, `-O`, `-OO`, `-q`, `-s`, `-S`, `-u`); **NEVER without `-I`/`-P`**;
+/// - `ruby -c` ONLY with safe syntax-check flags (NO `-r`/`-e`/`-E`/`-I`/`-C`);
+/// - `php -l` / `php --syntax-check` ONLY with safe flags (NO `-r`/`-B`/`-E`/
+///   `-F`/`-R`/`-a`/`-S`/`-c` and NO `-d auto_prepend_file`/`auto_append_file`/
+///   extension/preload settings).
+/// - **`perl -c` MUST ALWAYS return `false`** (Perl executes `BEGIN {}` /
+///   `CHECK {}` / `use` blocks under `-c`).
+pub fn interpreter_options_only_parse(program: &str, args: &[&str]) -> bool {
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
+    if program == "perl" {
+        return false;
+    }
+    if program == "node" {
+        let mut seen_check = false;
+        let mut i = 0;
+        while let Some(&arg) = args.get(i) {
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            if arg == "-" {
+                return false;
+            }
+            if matches!(arg, "--check" | "-c") {
+                seen_check = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg,
+                "--no-warnings"
+                    | "--trace-warnings"
+                    | "--use-strict"
+                    | "--experimental-strip-types"
+                    | "--no-experimental-strip-types"
+                    | "--no-deprecation"
+                    | "--throw-deprecation"
+                    | "--trace-deprecation"
+                    | "--enable-source-maps"
+                    | "--preserve-symlinks"
+                    | "--preserve-symlinks-main"
+                    | "--input-type=module"
+                    | "--input-type=commonjs"
+                    | "--experimental-detect-module"
+                    | "--no-experimental-detect-module"
+            ) || arg.starts_with("--max-old-space-size=")
+                || arg.starts_with("--stack-size=")
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "--max-old-space-size" | "--stack-size") {
+                if args.get(i + 1).is_none() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if arg == "--input-type" {
+                if !matches!(args.get(i + 1).copied(), Some("module" | "commonjs")) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            // Any preload, eval, print, test, env-file, inspect, watch, or
+            // unknown option fails closed.
+            return false;
+        }
+        return seen_check
+            && args
+                .get(i)
+                .is_some_and(|script| *script != "-" && literal_path(script));
+    }
+    if is_python_interpreter(program) {
+        return !python_parse_only_scripts(program, args).is_empty();
+    }
+    if program == "ruby" {
+        let mut seen_c = false;
+        let mut i = 0;
+        while let Some(&arg) = args.get(i) {
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            if arg == "-" {
+                return false;
+            }
+            if matches!(
+                arg,
+                "-W" | "-W0" | "-W1" | "-W2" | "--verbose" | "--disable-gems" | "--disable=gems"
+            ) {
+                i += 1;
+                continue;
+            }
+            if !arg.starts_with("--")
+                && arg.len() >= 2
+                && arg[1..].chars().all(|ch| matches!(ch, 'c' | 'w' | 'v'))
+            {
+                if arg[1..].contains('c') {
+                    seen_c = true;
+                }
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        return seen_c
+            && args
+                .get(i)
+                .is_some_and(|script| *script != "-" && literal_path(script));
+    }
+    if program == "php" {
+        let mut seen_l = false;
+        let mut i = 0;
+        while let Some(&arg) = args.get(i) {
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            if arg == "-" {
+                return false;
+            }
+            if matches!(arg, "-l" | "--syntax-check") {
+                seen_l = true;
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "-n" | "-q" | "--no-header") {
+                i += 1;
+                continue;
+            }
+            if arg == "-d" {
+                let Some(&setting) = args.get(i + 1) else {
+                    return false;
+                };
+                if php_d_is_unsafe(setting) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(setting) = arg.strip_prefix("-d") {
+                if php_d_is_unsafe(setting) {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if !arg.starts_with("--")
+                && arg.len() >= 2
+                && arg[1..].chars().all(|ch| matches!(ch, 'l' | 'n' | 'q'))
+            {
+                if arg[1..].contains('l') {
+                    seen_l = true;
+                }
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        return seen_l
+            && args
+                .get(i)
+                .is_some_and(|script| *script != "-" && literal_path(script));
+    }
+    false
+}
+
+/// Extract file operands for safe isolated Python syntax-check invocations
+/// (`python3 -I/-P [safe flags] -m py_compile <files..>` or
+/// `python3 -I/-P [safe flags] -m compileall -q <files..>`).
+/// Returns an empty vector whenever `-I`/`-P` is absent or any unsafe flag is present.
+pub(crate) fn python_parse_only_scripts<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    if !is_python_interpreter(program) {
+        return Vec::new();
+    }
+    let mut isolated = false;
+    let mut i = 0;
+    let module: &str;
+    loop {
+        let Some(&arg) = args.get(i) else {
+            return Vec::new();
+        };
+        if arg == "-m" {
+            let Some(&mod_name) = args.get(i + 1) else {
+                return Vec::new();
+            };
+            module = mod_name;
+            i += 2;
+            break;
+        }
+        if let Some(attached) = arg.strip_prefix("-m")
+            && !attached.is_empty()
+        {
+            module = attached;
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg.starts_with("--") || arg.len() < 2 {
+            return Vec::new();
+        }
+        // Only safe non-executing flags before `-m`; `-I` or `-P` is mandatory.
+        if !arg[1..]
+            .chars()
+            .all(|ch| matches!(ch, 'I' | 'P' | 'B' | 'O' | 'q' | 's' | 'S' | 'u'))
+        {
+            return Vec::new();
+        }
+        if arg[1..].contains(['I', 'P']) {
+            isolated = true;
+        }
+        i += 1;
+    }
+    if !isolated {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    match module {
+        "py_compile" => {
+            if args.get(i) == Some(&"--") {
+                i += 1;
+            }
+            for &arg in &args[i..] {
+                if arg == "-" || arg.starts_with('-') || !literal_path(arg) {
+                    return Vec::new();
+                }
+                files.push(arg);
+            }
+        }
+        "compileall" => {
+            let mut saw_quiet = false;
+            while let Some(&arg) = args.get(i) {
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                if !arg.starts_with("--")
+                    && arg.len() >= 2
+                    && arg[1..].chars().all(|ch| matches!(ch, 'q' | 'f' | 'b'))
+                {
+                    if arg[1..].contains('q') {
+                        saw_quiet = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                return Vec::new();
+            }
+            if !saw_quiet {
+                return Vec::new();
+            }
+            for &arg in &args[i..] {
+                if arg == "-" || arg.starts_with('-') || !literal_path(arg) {
+                    return Vec::new();
+                }
+                files.push(arg);
+            }
+        }
+        _ => return Vec::new(),
+    }
+    files
 }
 
 /// A positional script with unambiguous option arity. Unlike the legacy
@@ -745,7 +1112,18 @@ pub(crate) fn exact_interpreter_script<'a>(
                 )
             }
             "ruby" => (&["-I", "-r"], &["-w", "-W0", "-W1", "-W2"]),
-            "perl" => (&["-I", "-M", "-m"], &["-w", "-W", "-T", "-t"]),
+            "perl" => (&["-I", "-M", "-m"], &["-c", "-w", "-W", "-T", "-t"]),
+            "php" => {
+                if matches!(
+                    arg,
+                    "-r" | "-B" | "-E" | "-F" | "-R" | "-a" | "-S" | "-l" | "--syntax-check"
+                ) || arg.starts_with("-r")
+                    || arg.starts_with("-l")
+                {
+                    return None;
+                }
+                (&["-c", "-d", "-z"], &["-n", "-q", "--no-header"])
+            }
             "lua" => (&["-l"], &["-i", "-v"]),
             "pwsh" if arg.eq_ignore_ascii_case("-File") => {
                 return args
@@ -888,12 +1266,14 @@ impl Collector {
         joined: Option<String>,
         cause: super::model::UnplacedRunCause,
         prior_writer: Option<super::model::PriorWriterDetail>,
+        unsafe_path_proof: Option<super::model::UnsafePathDetail>,
     ) {
         let entry = super::model::UnplacedRun {
             path,
             joined,
             cause,
             prior_writer,
+            unsafe_path_proof,
         };
         if !self.facts.unplaced_runs.contains(&entry) {
             self.facts.unplaced_runs.push(entry);

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { PLUGIN_VERSION } from "../modelwarden-agy/hooks/common.mjs";
 import { transcriptCommandState } from "../modelwarden-agy/hooks/pre-invocation.mjs";
 
 const HOOKS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../modelwarden-agy/hooks");
@@ -676,7 +677,7 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
         assert.equal(statusOut.terminationBehavior, "terminate");
         const msg = statusOut.injectSteps[0].errorMessage.userMessage;
         assert.match(msg, /ModelWarden status/);
-        assert.match(msg, /plugin: modelwarden-agy 0\.1\.2/);
+        assert.ok(msg.includes(`plugin: modelwarden-agy ${PLUGIN_VERSION}`));
         assert.match(msg, /proxy: answers/);
         assert.match(msg, /config: local config\.json/);
         assert.match(msg, /mw-proxy approvals/);

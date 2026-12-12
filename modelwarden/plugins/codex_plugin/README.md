@@ -482,12 +482,10 @@ What you see:
   approval flow a call that needs confirmation is blocked.
 - If ModelWarden cannot be reached the call is blocked (fail-closed). Set
   `fail_open` to let calls run instead.
-- Codex tells hooks the session's directory but not a shell command's own
-  working directory (`workdir`). ModelWarden reads relative paths from the
-  session directory and tells the Judge that this may be the wrong place, so a
-  missing file is not taken as proof that it does not exist. For commands that
-  run in another directory, use absolute paths so the Judge can read the right
-  files.
+- When Codex reports a session directory but omits the command's `workdir`,
+  the Judge sees a redacted, single-line session path and a note explaining
+  the uncertainty. The session path alone cannot establish that the command
+  ran there. Use absolute paths when working from another directory.
 
 Hook settings live in `modelwarden/hooks.json` under Codex home; the proxy client
 key, when one is required, comes from `MODELWARDEN_CLIENT_API_KEY` (stored in an
@@ -496,7 +494,9 @@ mode changes your model, provider, approval policy or `auth.json`.
 
 ### Find and use session modes in Codex CLI
 
-With plugin 0.4.24 installed, type `$modelwarden` in the Codex CLI composer to find **Audit**, **Heuristics only**, **Offline**, **On**, and **Status** alongside **Routing**. You can also open `/skills`. The built-in `/model` menu selects an inference model.
+Type `$modelwarden` in the Codex CLI composer or open `/skills` to find **Audit**, **Heuristics only**, **Offline**, **On**, **Status** and **Routing**. The built-in `/model` menu selects an inference model.
+
+If the skills disappear when you switch profiles, check that the plugin is installed and enabled in the Codex home used to launch that profile. A separate `CODEX_HOME` has its own plugin installation.
 
 The description beside each mode shows its command. Press Esc to close the picker, clear the search text, and type the command as its own prompt. You can also select a skill to read its instructions, or type the command directly when you already know it. Status uses `modelwarden: status`. To activate the trusted prompt hook, enable **hooks** or **both** for the installed package and start a fresh CLI process. After upgrading from a previous package, follow [Update or reinstall a downloaded package](#update-or-reinstall-a-downloaded-package) and verify that hook trust is current.
 

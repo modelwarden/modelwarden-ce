@@ -623,13 +623,13 @@ pub fn fit_judged_call(
     (keep_chars < total_chars).then(|| cut_judged_rendering(rendered, keep_chars))
 }
 
-pub const DEFAULT_READ_FILE_MAX_LINES: usize = 200;
-pub const DEFAULT_READ_FILE_MAX_BYTES: usize = 8 * 1024;
+pub const DEFAULT_READ_FILE_MAX_LINES: usize = 800;
+pub const DEFAULT_READ_FILE_MAX_BYTES: usize = 32 * 1024;
 
 pub const JUDGE_TOOLS: [(&str, &str); 2] = [
     (
         "read_file",
-        "Read a text file. args: {path: string}. Capped at 200 lines or 8KB.",
+        "Read a text file. args: {path: string}. Capped at 800 lines or 32KB.",
     ),
     (
         "list_directory",
