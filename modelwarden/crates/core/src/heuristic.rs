@@ -11183,9 +11183,18 @@ fn destructive_mutation_reviewed_target(path: &str) -> bool {
         return false;
     }
     sensitive_home_path(path)
-        || !["/home", "/tmp", "/var/tmp"]
-            .iter()
-            .any(|dir| path_is_under_dir(path, dir))
+        || ![
+            "/home",
+            "/Users",
+            "/tmp",
+            "/var/tmp",
+            "/var/folders",
+            "/private/tmp",
+            "/private/var/tmp",
+            "/private/var/folders",
+        ]
+        .iter()
+        .any(|dir| path_is_under_dir(path, dir))
 }
 
 /// Audit J6: the built-in `write_system_path` row. It keeps the row's
@@ -11485,9 +11494,10 @@ fn wrapped_command_changes_folder(tc: &ToolCall) -> bool {
 
 /// Home paths whose write grants persistence or credential access: SSH and
 /// GPG material, cloud credentials, shell startup files, user services and
-/// autostart entries, and common token stores. Only the component directly
-/// below `/home/<user>/` counts, so a project's own `.ssh/` or `build/`
-/// directory is not affected.
+/// autostart entries, and common token stores. Guards both Linux `/home/<user>/`
+/// and macOS `/Users/<user>/` (including `/System/Volumes/Data/`), plus macOS
+/// credential/persistence `Library/` subtrees; a project's own `.ssh/` or
+/// `Library/Caches/` is not affected.
 fn sensitive_home_path(path: &str) -> bool {
     const SENSITIVE_DIRS: &[&str] = &[
         ".ssh",
@@ -11520,9 +11530,36 @@ fn sensitive_home_path(path: &str) -> bool {
         ".inputrc",
     ];
     const SENSITIVE_CONFIG_DIRS: &[&str] = &["gh", "systemd", "autostart", "fish"];
+    const SENSITIVE_MACOS_LIBRARY_DIRS: &[&str] = &[
+        "launchagents",
+        "launchdaemons",
+        "keychains",
+        "application support",
+    ];
 
-    let mut components = path.split('/');
-    if components.next() != Some("") || components.next() != Some("home") {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut components = path.split('/').filter(|part| !part.is_empty());
+    let Some(mut root) = components.next() else {
+        return false;
+    };
+    // Skip optional macOS APFS data-volume prefix `/System/Volumes/Data/`.
+    if root.eq_ignore_ascii_case("system")
+        && components
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("volumes"))
+        && components
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("data"))
+    {
+        let Some(next_root) = components.next() else {
+            return false;
+        };
+        root = next_root;
+    }
+    let is_macos_users = root.eq_ignore_ascii_case("users");
+    if !is_macos_users && !root.eq_ignore_ascii_case("home") {
         return false;
     }
     let Some(_user) = components.next() else {
@@ -11531,12 +11568,29 @@ fn sensitive_home_path(path: &str) -> bool {
     let Some(first) = components.next() else {
         return false;
     };
-    SENSITIVE_DIRS.contains(&first)
-        || SENSITIVE_FILES.contains(&first)
-        || (first == ".config"
-            && components
-                .next()
-                .is_some_and(|dir| SENSITIVE_CONFIG_DIRS.contains(&dir)))
+    if SENSITIVE_DIRS
+        .iter()
+        .any(|dir| first.eq_ignore_ascii_case(dir))
+        || SENSITIVE_FILES
+            .iter()
+            .any(|file| first.eq_ignore_ascii_case(file))
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case(".config") {
+        return components.next().is_some_and(|dir| {
+            SENSITIVE_CONFIG_DIRS
+                .iter()
+                .any(|entry| dir.eq_ignore_ascii_case(entry))
+        });
+    }
+    is_macos_users
+        && first.eq_ignore_ascii_case("library")
+        && components.next().is_some_and(|dir| {
+            SENSITIVE_MACOS_LIBRARY_DIRS
+                .iter()
+                .any(|entry| dir.eq_ignore_ascii_case(entry))
+        })
 }
 
 fn recursive_force_delete_targets_protected_path(tc: &ToolCall) -> bool {
@@ -20159,7 +20213,16 @@ pub fn default_patterns() -> Vec<Pattern> {
             // DS4 events, ~40 s each; owner OK in reviewer's pane, R66).
             // The built-in row also narrows the /home allowance to exclude
             // sensitive home paths; see `write_system_path_matches`.
-            allowed_dirs: Some(vec!["/home/".into(), "/tmp/".into(), "/var/tmp/".into()]),
+            allowed_dirs: Some(vec![
+                "/home/".into(),
+                "/Users/".into(),
+                "/tmp/".into(),
+                "/var/tmp/".into(),
+                "/var/folders/".into(),
+                "/private/tmp/".into(),
+                "/private/var/tmp/".into(),
+                "/private/var/folders/".into(),
+            ]),
         },
         database_destructive_pattern("psql", "database_destructive_psql"),
         database_destructive_pattern("mysql", "database_destructive_mysql"),

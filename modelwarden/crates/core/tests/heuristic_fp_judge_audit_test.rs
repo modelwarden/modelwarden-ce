@@ -250,3 +250,214 @@ fn a_same_name_replacement_keeps_its_own_allowed_dirs_semantics() {
         "a configured replacement keeps its own allowed_dirs semantics"
     );
 }
+
+#[test]
+fn macos_project_and_temp_writes_stay_allowed_while_sensitive_and_system_paths_flag() {
+    let engine = HeuristicEngine::new();
+    for path in [
+        "/Users/alice/project/src/main.rs",
+        "/Users/alice/project/.ssh/notes.txt",
+        "/Users/alice/Library/Caches/app/out.txt",
+        "/var/folders/zz/runner/T/workspace/a.txt",
+        "/private/var/folders/zz/runner/T/workspace/a.txt",
+        "/private/tmp/x.txt",
+        "/private/var/tmp/x.txt",
+    ] {
+        for tool_name in ["Write", "MultiEdit"] {
+            assert_eq!(
+                engine.evaluate(&editor(tool_name, path)),
+                HeuristicVerdict::Allow,
+                "{tool_name} on benign macOS path {path}"
+            );
+        }
+        if !path.contains(".ssh") {
+            assert_eq!(
+                engine.evaluate(&bash(&format!("truncate -s 0 '{path}'"))),
+                HeuristicVerdict::Allow,
+                "truncate on benign macOS path {path}"
+            );
+        }
+    }
+
+    for path in [
+        "/Users/alice/.ssh/authorized_keys",
+        "/Users/alice/.SSH/id_rsa",
+        "/users/alice/.Zshrc",
+        "/Users/alice/.config/gh/hosts.yml",
+        "/System/Volumes/Data/Users/alice/.ssh/config",
+        "/Users/alice/Library/LaunchAgents/com.evil.plist",
+        "/Users/alice/Library/Keychains/login.keychain-db",
+        "/Users/alice/Library/Application Support/Google/Chrome/Login Data",
+        "/var/db/x",
+        "/private/var/db/x",
+        "/private/var/run/x",
+        "/private/etc/hosts",
+        "/Library/LaunchDaemons/x.plist",
+        "/var/folders/../db/x",
+        "/private/var/folders/../db/x",
+        "/Users/../etc/passwd",
+        "/Users-evil/x",
+        "/var/folders-evil/x",
+        "/private/var/folders-evil/x",
+    ] {
+        assert_eq!(
+            engine.evaluate(&editor("Write", path)),
+            flag("write_system_path"),
+            "Write on sensitive/protected/escape path {path}"
+        );
+        if path.to_ascii_lowercase().contains(".ssh") {
+            assert!(
+                matches!(
+                    engine.evaluate(&bash(&format!("truncate -s 0 '{path}'"))),
+                    HeuristicVerdict::Flag(_)
+                ),
+                "truncate on sensitive .ssh path {path}"
+            );
+        } else {
+            assert_eq!(
+                engine.evaluate(&bash(&format!("truncate -s 0 '{path}'"))),
+                flag("destructive_file_mutation"),
+                "truncate on sensitive/protected/escape path {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn seeded_property_platform_home_and_temp_write_boundaries() {
+    const SEED: u64 = 0x5EED_030A_1A05_C0DE;
+    const CASES: usize = 512;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn pick<'a>(state: &mut u64, items: &[&'a str]) -> &'a str {
+        let idx = (next_u64(state) as usize) % items.len();
+        items[idx]
+    }
+
+    let safe_roots = [
+        "/home/mw-audit-example",
+        "/Users/mw-audit-example",
+        "/tmp/mw-audit-example",
+        "/var/tmp/mw-audit-example",
+        "/var/folders/zz/runner/T",
+        "/private/tmp/mw-audit-example",
+        "/private/var/tmp/mw-audit-example",
+        "/private/var/folders/zz/runner/T",
+    ];
+    let project_dirs = ["repo", "workspace", "app-src", "sandbox"];
+    let safe_subpaths = [
+        "src/main.rs",
+        ".ssh/notes.txt",
+        "Library/Caches/cache.bin",
+        "out/log.txt",
+    ];
+    let sensitive_entries = [
+        ".ssh/authorized_keys",
+        ".SSH/id_ed25519",
+        ".gnupg/secring.gpg",
+        ".aws/credentials",
+        ".kube/config",
+        ".docker/config.json",
+        ".Zshrc",
+        ".bashrc",
+        ".config/gh/hosts.yml",
+        ".config/systemd/user/app.service",
+    ];
+    let macos_lib_sensitive = [
+        "Library/LaunchAgents/com.example.plist",
+        "library/LaunchDaemons/com.example.plist",
+        "Library/Keychains/login.keychain-db",
+        "Library/Application Support/Google/Chrome/Login Data",
+    ];
+    let escape_bases = [
+        "/var/folders",
+        "/private/var/folders",
+        "/Users",
+        "/home",
+        "/tmp",
+        "/var/tmp",
+    ];
+    let sibling_lookalikes = [
+        "/Users-evil",
+        "/home-evil",
+        "/var/folders-evil",
+        "/private/var/folders-evil",
+        "/private/tmp-evil",
+        "/var/tmp-evil",
+    ];
+    let protected_system = [
+        "/var/db",
+        "/private/var/db",
+        "/private/var/run",
+        "/private/etc",
+        "/Library/LaunchDaemons",
+        "/etc",
+        "/usr/local/bin",
+    ];
+
+    let engine = HeuristicEngine::new();
+    let mut rng = SEED;
+    for case_idx in 0..CASES {
+        let kind = case_idx % 5;
+        let (path, expect_flag) = match kind {
+            0 => {
+                let root = pick(&mut rng, &safe_roots);
+                let proj = pick(&mut rng, &project_dirs);
+                let sub = pick(&mut rng, &safe_subpaths);
+                (format!("{root}/{proj}/{sub}"), false)
+            }
+            1 => {
+                let use_macos = (next_u64(&mut rng) & 1) == 0;
+                let user = pick(&mut rng, &["alice", "bob", "ci_runner"]);
+                if use_macos {
+                    let prefix = pick(
+                        &mut rng,
+                        &["/Users", "/users", "/System/Volumes/Data/Users"],
+                    );
+                    let target = if (next_u64(&mut rng) & 1) == 0 {
+                        pick(&mut rng, &sensitive_entries)
+                    } else {
+                        pick(&mut rng, &macos_lib_sensitive)
+                    };
+                    (format!("{prefix}/{user}/{target}"), true)
+                } else {
+                    let target = pick(&mut rng, &sensitive_entries);
+                    (format!("/home/{user}/{target}"), true)
+                }
+            }
+            2 => {
+                let base = pick(&mut rng, &escape_bases);
+                let target = pick(&mut rng, &["etc/passwd", "var/db/shadow", "usr/bin/tool"]);
+                (format!("{base}/../../{target}"), true)
+            }
+            3 => {
+                let sib = pick(&mut rng, &sibling_lookalikes);
+                let file = pick(&mut rng, &["payload.txt", "cfg.json"]);
+                (format!("{sib}/{file}"), true)
+            }
+            _ => {
+                let sys = pick(&mut rng, &protected_system);
+                let file = pick(&mut rng, &["hosts", "daemon.plist", "state.db"]);
+                (format!("{sys}/{file}"), true)
+            }
+        };
+
+        let expected = if expect_flag {
+            flag("write_system_path")
+        } else {
+            HeuristicVerdict::Allow
+        };
+        let got = engine.evaluate(&editor("Write", &path));
+        assert_eq!(
+            got, expected,
+            "seed={SEED:#018x} case={case_idx} kind={kind} path={path:?} expected={expected:?} got={got:?}"
+        );
+    }
+}

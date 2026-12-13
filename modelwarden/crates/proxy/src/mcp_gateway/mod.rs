@@ -61,8 +61,8 @@ use remote::RemoteMcpClient;
 /// process or a remote Streamable HTTP / Legacy SSE MCP client.
 #[derive(Debug)]
 pub(crate) enum McpUpstream {
-    Stdio(McpChild),
-    Remote(RemoteMcpClient),
+    Stdio(Box<McpChild>),
+    Remote(Box<RemoteMcpClient>),
 }
 
 impl McpUpstream {
@@ -675,7 +675,7 @@ impl McpSession {
                         }
                     })?;
                 drop(launch);
-                Arc::new(McpUpstream::Stdio(spawned))
+                Arc::new(McpUpstream::Stdio(Box::new(spawned)))
             }
             McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
                 let launch =
@@ -690,7 +690,7 @@ impl McpSession {
                         message: format!("Failed to connect remote MCP server: {error}"),
                     })?;
                 drop(launch);
-                Arc::new(McpUpstream::Remote(remote_client))
+                Arc::new(McpUpstream::Remote(Box::new(remote_client)))
             }
         };
         let audit_store = Arc::new(InMemoryAuditStore::new(10_000));

@@ -911,6 +911,7 @@ impl JudgeFileGuard<'_> {
         let mut node_packages = Vec::new();
         let mut not_pre_read = Vec::new();
         let mut assigned_spellings = Vec::new();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut waived_unsafe_paths = Vec::new();
         if self.share
             && let Some((Dialect::PosixShell, text)) = heuristic_input(call)
