@@ -41,7 +41,7 @@ pub use error_monitoring::{
 };
 pub use pricing::{
     CachePrice, CostTrendsDay, CostTrendsResponse, ModelCostRow, ModelPrice, ModelPriceEntry,
-    PricingTable, RequestCostRecord,
+    PricingTable, RequestCostRecord, parse_effective_from_unix,
 };
 pub use reasoning_effort::ReasoningEffortResolution;
 pub use request_traffic::{RequestTrafficSnapshot, RoutedRequest};
@@ -60,4 +60,7 @@ pub use trace::{
 pub use uptime::{
     UptimeCheckResult, UptimeCheckpoint, UptimeEndpointState, UptimeOverview, UptimeStatus,
     UptimeStore,
+};
+pub use usage_journal::{
+    ALLOWED_CLIENT_HARNESSES, is_valid_client_harness, normalize_client_harness,
 };

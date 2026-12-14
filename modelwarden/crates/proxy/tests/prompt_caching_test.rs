@@ -177,6 +177,7 @@ async fn prompt_caching_follows_its_settings_on_the_way_to_a_messages_upstream()
         |enabled: bool, min_token_threshold: u32, defer_to_client: bool| PromptCachingConfig {
             enabled,
             min_token_threshold,
+            ttl: Default::default(),
             defer_to_client,
         };
     let spawn_with = |prompt_caching: PromptCachingConfig| {
@@ -219,6 +220,45 @@ async fn prompt_caching_follows_its_settings_on_the_way_to_a_messages_upstream()
     post_messages(&proxy, &conversation()).await;
     assert_eq!(markers(&last_sent(&capture).await), 0);
 
+    // With 1h TTL configured, prefix and conversation breakpoints carry "ttl": "1h".
+    let mut one_hour = setting(true, 10, true);
+    one_hour.ttl = mw_core::config::AnthropicCacheTtl::OneHour;
+    let proxy = spawn_with(one_hour).await;
+    post_messages(&proxy, &conversation()).await;
+    let sent = last_sent(&capture).await;
+    assert_eq!(
+        sent["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "{sent}"
+    );
+    assert_eq!(
+        sent["messages"][2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "{sent}"
+    );
+    assert_eq!(markers(&sent), 2, "{sent}");
+
+    // With 1h TTL and defer_to_client = false, an earlier 5m/untagged client marker clamps the
+    // injected trailing breakpoint to 5m so Anthropic's monotonic TTL rule holds.
+    let mut one_hour_nodefer = setting(true, 10, false);
+    one_hour_nodefer.ttl = mw_core::config::AnthropicCacheTtl::OneHour;
+    let proxy = spawn_with(one_hour_nodefer).await;
+    let mut client_5m = conversation();
+    client_5m["system"] =
+        json!([{"type": "text", "text": "fixed prefix", "cache_control": {"type": "ephemeral"}}]);
+    post_messages(&proxy, &client_5m).await;
+    let sent = last_sent(&capture).await;
+    assert_eq!(
+        sent["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        sent["messages"][2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "must clamp trailing injected breakpoint to 5m after client 5m: {sent}"
+    );
+    assert_eq!(markers(&sent), 2, "{sent}");
+
     // The client placed its own marker and the proxy defers: exactly the client's marker arrives.
     let proxy = spawn_with(setting(true, 10, true)).await;
     let mut own = conversation();
@@ -251,6 +291,7 @@ async fn the_real_proxy_applies_prompt_caching_at_start_and_after_each_saved_edi
     config.prompt_caching = PromptCachingConfig {
         enabled: true,
         min_token_threshold: 10,
+        ttl: Default::default(),
         defer_to_client: true,
     };
     mw_core::sensitive_file::write_sensitive_file_sync(
@@ -328,6 +369,24 @@ async fn the_real_proxy_applies_prompt_caching_at_start_and_after_each_saved_edi
         sent["messages"][2]["content"][0]["cache_control"],
         json!({"type": "ephemeral"}),
         "{sent}"
+    );
+
+    save_prompt_caching(&path, json!({"ttl": "1h"}));
+    let mut seen_1h = false;
+    for _ in 0..120 {
+        post_messages(&proxy, &own).await;
+        let sent = last_sent(&capture).await;
+        if sent["messages"][2]["content"][0]["cache_control"]
+            == json!({"type": "ephemeral", "ttl": "1h"})
+        {
+            seen_1h = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(
+        seen_1h,
+        "config watcher never switched trailing marker to 1h"
     );
 
     child.kill().await.unwrap();

@@ -260,6 +260,8 @@ pub async fn replay_usage_journal(
                         cache_creation_input_tokens: record.cache_creation_input_tokens,
                         cache_creation_1h_input_tokens: record.cache_creation_1h_input_tokens,
                         cache_read_input_tokens: record.cache_read_input_tokens,
+                        reasoning_tokens: record.reasoning_tokens,
+                        client_harness: record.client_harness,
                         cache_read_reported: record.cache_read_reported,
                         cache_write_reported: record.cache_write_reported,
                         cache_tokens_in_prompt: record.cache_tokens_in_prompt,
@@ -1622,5 +1624,30 @@ mod tests {
             }
         }
         kinds
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_reasoning_tokens_and_client_harness() {
+        let temp = temp_dir();
+        let base = Utc::now().timestamp_millis();
+        let mut line_val: serde_json::Value =
+            serde_json::from_slice(&usage_line(&hex_id(1), base - 1_000, None)).unwrap();
+        line_val["reasoning_tokens"] = serde_json::json!(37);
+        line_val["client_harness"] = serde_json::json!("codex");
+        write_day(
+            temp.path(),
+            &format!("usage-{DAY}.jsonl"),
+            &[line(line_val)],
+        );
+
+        let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        run_all(&store, temp.path(), base).await;
+        let guard = store.read().await;
+        let replayed: Vec<_> = guard.token_usage_iter().collect();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].reasoning_tokens, Some(37));
+        assert_eq!(replayed[0].client_harness.as_deref(), Some("codex"));
+        let model_rows = rows(&guard);
+        assert_eq!(model_rows[0].reasoning_tokens, 37);
     }
 }

@@ -328,7 +328,12 @@ impl Normalizer {
         let cached = frame
             .get("prompt_eval_cached_count")
             .and_then(Value::as_u64);
-        if input.is_none() && output.is_none() && cached.is_none() {
+        let reasoning = frame
+            .get("eval_thinking_count")
+            .or_else(|| frame.get("reasoning_tokens"))
+            .or_else(|| frame.get("thinking_tokens"))
+            .and_then(Value::as_u64);
+        if input.is_none() && output.is_none() && cached.is_none() && reasoning.is_none() {
             return None;
         }
         let mut usage = serde_json::Map::new();
@@ -348,6 +353,13 @@ impl Normalizer {
             usage.insert(
                 "prompt_tokens_details".into(),
                 json!({"cached_tokens": cached}),
+            );
+        }
+        if let Some(reasoning) = reasoning {
+            let clamped = output.map_or(reasoning, |c| reasoning.min(c));
+            usage.insert(
+                "completion_tokens_details".into(),
+                json!({"reasoning_tokens": clamped}),
             );
         }
         Some(Value::Object(usage))
@@ -414,5 +426,43 @@ impl Normalizer {
         if frame["logprobs"].is_array() {
             value["choices"][0]["logprobs"] = json!({"content":frame["logprobs"]});
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_ollama_normalizer_extracts_and_clamps_reasoning_tokens() {
+        let buffered = Normalizer::new("qwen3")
+            .buffered(json!({
+                "message": {"role": "assistant", "content": "ok"},
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 120,
+                "eval_count": 40,
+                "eval_thinking_count": 25
+            }))
+            .unwrap();
+        assert_eq!(
+            buffered["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            25
+        );
+
+        let clamped = Normalizer::new("qwen3")
+            .buffered(json!({
+                "message": {"role": "assistant", "content": "ok"},
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 10,
+                "eval_count": 15,
+                "thinking_tokens": 99
+            }))
+            .unwrap();
+        assert_eq!(
+            clamped["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            15
+        );
     }
 }

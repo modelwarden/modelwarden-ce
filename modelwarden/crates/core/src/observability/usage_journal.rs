@@ -206,6 +206,47 @@ pub enum JournalLine {
     Gap(GapRecord),
 }
 
+/// Strictly allow-listed canonical agent harness labels persisted in the usage journal.
+/// Raw User-Agent strings, client paths, or arbitrary custom headers are never persisted.
+pub const ALLOWED_CLIENT_HARNESSES: [&str; 9] = [
+    "claude-code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "pi",
+    "vibe",
+    "zcode",
+    "proxy",
+    "<unlisted>",
+];
+
+/// Normalize an optional harness label to the strict lowercase ASCII allow-list (<= 32 bytes).
+/// Non-empty labels outside the allow-list collapse to `"<unlisted>"`.
+pub fn normalize_client_harness(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "claude-code" | "claude code" | "claude_code" | "claude" | "claude-cli" | "claudecode" => {
+            "claude-code"
+        }
+        "codex" => "codex",
+        "antigravity" => "antigravity",
+        "opencode" => "opencode",
+        "pi" | "pi-coding-agent" => "pi",
+        "vibe" | "mistral-vibe" => "vibe",
+        "zcode" => "zcode",
+        "proxy" => "proxy",
+        "<unlisted>" | "unknown" => "<unlisted>",
+        _ => "<unlisted>",
+    };
+    Some(canonical.to_string())
+}
+
+/// True iff `value` is a strict allow-listed harness label (lowercase ASCII, <= 32 bytes).
+pub fn is_valid_client_harness(value: &str) -> bool {
+    value.len() <= 32 && value.is_ascii() && ALLOWED_CLIENT_HARNESSES.contains(&value)
+}
+
 /// One `usage` line: the normalised token usage the proxy recorded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
@@ -223,6 +264,10 @@ pub struct UsageRecord {
     pub cache_creation_input_tokens: u32,
     pub cache_creation_1h_input_tokens: u32,
     pub cache_read_input_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_reported: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +348,8 @@ pub struct UsageEvent {
     pub cache_creation_input_tokens: u32,
     pub cache_creation_1h_input_tokens: u32,
     pub cache_read_input_tokens: u32,
+    pub reasoning_tokens: Option<u32>,
+    pub client_harness: Option<String>,
     pub cache_read_reported: Option<bool>,
     pub cache_write_reported: Option<bool>,
     pub cache_tokens_in_prompt: Option<bool>,
@@ -859,6 +906,8 @@ fn encode(names: &AllowedNames, id: String, at: i64, kind: JournalKind) -> Optio
             cache_creation_input_tokens: event.cache_creation_input_tokens,
             cache_creation_1h_input_tokens: event.cache_creation_1h_input_tokens,
             cache_read_input_tokens: event.cache_read_input_tokens,
+            reasoning_tokens: event.reasoning_tokens,
+            client_harness: normalize_client_harness(event.client_harness.as_deref()),
             cache_read_reported: event.cache_read_reported,
             cache_write_reported: event.cache_write_reported,
             cache_tokens_in_prompt: event.cache_tokens_in_prompt,
@@ -993,6 +1042,8 @@ fn kind_keys(kind: &str) -> Option<&'static [&'static str]> {
             "cache_creation_input_tokens",
             "cache_creation_1h_input_tokens",
             "cache_read_input_tokens",
+            "reasoning_tokens",
+            "client_harness",
             "cache_read_reported",
             "cache_write_reported",
             "cache_tokens_in_prompt",
@@ -1047,6 +1098,7 @@ fn kind_count_fields(kind: &str) -> &'static [&'static str] {
             "cache_creation_input_tokens",
             "cache_creation_1h_input_tokens",
             "cache_read_input_tokens",
+            "reasoning_tokens",
         ],
         "gap" => &["dropped"],
         _ => &[],
@@ -1152,11 +1204,25 @@ pub fn parse_line(
         let Some(raw) = map.get(*field) else {
             continue;
         };
+        if *field == "reasoning_tokens" && raw.is_null() {
+            continue;
+        }
         let Some(count) = raw.as_u64() else {
             return Err(RejectReason::Malformed);
         };
-        if count > MAX_COUNT {
+        if count > MAX_COUNT || (*field == "reasoning_tokens" && u32::try_from(count).is_err()) {
             return Err(RejectReason::CountTooLarge);
+        }
+    }
+    if kind == "usage"
+        && let Some(raw) = map.get("client_harness")
+        && !raw.is_null()
+    {
+        let Some(harness) = raw.as_str() else {
+            return Err(RejectReason::Malformed);
+        };
+        if !is_valid_client_harness(harness) {
+            return Err(RejectReason::BadName);
         }
     }
 
@@ -1750,6 +1816,8 @@ mod tests {
             cache_creation_input_tokens: 0,
             cache_creation_1h_input_tokens: 0,
             cache_read_input_tokens: 0,
+            reasoning_tokens: None,
+            client_harness: None,
             cache_read_reported: None,
             cache_write_reported: None,
             cache_tokens_in_prompt: None,
@@ -3066,5 +3134,72 @@ mod tests {
             "unpriced_at_record"
         );
         assert_eq!(UnpricedReason::InvalidPrice.as_str(), "invalid_price");
+    }
+
+    #[test]
+    fn prop_v1_backward_compat_and_client_harness_allowlist() {
+        const SEED: u64 = 0x00A1_10C4_2026_1213;
+        let mut s = SEED;
+        let mut next = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        // Old v1 usage record without reasoning_tokens or client_harness MUST parse cleanly.
+        let v1_json = serde_json::json!({
+            "kind": "usage",
+            "v": 1,
+            "id": zero_id(),
+            "at": 1_797_200_000_000i64,
+            "provider": "openai",
+            "route": "gpt-5",
+            "purpose": "request",
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+            "total_tokens": 165,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_1h_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        });
+        let window = 1_797_000_000_000i64..=1_798_000_000_000i64;
+        let parsed_v1 =
+            parse_line(&bytes_of(&v1_json), window.clone()).expect("v1 line must parse");
+        if let JournalLine::Usage(rec) = parsed_v1.line {
+            assert_eq!(rec.reasoning_tokens, None);
+            assert_eq!(rec.client_harness, None);
+        } else {
+            panic!("expected usage line");
+        }
+
+        // Every allow-list input + random untrusted strings must normalize safely <= 32 lowercase ASCII.
+        for case in 0..256usize {
+            let candidate = match (next() % 11) as usize {
+                0..=8 => ALLOWED_CLIENT_HARNESSES[(next() % 9) as usize].to_string(),
+                9 => "Claude-CLI".to_string(),
+                _ => format!("Mozilla/5.0 Untrusted-{case}/secret-token-xyz"),
+            };
+            let normalized = normalize_client_harness(Some(&candidate))
+                .unwrap_or_else(|| panic!("seed={SEED:#x} case={case}: non-empty dropped"));
+            assert!(
+                is_valid_client_harness(&normalized) && normalized.len() <= 32,
+                "seed={SEED:#x} case={case}: invalid normalized harness {normalized:?}"
+            );
+            assert!(
+                !normalized.contains("secret-token"),
+                "seed={SEED:#x} case={case}: raw header leaked into harness {normalized:?}"
+            );
+
+            // Journal parse rejects non-allowlisted raw client_harness strings directly.
+            let mut bad_line = v1_json.clone();
+            bad_line["client_harness"] = serde_json::json!("EvilRawUserAgent/1.0");
+            assert_eq!(
+                parse_line(&bytes_of(&bad_line), window.clone()).unwrap_err(),
+                RejectReason::BadName,
+                "seed={SEED:#x} case={case}"
+            );
+        }
     }
 }

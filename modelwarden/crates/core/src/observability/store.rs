@@ -200,6 +200,7 @@ pub struct ModelVolumeRow {
     pub total_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub cache_read_input_tokens: u64,
+    pub reasoning_tokens: u64,
     /// True only when every request-purpose usage record contributing to this
     /// row supplied a cache-read counter; false on an empty row.
     pub cache_reads_known: bool,
@@ -292,6 +293,12 @@ pub struct TokenUsage {
     /// then follows the binding's current model and is marked an estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    /// Optional thinking/reasoning sub-count (included inside `completion_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
+    /// Canonical allow-listed client harness label (`claude-code`, `codex`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_harness: Option<String>,
     /// What the call was for: a client request, or a judge call (Reviewer
     /// #4441). Records from before it are requests.
     #[serde(default, skip_serializing_if = "UsagePurpose::is_request")]
@@ -686,6 +693,7 @@ fn empty_model_row(key: &ModelRowKey) -> ModelVolumeRow {
         total_tokens: 0,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        reasoning_tokens: 0,
         cache_reads_known: false,
         cache_writes_known: false,
         cache_hit_rate: f64::NAN,
@@ -1748,7 +1756,9 @@ impl ObservabilityStore {
         }
     }
 
-    pub fn record_token_usage(&mut self, usage: TokenUsage) {
+    pub fn record_token_usage(&mut self, mut usage: TokenUsage) {
+        usage.client_harness =
+            super::usage_journal::normalize_client_harness(usage.client_harness.as_deref());
         if self.token_usage.len() >= self.max_token_records {
             tracing::warn!(
                 max_records = self.max_token_records,
@@ -1761,6 +1771,10 @@ impl ObservabilityStore {
             }
         }
         self.token_usage.push_back(usage);
+    }
+
+    pub fn token_usage_iter(&self) -> impl Iterator<Item = &TokenUsage> {
+        self.token_usage.iter()
     }
 
     /// Record one usage record, and journal it through the attached journal when there is one. `priced_with` is
@@ -1806,6 +1820,10 @@ impl ObservabilityStore {
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_creation_1h_input_tokens: usage.cache_creation_1h_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            client_harness: super::usage_journal::normalize_client_harness(
+                usage.client_harness.as_deref(),
+            ),
             cache_read_reported: usage.cache_read_reported,
             cache_write_reported: usage.cache_write_reported,
             cache_tokens_in_prompt: usage.cache_tokens_in_prompt,
@@ -2300,6 +2318,7 @@ impl ObservabilityStore {
             row.total_tokens += usage.total_tokens as u64;
             row.cache_creation_input_tokens += usage.cache_creation_input_tokens as u64;
             row.cache_read_input_tokens += usage.cache_read_input_tokens as u64;
+            row.reasoning_tokens += u64::from(usage.reasoning_tokens.unwrap_or(0));
             row.usage_records += 1;
             cache_rates.entry(key.clone()).or_default().add(usage);
             let cost = pricing.map(|(table, catalog)| cost_record(usage, table, catalog));
@@ -2323,6 +2342,7 @@ impl ObservabilityStore {
                 target.total_tokens += legacy.total_tokens;
                 target.cache_creation_input_tokens += legacy.cache_creation_input_tokens;
                 target.cache_read_input_tokens += legacy.cache_read_input_tokens;
+                target.reasoning_tokens += legacy.reasoning_tokens;
                 target.llm_requests += legacy.llm_requests;
                 target.llm_request_errors += legacy.llm_request_errors;
                 target.usage_records += legacy.usage_records;
@@ -2863,8 +2883,13 @@ pub(crate) fn cost_record(
         },
         RecordPrice::Legacy => {
             let upstream_model = usage.upstream_model.as_deref();
-            let price =
-                pricing.lookup_for_record(catalog, &usage.provider, &usage.model, upstream_model);
+            let price = pricing.lookup_for_record_at(
+                catalog,
+                &usage.provider,
+                &usage.model,
+                upstream_model,
+                usage.recorded_at,
+            );
             let cache = CacheTokens {
                 in_prompt: usage.cache_tokens_in_prompt,
                 write: usage.cache_creation_input_tokens as u64,
@@ -2877,7 +2902,7 @@ pub(crate) fn cost_record(
                 // The record's own upstream model decides its catalog
                 // price and cache multiple; without it, the binding's
                 // current model gives an estimate (row 44).
-                Some(pricing.compute_cost_with_cache(
+                Some(pricing.compute_cost_with_cache_at(
                     catalog,
                     &usage.provider,
                     &usage.model,
@@ -2885,6 +2910,7 @@ pub(crate) fn cost_record(
                     completion_tokens,
                     cache,
                     upstream_model,
+                    usage.recorded_at,
                 ))
             };
             RequestCostRecord {
@@ -4131,6 +4157,7 @@ mod tests {
             models: vec![ModelPriceEntry {
                 provider: "configured".to_string(),
                 model: "fast".to_string(),
+                effective_from: None,
                 price: price(1.0, 1.0),
             }],
         };
@@ -4239,6 +4266,7 @@ mod tests {
             models: vec![ModelPriceEntry {
                 provider: "configured-binding".to_string(),
                 model: "*".to_string(),
+                effective_from: None,
                 price: ModelPrice {
                     input_per_1k_tokens: 0.002,
                     output_per_1k_tokens: 0.004,
@@ -4396,6 +4424,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "openai".to_string(),
                     model: "gpt-4o".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.0025,
                         output_per_1k_tokens: 0.01,
@@ -4407,6 +4436,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "openai".to_string(),
                     model: "gpt-4o-mini".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.00015,
                         output_per_1k_tokens: 0.0006,
@@ -4418,6 +4448,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "anthropic".to_string(),
                     model: "claude-sonnet-4".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.003,
                         output_per_1k_tokens: 0.015,
@@ -4698,6 +4729,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "usd-provider".into(),
                     model: "known".into(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 1.0,
                         output_per_1k_tokens: 2.0,
@@ -4709,6 +4741,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "eur-provider".into(),
                     model: "known".into(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 3.0,
                         output_per_1k_tokens: 4.0,
@@ -6592,5 +6625,93 @@ mod tests {
             (before - 3_600) / 60 * 60,
             "usage_since is only ever lowered"
         );
+    }
+
+    #[test]
+    fn model_rows_accumulate_reasoning_tokens_and_cost_record_uses_historical_pricing() {
+        let mut store = ObservabilityStore::new();
+        let now = now_minute();
+        store.record_token_usage(TokenUsage {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            upstream_model: Some("gpt-5".into()),
+            prompt_tokens: 1000,
+            completion_tokens: 400,
+            total_tokens: 1400,
+            reasoning_tokens: Some(150),
+            client_harness: Some("Claude Code".into()),
+            recorded_at: now - 120,
+            input_output_complete: Some(true),
+            ..Default::default()
+        });
+        // Legacy row without upstream_model merges into the named row above.
+        store.record_token_usage(TokenUsage {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            upstream_model: None,
+            prompt_tokens: 500,
+            completion_tokens: 100,
+            total_tokens: 600,
+            reasoning_tokens: Some(25),
+            client_harness: Some("EvilRaw/1.0".into()),
+            recorded_at: now - 60,
+            input_output_complete: Some(true),
+            ..Default::default()
+        });
+
+        let rows = store.get_model_list(60);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reasoning_tokens, 175);
+
+        let stored: Vec<_> = store.token_usage_iter().collect();
+        assert_eq!(stored[0].client_harness.as_deref(), Some("claude-code"));
+        assert_eq!(stored[1].client_harness.as_deref(), Some("<unlisted>"));
+
+        let t_cutoff = crate::observability::pricing::parse_effective_from_unix(
+            &chrono::DateTime::from_timestamp(now - 90, 0)
+                .unwrap()
+                .to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(t_cutoff, now - 90);
+        let pricing = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![
+                ModelPriceEntry {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    effective_from: None,
+                    price: ModelPrice {
+                        input_per_1k_tokens: 1.0,
+                        output_per_1k_tokens: 2.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+                ModelPriceEntry {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    effective_from: Some(
+                        chrono::DateTime::from_timestamp(now - 90, 0)
+                            .unwrap()
+                            .to_rfc3339(),
+                    ),
+                    price: ModelPrice {
+                        input_per_1k_tokens: 4.0,
+                        output_per_1k_tokens: 8.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+            ],
+        };
+        let costs = store.get_cost_records(60, &pricing);
+        assert_eq!(costs.len(), 2);
+        // First record (now - 120): baseline 1.0/1k in + 2.0/1k out = 1.0 + 0.8 = 1.8
+        assert!((costs[0].total_cost - 1.8).abs() < 1e-6);
+        // Second record (now - 60): post-cutoff 4.0/1k in + 8.0/1k out = 2.0 + 0.8 = 2.8
+        assert!((costs[1].total_cost - 2.8).abs() < 1e-6);
     }
 }

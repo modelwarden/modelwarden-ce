@@ -18,6 +18,7 @@ pub(crate) struct TokenUsageAttribution {
     model: String,
     upstream_model: Option<String>,
     journal_route: Option<String>,
+    client_harness: Option<String>,
 }
 
 impl TokenUsageAttribution {
@@ -37,6 +38,7 @@ impl TokenUsageAttribution {
             model: model.into(),
             upstream_model: (!upstream_model.trim().is_empty()).then_some(upstream_model),
             journal_route: None,
+            client_harness: None,
         }
     }
 
@@ -44,6 +46,12 @@ impl TokenUsageAttribution {
     /// routes record their configured pattern key instead of `<unlisted>`).
     pub(crate) fn with_journal_route(mut self, journal_route: Option<String>) -> Self {
         self.journal_route = journal_route;
+        self
+    }
+
+    pub(crate) fn with_client_harness(mut self, client_harness: Option<String>) -> Self {
+        self.client_harness =
+            mw_core::observability::normalize_client_harness(client_harness.as_deref());
         self
     }
 }
@@ -99,20 +107,17 @@ pub(crate) struct OwnedTokenUsageWrite {
 
 impl OwnedTokenUsageWrite {
     pub(crate) async fn record(mut self) {
-        // The read lock only clones the `Arc`; the price is computed outside every store lock
-        // (Coordinator #7262/#7344).
-        let attached = self.store.read().await.usage_attachment();
-        // `recorded_at` does not affect the price, so pricing before it is set is correct.
-        let price = attached
-            .as_ref()
-            .and_then(|attachment| attachment.pricing.price(&self.row));
-        let mut store = self.store.write().await;
-        // Preserve the existing timestamp semantics: time of publication,
-        // after acquiring the store, rather than time queued for publication.
         self.row.recorded_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
             .unwrap_or(0);
+        // The read lock only clones the `Arc`; the price is computed outside every store lock,
+        // using `self.row.recorded_at` for historical pricing resolution.
+        let attached = self.store.read().await.usage_attachment();
+        let price = attached
+            .as_ref()
+            .and_then(|attachment| attachment.pricing.price(&self.row));
+        let mut store = self.store.write().await;
         store.record_token_usage_journaled_for_route(
             self.row,
             self.journal_route.as_deref(),
@@ -127,6 +132,7 @@ struct UsageCounters {
     input: Option<u32>,
     output: Option<u32>,
     total: Option<u32>,
+    reasoning: Option<u32>,
     cache_creation_input: Option<u32>,
     cache_read_input: Option<u32>,
     /// The 1-hour part of `cache_creation_input` (Anthropic).
@@ -459,6 +465,7 @@ impl StreamTokenUsage {
             merge_counter(&mut self.counters.input, input);
             merge_counter(&mut self.counters.output, output);
             merge_counter(&mut self.counters.total, total);
+            merge_counter(&mut self.counters.reasoning, thoughts);
             merge_counter(&mut self.counters.cache_read_input, cached);
             merge_counter(&mut self.counters.cache_in_prompt, cached.map(|_| true));
         }
@@ -737,12 +744,24 @@ impl StreamTokenUsage {
         if total_tokens == 0 {
             return None;
         }
+        let reasoning_tokens = self.counters.reasoning.map(|r| r.min(completion_tokens));
         Some(OwnedTokenUsageWrite {
             store: store.clone(),
             row: TokenUsage {
                 provider: attribution.provider.clone(),
                 model: attribution.model.clone(),
                 upstream_model: attribution.upstream_model.clone(),
+                reasoning_tokens,
+                client_harness: if purpose == mw_core::observability::UsagePurpose::Request {
+                    Some(
+                        attribution
+                            .client_harness
+                            .clone()
+                            .unwrap_or_else(|| "proxy".to_string()),
+                    )
+                } else {
+                    None
+                },
                 purpose,
                 prompt_tokens,
                 completion_tokens,
@@ -776,6 +795,7 @@ impl StreamTokenUsage {
                 merge_counter(&mut self.counters.input, parsed.input);
                 merge_counter(&mut self.counters.output, parsed.output);
                 merge_counter(&mut self.counters.total, parsed.total);
+                merge_counter(&mut self.counters.reasoning, parsed.reasoning);
                 merge_counter(
                     &mut self.counters.cache_creation_input,
                     parsed.cache_creation_input,
@@ -809,6 +829,18 @@ fn parse_usage(usage: &Value) -> Result<UsageCounters, ()> {
         "cached_tokens",
     )?;
     let cache_creation_input = parse_alias(object, &["cache_creation_input_tokens"])?;
+    let nested_reasoning = parse_nested_alias(
+        object,
+        &["completion_tokens_details", "output_tokens_details"],
+        "reasoning_tokens",
+    )?;
+    let nested_thinking = parse_nested_alias(
+        object,
+        &["completion_tokens_details", "output_tokens_details"],
+        "thinking_tokens",
+    )?;
+    let direct_reasoning = parse_alias(object, &["reasoning_tokens", "thinking_tokens"])?;
+    let reasoning = merge_equal(nested_reasoning, direct_reasoning.or(nested_thinking))?;
     // Cached tokens named inside the input details are part of the input
     // count; Anthropic's own keys count them beside it. Both present (a
     // gateway in front of Claude) counts as inside, so no token is priced twice.
@@ -823,6 +855,7 @@ fn parse_usage(usage: &Value) -> Result<UsageCounters, ()> {
         input: parse_alias(object, &["prompt_tokens", "input_tokens"])?,
         output: parse_alias(object, &["completion_tokens", "output_tokens"])?,
         total: parse_alias(object, &["total_tokens"])?,
+        reasoning,
         cache_creation_input,
         cache_read_input: merge_equal(direct_cache_read, nested_cache_read)?,
         cache_creation_1h_input: anthropic_1h_cache_write(object),
@@ -1905,6 +1938,8 @@ mod tests {
             prompt_tokens: 11,
             completion_tokens: 7,
             total_tokens: 18,
+            reasoning_tokens: None,
+            client_harness: None,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
             cache_creation_1h_input_tokens: 0,
@@ -2185,5 +2220,71 @@ mod tests {
                 hyb_usage_lines[0]["price"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn extracts_reasoning_tokens_across_wire_formats_and_allowlists_harness() {
+        let chat = serde_json::to_vec(&serde_json::json!({
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "completion_tokens_details": { "reasoning_tokens": 30 }
+            }
+        }))
+        .unwrap();
+        let responses = serde_json::to_vec(&serde_json::json!({
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 60,
+                "total_tokens": 160,
+                "output_tokens_details": { "reasoning_tokens": 25 }
+            }
+        }))
+        .unwrap();
+        let anthropic = serde_json::to_vec(&serde_json::json!({
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "thinking_tokens": 18
+            }
+        }))
+        .unwrap();
+        let gemini = serde_json::to_vec(&serde_json::json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 40,
+                "totalTokenCount": 140,
+                "thoughtsTokenCount": 22
+            }
+        }))
+        .unwrap();
+
+        for (bytes, expected_reasoning) in [
+            (chat, 30u32),
+            (responses, 25u32),
+            (anthropic, 18u32),
+            (gemini, 22u32),
+        ] {
+            let mut cap = StreamTokenUsage::from_json_body(&bytes);
+            let store = Arc::new(RwLock::new(ObservabilityStore::new()));
+            let attr =
+                TokenUsageAttribution::new(Some(store.clone()), "provider-a", "route-a", "model-a")
+                    .with_client_harness(mw_core::observability::normalize_client_harness(Some(
+                        "Claude Code",
+                    )));
+            cap.record_success_once(&attr).await;
+            let s = store.read().await;
+            let row = s.token_usage_iter().next().unwrap();
+            assert_eq!(row.reasoning_tokens, Some(expected_reasoning));
+            assert_eq!(row.client_harness.as_deref(), Some("claude-code"));
+        }
+
+        // Unlisted / attacker-controlled harness strings must collapse to `<unlisted>`.
+        assert_eq!(
+            mw_core::observability::normalize_client_harness(Some("evil\n\tcustom-agent"))
+                .as_deref(),
+            Some("<unlisted>")
+        );
     }
 }

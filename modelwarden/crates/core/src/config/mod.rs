@@ -74,7 +74,7 @@ pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
 };
 pub use self::pricing::PricingConfig;
-pub use self::prompt_caching::PromptCachingConfig;
+pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
 pub use self::provider::{
     ANTHROPIC_OFFICIAL_ORIGIN, CHATGPT_OFFICIAL_ORIGIN, CapabilityDeclaration, ModalitySet,
     ModelLimitConfig, ModelParameters, OffWire, PROVIDER_CONFIG_VERSION, ParameterOverrideMode,

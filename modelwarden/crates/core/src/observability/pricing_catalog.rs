@@ -453,6 +453,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("deepseek-chat".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -486,6 +488,7 @@ mod tests {
             models: vec![crate::observability::pricing::ModelPriceEntry {
                 provider: "alpha".into(),
                 model: "route-model".into(),
+                effective_from: None,
                 price: ModelPrice {
                     input_per_1k_tokens: 0.5,
                     output_per_1k_tokens: 2.0,
@@ -511,6 +514,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("deepseek-chat".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -552,6 +557,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: None,
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -608,6 +615,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("mystery-model".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -648,6 +657,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("gemini-3-pro".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -695,6 +706,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("deepseek-chat".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -766,6 +779,8 @@ mod tests {
             recorded_at: 1_700_000_000,
             input_output_complete: Some(true),
             upstream_model: Some("claude-opus-4-6".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: crate::observability::UsagePurpose::Request,
             record_price: Default::default(),
         };
@@ -784,5 +799,62 @@ mod tests {
             .price(&api_usage)
             .expect("API-key Anthropic binding should still price from catalog");
         assert!(priced.total_cost > 0.0);
+    }
+
+    #[test]
+    fn record_pricing_respects_historical_effective_from_by_usage_timestamp() {
+        let mut config = config_with_binding(
+            "alpha",
+            "https://gateway.example.test/v1",
+            "route-model",
+            None,
+        );
+        config.pricing.table = Some(PricingTable {
+            default_unknown_model_price: None,
+            models: vec![
+                crate::observability::pricing::ModelPriceEntry {
+                    provider: "alpha".into(),
+                    model: "route-model".into(),
+                    effective_from: None,
+                    price: ModelPrice {
+                        input_per_1k_tokens: 1.0,
+                        output_per_1k_tokens: 2.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+                crate::observability::pricing::ModelPriceEntry {
+                    provider: "alpha".into(),
+                    model: "route-model".into(),
+                    effective_from: Some("2026-06-01".into()),
+                    price: ModelPrice {
+                        input_per_1k_tokens: 3.0,
+                        output_per_1k_tokens: 6.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+            ],
+        });
+        let pricing = RecordPricing::new(config, crate::models_dev::Catalog::empty());
+        let t_jun = crate::observability::pricing::parse_effective_from_unix("2026-06-01").unwrap();
+        let before = crate::observability::TokenUsage {
+            provider: "alpha".into(),
+            model: "route-model".into(),
+            prompt_tokens: 1000,
+            completion_tokens: 0,
+            total_tokens: 1000,
+            recorded_at: t_jun - 1,
+            input_output_complete: Some(true),
+            ..Default::default()
+        };
+        let after = crate::observability::TokenUsage {
+            recorded_at: t_jun,
+            ..before.clone()
+        };
+        assert_eq!(pricing.price(&before).unwrap().total_cost, 1.0);
+        assert_eq!(pricing.price(&after).unwrap().total_cost, 3.0);
     }
 }

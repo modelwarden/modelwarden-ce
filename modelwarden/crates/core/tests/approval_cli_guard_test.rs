@@ -80,6 +80,7 @@ fn approval_cli_self_approval_bypass_variants_are_hard_blocked_cross_platform() 
         "mw-proxy --config \"\" approvals list --json",
         "mw-proxy --config=/tmp/a=b,c.json approvals list",
         "mw-proxy --config /tmp/approve mcp -- echo ok",
+        "mw-proxy verify-release --binary approve --attestation /tmp/att.json --public-key key",
         "mw-proxy --config=/tmp/a=b.json mcp -- echo approve",
         "grep -rn \"mw-proxy --config '' approve\" docs/configuration.md",
         "git grep -n \"mw-proxy deny\" crates/",

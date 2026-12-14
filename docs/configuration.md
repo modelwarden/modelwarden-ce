@@ -208,6 +208,10 @@ mw-proxy deny <token>
   - For proxied requests, send a stable, unique `x-modelwarden-session` value for each conversation. A pinned `/goal` then follows that conversation across incremental turns, model changes and restarts. A new `/goal` replaces it and `/goal cancel` clears it. Requests without an explicit session ID use a separate scope. Hook sessions have their own scope through `/v1/hooks/session-goal`.
   - Set `completion_guard.enabled: true` (opt-in, off by default) to gate end-of-turn `POST /v1/hooks/stop` calls against the execution ledger (`max_bounces` hard-capped at `1` per task, read-only turns bypass automatically, `judge_audit_enabled` enables an opt-in independent BYO Judge completion audit).
   - Or attach the out-of-process [`mw-ext-completion-guard`](extending-modelwarden.md) binary as a `stop_evaluate` extension hook.
+- **Anthropic Prompt Caching (`prompt_caching`):**
+  - `prompt_caching.enabled` (default `false`), `min_token_threshold` (default `1024`), `ttl` (default `"5m"`, or `"1h"`), and `defer_to_client` (default `true`): injects block-level `cache_control` breakpoints on native Anthropic Messages requests (never on Bedrock endpoints). When `ttl` is `"1h"` and `defer_to_client` is `false`, trailing proxy breakpoints clamp down to `"5m"` whenever an earlier client marker uses `"5m"` or omits `ttl`.
+- **Historical Model Pricing (`pricing.models[].effective_from`):**
+  - Optional `YYYY-MM-DD` (UTC midnight) or RFC3339 timestamp boundary on `pricing.models[]` entries so usage records resolve against the rate active at their recorded timestamp.
 
 ---
 

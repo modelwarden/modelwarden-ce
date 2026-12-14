@@ -227,6 +227,7 @@ fn is_non_approval_mw_proxy_subcommand(word: &str) -> bool {
             | "storage"
             | "wrapper"
             | "license-preflight"
+            | "verify-release"
             | "installer-restart"
             | "package-path-check"
     )

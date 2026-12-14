@@ -164,8 +164,33 @@ impl CacheTokens {
 pub struct ModelPriceEntry {
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_from: Option<String>,
     #[serde(flatten)]
     pub price: ModelPrice,
+}
+
+/// Parse an optional historical pricing `effective_from` boundary (`YYYY-MM-DD` UTC midnight
+/// or RFC3339 timestamp) into Unix epoch seconds.
+pub fn parse_effective_from_unix(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("effective_from is empty".to_string());
+    }
+    if trimmed.len() == 10
+        && trimmed.as_bytes().get(4) == Some(&b'-')
+        && trimmed.as_bytes().get(7) == Some(&b'-')
+    {
+        let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+            .map_err(|err| format!("invalid YYYY-MM-DD date '{trimmed}': {err}"))?;
+        let naive = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| format!("invalid midnight timestamp for '{trimmed}'"))?;
+        return Ok(naive.and_utc().timestamp());
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map(|dt| dt.timestamp())
+        .map_err(|err| format!("invalid RFC3339 timestamp '{trimmed}': {err}"))
 }
 
 /// Where a price came from (I042): the operator's pricing table, or the
@@ -483,18 +508,48 @@ pub(crate) fn round_cost(v: f64) -> f64 {
 }
 
 impl PricingTable {
+    fn resolve_candidate_at<'a>(
+        &'a self,
+        provider: &str,
+        model: &str,
+        at_unix: i64,
+    ) -> Option<&'a ModelPrice> {
+        let mut best: Option<(i64, &'a ModelPrice)> = None;
+        for entry in &self.models {
+            if entry.provider != provider || entry.model != model {
+                continue;
+            }
+            let effective_ts = match entry.effective_from.as_deref() {
+                None => i64::MIN,
+                Some(raw) => match parse_effective_from_unix(raw) {
+                    Ok(ts) => ts,
+                    Err(_) => continue,
+                },
+            };
+            if effective_ts <= at_unix {
+                match best {
+                    None => best = Some((effective_ts, &entry.price)),
+                    Some((best_ts, _)) if effective_ts >= best_ts => {
+                        best = Some((effective_ts, &entry.price));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.map(|(_, price)| price)
+    }
+
     pub fn lookup(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
-        for entry in &self.models {
-            if entry.provider == provider && entry.model == model {
-                return Some(&entry.price);
-            }
-        }
-        for entry in &self.models {
-            if entry.provider == provider && entry.model == "*" {
-                return Some(&entry.price);
-            }
-        }
-        self.default_unknown_model_price.as_ref()
+        let now_unix = chrono::Utc::now().timestamp();
+        self.lookup_at(provider, model, now_unix)
+    }
+
+    /// Resolve configured pricing active at `at_unix` (latest `effective_from <= at_unix`,
+    /// preferring exact `(provider, model)` over `(provider, "*")`, then `default_unknown_model_price`).
+    pub fn lookup_at(&self, provider: &str, model: &str, at_unix: i64) -> Option<&ModelPrice> {
+        self.resolve_candidate_at(provider, model, at_unix)
+            .or_else(|| self.resolve_candidate_at(provider, "*", at_unix))
+            .or(self.default_unknown_model_price.as_ref())
     }
 
     /// The configured price (exact model, provider `*`, unknown-model
@@ -506,7 +561,17 @@ impl PricingTable {
         provider: &str,
         model: &str,
     ) -> Option<(&'a ModelPrice, PriceSource)> {
-        self.lookup(provider, model)
+        self.lookup_with_catalog_at(catalog, provider, model, chrono::Utc::now().timestamp())
+    }
+
+    pub fn lookup_with_catalog_at<'a>(
+        &'a self,
+        catalog: &'a CatalogPrices,
+        provider: &str,
+        model: &str,
+        at_unix: i64,
+    ) -> Option<(&'a ModelPrice, PriceSource)> {
+        self.lookup_at(provider, model, at_unix)
             .map(|price| (price, PriceSource::Configured))
             .or_else(|| {
                 catalog
@@ -529,7 +594,24 @@ impl PricingTable {
         model: &str,
         upstream_model: Option<&str>,
     ) -> Option<(&'a ModelPrice, PriceSource, bool)> {
-        if let Some(price) = self.lookup(provider, model) {
+        self.lookup_for_record_at(
+            catalog,
+            provider,
+            model,
+            upstream_model,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    pub fn lookup_for_record_at<'a>(
+        &'a self,
+        catalog: &'a CatalogPrices,
+        provider: &str,
+        model: &str,
+        upstream_model: Option<&str>,
+        at_unix: i64,
+    ) -> Option<(&'a ModelPrice, PriceSource, bool)> {
+        if let Some(price) = self.lookup_at(provider, model, at_unix) {
             return Some((price, PriceSource::Configured, false));
         }
         match upstream_model {
@@ -603,8 +685,35 @@ impl PricingTable {
         cache: CacheTokens,
         upstream_model: Option<&str>,
     ) -> ComputedCost {
+        self.compute_cost_with_cache_at(
+            catalog,
+            provider,
+            model,
+            prompt_tokens,
+            completion_tokens,
+            cache,
+            upstream_model,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one usage record's identity, timestamp, and counts, priced in one place"
+    )]
+    pub fn compute_cost_with_cache_at(
+        &self,
+        catalog: &CatalogPrices,
+        provider: &str,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cache: CacheTokens,
+        upstream_model: Option<&str>,
+        at_unix: i64,
+    ) -> ComputedCost {
         let Some((price, source, model_estimated)) =
-            self.lookup_for_record(catalog, provider, model, upstream_model)
+            self.lookup_for_record_at(catalog, provider, model, upstream_model, at_unix)
         else {
             return ComputedCost {
                 prompt_cost: 0.0,
@@ -1013,6 +1122,7 @@ mod tests {
             models: vec![ModelPriceEntry {
                 provider: "claude".to_string(),
                 model: "fast".to_string(),
+                effective_from: None,
                 price,
             }],
         };
@@ -1238,6 +1348,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "openai".to_string(),
                     model: "gpt-4o".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.0025,
                         output_per_1k_tokens: 0.01,
@@ -1249,6 +1360,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "openai".to_string(),
                     model: "gpt-4o-mini".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.00015,
                         output_per_1k_tokens: 0.0006,
@@ -1260,6 +1372,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "anthropic".to_string(),
                     model: "claude-sonnet-4".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.003,
                         output_per_1k_tokens: 0.015,
@@ -1271,6 +1384,7 @@ mod tests {
                 ModelPriceEntry {
                     provider: "anthropic".to_string(),
                     model: "*".to_string(),
+                    effective_from: None,
                     price: ModelPrice {
                         input_per_1k_tokens: 0.005,
                         output_per_1k_tokens: 0.02,
@@ -1416,6 +1530,7 @@ mod tests {
                 models: vec![ModelPriceEntry {
                     provider: "p".into(),
                     model: "tiered-m".into(),
+                    effective_from: None,
                     price,
                 }],
             };
@@ -1478,5 +1593,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prop_historical_effective_from_pricing_resolution() {
+        const SEED: u64 = 0xEFFE_C71E_2026_1213;
+        let mut s = SEED;
+        let mut next = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![
+                ModelPriceEntry {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    effective_from: Some("2026-06-01".into()),
+                    price: ModelPrice {
+                        input_per_1k_tokens: 2.0,
+                        output_per_1k_tokens: 4.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+                ModelPriceEntry {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    effective_from: Some("2026-10-15T12:00:00Z".into()),
+                    price: ModelPrice {
+                        input_per_1k_tokens: 3.0,
+                        output_per_1k_tokens: 6.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+                ModelPriceEntry {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    effective_from: None,
+                    price: ModelPrice {
+                        input_per_1k_tokens: 1.0,
+                        output_per_1k_tokens: 2.0,
+                        currency: "USD".into(),
+                        cache: None,
+                        tiers: vec![],
+                    },
+                },
+            ],
+        };
+
+        let t_jun = parse_effective_from_unix("2026-06-01").unwrap();
+        let t_oct = parse_effective_from_unix("2026-10-15T12:00:00Z").unwrap();
+
+        for case in 0..256usize {
+            let delta = (next() % 40_000_000) as i64;
+            let ts = t_jun - 10_000_000 + delta;
+            let resolved = table
+                .lookup_at("p", "m", ts)
+                .unwrap_or_else(|| panic!("seed={SEED:#x} case={case}: missing baseline fallback"));
+            let expected_rate = if ts >= t_oct {
+                3.0
+            } else if ts >= t_jun {
+                2.0
+            } else {
+                1.0
+            };
+            assert_eq!(
+                resolved.input_per_1k_tokens, expected_rate,
+                "seed={SEED:#x} case={case} ts={ts}: wrong historical rate"
+            );
+        }
+
+        // Table without baseline returns None before first effective_from date.
+        let dated_only = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![table.models[0].clone()],
+        };
+        assert!(dated_only.lookup_at("p", "m", t_jun - 1).is_none());
+        assert_eq!(
+            dated_only
+                .lookup_at("p", "m", t_jun)
+                .unwrap()
+                .input_per_1k_tokens,
+            2.0
+        );
     }
 }

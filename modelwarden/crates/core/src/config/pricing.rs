@@ -91,15 +91,18 @@ impl PricingConfig {
         };
 
         for entry in &table.models {
-            if entry.price.input_per_1k_tokens < 0.0 {
+            if !entry.price.input_per_1k_tokens.is_finite() || entry.price.input_per_1k_tokens < 0.0
+            {
                 errors.push(format!(
-                    "pricing.models[{}].input_per_1k_tokens is negative: {}",
+                    "pricing.models[{}].input_per_1k_tokens is negative or non-finite: {}",
                     entry.provider, entry.price.input_per_1k_tokens
                 ));
             }
-            if entry.price.output_per_1k_tokens < 0.0 {
+            if !entry.price.output_per_1k_tokens.is_finite()
+                || entry.price.output_per_1k_tokens < 0.0
+            {
                 errors.push(format!(
-                    "pricing.models[{}].output_per_1k_tokens is negative: {}",
+                    "pricing.models[{}].output_per_1k_tokens is negative or non-finite: {}",
                     entry.provider, entry.price.output_per_1k_tokens
                 ));
             }
@@ -109,18 +112,27 @@ impl PricingConfig {
                     entry.provider
                 ));
             }
+            if let Some(ref effective_from) = entry.effective_from
+                && let Err(err) =
+                    crate::observability::pricing::parse_effective_from_unix(effective_from)
+            {
+                errors.push(format!(
+                    "pricing.models[{}].effective_from is invalid: {err}",
+                    entry.provider
+                ));
+            }
             for error in entry.price.tier_errors() {
                 errors.push(format!("pricing.models[{}].{error}", entry.provider));
             }
         }
 
         if let Some(ref default) = table.default_unknown_model_price {
-            if default.input_per_1k_tokens < 0.0 {
+            if !default.input_per_1k_tokens.is_finite() || default.input_per_1k_tokens < 0.0 {
                 errors.push(
                     "pricing.default_unknown_model_price.input_per_1k_tokens is negative".into(),
                 );
             }
-            if default.output_per_1k_tokens < 0.0 {
+            if !default.output_per_1k_tokens.is_finite() || default.output_per_1k_tokens < 0.0 {
                 errors.push(
                     "pricing.default_unknown_model_price.output_per_1k_tokens is negative".into(),
                 );
@@ -133,14 +145,22 @@ impl PricingConfig {
             }
         }
 
-        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut seen: HashSet<(String, String, Option<i64>)> = HashSet::new();
         for entry in &table.models {
-            let key = (entry.provider.clone(), entry.model.clone());
-            if !seen.insert(key) {
-                errors.push(format!(
-                    "Duplicate pricing entry for ({}, {})",
-                    entry.provider, entry.model
-                ));
+            let effective_ts = match entry.effective_from.as_deref() {
+                None => Some(None),
+                Some(raw) => crate::observability::pricing::parse_effective_from_unix(raw)
+                    .ok()
+                    .map(Some),
+            };
+            if let Some(ts_opt) = effective_ts {
+                let key = (entry.provider.clone(), entry.model.clone(), ts_opt);
+                if !seen.insert(key) {
+                    errors.push(format!(
+                        "Duplicate pricing entry for ({}, {})",
+                        entry.provider, entry.model
+                    ));
+                }
             }
         }
 
@@ -349,6 +369,59 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&PricingConfig::default()).unwrap(),
             serde_json::to_string(&parse(json!({})).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn effective_from_allows_distinct_dates_and_rejects_duplicates_or_invalid_dates() {
+        let mut baseline = row("haiku");
+        baseline["input_per_1k_tokens"] = json!(0.001);
+        let mut dated = row("haiku");
+        dated["effective_from"] = json!("2026-06-01");
+        dated["input_per_1k_tokens"] = json!(0.002);
+        let mut later = row("haiku");
+        later["effective_from"] = json!("2026-10-01T00:00:00Z");
+        later["input_per_1k_tokens"] = json!(0.003);
+
+        let valid = parse(json!({"models": [baseline.clone(), dated.clone(), later]})).unwrap();
+        assert!(valid.validate().is_ok());
+
+        let mut same_instant = row("haiku");
+        same_instant["effective_from"] = json!("2026-06-01T00:00:00Z");
+        let dup_errors = parse(json!({"models": [dated, same_instant]}))
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(
+            dup_errors
+                .iter()
+                .any(|e| e.contains("Duplicate pricing entry")),
+            "{dup_errors:?}"
+        );
+
+        let mut bad_date = row("haiku");
+        bad_date["effective_from"] = json!("not-a-date");
+        let bad_errors = parse(json!({"models": [bad_date]}))
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(
+            bad_errors
+                .iter()
+                .any(|e| e.contains("effective_from is invalid")),
+            "{bad_errors:?}"
+        );
+
+        let mut nan_cfg = parse(json!({"models": [baseline]})).unwrap();
+        nan_cfg.table.as_mut().unwrap().models[0]
+            .price
+            .input_per_1k_tokens = f64::NAN;
+        let nan_errors = nan_cfg.validate().unwrap_err();
+        assert!(
+            nan_errors
+                .iter()
+                .any(|e| e.contains("negative or non-finite")),
+            "{nan_errors:?}"
         );
     }
 }

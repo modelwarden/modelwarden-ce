@@ -4128,6 +4128,15 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         if let Some(cached) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
             mapped["prompt_tokens_details"] = json!({"cached_tokens": cached});
         }
+        if let Some(reasoning) = usage
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .or_else(|| usage.get("thinking_tokens"))
+            .or_else(|| usage.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+        {
+            mapped["completion_tokens_details"] =
+                json!({"reasoning_tokens": reasoning.min(output)});
+        }
         response["usage"] = mapped;
     }
     Ok(response)
@@ -4199,6 +4208,16 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
         mapped_usage["input_tokens"] = json!(prompt_tokens - cache_read);
         mapped_usage["cache_read_input_tokens"] = json!(cache_read);
         mapped_usage["cache_creation_input_tokens"] = json!(0);
+    }
+    if let Some(reasoning) = usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+    {
+        let output = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(reasoning);
+        mapped_usage["output_tokens_details"] = json!({"reasoning_tokens": reasoning.min(output)});
     }
     Ok(json!({
         "id": value.get("id").cloned().unwrap_or_else(|| json!("msg_modelwarden")),
@@ -8823,6 +8842,45 @@ mod tests {
         assert_eq!(
             responses["usage"],
             json!({"input_tokens": 9, "output_tokens": 0, "total_tokens": 0})
+        );
+    }
+
+    #[test]
+    fn chat_and_messages_bridge_preserve_and_clamp_reasoning_tokens() {
+        let msg = json!({
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "thinking_tokens": 25
+            }
+        });
+        let chat = messages_response_to_chat(msg, "route").unwrap();
+        assert_eq!(
+            chat["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            25
+        );
+
+        let chat_in = json!({
+            "id": "chatcmpl-2",
+            "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 30,
+                "total_tokens": 130,
+                "completion_tokens_details": {"reasoning_tokens": 99}
+            }
+        });
+        let msg_out = chat_response_to_messages(chat_in, "route").unwrap();
+        assert_eq!(
+            msg_out["usage"]["output_tokens_details"]["reasoning_tokens"],
+            30
         );
     }
 

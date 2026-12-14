@@ -7,13 +7,15 @@
 //!
 //! Explicit block markers, never the top-level automatic field: the legacy Bedrock integration rejects that
 //! field, and third-party Anthropic-compatible endpoints may too. A request may hold at most four markers,
-//! and a longer TTL must come before a shorter one, so with `defer_to_client` a request that already has
-//! any marker is left alone; without it, only the newest-message marker is added, at the very end (5 min
-//! is the shortest TTL, so the order stays valid), and only within the limit of four. A request that asks
-//! for Anthropic's automatic caching (a top-level `cache_control`) is always left alone: its breakpoint
-//! already sits on the last block, and Anthropic answers one of ours there with another TTL, or a fifth
-//! slot, with a 400.
+//! and Anthropic enforces monotonic non-increasing TTL order (a `"1h"` marker cannot follow an earlier
+//! `"5m"` or untagged ephemeral marker). With `defer_to_client = true`, any request that already carries a
+//! marker is left untouched; with `defer_to_client = false`, client markers are untouched, proxy prefix
+//! injection is skipped so we never insert ahead of a client marker, and the newest-message breakpoint is
+//! added within the 4-marker limit — clamping `"1h"` down to `"5m"` if any preceding client marker uses a
+//! shorter/untagged TTL. A request that asks for Anthropic's automatic caching (a top-level
+//! `cache_control`) is always left alone.
 
+use mw_core::config::AnthropicCacheTtl;
 use serde_json::{Map, Value, json};
 
 /// The most breakpoints one Messages request may carry.
@@ -24,6 +26,8 @@ const MAX_BREAKPOINTS: usize = 4;
 pub struct PromptCachingPlan {
     /// Estimated prompt tokens (bytes / 4) below which a request is left alone.
     pub min_tokens: u64,
+    /// Configured ephemeral TTL for proxy-injected breakpoints.
+    pub ttl: AnthropicCacheTtl,
     /// Leave a request alone when the client already placed any marker.
     pub defer_to_client: bool,
 }
@@ -59,44 +63,86 @@ fn mark(object: &mut Map<String, Value>, plan: &PromptCachingPlan) -> bool {
     if object.contains_key("cache_control") {
         return false;
     }
-    let existing = count_markers(object);
+    let existing_ttls = collect_marker_ttls(object);
+    let existing = existing_ttls.len();
     if existing > 0 && plan.defer_to_client {
         return false;
     }
     let mut room = MAX_BREAKPOINTS.saturating_sub(existing);
+    if room == 0 {
+        return false;
+    }
     let mut changed = false;
     // A prefix marker only when the client placed none: ours must never precede a longer-lived one.
-    if existing == 0 && room > 0 && mark_prefix(object) {
+    if existing == 0 && mark_prefix(object, plan.ttl) {
         room -= 1;
         changed = true;
     }
-    if room > 0 && mark_newest_message(object) {
+    // Anthropic rejects a 1h breakpoint placed after an earlier 5m (or untagged ephemeral) marker.
+    let trailing_ttl = existing_ttls
+        .iter()
+        .copied()
+        .min()
+        .map_or(plan.ttl, |preceding| plan.ttl.min(preceding));
+    if room > 0 && mark_newest_message(object, trailing_ttl) {
         changed = true;
     }
     changed
 }
 
-fn marker() -> Value {
-    json!({"type": "ephemeral"})
+fn marker(ttl: AnthropicCacheTtl) -> Value {
+    match ttl {
+        AnthropicCacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
+        AnthropicCacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+    }
+}
+
+fn marker_ttl(cache_control: &Value) -> AnthropicCacheTtl {
+    match cache_control.get("ttl").and_then(Value::as_str) {
+        Some("1h") => AnthropicCacheTtl::OneHour,
+        _ => AnthropicCacheTtl::FiveMinutes,
+    }
 }
 
 fn is_marked(block: &Value) -> bool {
     block.get("cache_control").is_some()
 }
 
-fn count_markers(object: &Map<String, Value>) -> usize {
-    let blocks = |value: Option<&Value>| match value {
-        Some(Value::Array(items)) => items.iter().map(markers_in_block).sum(),
-        _ => 0,
-    };
-    let mut count = blocks(object.get("tools")) + blocks(object.get("system"));
-    if let Some(Value::Array(messages)) = object.get("messages") {
-        count += messages
-            .iter()
-            .map(|message| blocks(message.get("content")))
-            .sum::<usize>();
+fn collect_markers_in_block(block: &Value, out: &mut Vec<AnthropicCacheTtl>) {
+    if let Some(cc) = block.get("cache_control") {
+        out.push(marker_ttl(cc));
     }
-    count
+    if let (Some("tool_result"), Some(Value::Array(items))) = (
+        block.get("type").and_then(Value::as_str),
+        block.get("content"),
+    ) {
+        for item in items {
+            if let Some(cc) = item.get("cache_control") {
+                out.push(marker_ttl(cc));
+            }
+        }
+    }
+}
+
+fn collect_marker_ttls(object: &Map<String, Value>) -> Vec<AnthropicCacheTtl> {
+    let mut out = Vec::new();
+    for section in [object.get("tools"), object.get("system")] {
+        if let Some(Value::Array(items)) = section {
+            for block in items {
+                collect_markers_in_block(block, &mut out);
+            }
+        }
+    }
+    if let Some(Value::Array(messages)) = object.get("messages") {
+        for message in messages {
+            if let Some(Value::Array(items)) = message.get("content") {
+                for block in items {
+                    collect_markers_in_block(block, &mut out);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A block's own marker plus those on the blocks a `tool_result` carries, which take a slot too.
@@ -130,37 +176,50 @@ fn markable(block: &Value) -> bool {
 /// block. Returns false when nothing can be marked or the last markable block already carries a marker,
 /// itself or inside it: Anthropic refuses one on a `tool_result` whose content has its own (400 "cache_control
 /// may not be specified within `tool_result.content`", seen live 2026-10-27).
-fn mark_last_block(content: &mut Value) -> bool {
+fn mark_last_block(content: &mut Value, ttl: AnthropicCacheTtl) -> bool {
     match content {
         Value::String(text) if !text.trim().is_empty() => {
-            *content =
-                json!([{"type": "text", "text": std::mem::take(text), "cache_control": marker()}]);
+            *content = json!([{
+                "type": "text",
+                "text": std::mem::take(text),
+                "cache_control": marker(ttl),
+            }]);
             true
         }
-        Value::Array(blocks) => match blocks.iter_mut().rev().find(|block| markable(block)) {
-            Some(block) if markers_in_block(block) == 0 => match block.as_object_mut() {
+        Value::Array(blocks) => {
+            let Some(target_idx) = blocks.iter().rposition(markable) else {
+                return false;
+            };
+            // Never mark a block that already has a marker (itself or inside tool_result), and never
+            // insert a marker ahead of any later client marker in the same content array.
+            if blocks[target_idx..]
+                .iter()
+                .any(|block| markers_in_block(block) > 0)
+            {
+                return false;
+            }
+            match blocks[target_idx].as_object_mut() {
                 Some(block) => {
-                    block.insert("cache_control".into(), marker());
+                    block.insert("cache_control".into(), marker(ttl));
                     true
                 }
                 None => false,
-            },
-            _ => false,
-        },
+            }
+        }
         _ => false,
     }
 }
 
-fn mark_prefix(object: &mut Map<String, Value>) -> bool {
+fn mark_prefix(object: &mut Map<String, Value>, ttl: AnthropicCacheTtl) -> bool {
     if let Some(system) = object.get_mut("system")
-        && mark_last_block(system)
+        && mark_last_block(system, ttl)
     {
         return true;
     }
     match object.get_mut("tools") {
         Some(Value::Array(tools)) => match tools.last_mut().and_then(Value::as_object_mut) {
             Some(tool) => {
-                tool.insert("cache_control".into(), marker());
+                tool.insert("cache_control".into(), marker(ttl));
                 true
             }
             None => false,
@@ -169,11 +228,11 @@ fn mark_prefix(object: &mut Map<String, Value>) -> bool {
     }
 }
 
-fn mark_newest_message(object: &mut Map<String, Value>) -> bool {
+fn mark_newest_message(object: &mut Map<String, Value>, ttl: AnthropicCacheTtl) -> bool {
     match object.get_mut("messages") {
         Some(Value::Array(messages)) => {
             match messages.last_mut().and_then(|m| m.get_mut("content")) {
-                Some(content) => mark_last_block(content),
+                Some(content) => mark_last_block(content, ttl),
                 None => false,
             }
         }
@@ -199,6 +258,7 @@ pub(crate) fn apply_to_outgoing_with_config(
     let plan = config.and_then(|cfg| {
         cfg.enabled.then(|| PromptCachingPlan {
             min_tokens: u64::from(cfg.min_token_threshold),
+            ttl: cfg.ttl,
             defer_to_client: cfg.defer_to_client,
         })
     });
@@ -211,6 +271,7 @@ mod tests {
 
     const PLAN: PromptCachingPlan = PromptCachingPlan {
         min_tokens: 10,
+        ttl: AnthropicCacheTtl::FiveMinutes,
         defer_to_client: true,
     };
 
@@ -223,7 +284,7 @@ mod tests {
     }
 
     fn markers(value: &Value) -> usize {
-        count_markers(value.as_object().unwrap())
+        collect_marker_ttls(value.as_object().unwrap()).len()
     }
 
     fn conversation() -> Value {
@@ -448,6 +509,431 @@ mod tests {
                 json!({"type": "ephemeral"}),
                 "empty/whitespace system={sys} must allow prefix breakpoint on tools: {out}"
             );
+        }
+    }
+
+    #[test]
+    fn one_hour_ttl_marks_prefix_and_newest_when_no_client_markers_exist() {
+        let plan = PromptCachingPlan {
+            min_tokens: 10,
+            ttl: AnthropicCacheTtl::OneHour,
+            defer_to_client: true,
+        };
+        let out = applied(&plan, conversation());
+        assert_eq!(
+            out["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            out["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(markers(&out), 2);
+    }
+
+    #[test]
+    fn one_hour_ttl_without_deferring_clamps_after_earlier_five_minute_or_untagged_marker() {
+        let one_hour_plan = PromptCachingPlan {
+            min_tokens: 10,
+            ttl: AnthropicCacheTtl::OneHour,
+            defer_to_client: false,
+        };
+
+        // Preceded by client 1h -> keeps 1h on trailing proxy breakpoint.
+        let mut with_1h = conversation();
+        with_1h["system"] = json!([
+            {"type": "text", "text": "fixed prefix", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]);
+        let out_1h = applied(&one_hour_plan, with_1h);
+        assert_eq!(
+            out_1h["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            out_1h["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        // Preceded by client untagged ephemeral (5m default) -> clamps trailing breakpoint to 5m.
+        let mut with_untagged = conversation();
+        with_untagged["system"] = json!([
+            {"type": "text", "text": "fixed prefix", "cache_control": {"type": "ephemeral"}}
+        ]);
+        let out_untagged = applied(&one_hour_plan, with_untagged);
+        assert_eq!(
+            out_untagged["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        // Preceded by client 1h in system AND explicit 5m inside tool_result -> clamps to 5m.
+        let mut with_nested_5m = conversation();
+        with_nested_5m["system"] = json!([
+            {"type": "text", "text": "fixed prefix", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]);
+        with_nested_5m["messages"] = json!([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "nested 5m", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+            ]}]},
+            {"role": "user", "content": "Follow-up prompt that should clamp to 5m."}
+        ]);
+        let out_nested = applied(&one_hour_plan, with_nested_5m);
+        assert_eq!(
+            out_nested["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_range(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    fn prop_seed() -> u64 {
+        std::env::var("MW_PROP_SEED")
+            .ok()
+            .and_then(|raw| {
+                let raw = raw.trim();
+                raw.strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .map_or_else(
+                        || raw.parse::<u64>().ok(),
+                        |hex| u64::from_str_radix(hex, 16).ok(),
+                    )
+            })
+            .unwrap_or(0x056C_A011_2026_1213)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ClientMarkerKind {
+        Untagged,
+        FiveMinutes,
+        OneHour,
+    }
+
+    impl ClientMarkerKind {
+        fn into_json(self) -> Value {
+            match self {
+                Self::Untagged => json!({"type": "ephemeral"}),
+                Self::FiveMinutes => json!({"type": "ephemeral", "ttl": "5m"}),
+                Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+            }
+        }
+    }
+
+    fn collect_marker_positions(
+        object: &Map<String, Value>,
+    ) -> Vec<(String, Value, AnthropicCacheTtl)> {
+        let mut out = Vec::new();
+        for (section, key) in [("tools", "tools"), ("system", "system")] {
+            if let Some(Value::Array(items)) = object.get(key) {
+                for (idx, block) in items.iter().enumerate() {
+                    if let Some(cc) = block.get("cache_control") {
+                        out.push((format!("{section}[{idx}]"), cc.clone(), marker_ttl(cc)));
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(messages)) = object.get("messages") {
+            for (m_idx, message) in messages.iter().enumerate() {
+                if let Some(Value::Array(items)) = message.get("content") {
+                    for (b_idx, block) in items.iter().enumerate() {
+                        if let Some(cc) = block.get("cache_control") {
+                            out.push((
+                                format!("messages[{m_idx}].content[{b_idx}]"),
+                                cc.clone(),
+                                marker_ttl(cc),
+                            ));
+                        }
+                        if let (Some("tool_result"), Some(Value::Array(nested))) = (
+                            block.get("type").and_then(Value::as_str),
+                            block.get("content"),
+                        ) {
+                            for (n_idx, item) in nested.iter().enumerate() {
+                                if let Some(cc) = item.get("cache_control") {
+                                    out.push((
+                                        format!(
+                                            "messages[{m_idx}].content[{b_idx}].content[{n_idx}]"
+                                        ),
+                                        cc.clone(),
+                                        marker_ttl(cc),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn prop_anthropic_cache_ttl_and_breakpoint_invariants() {
+        let seed = prop_seed();
+        eprintln!("prompt_caching prop seed=0x{seed:016x}");
+        let cases: usize = std::env::var("MW_PROP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        let mut rng = SplitMix64(seed);
+
+        for case in 0..cases {
+            let n_tools = rng.next_range(4);
+            let n_system = rng.next_range(4);
+            let n_msgs = 1 + rng.next_range(5);
+
+            let mut tools: Vec<Value> = (0..n_tools)
+                .map(|i| json!({"name": format!("tool_{i}"), "input_schema": {"type": "object"}}))
+                .collect();
+            let mut system: Vec<Value> = (0..n_system)
+                .map(|i| json!({"type": "text", "text": format!("system instruction block {i} with enough tokens for caching")}))
+                .collect();
+            let mut messages: Vec<Value> = (0..n_msgs)
+                .map(|m| {
+                    let n_blocks = 1 + rng.next_range(4);
+                    let blocks: Vec<Value> = (0..n_blocks)
+                        .map(|b| {
+                            let kind = rng.next_range(5);
+                            if kind == 0 {
+                                json!({"type": "thinking", "thinking": "internal thought", "signature": "sig"})
+                            } else if kind == 1 {
+                                json!({"type": "tool_result", "tool_use_id": format!("t_{m}_{b}"), "content": [
+                                    {"type": "text", "text": format!("tool result payload {m}:{b}")}
+                                ]})
+                            } else {
+                                json!({"type": "text", "text": format!("message {m} block {b} conversation payload")})
+                            }
+                        })
+                        .collect();
+                    let role = if m % 2 == 0 { "user" } else { "assistant" };
+                    json!({"role": role, "content": blocks})
+                })
+                .collect();
+
+            // Optionally collapse the newest message into a plain string as clients often send.
+            if rng.next_range(4) == 0
+                && let Some(last) = messages.last_mut()
+            {
+                last["content"] = json!("final user turn as a plain string with prompt content");
+            }
+
+            // Collect all eligible candidate marker slots in exact evaluation order.
+            #[derive(Clone, Copy)]
+            enum Slot {
+                Tool(usize),
+                System(usize),
+                MsgBlock(usize, usize),
+                ToolResultNested(usize, usize, usize),
+            }
+            let mut slots = Vec::new();
+            for t in 0..tools.len() {
+                slots.push(Slot::Tool(t));
+            }
+            for s in 0..system.len() {
+                slots.push(Slot::System(s));
+            }
+            for (m, msg) in messages.iter().enumerate() {
+                if let Some(Value::Array(blocks)) = msg.get("content") {
+                    for (b, block) in blocks.iter().enumerate() {
+                        if markable(block) {
+                            slots.push(Slot::MsgBlock(m, b));
+                        }
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(Value::Array(nested)) = block.get("content")
+                        {
+                            for n in 0..nested.len() {
+                                slots.push(Slot::ToolResultNested(m, b, n));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Place 0..=8 distinct client markers across candidate slots with mixed 5m/1h/unset TTLs.
+            let target_markers = rng.next_range(9).min(slots.len());
+            for i in 0..slots.len() {
+                let j = i + rng.next_range(slots.len() - i);
+                slots.swap(i, j);
+            }
+            let chosen = &slots[..target_markers];
+            let force_valid_client = rng.next_range(3) == 0;
+            let mut saw_five_in_order = false;
+
+            // Sort chosen back into evaluation order if force_valid_client so valid client ordering holds.
+            let mut ordered_slots: Vec<Slot> = chosen.to_vec();
+            if force_valid_client {
+                ordered_slots.truncate(target_markers.min(4));
+                ordered_slots.sort_by_key(|slot| match *slot {
+                    Slot::Tool(t) => (0usize, t, 0usize, 0usize),
+                    Slot::System(s) => (1usize, s, 0usize, 0usize),
+                    Slot::MsgBlock(m, b) => (2usize, m, b, 0usize),
+                    Slot::ToolResultNested(m, b, n) => (2usize, m, b, n + 1),
+                });
+            }
+
+            for slot in ordered_slots {
+                let kind = if force_valid_client {
+                    if saw_five_in_order {
+                        if rng.next_range(2) == 0 {
+                            ClientMarkerKind::FiveMinutes
+                        } else {
+                            ClientMarkerKind::Untagged
+                        }
+                    } else {
+                        match rng.next_range(3) {
+                            0 => ClientMarkerKind::OneHour,
+                            1 => {
+                                saw_five_in_order = true;
+                                ClientMarkerKind::FiveMinutes
+                            }
+                            _ => {
+                                saw_five_in_order = true;
+                                ClientMarkerKind::Untagged
+                            }
+                        }
+                    }
+                } else {
+                    match rng.next_range(3) {
+                        0 => ClientMarkerKind::Untagged,
+                        1 => ClientMarkerKind::FiveMinutes,
+                        _ => ClientMarkerKind::OneHour,
+                    }
+                };
+                let cc = kind.into_json();
+                match slot {
+                    Slot::Tool(t) => {
+                        tools[t]
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("cache_control".into(), cc);
+                    }
+                    Slot::System(s) => {
+                        system[s]
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("cache_control".into(), cc);
+                    }
+                    Slot::MsgBlock(m, b) => {
+                        // Do not violate Anthropic's rule of putting cache_control both on tool_result and inside it.
+                        let block = messages[m]["content"][b].as_object_mut().unwrap();
+                        let nested_marked = block
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(is_marked));
+                        if !nested_marked {
+                            block.insert("cache_control".into(), cc);
+                        }
+                    }
+                    Slot::ToolResultNested(m, b, n) => {
+                        let parent_marked = is_marked(&messages[m]["content"][b]);
+                        if !parent_marked {
+                            messages[m]["content"][b]["content"][n]
+                                .as_object_mut()
+                                .unwrap()
+                                .insert("cache_control".into(), cc);
+                        }
+                    }
+                }
+            }
+
+            let mut req_obj = Map::new();
+            req_obj.insert("model".into(), json!("claude-sonnet-4-5"));
+            req_obj.insert("max_tokens".into(), json!(1024));
+            if !tools.is_empty() {
+                req_obj.insert("tools".into(), Value::Array(tools));
+            }
+            if !system.is_empty() {
+                req_obj.insert("system".into(), Value::Array(system));
+            }
+            req_obj.insert("messages".into(), Value::Array(messages));
+            let req_val = Value::Object(req_obj);
+            let raw = serde_json::to_vec(&req_val).unwrap();
+
+            let input_positions = collect_marker_positions(req_val.as_object().unwrap());
+            let input_count = input_positions.len();
+
+            for ttl in [AnthropicCacheTtl::FiveMinutes, AnthropicCacheTtl::OneHour] {
+                for defer_to_client in [true, false] {
+                    let plan = PromptCachingPlan {
+                        min_tokens: 1,
+                        ttl,
+                        defer_to_client,
+                    };
+                    let out_bytes = apply(Some(&plan), "/v1/messages", raw.clone());
+                    let out_val: Value = serde_json::from_slice(&out_bytes).unwrap();
+                    let out_positions = collect_marker_positions(out_val.as_object().unwrap());
+
+                    // Rule (a): never leave client >= 4 markers modified, and never exceed 4 breakpoints when <= 4 input markers.
+                    if input_count >= MAX_BREAKPOINTS || (input_count > 0 && defer_to_client) {
+                        assert_eq!(
+                            out_bytes, raw,
+                            "seed=0x{seed:016x} case={case} must preserve body when input_count={input_count} defer={defer_to_client}"
+                        );
+                        continue;
+                    }
+                    assert!(
+                        out_positions.len() <= MAX_BREAKPOINTS,
+                        "seed=0x{seed:016x} case={case} exceeded 4 breakpoints: got {} ({out_positions:?})",
+                        out_positions.len()
+                    );
+
+                    // Proxy-added markers never precede client markers and never create a 5m -> 1h inversion.
+                    if input_count == 0 {
+                        assert!(
+                            out_positions.windows(2).all(|w| w[0].2 >= w[1].2),
+                            "seed=0x{seed:016x} case={case} zero-client output violated monotonic TTL: {out_positions:?}"
+                        );
+                    } else {
+                        assert!(
+                            out_positions.len() == input_count
+                                || out_positions.len() == input_count + 1,
+                            "seed=0x{seed:016x} case={case} unexpected marker delta: in={input_count} out={}",
+                            out_positions.len()
+                        );
+                        // Every existing client marker remains first in identical order and value.
+                        for idx in 0..input_count {
+                            assert_eq!(
+                                out_positions[idx].1, input_positions[idx].1,
+                                "seed=0x{seed:016x} case={case} client marker {idx} altered or preceded by proxy marker: in={input_positions:?} out={out_positions:?}"
+                            );
+                        }
+                        if let Some(added) = out_positions.get(input_count) {
+                            for earlier in &out_positions[..input_count] {
+                                assert!(
+                                    earlier.2 >= added.2,
+                                    "seed=0x{seed:016x} case={case} proxy added {:?} after earlier {:?}: out={out_positions:?}",
+                                    added,
+                                    earlier
+                                );
+                            }
+                        }
+                    }
+
+                    // Whenever input markers satisfied Anthropic's rules, output satisfies BOTH global invariants unconditionally.
+                    let client_valid = input_count <= MAX_BREAKPOINTS
+                        && input_positions.windows(2).all(|w| w[0].2 >= w[1].2);
+                    if client_valid {
+                        assert!(out_positions.len() <= MAX_BREAKPOINTS);
+                        assert!(
+                            out_positions.windows(2).all(|w| w[0].2 >= w[1].2),
+                            "seed=0x{seed:016x} case={case} global monotonic invariant failed: {out_positions:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -183,6 +183,8 @@ mod tests {
             recorded_at: now_secs(),
             input_output_complete: Some(true),
             upstream_model: Some("deepseek-chat".into()),
+            reasoning_tokens: None,
+            client_harness: None,
             purpose: UsagePurpose::Request,
             record_price: Default::default(),
         }

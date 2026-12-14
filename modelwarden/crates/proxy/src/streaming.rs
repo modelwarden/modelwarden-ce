@@ -1942,7 +1942,8 @@ impl StreamPipeline {
                 self.route_canonical
                     .clone()
                     .or_else(|| self.journal_route.clone()),
-            );
+            )
+            .with_client_harness(self.client_identity.as_deref().map(|id| id.client.clone()));
             let estimated_context_tokens = self.token_usage.estimated_context_tokens();
             crate::token_usage::record_session_context_usage(
                 self.safety.as_ref().and_then(|s| s.session_ledger.as_ref()),

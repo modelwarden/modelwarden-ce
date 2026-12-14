@@ -3049,6 +3049,7 @@ impl BridgeFinalizerCtx {
                 .clone()
                 .or_else(|| self.route_key.clone()),
         )
+        .with_client_harness(self.client_identity.as_deref().map(|id| id.client.clone()))
     }
 
     async fn finalize_error(

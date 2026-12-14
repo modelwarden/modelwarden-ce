@@ -4053,6 +4053,7 @@ async fn provider_buffered_body(
             route_canonical.as_deref(),
             route_canonical.as_deref().or(route_key.as_deref()),
             &observability_store,
+            client_identity.as_deref(),
         )
         .await;
         crate::token_usage::record_session_context_usage(
@@ -4724,6 +4725,7 @@ async fn provider_buffered_body(
             route_canonical.as_deref(),
             route_canonical.as_deref().or(route_key.as_deref()),
             &observability_store,
+            client_identity.as_deref(),
         )
         .await;
         crate::token_usage::record_session_context_usage(
@@ -4766,6 +4768,7 @@ async fn record_token_usage_from_body(
         route_canonical,
         None,
         observability_store,
+        None,
     )
     .await
 }
@@ -4777,6 +4780,7 @@ async fn record_token_usage_from_body_with_journal_route(
     route_canonical: Option<&str>,
     journal_route: Option<&str>,
     observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
+    client_identity: Option<&mw_core::client_identity::ClientIdentity>,
 ) -> CacheUsageSummary {
     if observability_store.is_none() {
         return CacheUsageSummary::default();
@@ -4793,13 +4797,17 @@ async fn record_token_usage_from_body_with_journal_route(
         .unwrap_or_else(|| entry.model.clone());
     let upstream_model =
         upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model));
+    let client_harness = mw_core::observability::normalize_client_harness(
+        client_identity.map(|id| id.client.as_str()),
+    );
     let attribution = TokenUsageAttribution::new(
         observability_store.clone(),
         entry.name.clone(),
         model,
         upstream_model,
     )
-    .with_journal_route(journal_route.map(str::to_string));
+    .with_journal_route(journal_route.map(str::to_string))
+    .with_client_harness(client_harness);
     // A complete upstream response has already consumed these tokens. Keep
     // the accounting owner alive when the client drops during the store wait,
     // while preserving write-before-return ordering on normal completion.
@@ -5403,7 +5411,8 @@ fn provider_streaming_body_with_health(
             usage_model,
             upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model)),
         )
-        .with_journal_route(route_canonical.clone().or(route_key.clone()));
+        .with_journal_route(route_canonical.clone().or(route_key.clone()))
+        .with_client_harness(client_identity.as_deref().map(|id| id.client.clone()));
         return transparent_stream_body_with_health(
             upstream,
             prefix_bytes,
