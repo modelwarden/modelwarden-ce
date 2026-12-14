@@ -2446,6 +2446,7 @@ async fn evaluate(
             },
         );
         let mut scope = scoped.scope_builtin_items(directives);
+        scope.set_defer_builtin_file_leases(true);
         let mut evaluations = Vec::with_capacity(views.calls.len());
         for call in &views.calls {
             evaluations.push(
@@ -2482,6 +2483,16 @@ async fn evaluate(
                 config.approvals.mode != ApprovalsMode::Off,
             )
         };
+        let any_offline = evaluations
+            .iter()
+            .any(|eval| eval.judge_skip_reason.as_deref() == Some("session_offline"));
+        scope.commit_builtin_file_leases(
+            &config,
+            &hook.session_id,
+            &views.calls,
+            any_offline,
+            &disposition,
+        );
         scope.flush_builtin_audit(&key, Some(&disposition)).await;
         drop(scope);
         // #20176 item 2 (owner 2026-11-22): views the budget ran out on (the
@@ -2529,7 +2540,26 @@ async fn evaluate(
         any_fail_open_unavailable = evaluations
             .iter()
             .any(|eval| crate::streaming::is_fail_open_judge_unavailable(eval, &config));
+        let patch_lease_warning = crate::pipeline::file_lease_warning_for_evaluations(&evaluations);
         let mut evaluation = evaluations.swap_remove(deciding.unwrap_or(0));
+        if evaluation
+            .extension_annotations
+            .iter()
+            .all(|ann| ann.extension != crate::pipeline::FILE_LEASE_GUARD_EXTENSION)
+            && let Some(warn_hdr) = patch_lease_warning
+        {
+            evaluation
+                .extension_annotations
+                .push(mw_core::types::ExtensionAnnotation {
+                    extension: crate::pipeline::FILE_LEASE_GUARD_EXTENSION.to_string(),
+                    hook_point: "pre_tool_evaluate".to_string(),
+                    verdict: Some("warn".to_string()),
+                    code: Some("file_lease_conflict".to_string()),
+                    rule_id: Some(warn_hdr),
+                    message: None,
+                    tags: vec!["file_lease".to_string()],
+                });
+        }
         if let Some(reason) = named_reason {
             evaluation.final_action = FinalAction::Deny(reason);
         }
@@ -2676,6 +2706,8 @@ async fn evaluate(
         )
         .await;
     }
+    let file_lease_warning =
+        crate::pipeline::file_lease_warning_for_evaluations(std::slice::from_ref(&evaluation));
     let fail_open_notice = (any_fail_open_unavailable
         || crate::streaming::is_fail_open_judge_unavailable(&evaluation, &config))
     .then_some(crate::pipeline::JUDGE_UNAVAILABLE_NOTICE);
@@ -2688,7 +2720,10 @@ async fn evaluate(
         ),
     };
     if matches!(verdict, Verdict::None { .. }) {
-        return verdict.into_response();
+        return attach_file_lease_warning_header(
+            verdict.into_response(),
+            file_lease_warning.as_deref(),
+        );
     }
     let stored = stored_audit_event(
         state,
@@ -2701,7 +2736,7 @@ async fn evaluate(
         if !hook.dialog_ask && hold_budget_secs(&hook.client).is_some() {
             // Codex ignores a hook `ask`, OpenCode and Vibe have none and pi
             // has none without a UI: wait for the operator here instead.
-            return held_approval(
+            let resp = held_approval(
                 state,
                 &hook,
                 &evaluation,
@@ -2712,6 +2747,7 @@ async fn evaluate(
                 None,
             )
             .await;
+            return attach_file_lease_warning_header(resp, file_lease_warning.as_deref());
         }
         // A dashboard approval of this call's queued dialog hold lets the
         // identical retry through once. `none` keeps the client's own
@@ -2726,7 +2762,32 @@ async fn evaluate(
             )
             .await
         {
-            return response;
+            return attach_file_lease_warning_header(response, file_lease_warning.as_deref());
+        }
+        let approvals_cfg = crate::approvals::approvals_snapshot(&config);
+        if let Err(violation) = state.approvals_runtime.registry.check_session_ceiling(
+            &hook.session_id,
+            true,
+            Some(approvals_cfg.max_approvals_per_session),
+            Some(approvals_cfg.max_asks_per_session_per_minute),
+        ) {
+            let base_audit = stored
+                .clone()
+                .unwrap_or_else(|| mw_core::types::AuditEvent {
+                    session_id: hook.session_id.clone(),
+                    tool_name: hook.tool_call.name.clone(),
+                    call_id: Some(hook.tool_call.call_id.clone()),
+                    wire_format: AUDIT_WIRE_LABEL.to_string(),
+                    ..Default::default()
+                });
+            state
+                .approvals_runtime
+                .registry
+                .record_session_ask_ceiling_audit(&base_audit, &violation);
+            return attach_file_lease_warning_header(
+                verdict_response(Verdict::Deny(violation.message), Some(&details)),
+                file_lease_warning.as_deref(),
+            );
         }
         outcome::register_pending_ask(
             &hook,
@@ -2739,11 +2800,15 @@ async fn evaluate(
         );
         if hook.dialog_ask {
             let listed = hold_listed(state, &config).await;
-            return with_hold_ttl(verdict_response(verdict, Some(&details)), hold_ttl, listed)
-                .await;
+            let resp =
+                with_hold_ttl(verdict_response(verdict, Some(&details)), hold_ttl, listed).await;
+            return attach_file_lease_warning_header(resp, file_lease_warning.as_deref());
         }
     }
-    verdict_response(verdict, Some(&details))
+    attach_file_lease_warning_header(
+        verdict_response(verdict, Some(&details)),
+        file_lease_warning.as_deref(),
+    )
 }
 
 /// Whether a dialog ask is also listed (held) on the Approvals page, so
@@ -3033,10 +3098,12 @@ async fn held_approval(
         mw_core::approvals::HoldClass::Shared,
         context,
         &evaluation.repeat_floor,
+        &approvals,
+        crate::approvals::CeilingRecordMode::CheckAndRecord,
     ) {
         Ok(registered) => registered,
-        Err(pending) => {
-            let reason = crate::approvals::pending_repeat_reason(&pending);
+        Err(err) => {
+            let reason = err.into_reason();
             return verdict_response(Verdict::Deny(reason), Some(details));
         }
     };
@@ -3334,6 +3401,18 @@ fn verdict_response(verdict: Verdict, details: Option<&VerdictDetails>) -> Respo
     let mut response = (StatusCode::OK, Json(Value::Object(body))).into_response();
     if decision == "deny" {
         response.extensions_mut().insert(HookDenial);
+    }
+    response
+}
+
+fn attach_file_lease_warning_header(mut response: Response, warning: Option<&str>) -> Response {
+    if let Some(warning) = warning
+        && let Ok(name) = axum::http::header::HeaderName::from_bytes(
+            crate::pipeline::FILE_LEASE_WARNING_HEADER.as_bytes(),
+        )
+        && let Ok(val) = axum::http::HeaderValue::from_str(warning)
+    {
+        response.headers_mut().insert(name, val);
     }
     response
 }

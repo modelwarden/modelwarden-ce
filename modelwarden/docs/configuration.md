@@ -19,13 +19,16 @@ mw-proxy --config /path/to/config.json
 mw-proxy --init --config /path/to/config.json
 mw-proxy --tui [--config /path/to/config.json]
 mw-proxy mcp -- <command...>
+mw-proxy doctor --check [--config /path/to/config.json]
+mw-proxy doctor --security [--strict] [--json] [--config /path/to/config.json]
 mw-proxy approvals list
 mw-proxy approve <token>
 mw-proxy deny <token>
 ```
 
-- `--init` creates a valid starter config when the target file does not yet exist.
+- `--init` creates a valid starter config when the target file does not yet exist, with tamper-evident audit evidence enabled (`audit_chain.enabled: true` using an auto-created `0600` `.audit-chain-signing-key` in `audit.log_dir`) and non-breaking request DLP flagging enabled (`dlp.enabled: true` with `secrets: "flag"`, `prompt_injection: "flag"`, `pii: "off"`).
 - `--tui` runs the interactive terminal wizard for safety, judge, and audit settings.
+- `doctor --security [--strict] [--json]` runs six secret-safe local configuration/host posture checks (strict mode exits non-zero when any finding is `warn` or `fail`).
 - `approvals list`, `approve <token>`, and `deny <token>` inspect and resolve pending local `Ask` holds/queues directly from your terminal.
 
 ---
@@ -211,6 +214,12 @@ mw-proxy deny <token>
   - `prompt_caching.enabled` (default `false`), `min_token_threshold` (default `1024`), `ttl` (default `"5m"`, or `"1h"`), and `defer_to_client` (default `true`): injects block-level `cache_control` breakpoints on native Anthropic Messages requests (never on Bedrock endpoints). When `ttl` is `"1h"` and `defer_to_client` is `false`, trailing proxy breakpoints clamp down to `"5m"` whenever an earlier client marker uses `"5m"` or omits `ttl`.
 - **Historical Model Pricing (`pricing.models[].effective_from`):**
   - Optional `YYYY-MM-DD` (UTC midnight) or RFC3339 timestamp boundary on `pricing.models[]` entries so usage records resolve against the rate active at their recorded timestamp.
+- **Estimated Cost Response Header (`proxy.expose_cost_headers`):**
+  - Default `false`. When `true`, attaches `X-ModelWarden-Estimated-Cost-Usd` (formatted to 6 decimal places) on buffered and SSE proxied responses whenever token usage and configured/default pricing produce a non-negative finite cost estimate.
+- **Cross-Harness Concurrent File-Edit Leases (`file_leases`):**
+  - Coordinates simultaneous file edits across active sessions/harnesses tracked by `x-modelwarden-session` or hook `session_id`: `file_leases.mode` supports `"off"`, `"warn"` (default; attaches `x-modelwarden-file-lease-warning` without blocking), `"ask"`, or `"deny"`, with `file_leases.ttl_secs` (default `120`, bounded `1..=86400`). Calling `POST /v1/hooks/stop` releases active leases held by that session.
+- **Per-Session Approval & Ask-Rate Ceilings (`approvals.max_approvals_per_session`, `approvals.max_asks_per_session_per_minute`):**
+  - Both default to `0` (unlimited). When non-zero, rejects new approvals after a session reaches its granted-approval cap or exceeds the rolling 60-second `Ask` prompt budget across hook, MCP, buffered-hold, and streaming approval gates.
 
 ---
 

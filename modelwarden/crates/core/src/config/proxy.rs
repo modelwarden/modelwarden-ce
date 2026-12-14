@@ -272,6 +272,10 @@ pub struct ProxyConfig {
     /// Code hook plugin). Omitted means enabled beside the active config.
     #[serde(default, skip_serializing_if = "ClientDiscoveryConfig::is_default")]
     pub client_discovery: ClientDiscoveryConfig,
+    /// Opt-in: emit `X-ModelWarden-Estimated-Cost-Usd` header on successful LLM responses.
+    /// Off by default so proxy headers remain minimal unless explicitly enabled.
+    #[serde(default)]
+    pub expose_cost_headers: bool,
     /// Session-mode extras beside the ledger (plan `session-modes.md` rev 4):
     /// the typed local Offline note that a Claude Code session may use while
     /// ModelWarden itself is unreachable. Off by default.
@@ -347,6 +351,7 @@ impl Default for ProxyConfig {
             native_thinking_budgets: false,
             prefer_native_thinking_on_failover: false,
             client_discovery: ClientDiscoveryConfig::default(),
+            expose_cost_headers: false,
             session_modes: SessionModesConfig::default(),
         }
     }
@@ -486,6 +491,19 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn expose_cost_headers_defaults_off_and_round_trips() {
+        let omitted: ProxyConfig = serde_json::from_str("{}").unwrap();
+        assert!(!omitted.expose_cost_headers);
+        assert!(!ProxyConfig::default().expose_cost_headers);
+
+        let on: ProxyConfig = serde_json::from_str(r#"{"expose_cost_headers": true}"#).unwrap();
+        assert!(on.expose_cost_headers);
+        let serialized = serde_json::to_string(&on).unwrap();
+        let round_tripped: ProxyConfig = serde_json::from_str(&serialized).unwrap();
+        assert!(round_tripped.expose_cost_headers);
     }
 
     #[test]

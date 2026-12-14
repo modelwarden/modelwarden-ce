@@ -8,6 +8,68 @@ pub mod messages;
 mod request_errors;
 pub mod responses;
 
+pub(crate) fn estimate_request_budget_cost(
+    config: &mw_core::config::ModelWardenConfig,
+    providers: &[mw_core::types::ProviderEntry],
+    route_model: &str,
+    route_canonical: Option<&str>,
+    request_body: Option<&serde_json::Value>,
+    now_unix: i64,
+) -> (f64, Option<String>) {
+    let Some(entry) = providers.first() else {
+        return (0.0, None);
+    };
+    let lookup_model = route_canonical.unwrap_or(route_model);
+    let fallback_table;
+    let table = match config.pricing.table.as_ref() {
+        Some(table) => table,
+        None => {
+            fallback_table = mw_core::observability::pricing_catalog::empty_pricing_table();
+            &fallback_table
+        }
+    };
+    let est_prompt = request_body
+        .and_then(|val| serde_json::to_vec(val).ok())
+        .map(|bytes| ((bytes.len() / 4) as u64).max(64))
+        .unwrap_or(64);
+    let direct = table.compute_cost_with_cache_at(
+        &mw_core::observability::pricing::CatalogPrices::default(),
+        &entry.name,
+        lookup_model,
+        est_prompt,
+        0,
+        mw_core::observability::pricing::CacheTokens::default(),
+        Some(&entry.model),
+        now_unix,
+    );
+    if !direct.unpriced {
+        return (direct.total_cost, direct.currency);
+    }
+    let mut binding_models = std::collections::HashSet::with_capacity(2);
+    binding_models.insert((entry.name.clone(), lookup_model.to_string()));
+    binding_models.insert((entry.name.clone(), entry.model.clone()));
+    let catalog = mw_core::observability::pricing_catalog::current_catalog_prices(
+        config,
+        table,
+        &binding_models,
+    );
+    let with_catalog = table.compute_cost_with_cache_at(
+        &catalog,
+        &entry.name,
+        lookup_model,
+        est_prompt,
+        0,
+        mw_core::observability::pricing::CacheTokens::default(),
+        Some(&entry.model),
+        now_unix,
+    );
+    if with_catalog.unpriced {
+        (0.0, None)
+    } else {
+        (with_catalog.total_cost, with_catalog.currency)
+    }
+}
+
 /// Build the never-attempted binding set for a request, ONCE, immediately
 /// after route resolution. Cooldown exclusions are classified here —
 /// quota-origin when a strike exists (strike entries live until upstream

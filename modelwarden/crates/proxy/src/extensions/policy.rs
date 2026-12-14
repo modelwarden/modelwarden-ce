@@ -322,6 +322,21 @@ pub fn approval_hold_reasoning_with_keys(
             None => format!("Extension '{ext_name}' requested operator confirmation"),
         };
     }
+    if let Some(lease_msg) = evaluation
+        .extension_annotations
+        .iter()
+        .rev()
+        .find_map(|ann| {
+            (ann.extension == crate::pipeline::FILE_LEASE_GUARD_EXTENSION
+                && ann.verdict.as_deref() == Some("ask"))
+            .then_some(ann.message.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        })
+    {
+        return mw_core::redaction::redact_text_with_keys(lease_msg, &effective_keys);
+    }
     evaluation
         .judge_verdict
         .as_ref()

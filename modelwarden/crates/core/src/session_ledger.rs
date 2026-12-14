@@ -1106,7 +1106,7 @@ fn extract_command_string(args: &Value) -> Option<String> {
     None
 }
 
-fn extract_patch_paths(patch: &str, out: &mut Vec<String>) {
+pub fn extract_patch_paths(patch: &str, out: &mut Vec<String>) {
     for line in patch.lines() {
         let trimmed = line.trim_start();
         for prefix in [
@@ -1125,7 +1125,7 @@ fn extract_patch_paths(patch: &str, out: &mut Vec<String>) {
     }
 }
 
-fn extract_structured_paths(args: &Value, out: &mut Vec<String>) {
+pub fn extract_structured_paths(args: &Value, out: &mut Vec<String>) {
     // Codex freeform `apply_patch` passes its patch payload directly as a JSON string.
     if let Some(patch) = args.as_str() {
         extract_patch_paths(patch, out);

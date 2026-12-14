@@ -2961,7 +2961,15 @@ impl AuditLogger {
 
         crate::sensitive_file::create_private_directory_tree(Path::new(&config.log_dir))
             .map_err(|error| AuditError::ChainInit(error.to_string()))?;
-        let signing_key = Self::load_signing_key(&chain_config.signing_key_path)?;
+        let signing_key = if chain_config.signing_key_path.trim().is_empty() {
+            crate::audit_keys::baseline_signing_key(
+                Path::new(&config.log_dir),
+                &chain_config.signing_key_path,
+            )
+            .map_err(|error| AuditError::ChainInit(error.to_string()))?
+        } else {
+            Self::load_signing_key(&chain_config.signing_key_path)?
+        };
         let chain_path =
             PathBuf::from(&config.log_dir).join(file_name.unwrap_or("audit_chain.jsonl"));
         let writer = AuditChainWriter::new_with_mode(

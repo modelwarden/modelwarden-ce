@@ -1420,6 +1420,89 @@ mod tests {
         directory.join("audit_chain_evidence.jsonl")
     }
 
+    #[tokio::test]
+    async fn init_starter_config_initializes_missing_log_dir_and_signing_key_on_first_record() {
+        let root = mw_core::sensitive_file::private_test_tempdir().unwrap();
+
+        let free_dir = root.path().join("free-init").join("nested").join("audit");
+        let free_cfg_path = root.path().join("free-init-config.json");
+        let free_mgr = mw_core::config::ConfigManager::create_default_if_absent(&free_cfg_path)
+            .await
+            .unwrap();
+        let mut free_init = free_mgr.get().await;
+        free_init.audit.log_dir = free_dir.to_string_lossy().into_owned();
+        let effective_free = crate::free_config::effective_config(&free_init);
+        assert!(effective_free.audit_chain.enabled);
+        assert_eq!(effective_free.audit_chain.signing_key_path, "");
+        assert!(!free_dir.exists());
+
+        let event = AuditEvent {
+            final_action: "deny".into(),
+            heuristic_result: "Block".into(),
+            ..AuditEvent::default()
+        };
+
+        record(&effective_free, &event)
+            .await
+            .expect("cold --init startup on CE should initialize missing audit.log_dir and .audit-chain-signing-key");
+        let free_key = free_dir.join(".audit-chain-signing-key");
+        assert!(free_key.exists());
+        assert!(
+            !std::fs::read_to_string(evidence_chain(&free_dir))
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&free_key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let persisted_dir = root
+            .path()
+            .join("persisted-init")
+            .join("nested")
+            .join("audit");
+        let persisted_cfg_path = root.path().join("persisted-init-config.json");
+        let persisted_mgr =
+            mw_core::config::ConfigManager::create_default_if_absent(&persisted_cfg_path)
+                .await
+                .unwrap();
+        let mut persisted_init = persisted_mgr.get().await;
+        persisted_init.audit.log_dir = persisted_dir.to_string_lossy().into_owned();
+        assert!(!persisted_dir.exists());
+
+        record(&persisted_init, &event)
+            .await
+            .expect("cold --init startup with audit persistence enabled should initialize missing audit.log_dir and .audit-chain-signing-key");
+        let persisted_key = persisted_dir.join(".audit-chain-signing-key");
+        assert!(persisted_key.exists());
+        assert!(
+            !std::fs::read_to_string(evidence_chain(&persisted_dir))
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        assert!(
+            !std::fs::read_to_string(persisted_dir.join("audit_chain.jsonl"))
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&persisted_key)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
     /// A signing-key change that would break an existing chain is refused at
     /// the save paths, and when a mismatched key reaches the runtime anyway the
     /// failure is one named, visible error instead of an anonymous refusal.

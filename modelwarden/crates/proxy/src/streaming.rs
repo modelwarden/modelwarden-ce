@@ -3522,6 +3522,8 @@ impl StreamPipeline {
             mw_core::approvals::HoldClass::Shared,
             context,
             floors,
+            &approvals_cfg,
+            crate::approvals::CeilingRecordMode::CheckAndRecord,
         ) {
             Ok(registered) => {
                 let notice = if plan.ends_turn {
@@ -3546,7 +3548,7 @@ impl StreamPipeline {
                 };
                 (Some(registered), notice)
             }
-            Err(pending) => (None, crate::approvals::pending_repeat_reason(&pending)),
+            Err(err) => (None, err.into_reason()),
         };
 
         // Only a held card parks the stream (never one that ends the turn).

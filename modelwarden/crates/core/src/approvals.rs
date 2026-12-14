@@ -21,7 +21,7 @@
 //! decision: an approve whose receiver is gone records
 //! `approval_approved_no_client`, and TTL expiry always lands.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +37,58 @@ pub const DEFAULT_MAX_PRE_APPROVALS: usize = 4_096;
 pub const DEFAULT_DIRECT_GRANT_TTL_SECS: i64 = 300;
 /// Maximum single sleep horizon for the deadline wheel (1 year) so `Instant + Duration` never overflows.
 const MAX_DEADLINE_SLEEP_SECS: u64 = 365 * 24 * 3600;
+/// Default cap on tracked per-session approval ceiling entries in memory (LRU evicted).
+pub const DEFAULT_MAX_SESSION_CEILINGS: usize = 4_096;
+/// Sliding-window horizon in seconds for `max_asks_per_session_per_minute`.
+pub const ASK_CEILING_WINDOW_SECS: i64 = 60;
+const MAX_ASK_WINDOW_TIMESTAMPS: usize = 4_096;
+
+/// Machine-readable reason when a per-session approval ceiling trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalCeilingReason {
+    ApprovalCeilingReached,
+    AskRateCeilingReached,
+}
+
+impl ApprovalCeilingReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalCeilingReached => "approval_ceiling_reached",
+            Self::AskRateCeilingReached => "ask_rate_ceiling_reached",
+        }
+    }
+}
+
+/// Snapshot of one session's approval ceiling & rolling 60s ask rate counters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionCeilingStatus {
+    pub session_id: String,
+    pub session_label: String,
+    pub granted_approvals: u32,
+    pub asks_in_last_minute: u32,
+    pub max_approvals_per_session: u32,
+    pub max_asks_per_session_per_minute: u32,
+    pub approval_ceiling_reached: bool,
+    pub ask_rate_ceiling_reached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<ApprovalCeilingReason>,
+    pub last_updated_at: i64,
+}
+
+/// Fail-closed violation returned before queuing or asking when a session hits
+/// `max_approvals_per_session` or `max_asks_per_session_per_minute`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCeilingViolation {
+    pub reason: ApprovalCeilingReason,
+    pub session_id: String,
+    pub session_label: String,
+    pub granted_approvals: u32,
+    pub max_approvals_per_session: u32,
+    pub asks_in_last_minute: u32,
+    pub max_asks_per_session_per_minute: u32,
+    pub message: String,
+}
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -1119,6 +1171,15 @@ enum EntryStatus {
     Terminal(TerminalStatus),
 }
 
+#[derive(Debug, Clone, Default)]
+struct SessionCeilingEntry {
+    granted_approvals: u32,
+    ask_timestamps: VecDeque<i64>,
+    blocked_reason: Option<ApprovalCeilingReason>,
+    last_updated_at: i64,
+    lru_seq: u64,
+}
+
 struct RegistryInner {
     entries: HashMap<String, Entry>,
     /// Consume-once pre-approvals keyed `(session_id, call_digest, class)`,
@@ -1132,6 +1193,12 @@ struct RegistryInner {
     authority_generation: u64,
     max_entries: usize,
     max_pre_approvals: usize,
+    session_ceilings: HashMap<String, SessionCeilingEntry>,
+    session_ceiling_lru: BTreeMap<u64, String>,
+    session_ceiling_seq: u64,
+    max_session_ceilings: usize,
+    max_approvals_per_session: u32,
+    max_asks_per_session_per_minute: u32,
     persist_path: Option<PathBuf>,
     persist_error_count: u64,
     last_persist_error: Option<String>,
@@ -1147,6 +1214,12 @@ impl Default for RegistryInner {
             authority_generation: 0,
             max_entries: DEFAULT_MAX_ENTRIES,
             max_pre_approvals: DEFAULT_MAX_PRE_APPROVALS,
+            session_ceilings: HashMap::new(),
+            session_ceiling_lru: BTreeMap::new(),
+            session_ceiling_seq: 1,
+            max_session_ceilings: DEFAULT_MAX_SESSION_CEILINGS,
+            max_approvals_per_session: 0,
+            max_asks_per_session_per_minute: 0,
             persist_path: None,
             persist_error_count: 0,
             last_persist_error: None,
@@ -1156,6 +1229,69 @@ impl Default for RegistryInner {
 }
 
 impl RegistryInner {
+    fn alloc_ceiling_seq(&mut self) -> u64 {
+        let seq = self.session_ceiling_seq;
+        self.session_ceiling_seq = self.session_ceiling_seq.saturating_add(1);
+        seq
+    }
+
+    fn touch_or_insert_session_ceiling(&mut self, session_id: &str) -> &mut SessionCeilingEntry {
+        if !self.session_ceilings.contains_key(session_id) {
+            while self.session_ceilings.len() >= self.max_session_ceilings.max(1) {
+                let Some((&oldest_seq, oldest_key)) = self.session_ceiling_lru.iter().next() else {
+                    break;
+                };
+                let oldest_key = oldest_key.clone();
+                self.session_ceiling_lru.remove(&oldest_seq);
+                self.session_ceilings.remove(&oldest_key);
+            }
+            let seq = self.alloc_ceiling_seq();
+            self.session_ceiling_lru.insert(seq, session_id.to_string());
+            self.session_ceilings.insert(
+                session_id.to_string(),
+                SessionCeilingEntry {
+                    lru_seq: seq,
+                    ..Default::default()
+                },
+            );
+        } else {
+            let old_seq = self
+                .session_ceilings
+                .get(session_id)
+                .map(|e| e.lru_seq)
+                .unwrap_or(0);
+            self.session_ceiling_lru.remove(&old_seq);
+            let new_seq = self.alloc_ceiling_seq();
+            self.session_ceiling_lru
+                .insert(new_seq, session_id.to_string());
+            if let Some(entry) = self.session_ceilings.get_mut(session_id) {
+                entry.lru_seq = new_seq;
+            }
+        }
+        self.session_ceilings
+            .get_mut(session_id)
+            .expect("inserted or updated session ceiling entry")
+    }
+
+    fn prune_ask_window(entry: &mut SessionCeilingEntry, now: i64) {
+        entry
+            .ask_timestamps
+            .retain(|ts| now.saturating_sub(*ts) < ASK_CEILING_WINDOW_SECS);
+    }
+
+    fn record_session_granted_approval(&mut self, session_id: &str, now: i64) {
+        let clean = session_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let max_approvals = self.max_approvals_per_session;
+        let entry = self.touch_or_insert_session_ceiling(clean);
+        entry.granted_approvals = entry.granted_approvals.saturating_add(1);
+        entry.last_updated_at = now;
+        if max_approvals > 0 && entry.granted_approvals >= max_approvals {
+            entry.blocked_reason = Some(ApprovalCeilingReason::ApprovalCeilingReached);
+        }
+    }
     fn record_persist_ok(&mut self) {
         self.last_persist_error = None;
         self.pending_clear_flush = false;
@@ -1694,6 +1830,213 @@ impl DecisionRegistry {
                 registry.sweep_tombstones();
             }
         }));
+    }
+
+    /// Set active per-session approval ceiling limits (`0` = unlimited).
+    pub fn set_ceiling_limits(
+        &self,
+        max_approvals_per_session: u32,
+        max_asks_per_session_per_minute: u32,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.max_approvals_per_session = max_approvals_per_session;
+        inner.max_asks_per_session_per_minute = max_asks_per_session_per_minute;
+    }
+
+    /// Override internal capacity for deterministic bounded-LRU testing.
+    pub fn set_max_session_ceilings_for_test(&self, max_entries: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.max_session_ceilings = max_entries.max(1);
+    }
+
+    /// Check whether `session_id` has reached its approval or rolling 60s ask
+    /// ceiling, and if permitted and `record_ask == true`, record this ask in
+    /// the session's rolling 60s window.
+    pub fn check_session_ceiling(
+        &self,
+        session_id: &str,
+        record_ask: bool,
+        max_approvals_override: Option<u32>,
+        max_asks_override: Option<u32>,
+    ) -> Result<(), SessionCeilingViolation> {
+        let clean = session_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let now = self.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let max_approvals = max_approvals_override.unwrap_or(inner.max_approvals_per_session);
+        let max_asks = max_asks_override.unwrap_or(inner.max_asks_per_session_per_minute);
+        if max_approvals == 0 && max_asks == 0 && !inner.session_ceilings.contains_key(clean) {
+            return Ok(());
+        }
+        let label = crate::file_leases::redact_session_label(clean);
+        let entry = inner.touch_or_insert_session_ceiling(clean);
+        RegistryInner::prune_ask_window(entry, now);
+        entry.last_updated_at = now;
+
+        if max_approvals > 0 && entry.granted_approvals >= max_approvals {
+            entry.blocked_reason = Some(ApprovalCeilingReason::ApprovalCeilingReached);
+            let asks_count = entry.ask_timestamps.len() as u32;
+            let granted = entry.granted_approvals;
+            return Err(SessionCeilingViolation {
+                reason: ApprovalCeilingReason::ApprovalCeilingReached,
+                session_id: clean.to_string(),
+                session_label: label.clone(),
+                granted_approvals: granted,
+                max_approvals_per_session: max_approvals,
+                asks_in_last_minute: asks_count,
+                max_asks_per_session_per_minute: max_asks,
+                message: format!(
+                    "approval_ceiling_reached: session `{label}` reached {granted}/{max_approvals} granted approvals; start a new session or reset the session approval ceiling to allow further asks."
+                ),
+            });
+        }
+
+        let ask_limit_exceeded = if record_ask {
+            entry.ask_timestamps.len() >= max_asks as usize
+        } else {
+            entry.ask_timestamps.len() > max_asks as usize
+        };
+        if max_asks > 0 && ask_limit_exceeded {
+            entry.blocked_reason = Some(ApprovalCeilingReason::AskRateCeilingReached);
+            let asks_count = entry.ask_timestamps.len() as u32;
+            let granted = entry.granted_approvals;
+            return Err(SessionCeilingViolation {
+                reason: ApprovalCeilingReason::AskRateCeilingReached,
+                session_id: clean.to_string(),
+                session_label: label.clone(),
+                granted_approvals: granted,
+                max_approvals_per_session: max_approvals,
+                asks_in_last_minute: asks_count,
+                max_asks_per_session_per_minute: max_asks,
+                message: format!(
+                    "ask_rate_ceiling_reached: session `{label}` reached {asks_count}/{max_asks} interactive asks in 60s; wait for the window to expire or reset the session approval ceiling."
+                ),
+            });
+        }
+
+        if record_ask {
+            entry.blocked_reason = None;
+            if max_asks > 0 {
+                if entry.ask_timestamps.len() >= MAX_ASK_WINDOW_TIMESTAMPS {
+                    entry.ask_timestamps.pop_front();
+                }
+                entry.ask_timestamps.push_back(now);
+            }
+        } else if !(max_asks > 0 && entry.ask_timestamps.len() >= max_asks as usize) {
+            entry.blocked_reason = None;
+        }
+        Ok(())
+    }
+
+    /// Record structured audit telemetry when a session approval ceiling blocks an ask.
+    pub fn record_session_ask_ceiling_audit(
+        &self,
+        audit_context: &AuditEvent,
+        violation: &SessionCeilingViolation,
+    ) {
+        let mut event = crate::redaction::redact_audit_event(
+            audit_context,
+            crate::redaction::default_effective_redact_keys(),
+        );
+        event.event_id = Uuid::new_v4();
+        event.timestamp = chrono::Utc::now().to_rfc3339();
+        event.session_id = violation.session_id.clone();
+        event.tool_args_redacted = Value::Null;
+        event.final_action = "Deny".to_string();
+        event.decision_source = "approvals_ceiling".to_string();
+        event.heuristic_result = format!("{}: {}", violation.reason.as_str(), violation.message);
+        event.judge_reasoning = Some(violation.message.clone());
+        event.approval_state = Some(violation.reason.as_str().to_string());
+        event.enforced_outcome = None;
+        self.sink.record(event);
+    }
+
+    /// Reset all approval ceiling counters and blocks for `session_id`.
+    /// Returns `true` if the session had tracked ceiling state.
+    pub fn reset_session_ceiling(&self, session_id: &str) -> bool {
+        let clean = session_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(removed) = inner.session_ceilings.remove(clean) {
+            inner.session_ceiling_lru.remove(&removed.lru_seq);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Current per-session approval ceiling snapshots, pruning stale 60s ask timestamps.
+    pub fn session_ceiling_statuses(&self) -> Vec<SessionCeilingStatus> {
+        let now = self.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let max_approvals = inner.max_approvals_per_session;
+        let max_asks = inner.max_asks_per_session_per_minute;
+        let mut out = Vec::new();
+        let keys: Vec<String> = inner.session_ceilings.keys().cloned().collect();
+        for sid in keys {
+            let Some(entry) = inner.session_ceilings.get_mut(&sid) else {
+                continue;
+            };
+            RegistryInner::prune_ask_window(entry, now);
+            let approval_reached = max_approvals > 0 && entry.granted_approvals >= max_approvals;
+            let rate_reached = max_asks > 0 && entry.ask_timestamps.len() >= max_asks as usize;
+            let blocked_reason = if approval_reached {
+                Some(ApprovalCeilingReason::ApprovalCeilingReached)
+            } else if rate_reached {
+                Some(ApprovalCeilingReason::AskRateCeilingReached)
+            } else {
+                None
+            };
+            entry.blocked_reason = blocked_reason;
+            if entry.granted_approvals == 0 && entry.ask_timestamps.is_empty() {
+                continue;
+            }
+            out.push(SessionCeilingStatus {
+                session_label: crate::file_leases::redact_session_label(&sid),
+                session_id: sid,
+                granted_approvals: entry.granted_approvals,
+                asks_in_last_minute: entry.ask_timestamps.len() as u32,
+                max_approvals_per_session: max_approvals,
+                max_asks_per_session_per_minute: max_asks,
+                approval_ceiling_reached: approval_reached,
+                ask_rate_ceiling_reached: rate_reached,
+                blocked_reason,
+                last_updated_at: entry.last_updated_at,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.blocked_reason
+                .is_some()
+                .cmp(&a.blocked_reason.is_some())
+                .then(b.last_updated_at.cmp(&a.last_updated_at))
+                .then(a.session_id.cmp(&b.session_id))
+        });
+        out
+    }
+
+    /// Record a reset event for auditability.
+    pub fn record_session_ceiling_reset_audit(&self, session_id: &str, actor: &str) {
+        let event = AuditEvent {
+            event_id: Uuid::new_v4(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            session_id: session_id.trim().to_string(),
+            tool_name: "__approval_ceiling__".to_string(),
+            final_action: "Allow".to_string(),
+            decision_source: "approvals_ceiling".to_string(),
+            heuristic_result: "approval_ceiling_reset".to_string(),
+            judge_reasoning: Some(format!(
+                "Session approval ceiling counters reset by {}",
+                crate::redaction::redact_text(actor)
+            )),
+            approval_actor_principal: Some(crate::redaction::redact_text(actor)),
+            approval_state: Some("reset".to_string()),
+            ..Default::default()
+        };
+        self.sink.record(event);
     }
 
     /// Register a pending decision. Emits the `approval_pending` event and
@@ -3084,6 +3427,14 @@ impl DecisionRegistry {
                             );
                         }
                     }
+                }
+                let count_granted_approval = approves
+                    && generation == current
+                    && (final_status == TerminalStatus::Approved
+                        || (view.state == PendingState::Queued
+                            && final_status == TerminalStatus::ApprovedNoClient));
+                if count_granted_approval {
+                    inner.record_session_granted_approval(&view.session_id, now);
                 }
                 CasOutcome::Won {
                     view,
@@ -5699,6 +6050,314 @@ mod tests {
             !paths_cwd.iter().any(|p| p.contains("/repo/repo/")),
             "cwd was double-resolved: {paths_cwd:?}"
         );
+    }
+
+    // --- Per-session approval ceiling & rolling 60s ask rate property tests ---
+
+    #[test]
+    fn session_approval_ceiling_and_rolling_rate_window_and_reset_work_deterministically() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let now = Arc::new(AtomicI64::new(1_000));
+        let store = Arc::new(InMemoryAuditStore::new(1000));
+        let now_clock = now.clone();
+        let registry = DecisionRegistry::new(
+            Arc::new(InMemorySink {
+                store: store.clone(),
+            }),
+            Duration::from_secs(60),
+        )
+        .with_clock(Arc::new(move || now_clock.load(Ordering::SeqCst)));
+        registry.set_ceiling_limits(2, 3);
+
+        // 3 asks allowed within 60s; 4th hits ask_rate_ceiling_reached.
+        for _ in 0..3 {
+            assert!(
+                registry
+                    .check_session_ceiling("ses-limit", true, None, None)
+                    .is_ok()
+            );
+            now.fetch_add(5, Ordering::SeqCst);
+        }
+        let rate_err = registry
+            .check_session_ceiling("ses-limit", true, None, None)
+            .expect_err("4th ask inside 60s must hit ask_rate_ceiling_reached");
+        assert_eq!(
+            rate_err.reason,
+            ApprovalCeilingReason::AskRateCeilingReached
+        );
+        registry.record_session_ask_ceiling_audit(&AuditEvent::default(), &rate_err);
+
+        // Advance past 60s from earliest ask (1000 + 60 = 1060): 1 slot freed!
+        now.store(1_060, Ordering::SeqCst);
+        assert!(
+            registry
+                .check_session_ceiling("ses-limit", true, None, None)
+                .is_ok()
+        );
+
+        // Grant 2 approvals via real DecisionRegistry flow -> hits max_approvals_per_session (2).
+        for idx in 0..2 {
+            let reg = registry.register(RegisterRequest {
+                tool_name: "bash".into(),
+                call_id: format!("c-{idx}"),
+                session_id: "ses-limit".into(),
+                trace_id: None,
+                call_digest: [idx as u8; 32],
+                args_redacted: serde_json::json!({"command": "echo hi"}),
+                judge_reasoning: "review".into(),
+                want_hold: false,
+                max_concurrent_holds: 2,
+                ttl_secs: 60,
+                expiry_action: crate::config::ExpiryAction::Deny,
+            });
+            assert!(matches!(
+                registry.operator_decide(&reg.token, OperatorDecision::Approve),
+                DecideOutcome::Resolved(
+                    TerminalStatus::Approved | TerminalStatus::ApprovedNoClient
+                )
+            ));
+        }
+
+        now.fetch_add(120, Ordering::SeqCst);
+        let cap_err = registry
+            .check_session_ceiling("ses-limit", true, None, None)
+            .expect_err("approval ceiling must remain latched even after 60s");
+        assert_eq!(
+            cap_err.reason,
+            ApprovalCeilingReason::ApprovalCeilingReached
+        );
+
+        // Reset restores both counters cleanly.
+        assert!(registry.reset_session_ceiling("ses-limit"));
+        assert!(
+            registry
+                .check_session_ceiling("ses-limit", true, None, None)
+                .is_ok()
+        );
+        assert!(
+            store
+                .events()
+                .iter()
+                .any(|e| e.decision_source == "approvals_ceiling" && e.final_action == "Deny")
+        );
+    }
+
+    #[test]
+    fn check_only_allows_nth_ask_follow_up_and_overrides_never_clobber_global_limits() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let now = Arc::new(AtomicI64::new(2_000));
+        let store = Arc::new(InMemoryAuditStore::new(100));
+        let now_clock = now.clone();
+        let registry =
+            DecisionRegistry::new(Arc::new(InMemorySink { store }), Duration::from_secs(60))
+                .with_clock(Arc::new(move || now_clock.load(Ordering::SeqCst)));
+        registry.set_ceiling_limits(3, 1);
+
+        // PreToolUse admits ask #1 (len reaches 1 == max_asks 1), and immediate
+        // follow-up PermissionRequest check (`record_ask = false`) must still pass.
+        assert!(
+            registry
+                .check_session_ceiling("ses-checkonly", true, None, None)
+                .is_ok()
+        );
+        assert!(
+            registry
+                .check_session_ceiling("ses-checkonly", false, None, None)
+                .is_ok(),
+            "record_ask=false must allow the already-admitted N-th ask at max_asks=1"
+        );
+        let err = registry
+            .check_session_ceiling("ses-checkonly", true, None, None)
+            .expect_err("2nd ask with record_ask=true must fail at max_asks=1");
+        assert_eq!(err.reason, ApprovalCeilingReason::AskRateCeilingReached);
+
+        // Per-call overrides enforce tighter/custom limits for that check only without
+        // mutating `inner.max_approvals_per_session` or `inner.max_asks_per_session_per_minute`.
+        let reg = registry.register(RegisterRequest {
+            tool_name: "bash".into(),
+            call_id: "c-ov".into(),
+            session_id: "ses-ov".into(),
+            trace_id: None,
+            call_digest: [7u8; 32],
+            args_redacted: serde_json::json!({"command": "echo hi"}),
+            judge_reasoning: "review".into(),
+            want_hold: false,
+            max_concurrent_holds: 2,
+            ttl_secs: 60,
+            expiry_action: crate::config::ExpiryAction::Deny,
+        });
+        assert!(matches!(
+            registry.operator_decide(&reg.token, OperatorDecision::Approve),
+            DecideOutcome::Resolved(TerminalStatus::Approved | TerminalStatus::ApprovedNoClient)
+        ));
+        let ov_err = registry
+            .check_session_ceiling("ses-ov", false, Some(1), Some(5))
+            .expect_err("override max_approvals=1 must enforce immediately");
+        assert_eq!(ov_err.reason, ApprovalCeilingReason::ApprovalCeilingReached);
+
+        // Global limits must remain (3, 1) rather than being overwritten to (1, 5).
+        assert!(
+            registry
+                .check_session_ceiling("ses-ov", true, None, None)
+                .is_ok(),
+            "global max_approvals must still be 3 after read-only override"
+        );
+        let rate_err = registry
+            .check_session_ceiling("ses-ov", true, None, None)
+            .expect_err("global max_asks must still be 1 after read-only override Some(5)");
+        assert_eq!(
+            rate_err.reason,
+            ApprovalCeilingReason::AskRateCeilingReached
+        );
+        let status = registry
+            .session_ceiling_statuses()
+            .into_iter()
+            .find(|s| s.session_id == "ses-ov")
+            .expect("ses-ov tracked");
+        assert_eq!(status.max_approvals_per_session, 3);
+        assert_eq!(status.max_asks_per_session_per_minute, 1);
+    }
+
+    #[test]
+    fn seeded_property_session_approval_ceiling_and_rate_invariants() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        fn splitmix64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        let seed: u64 = 0x4345_494C_494E_4734;
+        let mut rng = seed;
+        let cases: usize = std::env::var("MW_PROP_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(150);
+
+        let sessions = ["s1", "s2", "s3", "s4", "s5", "s6"];
+
+        for case in 0..cases {
+            let max_approvals = 1 + (splitmix64(&mut rng) % 4) as u32;
+            let max_asks = 1 + (splitmix64(&mut rng) % 5) as u32;
+            let state_cap = 2 + (splitmix64(&mut rng) as usize % 4);
+            let clock = Arc::new(AtomicI64::new(10_000));
+            let clock_clone = clock.clone();
+            let store = Arc::new(InMemoryAuditStore::new(100));
+            let registry =
+                DecisionRegistry::new(Arc::new(InMemorySink { store }), Duration::from_secs(120))
+                    .with_clock(Arc::new(move || clock_clone.load(Ordering::SeqCst)));
+            registry.set_ceiling_limits(max_approvals, max_asks);
+            registry.set_max_session_ceilings_for_test(state_cap);
+
+            // Reference model per tracked session (respecting bounded LRU only up to live entries).
+            let mut now = 10_000i64;
+            let mut ref_granted: HashMap<&str, u32> = HashMap::new();
+            let mut ref_asks: HashMap<&str, Vec<i64>> = HashMap::new();
+
+            for step in 0..40usize {
+                let dt = (splitmix64(&mut rng) % 25) as i64;
+                now += dt;
+                clock.store(now, Ordering::SeqCst);
+                let sid = sessions[splitmix64(&mut rng) as usize % sessions.len()];
+                let op = splitmix64(&mut rng) % 7;
+
+                match op {
+                    0..=3 => {
+                        let record_ask = op <= 1;
+                        let res = registry.check_session_ceiling(sid, record_ask, None, None);
+                        let statuses = registry.session_ceiling_statuses();
+                        assert!(
+                            statuses.len() <= state_cap,
+                            "seed={seed:#x} case={case} step={step}: tracked {} > cap={state_cap}",
+                            statuses.len()
+                        );
+                        // Only assert exact counts if session remained resident in bounded LRU or newly inserted.
+                        let asks_vec = ref_asks.entry(sid).or_default();
+                        asks_vec.retain(|ts| now - *ts < ASK_CEILING_WINDOW_SECS);
+                        let g = *ref_granted.get(sid).unwrap_or(&0);
+                        let rate_exceeded = if record_ask {
+                            (asks_vec.len() as u32) >= max_asks
+                        } else {
+                            (asks_vec.len() as u32) > max_asks
+                        };
+                        match res {
+                            Ok(()) => {
+                                assert!(
+                                    g < max_approvals && !rate_exceeded,
+                                    "seed={seed:#x} case={case} step={step}: allowed when model says blocked (record_ask={record_ask}, g={g}/{max_approvals}, asks={}/{max_asks})",
+                                    asks_vec.len()
+                                );
+                                if record_ask {
+                                    asks_vec.push(now);
+                                }
+                            }
+                            Err(err) => {
+                                if g >= max_approvals {
+                                    assert_eq!(
+                                        err.reason,
+                                        ApprovalCeilingReason::ApprovalCeilingReached,
+                                        "seed={seed:#x} case={case} step={step}: wrong reason"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        err.reason,
+                                        ApprovalCeilingReason::AskRateCeilingReached,
+                                        "seed={seed:#x} case={case} step={step}: wrong reason"
+                                    );
+                                    assert!(rate_exceeded);
+                                }
+                            }
+                        }
+                    }
+                    4..=5 => {
+                        // Simulate operator granting an approval.
+                        let reg = registry.register(RegisterRequest {
+                            tool_name: "bash".into(),
+                            call_id: format!("c-{case}-{step}"),
+                            session_id: sid.into(),
+                            trace_id: None,
+                            call_digest: [(step & 0xff) as u8; 32],
+                            args_redacted: serde_json::json!({"command": "echo ok"}),
+                            judge_reasoning: "ok".into(),
+                            want_hold: false,
+                            max_concurrent_holds: 4,
+                            ttl_secs: 120,
+                            expiry_action: crate::config::ExpiryAction::Deny,
+                        });
+                        let _ = registry.operator_decide(&reg.token, OperatorDecision::Approve);
+                        *ref_granted.entry(sid).or_default() += 1;
+                    }
+                    _ => {
+                        let _ = registry.reset_session_ceiling(sid);
+                        ref_granted.remove(sid);
+                        ref_asks.remove(sid);
+                        // Immediately after reset, check_session_ceiling without recording must pass.
+                        assert!(
+                            registry
+                                .check_session_ceiling(sid, false, None, None)
+                                .is_ok(),
+                            "seed={seed:#x} case={case} step={step}: reset failed to clear {sid}"
+                        );
+                    }
+                }
+
+                // Invariant: if LRU evicted an older session, sync our oracle's evicted keys cleanly.
+                let active_sids: std::collections::HashSet<String> = registry
+                    .session_ceiling_statuses()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect();
+                ref_granted.retain(|k, v| active_sids.contains(*k) || *v == 0);
+                ref_asks.retain(|k, v| {
+                    v.retain(|ts| now - *ts < ASK_CEILING_WINDOW_SECS);
+                    active_sids.contains(*k) || v.is_empty()
+                });
+            }
+        }
     }
 }
 

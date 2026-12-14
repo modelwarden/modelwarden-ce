@@ -421,6 +421,11 @@ pub(crate) async fn prepare(
                 .set_protected_folder_registered(note_folder_registered);
         }
         *config = effective.clone();
+        let effective_approvals = crate::approvals::approvals_snapshot(&effective);
+        state.approvals_runtime.registry.set_ceiling_limits(
+            effective_approvals.max_approvals_per_session,
+            effective_approvals.max_asks_per_session_per_minute,
+        );
         if rebuild_pipeline {
             replace_pipeline_for_config(&state, &effective);
         }

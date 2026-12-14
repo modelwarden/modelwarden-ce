@@ -1563,6 +1563,7 @@ where
                 self.denial_is_explicit,
             );
             let mut scope = scoped.scope_builtin_items(directives);
+            scope.set_defer_builtin_file_leases(true);
             for call in &views.calls {
                 let timed = scope
                     .evaluate_with_context_timed(
@@ -1591,6 +1592,16 @@ where
                 } else {
                     builtin::item_disposition(&views.parsed, &actions, approvals_active)
                 };
+                let any_offline = timed_evaluations.iter().any(|timed| {
+                    timed.evaluation.judge_skip_reason.as_deref() == Some("session_offline")
+                });
+                scope.commit_builtin_file_leases(
+                    config,
+                    &self.session_id,
+                    &views.calls,
+                    any_offline,
+                    &disposition,
+                );
                 let stages = scope.flush_builtin_audit(&key, Some(&disposition)).await;
                 Some((disposition, stages))
             };
@@ -1751,11 +1762,13 @@ where
                     mw_core::approvals::HoldClass::Shared,
                     context,
                     &evaluation.repeat_floor,
+                    &approvals_cfg,
+                    crate::approvals::CeilingRecordMode::CheckAndRecord,
                 );
                 let registered = match registered {
                     Ok(registered) => registered,
-                    Err(pending) => {
-                        let reason = crate::approvals::pending_repeat_reason(&pending);
+                    Err(err) => {
+                        let reason = err.into_reason();
                         return Ok(BridgeToolOutput {
                             bytes: openai_text_delta(&reason),
                             emitted_tool: false,
@@ -2036,13 +2049,15 @@ where
                             mw_core::approvals::HoldClass::Shared,
                             context,
                             &evaluation.repeat_floor,
+                            &approvals_cfg,
+                            crate::approvals::CeilingRecordMode::CheckAndRecord,
                         );
                         // A repeat while its card is pending gets no second
                         // card: the refusal is the notice, the call removed.
                         let registered = match registered {
                             Ok(registered) => registered,
-                            Err(pending) => {
-                                let reason = crate::approvals::pending_repeat_reason(&pending);
+                            Err(err) => {
+                                let reason = err.into_reason();
                                 return Ok(BridgeToolOutput {
                                     bytes: openai_text_delta(&reason),
                                     emitted_tool: false,

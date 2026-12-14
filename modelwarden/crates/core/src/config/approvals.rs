@@ -186,6 +186,16 @@ pub struct ApprovalsConfig {
     /// workspace member with access to the channel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slack_allowed_user_ids: Vec<String>,
+
+    /// Maximum granted approvals allowed per session before new interactive
+    /// asks fail closed (`0` = unlimited).
+    #[serde(default)]
+    pub max_approvals_per_session: u32,
+
+    /// Maximum interactive asks per session within a rolling 60-second window
+    /// before failing closed (`0` = unlimited).
+    #[serde(default)]
+    pub max_asks_per_session_per_minute: u32,
 }
 
 impl std::fmt::Debug for ApprovalsConfig {
@@ -209,6 +219,11 @@ impl std::fmt::Debug for ApprovalsConfig {
                     .map(|_| "[REFERENCE]"),
             )
             .field("slack_allowed_user_ids", &self.slack_allowed_user_ids)
+            .field("max_approvals_per_session", &self.max_approvals_per_session)
+            .field(
+                "max_asks_per_session_per_minute",
+                &self.max_asks_per_session_per_minute,
+            )
             .finish()
     }
 }
@@ -228,6 +243,8 @@ impl Default for ApprovalsConfig {
             push_channels: Vec::new(),
             slack_signing_secret_ref: None,
             slack_allowed_user_ids: Vec::new(),
+            max_approvals_per_session: 0,
+            max_asks_per_session_per_minute: 0,
         }
     }
 }
@@ -418,6 +435,8 @@ mod tests {
                 name: "MW_SLACK_SIGNING_SECRET".into(),
             }),
             slack_allowed_user_ids: vec!["U01234567".into()],
+            max_approvals_per_session: 7,
+            max_asks_per_session_per_minute: 3,
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: ApprovalsConfig = serde_json::from_str(&serialized).unwrap();

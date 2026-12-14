@@ -89,6 +89,8 @@ pub struct AppState {
     /// Proxy-verified per-session execution ledger (files read/edited, tests,
     /// completed-task retirement, ongoing owner stops, and context telemetry).
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
+    /// Cross-harness concurrent file-edit lease store (`file_leases`).
+    pub file_leases: Arc<mw_core::file_leases::FileLeaseStore>,
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     pub(crate) behavioral: crate::behavioral_runtime::BehavioralState,
     pub(crate) output_leakage: crate::output_leakage::runtime::LeakageState,
@@ -231,6 +233,7 @@ pub(crate) fn pipeline_template_parts(
         session_files: Some(state.session_files.clone()),
         session_goals: Some(state.session_goals.clone()),
         session_ledger: Some(state.session_ledger.clone()),
+        file_leases: Some(state.file_leases.clone()),
         repeat_floor: state.repeat_floor.clone(),
         extension_runner: Some(state.extension_runner.clone()),
     }
@@ -474,6 +477,7 @@ pub struct RouterBuildResult {
     pub approvals_registry: Arc<mw_core::approvals::DecisionRegistry>,
     pub extension_runner: Arc<crate::extensions::ExtensionRunner>,
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
+    pub file_leases: Arc<mw_core::file_leases::FileLeaseStore>,
     pub error_store: Arc<std::sync::Mutex<ErrorStore>>,
     pub failover_log: Arc<crate::failover_log::FailoverLog>,
     pub early_abort_count: Arc<AtomicU64>,
@@ -853,6 +857,7 @@ fn build_router_inner(
         crate::output_leakage::delivery::LeakageDelivery::new(error_store.clone());
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
     let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
+    let file_leases = Arc::new(mw_core::file_leases::FileLeaseStore::new());
     let session_goals = Arc::new(
         config_file_path
             .as_deref()
@@ -883,6 +888,7 @@ fn build_router_inner(
                 session_files: Some(session_files.clone()),
                 session_goals: Some(session_goals.clone()),
                 session_ledger: Some(session_ledger.clone()),
+                file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
             },
@@ -981,6 +987,7 @@ fn build_router_inner(
         session_files,
         session_goals,
         session_ledger: session_ledger.clone(),
+        file_leases: file_leases.clone(),
         repeat_floor,
         rate_limiter: Arc::new(RateLimiter::new()),
         judge_concurrency,
@@ -1348,6 +1355,7 @@ fn build_router_inner(
         approvals_registry,
         extension_runner,
         session_ledger: state.session_ledger.clone(),
+        file_leases: state.file_leases.clone(),
         failover_log,
         early_abort_count,
     }
@@ -1382,6 +1390,13 @@ pub(crate) fn build_approvals_registry(
         Duration::from_secs(retention_days * 24 * 3600),
     ));
     registry.set_dashboard_port(port);
+    if let Ok(cfg) = config.try_read() {
+        let approvals_cfg = crate::approvals::approvals_snapshot(&cfg);
+        registry.set_ceiling_limits(
+            approvals_cfg.max_approvals_per_session,
+            approvals_cfg.max_asks_per_session_per_minute,
+        );
+    }
     if spawn_tombstone_sweeper && tokio::runtime::Handle::try_current().is_ok() {
         registry.start_tombstone_sweeper();
     }
@@ -1483,6 +1498,7 @@ pub(crate) fn config_write_state(
     let judge_concurrency = JudgeConcurrencyLimiter::new(1);
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
     let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
+    let file_leases = Arc::new(mw_core::file_leases::FileLeaseStore::new());
     let session_goals = Arc::new(crate::session_goal::SessionGoalStore::default());
     let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     let trace_store = Arc::new(RwLock::new({
@@ -1544,6 +1560,7 @@ pub(crate) fn config_write_state(
                 session_files: Some(session_files.clone()),
                 session_goals: Some(session_goals.clone()),
                 session_ledger: Some(session_ledger.clone()),
+                file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
                 ..Default::default()
@@ -1598,6 +1615,7 @@ pub(crate) fn config_write_state(
         session_files,
         session_goals,
         session_ledger,
+        file_leases,
         repeat_floor,
         audit_store: audit_store.clone(),
         health_history,

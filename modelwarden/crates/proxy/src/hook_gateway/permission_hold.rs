@@ -493,10 +493,12 @@ async fn hold(
         HoldClass::ClaudeCode,
         ask.base.clone(),
         &ask.repeat_floor,
+        &config.approvals,
+        crate::approvals::CeilingRecordMode::CheckOnly,
     ) {
         Ok(registered) => registered,
-        Err(pending) => {
-            let reason = crate::approvals::pending_repeat_reason(&pending);
+        Err(err) => {
+            let reason = err.into_reason();
             return answer("deny", Some(&reason), ttl);
         }
     };

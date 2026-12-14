@@ -5774,6 +5774,11 @@ async fn apply_config_candidate_inner(
                 apply_state.output_leakage.apply_config(&effective);
                 apply_state.extension_runner.apply_config(&effective);
                 *config = effective.clone();
+                let effective_approvals = crate::approvals::approvals_snapshot(&effective);
+                apply_state.approvals_runtime.registry.set_ceiling_limits(
+                    effective_approvals.max_approvals_per_session,
+                    effective_approvals.max_asks_per_session_per_minute,
+                );
                 if rebuild_pipeline {
                     crate::config_application::replace_pipeline_for_config(&apply_state, &effective);
                 }

@@ -489,6 +489,29 @@ impl StreamTokenUsage {
         }
     }
 
+    pub(crate) fn parsed_usage_counts(
+        &self,
+    ) -> Option<(u64, u64, mw_core::observability::pricing::CacheTokens)> {
+        if self.invalid {
+            return None;
+        }
+        let has_any = self.counters.input.is_some()
+            || self.counters.output.is_some()
+            || self.counters.total.is_some();
+        if !has_any {
+            return None;
+        }
+        let prompt = u64::from(self.counters.input.unwrap_or(0));
+        let completion = u64::from(self.counters.output.unwrap_or(0));
+        let cache = mw_core::observability::pricing::CacheTokens {
+            read: u64::from(self.counters.cache_read_input.unwrap_or(0)),
+            write: u64::from(self.counters.cache_creation_input.unwrap_or(0)),
+            write_1h: u64::from(self.counters.cache_creation_1h_input.unwrap_or(0)),
+            in_prompt: self.counters.cache_in_prompt,
+        };
+        Some((prompt, completion, cache))
+    }
+
     /// Estimated active context-window token occupancy observed in this
     /// response (prompt tokens including Anthropic cache buckets when separate,
     /// falling back to total tokens).

@@ -41,16 +41,55 @@ pub(crate) const HOLD_PING_SECS: u64 = 15;
 /// - Every card keeps the floor keys its evaluations carried, so an operator
 ///   surface's approval ends exactly those entries.
 ///
-/// `Err` names the pending card; the caller denies with
-/// [`pending_repeat_reason`].
+/// Whether `register_or_refuse_repeat` should record an ask timestamp in the
+/// per-session 60-second sliding window (`CheckAndRecord`) or only enforce the
+/// ceiling without double-counting (`CheckOnly`, when `dialog_ask` already recorded
+/// the ask at `PreToolUse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeilingRecordMode {
+    CheckAndRecord,
+    CheckOnly,
+}
+
+/// Refusal reason from [`register_or_refuse_repeat`].
+#[derive(Debug)]
+pub(crate) enum RegisterOrCeilingError {
+    PendingRepeat(mw_core::approvals::PendingRepeat),
+    SessionCeiling(mw_core::approvals::SessionCeilingViolation),
+}
+
+impl RegisterOrCeilingError {
+    pub(crate) fn into_reason(self) -> String {
+        match self {
+            Self::PendingRepeat(pending) => pending_repeat_reason(&pending),
+            Self::SessionCeiling(violation) => violation.message,
+        }
+    }
+}
+
+/// Registers an approval card under the repeat floor's terms AND enforces any
+/// configured per-session approval/ask-rate ceiling.
 pub(crate) fn register_or_refuse_repeat<'a>(
     registry: &DecisionRegistry,
     request: mw_core::approvals::RegisterRequest,
     class: mw_core::approvals::HoldClass,
     context: AuditEvent,
     floors: impl IntoIterator<Item = &'a mw_core::repeat_floor::RepeatFloorOutcome>,
-) -> Result<mw_core::approvals::RegisteredApproval, mw_core::approvals::PendingRepeat> {
-    registry.register_with_floor(request, class, context, floor_terms(floors))
+    approvals: &ApprovalsConfig,
+    ceiling_mode: CeilingRecordMode,
+) -> Result<mw_core::approvals::RegisteredApproval, RegisterOrCeilingError> {
+    if let Err(violation) = registry.check_session_ceiling(
+        &request.session_id,
+        matches!(ceiling_mode, CeilingRecordMode::CheckAndRecord),
+        Some(approvals.max_approvals_per_session),
+        Some(approvals.max_asks_per_session_per_minute),
+    ) {
+        registry.record_session_ask_ceiling_audit(&context, &violation);
+        return Err(RegisterOrCeilingError::SessionCeiling(violation));
+    }
+    registry
+        .register_with_floor(request, class, context, floor_terms(floors))
+        .map_err(RegisterOrCeilingError::PendingRepeat)
 }
 
 /// The registry's terms for a card from its evaluations' floor outcomes.
@@ -351,6 +390,10 @@ impl ApprovalsConfigObserver {
         }
 
         *last_observed = current.clone();
+        self.registry.set_ceiling_limits(
+            current.max_approvals_per_session,
+            current.max_asks_per_session_per_minute,
+        );
         if current.mode == mw_core::config::ApprovalsMode::Off {
             self.registry.drain_inert();
         } else {

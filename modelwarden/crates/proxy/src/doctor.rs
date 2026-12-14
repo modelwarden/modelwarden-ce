@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorAction {
     Check,
+    Security,
     RestoreLatestBackup,
     AuthRecover,
 }
@@ -81,6 +82,63 @@ pub fn run_doctor_check(config_path: &Path) -> Result<(), String> {
         return Err(
             "doctor detected one or more issues; inspect the JSON report above or use --restore-latest-backup / --auth-recover".to_string(),
         );
+    }
+    Ok(())
+}
+
+/// Evaluate all 6 secret-safe security posture checks against `config_path`
+/// without exposing credentials, passwords, private keys, or secret env values.
+pub fn inspect_security_posture(
+    config_path: &Path,
+    strict: bool,
+) -> Result<mw_core::security_posture::SecurityPostureReport, String> {
+    let raw = fs::read(config_path).map_err(|e| {
+        mw_core::redaction::redact_text(&format!(
+            "failed to read config {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    let config: ModelWardenConfig = serde_json::from_slice(&raw).map_err(|e| {
+        mw_core::redaction::redact_text(&format!(
+            "failed to parse config JSON {}: {e}",
+            config_path.display()
+        ))
+    })?;
+    Ok(
+        mw_core::security_posture::evaluate_security_posture(&config, Some(config_path))
+            .with_strict(strict),
+    )
+}
+
+/// Format a [`SecurityPostureReport`] as either pretty JSON or human-readable text.
+pub fn render_security_posture(
+    report: &mw_core::security_posture::SecurityPostureReport,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        serde_json::to_string_pretty(report)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .map_err(|e| format!("failed to serialize security posture report: {e}"))
+    } else {
+        Ok(mw_core::security_posture::format_security_posture_text(
+            report,
+        ))
+    }
+}
+
+/// Run `mw-proxy doctor --security [--strict] [--json]`.
+pub fn run_doctor_security(config_path: &Path, strict: bool, json: bool) -> Result<(), String> {
+    let report = inspect_security_posture(config_path, strict)?;
+    let output = render_security_posture(&report, json)?;
+    print!("{output}");
+    if report.exit_code != 0 {
+        return Err(format!(
+            "security posture checks reported fail={}, warn={} (strict={})",
+            report.summary.fail, report.summary.warn, report.strict
+        ));
     }
     Ok(())
 }
@@ -512,5 +570,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn doctor_security_checks_strict_exit_and_redacts_sentinels() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("mw.json");
+        let sentinel = "mw_doc_sec_9988776655_UltraSecretCanary";
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.proxy.host = "127.0.0.1".into();
+        cfg.dashboard.host = "127.0.0.1".into();
+        cfg.dashboard.password.clear();
+        cfg.api_key = sentinel.into();
+        cfg.route.insert(
+            "unsafe".into(),
+            vec![mw_core::config::ProviderConfig {
+                name: "p-plain".into(),
+                endpoint: format!("http://user:{sentinel}@remote.example.test/v1?key={sentinel}"),
+                api_key: sentinel.into(),
+                format: mw_core::types::ProviderFormat::OpenAI,
+                model: "m1".into(),
+                ..Default::default()
+            }],
+        );
+        mw_core::sensitive_file::write_protected_file_sync(
+            &config_path,
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644));
+        }
+
+        let report = inspect_security_posture(&config_path, true).unwrap();
+        assert_eq!(report.checks.len(), 6);
+        assert_eq!(report.exit_code, 1);
+        let text = render_security_posture(&report, false).unwrap();
+        let json = render_security_posture(&report, true).unwrap();
+        assert!(!text.contains(sentinel), "sentinel leaked in text: {text}");
+        assert!(!json.contains(sentinel), "sentinel leaked in json: {json}");
+        assert!(run_doctor_security(&config_path, true, false).is_err());
+
+        // Safe config with auth initialized + 0o600 passes strict mode cleanly.
+        let mut safe_cfg = ModelWardenConfig::default_valid();
+        safe_cfg.proxy.host = "127.0.0.1".into();
+        safe_cfg.dashboard.host = "127.0.0.1".into();
+        safe_cfg.dashboard.password.clear();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
+        mw_core::sensitive_file::write_protected_file_sync(
+            &config_path,
+            &serde_json::to_vec_pretty(&safe_cfg).unwrap(),
+        )
+        .unwrap();
+        recover_dashboard_auth(&config_path, Some("SafeDoctorPass!123".into()), None, true)
+            .unwrap();
+        let safe_report_warn_free = inspect_security_posture(&config_path, false).unwrap();
+        assert_eq!(
+            safe_report_warn_free.summary.fail, 0,
+            "{safe_report_warn_free:?}"
+        );
+        assert!(run_doctor_security(&config_path, true, true).is_ok());
     }
 }

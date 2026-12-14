@@ -159,6 +159,20 @@ pub(super) async fn stop_ask_response(
     }
     let details = details_for(&event);
     if hook.dialog_ask {
+        let approvals_cfg = crate::approvals::approvals_snapshot(config);
+        if let Err(violation) = state.approvals_runtime.registry.check_session_ceiling(
+            &hook.session_id,
+            true,
+            Some(approvals_cfg.max_approvals_per_session),
+            Some(approvals_cfg.max_asks_per_session_per_minute),
+        ) {
+            state
+                .approvals_runtime
+                .registry
+                .record_session_ask_ceiling_audit(&event, &violation);
+            release(&hook.session_id, reservation);
+            return verdict_response(Verdict::Deny(violation.message), Some(&details));
+        }
         // Claude Code, ZCode, and pi with a UI: its own dialog, plus the same call
         // listed on the Approvals page; the first answer wins.
         outcome::register_pending_ask(

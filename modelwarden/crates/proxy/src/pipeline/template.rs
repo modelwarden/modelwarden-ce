@@ -97,6 +97,8 @@ pub(crate) struct TemplateParts {
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
     /// Proxy-verified ground-truth per-session execution ledger (`user05`).
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
+    /// Cross-harness concurrent file-edit lease guard (`file_leases`).
+    pub(crate) file_leases: Option<Arc<mw_core::file_leases::FileLeaseStore>>,
     /// The repeat floor's shared memory for explicit sessions.
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     /// Shared hot-reloadable out-of-process server-side extension runner.
@@ -197,6 +199,7 @@ impl PipelineTemplate {
         pipeline.session_files = self.parts.session_files.clone();
         pipeline.session_goals = self.parts.session_goals.clone();
         pipeline.session_ledger = self.parts.session_ledger.clone();
+        pipeline.file_leases = self.parts.file_leases.clone();
         pipeline.repeat_floor = self.parts.repeat_floor.clone();
         pipeline.extension_runner = self.parts.extension_runner.clone();
         if let Some(store) = &self.parts.error_store {
@@ -236,6 +239,7 @@ impl TemplateParts {
             session_files: Some(state.session_files.clone()),
             session_goals: Some(state.session_goals.clone()),
             session_ledger: Some(state.session_ledger.clone()),
+            file_leases: Some(state.file_leases.clone()),
             repeat_floor: state.repeat_floor.clone(),
             extension_runner: Some(state.extension_runner.clone()),
             ..Self::default()

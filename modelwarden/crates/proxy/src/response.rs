@@ -1563,50 +1563,54 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
         precollected_bridged_sse: _,
     } = response;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut file_lease_warning_header: Option<String> = None;
+    let mut estimated_cost_usd_for_header: Option<f64> = None;
     let body = match body {
         ForwardedBody::Bytes(body) => {
             record_context_validation(&error_store, status, &body, &entry.name, trace_id);
             let buffered_started_at = current_unix_time_millis();
-            let buffered_result = Box::pin(provider_buffered_body(BufferedProviderResponse {
-                allocation_view,
-                parser_format: parser_format.clone(),
-                leakage,
-                behavioral_detector,
-                body,
-                entry,
-                config,
-                request_body,
-                dlp_notice: dlp_notice.clone(),
-                route_canonical: route_canonical.clone(),
-                route_key: route_key.clone(),
-                session_id: &session_id,
-                trace_id,
-                pipeline,
-                context_fit: context_fit.clone(),
-                wrapper,
-                observability_store: observability_store.clone(),
-                trace_store: trace_store.clone(),
-                session_replay_store: session_replay_store.clone(),
-                total_blocks,
-                approvals_runtime,
-                provider_credentials,
-                wrapper_credentials,
-                logging_snapshot,
-                approvals_kill_switch,
-                approvals_entitled,
-                session_denial_tracker: session_denial_tracker.clone(),
-                session_is_explicit,
-                judge_client_root,
-                client_identity,
-                client_context,
-                wrapper_peer,
-                approval_scope,
-                enforcement_mode,
-                served_endpoint,
-                status,
-            }))
+            let buffered_result = Box::pin(provider_buffered_body_with_file_lease(
+                BufferedProviderResponse {
+                    allocation_view,
+                    parser_format: parser_format.clone(),
+                    leakage,
+                    behavioral_detector,
+                    body,
+                    entry,
+                    config,
+                    request_body,
+                    dlp_notice: dlp_notice.clone(),
+                    route_canonical: route_canonical.clone(),
+                    route_key: route_key.clone(),
+                    session_id: &session_id,
+                    trace_id,
+                    pipeline,
+                    context_fit: context_fit.clone(),
+                    wrapper,
+                    observability_store: observability_store.clone(),
+                    trace_store: trace_store.clone(),
+                    session_replay_store: session_replay_store.clone(),
+                    total_blocks,
+                    approvals_runtime,
+                    provider_credentials,
+                    wrapper_credentials,
+                    logging_snapshot,
+                    approvals_kill_switch,
+                    approvals_entitled,
+                    session_denial_tracker: session_denial_tracker.clone(),
+                    session_is_explicit,
+                    judge_client_root,
+                    client_identity,
+                    client_context,
+                    wrapper_peer,
+                    approval_scope,
+                    enforcement_mode,
+                    served_endpoint,
+                    status,
+                },
+            ))
             .await;
-            let (body_bytes, limit_exceeded) = match buffered_result {
+            let (body_bytes, limit_exceeded, file_lease_warning) = match buffered_result {
                 Ok(result) => result,
                 Err(failure) => {
                     return Box::pin(allocation_failure::buffered_response(
@@ -1647,52 +1651,85 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                     tracker.disarm();
                 }
             }
+            file_lease_warning_header = file_lease_warning;
+            if status.is_success() && config.proxy.expose_cost_headers {
+                let route_model = route_canonical
+                    .as_deref()
+                    .or(route_key.as_deref())
+                    .or_else(|| request_model(request_body))
+                    .unwrap_or(&entry.model);
+                estimated_cost_usd_for_header = compute_estimated_cost_usd_for_header(
+                    config,
+                    entry,
+                    route_model,
+                    route_canonical.as_deref(),
+                    request_body,
+                    Some(&body_bytes),
+                );
+            }
             Body::from(body_bytes)
         }
-        ForwardedBody::Stream(upstream) => provider_streaming_body_with_health(
-            StreamingProviderResponse {
-                allocation_view,
-                parser_format,
-                leakage,
-                behavioral_detector,
-                upstream,
-                prefix_bytes,
-                entry,
-                config,
-                request_body,
-                dlp_notice: dlp_notice.clone(),
-                route_canonical,
-                route_key,
-                session_id,
-                trace_id,
-                trace_store,
-                context_fit,
-                session_replay_store,
-                error_store,
-                judge_concurrency: judge_concurrency.clone(),
-                audit_store,
-                status,
-                observability_store: observability_store.clone(),
-                total_blocks,
-                approvals_runtime,
-                provider_credentials,
-                wrapper_credentials,
-                logging_snapshot,
-                approvals_kill_switch,
-                approvals_entitled,
-                session_denial_tracker,
-                session_is_explicit,
-                judge_client_root,
-                client_identity,
-                client_context,
-                wrapper_peer,
-                approval_scope,
-                enforcement_mode,
-                served_endpoint,
-                pipeline,
-            },
-            health_outcome,
-        ),
+        ForwardedBody::Stream(upstream) => {
+            if status.is_success() && config.proxy.expose_cost_headers {
+                let route_model = route_canonical
+                    .as_deref()
+                    .or(route_key.as_deref())
+                    .or_else(|| request_model(request_body))
+                    .unwrap_or(&entry.model);
+                estimated_cost_usd_for_header = compute_estimated_cost_usd_for_header(
+                    config,
+                    entry,
+                    route_model,
+                    route_canonical.as_deref(),
+                    request_body,
+                    None,
+                );
+            }
+            provider_streaming_body_with_health(
+                StreamingProviderResponse {
+                    allocation_view,
+                    parser_format,
+                    leakage,
+                    behavioral_detector,
+                    upstream,
+                    prefix_bytes,
+                    entry,
+                    config,
+                    request_body,
+                    dlp_notice: dlp_notice.clone(),
+                    route_canonical,
+                    route_key,
+                    session_id,
+                    trace_id,
+                    trace_store,
+                    context_fit,
+                    session_replay_store,
+                    error_store,
+                    judge_concurrency: judge_concurrency.clone(),
+                    audit_store,
+                    status,
+                    observability_store: observability_store.clone(),
+                    total_blocks,
+                    approvals_runtime,
+                    provider_credentials,
+                    wrapper_credentials,
+                    logging_snapshot,
+                    approvals_kill_switch,
+                    approvals_entitled,
+                    session_denial_tracker,
+                    session_is_explicit,
+                    judge_client_root,
+                    client_identity,
+                    client_context,
+                    wrapper_peer,
+                    approval_scope,
+                    enforcement_mode,
+                    served_endpoint,
+                    pipeline,
+                },
+                health_outcome,
+            )
+        }
     };
     let mut response = Response::builder()
         .status(status)
@@ -1700,6 +1737,16 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
         .expect("response with byte body should build");
 
     crate::forward::copy_safe_upstream_response_headers(&headers, response.headers_mut(), true);
+    attach_file_lease_warning_header(&mut response, file_lease_warning_header.as_deref());
+    if status.is_success()
+        && let Some(cost_usd) = estimated_cost_usd_for_header
+        && let Ok(val) = HeaderValue::from_str(&format!("{cost_usd:.6}"))
+    {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(ESTIMATED_COST_USD_HEADER),
+            val,
+        );
+    }
 
     response
 }
@@ -2684,6 +2731,15 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                         .body(body)
                         .expect("bridge streaming response should build");
                     copy_bridged_headers(&headers, &mut response, true);
+                    attach_estimated_cost_header(
+                        &mut response,
+                        config,
+                        entry,
+                        route_key.as_deref(),
+                        route_canonical.as_deref(),
+                        request_body,
+                        None,
+                    );
                     return response;
                 }
                 let started_at = current_unix_ms();
@@ -2968,50 +3024,52 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
         }
 
         let buffered_started_at = current_unix_time_millis();
-        let buffered_result = Box::pin(provider_buffered_body(BufferedProviderResponse {
-            allocation_view,
-            parser_format,
-            leakage,
-            behavioral_detector,
-            body: collapsed,
-            entry,
-            config,
-            request_body,
-            dlp_notice: dlp_notice.clone(),
-            route_canonical: route_canonical.clone(),
-            route_key: route_key.clone(),
-            session_id: &session_id,
-            trace_id,
-            pipeline,
-            context_fit: context_fit.clone(),
-            wrapper,
-            observability_store: observability_store.clone(),
-            trace_store: trace_store.clone(),
-            session_replay_store: session_replay_store.clone(),
-            total_blocks,
-            // The buffered bridge is a buffered response: like the native buffered
-            // path it never holds, but an Ask must still reach the approvals
-            // runtime (queue fallback, receipt, consume-once pre-approval) instead
-            // of folding silently with no pending entry.
-            approvals_runtime,
-            provider_credentials,
-            wrapper_credentials,
-            logging_snapshot,
-            approvals_kill_switch,
-            approvals_entitled,
-            session_denial_tracker,
-            session_is_explicit,
-            judge_client_root,
-            client_identity,
-            client_context,
-            wrapper_peer,
-            approval_scope,
-            enforcement_mode,
-            served_endpoint,
-            status,
-        }))
+        let buffered_result = Box::pin(provider_buffered_body_with_file_lease(
+            BufferedProviderResponse {
+                allocation_view,
+                parser_format,
+                leakage,
+                behavioral_detector,
+                body: collapsed,
+                entry,
+                config,
+                request_body,
+                dlp_notice: dlp_notice.clone(),
+                route_canonical: route_canonical.clone(),
+                route_key: route_key.clone(),
+                session_id: &session_id,
+                trace_id,
+                pipeline,
+                context_fit: context_fit.clone(),
+                wrapper,
+                observability_store: observability_store.clone(),
+                trace_store: trace_store.clone(),
+                session_replay_store: session_replay_store.clone(),
+                total_blocks,
+                // The buffered bridge is a buffered response: like the native buffered
+                // path it never holds, but an Ask must still reach the approvals
+                // runtime (queue fallback, receipt, consume-once pre-approval) instead
+                // of folding silently with no pending entry.
+                approvals_runtime,
+                provider_credentials,
+                wrapper_credentials,
+                logging_snapshot,
+                approvals_kill_switch,
+                approvals_entitled,
+                session_denial_tracker,
+                session_is_explicit,
+                judge_client_root,
+                client_identity,
+                client_context,
+                wrapper_peer,
+                approval_scope,
+                enforcement_mode,
+                served_endpoint,
+                status,
+            },
+        ))
         .await;
-        let (processed, limit_exceeded) = match buffered_result {
+        let (processed, limit_exceeded, file_lease_warning) = match buffered_result {
             Ok(result) => result,
             Err(failure) => {
                 return Box::pin(allocation_failure::buffered_response(
@@ -3159,16 +3217,151 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
             }
         };
 
+        let bridged_cost_usd = if status.is_success() && config.proxy.expose_cost_headers {
+            let route_model = route_canonical
+                .as_deref()
+                .or(route_key.as_deref())
+                .or_else(|| request_model(request_body))
+                .unwrap_or(&entry.model);
+            compute_estimated_cost_usd_for_header(
+                config,
+                entry,
+                route_model,
+                route_canonical.as_deref(),
+                request_body,
+                (!stream_response).then_some(final_body.as_slice()),
+            )
+        } else {
+            None
+        };
         let mut response = Response::builder()
             .status(status)
             .body(Body::from(final_body))
             .expect("protocol bridge response should build");
         copy_bridged_headers(&headers, &mut response, stream_response);
+        attach_file_lease_warning_header(&mut response, file_lease_warning.as_deref());
+        if status.is_success()
+            && let Some(cost_usd) = bridged_cost_usd
+            && let Ok(val) = HeaderValue::from_str(&format!("{cost_usd:.6}"))
+        {
+            response.headers_mut().insert(
+                header::HeaderName::from_static(ESTIMATED_COST_USD_HEADER),
+                val,
+            );
+        }
         if let Some(tracker) = &health_outcome {
             tracker.heal();
         }
         response
     })
+}
+
+pub(crate) const ESTIMATED_COST_USD_HEADER: &str = "x-modelwarden-estimated-cost-usd";
+
+fn compute_estimated_cost_usd_for_header(
+    config: &ModelWardenConfig,
+    entry: &mw_core::types::ProviderEntry,
+    route_model: &str,
+    route_canonical: Option<&str>,
+    request_body: Option<&serde_json::Value>,
+    response_body: Option<&[u8]>,
+) -> Option<f64> {
+    if !config.proxy.expose_cost_headers {
+        return None;
+    }
+    let now_unix = current_unix_time();
+    if let Some(body_bytes) = response_body {
+        let capture = StreamTokenUsage::from_json_body(body_bytes);
+        if let Some((prompt_tokens, completion_tokens, cache)) = capture.parsed_usage_counts() {
+            let lookup_model = route_canonical.unwrap_or(route_model);
+            let fallback_table;
+            let table = match config.pricing.table.as_ref() {
+                Some(table) => table,
+                None => {
+                    fallback_table = mw_core::observability::pricing_catalog::empty_pricing_table();
+                    &fallback_table
+                }
+            };
+            let mut binding_models = std::collections::HashSet::with_capacity(2);
+            binding_models.insert((entry.name.clone(), lookup_model.to_string()));
+            binding_models.insert((entry.name.clone(), entry.model.clone()));
+            let catalog = mw_core::observability::pricing_catalog::current_catalog_prices(
+                config,
+                table,
+                &binding_models,
+            );
+            let computed = table.compute_cost_with_cache_at(
+                &catalog,
+                &entry.name,
+                lookup_model,
+                prompt_tokens,
+                completion_tokens,
+                cache,
+                Some(&entry.model),
+                now_unix,
+            );
+            if !computed.unpriced
+                && computed
+                    .currency
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+                && computed.total_cost.is_finite()
+                && computed.total_cost >= 0.0
+            {
+                return Some(computed.total_cost);
+            }
+        }
+    }
+    let (est_cost, currency) = crate::handlers::estimate_request_budget_cost(
+        config,
+        std::slice::from_ref(entry),
+        route_model,
+        route_canonical,
+        request_body,
+        now_unix,
+    );
+    if currency
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+        && est_cost.is_finite()
+        && est_cost >= 0.0
+    {
+        Some(est_cost)
+    } else {
+        None
+    }
+}
+
+fn attach_estimated_cost_header(
+    response: &mut Response,
+    config: &ModelWardenConfig,
+    entry: &mw_core::types::ProviderEntry,
+    route_key: Option<&str>,
+    route_canonical: Option<&str>,
+    request_body: Option<&serde_json::Value>,
+    response_body: Option<&[u8]>,
+) {
+    if !config.proxy.expose_cost_headers || !response.status().is_success() {
+        return;
+    }
+    let route_model = route_canonical
+        .or(route_key)
+        .or_else(|| request_model(request_body))
+        .unwrap_or(&entry.model);
+    if let Some(cost_usd) = compute_estimated_cost_usd_for_header(
+        config,
+        entry,
+        route_model,
+        route_canonical,
+        request_body,
+        response_body,
+    ) && let Ok(val) = HeaderValue::from_str(&format!("{cost_usd:.6}"))
+    {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(ESTIMATED_COST_USD_HEADER),
+            val,
+        );
+    }
 }
 
 fn bridge_direction(
@@ -3945,9 +4138,18 @@ async fn record_fitted_shortcut_trace(
     });
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn provider_buffered_body(
     context: BufferedProviderResponse<'_>,
 ) -> Result<(Vec<u8>, bool), allocation_failure::BufferedFailure> {
+    provider_buffered_body_with_file_lease(context)
+        .await
+        .map(|(body, limit_exceeded, _)| (body, limit_exceeded))
+}
+
+async fn provider_buffered_body_with_file_lease(
+    context: BufferedProviderResponse<'_>,
+) -> Result<(Vec<u8>, bool, Option<String>), allocation_failure::BufferedFailure> {
     let BufferedProviderResponse {
         allocation_view,
         parser_format,
@@ -4393,6 +4595,8 @@ async fn provider_buffered_body(
                         mw_core::approvals::HoldClass::Shared,
                         context,
                         floors.iter().copied(),
+                        &config.approvals,
+                        crate::approvals::CeilingRecordMode::CheckAndRecord,
                     );
                     // Idea 032: Opt-in synchronous hold on buffered responses when
                     // `buffered_hold_enabled && mode == Hold && held_call == Continue`
@@ -4525,7 +4729,7 @@ async fn provider_buffered_body(
                                     config.approvals.developer_urls,
                                     true,
                                 ),
-                                Err(pending) => crate::approvals::pending_repeat_reason(&pending),
+                                Err(err) => err.into_reason(),
                             };
                             body_value = match builtin {
                                 Some(record) => crate::block::replace_builtin_receipt(
@@ -4713,9 +4917,11 @@ async fn provider_buffered_body(
         cancellation.record = None;
         let combined_notice =
             crate::extensions::post_tool::merge_notices(dlp_notice, ext_web_notice);
+        let file_lease_warning = crate::pipeline::file_lease_warning_for_evaluations(&evaluations);
         (
             append_response_notice(body, parser_format.clone(), combined_notice.as_deref()),
             limit_exceeded,
+            file_lease_warning,
         )
     } else if status.is_success() {
         let cache_summary = record_token_usage_from_body_with_journal_route(
@@ -4738,10 +4944,21 @@ async fn provider_buffered_body(
             entry.context_window,
             config.completion_guard.mid_context_saturation_pct,
         );
-        (body, false)
+        (body, false, None)
     } else {
-        (body, false)
+        (body, false, None)
     })
+}
+
+fn attach_file_lease_warning_header(response: &mut Response, warning: Option<&str>) {
+    if let Some(warning) = warning
+        && let Ok(name) = axum::http::header::HeaderName::from_bytes(
+            crate::pipeline::FILE_LEASE_WARNING_HEADER.as_bytes(),
+        )
+        && let Ok(val) = axum::http::HeaderValue::from_str(warning)
+    {
+        response.headers_mut().insert(name, val);
+    }
 }
 
 /// Cache usage extracted from a provider response `usage` object.

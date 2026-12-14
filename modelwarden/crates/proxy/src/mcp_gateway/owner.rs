@@ -1373,13 +1373,12 @@ async fn resolve_owner_ask(
         HoldClass::Shared,
         audit_context,
         &evaluation.repeat_floor,
+        &approvals_cfg,
+        crate::approvals::CeilingRecordMode::CheckAndRecord,
     ) {
         Ok(registered) => registered,
-        Err(pending) => {
-            return OwnerReply::verdict(
-                request.id,
-                GateVerdict::block(crate::approvals::pending_repeat_reason(&pending)),
-            );
+        Err(err) => {
+            return OwnerReply::verdict(request.id, GateVerdict::block(err.into_reason()));
         }
     };
 

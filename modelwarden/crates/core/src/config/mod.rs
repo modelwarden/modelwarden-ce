@@ -116,6 +116,7 @@ pub use self::streaming::StreamingConfig;
 pub use self::tool_access::{ToolAccessConfig, ToolAccessRule};
 pub use self::upstream::UpstreamTimeoutConfig;
 pub use self::uptime::{UptimeEndpoint, UptimeMonitoringConfig};
+pub use crate::file_leases::{FileLeaseConfig, FileLeaseMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelWardenConfig {
@@ -355,6 +356,10 @@ pub struct ModelWardenConfig {
     #[serde(default)]
     pub completion_guard: CompletionGuardConfig,
 
+    /// Cross-harness concurrent file-edit lease guard.
+    #[serde(default)]
+    pub file_leases: FileLeaseConfig,
+
     #[serde(default)]
     pub locale: Option<String>,
 }
@@ -440,6 +445,7 @@ impl ModelWardenConfig {
             allocations: AllocationsConfig::default(),
             computer_use: ComputerUseConfig::default(),
             completion_guard: CompletionGuardConfig::default(),
+            file_leases: FileLeaseConfig::default(),
             egress: crate::egress_policy::EgressPolicyConfig::default(),
             extensions: ExtensionsConfig::default(),
             locale: None,
@@ -672,6 +678,11 @@ impl ConfigManager {
     fn default_config() -> ModelWardenConfig {
         let mut config = ModelWardenConfig::default_valid();
         config.dashboard.onboarding.enabled = true;
+        config.audit_chain.enabled = true;
+        config.dlp.enabled = true;
+        config.dlp.actions.secrets = crate::config::DlpAction::Flag;
+        config.dlp.actions.prompt_injection = crate::config::DlpAction::Flag;
+        config.dlp.actions.pii = crate::config::DlpAction::Off;
         config
     }
 
@@ -1119,8 +1130,14 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.proxy.model_discovery_interval_secs < 10 {
         errors.push("proxy.model_discovery_interval_secs must be at least 10".into());
     }
-    if config.audit_chain.enabled && config.audit_chain.signing_key_path.is_empty() {
-        errors.push("audit_chain.signing_key_path must be set when audit_chain is enabled".into());
+    if config.audit_chain.enabled {
+        let key_path = &config.audit_chain.signing_key_path;
+        if (!key_path.is_empty() && key_path.trim().is_empty()) || key_path.contains('\0') {
+            errors.push(
+                "audit_chain.signing_key_path must be empty or a valid path when audit_chain is enabled"
+                    .into(),
+            );
+        }
     }
     if config.loop_prevention.drop_connection_on_denial_limit
         && config.loop_prevention.max_denials_per_session == 1
@@ -1188,6 +1205,9 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     // checked when enabled.
     if config.completion_guard.enabled {
         errors.extend(config.completion_guard.validate());
+    }
+    if config.file_leases.mode != FileLeaseMode::Off {
+        errors.extend(config.file_leases.validate());
     }
     // Streaming bounds
     if config.streaming.max_incomplete_event_bytes < 4096 {
@@ -2841,7 +2861,22 @@ mod tests {
             }
         }"#;
         let config: ModelWardenConfig = serde_json::from_str(json).unwrap();
-        let result = validate_config(&config);
+        assert!(
+            validate_config(&config).is_ok(),
+            "empty signing_key_path should validate and use implicit log_dir key"
+        );
+
+        let whitespace_json = r#"{
+            "version": "qa-validation",
+            "judge": {},
+            "audit": {"log_dir": "/tmp/qa", "retention_days": 7},
+            "audit_chain": {
+                "enabled": true,
+                "signing_key_path": "   "
+            }
+        }"#;
+        let whitespace_config: ModelWardenConfig = serde_json::from_str(whitespace_json).unwrap();
+        let result = validate_config(&whitespace_config);
         assert!(result.is_err());
         match result.unwrap_err() {
             ConfigError::Validation(errors) => {
@@ -2852,6 +2887,54 @@ mod tests {
             }
             e => panic!("Expected Validation, got: {e:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn starter_init_config_enables_audit_chain_and_non_breaking_dlp_defaults() {
+        let baseline = ModelWardenConfig::default_valid();
+        assert!(!baseline.audit_chain.enabled);
+        assert!(!baseline.dlp.enabled);
+
+        let starter = ConfigManager::default_config();
+        validate_config(&starter).expect("starter default_config should validate");
+        assert!(starter.audit_chain.enabled);
+        assert_eq!(starter.audit_chain.signing_key_path, "");
+        assert!(starter.dlp.enabled);
+        assert_eq!(starter.dlp.actions.secrets, crate::config::DlpAction::Flag);
+        assert_eq!(
+            starter.dlp.actions.prompt_injection,
+            crate::config::DlpAction::Flag
+        );
+        assert_eq!(starter.dlp.actions.pii, crate::config::DlpAction::Off);
+        assert_eq!(
+            starter.heuristics.unjudged_flag_action,
+            heuristics::UnjudgedFlagAction::Allow
+        );
+
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let (manager, outcome) =
+            ConfigManager::create_default_with_first_password_if_absent(&path, None)
+                .await
+                .expect("create_default_with_first_password_if_absent should succeed");
+        assert_eq!(
+            outcome,
+            crate::sensitive_file::ProtectedCreateOutcome::Created
+        );
+        let loaded = manager.get().await;
+        assert!(loaded.audit_chain.enabled);
+        assert_eq!(loaded.audit_chain.signing_key_path, "");
+        assert!(loaded.dlp.enabled);
+        assert_eq!(loaded.dlp.actions.secrets, crate::config::DlpAction::Flag);
+        assert_eq!(
+            loaded.dlp.actions.prompt_injection,
+            crate::config::DlpAction::Flag
+        );
+        assert_eq!(loaded.dlp.actions.pii, crate::config::DlpAction::Off);
+        assert_eq!(
+            loaded.heuristics.unjudged_flag_action,
+            heuristics::UnjudgedFlagAction::Allow
+        );
     }
 
     #[test]

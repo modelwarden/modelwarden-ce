@@ -369,6 +369,60 @@ async fn run() -> Result<(), String> {
         );
     }
 
+    if let Command::Doctor {
+        action,
+        password_stdin,
+        strict,
+        json,
+    } = args.command.clone()
+    {
+        let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
+            Some(path) => path,
+            None => default_config_path()?,
+        };
+        return match action {
+            mw_proxy::doctor::DoctorAction::Check => mw_proxy::doctor::run_doctor_check(&path),
+            mw_proxy::doctor::DoctorAction::Security => {
+                mw_proxy::doctor::run_doctor_security(&path, strict, json)
+            }
+            mw_proxy::doctor::DoctorAction::RestoreLatestBackup => {
+                let backup =
+                    mw_proxy::doctor::restore_latest_backup(&path, chrono::Utc::now().timestamp())?;
+                println!(
+                    "Restored {} from backup {}",
+                    path.display(),
+                    backup.display()
+                );
+                Ok(())
+            }
+            mw_proxy::doctor::DoctorAction::AuthRecover => {
+                let pw = if password_stdin {
+                    Some(mw_proxy::doctor::read_password_from_stdin()?)
+                } else {
+                    None
+                };
+                match mw_proxy::doctor::recover_dashboard_auth(&path, pw, None, false)? {
+                    Some(generated) => {
+                        println!(
+                            "Recovered protected operator authentication for {}.",
+                            path.display()
+                        );
+                        println!(
+                            "New temporary password (write it down, it will not be shown again): {generated}"
+                        );
+                    }
+                    None => {
+                        println!(
+                            "Recovered protected operator authentication for {} using password from stdin.",
+                            path.display()
+                        );
+                    }
+                }
+                Ok(())
+            }
+        };
+    }
+
     if let Command::AuthOpenAiLogin(login) = args.command.clone() {
         return run_openai_auth_login(login).await;
     }
@@ -1089,6 +1143,12 @@ enum Command {
         tool: String,
     },
     AuthOpenAiLogin(AuthOpenAiLoginArgs),
+    Doctor {
+        action: mw_proxy::doctor::DoctorAction,
+        password_stdin: bool,
+        strict: bool,
+        json: bool,
+    },
     ModelsDevImport,
     Storage(StorageAction),
     Mcp(McpArgs),
@@ -1202,6 +1262,9 @@ impl Args {
         }
         if args.first().is_some_and(|arg| arg == "auth") {
             return parse_auth_command(args.into_iter().skip(1));
+        }
+        if args.first().is_some_and(|arg| arg == "doctor") {
+            return parse_doctor_command(args.into_iter().skip(1));
         }
         if args.first().is_some_and(|arg| arg == "mcp") {
             return parse_mcp_command(args.into_iter().skip(1));
@@ -1994,6 +2057,75 @@ where
     })
 }
 
+fn parse_doctor_command<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let mut config = None;
+    let mut action = None;
+    let mut password_stdin = false;
+    let mut strict = false;
+    let mut json = false;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--check" if action.is_none() => action = Some(mw_proxy::doctor::DoctorAction::Check),
+            "--security" if action.is_none() => {
+                action = Some(mw_proxy::doctor::DoctorAction::Security)
+            }
+            "--restore-latest-backup" if action.is_none() => {
+                action = Some(mw_proxy::doctor::DoctorAction::RestoreLatestBackup)
+            }
+            "--auth-recover" if action.is_none() => {
+                action = Some(mw_proxy::doctor::DoctorAction::AuthRecover)
+            }
+            "--check" | "--security" | "--restore-latest-backup" | "--auth-recover" => {
+                return Err(
+                    "doctor accepts exactly one of --check, --security, --restore-latest-backup, or --auth-recover"
+                        .to_string(),
+                );
+            }
+            "--strict" => strict = true,
+            "--json" => json = true,
+            "--password-stdin" => password_stdin = true,
+            "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+            other => return Err(format!("unknown doctor argument: {other}")),
+        }
+    }
+    let action = action.unwrap_or(mw_proxy::doctor::DoctorAction::Check);
+    if password_stdin && action != mw_proxy::doctor::DoctorAction::AuthRecover {
+        return Err("--password-stdin is valid only with `doctor --auth-recover`".to_string());
+    }
+    if strict && action != mw_proxy::doctor::DoctorAction::Security {
+        return Err("--strict is valid only with `doctor --security`".to_string());
+    }
+    if json
+        && !matches!(
+            action,
+            mw_proxy::doctor::DoctorAction::Check | mw_proxy::doctor::DoctorAction::Security
+        )
+    {
+        return Err(
+            "--json is valid only with `doctor --check` or `doctor --security`".to_string(),
+        );
+    }
+    Ok(Args {
+        command: Command::Doctor {
+            action,
+            password_stdin,
+            strict,
+            json,
+        },
+        config,
+        host: None,
+        port: None,
+        help: false,
+        version: false,
+        init: false,
+        tui: false,
+    })
+}
+
 fn parse_equals_flag(arg: &str, prefixes: &[&str]) -> Result<Option<String>, String> {
     for prefix in prefixes {
         if let Some(value) = arg.strip_prefix(prefix) {
@@ -2025,6 +2157,7 @@ USAGE:
     mw-proxy [--config <PATH>] approve <ID_OR_TOKEN> [--reason <TEXT>] [--once] [--json] [--operator-token-stdin]
     mw-proxy [--config <PATH>] deny <ID_OR_TOKEN> [--reason <TEXT>] [--json] [--operator-token-stdin]
     mw-proxy [--config <PATH>] storage migrate --plan|--apply
+    mw-proxy doctor [--check|--security [--strict] [--json]|--restore-latest-backup|--auth-recover] [--config <PATH>] [--password-stdin]
     mw-proxy auth openai login --credential-ref <REF> --client-id <ID> --authorize-url <URL> --token-url <URL> [--scope <SCOPE>] [--callback-port <PORT>] [--timeout-secs <SECONDS>]
     mw-proxy background <install|start|stop|status|uninstall> --config <ABSOLUTE_PATH>
     mw-proxy models-dev import [--config <PATH>]
@@ -2058,6 +2191,12 @@ AUTH:
     auth openai login      Run an experimental OpenAI OAuth authorization-code + PKCE login.
                            The authorize/token URLs are explicit on purpose; real ChatGPT
                            endpoint compatibility must be verified before use.
+
+DOCTOR:
+    doctor --check                Inspect config, protected auth store, and backups.
+    doctor --security             Run 6 secret-safe security posture checks (--strict, --json).
+    doctor --restore-latest-backup Quarantine damaged config and restore newest verified snapshot.
+    doctor --auth-recover         Reset/repair protected operator password and bearer store.
 
 MODELS-DEV:
     models-dev import      Fetch, validate, and persist the models.dev advertisement
@@ -2998,6 +3137,71 @@ mod tests {
         };
 
         assert!(error.contains("proxy.tls.cert_path"));
+    }
+
+    #[test]
+    fn args_parse_doctor_commands() {
+        let check = Args::parse([
+            "doctor".into(),
+            "--check".into(),
+            "--config".into(),
+            "/tmp/cfg.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            check.command,
+            Command::Doctor {
+                action: mw_proxy::doctor::DoctorAction::Check,
+                password_stdin: false,
+                strict: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            check.config.as_deref(),
+            Some(std::path::Path::new("/tmp/cfg.json"))
+        );
+
+        let security = Args::parse([
+            "doctor".into(),
+            "--security".into(),
+            "--strict".into(),
+            "--json".into(),
+            "--config".into(),
+            "/tmp/cfg.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            security.command,
+            Command::Doctor {
+                action: mw_proxy::doctor::DoctorAction::Security,
+                password_stdin: false,
+                strict: true,
+                json: true,
+            }
+        );
+        assert!(Args::parse(["doctor".into(), "--strict".into()]).is_err());
+
+        let recover = Args::parse([
+            "doctor".into(),
+            "--auth-recover".into(),
+            "--password-stdin".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            recover.command,
+            Command::Doctor {
+                action: mw_proxy::doctor::DoctorAction::AuthRecover,
+                password_stdin: true,
+                strict: false,
+                json: false,
+            }
+        );
+
+        assert!(
+            Args::parse(["doctor".into(), "--check".into(), "--password-stdin".into()]).is_err()
+        );
+        assert!(Args::parse(["doctor".into(), "--check".into(), "--auth-recover".into()]).is_err());
     }
 }
 

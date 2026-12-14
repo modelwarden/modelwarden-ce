@@ -172,6 +172,7 @@ impl StreamPipeline {
             // dropped mid-item, persists the deferred rows stamped
             // `item_not_delivered` (§2D guard drop).
             let mut scope = scoped.scope_builtin_items(directives);
+            scope.set_defer_builtin_file_leases(true);
             for call in &views.calls {
                 let timed = scope
                     .evaluate_with_context_timed(
@@ -206,6 +207,20 @@ impl StreamPipeline {
                             scope.record_batch_overlay_effect(call, config);
                         }
                     }
+                }
+                let salvage_incomplete =
+                    self.salvaging_at_stream_end && !item_done && !self.terminal_marker_seen;
+                if !salvage_incomplete {
+                    let any_offline = timed_evaluations.iter().any(|timed| {
+                        timed.evaluation.judge_skip_reason.as_deref() == Some("session_offline")
+                    });
+                    scope.commit_builtin_file_leases(
+                        config,
+                        &self.session_id,
+                        &views.calls,
+                        any_offline,
+                        &disposition,
+                    );
                 }
                 let stages = scope.flush_builtin_audit(&key, Some(&disposition)).await;
                 Some((disposition, stages))

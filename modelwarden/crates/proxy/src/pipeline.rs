@@ -11,6 +11,29 @@ use mw_core::behavioral::BehavioralDetector;
 use mw_core::circuit_breaker::CircuitBreaker;
 
 pub type SharedBehavioralDetector = Arc<std::sync::Mutex<BehavioralDetector>>;
+pub(crate) const FILE_LEASE_GUARD_EXTENSION: &str = "file_lease_guard";
+pub(crate) const FILE_LEASE_WARNING_HEADER: &str = "x-modelwarden-file-lease-warning";
+
+pub(crate) fn file_lease_warning_for_evaluations(evaluations: &[Evaluation]) -> Option<String> {
+    evaluations.iter().rev().find_map(|eval| {
+        eval.extension_annotations.iter().rev().find_map(|ann| {
+            (ann.extension == FILE_LEASE_GUARD_EXTENSION && ann.verdict.as_deref() == Some("warn"))
+                .then(|| ann.rule_id.as_deref().or(ann.message.as_deref()))
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.chars()
+                        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+                        .take(384)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+        })
+    })
+}
 use mw_core::allocations::{
     AllocationDecision, AllocationLookupSnapshot, AllocationObservation,
     AllocationObservationResult, AllocationObservationStatus, AllocationProvenance,
@@ -188,6 +211,7 @@ pub struct SafetyPipeline<
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
+    pub(crate) file_leases: Option<Arc<mw_core::file_leases::FileLeaseStore>>,
     /// Explicit hook client label for session-goal scoping (`None` on proxy-only `/v1/*`).
     session_goal_client: Option<String>,
     /// True when this evaluation is executing on behalf of a subagent (`agent_id` present);
@@ -282,6 +306,10 @@ pub struct SafetyPipeline<
     /// Intra-batch virtual write/edit overlay (`BUG-019-13`) active while
     /// sequentially evaluating multiple tool calls in a single response.
     batch_overlay: Option<batch_overlay::BatchFileOverlay>,
+    /// Defer mutating `file_leases` during per-view evaluation of a multi-view
+    /// built-in item (e.g., Codex `apply_patch`) until combined item disposition
+    /// resolves to `Deliver`.
+    defer_builtin_file_leases: bool,
 }
 
 /// Classify a heuristic `Block(reason)` label as a Core Hard Self-Protection
@@ -687,6 +715,7 @@ where
     pipeline: &'a mut SafetyPipeline<H, J, A>,
     previous: BuiltinDirectives,
     previous_computer_calls: ComputerCalls,
+    previous_defer_builtin_file_leases: bool,
 }
 
 impl<H, J, A> std::ops::Deref for BuiltinItemScope<'_, H, J, A>
@@ -722,6 +751,7 @@ where
     fn drop(&mut self) {
         self.pipeline.builtin_directives = std::mem::take(&mut self.previous);
         self.pipeline.computer_calls = std::mem::take(&mut self.previous_computer_calls);
+        self.pipeline.defer_builtin_file_leases = self.previous_defer_builtin_file_leases;
         spawn_undelivered_audit_flush(std::mem::take(&mut self.pipeline.deferred_audit));
     }
 }
@@ -792,6 +822,7 @@ impl SafetyPipeline {
             session_files: None,
             session_goals: None,
             session_ledger: None,
+            file_leases: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -828,6 +859,7 @@ impl SafetyPipeline {
             extension_runner: None,
             last_accessed_paths: Vec::new(),
             batch_overlay: None,
+            defer_builtin_file_leases: false,
         }
     }
 }
@@ -866,6 +898,7 @@ impl SafetyPipeline {
             session_files: None,
             session_goals: None,
             session_ledger: None,
+            file_leases: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -902,6 +935,7 @@ impl SafetyPipeline {
             extension_runner: None,
             last_accessed_paths: Vec::new(),
             batch_overlay: None,
+            defer_builtin_file_leases: false,
         }
     }
 
@@ -940,6 +974,7 @@ impl SafetyPipeline {
             session_files: None,
             session_goals: None,
             session_ledger: None,
+            file_leases: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -976,6 +1011,7 @@ impl SafetyPipeline {
             extension_runner: None,
             last_accessed_paths: Vec::new(),
             batch_overlay: None,
+            defer_builtin_file_leases: false,
         }
     }
 
@@ -1191,6 +1227,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         self.scope_items(directives, ComputerCalls::new())
     }
 
+    pub(crate) fn set_defer_builtin_file_leases(&mut self, defer: bool) {
+        self.defer_builtin_file_leases = defer;
+    }
+
     /// Set the provider computer calls of one evaluation scope (S3b): the
     /// scope restores the previous ones, also when the evaluation is dropped.
     pub(crate) fn scope_computer_calls(
@@ -1198,7 +1238,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         computer_calls: ComputerCalls,
     ) -> BuiltinItemScope<'_, H, J, A> {
         let directives = self.builtin_directives.clone();
-        self.scope_items(directives, computer_calls)
+        let current_defer = self.defer_builtin_file_leases;
+        let scope = self.scope_items(directives, computer_calls);
+        scope.pipeline.defer_builtin_file_leases = current_defer;
+        scope
     }
 
     fn scope_items(
@@ -1208,10 +1251,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     ) -> BuiltinItemScope<'_, H, J, A> {
         let previous = std::mem::replace(&mut self.builtin_directives, directives);
         let previous_computer_calls = std::mem::replace(&mut self.computer_calls, computer_calls);
+        let previous_defer_builtin_file_leases =
+            std::mem::replace(&mut self.defer_builtin_file_leases, false);
         BuiltinItemScope {
             pipeline: self,
             previous,
             previous_computer_calls,
+            previous_defer_builtin_file_leases,
         }
     }
 
@@ -2328,6 +2374,24 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // with the item's stamp before the trace is recorded.
         let builtin_outcomes = self.builtin_item_outcomes(&evaluations, config);
         for (key, outcome) in &builtin_outcomes {
+            if let Some(record) = self
+                .builtin_directives
+                .get(key)
+                .and_then(|directive| directive.record.as_ref())
+            {
+                let any_offline = evaluations.iter().any(|evaluation| {
+                    evaluation.tool_call.index == Some(key.0)
+                        && evaluation.tool_call.call_id == key.1
+                        && evaluation.judge_skip_reason.as_deref() == Some("session_offline")
+                });
+                self.commit_builtin_file_leases(
+                    config,
+                    session_id,
+                    &record.views.calls,
+                    any_offline,
+                    &outcome.disposition,
+                );
+            }
             let stages = self
                 .flush_builtin_audit(key, Some(&outcome.disposition))
                 .await;
@@ -4765,19 +4829,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // re-check so core hard self-protection locks unconditionally dominate,
         // and BEFORE smart-mode allocation learning so extension-tightened
         // calls never mint auto-allow entries in `AllocationStore`.
-        let effective_cwd = self
-            .judge_client_root
-            .as_ref()
-            .and_then(|root| match root.local() {
-                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
-                _ => None,
-            })
-            .or_else(|| {
-                self.client_identity
-                    .as_deref()
-                    .and_then(|id| id.cwd.as_deref())
-                    .map(std::path::Path::new)
-            });
+        let effective_cwd = Self::resolve_effective_lease_cwd(
+            self.judge_client_root.as_ref(),
+            self.client_identity.as_deref(),
+        );
         let project_root = self
             .client_identity
             .as_deref()
@@ -4904,12 +4959,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 }
             }
         }
+        self.apply_file_lease_guard(
+            config,
+            session_id,
+            &facts,
+            effective_cwd,
+            origin,
+            &mut evaluation,
+        );
         let extension_tightened_or_flagged = evaluation.extension_tightened_by.is_some()
             || evaluation.extension_annotations.iter().any(|ann| {
-                ann.verdict
-                    .as_deref()
-                    .and_then(crate::extensions::policy::LatticeVerdict::parse_str)
-                    .is_some_and(|v| v > crate::extensions::policy::LatticeVerdict::Allow)
+                ann.extension == FILE_LEASE_GUARD_EXTENSION
+                    || ann
+                        .verdict
+                        .as_deref()
+                        .and_then(crate::extensions::policy::LatticeVerdict::parse_str)
+                        .is_some_and(|v| v > crate::extensions::policy::LatticeVerdict::Allow)
             });
         if !extension_tightened_or_flagged
             && !self.delegation_review.as_ref().is_some_and(|r| r.used())
@@ -4931,6 +4996,222 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             .await;
         Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
         evaluation
+    }
+
+    fn resolve_effective_lease_cwd<'a>(
+        judge_client_root: Option<&'a crate::judge_files::JudgeClientRoot>,
+        client_identity: Option<&'a mw_core::client_identity::ClientIdentity>,
+    ) -> Option<&'a std::path::Path> {
+        judge_client_root
+            .and_then(|root| match root.local() {
+                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
+                _ => None,
+            })
+            .or_else(|| {
+                client_identity
+                    .and_then(|id| id.cwd.as_deref())
+                    .map(std::path::Path::new)
+            })
+    }
+
+    fn effective_lease_cwd(&self) -> Option<&std::path::Path> {
+        Self::resolve_effective_lease_cwd(
+            self.judge_client_root.as_ref(),
+            self.client_identity.as_deref(),
+        )
+    }
+
+    fn effective_lease_client_label(&self) -> Option<&str> {
+        self.client_identity
+            .as_deref()
+            .map(|id| id.client.as_str())
+            .filter(|c| !c.trim().is_empty() && *c != "unknown")
+            .or_else(|| {
+                self.audit_provider_label
+                    .as_deref()
+                    .and_then(|p| p.strip_prefix("hook:"))
+            })
+    }
+
+    fn is_deferred_lease_evaluation(&self, tool_call: &ToolCall) -> bool {
+        self.defer_builtin_file_leases
+            || self.builtin_key(tool_call).is_some_and(|key| {
+                self.builtin_directives
+                    .get(&key)
+                    .is_some_and(|directive| directive.record.is_some())
+            })
+            || tool_call.arguments.get("_builtin_item").is_some()
+    }
+
+    /// Acquire/refresh file leases across all views of a built-in item once the
+    /// combined disposition resolves to `ItemDisposition::Deliver`.
+    pub(crate) fn commit_builtin_file_leases(
+        &self,
+        config: &ModelWardenConfig,
+        session_id: &str,
+        calls: &[ToolCall],
+        any_session_offline: bool,
+        disposition: &crate::builtin_items::ItemDisposition,
+    ) {
+        use mw_core::file_leases::{
+            AcquireLeaseRequest, FileLeaseMode, extract_mutating_paths_with_facts, now_epoch_ms,
+        };
+
+        if !config.enabled
+            || config.file_leases.mode == FileLeaseMode::Off
+            || self.evaluation_origin == EvaluationOrigin::Debug
+            || any_session_offline
+            || !matches!(disposition, crate::builtin_items::ItemDisposition::Deliver)
+        {
+            return;
+        }
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || clean_sid.starts_with("model:") {
+            return;
+        }
+        let Some(store) = self.file_leases.as_ref() else {
+            return;
+        };
+
+        let facts = mw_core::command_facts::FactsCache::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut all_paths = Vec::new();
+        for call in calls {
+            let precomputed = mw_core::command_facts::heuristic_input(call)
+                .map(|(dialect, text)| facts.get(dialect, &text));
+            for path in extract_mutating_paths_with_facts(
+                &call.name,
+                &call.arguments,
+                precomputed.as_deref(),
+            ) {
+                if seen.insert(path.clone()) {
+                    all_paths.push(path);
+                }
+            }
+        }
+        if all_paths.is_empty() {
+            return;
+        }
+
+        let effective_mode = if config.audit_only {
+            FileLeaseMode::Warn
+        } else {
+            config.file_leases.mode
+        };
+        let cwd_str = self
+            .effective_lease_cwd()
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: clean_sid,
+            client: self.effective_lease_client_label(),
+            cwd: cwd_str.as_deref(),
+            paths: &all_paths,
+            mode: effective_mode,
+            ttl_ms: config.file_leases.ttl_ms(),
+            now_epoch_ms: now_epoch_ms(),
+        });
+    }
+
+    fn apply_file_lease_guard(
+        &self,
+        config: &ModelWardenConfig,
+        session_id: &str,
+        facts: &mw_core::command_facts::FactsCache,
+        effective_cwd: Option<&std::path::Path>,
+        origin: EvaluationOrigin,
+        evaluation: &mut Evaluation,
+    ) {
+        use mw_core::file_leases::{
+            AcquireLeaseRequest, FileLeaseMode, extract_mutating_paths_with_facts,
+            format_conflict_message, format_warning_header, now_epoch_ms,
+        };
+
+        if !config.enabled
+            || config.file_leases.mode == FileLeaseMode::Off
+            || origin == EvaluationOrigin::Debug
+            || evaluation.judge_skip_reason.as_deref() == Some("session_offline")
+            || matches!(evaluation.final_action, FinalAction::Deny(_))
+        {
+            return;
+        }
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || clean_sid.starts_with("model:") {
+            return;
+        }
+        let Some(store) = self.file_leases.as_ref() else {
+            return;
+        };
+
+        let tool_call = &evaluation.tool_call;
+
+        let precomputed = mw_core::command_facts::heuristic_input(tool_call)
+            .map(|(dialect, text)| facts.get(dialect, &text));
+        let paths = extract_mutating_paths_with_facts(
+            &tool_call.name,
+            &tool_call.arguments,
+            precomputed.as_deref(),
+        );
+        if paths.is_empty() {
+            return;
+        }
+
+        let effective_mode = if config.audit_only {
+            FileLeaseMode::Warn
+        } else {
+            config.file_leases.mode
+        };
+        let client_label = self.effective_lease_client_label();
+        let cwd_str = effective_cwd.map(|p| p.to_string_lossy().into_owned());
+
+        let commit = !self.is_deferred_lease_evaluation(tool_call)
+            && matches!(evaluation.final_action, FinalAction::Allow);
+        let req = AcquireLeaseRequest {
+            session_id: clean_sid,
+            client: client_label,
+            cwd: cwd_str.as_deref(),
+            paths: &paths,
+            mode: effective_mode,
+            ttl_ms: config.file_leases.ttl_ms(),
+            now_epoch_ms: now_epoch_ms(),
+        };
+        let outcome = if commit {
+            store.acquire_or_check(req)
+        } else {
+            store.check_conflicts(req)
+        };
+
+        let conflicts = outcome.conflicts();
+        if conflicts.is_empty() {
+            return;
+        }
+
+        let msg = format_conflict_message(conflicts);
+        let hdr = format_warning_header(conflicts);
+        evaluation
+            .extension_annotations
+            .push(mw_core::types::ExtensionAnnotation {
+                extension: FILE_LEASE_GUARD_EXTENSION.to_string(),
+                hook_point: "pre_tool_evaluate".to_string(),
+                verdict: Some(effective_mode.as_str().to_string()),
+                code: Some("file_lease_conflict".to_string()),
+                rule_id: (!hdr.is_empty()).then_some(hdr),
+                message: Some(msg.clone()),
+                tags: vec!["file_lease".to_string()],
+            });
+
+        match effective_mode {
+            FileLeaseMode::Off | FileLeaseMode::Warn => {}
+            FileLeaseMode::Ask => {
+                if matches!(evaluation.final_action, FinalAction::Allow) {
+                    evaluation.final_action = FinalAction::Ask;
+                    evaluation.risk_score = evaluation.risk_score.max(0.6);
+                }
+            }
+            FileLeaseMode::Deny => {
+                evaluation.final_action = FinalAction::Deny(msg);
+                evaluation.risk_score = evaluation.risk_score.max(0.85);
+            }
+        }
     }
 
     /// The judge stage of one evaluation (plan §6.4): licence capacity, the
@@ -6728,6 +7009,11 @@ fn audit_event(
             let h = heuristic_result(&evaluation.heuristic_verdict);
             if let Some(ext_name) = &evaluation.extension_tightened_by {
                 format!("extension:{ext_name}")
+            } else if evaluation.extension_annotations.iter().any(|ann| {
+                ann.extension == FILE_LEASE_GUARD_EXTENSION
+                    && matches!(ann.verdict.as_deref(), Some("ask" | "deny"))
+            }) {
+                FILE_LEASE_GUARD_EXTENSION.to_string()
             } else if evaluation.allocation_decision.is_some() {
                 "allocation".to_string()
             } else if evaluation.chain_match.is_some()
