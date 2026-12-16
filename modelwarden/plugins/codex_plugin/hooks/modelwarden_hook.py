@@ -1189,6 +1189,9 @@ SESSION_MODE_LINE = re.compile(
 SESSION_MODE_TIMEOUT_SECONDS = 5.0
 SESSION_START_TIMEOUT_SECONDS = 3.0
 SESSION_MODE_DEFAULT_SECS = 7_200
+SESSION_MODE_MIN_SECS = 60
+SESSION_MODE_MAX_SECS = 31_536_000_000
+SESSION_MODE_UNIT_SECS = {"m": 60, "h": 3_600, "d": 86_400, "w": 604_800, "y": 31_536_000}
 SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1"
 MAX_LEDGER_BYTES = 64 * 1024
 
@@ -1350,12 +1353,24 @@ def parse_session_mode_duration(text: str | None) -> tuple[int | None, str | Non
     raw = (text or "").strip()
     if not raw:
         return SESSION_MODE_DEFAULT_SECS, None
-    match = re.fullmatch(r"(\d{1,5})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)", raw, re.IGNORECASE)
+    if re.fullmatch(r"forever|indefinite|indefinitely|permanent|unlimited", raw, re.IGNORECASE):
+        return SESSION_MODE_MAX_SECS, None
+    match = re.fullmatch(
+        r"([0-9]+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)",
+        raw,
+        re.IGNORECASE,
+    )
     if not match:
-        return None, f'"{raw[:40]}" is not a duration; use for example 30m, 2h or 8h'
-    secs = int(match.group(1)) * (3600 if match.group(2).lower().startswith("h") else 60)
-    if secs < 60 or secs > 86_400:
-        return None, "a mode lasts between 1 minute and 24 hours"
+        return None, f'"{raw[:40]}" is not a duration; use for example 30m, 8h, 7d or forever'
+    count_str = match.group(1)
+    unit_secs = SESSION_MODE_UNIT_SECS[match.group(2)[0].lower()]
+    if len(count_str) > 12:
+        return None, "duration is too large; use up to 1000y or forever"
+    secs = int(count_str) * unit_secs
+    if secs > SESSION_MODE_MAX_SECS:
+        return None, "duration is too large; use up to 1000y or forever"
+    if secs < SESSION_MODE_MIN_SECS:
+        return None, "a mode must last at least 1 minute"
     return secs, None
 
 

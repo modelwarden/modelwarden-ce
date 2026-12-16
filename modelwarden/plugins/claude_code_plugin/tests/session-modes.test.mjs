@@ -262,8 +262,11 @@ describe("mode commands", () => {
     assert.deepEqual(parseDuration("8h"), { secs: 28800 });
     assert.deepEqual(parseDuration("90 min"), { secs: 5400 });
     assert.deepEqual(parseDuration("24h"), { secs: 86400 });
-    assert.ok(parseDuration("25h").error);
-    assert.ok(parseDuration("forever").error);
+    assert.deepEqual(parseDuration("25h"), { secs: 90000 });
+    assert.deepEqual(parseDuration("7d"), { secs: 604800 });
+    assert.deepEqual(parseDuration("forever"), { secs: 31536000000 });
+    assert.ok(parseDuration("0m").error);
+    assert.ok(parseDuration("99999999h").error);
   });
 
   // Owner 2026-10-19: Heuristics only posts the proxy's snake_case mode id.
@@ -345,7 +348,7 @@ describe("mode commands", () => {
     assert.equal(other.stdout.trim(), "");
     assert.equal(server.requests.length, 1);
     // A bad duration changes nothing and asks no proxy.
-    const bad = await run("prompt-expansion.mjs", { ...input, command_args: "forever" }, env);
+    const bad = await run("prompt-expansion.mjs", { ...input, command_args: "soon" }, env);
     assert.match(JSON.parse(bad.stdout.trim()).reason, /not a duration/);
     assert.equal(server.requests.length, 1);
     await server.close();

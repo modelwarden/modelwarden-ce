@@ -505,22 +505,23 @@ yourself as a prompt of its own; the plugin's UserPromptSubmit hook takes it, so
 it never reaches the model. A subagent's prompt cannot switch modes, and
 ModelWarden blocks any tool call that types such a line into a terminal.
 
-- `modelwarden: audit [30m|2h|8h|24h]`: **Audit mode.** ModelWarden still checks
+- `modelwarden: audit [30m|8h|7d|forever]`: **Audit mode.** ModelWarden still checks
   and records every call of this session but blocks or holds none of them,
   exactly as its global audit-only setting does. The kill switch still works.
-- `modelwarden: heuristics-only [30m|2h|8h|24h]`: **Heuristics only.**
+- `modelwarden: heuristics-only [30m|8h|7d|forever]`: **Heuristics only.**
   ModelWarden's hard rules still block, but its judge is off for this session:
   no judge asks, no judge blocks, no judge latency, exactly as its global
   heuristics-only setting does.
   A call the rules only flag follows the unjudged-flag setting
   (`heuristics.unjudged_flag_action`), so it is blocked there only if that
   setting is deny.
-- `modelwarden: offline [30m|2h|8h|24h]`: **Offline mode.** The plugin skips
+- `modelwarden: offline [30m|8h|7d|forever]`: **Offline mode.** The plugin skips
   ModelWarden entirely for this session, as if it were not installed: no check,
   no record, no dependency on the proxy.
 - `modelwarden: on`: back to normal.
 
-Without a time, a mode lasts 2 hours; at most 24 hours. When it ends,
+Without a time, a mode lasts 2 hours; you can pass any duration (`m`, `h`, `d`,
+`w`, `y`, or `forever` / `indefinite` / `unlimited`, at least 1 minute). When it ends,
 ModelWarden checks the session again. The answer shows when it ends, and
 `modelwarden: on` returns to normal immediately. Codex's own approval policy and
 sandbox still apply in every mode. Offline mode needs ModelWarden on the same

@@ -11,7 +11,7 @@ import path from "node:path";
 
 const VERSION = 2;
 const MAX_BYTES = 16_384;
-export const MAX_DURATION_SECS = 86_400;
+export const MAX_DURATION_SECS = 31_536_000_000;
 const CLIENT = "claude-code";
 const RECORD_FIELDS = new Set([
   "version", "authority", "client", "session_id", "enrollment_id", "sequence",

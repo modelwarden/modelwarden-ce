@@ -462,10 +462,12 @@ describe("Session modes", () => {
     assert.deepEqual(common.parseDuration("90 min"), { secs: 5_400 });
     assert.deepEqual(common.parseDuration("8H"), { secs: 28_800 });
     assert.deepEqual(common.parseDuration("24 hours"), { secs: 86_400 });
-    assert.match(common.parseDuration("forever").error, /not a duration/);
+    assert.deepEqual(common.parseDuration("25h"), { secs: 90_000 });
+    assert.deepEqual(common.parseDuration("7d"), { secs: 604_800 });
+    assert.deepEqual(common.parseDuration("forever"), { secs: 31_536_000_000 });
     assert.match(common.parseDuration("-report").error, /not a duration/);
-    assert.match(common.parseDuration("0m").error, /between 1 minute and 24 hours/);
-    assert.match(common.parseDuration("25h").error, /between 1 minute and 24 hours/);
+    assert.match(common.parseDuration("0m").error, /at least 1 minute/);
+    assert.match(common.parseDuration("99999999h").error, /too large/);
     assert.equal(common.hasModeLine("Check the build\nmodelwarden: offline 24h"), true);
     assert.equal(common.hasModeLine("tell me about modelwarden: offline"), false);
     assert.equal(common.zcodeSessionKey("sess_abc"), "abc");
@@ -502,9 +504,9 @@ describe("Session modes", () => {
 
   test("a bad duration changes nothing and asks no proxy", async () => {
     const before = requests.length;
-    const { out } = await hook("user-prompt-submit", typed("modelwarden: offline forever"), env(home()));
+    const { out } = await hook("user-prompt-submit", typed("modelwarden: offline soon"), env(home()));
     assert.equal(out.decision, "block");
-    assert.match(out.reason, /"forever" is not a duration.*Nothing changed\./);
+    assert.match(out.reason, /"soon" is not a duration.*Nothing changed\./);
     assert.equal(requests.length, before);
   });
 

@@ -44,17 +44,22 @@ function read(f, now = NOW, session = SESSION) {
   return readOwnerMode(f.ledger, CLIENT, session, { now });
 }
 
-test("owner duration grammar enforces [60s, 86400s] cap and rejects overflow", () => {
+test("owner duration grammar enforces [60s, 31536000000s] cap and rejects overflow", () => {
   for (const [input, secs] of [["", 7200], ["24h", 86400], ["24 hours", 86400],
+    ["25h", 90000], ["48h", 172800], ["1441m", 86460], ["7d", 604800], ["2 weeks", 1209600],
+    ["1y", 31536000], ["1000y", 31536000000], ["forever", 31536000000], ["indefinite", 31536000000],
     ["2 min", 120], ["3 MINS", 180], ["2 hrs", 7200], ["1 minute", 60]]) {
     assert.deepEqual(parseDuration(input), { secs });
   }
-  for (const input of ["0h", "-1h", "1.5h", "1e3h", "Infinityh", "1h trailing", "25h", "48h", "1441m", "99999999h"]) {
+  for (const input of ["0h", "-1h", "1.5h", "1e3h", "Infinityh", "1h trailing", "1001y", "99999999h"]) {
     assert.equal(typeof parseDuration(input).error, "string", input);
   }
   const f = fixture();
-  assert.throws(() => writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 86401, { now: NOW }));
+  assert.throws(() => writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 31_536_000_001, { now: NOW }));
   assert.throws(() => writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 59, { now: NOW }));
+  assert.equal(writeOwnerMode(f.ledger, CLIENT, SESSION, "offline", 7 * 86_400, { now: NOW }).expiresAt, NOW / 1000 + 7 * 86_400);
+  assert.equal(read(f).mode, "offline");
+  write(f, "on");
   assert.equal(typedExpansion({ expansion_type: "slash_command" }), true);
   for (const expansion_type of [undefined, "mcp_prompt", "api", "rpc", "workflow", "subagent", "replay"]) {
     assert.equal(typedExpansion({ expansion_type, command_source: "plugin" }), false);
@@ -96,7 +101,7 @@ test("session/client binding does not adopt another session's complete record", 
   assert.equal(readOwnerMode(f.ledger, "codex", SESSION, { now: NOW }).enrolled, false);
 });
 
-test("a structurally valid unchecked forgery within 24h remains an explicit unsigned residual; over 24h is rejected", () => {
+test("a structurally valid unchecked forgery within 1000y remains an explicit unsigned residual; over max is rejected", () => {
   const f = fixture();
   write(f);
   const paths = ownerModePaths(f.ledger, CLIENT, SESSION);
@@ -107,8 +112,8 @@ test("a structurally valid unchecked forgery within 24h remains an explicit unsi
   assert.equal(forged.expiresAt, record.expires_at);
   assert.ok(offlineNotice(forged, SESSION).includes("unsigned"));
   assert.ok(offlineNotice(forged, SESSION).includes(`recorded writer ${CLIENT}, session ${SESSION}`));
-  // Exceeding MAX_DURATION_SECS (86_400s) is rejected fail-closed.
-  record.expires_at = record.created_at + 86401;
+  // Exceeding MAX_DURATION_SECS (31_536_000_000s) is rejected fail-closed.
+  record.expires_at = record.created_at + 31_536_000_001;
   privateFile(paths.record, record);
   assert.deepEqual(read(f), { enrolled: true, invalid: true });
   delete record.writer;

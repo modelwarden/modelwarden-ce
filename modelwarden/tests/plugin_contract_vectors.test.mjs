@@ -54,7 +54,7 @@ describe("plugin_contract_vectors.json cross-JS/TS parity", () => {
     }
   });
 
-  test("1. duration caps (60s..86400s) match across CC, Agy, ZCode, OpenCode, Pi", () => {
+  test("1. duration caps (60s..1000y/forever) match across CC, Agy, ZCode, OpenCode, Pi", () => {
     const parsers = [
       ["cc", ccPrompt.parseDuration],
       ["agy", agyPreInv.parseDuration],

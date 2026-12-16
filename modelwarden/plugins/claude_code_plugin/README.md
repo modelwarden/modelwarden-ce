@@ -189,18 +189,18 @@ You can switch one Claude Code session for a while. Type the command
 yourself; Claude cannot run these commands, and ModelWarden blocks any tool
 call that types one into a terminal.
 
-- `/modelwarden-cc:audit [30m|2h|8h|24h]`: **Audit mode.** ModelWarden still
+- `/modelwarden-cc:audit [30m|8h|7d|forever]`: **Audit mode.** ModelWarden still
   checks and records every call of this session but blocks or holds none of
   them, apart from the minimum session-state/credential protection, the
   repeated-call circuit breaker and the kill switch.
-- `/modelwarden-cc:heuristics-only [30m|2h|8h|24h]`: **Heuristics only.**
+- `/modelwarden-cc:heuristics-only [30m|8h|7d|forever]`: **Heuristics only.**
   ModelWarden's hard rules still block, but its judge is off for this session:
   no judge asks, no judge blocks, no judge latency, exactly as its global
   heuristics-only setting does (0.3.16).
   A call the rules only flag follows the unjudged-flag setting
   (`heuristics.unjudged_flag_action`), so it is blocked there only if that
   setting is deny.
-- `/modelwarden-cc:offline [30m|2h|48h]`: **Offline mode.** On Linux and macOS,
+- `/modelwarden-cc:offline [30m|8h|7d|forever]`: **Offline mode.** On Linux and macOS,
   the typed command saves private local intent for this Claude Code session
   before attempting to contact ModelWarden. Checks, health requests, outcome
   reports and permission holds are skipped while that intent remains valid.
@@ -210,10 +210,10 @@ call that types one into a terminal.
   attempt to return its proxy mode to normal. The answer distinguishes the
   local change from confirmed proxy recording.
 
-Without a time, a mode lasts 2 hours. Local POSIX Offline accepts positive whole
-minutes or hours without a policy duration cap; a duration or timestamp that
-cannot be represented is rejected. Audit, Heuristics only and legacy signed
-grants retain the proxy's duration limits. Expiry, a clock moving backwards,
+Without a time, a mode lasts 2 hours. All three modes accept arbitrary whole
+durations (`m`, `h`, `d`, `w`, `y`, or `forever` / `indefinite` / `unlimited`,
+at least 1 minute and representable within `1000y`); unrepresentable values are
+rejected. Expiry, a clock moving backwards,
 or unsafe/corrupt local state takes the checked path. On leaves a local clear
 barrier, so a late or copied old signed grant cannot silently turn Offline on
 again. A fresh typed Offline command can establish new local intent.

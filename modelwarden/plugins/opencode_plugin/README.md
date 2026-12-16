@@ -173,15 +173,16 @@ them run unchecked without a word. The client key, when there is one, goes only 
 The plugin adds four commands to OpenCode's `/` list, in OpenCode 1 and 2, like Claude Code's
 `/modelwarden-cc:audit`, `:heuristics-only`, `:offline` and `:on`:
 
-- `/modelwarden-audit [30m|2h|8h|24h]`: Audit mode for this session. ModelWarden
+- `/modelwarden-audit [30m|8h|7d|forever]`: Audit mode for this session. ModelWarden
   judges and records its tool calls but blocks none, like its global audit-only
-  setting for this one session. Without a duration it lasts 2 hours; at most 24.
-- `/modelwarden-heuristics-only [30m|2h|8h|24h]`: Heuristics only for this
+  setting for this one session. Without a duration it lasts 2 hours; you can use
+  arbitrary timetables (`m`, `h`, `d`, `w`, `y`, or `forever` / `indefinite` / `unlimited`, at least 1 minute).
+- `/modelwarden-heuristics-only [30m|8h|7d|forever]`: Heuristics only for this
   session. ModelWarden's hard rules still block, but its judge is off, so there
   are no judge asks or judge blocks, like its global heuristics-only setting for
   this one session; calls the rules only flag follow the unjudged-flag setting.
   The same durations apply.
-- `/modelwarden-offline [30m|2h|8h|24h]`: Offline for this session. The plugin
+- `/modelwarden-offline [30m|8h|7d|forever]`: Offline for this session. The plugin
   skips ModelWarden entirely, as if it were not installed: no check, no verdict,
   no audit row. The same durations apply.
 - `/modelwarden-on`: ends any of these modes at once.

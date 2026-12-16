@@ -1417,7 +1417,8 @@ const SESSION_MODE_ANY_LINE =
   /(?:^|[\r\n])\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(?:heuristics[-_]only|audit|offline|on)(?![\p{L}\p{N}_])/iu;
 export const SESSION_MODE_DEFAULT_SECS = 7_200;
 const SESSION_MODE_MIN_SECS = 60;
-const SESSION_MODE_MAX_SECS = 86_400;
+const SESSION_MODE_MAX_SECS = 31_536_000_000;
+const SESSION_MODE_UNIT_SECS = { m: 60, h: 3_600, d: 86_400, w: 604_800, y: 31_536_000 };
 /** Deadline of one switch request; below the UserPromptSubmit `timeoutMs`. */
 export const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1";
@@ -1440,16 +1441,25 @@ export function hasModeLine(text) {
   return typeof text === "string" && SESSION_MODE_ANY_LINE.test(text);
 }
 
-/** A duration such as `30m`, `2h` or `90 min`; none means 2 hours.
+/** A duration such as `30m`, `8h`, `7d`, `1y` or `forever`; none means 2 hours.
  *  `{ secs }` or `{ error }`. */
 export function parseDuration(text) {
   const raw = typeof text === "string" ? text.trim() : "";
   if (raw === "") return { secs: SESSION_MODE_DEFAULT_SECS };
-  const match = /^(\d{1,5})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(raw);
-  if (!match) return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 2h or 8h` };
-  const secs = Number(match[1]) * (match[2].toLowerCase().startsWith("h") ? 3_600 : 60);
-  if (secs < SESSION_MODE_MIN_SECS || secs > SESSION_MODE_MAX_SECS) {
-    return { error: "a mode lasts between 1 minute and 24 hours" };
+  if (/^(forever|indefinite|indefinitely|permanent|unlimited)$/i.test(raw)) {
+    return { secs: SESSION_MODE_MAX_SECS };
+  }
+  const match =
+    /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)$/i.exec(
+      raw,
+    );
+  if (!match) return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 8h, 7d or forever` };
+  const secs = Number(match[1]) * SESSION_MODE_UNIT_SECS[match[2][0].toLowerCase()];
+  if (!Number.isSafeInteger(secs) || secs > SESSION_MODE_MAX_SECS) {
+    return { error: "duration is too large; use up to 1000y or forever" };
+  }
+  if (secs < SESSION_MODE_MIN_SECS) {
+    return { error: "a mode must last at least 1 minute" };
   }
   return { secs };
 }

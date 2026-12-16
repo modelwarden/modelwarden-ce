@@ -54,8 +54,11 @@ pub fn protected_files(dir: &std::path::Path) -> [std::path::PathBuf; 3] {
     ]
 }
 
-/// Longest mode the owner can set (24 h).
-pub const MAX_DURATION_SECS: u64 = 86_400;
+/// Longest mode the owner can set (`1_000` years = `365_000` days). Keeping
+/// `expires_at` within 1,000 years ensures 4-digit RFC 3339 timestamps and
+/// JS safe integer milliseconds everywhere while allowing arbitrary timetables
+/// and `forever` grants.
+pub const MAX_DURATION_SECS: u64 = 31_536_000_000;
 /// Shortest mode (1 min), so a typo cannot set an instant expiry by accident.
 pub const MIN_DURATION_SECS: u64 = 60;
 /// The duration when the owner gives none (2 h).
@@ -1895,5 +1898,81 @@ mod tests {
         assert!(modes.drain_orphan_notes().is_empty());
         assert!(note_path.exists(), "the note survives");
         assert_eq!(std::fs::read(&note_path).unwrap(), before);
+    }
+
+    #[test]
+    fn seeded_duration_property_enforces_valid_bounds_and_offline_roundtrip() {
+        let mut seed: u64 = 0x5EED_7133_2026_1215;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        const NOW_TS: u64 = 1_800_000_000;
+        const RFC3339_MAX_4_DIGIT_YEAR_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+        const JS_MAX_SAFE_SECS: u64 = 9_007_199_254_740_991 / 1000;
+
+        let dir = dir();
+        let modes = SessionModes::open(dir.path(), true, NOW_TS);
+        let policy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(POLICY_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            policy["max_duration_secs"],
+            serde_json::json!(MAX_DURATION_SECS)
+        );
+
+        // Explicit milestone boundary fixtures + 200 seeded samples across sub-min, multi-day/year, and overflow.
+        let mut cases = vec![
+            (0, false),
+            (59, false),
+            (MIN_DURATION_SECS, true),
+            (48 * 3600, true),
+            (7 * 86_400, true),
+            (30 * 86_400, true),
+            (365 * 86_400, true),
+            (100 * 31_536_000, true),
+            (MAX_DURATION_SECS, true),
+            (MAX_DURATION_SECS + 1, false),
+            (u64::MAX, false),
+        ];
+        for i in 0..200 {
+            let secs = match i % 4 {
+                0 => next_u64() % MIN_DURATION_SECS,
+                1 => MIN_DURATION_SECS + (next_u64() % (MAX_DURATION_SECS - MIN_DURATION_SECS + 1)),
+                2 => MAX_DURATION_SECS + 1 + (next_u64() % 1_000_000_000),
+                _ => {
+                    let span = 86_400..=(365 * 86_400 * 50);
+                    span.start() + (next_u64() % (span.end() - span.start() + 1))
+                }
+            };
+            let ok = (MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs);
+            cases.push((secs, ok));
+        }
+
+        for (idx, (secs, expect_ok)) in cases.into_iter().enumerate() {
+            let sid = format!("prop-{idx}");
+            let res = modes.set("pi", &sid, Mode::Offline, secs, "pi_command", NOW_TS);
+            if !expect_ok {
+                assert_eq!(
+                    res,
+                    Err(SetError::InvalidDuration),
+                    "seed={seed:#x} secs={secs}"
+                );
+                continue;
+            }
+            let entry = res.unwrap_or_else(|e| panic!("seed={seed:#x} secs={secs} failed: {e}"));
+            assert_eq!(entry.expires_at, NOW_TS + secs, "secs={secs}");
+            assert!(
+                entry.expires_at <= RFC3339_MAX_4_DIGIT_YEAR_SECS,
+                "secs={secs}"
+            );
+            assert!(entry.expires_at <= JS_MAX_SAFE_SECS, "secs={secs}");
+            assert!(entry.is_active(NOW_TS + secs - 1));
+            assert!(!entry.is_active(NOW_TS + secs));
+            assert_eq!(modes.active("pi", &sid, NOW_TS), Some(Mode::Offline));
+            assert!(modes.end("pi", &sid, NOW_TS).unwrap());
+        }
     }
 }

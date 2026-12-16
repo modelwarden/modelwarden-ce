@@ -47,21 +47,31 @@ const SESSION_GOAL_HTTP_TIMEOUT_MS = 1_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
-export const MAX_DURATION_SECS = 86_400;
+export const MAX_DURATION_SECS = 31_536_000_000;
+const UNIT_SECS = { m: 60, h: 3_600, d: 86_400, w: 604_800, y: 31_536_000 };
 
 /**
- * Parse a duration such as `30m`, `2h` or `90 min`; empty means 2 hours.
+ * Parse a duration such as `30m`, `8h`, `7d`, `1y` or `forever`; empty means 2 hours.
  */
 export function parseDuration(text) {
   const raw = typeof text === "string" ? text.trim() : "";
   if (raw === "") return { secs: DEFAULT_DURATION_SECS };
-  const match = /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(raw);
-  if (!match) {
-    return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 2h or 8h` };
+  if (/^(forever|indefinite|indefinitely|permanent|unlimited)$/i.test(raw)) {
+    return { secs: MAX_DURATION_SECS };
   }
-  const secs = Number(match[1]) * (match[2].toLowerCase().startsWith("h") ? 3_600 : 60);
-  if (!Number.isSafeInteger(secs) || secs < MIN_DURATION_SECS || secs > MAX_DURATION_SECS) {
-    return { error: "a mode lasts between 1 minute and 24 hours" };
+  const match =
+    /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)$/i.exec(
+      raw,
+    );
+  if (!match) {
+    return { error: `"${cutText(raw, 40, "")}" is not a duration; use for example 30m, 8h, 7d or forever` };
+  }
+  const secs = Number(match[1]) * UNIT_SECS[match[2][0].toLowerCase()];
+  if (!Number.isSafeInteger(secs) || secs > MAX_DURATION_SECS) {
+    return { error: "duration is too large; use up to 1000y or forever" };
+  }
+  if (secs < MIN_DURATION_SECS) {
+    return { error: "a mode must last at least 1 minute" };
   }
   return { secs };
 }

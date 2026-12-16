@@ -230,10 +230,24 @@ class PromptLineTests(unittest.TestCase):
         # Ordinary prompts, and lines that only mention the command, pass unchanged.
         for text in ["please explain modelwarden: audit mode", "run the tests", "modelwardenx: audit"]:
             self.assertIsNone(hook.user_prompt_submit(json.dumps(dict(prompt, prompt=text)), fixture.env()), text)
-        # A bad duration changes nothing and asks no proxy.
-        bad = hook.user_prompt_submit(json.dumps(dict(prompt, prompt="modelwarden: offline forever")), fixture.env())
-        self.assertIn("not a duration", bad["reason"])
-        self.assertEqual(len(proxy.requests), 1)
+        # Multi-day and forever durations are forwarded; bad durations change nothing and ask no proxy.
+        for line, expected in [
+            ("modelwarden: offline 48h", 172_800),
+            ("modelwarden: audit 7d", 604_800),
+            ("modelwarden: heuristics-only forever", 31_536_000_000),
+        ]:
+            out = hook.user_prompt_submit(json.dumps(dict(prompt, prompt=line)), fixture.env())
+            self.assertEqual(out["decision"], "block", line)
+            self.assertEqual(proxy.requests[-1]["body"]["duration_secs"], expected, line)
+        before_bad = len(proxy.requests)
+        for bad_line, err_frag in [
+            ("modelwarden: offline soon", "not a duration"),
+            ("modelwarden: offline 0m", "at least 1 minute"),
+            ("modelwarden: offline 99999999h", "too large"),
+        ]:
+            bad = hook.user_prompt_submit(json.dumps(dict(prompt, prompt=bad_line)), fixture.env())
+            self.assertIn(err_frag, bad["reason"], bad_line)
+        self.assertEqual(len(proxy.requests), before_bad)
 
     def test_a_heuristics_only_line_posts_the_mode_id(self):
         # Owner 2026-10-19: hard rules still block, the judge is off.

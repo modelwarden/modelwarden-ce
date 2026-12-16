@@ -127,7 +127,7 @@ HTTP 401 and therefore blocked.
 
 Switch one ZCode session by typing one of these lines as your whole message
 (the same modes as the other ModelWarden plugins; `[time]` such as `30m`,
-`2h` or `8h`, default 2 hours, at most 24 hours):
+`8h`, `7d` or `forever`, default 2 hours, at least 1 minute):
 
 - `modelwarden: audit [time]`: ModelWarden records its verdicts for this
   session but blocks nothing.

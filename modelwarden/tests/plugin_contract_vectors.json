@@ -4,7 +4,7 @@
   "duration_caps": {
     "min_secs": 60,
     "default_secs": 7200,
-    "max_secs": 86400,
+    "max_secs": 31536000000,
     "valid": [
       {
         "input": "",
@@ -33,16 +33,55 @@
       {
         "input": "1440m",
         "expected_secs": 86400
+      },
+      {
+        "input": "1441m",
+        "expected_secs": 86460
+      },
+      {
+        "input": "25h",
+        "expected_secs": 90000
+      },
+      {
+        "input": "48h",
+        "expected_secs": 172800
+      },
+      {
+        "input": "7d",
+        "expected_secs": 604800
+      },
+      {
+        "input": "2 weeks",
+        "expected_secs": 1209600
+      },
+      {
+        "input": "1y",
+        "expected_secs": 31536000
+      },
+      {
+        "input": "1000y",
+        "expected_secs": 31536000000
+      },
+      {
+        "input": "forever",
+        "expected_secs": 31536000000
+      },
+      {
+        "input": "indefinite",
+        "expected_secs": 31536000000
+      },
+      {
+        "input": "unlimited",
+        "expected_secs": 31536000000
       }
     ],
     "invalid": [
       "0m",
       "0h",
-      "1441m",
-      "25h",
-      "48h",
-      "99999h",
-      "forever",
+      "1001y",
+      "99999999h",
+      "soon",
+      "1.5d",
       "-5m",
       "30s"
     ]

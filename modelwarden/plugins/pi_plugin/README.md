@@ -141,8 +141,7 @@ As in Claude Code and OpenCode, you can switch one pi session for a while:
   not installed: no check, no verdict, no audit row.
 - `/modelwarden-on`: back to full checks at once.
 
-The time is written like `30m`, `2h` or `8h`; the default is 2 hours and the
-longest 24 hours. pi runs these commands itself, so they never reach the model,
+The time is written like `30m`, `8h`, `7d`, `1y` or `forever`; the default is 2 hours (at least 1 minute, up to `1000y` / `forever`). pi runs these commands itself, so they never reach the model,
 and it runs them only for what you type (or an RPC client sends), never for a
 message an extension sends. The answer shows as a notice. The mode ends on its
 timer or with `/modelwarden-on`.

@@ -158,7 +158,7 @@ test("the typed origin gate precedes all local mutation and reachable POSTs", as
 test("bad/trailing/overflow arguments change nothing and never contact a proxy", async (t) => {
   const f = fixture();
   const proxy = await server(t, (_request, response, body) => receipt(response, body));
-  for (const [mode, args] of [["offline", "0h"], ["offline", "25h"], ["offline", "48h"], ["offline", "2h trailing"], ["offline", "999999999999999999h"], ["on", "2h"]]) {
+  for (const [mode, args] of [["offline", "0h"], ["offline", "30s"], ["offline", "1001y"], ["offline", "2h trailing"], ["offline", "999999999999999999h"], ["on", "2h"]]) {
     const result = await run(f, "prompt-expansion.mjs", typed(mode, args), { MODELWARDEN_BASE_URL: proxy.url });
     assert.match(result.output.reason, /Nothing changed/);
   }

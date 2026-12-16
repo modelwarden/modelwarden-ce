@@ -1278,11 +1278,11 @@ async function postToolCall(payload, proxy, timeoutMs = hookTimeoutMs()) {
 // proxy for a signed Offline grant, which offlineFor checks on every call.
 const SESSION_MODE_COMMANDS = new Map([
     ["modelwarden-audit", { mode: "audit", description: "ModelWarden Audit mode for this session: "
-        + "verdicts are recorded, nothing is blocked (default 2h; for example 30m, 8h, 24h)" }],
+        + "verdicts are recorded, nothing is blocked (default 2h; for example 30m, 8h, 7d, forever)" }],
     ["modelwarden-heuristics-only", { mode: "heuristics_only", description: "ModelWarden Heuristics only for this "
-        + "session: hard rules still block, the judge is off (default 2h; for example 30m, 8h, 24h)" }],
+        + "session: hard rules still block, the judge is off (default 2h; for example 30m, 8h, 7d, forever)" }],
     ["modelwarden-offline", { mode: "offline", description: "ModelWarden Offline for this session: ModelWarden is "
-        + "skipped entirely, as if it were not installed (default 2h; for example 30m, 8h, 24h)" }],
+        + "skipped entirely, as if it were not installed (default 2h; for example 30m, 8h, 7d, forever)" }],
     ["modelwarden-on", { mode: "on", description: "End this session's ModelWarden mode (Audit, Heuristics only or "
         + "Offline): ModelWarden checks every tool call fully again" }],
 ]);
@@ -1292,17 +1292,24 @@ const SESSION_MODE_TEMPLATE = "This command is handled by ModelWarden's plugin, 
 const SESSION_MODE_TIMEOUT_MS = 5000;
 const MODE_DEFAULT_SECS = 7200;
 const MODE_MIN_SECS = 60;
-const MODE_MAX_SECS = 86400;
+const MODE_MAX_SECS = 31_536_000_000;
+const MODE_UNIT_SECS = { m: 60, h: 3600, d: 86400, w: 604800, y: 31536000 };
 
-// A duration such as `30m`, `2h` or `90 min`; none means 2 hours. Returns
-// `{ secs }` or `{ error }` (Claude Code's grammar).
+// A duration such as `30m`, `8h`, `7d`, `1y` or `forever`; none means 2 hours. Returns
+// `{ secs }` or `{ error }` (shared session-mode grammar).
 function parseModeDuration(text) {
     const raw = typeof text === "string" ? text.trim() : "";
     if (raw === "") return { secs: MODE_DEFAULT_SECS };
-    const match = /^(\d{1,5})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(raw);
-    if (!match) return { error: `"${raw.slice(0, 40)}" is not a duration; use for example 30m, 2h or 8h` };
-    const secs = Number(match[1]) * (match[2].toLowerCase().startsWith("h") ? 3600 : 60);
-    if (secs < MODE_MIN_SECS || secs > MODE_MAX_SECS) return { error: "a mode lasts between 1 minute and 24 hours" };
+    if (/^(forever|indefinite|indefinitely|permanent|unlimited)$/i.test(raw)) {
+        return { secs: MODE_MAX_SECS };
+    }
+    const match = /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)$/i.exec(raw);
+    if (!match) return { error: `"${raw.slice(0, 40)}" is not a duration; use for example 30m, 8h, 7d or forever` };
+    const secs = Number(match[1]) * MODE_UNIT_SECS[match[2][0].toLowerCase()];
+    if (!Number.isSafeInteger(secs) || secs > MODE_MAX_SECS) {
+        return { error: "duration is too large; use up to 1000y or forever" };
+    }
+    if (secs < MODE_MIN_SECS) return { error: "a mode must last at least 1 minute" };
     return { secs };
 }
 

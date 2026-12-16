@@ -508,6 +508,28 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
         assert.equal(queuedReq.body.mode, "heuristics_only");
         assert.equal(queuedReq.body.duration_secs, 86400);
 
+        // Multi-day and forever timetables are forwarded cleanly.
+        for (const [idx, [promptText, expectedSecs]] of [
+          ["/modelwarden-agy:modelwarden-heuristics-only 7d", 604_800],
+          ["/modelwarden-agy:modelwarden-audit forever", 31_536_000_000],
+        ].entries()) {
+          const beforeCount = requests.filter((r) => r.url === "/v1/hooks/session-mode").length;
+          const hit = await runHook(
+            "pre-invocation.mjs",
+            {
+              conversationId: "conv-life",
+              executionId: `owner-event-multi-${idx}`,
+              invocationNum: 0,
+              lastUserInput: promptText,
+            },
+            env,
+          );
+          assert.equal(JSON.parse(hit.stdout).terminationBehavior, "terminate");
+          const modeReqs = requests.filter((r) => r.url === "/v1/hooks/session-mode");
+          assert.equal(modeReqs.length, beforeCount + 1);
+          assert.equal(modeReqs.at(-1).body.duration_secs, expectedSecs);
+        }
+
         // Proto3 omitted default invocationNum (undefined -> 0) is also intercepted.
         const omittedNum = await runHook(
           "pre-invocation.mjs",

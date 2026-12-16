@@ -17,6 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use mw_core::client_identity::{ClientIdentity, IdentitySource};
 use mw_core::config::ModelWardenConfig;
 use mw_core::session_modes::{
     DEFAULT_DURATION_SECS, HARNESSES, LocalNote, Mode, SetError, valid_session_id,
@@ -176,25 +177,30 @@ pub(crate) fn effective_request_config(
     config.audit_only.then_some(EnforcementMode::GlobalAudit)
 }
 
-fn until(expires_at: u64) -> String {
+fn until(now: u64, expires_at: u64) -> String {
+    let format = if expires_at.saturating_sub(now) > 86_400 {
+        "%Y-%m-%d %H:%M UTC"
+    } else {
+        "%H:%M UTC"
+    };
     chrono::DateTime::from_timestamp(i64::try_from(expires_at).unwrap_or(i64::MAX), 0)
-        .map(|time| time.format("%H:%M UTC").to_string())
+        .map(|time| time.format(format).to_string())
         .unwrap_or_else(|| expires_at.to_string())
 }
 
-fn mode_message(mode: Mode, expires_at: u64) -> String {
+fn mode_message(mode: Mode, now: u64, expires_at: u64) -> String {
     match mode {
         Mode::Audit => format!(
             "ModelWarden Audit mode is on for this session until {}: ModelWarden records its verdicts but does not block or hold this session's tool calls, exactly as its global audit-only setting does. Your harness's own permissions still apply. End it with the `on` command.",
-            until(expires_at)
+            until(now, expires_at)
         ),
         Mode::Offline => format!(
             "ModelWarden Offline mode is on for this session until {}: the plugin skips ModelWarden entirely, as if it were not installed. Your harness's own permissions still apply. End it with the `on` command.",
-            until(expires_at)
+            until(now, expires_at)
         ),
         Mode::HeuristicsOnly => format!(
             "ModelWarden Heuristics-only mode is on for this session until {}: ModelWarden's hard rules still block, but its judge is off, so there are no judge asks or judge blocks, exactly as its global heuristics-only setting does. Your harness's own permissions still apply. End it with the `on` command.",
-            until(expires_at)
+            until(now, expires_at)
         ),
     }
 }
@@ -342,7 +348,7 @@ pub(crate) async fn handle_hook_session_mode(
                 "started_at": entry.started_at,
                 "expires_at": entry.expires_at,
                 "grant_id": entry.grant_id,
-                "message": mode_message(mode, entry.expires_at),
+                "message": mode_message(mode, entry.started_at, entry.expires_at),
             }))
             .into_response()
         }
@@ -467,6 +473,10 @@ pub(crate) async fn handle_hook_session_mode_local_report(
     Json(json!({ "ok": true })).into_response()
 }
 
+fn hook_client_identity(client: &str) -> Option<Box<ClientIdentity>> {
+    Some(Box::new(ClientIdentity::new(client, IdentitySource::Hook)))
+}
+
 fn local_offline_event(
     client: &str,
     session_id: &str,
@@ -483,6 +493,7 @@ fn local_offline_event(
         decision_source: format!("{client}:unsigned_local"),
         risk_level: "low".to_string(),
         wire_format: AUDIT_WIRE_LABEL.to_string(),
+        client_identity: hook_client_identity(client),
         judge_reasoning: Some(format!(
             "local, ModelWarden unreachable: {}–{} ({kind})",
             rfc3339(created_at),
@@ -527,6 +538,7 @@ fn orphan_note_event(note: &LocalNote) -> AuditEvent {
         decision_source: format!("{}:unsigned_local", note.harness),
         risk_level: "low".to_string(),
         wire_format: AUDIT_WIRE_LABEL.to_string(),
+        client_identity: hook_client_identity(&note.harness),
         judge_reasoning: Some(format!(
             "local Offline note from an earlier ModelWarden instance, valid {}–{} ({}); voided at start",
             rfc3339(note.created_at),
@@ -554,6 +566,7 @@ async fn record(
         decision_source: format!("{client}:{origin}"),
         risk_level: "low".to_string(),
         wire_format: AUDIT_WIRE_LABEL.to_string(),
+        client_identity: hook_client_identity(client),
         ..AuditEvent::default()
     };
     record_event(state, config, &event, "session_mode").await;
@@ -874,5 +887,50 @@ mod local_report_tests {
         let (status, _) = post_report(&state, report(), &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(local_events(&state).is_empty());
+    }
+
+    #[test]
+    fn until_formats_time_only_within_24h_and_full_date_beyond_24h() {
+        let base = 1_800_000_000u64; // 2027-01-15T08:00:00Z
+        assert_eq!(super::until(base, base + 7_200), "10:00 UTC");
+        assert_eq!(super::until(base, base + 86_400), "08:00 UTC");
+        assert_eq!(
+            super::until(base, base + 7 * 86_400),
+            "2027-01-22 08:00 UTC"
+        );
+        let msg = super::mode_message(
+            mw_core::session_modes::Mode::HeuristicsOnly,
+            base,
+            base + 31_536_000_000,
+        );
+        assert!(msg.contains("until 3026-05-18 08:00 UTC:"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn session_mode_record_preserves_hook_client_identity() {
+        let (_dir, state) = state("");
+        let config = ModelWardenConfig::default_valid();
+        super::record(
+            &state,
+            &config,
+            "pi-session-id-check",
+            "pi",
+            "session_mode_set:heuristics_only",
+            "pi_command",
+        )
+        .await;
+        let events: Vec<_> = state
+            .audit_store
+            .events()
+            .into_iter()
+            .filter(|e| e.session_id == "pi-session-id-check")
+            .collect();
+        assert_eq!(events.len(), 1);
+        let id = events[0]
+            .client_identity
+            .as_deref()
+            .expect("session_mode event must carry hook client_identity");
+        assert_eq!(id.client, "pi");
+        assert_eq!(id.source, mw_core::client_identity::IdentitySource::Hook);
     }
 }
