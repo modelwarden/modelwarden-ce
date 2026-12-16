@@ -1613,12 +1613,13 @@ fn is_listed_plugin_file(path: &str) -> bool {
 }
 
 /// The discovery file the plugins read for the proxy's address and key
-/// (`client.json` in this platform's `modelwarden` folder). Only the proxy
-/// writes it (GW-1).
+/// (`client.json` in this platform's `modelwarden` folder) and the plugins'
+/// endpoint cooldown state (`endpoint-health.json`). Agents must not tamper
+/// with either (GW-1).
 fn is_discovery_file(path: &str) -> bool {
-    path.replace('\\', "/")
-        .to_ascii_lowercase()
-        .ends_with("/modelwarden/client.json")
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    lower.ends_with("/modelwarden/client.json")
+        || lower.ends_with("/modelwarden/endpoint-health.json")
 }
 
 /// The global OpenCode configuration (user or managed) or pi's global
@@ -4331,6 +4332,7 @@ const INSTALL_FILE_NAMES: &[&str] = &[
     "trusted_folders.toml",
     ".env",
     "client.json",
+    "endpoint-health.json",
 ];
 
 /// The name prefixes of a plugin's own files and folders, wherever a user
@@ -5668,6 +5670,7 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             "/srv/example-project/opencode.json".to_string(),
             format!("{HOME}/Library/Application Support/modelwarden/client.json"),
             "/var/tmp/mw-audit-example/custom/discovery/client.json".to_string(),
+            "/var/tmp/mw-audit-example/custom/discovery/endpoint-health.json".to_string(),
             // review #16073: a launcher wrapper first on `PATH` (pi's, and
             // each other agent's, with a Windows extension), the system
             // config folder, the macOS start-up files, and the system shell

@@ -31,12 +31,11 @@ import {
   correlationHeaders,
   field,
   log,
-  request,
+  requestWithFailover,
   resolveSettings,
   sessionIdOf,
   textField,
   trustedForAllow,
-  validateDestination,
   writeJson,
 } from "./common.mjs";
 
@@ -60,7 +59,7 @@ async function main() {
   const toolName = textField(input, "tool_name", "toolName");
   if (sessionId === undefined || toolName === undefined) return;
   const settings = resolveSettings(process.env);
-  if (!trustedForAllow(settings.baseUrl)) {
+  if (!settings.endpoints.some((ep) => trustedForAllow(ep.baseUrl))) {
     // Plain HTTP to another machine could be rewritten into an `allow`: no
     // hold, the card alone decides.
     log("ModelWarden is reached over plain HTTP on another host; no Approvals hold for this card");
@@ -70,8 +69,7 @@ async function main() {
   setTimeout(() => process.exit(0), HOLD_REMAINING_MS + HOLD_HTTP_GRACE_MS + 5_000).unref();
   let answer;
   try {
-    validateDestination(settings, { credential: Boolean(settings.key) });
-    const response = await request("POST", `${settings.baseUrl}/v1/hooks/permission-hold`, {
+    const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/permission-hold", {
       body: {
         client: CLIENT,
         session_id: sessionId,
@@ -80,9 +78,11 @@ async function main() {
         tool_input: field(input, "tool_input", "toolInput") ?? null,
         remaining_ms: HOLD_REMAINING_MS,
       },
-      apiKey: settings.key,
+      sessionId,
       timeoutMs: HOLD_REMAINING_MS + HOLD_HTTP_GRACE_MS,
       headers: correlationHeaders(process.env),
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
+      env: process.env,
     });
     if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
     answer = JSON.parse(response.body);

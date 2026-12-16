@@ -16,9 +16,7 @@ import {
   correlationHeaders,
   effectiveOfflineMode,
   isHarnessOnlyTool,
-  obtainClientKey,
-  prepareRequest,
-  request,
+  requestWithFailover,
   resolveAttribution,
   resolveSettings,
   sanitizeLabel,
@@ -50,14 +48,9 @@ async function main() {
   if (isHarnessOnlyTool(rawName)) return;
 
   const settings = resolveSettings(process.env);
-  const target = prepareRequest(settings, "/v1/hooks/tool-outcome");
-  const apiKey = await obtainClientKey(settings, { refresh: false, cacheOnly: true, target });
-  if (apiKey === null) return;
-  if (ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)) return;
-
   const canonical = canonicalizeToolCall(toolCall);
   const failed = typeof input.error === "string" && input.error.trim() !== "";
-  await request("POST", target, {
+  await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
     body: {
       client: HOOK_CLIENT,
       session_id: attribution.sessionId,
@@ -65,9 +58,12 @@ async function main() {
       tool_name: canonical.name || undefined,
       outcome: failed ? "failed" : "ran",
     },
-    apiKey,
+    sessionId: attribution.sessionId,
+    conversationId: input?.conversationId,
     timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+    cacheOnly: true,
     headers: correlationHeaders(process.env),
+    shouldContinue: () => !(ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)),
   });
 }
 

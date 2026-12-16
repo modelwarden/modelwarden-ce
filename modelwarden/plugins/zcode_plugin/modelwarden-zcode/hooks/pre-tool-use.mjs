@@ -62,13 +62,12 @@ import {
   preToolUseWaitMs,
   readHookBudget,
   readPrompts,
-  request,
+  requestWithFailover,
   resolveSettings,
   sessionIdOf,
   textField,
   validHookBudget,
   validateDestination,
-  withSoftRestartRetry,
   writeJson,
 } from "./common.mjs";
 
@@ -251,23 +250,24 @@ async function main() {
   const deadline = started + preToolUseWaitMs(kept);
   armBelt(deadline - Date.now() + BELT_GRACE_MS);
   const extraHeaders = correlationHeaders(process.env);
-  const safeBase = displayBaseUrl(settings.baseUrl);
+  let safeBase = displayBaseUrl(settings.baseUrl);
+  let activeBaseUrl = settings.baseUrl;
   let response;
   try {
-    response = await withSoftRestartRetry(
-      () => {
-        const timeoutMs = deadline - Date.now();
-        if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
+    const result = await requestWithFailover(settings, "POST", "/v1/hooks/tool-call", {
+      buildBody: (timeoutMs) => {
         payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
-        return request("POST", `${settings.baseUrl}/v1/hooks/tool-call`, {
-          body: payload,
-          apiKey: settings.key,
-          timeoutMs,
-          headers: extraHeaders,
-        });
+        return payload;
       },
-      { deadline, env: process.env },
-    );
+      sessionId,
+      deadline,
+      headers: extraHeaders,
+      softRestartRetry: true,
+      env: process.env,
+    });
+    response = result.response;
+    activeBaseUrl = result.endpoint?.baseUrl ?? settings.baseUrl;
+    safeBase = displayBaseUrl(activeBaseUrl);
   } catch (error) {
     fail(settings, `ModelWarden at ${safeBase} is unreachable: ${describeNetworkError(error)}`);
     return;
@@ -293,7 +293,7 @@ async function main() {
   // The proxy's time for a call, kept for this session's next check once the
   // answer is written (below main), never before it.
   received = { dataDir, sessionId, budget: verdict?.hook_budget_ms, kept };
-  const { summary, link } = explainDetails(verdict?.details, settings.baseUrl);
+  const { summary, link } = explainDetails(verdict?.details, activeBaseUrl);
   const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
   const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";

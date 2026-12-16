@@ -44,9 +44,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { posix, win32 } from "node:path";
 
@@ -339,6 +340,11 @@ function storedModels(stored: unknown) {
 //   client.json named, never to another server.
 // A key never reaches a log line, a notice or a message.
 const BUILT_IN_ORIGIN = "http://127.0.0.1:3758";
+const DEFAULT_CONNECT_TIMEOUT_MS = 1000;
+const DEFAULT_FAILOVER_COOLDOWN_MS = 15_000;
+const ENDPOINT_HEALTH_FILE = "endpoint-health.json";
+const ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024;
+const CA_CERT_MAX_BYTES = 256 * 1024;
 const SMALL_FILE_MAX_BYTES = 64 * 1024;
 const KEY_HELPER_TIMEOUT_MS = 10_000;
 const KEY_HELPER_OUTPUT_MAX = 16 * 1024;
@@ -346,8 +352,45 @@ const KEY_HELPER_TTL_SECS = 300;
 const KEY_HELPER_TTL_MAX_SECS = 86_400;
 // Named in the 401 messages; never the key itself.
 const KEY_SETTINGS = "MODELWARDEN_API_KEY or MODELWARDEN_CLIENT_KEY_HELPER";
-type Discovery = { origin?: string; rawOrigin?: string; clientKey?: Record<string, unknown>; note?: string };
-type Proxy = { origin: string; rawOrigin: string; apiBase: string; source: string; discovery: Discovery };
+type DiscoveryEndpoint = {
+	origin: string;
+	rawOrigin: string;
+	priority: number;
+	caCert?: string;
+	clientKey?: Record<string, unknown>;
+};
+type Discovery = {
+	origin?: string;
+	rawOrigin?: string;
+	clientKey?: Record<string, unknown>;
+	caCert?: string;
+	endpoints?: DiscoveryEndpoint[];
+	note?: string;
+};
+type ProxyEndpoint = {
+	origin: string;
+	rawOrigin: string;
+	apiBase: string;
+	priority: number;
+	source: string;
+	discovery: Discovery;
+	caCert?: string;
+	keySpec?: Record<string, unknown> | null;
+};
+type Proxy = {
+	origin: string;
+	rawOrigin: string;
+	apiBase: string;
+	source: string;
+	discovery: Discovery;
+	caCert?: string;
+	keySpec?: Record<string, unknown> | null;
+	priority?: number;
+	endpoints?: ProxyEndpoint[];
+	connectTimeoutMs?: number;
+	failoverCooldownMs?: number;
+};
+type HealthState = { version: 1; unhealthy: Record<string, { unhealthy_until_ms: number }> };
 type BoundedResponse = { ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> };
 let helperCache: { command: string; key: string; at: number } | null = null;
 const discoveryNotes = new Set<string>();
@@ -473,7 +516,7 @@ function validateDestination(proxy: Proxy, { credential = false } = {}) {
 	const urlCredential = dest.url.username !== "" || dest.url.password !== "";
 	const hasCred = Boolean(credential || urlCredential);
 	const source = proxy.source ?? "built-in";
-	if (source === "MODELWARDEN_BASE_URL") return dest;
+	if (source === "MODELWARDEN_BASE_URL" || source === "MODELWARDEN_URL" || source === "MODELWARDEN_URLS" || source === "settings") return dest;
 	if (source === "discovery" || source === "download") {
 		if (!dest.comparable) throw destinationFailure("proxy destination is not comparable");
 		return dest;
@@ -607,8 +650,321 @@ function processIsAlive(pid: number): boolean {
 	}
 }
 
-// The running proxy's discovery file: { origin, clientKey } when it is valid
-// and its proxy runs, { note } when it is ignored, {} when there is none.
+function normalizePriority(value: unknown, fallback = 1): number {
+	const num = Number(value);
+	return Number.isSafeInteger(num) && num >= 1 ? num : fallback;
+}
+
+function fnv1a32(text: unknown): number {
+	const bytes = Buffer.from(typeof text === "string" ? text : "", "utf8");
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < bytes.length; i += 1) {
+		hash ^= bytes[i];
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash >>> 0;
+}
+
+function endpointHealthFilePath(env: NodeJS.ProcessEnv = process.env): string {
+	const dir = sessionModeDir(env);
+	if (!dir) return "";
+	return process.platform === "win32" ? win32.join(dir, ENDPOINT_HEALTH_FILE) : posix.join(dir, ENDPOINT_HEALTH_FILE);
+}
+
+function readEndpointHealth(env: NodeJS.ProcessEnv = process.env): HealthState {
+	const empty: HealthState = { version: 1, unhealthy: {} };
+	const file = endpointHealthFilePath(env);
+	if (!file) return empty;
+	let fd: number | undefined;
+	try {
+		const openFlags = fsConstants.O_RDONLY
+			| (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+		fd = openSync(file, openFlags);
+		const info = fstatSync(fd);
+		if (!info.isFile()) return empty;
+		if (process.platform !== "win32" && typeof process.getuid === "function") {
+			if (info.uid !== process.getuid()) return empty;
+			if ((info.mode & 0o077) !== 0) return empty;
+		}
+		if (info.size > ENDPOINT_HEALTH_MAX_BYTES) return empty;
+		const buffer = Buffer.alloc(ENDPOINT_HEALTH_MAX_BYTES + 1);
+		const length = readSync(fd, buffer, 0, buffer.length, 0);
+		if (length > ENDPOINT_HEALTH_MAX_BYTES) return empty;
+		const doc: unknown = JSON.parse(buffer.subarray(0, length).toString("utf8"));
+		if (!isPlainRecord(doc) || doc.version !== 1 || !isPlainRecord(doc.unhealthy)) return empty;
+		const unhealthy: Record<string, { unhealthy_until_ms: number }> = {};
+		for (const [key, entry] of Object.entries(doc.unhealthy)) {
+			if (
+				typeof key === "string" && key !== ""
+				&& isPlainRecord(entry)
+				&& typeof entry.unhealthy_until_ms === "number"
+				&& Number.isSafeInteger(entry.unhealthy_until_ms)
+				&& entry.unhealthy_until_ms > 0
+			) {
+				unhealthy[key] = { unhealthy_until_ms: entry.unhealthy_until_ms };
+			}
+		}
+		return { version: 1, unhealthy };
+	} catch {
+		return empty;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
+	}
+}
+
+function writeEndpointHealth(
+	state: Partial<HealthState> | null | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+	{ nowMs }: { nowMs?: number } = {},
+): boolean {
+	const file = endpointHealthFilePath(env);
+	if (!file) return false;
+	const dir = process.platform === "win32" ? win32.dirname(file) : posix.dirname(file);
+	let temporary = "";
+	let fd: number | undefined;
+	try {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const dirStat = lstatSync(dir);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+		if (process.platform !== "win32" && typeof process.getuid === "function") {
+			if (dirStat.uid !== process.getuid() || (dirStat.mode & 0o022) !== 0) return false;
+		}
+		try {
+			const targetStat = lstatSync(file);
+			if (targetStat.isSymbolicLink() || !targetStat.isFile()) return false;
+			if (process.platform !== "win32" && typeof process.getuid === "function" && targetStat.uid !== process.getuid()) {
+				return false;
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+		}
+		const rawUnhealthy = isPlainRecord(state?.unhealthy) ? state.unhealthy : {};
+		const unhealthy: Record<string, { unhealthy_until_ms: number }> = {};
+		for (const [key, entry] of Object.entries(rawUnhealthy)) {
+			if (
+				typeof key === "string" && key !== ""
+				&& isPlainRecord(entry)
+				&& typeof entry.unhealthy_until_ms === "number"
+				&& Number.isSafeInteger(entry.unhealthy_until_ms)
+				&& entry.unhealthy_until_ms > 0
+				&& (nowMs === undefined || entry.unhealthy_until_ms > nowMs)
+			) {
+				unhealthy[key] = { unhealthy_until_ms: entry.unhealthy_until_ms };
+			}
+		}
+		const serialized = JSON.stringify({ version: 1, unhealthy });
+		if (Buffer.byteLength(serialized, "utf8") > ENDPOINT_HEALTH_MAX_BYTES) return false;
+		const pathJoin = process.platform === "win32" ? win32.join : posix.join;
+		temporary = pathJoin(dir, `.${ENDPOINT_HEALTH_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 10)}.tmp`);
+		const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+			| (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+		fd = openSync(temporary, flags, 0o600);
+		if (process.platform !== "win32") {
+			try { fchmodSync(fd, 0o600); } catch {}
+		}
+		writeSync(fd, serialized, 0, "utf8");
+		closeSync(fd);
+		fd = undefined;
+		renameSync(temporary, file);
+		temporary = "";
+		return true;
+	} catch {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
+		if (temporary) {
+			try { rmSync(temporary, { force: true }); } catch {}
+		}
+		return false;
+	}
+}
+
+function markEndpointUnhealthy(
+	baseUrl: string,
+	{ env = process.env, nowMs = Date.now(), cooldownMs = DEFAULT_FAILOVER_COOLDOWN_MS }: {
+		env?: NodeJS.ProcessEnv;
+		nowMs?: number;
+		cooldownMs?: number;
+	} = {},
+): boolean {
+	const key = proxyOrigin(baseUrl);
+	const health = readEndpointHealth(env);
+	health.unhealthy[key] = { unhealthy_until_ms: Math.floor(nowMs + Math.max(1, cooldownMs)) };
+	return writeEndpointHealth(health, env, { nowMs });
+}
+
+function clearEndpointUnhealthy(
+	baseUrl: string,
+	{ env = process.env, nowMs = Date.now() }: { env?: NodeJS.ProcessEnv; nowMs?: number } = {},
+): boolean {
+	const key = proxyOrigin(baseUrl);
+	const health = readEndpointHealth(env);
+	if (!Object.prototype.hasOwnProperty.call(health.unhealthy, key)) return false;
+	delete health.unhealthy[key];
+	return writeEndpointHealth(health, env, { nowMs });
+}
+
+function orderEndpoints<T extends { origin?: string; baseUrl?: string; base_url?: string; priority?: number }>(
+	endpoints: T[],
+	{ sessionId, conversationId, healthState, nowMs = Date.now() }: {
+		sessionId?: string;
+		conversationId?: string;
+		healthState?: Partial<HealthState> | null;
+		nowMs?: number;
+	} = {},
+): T[] {
+	if (!Array.isArray(endpoints) || endpoints.length === 0) return [];
+	const unhealthy = isPlainRecord(healthState?.unhealthy)
+		? healthState.unhealthy as Record<string, { unhealthy_until_ms?: number }>
+		: {};
+	const stickyKey = typeof sessionId === "string" && sessionId !== ""
+		? sessionId
+		: (typeof conversationId === "string" ? conversationId : "");
+	const ready: T[] = [];
+	const cooling: T[] = [];
+	for (const endpoint of endpoints) {
+		if (!endpoint || typeof endpoint !== "object") continue;
+		const rawUrl = endpoint.origin ?? endpoint.baseUrl ?? endpoint.base_url;
+		if (typeof rawUrl !== "string" || rawUrl.trim() === "") continue;
+		const normalized = proxyOrigin(rawUrl);
+		const until = unhealthy[normalized]?.unhealthy_until_ms;
+		if (typeof until === "number" && Number.isFinite(until) && nowMs < until) {
+			cooling.push(endpoint);
+		} else {
+			ready.push(endpoint);
+		}
+	}
+	const orderPartition = (items: T[]): T[] => {
+		const byPriority = new Map<number, T[]>();
+		for (const item of items) {
+			const p = normalizePriority(item.priority, 1);
+			const bucket = byPriority.get(p);
+			if (bucket) bucket.push(item);
+			else byPriority.set(p, [item]);
+		}
+		const out: T[] = [];
+		for (const p of [...byPriority.keys()].sort((a, b) => a - b)) {
+			const group = byPriority.get(p)!;
+			if (group.length <= 1) {
+				out.push(...group);
+			} else {
+				const start = fnv1a32(stickyKey) % group.length;
+				out.push(...group.slice(start), ...group.slice(0, start));
+			}
+		}
+		return out;
+	};
+	return [...orderPartition(ready), ...orderPartition(cooling)];
+}
+
+function resolveConnectTimeoutMs(env: NodeJS.ProcessEnv = process.env, settingsDoc?: Record<string, unknown> | null): number {
+	const envVal = firstNonEmpty(env?.MODELWARDEN_CONNECT_TIMEOUT_MS);
+	const raw = envVal !== "" ? envVal : (settingsDoc?.connectTimeoutMs ?? settingsDoc?.connect_timeout_ms);
+	if (raw === undefined || raw === null || raw === "") return DEFAULT_CONNECT_TIMEOUT_MS;
+	const num = Number(raw);
+	if (!Number.isFinite(num) || num <= 0) return DEFAULT_CONNECT_TIMEOUT_MS;
+	return Math.min(Math.max(1, Math.floor(num)), 60_000);
+}
+
+function resolveFailoverCooldownMs(env: NodeJS.ProcessEnv = process.env, settingsDoc?: Record<string, unknown> | null): number {
+	const envVal = firstNonEmpty(env?.MODELWARDEN_FAILOVER_COOLDOWN_MS);
+	const raw = envVal !== "" ? envVal : (settingsDoc?.failoverCooldownMs ?? settingsDoc?.failover_cooldown_ms);
+	if (raw === undefined || raw === null || raw === "") return DEFAULT_FAILOVER_COOLDOWN_MS;
+	const num = Number(raw);
+	if (!Number.isFinite(num) || num <= 0) return DEFAULT_FAILOVER_COOLDOWN_MS;
+	return Math.min(Math.max(1, Math.floor(num)), 3_600_000);
+}
+
+function loadCaCert(spec: unknown): string | undefined {
+	if (typeof spec !== "string" || spec.trim() === "") return undefined;
+	const trimmed = spec.trim();
+	if (trimmed.startsWith("-----") && trimmed.includes("CERTIFICATE")) {
+		if (Buffer.byteLength(trimmed, "utf8") > CA_CERT_MAX_BYTES) throw new Error("CA certificate is too large");
+		return trimmed;
+	}
+	const openFlags = fsConstants.O_RDONLY
+		| (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+	const fd = openSync(trimmed, openFlags);
+	try {
+		const info = fstatSync(fd);
+		if (!info.isFile()) throw new Error("CA certificate is not a regular file");
+		if (process.platform !== "win32" && typeof process.getuid === "function") {
+			if (info.uid !== process.getuid() && info.uid !== 0) throw new Error("CA certificate is owned by another user");
+			if ((info.mode & 0o022) !== 0) throw new Error("CA certificate is writable by other users");
+		}
+		if (info.size > CA_CERT_MAX_BYTES) throw new Error("CA certificate is too large");
+		const buffer = Buffer.alloc(Math.max(info.size, 1));
+		const length = readSync(fd, buffer, 0, buffer.length, 0);
+		const pem = buffer.subarray(0, length).toString("utf8").trim();
+		if (!pem) throw new Error("CA certificate file is empty");
+		return pem;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function endpointKeySpec(entry: unknown): Record<string, unknown> | null {
+	if (!isPlainRecord(entry)) return null;
+	const inline = firstNonEmpty(entry.apiKey, entry.api_key);
+	if (inline) return { kind: "inline", value: inline };
+	const keyFile = firstNonEmpty(entry.apiKeyFile, entry.api_key_file);
+	if (keyFile) return { kind: "file", path: keyFile };
+	const ck = isPlainRecord(entry.client_key) ? entry.client_key : (isPlainRecord(entry.clientKey) ? entry.clientKey : null);
+	return ck || null;
+}
+
+function parseEndpointsList(
+	list: unknown,
+	{ sticky = false, requireComparable = false }: { sticky?: boolean; requireComparable?: boolean } = {},
+): Array<{ origin: string; rawOrigin: string; priority: number; caCert?: string; keySpec: Record<string, unknown> | null }> {
+	if (!Array.isArray(list) || list.length === 0) return [];
+	const seen = new Set<string>();
+	const out: Array<{ origin: string; rawOrigin: string; priority: number; caCert?: string; keySpec: Record<string, unknown> | null }> = [];
+	for (const item of list) {
+		if (!isPlainRecord(item)) continue;
+		const raw = firstNonEmpty(item.baseUrl, item.base_url);
+		if (!raw || !isHttpUrl(raw)) continue;
+		if (requireComparable && !inspectDestination(raw).comparable) continue;
+		const origin = proxyOrigin(raw);
+		if (seen.has(origin)) continue;
+		seen.add(origin);
+		const defaultPriority = sticky ? 1 : out.length + 1;
+		const priority = normalizePriority(item.priority, defaultPriority);
+		const caCert = firstNonEmpty(item.caCert, item.ca_cert, item.ca_cert_path, item.caCertPath) || undefined;
+		const keySpec = endpointKeySpec(item);
+		out.push({ origin, rawOrigin: raw, priority, caCert, keySpec });
+	}
+	return out;
+}
+
+function readPluginSettings(env: NodeJS.ProcessEnv = process.env): { file?: string; document?: Record<string, unknown>; note?: string } {
+	const explicit = firstNonEmpty(env?.MODELWARDEN_SETTINGS_FILE);
+	const candidates: string[] = [];
+	if (explicit) {
+		candidates.push(explicit);
+	} else {
+		const dir = sessionModeDir(env);
+		if (dir) {
+			const pathJoin = process.platform === "win32" ? win32.join : posix.join;
+			candidates.push(pathJoin(dir, "settings.json"));
+		}
+	}
+	for (const file of candidates) {
+		try {
+			const doc: unknown = JSON.parse(readOwnedFile(file));
+			if (isPlainRecord(doc)) return { file, document: doc };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+			return { note: `settings file ${file} ignored: ${(error as Error)?.message ?? error}` };
+		}
+	}
+	return {};
+}
+
+// The running proxy's discovery file: { origin, clientKey, endpoints? } when it
+// is valid and its proxy runs, { note } when it is ignored, {} when there is none.
 function readDiscovery(env: NodeJS.ProcessEnv): Discovery {
 	const file = discoveryFilePath(env);
 	if (!file) return {};
@@ -622,6 +978,36 @@ function readDiscovery(env: NodeJS.ProcessEnv): Discovery {
 	if (!document || typeof document !== "object" || document.version !== 1) {
 		return { note: `discovery file ${file} ignored: unsupported version` };
 	}
+	const topCaCert = firstNonEmpty(document.ca_cert_path, document.caCert) || undefined;
+	const clientKey = document.client_key && typeof document.client_key === "object"
+		? document.client_key as Record<string, unknown> : { kind: "none" };
+	const parsedEndpoints = parseEndpointsList(document.endpoints, { requireComparable: true });
+	if (parsedEndpoints.length > 0) {
+		if (document.pid !== undefined) {
+			if (!Number.isSafeInteger(document.pid) || (document.pid as number) <= 0) {
+				return { note: `discovery file ${file} ignored: no usable pid` };
+			}
+			if (parsedEndpoints.length === 1 && !processIsAlive(document.pid as number)) {
+				return { note: `discovery file ${file} ignored: its proxy (pid ${document.pid}) is not running` };
+			}
+		} else if (parsedEndpoints.length === 1) {
+			return { note: `discovery file ${file} ignored: no usable pid` };
+		}
+		const endpoints: DiscoveryEndpoint[] = parsedEndpoints.map((ep) => ({
+			origin: ep.origin,
+			rawOrigin: ep.rawOrigin,
+			priority: ep.priority,
+			caCert: ep.caCert ?? topCaCert,
+			clientKey: ep.keySpec ?? clientKey,
+		}));
+		return {
+			origin: endpoints[0].origin,
+			rawOrigin: endpoints[0].rawOrigin,
+			clientKey: endpoints[0].clientKey,
+			caCert: endpoints[0].caCert,
+			endpoints,
+		};
+	}
 	if (typeof document.base_url !== "string" || !inspectDestination(document.base_url).comparable) {
 		return { note: `discovery file ${file} ignored: no usable base_url` };
 	}
@@ -631,27 +1017,117 @@ function readDiscovery(env: NodeJS.ProcessEnv): Discovery {
 	if (!processIsAlive(document.pid as number)) {
 		return { note: `discovery file ${file} ignored: its proxy (pid ${document.pid}) is not running` };
 	}
-	const clientKey = document.client_key && typeof document.client_key === "object"
-		? document.client_key as Record<string, unknown> : { kind: "none" };
-	return { origin: proxyOrigin(document.base_url), rawOrigin: document.base_url, clientKey };
+	return { origin: proxyOrigin(document.base_url), rawOrigin: document.base_url, clientKey, caCert: topCaCert };
 }
 
-// The proxy for one request: { origin, rawOrigin, apiBase, source, discovery }.
+// The proxy for one request: { origin, rawOrigin, apiBase, source, discovery, endpoints, ... }.
 function resolveProxy(env: NodeJS.ProcessEnv = process.env): Proxy {
-	const explicit = firstNonEmpty(env.MODELWARDEN_BASE_URL);
-	const discovery = explicit ? {} : readDiscovery(env);
-	if (discovery.note && !discoveryNotes.has(discovery.note)) {
-		discoveryNotes.add(discovery.note);
-		console.error(`[modelwarden] ${discovery.note}`);
+	const explicitBase = firstNonEmpty(env.MODELWARDEN_BASE_URL);
+	const explicitUrl = explicitBase || firstNonEmpty(env.MODELWARDEN_URL);
+	const explicitUrlsRaw = firstNonEmpty(env.MODELWARDEN_URLS);
+	const pluginSettings = readPluginSettings(env);
+	const settingsDoc = pluginSettings.document;
+	const discovery = (explicitUrl || explicitUrlsRaw) ? {} : readDiscovery(env);
+	for (const note of [pluginSettings.note, discovery.note]) {
+		if (note && !discoveryNotes.has(note)) {
+			discoveryNotes.add(note);
+			console.error(`[modelwarden] ${note}`);
+		}
 	}
-	let origin: string;
-	let rawOrigin: string;
-	let source: string;
-	if (explicit) [origin, rawOrigin, source] = [proxyOrigin(explicit), explicit, "MODELWARDEN_BASE_URL"];
-	else if (discovery.origin) [origin, rawOrigin, source] = [discovery.origin, discovery.rawOrigin ?? discovery.origin, "discovery"];
-	else if (isHttpUrl(DEFAULT_BASE)) [origin, rawOrigin, source] = [proxyOrigin(DEFAULT_BASE), DEFAULT_BASE, "download"];
-	else [origin, rawOrigin, source] = [BUILT_IN_ORIGIN, BUILT_IN_ORIGIN, "built-in"];
-	return { origin, rawOrigin, apiBase: origin + "/v1", source, discovery };
+	const envLb = firstNonEmpty(env.MODELWARDEN_LOAD_BALANCE).toLowerCase();
+	const settingsLb = firstNonEmpty(settingsDoc?.loadBalance, settingsDoc?.load_balance).toLowerCase();
+	const stickyEnv = envLb === "sticky";
+	const stickySettings = (envLb || settingsLb) === "sticky";
+	const globalCaCert = firstNonEmpty(
+		env.MODELWARDEN_CA_CERT,
+		env.MODELWARDEN_CA_CERT_PATH,
+		settingsDoc?.caCert,
+		settingsDoc?.ca_cert,
+		settingsDoc?.ca_cert_path,
+		settingsDoc?.caCertPath,
+	) || undefined;
+	const settingsGlobalKey = endpointKeySpec(settingsDoc);
+	const settingsEndpoints = parseEndpointsList(settingsDoc?.endpoints, { sticky: stickySettings });
+
+	let endpoints: ProxyEndpoint[] = [];
+	if (explicitUrl) {
+		const origin = proxyOrigin(explicitUrl);
+		const source = explicitBase ? "MODELWARDEN_BASE_URL" : "MODELWARDEN_URL";
+		endpoints = [{ origin, rawOrigin: explicitUrl, apiBase: origin + "/v1", priority: 1, source, discovery: {}, caCert: globalCaCert, keySpec: null }];
+	} else if (explicitUrlsRaw) {
+		const seen = new Set<string>();
+		for (const piece of explicitUrlsRaw.split(",").map((s) => s.trim()).filter((s) => s !== "")) {
+			const origin = proxyOrigin(piece);
+			if (seen.has(origin)) continue;
+			seen.add(origin);
+			endpoints.push({
+				origin,
+				rawOrigin: piece,
+				apiBase: origin + "/v1",
+				priority: stickyEnv ? 1 : endpoints.length + 1,
+				source: "MODELWARDEN_URLS",
+				discovery: {},
+				caCert: globalCaCert,
+				keySpec: null,
+			});
+		}
+	} else if (settingsEndpoints.length > 0) {
+		endpoints = settingsEndpoints.map((ep) => ({
+			origin: ep.origin,
+			rawOrigin: ep.rawOrigin,
+			apiBase: ep.origin + "/v1",
+			priority: ep.priority,
+			source: "settings",
+			discovery: {},
+			caCert: ep.caCert ?? globalCaCert,
+			keySpec: ep.keySpec ?? settingsGlobalKey,
+		}));
+	} else if (Array.isArray(discovery.endpoints) && discovery.endpoints.length > 0) {
+		endpoints = discovery.endpoints.map((ep) => ({
+			origin: ep.origin,
+			rawOrigin: ep.rawOrigin,
+			apiBase: ep.origin + "/v1",
+			priority: ep.priority,
+			source: "discovery",
+			discovery: { origin: ep.origin, rawOrigin: ep.rawOrigin, clientKey: ep.clientKey, caCert: ep.caCert },
+			caCert: ep.caCert ?? globalCaCert,
+			keySpec: ep.clientKey ?? null,
+		}));
+	} else if (discovery.origin) {
+		const rawOrigin = discovery.rawOrigin ?? discovery.origin;
+		endpoints = [{
+			origin: discovery.origin,
+			rawOrigin,
+			apiBase: discovery.origin + "/v1",
+			priority: 1,
+			source: "discovery",
+			discovery,
+			caCert: discovery.caCert ?? globalCaCert,
+			keySpec: discovery.clientKey ?? null,
+		}];
+	} else if (isHttpUrl(DEFAULT_BASE)) {
+		const origin = proxyOrigin(DEFAULT_BASE);
+		endpoints = [{ origin, rawOrigin: DEFAULT_BASE, apiBase: origin + "/v1", priority: 1, source: "download", discovery: {}, caCert: globalCaCert, keySpec: null }];
+	} else {
+		endpoints = [{ origin: BUILT_IN_ORIGIN, rawOrigin: BUILT_IN_ORIGIN, apiBase: BUILT_IN_ORIGIN + "/v1", priority: 1, source: "built-in", discovery: {}, caCert: globalCaCert, keySpec: null }];
+	}
+	if (endpoints.length === 0) {
+		endpoints = [{ origin: BUILT_IN_ORIGIN, rawOrigin: BUILT_IN_ORIGIN, apiBase: BUILT_IN_ORIGIN + "/v1", priority: 1, source: "built-in", discovery: {}, caCert: globalCaCert, keySpec: null }];
+	}
+	const primary = endpoints[0];
+	return {
+		origin: primary.origin,
+		rawOrigin: primary.rawOrigin,
+		apiBase: primary.apiBase,
+		source: primary.source,
+		discovery: primary.discovery,
+		caCert: primary.caCert,
+		keySpec: primary.keySpec,
+		priority: primary.priority,
+		endpoints,
+		connectTimeoutMs: resolveConnectTimeoutMs(env, settingsDoc),
+		failoverCooldownMs: resolveFailoverCooldownMs(env, settingsDoc),
+	};
 }
 
 // A failure to obtain the key: the call is treated like an unreachable proxy.
@@ -773,6 +1249,7 @@ async function helperKey(command: string, refresh: boolean): Promise<string> {
 const KEY_SOURCES: Record<string, string> = {
 	env: "found (MODELWARDEN_API_KEY)",
 	helper: "found (MODELWARDEN_CLIENT_KEY_HELPER)",
+	settings: "found (settings file)",
 	discovery: "found (the proxy's discovery file)",
 	none: "not needed",
 };
@@ -783,7 +1260,14 @@ async function keyFor(proxy: Proxy, refresh = false): Promise<{ value: string; s
 	if (envKey) return { value: envKey, source: "env" };
 	const helper = firstNonEmpty(process.env.MODELWARDEN_CLIENT_KEY_HELPER);
 	if (helper) return { value: await helperKey(helper, refresh), source: "helper" };
-	if (proxy.source === "discovery") return { value: discoveryKey(proxy.discovery), source: "discovery" };
+	if (proxy.source === "discovery") {
+		const disc = proxy.keySpec ? { clientKey: proxy.keySpec } : proxy.discovery;
+		return { value: discoveryKey(disc), source: "discovery" };
+	}
+	if (proxy.keySpec) {
+		const val = discoveryKey({ clientKey: proxy.keySpec });
+		if (val) return { value: val, source: "settings" };
+	}
 	return { value: "", source: "none" };
 }
 
@@ -1009,13 +1493,72 @@ async function readBoundedText(res: Response, maxBytes = MAX_HOOK_RESPONSE_BYTES
 	return text;
 }
 
+const FAILOVER_TRANSPORT_CODES = new Set([
+	"ECONNREFUSED",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"ETIMEDOUT",
+	"ECONNRESET",
+	"ECONNABORTED",
+	"CONNECT_TIMEOUT",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_SOCKET",
+]);
+
+function isFailoverEligibleError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const err = error as {
+		mwResponseReceived?: boolean;
+		mwConnectTimeout?: boolean;
+		clientKey?: boolean;
+		destination?: boolean;
+		name?: string;
+		code?: string;
+		errors?: { code?: string }[];
+		cause?: { code?: string; errors?: { code?: string }[]; cause?: { code?: string } };
+	};
+	if (err.mwResponseReceived === true) return false;
+	if (err.clientKey || err.destination) return false;
+	if (err.mwConnectTimeout === true || err.code === "CONNECT_TIMEOUT") return true;
+	if (err.name === "AbortError" || err.name === "TimeoutError") return false;
+	const eligible = (code: string | undefined) => typeof code === "string" && FAILOVER_TRANSPORT_CODES.has(code);
+	if (eligible(err.code) || eligible(err.cause?.code) || eligible(err.cause?.cause?.code)) return true;
+	const list = Array.isArray(err.errors) ? err.errors
+		: Array.isArray(err.cause?.errors) ? err.cause.errors : null;
+	if (list && list.length > 0 && list.some((entry) => entry && eligible(entry.code))) return true;
+	return false;
+}
+
+function hasValidModelWardenBody(bodyText: unknown): boolean {
+	if (typeof bodyText !== "string" || bodyText.trim() === "") return false;
+	try {
+		const parsed: unknown = JSON.parse(bodyText);
+		if (!isPlainRecord(parsed)) return false;
+		if (typeof parsed.decision === "string" && ["allow", "deny", "ask", "none"].includes(parsed.decision)) return true;
+		if (typeof parsed.answer === "string" && ["allow", "deny", "wait", "queued"].includes(parsed.answer)) return true;
+		if (typeof parsed.ok === "boolean") return true;
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+function isFailoverEligibleResponse(status: number, bodyText: unknown): boolean {
+	if (status !== 502 && status !== 503 && status !== 504) return false;
+	return !hasValidModelWardenBody(bodyText);
+}
+
 // Isolated HTTP(S) transport with empty proxyEnv (never routed through ambient
-// HTTP_PROXY/HTTPS_PROXY) and a hard response-size cap. Falls back to
-// globalThis.fetch only when a test harness has replaced it.
+// HTTP_PROXY/HTTPS_PROXY), fast connect timeout, and a hard response-size cap.
+// Falls back to globalThis.fetch only when a test harness has replaced it.
 async function isolatedFetch(
 	urlStr: string,
 	options: RequestInit = {},
-	{ maxBytes = MAX_HOOK_RESPONSE_BYTES } = {},
+	{
+		maxBytes = MAX_HOOK_RESPONSE_BYTES,
+		connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+		caCert,
+	}: { maxBytes?: number; connectTimeoutMs?: number; caCert?: string } = {},
 ): Promise<BoundedResponse> {
 	if (globalThis.fetch !== NATIVE_FETCH) {
 		const res = await globalThis.fetch(urlStr, options);
@@ -1046,6 +1589,11 @@ async function isolatedFetch(
 			reject(new Error("proxy URL must use http or https"));
 			return;
 		}
+		let caPem: string | undefined;
+		if (target.protocol === "https:" && caCert) {
+			try { caPem = loadCaCert(caCert); }
+			catch (error) { reject(error); return; }
+		}
 		const signal = options.signal ?? undefined;
 		if (signal?.aborted) {
 			reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
@@ -1059,10 +1607,14 @@ async function isolatedFetch(
 				headers["Content-Length"] = String(payload.length);
 			}
 		}
+		let connected = false;
 		let responseReceived = false;
+		let addressed = isIP(target.hostname.replace(/^\[(.*)\]$/, "$1")) !== 0;
 		let settled = false;
 		let onAbort: (() => void) | undefined;
+		let connectTimer: ReturnType<typeof setTimeout> | undefined;
 		const cleanup = () => {
+			if (connectTimer !== undefined) clearTimeout(connectTimer);
 			if (signal && onAbort) {
 				try { signal.removeEventListener("abort", onAbort); } catch {}
 			}
@@ -1072,7 +1624,10 @@ async function isolatedFetch(
 			settled = true;
 			cleanup();
 			if (error && typeof error === "object") {
-				try { (error as { mwResponseReceived?: boolean }).mwResponseReceived = responseReceived; } catch {}
+				try {
+					(error as { mwConnected?: boolean }).mwConnected = connected;
+					(error as { mwResponseReceived?: boolean }).mwResponseReceived = responseReceived;
+				} catch {}
 			}
 			reject(error);
 		};
@@ -1082,9 +1637,13 @@ async function isolatedFetch(
 			cleanup();
 			resolve(value);
 		};
-		const agent = new transport.Agent({ keepAlive: false, proxyEnv: {} } as http.AgentOptions);
+		const agentOptions: https.AgentOptions & { proxyEnv?: Record<string, string> } = { keepAlive: false, proxyEnv: {} };
+		if (caPem) agentOptions.ca = caPem;
+		const agent = new transport.Agent(agentOptions);
 		const req = transport.request(target, { method: options.method || "GET", headers, agent }, (res) => {
+			connected = true;
 			responseReceived = true;
+			if (connectTimer !== undefined) clearTimeout(connectTimer);
 			const chunks: Buffer[] = [];
 			let size = 0;
 			res.on("data", (chunk: Buffer) => {
@@ -1109,6 +1668,38 @@ async function isolatedFetch(
 			});
 			res.on("error", fail);
 		});
+		req.on("socket", (socket) => {
+			if ((socket as { connecting?: boolean }).connecting === false) {
+				connected = true;
+				if (connectTimer !== undefined) clearTimeout(connectTimer);
+				return;
+			}
+			const effConnectMs = Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0
+				? connectTimeoutMs : DEFAULT_CONNECT_TIMEOUT_MS;
+			if (effConnectMs > 0) {
+				if (connectTimer !== undefined) clearTimeout(connectTimer);
+				connectTimer = setTimeout(() => {
+					if (settled || connected) return;
+					const err: Error & { code?: string; mwConnectTimeout?: boolean } = Object.assign(
+						new Error(`connect timed out after ${effConnectMs} ms`),
+						{ code: "CONNECT_TIMEOUT" },
+					);
+					if (addressed) err.mwConnectTimeout = true;
+					if (typeof socket.destroy === "function") socket.destroy(err);
+					req.destroy(err);
+					fail(err);
+				}, effConnectMs);
+			}
+			socket.once("lookup", (error: unknown) => {
+				if (!error) addressed = true;
+			});
+			const markConnected = () => {
+				connected = true;
+				if (connectTimer !== undefined) clearTimeout(connectTimer);
+			};
+			if (target.protocol === "https:") socket.once("secureConnect", markConnected);
+			else socket.once("connect", markConnected);
+		});
 		if (signal) {
 			onAbort = () => {
 				const reason = signal.reason instanceof Error
@@ -1127,41 +1718,125 @@ async function isolatedFetch(
 
 // One request to ModelWarden at `proxy` (default: resolved now) with its key.
 // When the proxy rejects a helper's key, the helper runs once more and the
-// request is sent again once.
+// request is sent again once. Supports multi-endpoint failover, cooldown,
+// automatic failback, and session_id-sticky load balancing.
 // `init` may be a function: it is called for each send once the key is found,
 // so a request says what is left of its deadline at that moment, the retry too.
 async function modelWardenFetch(
 	path: string,
 	init: RequestInit | (() => RequestInit) = {},
 	proxy: Proxy = resolveProxy(),
-	retryOptions: { softRestartRetry?: boolean; deadline?: number; signal?: AbortSignal; maxBytes?: number } = {},
-) {
-	const hookHeaders = path.startsWith("/hooks/") ? correlationHeaders(process.env) : undefined;
-	const maxBytes = retryOptions.maxBytes ?? MAX_HOOK_RESPONSE_BYTES;
-	const send = async (refresh: boolean) => {
-		const key = await keyFor(proxy, refresh);
-		validateDestination(proxy, { credential: Boolean(key.value) });
+	retryOptions: {
+		softRestartRetry?: boolean;
+		deadline?: number;
+		signal?: AbortSignal;
+		maxBytes?: number;
+		sessionId?: string;
+		withAuth?: boolean;
+		rootPath?: boolean;
+		filterEndpoint?: (candidate: Proxy) => boolean;
+		env?: NodeJS.ProcessEnv;
+	} = {},
+): Promise<{ response: BoundedResponse; proxy: Proxy }> {
+	const {
+		softRestartRetry = false,
+		deadline,
+		signal,
+		maxBytes = MAX_HOOK_RESPONSE_BYTES,
+		sessionId,
+		withAuth = true,
+		rootPath = false,
+		filterEndpoint,
+		env = process.env,
+	} = retryOptions;
+	const hookHeaders = path.startsWith("/hooks/") ? correlationHeaders(env) : undefined;
+	const rawEndpoints: Proxy[] = Array.isArray(proxy?.endpoints) && proxy.endpoints.length > 0 ? proxy.endpoints : [proxy];
+	const endpoints = typeof filterEndpoint === "function" ? rawEndpoints.filter(filterEndpoint) : rawEndpoints;
+	if (endpoints.length === 0) throw destinationFailure("no eligible ModelWarden endpoint");
+	const connectTimeoutMs = proxy?.connectTimeoutMs ?? resolveConnectTimeoutMs(env);
+	const cooldownMs = proxy?.failoverCooldownMs ?? resolveFailoverCooldownMs(env);
+
+	const sendTo = async (candidate: Proxy, refresh: boolean) => {
+		const key = withAuth ? await keyFor(candidate, refresh) : { value: "", source: "none" };
+		validateDestination(candidate, { credential: Boolean(key.value) });
 		const options = typeof init === "function" ? init() : init;
 		const headers: Record<string, string> = {
 			...(hookHeaders || {}),
 			...(options.headers as Record<string, string> | undefined),
 		};
 		if (key.value) headers.Authorization = `Bearer ${key.value}`;
-		return { key, response: await isolatedFetch(proxy.apiBase + path, { ...options, headers }, { maxBytes }) };
+		const targetUrl = (rootPath ? candidate.origin : candidate.apiBase) + path;
+		const response = await isolatedFetch(
+			targetUrl,
+			{ ...options, headers },
+			{ maxBytes, connectTimeoutMs, caCert: candidate.caCert },
+		);
+		return { key, response };
 	};
-	const { softRestartRetry = false, deadline, signal } = retryOptions;
-	let { key, response } = softRestartRetry
-		? await withSoftRestartRetry(() => send(false), {
-			deadline,
-			env: process.env,
-			shouldContinue: () => !signal?.aborted,
-		})
-		: await send(false);
-	if (response.status === 401 && key.source === "helper") {
-		helperCache = null;
-		({ response } = await send(true));
+
+	if (endpoints.length <= 1) {
+		const candidate = endpoints[0];
+		let { key, response } = softRestartRetry
+			? await withSoftRestartRetry(() => sendTo(candidate, false), {
+				deadline,
+				env,
+				shouldContinue: () => !signal?.aborted,
+			})
+			: await sendTo(candidate, false);
+		if (withAuth && response.status === 401 && key.source === "helper") {
+			helperCache = null;
+			({ response } = await sendTo(candidate, true));
+		}
+		return { response, proxy: candidate };
 	}
-	return { response, proxy };
+
+	const healthState = readEndpointHealth(env);
+	const ordered = orderEndpoints(endpoints, { sessionId, healthState, nowMs: Date.now() });
+	let lastError: unknown;
+	let lastResult: { response: BoundedResponse; proxy: Proxy } | undefined;
+	for (const candidate of ordered) {
+		if (signal?.aborted) {
+			throw signal.reason instanceof Error
+				? signal.reason
+				: Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+		}
+		try {
+			let { key, response } = await sendTo(candidate, false);
+			if (withAuth && response.status === 401 && key.source === "helper") {
+				helperCache = null;
+				({ response } = await sendTo(candidate, true));
+			}
+			if (response.status === 502 || response.status === 503 || response.status === 504) {
+				const bodyText = await response.text();
+				const wrapped: BoundedResponse = {
+					ok: false,
+					status: response.status,
+					text: async () => bodyText,
+					json: async () => JSON.parse(bodyText),
+				};
+				if (isFailoverEligibleResponse(response.status, bodyText)) {
+					markEndpointUnhealthy(candidate.origin, { env, nowMs: Date.now(), cooldownMs });
+					lastResult = { response: wrapped, proxy: candidate };
+					continue;
+				}
+				clearEndpointUnhealthy(candidate.origin, { env, nowMs: Date.now() });
+				return { response: wrapped, proxy: candidate };
+			}
+			if (response.status === 200) {
+				clearEndpointUnhealthy(candidate.origin, { env, nowMs: Date.now() });
+			}
+			return { response, proxy: candidate };
+		} catch (error) {
+			if (isFailoverEligibleError(error)) {
+				markEndpointUnhealthy(candidate.origin, { env, nowMs: Date.now(), cooldownMs });
+				lastError = error;
+				continue;
+			}
+			throw error;
+		}
+	}
+	if (lastResult) return lastResult;
+	throw lastError ?? new Error("no ModelWarden endpoints available");
 }
 
 // The model requests' key for pi's provider config: MODELWARDEN_API_KEY at
@@ -1358,13 +2033,14 @@ function cannotCheck(why: string, notify: Notify): Block | undefined {
 // The client key goes only in the Authorization header: never logged, never
 // part of a message.
 async function postToolCall(payload: Record<string, unknown>, signal: AbortSignal, proxy: Proxy, deadline?: number) {
-	const { response } = await modelWardenFetch("/hooks/tool-call", () => {
+	const sessionId = typeof payload.session_id === "string" ? payload.session_id : undefined;
+	const { response, proxy: activeProxy } = await modelWardenFetch("/hooks/tool-call", () => {
 		// What is left of the extension's deadline, counted after the key lookup,
 		// on every send.
 		if (deadline !== undefined) payload.client_deadline_ms = Math.max(1, Math.floor(deadline - Date.now()));
 		return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal };
-	}, proxy, { softRestartRetry: true, deadline, signal });
-	return { status: response.status, body: await response.text() };
+	}, proxy, { softRestartRetry: true, deadline, signal, sessionId });
+	return { status: response.status, body: await response.text(), proxy: activeProxy };
 }
 
 // A notice in pi's UI, or a line on standard error where pi has none (print
@@ -2006,11 +2682,16 @@ async function warnIfUnreachable(ctx: HookContext): Promise<void> {
 	healthCheckedSessions.add(key);
 	if (healthCheckedSessions.size > 256) healthCheckedSessions.delete(healthCheckedSessions.values().next().value as string);
 	const proxy = resolveProxy();
-	const base = proxy.origin;
+	let base = proxy.origin;
 	let detail: string;
 	try {
-		validateDestination(proxy, { credential: false });
-		const response = await isolatedFetch(`${base}/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) }, { maxBytes: MAX_HOOK_RESPONSE_BYTES });
+		const { response, proxy: activeProxy } = await modelWardenFetch(
+			"/health",
+			{ signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) },
+			proxy,
+			{ maxBytes: MAX_HOOK_RESPONSE_BYTES, rootPath: true, withAuth: false, sessionId: key || undefined },
+		);
+		base = activeProxy.origin;
 		if (response.status === 200) {
 			// The proxy's time for a call, for this session's first check.
 			try {
@@ -2078,7 +2759,7 @@ function reportOutcome(proxy: Proxy, sessionId: string, toolUseId: unknown, tool
 		method: "POST", headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ client: HOOK_CLIENT, session_id: sessionId, tool_use_id: toolUseId, tool_name: tool, outcome }),
 		signal: AbortSignal.timeout(OUTCOME_TIMEOUT_MS),
-	}, proxy).catch(() => {});
+	}, proxy, { sessionId }).catch(() => {});
 }
 
 // A call the user approved in pi's dialog has run: report whether it ran or failed.
@@ -2202,7 +2883,10 @@ async function askFirstWins(
 					body: JSON.stringify({ ...holdBody, remaining_ms: Math.max(1, Math.floor(deadline - Date.now())) }),
 					signal: holdSignal,
 				};
-			}, proxy).then(async ({ response }): Promise<AskAnswer> => {
+			}, proxy, {
+				sessionId,
+				filterEndpoint: (candidate) => trustedForProxyAllow(candidate.origin),
+			}).then(async ({ response }): Promise<AskAnswer> => {
 				const answer = objectValue(await response.json().catch(() => null));
 				return response.status === 200 && typeof answer?.answer === "string"
 					? { from: "proxy", answer: answer.answer, reason: answer.reason, at: Date.now() } : { from: "hold-error" };
@@ -2370,7 +3054,7 @@ async function checkToolCallInner(
 			? `ModelWarden is still checking a ${tool} call. If it needs your approval, decide via the ModelWarden approvals CLI (mw-proxy approvals).`
 			: `ModelWarden is still checking a ${tool} call.`, "info");
 	}, WAITING_NOTICE_MS);
-	let response: { status: number; body: string };
+	let response: { status: number; body: string; proxy: Proxy };
 	try {
 		response = await postToolCall(payload, signal, proxy, deadline);
 	} catch (error) {
@@ -2386,6 +3070,9 @@ async function checkToolCallInner(
 		clearTimeout(waiting);
 		cleanupSignal();
 	}
+	const activeProxy = response.proxy ?? proxy;
+	const activeProxyOrigin = displayOrigin(activeProxy.origin);
+	const activeTrusted = trustedForProxyAllow(activeProxy.origin);
 	if (response.status === 401) {
 		return cannotCheck(`ModelWarden rejected the client key (HTTP 401); check ${KEY_SETTINGS}`, notify);
 	}
@@ -2397,7 +3084,7 @@ async function checkToolCallInner(
 		verdict = null;
 	}
 	if (!verdict) return cannotCheck("ModelWarden returned an unreadable verdict", notify);
-	rememberHookBudget(proxy.origin, verdict.hook_budget_ms);
+	rememberHookBudget(activeProxy.origin, verdict.hook_budget_ms);
 	if (verdict.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code as string)) {
 		return { block: true, reason: typeof verdict.reason === "string" && verdict.reason.trim() !== ""
 			? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls." };
@@ -2407,7 +3094,7 @@ async function checkToolCallInner(
 	const stated = typeof verdict.reason === "string" ? boundedReason(verdict.reason).replace(/^ModelWarden:\s*/, "") : "";
 	const reason = formatStructuredReason(verdict, stated !== "" ? stated : "ModelWarden safety policy");
 	const auditUrl = objectValue(verdict.details)?.audit_url;
-	const link = typeof auditUrl === "string" && AUDIT_PATH.test(auditUrl) ? proxyOrigin + auditUrl : null;
+	const link = typeof auditUrl === "string" && AUDIT_PATH.test(auditUrl) ? activeProxyOrigin + auditUrl : null;
 	const explained = link ? `${reason} (details: ${link})` : reason;
 	switch (verdict.decision) {
 		case "none":
@@ -2416,8 +3103,8 @@ async function checkToolCallInner(
 		case "deny":
 			return { block: true, reason: `Blocked by ModelWarden: ${explained}` };
 		case "ask":
-			if (canAsk) return askFirstWins(ctx, proxy, payload, verdict, reason, deadline);
-			if (!trusted) {
+			if (canAsk) return askFirstWins(ctx, activeProxy, payload, verdict, reason, deadline);
+			if (!activeTrusted) {
 				return { block: true, reason: `ModelWarden asks for confirmation before this tool call: ${explained}. `
 					+ "pi has no confirmation dialog here and this proxy is not a loopback or HTTPS origin, so this tool call is blocked." };
 			}
@@ -2499,7 +3186,7 @@ async function switchSessionMode(sessionId: string | null, mode: string, args: u
 		({ response } = await modelWardenFetch("/hooks/session-mode", {
 			method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
 			signal: AbortSignal.timeout(SESSION_MODE_TIMEOUT_MS),
-		}, proxy));
+		}, proxy, { sessionId }));
 		answer = objectValue(await response.json().catch(() => null));
 	} catch (error) {
 		if ((error as { clientKey?: boolean; destination?: boolean })?.clientKey || (error as { destination?: boolean })?.destination) {
@@ -2712,17 +3399,23 @@ export default async function (pi: ExtensionAPI) {
 		description: "ModelWarden status: extension version, proxy, client key, what happens when ModelWarden cannot be reached, and routes",
 		handler: async (_args, ctx) => {
 			const proxy = resolveProxy();
+			let activeProxy = proxy;
 			let reach = "does not answer";
 			try {
-				validateDestination(proxy, { credential: false });
-				const response = await isolatedFetch(`${proxy.origin}/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) }, { maxBytes: MAX_HOOK_RESPONSE_BYTES });
-				reach = response.status === 200 ? "answers" : `answers with HTTP ${response.status}`;
+				const result = await modelWardenFetch(
+					"/health",
+					{ signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) },
+					proxy,
+					{ maxBytes: MAX_HOOK_RESPONSE_BYTES, rootPath: true, withAuth: false },
+				);
+				activeProxy = result.proxy;
+				reach = result.response.status === 200 ? "answers" : `answers with HTTP ${result.response.status}`;
 			} catch {
 				// Unreachable: said as such.
 			}
 			let key: string;
 			try {
-				key = KEY_SOURCES[(await keyFor(proxy)).source] ?? "found";
+				key = KEY_SOURCES[(await keyFor(activeProxy)).source] ?? "found";
 			} catch (error) {
 				key = `missing: ${boundedReason((error as Error)?.message ?? error)}`;
 			}
@@ -2732,7 +3425,7 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui.notify([
 				"ModelWarden status",
 				`plugin: ${PLUGIN_VERSION}`,
-				`proxy: ${reach} (${displayOrigin(proxy.origin)})`,
+				`proxy: ${reach} (${displayOrigin(activeProxy.origin)})`,
 				`client key: ${key}`,
 				`if unreachable: ${failOpen() ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block"}`,
 				`routes: ${models.length}, ${refreshed}`,
@@ -2790,4 +3483,21 @@ export const _contract = {
 	escapeRecords,
 	readOwnedFile,
 	parseModeDuration,
+	fnv1a32,
+	orderEndpoints,
+	endpointHealthFilePath,
+	readEndpointHealth,
+	writeEndpointHealth,
+	markEndpointUnhealthy,
+	clearEndpointUnhealthy,
+	resolveConnectTimeoutMs,
+	resolveFailoverCooldownMs,
+	loadCaCert,
+	readDiscovery,
+	resolveProxy,
+	keyFor,
+	isolatedFetch,
+	modelWardenFetch,
+	isFailoverEligibleError,
+	isFailoverEligibleResponse,
 };

@@ -248,20 +248,44 @@ fn client_base_url(listen_host: &str, port: u16, tls: bool) -> String {
 }
 
 fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
-    let base_url = identity.bound_base_url.clone().unwrap_or_else(|| {
+    let primary_url = identity.bound_base_url.clone().unwrap_or_else(|| {
         client_base_url(
             &config.proxy.host,
             config.proxy.port,
             config.proxy.tls.enabled,
         )
     });
+    let primary_key = client_key_location(config);
+    let mut endpoints =
+        Vec::with_capacity(1 + config.proxy.client_discovery.failover_endpoints.len());
+    endpoints.push(json!({
+        "base_url": &primary_url,
+        "priority": 1,
+        "client_key": &primary_key,
+    }));
+    for endpoint in &config.proxy.client_discovery.failover_endpoints {
+        let mut entry = serde_json::Map::new();
+        entry.insert("base_url".into(), json!(endpoint.base_url));
+        entry.insert("priority".into(), json!(endpoint.priority));
+        if let Some(ca_cert_path) = &endpoint.ca_cert_path {
+            entry.insert("ca_cert_path".into(), json!(ca_cert_path));
+        }
+        if let Some(api_key_file) = &endpoint.api_key_file {
+            entry.insert(
+                "client_key".into(),
+                json!({"kind": "file", "path": api_key_file}),
+            );
+        }
+        endpoints.push(Value::Object(entry));
+    }
     let document = json!({
         "version": DISCOVERY_VERSION,
-        "base_url": base_url,
+        "base_url": primary_url,
         "pid": identity.pid,
         "started_at": identity.started_at,
         "config_path": identity.config_path,
-        "client_key": client_key_location(config),
+        "client_key": primary_key,
+        "endpoints": endpoints,
     });
     let mut bytes = serde_json::to_vec_pretty(&document).unwrap_or_default();
     bytes.push(b'\n');
@@ -412,5 +436,106 @@ mod offline_instance_tests {
         assert_eq!(policy["version"], 1);
         assert_eq!(policy["offline_when_unreachable"], false, "off by default");
         drop(built);
+    }
+}
+
+#[cfg(test)]
+mod failover_endpoints_tests {
+    use std::path::PathBuf;
+
+    use mw_core::config::{ClientDiscoveryEndpoint, ModelWardenConfig};
+    use mw_core::sensitive_file::{private_test_tempdir, write_sensitive_file_sync};
+    use serde_json::{Value, json};
+
+    use super::{CLIENT_DISCOVERY_FILE_NAME, ClientDiscovery};
+
+    #[test]
+    fn default_empty_failover_endpoints_emits_single_primary_endpoint() {
+        let directory = private_test_tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let config = ModelWardenConfig::default_valid();
+        let discovery = ClientDiscovery::default();
+        discovery.start(&config_path, &config);
+
+        let path = directory.path().join(CLIENT_DISCOVERY_FILE_NAME);
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["base_url"], "http://127.0.0.1:3758");
+        assert_eq!(document["client_key"], json!({"kind": "none"}));
+        let endpoints = document["endpoints"].as_array().expect("endpoints array");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(
+            endpoints[0],
+            json!({
+                "base_url": "http://127.0.0.1:3758",
+                "priority": 1,
+                "client_key": {"kind": "none"},
+            })
+        );
+    }
+
+    #[test]
+    fn configured_standbys_preserve_coordinates_without_copying_secret_contents() {
+        let directory = private_test_tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let key_file = directory.path().join("standby.key");
+        let secret_sentinel = "mw-standby-secret-never-copy-into-client-json";
+        write_sensitive_file_sync(&key_file, secret_sentinel.as_bytes()).unwrap();
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.proxy.port = 3758;
+        config.proxy.client_discovery.failover_endpoints = vec![
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby-1.example.test:3758".into(),
+                priority: 2,
+                ca_cert_path: Some(PathBuf::from("/etc/modelwarden/standby-ca.pem")),
+                api_key_file: Some(key_file.clone()),
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "http://127.0.0.1:3759".into(),
+                priority: 3,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+        ];
+
+        let discovery = ClientDiscovery::default();
+        discovery.start(&config_path, &config);
+
+        let path = directory.path().join(CLIENT_DISCOVERY_FILE_NAME);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains(secret_sentinel),
+            "client.json must never inline contents of standby api_key_file"
+        );
+        let document: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(document["base_url"], "http://127.0.0.1:3758");
+        let endpoints = document["endpoints"].as_array().expect("endpoints array");
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(
+            endpoints[0],
+            json!({
+                "base_url": "http://127.0.0.1:3758",
+                "priority": 1,
+                "client_key": {"kind": "none"},
+            })
+        );
+        assert_eq!(
+            endpoints[1],
+            json!({
+                "base_url": "https://standby-1.example.test:3758",
+                "priority": 2,
+                "ca_cert_path": "/etc/modelwarden/standby-ca.pem",
+                "client_key": {"kind": "file", "path": key_file},
+            })
+        );
+        assert_eq!(
+            endpoints[2],
+            json!({
+                "base_url": "http://127.0.0.1:3759",
+                "priority": 3,
+            })
+        );
+        assert!(endpoints[2].get("ca_cert_path").is_none());
+        assert!(endpoints[2].get("client_key").is_none());
     }
 }

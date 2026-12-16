@@ -296,6 +296,27 @@ pub struct SessionModesConfig {
     pub offline_when_unreachable: bool,
 }
 
+fn default_failover_endpoint_priority() -> u32 {
+    2
+}
+
+/// Standby ModelWarden proxy endpoint published inside `client.json`'s
+/// `endpoints` array for host-plugin multi-endpoint failover.
+///
+/// Only file coordinates (`ca_cert_path`, `api_key_file`) are permitted here;
+/// inline secrets are rejected via `#[serde(deny_unknown_fields)]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientDiscoveryEndpoint {
+    pub base_url: String,
+    #[serde(default = "default_failover_endpoint_priority")]
+    pub priority: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+}
+
 /// Owner-only file that tells local client plugins where this proxy listens
 /// and where its client key lives. It never grants access by itself: it holds
 /// a key only when the operator configuration already stores that key inline.
@@ -307,6 +328,10 @@ pub struct ClientDiscoveryConfig {
     /// Explicit file path. Omitted means `client.json` beside the config file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// Optional standby proxy endpoints published in `client.json`'s
+    /// `endpoints` array after this proxy's own primary entry (priority 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failover_endpoints: Vec<ClientDiscoveryEndpoint>,
 }
 
 fn default_client_discovery_enabled() -> bool {
@@ -318,14 +343,75 @@ impl Default for ClientDiscoveryConfig {
         Self {
             enabled: default_client_discovery_enabled(),
             path: None,
+            failover_endpoints: Vec::new(),
         }
     }
 }
 
 impl ClientDiscoveryConfig {
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        self.enabled && self.path.is_none() && self.failover_endpoints.is_empty()
     }
+
+    /// Validate configured standby discovery endpoints.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (index, endpoint) in self.failover_endpoints.iter().enumerate() {
+            let prefix = format!("proxy.client_discovery.failover_endpoints[{index}]");
+            if endpoint.priority == 0 {
+                errors.push(format!("{prefix}.priority must be >= 1"));
+            }
+            if endpoint
+                .base_url
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                errors.push(format!(
+                    "{prefix}.base_url must not contain whitespace or control characters"
+                ));
+            } else if !(endpoint.base_url.starts_with("http://")
+                || endpoint.base_url.starts_with("https://"))
+            {
+                errors.push(format!(
+                    "{prefix}.base_url must start with http:// or https://"
+                ));
+            } else {
+                match url::Url::parse(&endpoint.base_url) {
+                    Ok(parsed) => {
+                        if parsed.host_str().is_none_or(str::is_empty) {
+                            errors.push(format!("{prefix}.base_url must include a non-empty host"));
+                        }
+                        if !parsed.username().is_empty() || parsed.password().is_some() {
+                            errors.push(format!(
+                                "{prefix}.base_url must not contain embedded credentials"
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        errors.push(format!("{prefix}.base_url is not a valid HTTP(S) URL"));
+                    }
+                }
+            }
+            if let Some(ca_cert_path) = &endpoint.ca_cert_path
+                && is_empty_or_invalid_path(ca_cert_path)
+            {
+                errors.push(format!("{prefix}.ca_cert_path must not be empty"));
+            }
+            if let Some(api_key_file) = &endpoint.api_key_file
+                && is_empty_or_invalid_path(api_key_file)
+            {
+                errors.push(format!("{prefix}.api_key_file must not be empty"));
+            }
+        }
+        errors
+    }
+}
+
+fn is_empty_or_invalid_path(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty()
+        || path
+            .to_str()
+            .is_some_and(|text| text.trim().is_empty() || text.contains('\0'))
 }
 
 impl Default for ProxyConfig {
@@ -588,6 +674,146 @@ mod tests {
             serde_json::from_str::<ProxyConfig>(r#"{"client_discovery":{"enable":false}}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn client_discovery_failover_endpoints_round_trip_and_reject_unknown_fields() {
+        use std::path::PathBuf;
+
+        use super::ClientDiscoveryEndpoint;
+        use crate::config::{ModelWardenConfig, validate_config};
+
+        let empty_custom: ProxyConfig =
+            serde_json::from_str(r#"{"client_discovery":{"enabled":false}}"#).unwrap();
+        assert!(empty_custom.client_discovery.failover_endpoints.is_empty());
+        let saved_empty = serde_json::to_value(&empty_custom).unwrap();
+        assert!(
+            saved_empty["client_discovery"]
+                .get("failover_endpoints")
+                .is_none(),
+            "empty failover_endpoints must be omitted from saved config"
+        );
+
+        let with_standbys: ProxyConfig = serde_json::from_str(
+            r#"{
+                "client_discovery": {
+                    "failover_endpoints": [
+                        {
+                            "base_url": "https://standby-1.example.test:3758",
+                            "ca_cert_path": "/etc/modelwarden/standby-ca.pem",
+                            "api_key_file": "/etc/modelwarden/standby.key"
+                        },
+                        {
+                            "base_url": "http://127.0.0.1:3759",
+                            "priority": 3
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!with_standbys.client_discovery.is_default());
+        assert_eq!(with_standbys.client_discovery.failover_endpoints.len(), 2);
+        assert_eq!(
+            with_standbys.client_discovery.failover_endpoints[0],
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby-1.example.test:3758".into(),
+                priority: 2,
+                ca_cert_path: Some(PathBuf::from("/etc/modelwarden/standby-ca.pem")),
+                api_key_file: Some(PathBuf::from("/etc/modelwarden/standby.key")),
+            }
+        );
+        assert_eq!(
+            with_standbys.client_discovery.failover_endpoints[1],
+            ClientDiscoveryEndpoint {
+                base_url: "http://127.0.0.1:3759".into(),
+                priority: 3,
+                ca_cert_path: None,
+                api_key_file: None,
+            }
+        );
+
+        let saved = serde_json::to_string(&with_standbys).unwrap();
+        let round_tripped: ProxyConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            round_tripped.client_discovery,
+            with_standbys.client_discovery
+        );
+        let saved_value = serde_json::to_value(&with_standbys).unwrap();
+        assert!(
+            saved_value["client_discovery"]["failover_endpoints"][1]
+                .get("ca_cert_path")
+                .is_none()
+        );
+        assert!(
+            saved_value["client_discovery"]["failover_endpoints"][1]
+                .get("api_key_file")
+                .is_none()
+        );
+
+        assert!(
+            serde_json::from_str::<ProxyConfig>(
+                r#"{"client_discovery":{"failover_endpoints":[{"base_url":"https://standby.example.test","api_key":"inline-secret"}]}}"#
+            )
+            .is_err(),
+            "unknown fields (including inline secrets) must be rejected"
+        );
+
+        let mut valid_cfg = ModelWardenConfig::default_valid();
+        valid_cfg.proxy = with_standbys;
+        assert!(validate_config(&valid_cfg).is_ok());
+
+        for bad in [
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test".into(),
+                priority: 0,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "ws://standby.example.test".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "https://".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test/ path".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test\n".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test".into(),
+                priority: 2,
+                ca_cert_path: Some(PathBuf::from("")),
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: Some(PathBuf::from("   ")),
+            },
+        ] {
+            let mut bad_cfg = ModelWardenConfig::default_valid();
+            bad_cfg.proxy.client_discovery.failover_endpoints = vec![bad.clone()];
+            assert!(
+                validate_config(&bad_cfg).is_err(),
+                "invalid failover endpoint must be rejected: {bad:?}"
+            );
+        }
     }
 
     /// Offline while ModelWarden is down is an operator opt-in (Coordinator

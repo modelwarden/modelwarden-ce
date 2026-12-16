@@ -57,12 +57,14 @@ Invariants (tests: tests/test_hooks_mode.py):
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
 import os
 import re
 import socket
+import ssl
 import stat
 import sys
 import threading
@@ -93,6 +95,11 @@ HOOK_BUDGET_MAX_AGE_SECONDS = 7 * 24 * 3600
 # The most a PreToolUse run waits, after its answer is written, for the kept T's write.
 HOOK_BUDGET_WRITE_WAIT_SECONDS = 0.25
 OUTCOME_TIMEOUT_SECONDS = 2.0
+DEFAULT_CONNECT_TIMEOUT_MS = 1000
+DEFAULT_FAILOVER_COOLDOWN_MS = 15000
+ENDPOINT_HEALTH_FILE = "endpoint-health.json"
+ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024
+CA_CERT_MAX_BYTES = 256 * 1024
 MAX_STATE_BYTES = 64 * 1024
 MAX_KEY_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -782,6 +789,425 @@ def _codex_hooks_installed_in_config(home: Path) -> bool:
         os.close(descriptor)
 
 
+def normalize_base_url(raw: str) -> str:
+    base = raw.strip().rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _normalize_priority(value: Any, fallback: int = 1) -> int:
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, int) and value >= 1:
+        return value
+    return fallback
+
+
+def fnv1a_32(text: str | None) -> int:
+    """Deterministic 32-bit FNV-1a hash over UTF-8 bytes (matches JS/TS plugins bit-for-bit)."""
+    data = (text if isinstance(text, str) else "").encode("utf-8")
+    h = 0x811C9DC5
+    for byte in data:
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def endpoint_health_file_path(env: Mapping[str, str]) -> Path | None:
+    directory = session_mode_dir(env)
+    return directory / ENDPOINT_HEALTH_FILE if directory is not None else None
+
+
+def read_endpoint_health(env: Mapping[str, str]) -> dict[str, Any]:
+    """Read local owner-only endpoint-health.json (O_NOFOLLOW, regular file, 0600, <= 16 KiB)."""
+    empty: dict[str, Any] = {"version": 1, "unhealthy": {}}
+    path = endpoint_health_file_path(env)
+    if path is None:
+        return empty
+    try:
+        text = _owned_private_text(path, ENDPOINT_HEALTH_MAX_BYTES, private=True)
+        if len(text.encode("utf-8")) > ENDPOINT_HEALTH_MAX_BYTES:
+            return empty
+        doc = json.loads(text)
+        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("unhealthy"), dict):
+            return empty
+        unhealthy: dict[str, dict[str, int]] = {}
+        for key, entry in doc["unhealthy"].items():
+            if (
+                isinstance(key, str)
+                and key
+                and isinstance(entry, dict)
+                and isinstance(entry.get("unhealthy_until_ms"), int)
+                and not isinstance(entry.get("unhealthy_until_ms"), bool)
+                and entry["unhealthy_until_ms"] > 0
+            ):
+                unhealthy[key] = {"unhealthy_until_ms": entry["unhealthy_until_ms"]}
+        return {"version": 1, "unhealthy": unhealthy}
+    except Exception:  # noqa: BLE001 - corrupt/symlink/missing cache never fails the hook
+        return empty
+
+
+def write_endpoint_health(
+    state: Mapping[str, Any],
+    env: Mapping[str, str],
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    """Atomically write endpoint-health.json (0600) via temp+rename; swallows all errors."""
+    path = endpoint_health_file_path(env)
+    if path is None:
+        return False
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if _on_windows():
+            if windows_directory_refusal(path.parent, private=False) is not None:
+                return False
+        else:
+            dir_info = os.lstat(path.parent)
+            if not stat.S_ISDIR(dir_info.st_mode):
+                return False
+            if hasattr(os, "getuid") and (dir_info.st_uid != os.getuid() or (dir_info.st_mode & 0o022)):
+                return False
+            try:
+                target_info = os.lstat(path)
+                if stat.S_ISLNK(target_info.st_mode) or not stat.S_ISREG(target_info.st_mode):
+                    return False
+                if hasattr(os, "getuid") and target_info.st_uid != os.getuid():
+                    return False
+            except FileNotFoundError:
+                pass
+        raw_unhealthy = state.get("unhealthy") if isinstance(state, Mapping) else {}
+        unhealthy: dict[str, dict[str, int]] = {}
+        if isinstance(raw_unhealthy, Mapping):
+            for key, entry in raw_unhealthy.items():
+                if (
+                    isinstance(key, str)
+                    and key
+                    and isinstance(entry, Mapping)
+                    and isinstance(entry.get("unhealthy_until_ms"), int)
+                    and not isinstance(entry.get("unhealthy_until_ms"), bool)
+                    and entry["unhealthy_until_ms"] > 0
+                    and (now_ms is None or entry["unhealthy_until_ms"] > now_ms)
+                ):
+                    unhealthy[key] = {"unhealthy_until_ms": entry["unhealthy_until_ms"]}
+        serialized = json.dumps({"version": 1, "unhealthy": unhealthy}, separators=(",", ":")).encode("utf-8")
+        if len(serialized) > ENDPOINT_HEALTH_MAX_BYTES:
+            return False
+        temporary = path.parent / f".{ENDPOINT_HEALTH_FILE}.{os.getpid()}.{int(time.time() * 1000)}.{os.urandom(4).hex()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temporary, flags, 0o600)
+        try:
+            if not _on_windows() and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(serialized)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(temporary, path)
+        temporary = None
+        return True
+    except Exception:  # noqa: BLE001 - health cache write must never fail a hook
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        return False
+
+
+def mark_endpoint_unhealthy(
+    base_url: str,
+    env: Mapping[str, str],
+    *,
+    now_ms: int | None = None,
+    cooldown_ms: int = DEFAULT_FAILOVER_COOLDOWN_MS,
+) -> bool:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    key = normalize_base_url(base_url)
+    health = read_endpoint_health(env)
+    health["unhealthy"][key] = {"unhealthy_until_ms": now_val + max(1, int(cooldown_ms))}
+    return write_endpoint_health(health, env, now_ms=now_val)
+
+
+def clear_endpoint_unhealthy(
+    base_url: str,
+    env: Mapping[str, str],
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    key = normalize_base_url(base_url)
+    health = read_endpoint_health(env)
+    if key not in health["unhealthy"]:
+        return False
+    del health["unhealthy"][key]
+    return write_endpoint_health(health, env, now_ms=now_val)
+
+
+def order_endpoints(
+    endpoints: list[dict[str, Any]],
+    *,
+    session_id: str | None = None,
+    conversation_id: str | None = None,
+    health_state: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Partition endpoints into ready vs cooling-down, order by ascending priority,
+    and rotate equal-priority groups deterministically via 32-bit FNV-1a."""
+    if not endpoints:
+        return []
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    unhealthy = health_state.get("unhealthy") if isinstance(health_state, Mapping) and isinstance(health_state.get("unhealthy"), Mapping) else {}
+    sticky_key = session_id if isinstance(session_id, str) and session_id else (conversation_id if isinstance(conversation_id, str) else "")
+    ready: list[dict[str, Any]] = []
+    cooling: list[dict[str, Any]] = []
+    for ep in endpoints:
+        if not isinstance(ep, dict):
+            continue
+        raw_url = ep.get("base_url") or ep.get("baseUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        norm = normalize_base_url(raw_url)
+        record = unhealthy.get(norm)
+        until = record.get("unhealthy_until_ms") if isinstance(record, Mapping) else None
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and now_val < until:
+            cooling.append(ep)
+        else:
+            ready.append(ep)
+
+    def _order_partition(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for item in items:
+            p = _normalize_priority(item.get("priority"), 1)
+            groups.setdefault(p, []).append(item)
+        out: list[dict[str, Any]] = []
+        for p in sorted(groups):
+            group = groups[p]
+            if len(group) <= 1:
+                out.extend(group)
+            else:
+                start = fnv1a_32(sticky_key) % len(group)
+                out.extend(group[start:] + group[:start])
+        return out
+
+    return _order_partition(ready) + _order_partition(cooling)
+
+
+orderEndpoints = order_endpoints
+
+
+def resolve_connect_timeout_ms(env: Mapping[str, str], state: Mapping[str, Any] | None = None) -> int:
+    raw: Any = (env.get("MODELWARDEN_CONNECT_TIMEOUT_MS") or "").strip()
+    if not raw and isinstance(state, Mapping):
+        raw = state.get("connect_timeout_ms") if state.get("connect_timeout_ms") is not None else state.get("connectTimeoutMs")
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return DEFAULT_CONNECT_TIMEOUT_MS
+    try:
+        num = int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_CONNECT_TIMEOUT_MS
+    if num <= 0:
+        return DEFAULT_CONNECT_TIMEOUT_MS
+    return min(max(1, num), 60_000)
+
+
+def resolve_failover_cooldown_ms(env: Mapping[str, str], state: Mapping[str, Any] | None = None) -> int:
+    raw: Any = (env.get("MODELWARDEN_FAILOVER_COOLDOWN_MS") or "").strip()
+    if not raw and isinstance(state, Mapping):
+        raw = state.get("failover_cooldown_ms") if state.get("failover_cooldown_ms") is not None else state.get("failoverCooldownMs")
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return DEFAULT_FAILOVER_COOLDOWN_MS
+    try:
+        num = int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_FAILOVER_COOLDOWN_MS
+    if num <= 0:
+        return DEFAULT_FAILOVER_COOLDOWN_MS
+    return min(max(1, num), 3_600_000)
+
+
+def load_ca_cert(spec: str | None) -> ssl.SSLContext | None:
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+    trimmed = spec.strip()
+    if trimmed.startswith("-----") and "CERTIFICATE" in trimmed:
+        if len(trimmed.encode("utf-8")) > CA_CERT_MAX_BYTES:
+            raise HookFailure("CA certificate is too large")
+        try:
+            return ssl.create_default_context(cadata=trimmed)
+        except ssl.SSLError as error:
+            raise HookFailure(f"invalid CA certificate: {error}") from error
+    path = Path(trimmed).expanduser()
+    descriptor = _open_owned_file(path)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise HookFailure("CA certificate is not a regular file")
+        if _on_windows():
+            refusal = windows_descriptor_refusal(path.name, descriptor, private=False)
+            if refusal is not None:
+                raise HookFailure(refusal)
+        else:
+            if hasattr(os, "getuid") and info.st_uid not in (os.getuid(), 0):
+                raise HookFailure("CA certificate is owned by another user")
+            if info.st_mode & 0o022:
+                raise HookFailure("CA certificate is writable by other users")
+        if info.st_size > CA_CERT_MAX_BYTES:
+            raise HookFailure("CA certificate is too large")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            pem = handle.read(CA_CERT_MAX_BYTES + 1).decode("utf-8").strip()
+        if not pem:
+            raise HookFailure("CA certificate file is empty")
+        try:
+            return ssl.create_default_context(cadata=pem)
+        except ssl.SSLError as error:
+            raise HookFailure(f"invalid CA certificate: {error}") from error
+    except UnicodeDecodeError as error:
+        raise HookFailure("CA certificate is not UTF-8") from error
+    finally:
+        os.close(descriptor)
+
+
+def _process_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _endpoint_key_spec(entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(entry, Mapping):
+        return None
+    inline = (entry.get("apiKey") or entry.get("api_key") or "").strip() if isinstance(entry.get("apiKey") or entry.get("api_key"), str) else ""
+    if inline:
+        return {"kind": "inline", "value": inline}
+    key_file = entry.get("apiKeyFile") or entry.get("api_key_file")
+    if isinstance(key_file, str) and key_file.strip():
+        return {"kind": "file", "path": key_file.strip()}
+    ck = entry.get("client_key") or entry.get("clientKey")
+    if isinstance(ck, Mapping):
+        return dict(ck)
+    return None
+
+
+def _resolve_key_spec(spec: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(spec, Mapping):
+        return None
+    kind = spec.get("kind")
+    if kind == "inline":
+        val = spec.get("value")
+        return val.strip() if isinstance(val, str) and val.strip() else None
+    if kind == "file":
+        path_str = spec.get("path")
+        if not isinstance(path_str, str) or not path_str.strip():
+            raise HookFailure("the endpoint's client key file path is empty")
+        value = _owned_private_text(Path(path_str).expanduser(), MAX_KEY_BYTES, private=True).splitlines()
+        first = next((line.strip() for line in value if line.strip()), "")
+        if not first:
+            raise HookFailure("the endpoint's client key file is empty")
+        return first
+    return None
+
+
+def _parse_endpoints_list(
+    raw_list: Any,
+    *,
+    sticky: bool = False,
+    global_ca: str | None = None,
+    global_key_spec: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_list, list) or not raw_list:
+        return []
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, Mapping):
+            continue
+        raw_url = item.get("base_url") if isinstance(item.get("base_url"), str) else item.get("baseUrl")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        if not inspect_destination(raw_url)["comparable"]:
+            continue
+        norm = normalize_base_url(raw_url)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        default_priority = 1 if sticky else len(out) + 1
+        priority = _normalize_priority(item.get("priority"), default_priority)
+        ca_raw = item.get("ca_cert_path") or item.get("caCert") or item.get("ca_cert") or item.get("caCertPath")
+        ca_cert = ca_raw.strip() if isinstance(ca_raw, str) and ca_raw.strip() else global_ca
+        key_spec = _endpoint_key_spec(item) or global_key_spec
+        out.append({"base_url": norm, "priority": priority, "ca_cert": ca_cert, "key_spec": key_spec})
+    return out
+
+
+def read_discovery(env: Mapping[str, str]) -> dict[str, Any]:
+    path = discovery_file_path(env)
+    if path is None:
+        return {}
+    try:
+        doc = json.loads(_owned_private_text(path, MAX_STATE_BYTES, private=False))
+    except (HookFailure, ValueError, OSError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        return {}
+    top_ca_raw = doc.get("ca_cert_path") or doc.get("caCert")
+    top_ca = top_ca_raw.strip() if isinstance(top_ca_raw, str) and top_ca_raw.strip() else None
+    top_key = doc.get("client_key") if isinstance(doc.get("client_key"), dict) else None
+    endpoints = _parse_endpoints_list(doc.get("endpoints"), global_ca=top_ca, global_key_spec=top_key)
+    if endpoints:
+        pid = doc.get("pid")
+        if pid is not None:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                return {}
+            if len(endpoints) == 1 and not _process_is_alive(pid):
+                return {}
+        elif len(endpoints) == 1:
+            return {}
+        return {"base_url": endpoints[0]["base_url"], "endpoints": endpoints, "ca_cert": top_ca, "client_key": top_key}
+    base_url = doc.get("base_url")
+    pid = doc.get("pid")
+    if (
+        not isinstance(base_url, str)
+        or not inspect_destination(base_url)["comparable"]
+        or not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or not _process_is_alive(pid)
+    ):
+        return {}
+    norm = normalize_base_url(base_url)
+    return {
+        "base_url": norm,
+        "endpoints": [{"base_url": norm, "priority": 1, "ca_cert": top_ca, "key_spec": top_key}],
+        "ca_cert": top_ca,
+        "client_key": top_key,
+    }
+
+
+def _read_settings_file(env: Mapping[str, str]) -> dict[str, Any] | None:
+    raw_path = (env.get("MODELWARDEN_SETTINGS_FILE") or "").strip()
+    if not raw_path:
+        return None
+    try:
+        doc = json.loads(_owned_private_text(Path(raw_path).expanduser(), MAX_STATE_BYTES, private=False))
+        return doc if isinstance(doc, dict) else None
+    except (HookFailure, ValueError, OSError):
+        return None
+
+
 def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
     """The hooks-mode state the controller wrote, or None when hooks mode is not enabled."""
     home = codex_home(env)
@@ -800,13 +1226,104 @@ def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
         raise HookFailure("the hooks-mode state is not valid JSON") from error
     if not isinstance(state, dict) or state.get("schema_version") != 1 or state.get("mode") not in ("hooks", "both"):
         raise HookFailure("the hooks-mode state is invalid")
-    base_url = state.get("base_url")
-    if not isinstance(base_url, str):
-        raise HookFailure("the hooks-mode state has no proxy address")
-    if not inspect_destination(base_url)["comparable"]:
-        raise HookFailure("the hooks-mode proxy address is invalid")
-    base = base_url.rstrip("/")
-    state["base_url"] = base[:-3] if base.endswith("/v1") else base
+
+    settings_file_doc = _read_settings_file(env)
+    env_lb = (env.get("MODELWARDEN_LOAD_BALANCE") or "").strip().lower()
+    state_lb_raw = state.get("load_balance") or state.get("loadBalance") or ""
+    state_lb = state_lb_raw.strip().lower() if isinstance(state_lb_raw, str) else ""
+    sticky_env = env_lb == "sticky"
+    sticky_state = (env_lb or state_lb) == "sticky"
+
+    ca_candidates = (
+        env.get("MODELWARDEN_CA_CERT"),
+        env.get("MODELWARDEN_CA_CERT_PATH"),
+        settings_file_doc.get("ca_cert_path") if settings_file_doc else None,
+        settings_file_doc.get("caCert") if settings_file_doc else None,
+        state.get("ca_cert_path"),
+        state.get("caCert"),
+    )
+    global_ca = next((val.strip() for val in ca_candidates if isinstance(val, str) and val.strip()), None)
+    state_global_key = _endpoint_key_spec(state)
+    settings_global_key = _endpoint_key_spec(settings_file_doc) if settings_file_doc else None
+
+    explicit_url = (env.get("MODELWARDEN_URL") or env.get("MODELWARDEN_BASE_URL") or "").strip()
+    explicit_urls_raw = (env.get("MODELWARDEN_URLS") or "").strip()
+    endpoints: list[dict[str, Any]] = []
+
+    if explicit_url:
+        if not inspect_destination(explicit_url)["comparable"]:
+            raise HookFailure("the hooks-mode proxy address is invalid")
+        endpoints = [{"base_url": normalize_base_url(explicit_url), "priority": 1, "ca_cert": global_ca, "key_spec": None}]
+    elif explicit_urls_raw:
+        seen: set[str] = set()
+        for raw_piece in explicit_urls_raw.split(","):
+            piece = raw_piece.strip()
+            if not piece:
+                continue
+            if not inspect_destination(piece)["comparable"]:
+                raise HookFailure("the hooks-mode proxy address is invalid")
+            norm = normalize_base_url(piece)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            priority = 1 if sticky_env else len(endpoints) + 1
+            endpoints.append({"base_url": norm, "priority": priority, "ca_cert": global_ca, "key_spec": None})
+        if not endpoints:
+            raise HookFailure("the hooks-mode state has no proxy address")
+    else:
+        if settings_file_doc and isinstance(settings_file_doc.get("endpoints"), list):
+            sf_lb_raw = settings_file_doc.get("load_balance") or settings_file_doc.get("loadBalance") or ""
+            sf_lb = sf_lb_raw.strip().lower() if isinstance(sf_lb_raw, str) else ""
+            endpoints = _parse_endpoints_list(
+                settings_file_doc.get("endpoints"),
+                sticky=(env_lb or sf_lb) == "sticky",
+                global_ca=global_ca,
+                global_key_spec=settings_global_key or state_global_key,
+            )
+        if not endpoints and isinstance(state.get("endpoints"), list):
+            endpoints = _parse_endpoints_list(
+                state.get("endpoints"),
+                sticky=sticky_state,
+                global_ca=global_ca,
+                global_key_spec=state_global_key,
+            )
+        if not endpoints:
+            discovery = read_discovery(env)
+            state_base_raw = state.get("base_url")
+            if isinstance(state_base_raw, str) and state_base_raw.strip():
+                if not inspect_destination(state_base_raw)["comparable"]:
+                    raise HookFailure("the hooks-mode proxy address is invalid")
+                norm_state_base = normalize_base_url(state_base_raw)
+                disc_eps = discovery.get("endpoints") or []
+                if len(disc_eps) >= 2 and any(ep["base_url"] == norm_state_base for ep in disc_eps):
+                    endpoints = [
+                        {
+                            "base_url": ep["base_url"],
+                            "priority": ep["priority"],
+                            "ca_cert": ep.get("ca_cert") or global_ca,
+                            "key_spec": ep.get("key_spec") or state_global_key,
+                        }
+                        for ep in disc_eps
+                    ]
+                else:
+                    endpoints = [{"base_url": norm_state_base, "priority": 1, "ca_cert": global_ca, "key_spec": state_global_key}]
+            elif discovery.get("endpoints"):
+                endpoints = [
+                    {
+                        "base_url": ep["base_url"],
+                        "priority": ep["priority"],
+                        "ca_cert": ep.get("ca_cert") or global_ca,
+                        "key_spec": ep.get("key_spec") or state_global_key,
+                    }
+                    for ep in discovery["endpoints"]
+                ]
+            else:
+                raise HookFailure("the hooks-mode state has no proxy address")
+
+    state["endpoints"] = endpoints
+    state["base_url"] = endpoints[0]["base_url"]
+    state["connect_timeout_ms"] = resolve_connect_timeout_ms(env, settings_file_doc or state)
+    state["failover_cooldown_ms"] = resolve_failover_cooldown_ms(env, settings_file_doc or state)
     timeout = state.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     state["timeout_seconds"] = (
         min(float(timeout), MAX_TIMEOUT_SECONDS)
@@ -938,10 +1455,14 @@ def fail_open_requested(env: Mapping[str, str], state: Mapping[str, Any] | None)
     return bool(state and state.get("fail_open") is True)
 
 
-def client_key(env: Mapping[str, str]) -> str | None:
+def client_key(env: Mapping[str, str], *, endpoint: Mapping[str, Any] | None = None) -> str | None:
     explicit = (env.get("MODELWARDEN_CLIENT_API_KEY") or "").strip()
     if explicit:
         return explicit
+    if isinstance(endpoint, Mapping):
+        ep_key = _resolve_key_spec(endpoint.get("key_spec"))
+        if ep_key:
+            return ep_key
     managed = codex_home(env) / "modelwarden"
     for name in KEY_FILES:
         path = managed / name
@@ -1137,6 +1658,92 @@ def with_soft_restart_retry(
             attempt += 1
 
 
+_FAILOVER_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ETIMEDOUT", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ECONNABORTED", None),
+    )
+    if code is not None
+)
+
+
+def is_failover_eligible_error(error: BaseException, *, response_received: bool = False) -> bool:
+    if response_received or isinstance(error, HookFailure):
+        return False
+    if isinstance(
+        error,
+        (
+            ConnectionRefusedError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            TimeoutError,
+            socket.timeout,
+            http.client.RemoteDisconnected,
+        ),
+    ):
+        return True
+    if isinstance(error, OSError) and error.errno in _FAILOVER_ERRNOS:
+        return True
+    return False
+
+
+def _has_valid_modelwarden_body(body: bytes) -> bool:
+    if not body:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("decision") in ("allow", "deny", "ask", "none"):
+        return True
+    if parsed.get("answer") in ("allow", "deny", "wait", "queued"):
+        return True
+    if isinstance(parsed.get("ok"), bool):
+        return True
+    return False
+
+
+def is_failover_eligible_response(status: int, body: bytes) -> bool:
+    if status not in (502, 503, 504):
+        return False
+    return not _has_valid_modelwarden_body(body)
+
+
+def _open_http_connection(
+    base_url: str,
+    timeout: float,
+    *,
+    connect_timeout: float | None = None,
+    ca_cert: str | None = None,
+) -> tuple[http.client.HTTPConnection, str]:
+    if not inspect_destination(base_url)["comparable"]:
+        raise HookFailure("the hooks-mode proxy address is invalid")
+    target = urlsplit(base_url)
+    effective_connect = min(connect_timeout, timeout) if connect_timeout is not None and connect_timeout > 0 else timeout
+    if target.scheme == "https":
+        ssl_context = load_ca_cert(ca_cert)
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            target.hostname, target.port, timeout=effective_connect, context=ssl_context
+        )
+    else:
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=effective_connect)
+    try:
+        connection.connect()
+        if connection.sock is not None:
+            connection.sock.settimeout(timeout)
+    except BaseException:
+        connection.close()
+        raise
+    return connection, target.path.rstrip("/")
+
+
 def post_json(
     base_url: str,
     path: str,
@@ -1145,13 +1752,12 @@ def post_json(
     timeout: float,
     extra_headers: Mapping[str, str] | None = None,
     _state: dict[str, bool] | None = None,
+    *,
+    connect_timeout: float | None = None,
+    ca_cert: str | None = None,
 ) -> tuple[int, bytes]:
-    """One HTTP request with a hard deadline. Returns (status, body)."""
-    if not inspect_destination(base_url)["comparable"]:
-        raise HookFailure("the hooks-mode proxy address is invalid")
-    target = urlsplit(base_url)
-    connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(target.hostname, target.port, timeout=timeout)
+    """One HTTP request with a fast connect timeout and full response deadline. Returns (status, body)."""
+    connection, prefix = _open_http_connection(base_url, timeout, connect_timeout=connect_timeout, ca_cert=ca_cert)
     try:
         payload = json.dumps(body, ensure_ascii=True).encode("ascii")
         headers: dict[str, str] = {}
@@ -1164,7 +1770,7 @@ def post_json(
         headers["Content-Length"] = str(len(payload))
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        connection.request("POST", path, body=payload, headers=headers)
+        connection.request("POST", f"{prefix}{path}", body=payload, headers=headers)
         response = connection.getresponse()
         if _state is not None:
             _state["response_received"] = True
@@ -1174,6 +1780,107 @@ def post_json(
         return response.status, data
     finally:
         connection.close()
+
+
+def _state_endpoints(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = state.get("endpoints")
+    if isinstance(raw, list) and raw:
+        return [ep for ep in raw if isinstance(ep, dict) and isinstance(ep.get("base_url"), str)]
+    return [{"base_url": state["base_url"], "priority": 1, "ca_cert": state.get("ca_cert_path") or state.get("caCert"), "key_spec": None}]
+
+
+def request_with_failover(
+    state: Mapping[str, Any],
+    env: Mapping[str, str],
+    method: str,
+    path: str,
+    *,
+    body: Mapping[str, Any] | None = None,
+    build_body: Any = None,
+    session_id: str | None = None,
+    timeout: float | None = None,
+    deadline: float | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+    retry_ms: Any = None,
+    soft_restart_retry: bool = False,
+    with_auth: bool = True,
+) -> tuple[int, bytes, dict[str, Any]]:
+    endpoints = _state_endpoints(state)
+    connect_timeout_s = resolve_connect_timeout_ms(env, state) / 1000.0
+    cooldown_ms = resolve_failover_cooldown_ms(env, state)
+
+    def _remaining() -> float:
+        if deadline is not None:
+            return max(0.5, deadline - time.monotonic()) + 2.0
+        return float(timeout if timeout is not None else DEFAULT_TIMEOUT_SECONDS)
+
+    def _call_one(ep: dict[str, Any], attempt_state: dict[str, bool]) -> tuple[int, bytes]:
+        key = client_key(env, endpoint=ep) if with_auth else None
+        req_timeout = _remaining()
+        if method == "GET":
+            return get_json(
+                ep["base_url"],
+                path,
+                key,
+                req_timeout,
+                _state=attempt_state,
+                connect_timeout=connect_timeout_s,
+                ca_cert=ep.get("ca_cert"),
+            )
+        req_body = build_body(deadline) if build_body is not None else (body if body is not None else {})
+        return post_json(
+            ep["base_url"],
+            path,
+            req_body,
+            key,
+            req_timeout,
+            extra_headers=extra_headers,
+            _state=attempt_state,
+            connect_timeout=connect_timeout_s,
+            ca_cert=ep.get("ca_cert"),
+        )
+
+    if len(endpoints) <= 1:
+        ep = endpoints[0]
+        if soft_restart_retry:
+            status, data = with_soft_restart_retry(
+                lambda _idx, st: _call_one(ep, st),
+                deadline=deadline,
+                retry_ms=retry_ms,
+                env=env,
+            )
+        else:
+            status, data = _call_one(ep, {"response_received": False})
+        return status, data, ep
+
+    health = read_endpoint_health(env)
+    ordered = order_endpoints(endpoints, session_id=session_id, health_state=health, now_ms=int(time.time() * 1000))
+    last_error: BaseException | None = None
+    last_response: tuple[int, bytes, dict[str, Any]] | None = None
+
+    for candidate in ordered:
+        attempt_state: dict[str, bool] = {"response_received": False}
+        try:
+            status, data = _call_one(candidate, attempt_state)
+        except Exception as error:  # noqa: BLE001
+            if is_failover_eligible_error(error, response_received=attempt_state.get("response_received", False)):
+                mark_endpoint_unhealthy(candidate["base_url"], env, cooldown_ms=cooldown_ms)
+                last_error = error
+                continue
+            raise
+        if is_failover_eligible_response(status, data):
+            mark_endpoint_unhealthy(candidate["base_url"], env, cooldown_ms=cooldown_ms)
+            last_response = (status, data, candidate)
+            continue
+        if status == 200 or _has_valid_modelwarden_body(data):
+            clear_endpoint_unhealthy(candidate["base_url"], env)
+        return status, data, candidate
+
+    if last_response is not None:
+        return last_response
+    if last_error is not None:
+        raise last_error
+    raise HookFailure("no ModelWarden endpoints available")
 
 
 # --- Session modes (plan session-modes.md rev 4) ---------------------------------
@@ -1408,17 +2115,19 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
         if (match.group(2) or "").strip():
             return blocked("ModelWarden: status takes no arguments.")
         reach = "does not answer"
+        active_base = state["base_url"]
         try:
-            target = urlsplit(state["base_url"])
-            conn_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-            conn = conn_cls(target.hostname, target.port, timeout=2.0)
-            try:
-                conn.request("GET", "/health")
-                resp = conn.getresponse()
-                resp.read(4096)
-                reach = "answers" if resp.status == 200 else f"answers with HTTP {resp.status}"
-            finally:
-                conn.close()
+            resp_status, _resp_body, ep = request_with_failover(
+                state,
+                env,
+                "GET",
+                "/health",
+                session_id=session_id,
+                timeout=2.0,
+                with_auth=False,
+            )
+            active_base = ep["base_url"]
+            reach = "answers" if resp_status == 200 else f"answers with HTTP {resp_status}"
         except Exception:  # noqa: BLE001
             reach = "does not answer"
         offline = offline_mode("codex", session_id, env)
@@ -1427,9 +2136,9 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
             session_mode = f"offline until {until} (signed proxy grant)"
         else:
             session_mode = "active (checks enabled)"
-        key_state = "found" if client_key(env) else "missing (no client key discovered)"
+        key_state = "found" if client_key(env, endpoint=_state_endpoints(state)[0]) else "missing (no client key discovered)"
         fail_policy = "allow (fail-open)" if fail_open_requested(env, state) else "block (fail-closed)"
-        base = display_base_url(state["base_url"]).rstrip("/")
+        base = display_base_url(active_base).rstrip("/")
         return blocked(
             "\n".join(
                 [
@@ -1451,12 +2160,14 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
             return blocked(f"ModelWarden: {error}. Nothing changed.")
         body["duration_secs"] = secs
     try:
-        status, response = post_json(
-            state["base_url"],
+        status, response, _ep = request_with_failover(
+            state,
+            env,
+            "POST",
             "/v1/hooks/session-mode",
-            body,
-            client_key(env),
-            SESSION_MODE_TIMEOUT_SECONDS,
+            body=body,
+            session_id=session_id,
+            timeout=SESSION_MODE_TIMEOUT_SECONDS,
             extra_headers=correlation_headers(env, state=state),
         )
     except (HookFailure, OSError, http.client.HTTPException) as error:
@@ -1956,32 +2667,33 @@ def pre_tool_use(
     if deadline is None:
         deadline = time.monotonic() + hook_wait_seconds(state["timeout_seconds"], read_hook_budget(env, data["session_id"]))
     extra_headers = correlation_headers(env, state=state)
-    key = client_key(env)
 
-    def _attempt(_attempt_idx: int, attempt_state: dict[str, bool]) -> tuple[int, bytes]:
-        payload["client_deadline_ms"] = max(1, int((deadline - time.monotonic()) * 1000))
-        # The socket bound sits slightly past the deadline so the watchdog, which owns the
-        # fail policy and the exit, always fires first; it only bounds a single read.
-        remaining = max(0.5, deadline - time.monotonic()) + 2.0
-        return post_json(
-            state["base_url"],
-            "/v1/hooks/tool-call",
-            payload,
-            key,
-            remaining,
-            extra_headers=extra_headers,
-            _state=attempt_state,
-        )
+    def _build_body(current_deadline: float | None) -> dict[str, Any]:
+        dl = current_deadline if current_deadline is not None else deadline
+        payload["client_deadline_ms"] = max(1, int((dl - time.monotonic()) * 1000))
+        return payload
 
     try:
-        status, body = with_soft_restart_retry(_attempt, deadline=deadline, retry_ms=retry_ms, env=env)
+        status, body, active_endpoint = request_with_failover(
+            state,
+            env,
+            "POST",
+            "/v1/hooks/tool-call",
+            build_body=_build_body,
+            session_id=data["session_id"],
+            deadline=deadline,
+            extra_headers=extra_headers,
+            retry_ms=retry_ms,
+            soft_restart_retry=True,
+        )
     except HookFailure:
         raise
     except (OSError, http.client.HTTPException) as error:
         raise HookFailure(f"ModelWarden at {display_base_url(state['base_url'])} is unreachable: {describe_network_error(error)}") from error
+    active_base_url = active_endpoint["base_url"]
     if status == 401:
         raise HookFailure(
-            f"ModelWarden at {display_base_url(state['base_url'])} rejected the client key (HTTP 401); "
+            f"ModelWarden at {display_base_url(active_base_url)} rejected the client key (HTTP 401); "
             "set MODELWARDEN_CLIENT_API_KEY or rerun the hooks-mode setup with the key"
         )
     if status != 200:
@@ -1995,22 +2707,30 @@ def pre_tool_use(
     if received is not None and isinstance(verdict, dict):
         received["session_id"] = data["session_id"]
         received["hook_budget_ms"] = verdict.get("hook_budget_ms")
-    return verdict_output(verdict, state)
+    verdict_state = dict(state, base_url=active_base_url) if active_base_url != state["base_url"] else state
+    return verdict_output(verdict, verdict_state)
 
 
-def get_json(base_url: str, path: str, key: str | None, timeout: float) -> tuple[int, bytes]:
-    """One GET with a hard deadline. Returns (status, body)."""
-    if not inspect_destination(base_url)["comparable"]:
-        raise HookFailure("the hooks-mode proxy address is invalid")
-    target = urlsplit(base_url)
-    connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(target.hostname, target.port, timeout=timeout)
+def get_json(
+    base_url: str,
+    path: str,
+    key: str | None,
+    timeout: float,
+    _state: dict[str, bool] | None = None,
+    *,
+    connect_timeout: float | None = None,
+    ca_cert: str | None = None,
+) -> tuple[int, bytes]:
+    """One GET with a fast connect timeout and full response deadline. Returns (status, body)."""
+    connection, prefix = _open_http_connection(base_url, timeout, connect_timeout=connect_timeout, ca_cert=ca_cert)
     try:
         headers = {"Accept": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        connection.request("GET", path, headers=headers)
+        connection.request("GET", f"{prefix}{path}", headers=headers)
         response = connection.getresponse()
+        if _state is not None:
+            _state["response_received"] = True
         data = response.read(MAX_RESPONSE_BYTES + 1)
         if len(data) > MAX_RESPONSE_BYTES:
             raise HookFailure("the proxy's answer was too large")
@@ -2044,12 +2764,14 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> None:
             "outcome": "ran",
         }
         body = {name: value for name, value in body.items() if value is not None}
-        post_json(
-            state["base_url"],
+        request_with_failover(
+            state,
+            env,
+            "POST",
             "/v1/hooks/tool-outcome",
-            body,
-            client_key(env),
-            OUTCOME_TIMEOUT_SECONDS,
+            body=body,
+            session_id=data["session_id"],
+            timeout=OUTCOME_TIMEOUT_SECONDS,
             extra_headers=correlation_headers(env, state=state),
         )
     except Exception:  # noqa: BLE001 - informational report, never alters or delays the tool

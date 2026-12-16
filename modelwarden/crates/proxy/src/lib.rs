@@ -47,6 +47,7 @@ pub mod extensions;
 pub mod failover_log;
 pub mod forward;
 pub mod free_config;
+pub mod ha_ingress;
 pub mod handlers;
 pub(crate) mod hook_deadline;
 mod hook_gateway;

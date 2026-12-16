@@ -10,6 +10,7 @@ import {
   appendFileSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fstatSync,
   fsyncSync,
   lstatSync,
@@ -114,6 +115,11 @@ export const OUTCOME_HTTP_TIMEOUT_MS = 2_000;
 export const KEY_HELPER_TIMEOUT_MS = 10_000;
 export const DEFAULT_KEY_HELPER_TTL_SECONDS = 300;
 export const KEY_CACHE_FILE = "client-key-cache.json";
+export const ENDPOINT_HEALTH_FILE = "endpoint-health.json";
+export const DEFAULT_CONNECT_TIMEOUT_MS = 1_000;
+export const DEFAULT_FAILOVER_COOLDOWN_MS = 15_000;
+const ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024;
+const CA_CERT_MAX_BYTES = 256 * 1024;
 const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_HELPER_OUTPUT_BYTES = 16 * 1024;
 
@@ -742,11 +748,7 @@ export async function endOfflineNote(
     if (!note || note.harness !== harness || note.session_id !== sessionId || note.mode !== "offline") return;
     try {
       if (locallyOffline()) return;
-      const target = prepareRequest(settings, "/v1/hooks/session-mode/local-report", { control: true });
-      const apiKey = await obtainClientKey(settings, { refresh: false, cacheOnly: true, target });
-      if (apiKey === null) return;
-      if (locallyOffline()) return;
-      await request("POST", target, {
+      await requestWithFailover(settings, "POST", "/v1/hooks/session-mode/local-report", {
         body: {
           client: harness,
           session_id: sessionId,
@@ -756,8 +758,13 @@ export async function endOfflineNote(
           ended_at: Math.floor(now / 1000),
           kind: note.kind,
         },
-        apiKey,
+        sessionId,
         timeoutMs: LOCAL_REPORT_HTTP_TIMEOUT_MS,
+        cacheOnly: true,
+        control: true,
+        shouldContinue: () => !locallyOffline(),
+        env,
+        platform,
       });
     } catch {
       // Best effort: the note is already gone and the call proceeds.
@@ -774,6 +781,345 @@ function processIsAlive(pid) {
   } catch (error) {
     return error?.code === "EPERM";
   }
+}
+
+function normalizePriority(value, fallback = 1) {
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 1 ? num : fallback;
+}
+
+export function fnv1a32(text) {
+  const bytes = Buffer.from(typeof text === "string" ? text : "", "utf8");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+export function endpointHealthFilePath(env = process.env, platform = process.platform) {
+  const dir = sessionModeDir(env, platform);
+  if (!dir) return "";
+  return platform === "win32"
+    ? path.win32.join(dir, ENDPOINT_HEALTH_FILE)
+    : path.posix.join(dir, ENDPOINT_HEALTH_FILE);
+}
+
+export function readEndpointHealth(env = process.env, { platform = process.platform } = {}) {
+  const empty = { version: 1, unhealthy: {} };
+  const file = endpointHealthFilePath(env, platform);
+  if (!file) return empty;
+  let fd;
+  try {
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, openFlags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return empty;
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid()) return empty;
+      if ((stat.mode & 0o077) !== 0) return empty;
+    }
+    if (stat.size > ENDPOINT_HEALTH_MAX_BYTES) return empty;
+    const buffer = Buffer.alloc(ENDPOINT_HEALTH_MAX_BYTES + 1);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    if (length > ENDPOINT_HEALTH_MAX_BYTES) return empty;
+    const doc = JSON.parse(buffer.subarray(0, length).toString("utf8"));
+    if (!isPlainObject(doc) || doc.version !== 1 || !isPlainObject(doc.unhealthy)) return empty;
+    const unhealthy = {};
+    for (const [key, entry] of Object.entries(doc.unhealthy)) {
+      if (
+        typeof key === "string" &&
+        key !== "" &&
+        isPlainObject(entry) &&
+        Number.isSafeInteger(entry.unhealthy_until_ms) &&
+        entry.unhealthy_until_ms > 0
+      ) {
+        unhealthy[key] = { unhealthy_until_ms: entry.unhealthy_until_ms };
+      }
+    }
+    return { version: 1, unhealthy };
+  } catch {
+    return empty;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function writeEndpointHealth(state, env = process.env, { platform = process.platform, nowMs } = {}) {
+  const file = endpointHealthFilePath(env, platform);
+  if (!file) return false;
+  const dir = platform === "win32" ? path.win32.dirname(file) : path.posix.dirname(file);
+  let temporary = "";
+  let fd;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (dirStat.uid !== process.getuid() || (dirStat.mode & 0o022) !== 0) return false;
+    }
+    try {
+      const targetStat = lstatSync(file);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) return false;
+      if (platform !== "win32" && typeof process.getuid === "function" && targetStat.uid !== process.getuid()) {
+        return false;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") return false;
+    }
+    const rawUnhealthy = isPlainObject(state?.unhealthy) ? state.unhealthy : {};
+    const unhealthy = {};
+    for (const [key, entry] of Object.entries(rawUnhealthy)) {
+      if (
+        typeof key === "string" &&
+        key !== "" &&
+        isPlainObject(entry) &&
+        Number.isSafeInteger(entry.unhealthy_until_ms) &&
+        entry.unhealthy_until_ms > 0 &&
+        (nowMs === undefined || entry.unhealthy_until_ms > nowMs)
+      ) {
+        unhealthy[key] = { unhealthy_until_ms: entry.unhealthy_until_ms };
+      }
+    }
+    const serialized = JSON.stringify({ version: 1, unhealthy });
+    if (Buffer.byteLength(serialized, "utf8") > ENDPOINT_HEALTH_MAX_BYTES) return false;
+    const join = platform === "win32" ? path.win32.join : path.posix.join;
+    temporary = join(
+      dir,
+      `.${ENDPOINT_HEALTH_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 10)}.tmp`,
+    );
+    const flags =
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+    fd = openSync(temporary, flags, 0o600);
+    if (platform !== "win32") {
+      try { fchmodSync(fd, 0o600); } catch { /* ignore */ }
+    }
+    writeSync(fd, serialized, 0, "utf8");
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temporary, file);
+    temporary = "";
+    return true;
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    if (temporary) {
+      try { rmSync(temporary, { force: true }); } catch { /* ignore */ }
+    }
+    return false;
+  }
+}
+
+export function markEndpointUnhealthy(
+  baseUrl,
+  { env = process.env, platform = process.platform, nowMs = Date.now(), cooldownMs = DEFAULT_FAILOVER_COOLDOWN_MS } = {},
+) {
+  const key = normalizeBaseUrl(baseUrl);
+  const health = readEndpointHealth(env, { platform });
+  health.unhealthy[key] = { unhealthy_until_ms: Math.floor(nowMs + Math.max(1, cooldownMs)) };
+  return writeEndpointHealth(health, env, { platform, nowMs });
+}
+
+export function clearEndpointUnhealthy(
+  baseUrl,
+  { env = process.env, platform = process.platform, nowMs = Date.now() } = {},
+) {
+  const key = normalizeBaseUrl(baseUrl);
+  const health = readEndpointHealth(env, { platform });
+  if (!Object.prototype.hasOwnProperty.call(health.unhealthy, key)) return false;
+  delete health.unhealthy[key];
+  return writeEndpointHealth(health, env, { platform, nowMs });
+}
+
+export function orderEndpoints(endpoints, { sessionId, conversationId, healthState, nowMs = Date.now() } = {}) {
+  if (!Array.isArray(endpoints) || endpoints.length === 0) return [];
+  const unhealthy = isPlainObject(healthState?.unhealthy) ? healthState.unhealthy : {};
+  const stickyKey =
+    typeof sessionId === "string" && sessionId !== ""
+      ? sessionId
+      : typeof conversationId === "string"
+        ? conversationId
+        : "";
+  const ready = [];
+  const cooling = [];
+  for (const endpoint of endpoints) {
+    if (!endpoint || typeof endpoint !== "object") continue;
+    const rawUrl = endpoint.baseUrl ?? endpoint.base_url;
+    if (typeof rawUrl !== "string" || rawUrl.trim() === "") continue;
+    const normalized = normalizeBaseUrl(rawUrl);
+    const record = unhealthy[normalized];
+    const until = record?.unhealthy_until_ms;
+    if (typeof until === "number" && Number.isFinite(until) && nowMs < until) {
+      cooling.push(endpoint);
+    } else {
+      ready.push(endpoint);
+    }
+  }
+  const orderGroupList = (items) => {
+    const byPriority = new Map();
+    for (const item of items) {
+      const p = normalizePriority(item.priority, 1);
+      if (!byPriority.has(p)) byPriority.set(p, []);
+      byPriority.get(p).push(item);
+    }
+    const priorities = [...byPriority.keys()].sort((a, b) => a - b);
+    const out = [];
+    for (const p of priorities) {
+      const group = byPriority.get(p);
+      if (group.length <= 1) {
+        out.push(...group);
+      } else {
+        const start = fnv1a32(stickyKey) % group.length;
+        out.push(...group.slice(start), ...group.slice(0, start));
+      }
+    }
+    return out;
+  };
+  return [...orderGroupList(ready), ...orderGroupList(cooling)];
+}
+
+export function resolveConnectTimeoutMs(env = process.env, settingsConfig) {
+  const envVal = firstNonEmpty(env?.MODELWARDEN_CONNECT_TIMEOUT_MS);
+  const raw = envVal !== "" ? envVal : (settingsConfig?.connectTimeoutMs ?? settingsConfig?.connect_timeout_ms);
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_CONNECT_TIMEOUT_MS;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_CONNECT_TIMEOUT_MS;
+  return Math.min(Math.max(1, Math.floor(num)), 60_000);
+}
+
+export function resolveFailoverCooldownMs(env = process.env, settingsConfig) {
+  const envVal = firstNonEmpty(env?.MODELWARDEN_FAILOVER_COOLDOWN_MS);
+  const raw = envVal !== "" ? envVal : (settingsConfig?.failoverCooldownMs ?? settingsConfig?.failover_cooldown_ms);
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_FAILOVER_COOLDOWN_MS;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_FAILOVER_COOLDOWN_MS;
+  return Math.min(Math.max(1, Math.floor(num)), 3_600_000);
+}
+
+export function loadCaCert(spec, { platform = process.platform } = {}) {
+  if (typeof spec !== "string" || spec.trim() === "") return undefined;
+  const trimmed = spec.trim();
+  if (trimmed.startsWith("-----") && trimmed.includes("CERTIFICATE")) {
+    if (Buffer.byteLength(trimmed, "utf8") > CA_CERT_MAX_BYTES) {
+      throw new Error("CA certificate is too large");
+    }
+    return trimmed;
+  }
+  const openFlags =
+    fsConstants.O_RDONLY |
+    (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+  const fd = openSync(trimmed, openFlags);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("CA certificate is not a regular file");
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() && stat.uid !== 0) {
+        throw new Error("CA certificate is owned by another user");
+      }
+      if ((stat.mode & 0o022) !== 0) throw new Error("CA certificate is writable by other users");
+    }
+    if (stat.size > CA_CERT_MAX_BYTES) throw new Error("CA certificate is too large");
+    const buffer = Buffer.alloc(Math.max(stat.size, 1));
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    const pem = buffer.subarray(0, length).toString("utf8").trim();
+    if (!pem) throw new Error("CA certificate file is empty");
+    return pem;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function keySourceFromEntry(entry, platform, control, origin = "settings file") {
+  if (!isPlainObject(entry)) return undefined;
+  const inlineKey = firstNonEmpty(entry.apiKey, entry.api_key);
+  if (inlineKey) return { kind: "static", value: inlineKey, origin };
+  const keyFile = firstNonEmpty(entry.apiKeyFile, entry.api_key_file);
+  if (keyFile) {
+    try {
+      const value = firstNonEmpty(readOwnedFile(keyFile, { privateOnly: true, platform }).split(/\r?\n/)[0]);
+      if (!value) return { kind: "error", reason: "the endpoint's client key file is empty" };
+      return { kind: "static", value, origin };
+    } catch (error) {
+      return { kind: "error", reason: `the endpoint's client key file could not be read (${error.code ?? error.message})` };
+    }
+  }
+  const clientKey = isPlainObject(entry.client_key)
+    ? entry.client_key
+    : isPlainObject(entry.clientKey)
+      ? entry.clientKey
+      : undefined;
+  if (clientKey) return discoveryKeySource({ clientKey }, platform, control);
+  return undefined;
+}
+
+function parseEndpointsArray(list, { sticky = false, platform = process.platform, control = false, requireComparable = false, origin = "settings file" } = {}) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!isPlainObject(item)) continue;
+    const raw = firstNonEmpty(item.baseUrl, item.base_url);
+    if (!raw || !isHttpUrl(raw)) continue;
+    if (requireComparable && !inspectDestination(raw).comparable) continue;
+    const baseUrl = normalizeBaseUrl(raw);
+    if (seen.has(baseUrl)) continue;
+    seen.add(baseUrl);
+    const defaultPriority = sticky ? 1 : out.length + 1;
+    const priority = normalizePriority(item.priority, defaultPriority);
+    const caCert = firstNonEmpty(item.caCert, item.ca_cert, item.ca_cert_path, item.caCertPath) || undefined;
+    const keySource = keySourceFromEntry(item, platform, control, origin);
+    const clientKey = isPlainObject(item.client_key)
+      ? item.client_key
+      : isPlainObject(item.clientKey)
+        ? item.clientKey
+        : undefined;
+    out.push({ baseUrl, rawBaseUrl: raw, priority, caCert, keySource, clientKey });
+  }
+  return out;
+}
+
+function pluginSettingsCandidates(env, platform = process.platform) {
+  const explicit = firstNonEmpty(env?.MODELWARDEN_SETTINGS_FILE);
+  if (explicit) return [explicit];
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  const out = [];
+  const dataDir = firstNonEmpty(env?.CLAUDE_PLUGIN_DATA);
+  if (dataDir) out.push(join(dataDir, "settings.json"));
+  const modeDir = sessionModeDir(env, platform);
+  if (modeDir) {
+    const candidate = join(modeDir, "settings.json");
+    if (!out.includes(candidate)) out.push(candidate);
+  }
+  return out;
+}
+
+export function readPluginSettings(env = process.env, { platform = process.platform } = {}) {
+  for (const file of pluginSettingsCandidates(env, platform)) {
+    let text;
+    try {
+      text = readOwnedFile(file, { platform });
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return { note: `settings file ${file} ignored: ${error.message}` };
+    }
+    try {
+      const document = JSON.parse(text);
+      if (!isPlainObject(document)) {
+        return { note: `settings file ${file} ignored: not a JSON object` };
+      }
+      return { file, document };
+    } catch {
+      return { note: `settings file ${file} ignored: not valid JSON` };
+    }
+  }
+  return {};
 }
 
 /**
@@ -800,6 +1146,41 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   if (!document || typeof document !== "object" || document.version !== 1) {
     return { note: `discovery file ${file} ignored: unsupported version` };
   }
+  const topCaCert = firstNonEmpty(document.ca_cert_path, document.caCert) || undefined;
+  const clientKey = document.client_key && typeof document.client_key === "object" ? document.client_key : { kind: "none" };
+  const parsedEndpoints = parseEndpointsArray(document.endpoints, {
+    platform,
+    requireComparable: true,
+    origin: "discovery",
+  });
+  if (parsedEndpoints.length > 0) {
+    if (document.pid !== undefined) {
+      if (!Number.isSafeInteger(document.pid) || document.pid <= 0) {
+        return { note: `discovery file ${file} ignored: no usable pid` };
+      }
+      if (parsedEndpoints.length === 1 && !isAlive(document.pid)) {
+        return { note: `discovery file ${file} ignored: its proxy (pid ${document.pid}) is not running` };
+      }
+    } else if (parsedEndpoints.length === 1) {
+      return { note: `discovery file ${file} ignored: no usable pid` };
+    }
+    const endpoints = parsedEndpoints.map((ep) => ({
+      baseUrl: ep.baseUrl,
+      rawBaseUrl: ep.rawBaseUrl,
+      priority: ep.priority,
+      caCert: ep.caCert ?? topCaCert,
+      clientKey: ep.clientKey ?? clientKey,
+    }));
+    const discovery = {
+      file,
+      baseUrl: endpoints[0].baseUrl,
+      clientKey: endpoints[0].clientKey,
+      caCert: endpoints[0].caCert,
+      endpoints,
+    };
+    DISCOVERY_RAW.set(discovery, endpoints[0].rawBaseUrl);
+    return discovery;
+  }
   if (typeof document.base_url !== "string" || !isHttpUrl(document.base_url)) {
     return { note: `discovery file ${file} ignored: no usable base_url` };
   }
@@ -809,8 +1190,7 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   if (!isAlive(document.pid)) {
     return { note: `discovery file ${file} ignored: its proxy (pid ${document.pid}) is not running` };
   }
-  const clientKey = document.client_key && typeof document.client_key === "object" ? document.client_key : { kind: "none" };
-  const discovery = { file, baseUrl: normalizeBaseUrl(document.base_url), clientKey };
+  const discovery = { file, baseUrl: normalizeBaseUrl(document.base_url), clientKey, caCert: topCaCert };
   DISCOVERY_RAW.set(discovery, document.base_url);
   return discovery;
 }
@@ -878,65 +1258,236 @@ function resolveSettingsSnapshot(env, { platform = process.platform, isAlive, ho
   const failOpen = TRUE_VALUES.has(firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_FAIL_OPEN).toLowerCase());
   const sendContext = !FALSE_VALUES.has(firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_SEND_CONTEXT).toLowerCase());
   const sendHostIdentity = !FALSE_VALUES.has(firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_SEND_HOST_IDENTITY).toLowerCase());
+  const pluginSettings = readPluginSettings(env, { platform });
+  const settingsDoc = pluginSettings.document;
   const discovery = readDiscovery(env, { platform, isAlive });
-  const notes = discovery.note ? [discovery.note] : [];
+  const notes = [];
+  if (pluginSettings.note) notes.push(pluginSettings.note);
+  if (discovery.note) notes.push(discovery.note);
 
-  let baseUrl;
-  let addressSource;
-  let rawBaseUrl;
-  const explicitUrl = firstNonEmpty(env.MODELWARDEN_BASE_URL);
-  const optionUrl = firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_PROXY_URL);
-  const packagedUrl = control ? "" : packagedDefaultBaseUrl(hooksDir);
-  if (explicitUrl) {
-    [baseUrl, addressSource] = [normalizeBaseUrl(explicitUrl), "MODELWARDEN_BASE_URL"];
-    rawBaseUrl = explicitUrl;
-  } else if (optionUrl) {
-    [baseUrl, addressSource] = [normalizeBaseUrl(optionUrl), "plugin option proxy_url"];
-    rawBaseUrl = optionUrl;
-  } else if (discovery.baseUrl) {
-    [baseUrl, addressSource] = [discovery.baseUrl, "discovery file"];
-    rawBaseUrl = DISCOVERY_RAW.get(discovery) ?? discovery.baseUrl;
-  } else if (packagedUrl) {
-    [baseUrl, addressSource] = [normalizeBaseUrl(packagedUrl), "packaged default"];
-    rawBaseUrl = packagedUrl;
-  } else {
-    if (control) throw new Error("session control needs an explicit address or current discovery");
-    [baseUrl, addressSource] = [DEFAULT_BASE_URL, "built-in default"];
-    rawBaseUrl = DEFAULT_BASE_URL;
-  }
-  if (control && !isHttpUrl(baseUrl)) throw new Error("the session control address is unsupported");
+  const envLoadBalance = firstNonEmpty(env.MODELWARDEN_LOAD_BALANCE).toLowerCase();
+  const settingsLoadBalance = firstNonEmpty(settingsDoc?.loadBalance, settingsDoc?.load_balance).toLowerCase();
+  const stickyEnv = envLoadBalance === "sticky";
+  const stickySettings = (envLoadBalance || settingsLoadBalance) === "sticky";
+  const globalCaCert =
+    firstNonEmpty(
+      env.MODELWARDEN_CA_CERT,
+      env.MODELWARDEN_CA_CERT_PATH,
+      settingsDoc?.caCert,
+      settingsDoc?.ca_cert,
+      settingsDoc?.ca_cert_path,
+      settingsDoc?.caCertPath,
+    ) || undefined;
 
-  let keySource;
   const explicitKey = firstNonEmpty(env.MODELWARDEN_CLIENT_API_KEY);
   const optionKey = firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_CLIENT_API_KEY);
   const helper = firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER);
+  let globalEnvKeySource;
   if (explicitKey) {
-    keySource = { kind: "static", value: explicitKey, origin: "MODELWARDEN_CLIENT_API_KEY" };
+    globalEnvKeySource = { kind: "static", value: explicitKey, origin: "MODELWARDEN_CLIENT_API_KEY" };
   } else if (optionKey) {
-    keySource = { kind: "static", value: optionKey, origin: "plugin option client_api_key" };
+    globalEnvKeySource = { kind: "static", value: optionKey, origin: "plugin option client_api_key" };
   } else if (helper) {
-    keySource = {
+    globalEnvKeySource = {
       kind: "helper",
       command: helper,
       ttlSeconds: helperTtlSeconds(env.CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER_TTL_SECONDS),
       cacheDir: firstNonEmpty(env.CLAUDE_PLUGIN_DATA),
     };
-  } else if (discovery.baseUrl && discovery.baseUrl === baseUrl) {
-    keySource = discoveryKeySource(discovery, platform, control);
-  } else {
-    keySource = { kind: "none" };
   }
-  const settings = { baseUrl, addressSource, failOpen, sendContext, sendHostIdentity, keySource, notes };
-  SNAPSHOT_DETAILS.set(settings, { rawBaseUrl,
-    source: addressSource === "MODELWARDEN_BASE_URL" || addressSource === "plugin option proxy_url"
-      ? "explicit" : addressSource === "discovery file" ? "discovery"
-        : addressSource === "packaged default" ? "packaged" : "built-in" });
+  const settingsGlobalKeySource = keySourceFromEntry(settingsDoc, platform, control, "settings file");
+
+  const explicitBaseUrl = firstNonEmpty(env.MODELWARDEN_BASE_URL);
+  const explicitUrl = explicitBaseUrl || firstNonEmpty(env.MODELWARDEN_URL);
+  const explicitUrlsRaw = firstNonEmpty(env.MODELWARDEN_URLS);
+  const optionUrl = firstNonEmpty(env.CLAUDE_PLUGIN_OPTION_PROXY_URL);
+  const settingsEndpoints = parseEndpointsArray(settingsDoc?.endpoints, {
+    sticky: stickySettings,
+    platform,
+    control,
+    origin: "settings file",
+  });
+  const packagedUrl = control ? "" : packagedDefaultBaseUrl(hooksDir);
+
+  let internalEndpoints = [];
+  if (explicitUrl) {
+    const label = explicitBaseUrl ? "MODELWARDEN_BASE_URL" : "MODELWARDEN_URL";
+    const baseUrl = normalizeBaseUrl(explicitUrl);
+    const keySource =
+      globalEnvKeySource ??
+      (discovery.baseUrl && discovery.baseUrl === baseUrl
+        ? discoveryKeySource(discovery, platform, control)
+        : { kind: "none" });
+    internalEndpoints = [
+      {
+        index: 0,
+        baseUrl,
+        rawBaseUrl: explicitUrl,
+        priority: 1,
+        addressSource: label,
+        source: "explicit",
+        keySource,
+        caCert: globalCaCert,
+      },
+    ];
+  } else if (explicitUrlsRaw) {
+    const parts = explicitUrlsRaw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    const seen = new Set();
+    for (const raw of parts) {
+      const baseUrl = normalizeBaseUrl(raw);
+      if (seen.has(baseUrl)) continue;
+      seen.add(baseUrl);
+      const priority = stickyEnv ? 1 : internalEndpoints.length + 1;
+      const matchedDiscovery = discovery.endpoints?.find((ep) => ep.baseUrl === baseUrl);
+      const keySource =
+        globalEnvKeySource ??
+        (matchedDiscovery
+          ? discoveryKeySource({ clientKey: matchedDiscovery.clientKey }, platform, control)
+          : discovery.baseUrl === baseUrl
+            ? discoveryKeySource(discovery, platform, control)
+            : { kind: "none" });
+      internalEndpoints.push({
+        index: internalEndpoints.length,
+        baseUrl,
+        rawBaseUrl: raw,
+        priority,
+        addressSource: "MODELWARDEN_URLS",
+        source: "explicit",
+        keySource,
+        caCert: globalCaCert,
+      });
+    }
+    if (internalEndpoints.length === 0) {
+      throw new Error("MODELWARDEN_URLS contains no usable URLs");
+    }
+  } else if (optionUrl) {
+    const baseUrl = normalizeBaseUrl(optionUrl);
+    const keySource =
+      globalEnvKeySource ??
+      (discovery.baseUrl && discovery.baseUrl === baseUrl
+        ? discoveryKeySource(discovery, platform, control)
+        : { kind: "none" });
+    internalEndpoints = [
+      {
+        index: 0,
+        baseUrl,
+        rawBaseUrl: optionUrl,
+        priority: 1,
+        addressSource: "plugin option proxy_url",
+        source: "explicit",
+        keySource,
+        caCert: globalCaCert,
+      },
+    ];
+  } else if (settingsEndpoints.length > 0) {
+    internalEndpoints = settingsEndpoints.map((ep, idx) => ({
+      index: idx,
+      baseUrl: ep.baseUrl,
+      rawBaseUrl: ep.rawBaseUrl,
+      priority: ep.priority,
+      addressSource: "settings file",
+      source: "explicit",
+      keySource: globalEnvKeySource ?? ep.keySource ?? settingsGlobalKeySource ?? { kind: "none" },
+      caCert: ep.caCert ?? globalCaCert,
+    }));
+  } else if (Array.isArray(discovery.endpoints) && discovery.endpoints.length > 0) {
+    internalEndpoints = discovery.endpoints.map((ep, idx) => ({
+      index: idx,
+      baseUrl: ep.baseUrl,
+      rawBaseUrl: ep.rawBaseUrl,
+      priority: ep.priority,
+      addressSource: "discovery file",
+      source: "discovery",
+      keySource: globalEnvKeySource ?? discoveryKeySource({ clientKey: ep.clientKey }, platform, control),
+      caCert: ep.caCert ?? globalCaCert,
+    }));
+  } else if (discovery.baseUrl) {
+    const rawBaseUrl = DISCOVERY_RAW.get(discovery) ?? discovery.baseUrl;
+    internalEndpoints = [
+      {
+        index: 0,
+        baseUrl: discovery.baseUrl,
+        rawBaseUrl,
+        priority: 1,
+        addressSource: "discovery file",
+        source: "discovery",
+        keySource: globalEnvKeySource ?? discoveryKeySource(discovery, platform, control),
+        caCert: discovery.caCert ?? globalCaCert,
+      },
+    ];
+  } else if (packagedUrl) {
+    const baseUrl = normalizeBaseUrl(packagedUrl);
+    internalEndpoints = [
+      {
+        index: 0,
+        baseUrl,
+        rawBaseUrl: packagedUrl,
+        priority: 1,
+        addressSource: "packaged default",
+        source: "packaged",
+        keySource: globalEnvKeySource ?? { kind: "none" },
+        caCert: globalCaCert,
+      },
+    ];
+  } else {
+    if (control) throw new Error("session control needs an explicit address or current discovery");
+    internalEndpoints = [
+      {
+        index: 0,
+        baseUrl: DEFAULT_BASE_URL,
+        rawBaseUrl: DEFAULT_BASE_URL,
+        priority: 1,
+        addressSource: "built-in default",
+        source: "built-in",
+        keySource: globalEnvKeySource ?? { kind: "none" },
+        caCert: globalCaCert,
+      },
+    ];
+  }
+  if (control && internalEndpoints.some((ep) => !isHttpUrl(ep.baseUrl))) {
+    throw new Error("the session control address is unsupported");
+  }
+
+  const primary = internalEndpoints[0];
+  const connectTimeoutMs = resolveConnectTimeoutMs(env, settingsDoc);
+  const failoverCooldownMs = resolveFailoverCooldownMs(env, settingsDoc);
+  const publicEndpoints = Object.freeze(
+    internalEndpoints.map((ep) =>
+      Object.freeze({ baseUrl: ep.baseUrl, priority: ep.priority, addressSource: ep.addressSource }),
+    ),
+  );
+  const settings = {
+    baseUrl: primary.baseUrl,
+    addressSource: primary.addressSource,
+    endpoints: publicEndpoints,
+    connectTimeoutMs,
+    failoverCooldownMs,
+    failOpen,
+    sendContext,
+    sendHostIdentity,
+    keySource: primary.keySource,
+    notes,
+  };
+  SNAPSHOT_DETAILS.set(settings, {
+    rawBaseUrl: primary.rawBaseUrl,
+    source: primary.source,
+    endpoints: internalEndpoints,
+  });
   return settings;
 }
 
 export function resolveSettings(env, options = {}) {
   const settings = resolveSettingsSnapshot(env, options);
-  SETTINGS_META.set(settings, { env, options: { ...options }, baseUrl: settings.baseUrl });
+  const details = SNAPSHOT_DETAILS.get(settings);
+  SETTINGS_META.set(settings, {
+    env,
+    options: { ...options },
+    baseUrl: settings.baseUrl,
+    endpoints: details.endpoints.map((ep) => ep.baseUrl),
+  });
   return settings;
 }
 
@@ -954,69 +1505,90 @@ export function isDestinationError(error) {
 }
 
 /** Diagnostics identify the listener, never URL credentials, paths or query. */
-export function displayProxyAddress(settings) {
+export function displayProxyAddress(settings, overrideBaseUrl) {
   try {
-    const url = new URL(SETTINGS_META.get(settings)?.baseUrl ?? settings.baseUrl);
+    const raw = overrideBaseUrl ?? SETTINGS_META.get(settings)?.baseUrl ?? settings.baseUrl;
+    const url = new URL(raw);
     const value = `${url.protocol}//${url.hostname}${url.port ? `:${url.port}` : ""}`;
     const key = settings.keySource?.kind === "static" ? settings.keySource.value : "";
     return key && value.includes(key) ? "the configured proxy" : value;
   } catch { return "the configured proxy"; }
 }
 
-function currentSettings(settings) {
+function currentSettings(settings, endpointIndex = 0) {
   const meta = SETTINGS_META.get(settings);
   if (!meta || settings.baseUrl !== meta.baseUrl) throw new DestinationError("untrusted_settings");
+  if (!Number.isSafeInteger(endpointIndex) || endpointIndex < 0 || endpointIndex >= meta.endpoints.length) {
+    throw new DestinationError("untrusted_request");
+  }
   let fresh;
   try { fresh = resolveSettingsSnapshot(meta.env, meta.options); }
   catch { throw new DestinationError("address_unavailable"); }
   // A long-lived hold or retry can lose discovery or select another listener.
   // Never repoint an existing call or retain yesterday's discovery authority.
-  if (fresh.baseUrl !== meta.baseUrl) throw new DestinationError("address_changed");
-  return { meta, fresh, details: SNAPSHOT_DETAILS.get(fresh) };
+  const details = SNAPSHOT_DETAILS.get(fresh);
+  const expectedBaseUrl = meta.endpoints[endpointIndex];
+  const freshEndpoint = details?.endpoints?.[endpointIndex];
+  if (!freshEndpoint || freshEndpoint.baseUrl !== expectedBaseUrl) {
+    throw new DestinationError("address_changed");
+  }
+  return { meta, fresh, details, endpoint: freshEndpoint };
 }
 
 function authorizePlan(plan, credential = false) {
   if (!plan || plan.url.href !== plan.href) throw new DestinationError("untrusted_request");
-  if (!DESTINATION_GUARD_ACTIVE) return plan.settings;
-  const { fresh, details } = currentSettings(plan.settings);
-  const destination = inspectDestination(details.rawBaseUrl, plan.url);
+  if (!DESTINATION_GUARD_ACTIVE) return { fresh: plan.settings, endpoint: { keySource: plan.settings.keySource } };
+  const { fresh, endpoint } = currentSettings(plan.settings, plan.endpointIndex ?? 0);
+  const destination = inspectDestination(endpoint.rawBaseUrl, plan.url);
   // Node derives Basic auth from nonempty URL userinfo when no bearer header
   // is set. Such a URL is credential-bearing even with keySource "none".
   const urlCredential = plan.url.username !== "" || plan.url.password !== "";
   const result = destinationPolicy({
-    raw: details.rawBaseUrl, destination, source: details.source,
-    credential: credential || plan.credential || urlCredential || fresh.keySource.kind !== "none",
-    discovery: details.source === "discovery" ? details.rawBaseUrl : null,
-    discoveryCurrent: details.source === "discovery",
+    raw: endpoint.rawBaseUrl, destination, source: endpoint.source,
+    credential: credential || plan.credential || urlCredential || endpoint.keySource.kind !== "none",
+    discovery: endpoint.source === "discovery" ? endpoint.rawBaseUrl : null,
+    discoveryCurrent: endpoint.source === "discovery",
     control: plan.control,
   });
   if (!result.allow) throw new DestinationError(result.reason);
+  plan.caCert = endpoint.caCert;
+  plan.connectTimeoutMs = fresh.connectTimeoutMs;
   // Keep diagnostics and the 401-helper branch aligned with this operation's
   // snapshot. These public labels themselves never supply authority.
-  plan.settings.addressSource = fresh.addressSource;
-  plan.settings.keySource = fresh.keySource;
-  plan.settings.notes = fresh.notes;
-  return fresh;
+  if ((plan.endpointIndex ?? 0) === 0) {
+    plan.settings.addressSource = fresh.addressSource;
+    plan.settings.keySource = fresh.keySource;
+    plan.settings.notes = fresh.notes;
+  }
+  return { fresh, endpoint };
 }
 
 /** Admit BEFORE constructing a call body, reading context or invoking a key
  * helper. The same parsed final URL object is kept private through transport.
  */
-export function prepareRequest(settings, apiPath, { control = false, credential = false } = {}) {
+export function prepareRequest(settings, apiPath, { control = false, credential = false, endpointIndex = 0 } = {}) {
   const meta = SETTINGS_META.get(settings);
-  if (!meta || typeof apiPath !== "string" || (apiPath !== "" && !apiPath.startsWith("/"))
-      || /[?#\\]/.test(apiPath)) throw new DestinationError("untrusted_request");
+  if (
+    !meta ||
+    !Number.isSafeInteger(endpointIndex) ||
+    endpointIndex < 0 ||
+    endpointIndex >= meta.endpoints.length ||
+    typeof apiPath !== "string" ||
+    (apiPath !== "" && !apiPath.startsWith("/")) ||
+    /[?#\\]/.test(apiPath)
+  ) throw new DestinationError("untrusted_request");
+  const endpointBaseUrl = meta.endpoints[endpointIndex];
   let url;
-  try { url = new URL(meta.baseUrl); }
+  try { url = new URL(endpointBaseUrl); }
   catch { throw new DestinationError("invalid_destination"); }
   // Retain the established string-append routing semantics, including an
   // admitted explicit query/fragment. Comparison never rewrites a saved base.
   if (apiPath !== "") {
-    if (meta.baseUrl.includes("#")) url.hash = `${url.hash.slice(1)}${apiPath}`;
-    else if (meta.baseUrl.includes("?")) url.search = `${url.search.slice(1)}${apiPath}`;
+    if (endpointBaseUrl.includes("#")) url.hash = `${url.hash.slice(1)}${apiPath}`;
+    else if (endpointBaseUrl.includes("?")) url.search = `${url.search.slice(1)}${apiPath}`;
     else url.pathname = `${url.pathname.replace(/\/$/, "")}${apiPath}`;
   }
-  const plan = { settings, url, href: url.href, credential: Boolean(credential),
+  const plan = { settings, endpointIndex, url, href: url.href, credential: Boolean(credential),
     control: Boolean(control || meta.options.control) };
   authorizePlan(plan);
   const request = Object.freeze({});
@@ -1163,7 +1735,7 @@ export async function obtainClientKey(settings, { refresh = false, cacheOnly = f
   const admitted = target ?? prepareRequest(settings, "");
   const plan = REQUEST_PLANS.get(admitted);
   if (!plan || plan.settings !== settings) throw new DestinationError("credential_target_mismatch");
-  const source = authorizePlan(plan).keySource;
+  const source = authorizePlan(plan).endpoint.keySource;
   switch (source.kind) {
     case "static":
       return source.value;
@@ -1395,6 +1967,62 @@ export function unreachableKind(error) {
   return undefined;
 }
 
+const FAILOVER_TRANSPORT_CODES = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "CONNECT_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+export function isFailoverEligibleError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.mwResponseReceived === true) return false;
+  if (error.code === "MW_DESTINATION_REFUSED") return false;
+  if (error.mwConnectTimeout === true || error.code === "CONNECT_TIMEOUT") return true;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const eligible = (code) => typeof code === "string" && FAILOVER_TRANSPORT_CODES.has(code);
+  if (eligible(error.code) || eligible(error.cause?.code) || eligible(error.cause?.cause?.code)) {
+    return true;
+  }
+  const list = Array.isArray(error.errors)
+    ? error.errors
+    : Array.isArray(error.cause?.errors)
+      ? error.cause.errors
+      : null;
+  if (list && list.length > 0 && list.some((entry) => entry && eligible(entry.code))) {
+    return true;
+  }
+  return false;
+}
+
+function hasValidModelWardenBody(bodyText) {
+  if (typeof bodyText !== "string" || bodyText.trim() === "") return false;
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (!isPlainObject(parsed)) return false;
+    if (typeof parsed.decision === "string" && ["allow", "deny", "ask", "none"].includes(parsed.decision)) {
+      return true;
+    }
+    if (typeof parsed.answer === "string" && ["allow", "deny", "wait", "queued"].includes(parsed.answer)) {
+      return true;
+    }
+    if (typeof parsed.ok === "boolean") return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isFailoverEligibleResponse(status, bodyText) {
+  if (status !== 502 && status !== 503 && status !== 504) return false;
+  return !hasValidModelWardenBody(bodyText);
+}
+
 /**
  * One HTTP request with a hard deadline. Resolves {status, body}. `lookup`
  * replaces the DNS lookup for trusted in-process callers (the test fixtures);
@@ -1410,13 +2038,35 @@ export function request(method, admitted, options = {}) {
       return;
     }
     const target = plan.url;
-    const { body, apiKey, timeoutMs: configuredTimeoutMs, lookup, headers: extraHeaders } = options;
+    const {
+      body,
+      apiKey,
+      timeoutMs: configuredTimeoutMs,
+      connectTimeoutMs: configuredConnectTimeoutMs,
+      caCert: configuredCaCert,
+      lookup,
+      headers: extraHeaders,
+    } = options;
     const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
       ? configuredTimeoutMs : PRE_TOOL_USE_HTTP_TIMEOUT_MS;
+    const rawConnectTimeoutMs =
+      configuredConnectTimeoutMs !== undefined ? configuredConnectTimeoutMs : plan.connectTimeoutMs;
+    const connectTimeoutMs = Number.isFinite(rawConnectTimeoutMs) && rawConnectTimeoutMs > 0
+      ? rawConnectTimeoutMs : DEFAULT_CONNECT_TIMEOUT_MS;
     const transport = target.protocol === "https:" ? https : target.protocol === "http:" ? http : null;
     if (!transport) {
       reject(new Error("proxy address must use http or https"));
       return;
+    }
+    let caPem;
+    const caSpec = configuredCaCert ?? plan.caCert;
+    if (target.protocol === "https:" && caSpec) {
+      try {
+        caPem = loadCaCert(caSpec, { platform: SETTINGS_META.get(plan.settings)?.options?.platform ?? process.platform });
+      } catch (error) {
+        reject(error);
+        return;
+      }
     }
     const headers = {};
     if (isPlainObject(extraHeaders)) {
@@ -1439,10 +2089,15 @@ export function request(method, admitted, options = {}) {
     let addressed = isIP(target.hostname.replace(/^\[(.*)\]$/, "$1")) !== 0;
     let settled = false;
     let deadlineTimer;
+    let connectTimer;
+    const clearTimers = () => {
+      clearTimeout(deadlineTimer);
+      clearTimeout(connectTimer);
+    };
     const fail = (error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
+      clearTimers();
       if (error && typeof error === "object") {
         try {
           error.mwConnected = connected;
@@ -1456,7 +2111,7 @@ export function request(method, admitted, options = {}) {
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
+      clearTimers();
       resolve(value);
     };
     const transportOptions = { method, headers };
@@ -1464,11 +2119,16 @@ export function request(method, admitted, options = {}) {
     if (DESTINATION_GUARD_ACTIVE) {
       // A dedicated agent has no ambient proxy authority. The explicit empty
       // proxyEnv also covers Node versions with NODE_USE_ENV_PROXY support.
-      transportOptions.agent = new transport.Agent({ keepAlive: false, proxyEnv: {} });
+      const agentOptions = { keepAlive: false, proxyEnv: {} };
+      if (caPem) agentOptions.ca = caPem;
+      transportOptions.agent = new transport.Agent(agentOptions);
+    } else if (caPem) {
+      transportOptions.ca = caPem;
     }
     const req = transport.request(target, transportOptions, (res) => {
       connected = true;
       responseReceived = true;
+      clearTimeout(connectTimer);
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
@@ -1489,14 +2149,34 @@ export function request(method, admitted, options = {}) {
     req.on("socket", (socket) => {
       if (socket.connecting === false) {
         connected = true;
+        clearTimeout(connectTimer);
         return;
+      }
+      if (connectTimeoutMs > 0 && connectTimeoutMs < timeoutMs) {
+        clearTimeout(connectTimer);
+        connectTimer = setTimeout(() => {
+          if (settled || connected) return;
+          const error = Object.assign(new Error(`connect timed out after ${connectTimeoutMs} ms`), {
+            code: "CONNECT_TIMEOUT",
+          });
+          if (addressed) error.mwConnectTimeout = true;
+          if (typeof socket.destroy === "function") socket.destroy(error);
+          req.destroy(error);
+          fail(error);
+        }, connectTimeoutMs);
       }
       socket.once("lookup", (error) => {
         if (!error) addressed = true;
       });
-      socket.once("connect", () => {
+      const markConnected = () => {
         connected = true;
-      });
+        clearTimeout(connectTimer);
+      };
+      if (target.protocol === "https:") {
+        socket.once("secureConnect", markConnected);
+      } else {
+        socket.once("connect", markConnected);
+      }
     });
     const expire = () => {
       if (settled) return;
@@ -1513,6 +2193,153 @@ export function request(method, admitted, options = {}) {
     if (payload) req.write(payload);
     req.end();
   });
+}
+
+export async function requestWithFailover(settings, method, apiPath, options = {}) {
+  const meta = SETTINGS_META.get(settings);
+  if (!meta) throw new DestinationError("untrusted_settings");
+  const {
+    body,
+    buildBody,
+    sessionId,
+    conversationId,
+    timeoutMs,
+    deadline,
+    headers,
+    cacheOnly = false,
+    refresh = false,
+    withAuth = true,
+    control = false,
+    shouldContinue = () => true,
+    softRestartRetry = false,
+    retry401 = true,
+    pinnedEndpointIndex,
+    filterEndpoint,
+    onKeyError,
+    onRetry401,
+    target: prebuiltTarget,
+    env = meta.env ?? process.env,
+    platform = meta.options?.platform ?? process.platform,
+    now = () => Date.now(),
+  } = options;
+  const endpointCount = meta.endpoints.length;
+  const effectiveDeadline =
+    Number.isFinite(deadline)
+      ? deadline
+      : Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? now() + timeoutMs
+        : undefined;
+  const computeTimeoutMs = () => {
+    if (effectiveDeadline !== undefined) {
+      const rem = effectiveDeadline - now();
+      if (rem <= 0) throw new Error("no time was left within the hook's deadline");
+      return rem;
+    }
+    return timeoutMs;
+  };
+  const sendToEndpoint = async (endpointIndex, targetCap, refresh = false) => {
+    if (!shouldContinue()) return { skipped: true };
+    let apiKey;
+    if (withAuth) {
+      try {
+        apiKey = await obtainClientKey(settings, { refresh, cacheOnly, target: targetCap });
+      } catch (error) {
+        if (onKeyError) throw onKeyError(error);
+        throw error;
+      }
+      if (cacheOnly && apiKey === null) return { skipped: true };
+    }
+    if (!shouldContinue()) return { skipped: true };
+    const reqTimeoutMs = computeTimeoutMs();
+    const payload = typeof buildBody === "function" ? buildBody(reqTimeoutMs) : body;
+    const response = await request(method, targetCap, {
+      body: payload,
+      apiKey,
+      timeoutMs: reqTimeoutMs,
+      connectTimeoutMs: settings.connectTimeoutMs,
+      headers,
+    });
+    return { response, endpointIndex };
+  };
+
+  if (endpointCount <= 1 || Number.isSafeInteger(pinnedEndpointIndex)) {
+    const idx = Number.isSafeInteger(pinnedEndpointIndex) ? pinnedEndpointIndex : 0;
+    if (typeof filterEndpoint === "function" && !filterEndpoint(settings.endpoints[idx])) {
+      throw new Error("endpoint refused by transport trust policy");
+    }
+    const targetCap = prebuiltTarget ?? prepareRequest(settings, apiPath, { control, endpointIndex: idx });
+    const run = () => sendToEndpoint(idx, targetCap, refresh);
+    const result = softRestartRetry && !refresh
+      ? await withSoftRestartRetry(run, { deadline: effectiveDeadline, env, shouldContinue })
+      : await run();
+    if (result.skipped) return { skipped: true };
+    let { response } = result;
+    const plan = REQUEST_PLANS.get(targetCap);
+    const keyKind = plan ? authorizePlan(plan).endpoint.keySource.kind : settings.keySource?.kind;
+    if (retry401 && !refresh && withAuth && !cacheOnly && response.status === 401 && keyKind === "helper") {
+      if (onRetry401) onRetry401();
+      const retried = await sendToEndpoint(idx, targetCap, true);
+      if (retried.skipped) return { skipped: true };
+      response = retried.response;
+    }
+    return { response, endpoint: settings.endpoints[idx], endpointIndex: idx, target: targetCap, keyKind };
+  }
+
+  const healthState = readEndpointHealth(env, { platform });
+  const indexed = settings.endpoints
+    .map((ep, index) => ({ ...ep, index }))
+    .filter((ep) => (typeof filterEndpoint === "function" ? filterEndpoint(ep) : true));
+  if (indexed.length === 0) {
+    throw new Error("no trusted ModelWarden endpoints available");
+  }
+  const ordered = orderEndpoints(indexed, { sessionId, conversationId, healthState, nowMs: now() });
+  const cooldownMs = settings.failoverCooldownMs ?? DEFAULT_FAILOVER_COOLDOWN_MS;
+  let lastError;
+  let lastResponse;
+  let lastEndpoint;
+
+  for (const candidate of ordered) {
+    if (!shouldContinue()) return { skipped: true };
+    const targetCap =
+      prebuiltTarget && candidate.index === 0
+        ? prebuiltTarget
+        : prepareRequest(settings, apiPath, { control, endpointIndex: candidate.index });
+    try {
+      const result = await sendToEndpoint(candidate.index, targetCap, false);
+      if (result.skipped) return { skipped: true };
+      let { response } = result;
+      const plan = REQUEST_PLANS.get(targetCap);
+      const keyKind = plan ? authorizePlan(plan).endpoint.keySource.kind : undefined;
+      if (retry401 && withAuth && !cacheOnly && response.status === 401 && keyKind === "helper") {
+        if (onRetry401) onRetry401();
+        const retried = await sendToEndpoint(candidate.index, targetCap, true);
+        if (retried.skipped) return { skipped: true };
+        response = retried.response;
+      }
+      if (isFailoverEligibleResponse(response.status, response.body)) {
+        markEndpointUnhealthy(candidate.baseUrl, { env, platform, nowMs: now(), cooldownMs });
+        lastResponse = response;
+        lastEndpoint = candidate;
+        continue;
+      }
+      if (response.status === 200 || hasValidModelWardenBody(response.body)) {
+        clearEndpointUnhealthy(candidate.baseUrl, { env, platform, nowMs: now() });
+      }
+      return { response, endpoint: candidate, endpointIndex: candidate.index, target: targetCap, keyKind };
+    } catch (error) {
+      if (isFailoverEligibleError(error)) {
+        markEndpointUnhealthy(candidate.baseUrl, { env, platform, nowMs: now(), cooldownMs });
+        lastError = error;
+        lastEndpoint = candidate;
+        continue;
+      }
+      throw error;
+    }
+  }
+  if (lastResponse !== undefined) {
+    return { response: lastResponse, endpoint: lastEndpoint, endpointIndex: lastEndpoint.index };
+  }
+  throw lastError ?? new Error("no ModelWarden endpoints available");
 }
 
 const AUDIT_URL_PATTERN = /^\/admin\/audit\?event_id=[0-9a-fA-F-]{36}$/;

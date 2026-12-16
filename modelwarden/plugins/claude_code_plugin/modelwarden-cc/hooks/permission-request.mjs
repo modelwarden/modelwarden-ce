@@ -43,10 +43,8 @@ import {
   isCodexHook,
   log,
   markerRoot,
-  obtainClientKey,
-  prepareRequest,
   reportOffline,
-  request,
+  requestWithFailover,
   resolveSettings,
   sanitizeLabel,
   trustedForAllow,
@@ -143,7 +141,7 @@ async function main() {
   }
 
   const settings = resolveSettings(process.env);
-  if (!trustedForAllow(settings.baseUrl)) {
+  if (!settings.endpoints.some((ep) => trustedForAllow(ep.baseUrl))) {
     // Plain HTTP to another machine could be rewritten into an `allow`: no
     // hold, the terminal dialog alone decides.
     log("ModelWarden is reached over plain HTTP on another host; no Approvals hold for this confirmation");
@@ -152,23 +150,24 @@ async function main() {
   }
   let answer;
   try {
-    const target = prepareRequest(settings, "/v1/hooks/permission-hold");
-    const apiKey = await obtainClientKey(settings, { refresh: false, target });
-    if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) { answered = true; return; }
     const remaining = Math.max(0, deadline - Date.now());
-    const response = await request("POST", target, {
-      body: {
+    const result = await requestWithFailover(settings, "POST", "/v1/hooks/permission-hold", {
+      buildBody: () => ({
         client: "claude-code",
         session_id: input.session_id,
         agent_id: agentId,
         tool_name: input.tool_name,
         tool_input: input.tool_input ?? null,
-        remaining_ms: remaining,
-      },
-      apiKey,
+        remaining_ms: Math.max(0, deadline - Date.now()),
+      }),
+      sessionId: input.session_id,
       timeoutMs: remaining + HOLD_HTTP_GRACE_MS,
       headers: correlationHeaders(process.env),
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
+      shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
     });
+    if (result.skipped) { answered = true; return; }
+    const { response } = result;
     if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
     answer = JSON.parse(response.body);
     if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) { answered = true; return; }

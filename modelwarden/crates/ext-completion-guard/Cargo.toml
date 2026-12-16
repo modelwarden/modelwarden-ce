@@ -1,6 +1,6 @@
 [package]
 name = "mw-ext-completion-guard"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 description = "Official ModelWarden server-side extension for evidence-backed completion & honesty gating (mw.extension.stop_evaluate.v1)"

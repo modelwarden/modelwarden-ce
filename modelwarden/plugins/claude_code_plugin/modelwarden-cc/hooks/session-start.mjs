@@ -16,7 +16,7 @@ import {
   markLaunchedProcesses,
   prepareRequest,
   reportOffline,
-  request,
+  requestWithFailover,
   resolveSettings,
   writeHookBudget,
   writeJson,
@@ -44,8 +44,11 @@ async function main() {
   let healthy = false;
   let detail = "";
   try {
-    const response = await request("GET", target, {
+    const { response } = await requestWithFailover(settings, "GET", "/health", {
+      sessionId: input?.session_id,
       timeoutMs: HEALTH_TIMEOUT_MS,
+      withAuth: false,
+      target,
     });
     healthy = response.status === 200;
     detail = healthy ? "" : `HTTP ${response.status}`;

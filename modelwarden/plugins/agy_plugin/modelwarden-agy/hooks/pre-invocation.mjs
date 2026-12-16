@@ -27,11 +27,9 @@ import {
   displayProxyAddress,
   effectiveOfflineMode,
   isDestinationError,
-  obtainClientKey,
   parseSessionGoalDirective,
-  prepareRequest,
   recordOwnerGrant,
-  request,
+  requestWithFailover,
   resolveAttribution,
   resolveSettings,
   setOwnerMode,
@@ -118,11 +116,16 @@ export async function buildStatusMessage(sessionId, env = process.env) {
   } catch (error) {
     return `ModelWarden status\nplugin: modelwarden-agy ${PLUGIN_VERSION}\nproxy: configuration error (${cutText(error?.message ?? "unknown", 120)})`;
   }
-  const proxyAddr = displayProxyAddress(settings);
+  let proxyAddr = displayProxyAddress(settings);
   let reach = "does not answer";
   try {
-    const target = prepareRequest(settings, "/health");
-    const res = await request("GET", target, { timeoutMs: STATUS_HEALTH_TIMEOUT_MS });
+    const { response: res, endpoint } = await requestWithFailover(settings, "GET", "/health", {
+      sessionId,
+      timeoutMs: STATUS_HEALTH_TIMEOUT_MS,
+      withAuth: false,
+      env,
+    });
+    if (endpoint?.baseUrl) proxyAddr = displayProxyAddress(settings, endpoint.baseUrl);
     reach = res.status === 200 ? "answers" : `answers with HTTP ${res.status}`;
   } catch (error) {
     reach = isDestinationError(error) ? "refused (unproven destination)" : "does not answer";
@@ -160,29 +163,30 @@ function terminateWithMessage(message) {
   });
 }
 
-async function post(settings, body, refresh) {
-  const target = prepareRequest(settings, "/v1/hooks/session-mode");
-  const apiKey = await obtainClientKey(settings, { refresh, target });
-  return request("POST", target, {
+async function post(settings, body) {
+  const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/session-mode", {
     body,
-    apiKey,
+    sessionId: body?.session_id,
     timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
     headers: correlationHeaders(process.env),
   });
+  return response;
 }
 
 async function recordTransition(body, deadline = performance.now() + 1000) {
   const settings = resolveSettings(process.env, { control: true });
-  const target = prepareRequest(settings, "/v1/hooks/session-mode");
-  const apiKey = await obtainClientKey(settings, { cacheOnly: true, target });
   const remaining = Math.floor(deadline - performance.now());
-  if (apiKey === null || remaining <= 0) return { recorded: false };
-  const response = await request("POST", target, {
+  if (remaining <= 0) return { recorded: false };
+  const result = await requestWithFailover(settings, "POST", "/v1/hooks/session-mode", {
     body,
-    apiKey,
+    sessionId: body?.session_id,
     timeoutMs: remaining,
+    cacheOnly: true,
+    control: true,
     headers: correlationHeaders(process.env),
   });
+  if (result.skipped) return { recorded: false };
+  const { response } = result;
   let answer;
   try {
     answer = JSON.parse(response.body);
@@ -292,10 +296,7 @@ function claimCommand(sessionId, identity) {
 async function reportSessionGoalBestEffort(sessionId, directive) {
   try {
     const settings = resolveSettings(process.env);
-    const target = prepareRequest(settings, "/v1/hooks/session-goal");
-    const apiKey = await obtainClientKey(settings, { cacheOnly: true, target });
-    if (apiKey === null) return;
-    await request("POST", target, {
+    await requestWithFailover(settings, "POST", "/v1/hooks/session-goal", {
       body: {
         client: HOOK_CLIENT,
         session_id: sessionId,
@@ -303,8 +304,9 @@ async function reportSessionGoalBestEffort(sessionId, directive) {
         ...(directive.goal !== undefined ? { goal: directive.goal } : {}),
         origin: "user_prompt_submit",
       },
-      apiKey,
+      sessionId,
       timeoutMs: SESSION_GOAL_HTTP_TIMEOUT_MS,
+      cacheOnly: true,
       headers: correlationHeaders(process.env),
     });
   } catch {
@@ -479,10 +481,7 @@ async function main() {
   const settings = resolveSettings(process.env);
   let response;
   try {
-    response = await post(settings, body, false);
-    if (response.status === 401 && settings.keySource.kind === "helper") {
-      response = await post(settings, body, true);
-    }
+    response = await post(settings, body);
   } catch (error) {
     terminateWithMessage(
       `${

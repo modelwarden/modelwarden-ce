@@ -41,12 +41,11 @@ import {
   parseDuration,
   parseModeLine,
   pluginDataDir,
-  request,
+  requestWithFailover,
   resolveSettings,
   sessionIdOf,
   storePrompt,
   textField,
-  validateDestination,
   writeJson,
 } from "./common.mjs";
 
@@ -59,18 +58,21 @@ function block(reason) {
 
 async function reportStatus(input) {
   const settings = resolveSettings(process.env);
-  const safeBase = displayBaseUrl(settings.baseUrl);
+  let safeBase = displayBaseUrl(settings.baseUrl);
   let reach = "does not answer";
+  const sessionId = sessionIdOf(input);
   try {
-    validateDestination(settings, { credential: false });
-    const res = await request("GET", `${settings.baseUrl}/health`, {
+    const { response: res, endpoint } = await requestWithFailover(settings, "GET", "/health", {
+      sessionId,
       timeoutMs: STATUS_HEALTH_TIMEOUT_MS,
+      withAuth: false,
+      env: process.env,
     });
+    if (endpoint?.baseUrl) safeBase = displayBaseUrl(endpoint.baseUrl);
     reach = res.status === 200 ? "answers" : `answers with HTTP ${res.status}`;
   } catch {
     // unreachable or refused destination
   }
-  const sessionId = sessionIdOf(input);
   let sessionMode = "active (checks enabled)";
   if (sessionId !== undefined) {
     try {
@@ -140,13 +142,13 @@ async function switchMode(input, line) {
   const safeBase = displayBaseUrl(settings.baseUrl);
   let response;
   try {
-    validateDestination(settings, { credential: Boolean(settings.key) });
-    response = await request("POST", `${settings.baseUrl}/v1/hooks/session-mode`, {
+    ({ response } = await requestWithFailover(settings, "POST", "/v1/hooks/session-mode", {
       body,
-      apiKey: settings.key,
+      sessionId,
       timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
       headers: correlationHeaders(process.env),
-    });
+      env: process.env,
+    }));
   } catch (error) {
     block(`ModelWarden at ${safeBase} could not be reached (${describeNetworkError(error)}), so the mode was not changed.`);
     return;

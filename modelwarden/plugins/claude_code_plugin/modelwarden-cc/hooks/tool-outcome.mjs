@@ -34,10 +34,8 @@ import {
   isCodexHook,
   isHarnessOnlyTool,
   markerRoot,
-  obtainClientKey,
-  prepareRequest,
   reportOffline,
-  request,
+  requestWithFailover,
   resolveSettings,
   sanitizeLabel,
 } from "./common.mjs";
@@ -74,13 +72,9 @@ async function main() {
     markerUnconsumed = false;
   }
   const settings = resolveSettings(process.env);
-  const target = prepareRequest(settings, "/v1/hooks/tool-outcome");
   // Never run the key helper here (it may take seconds): a cold cache skips
   // the report rather than delaying the user's tool call.
-  const apiKey = await obtainClientKey(settings, { refresh: false, cacheOnly: true, target });
-  if (apiKey === null) return;
-  if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) return;
-  await request("POST", target, {
+  await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
     body: {
       client: "claude-code",
       session_id: input.session_id,
@@ -89,9 +83,11 @@ async function main() {
       outcome,
       ...(markerUnconsumed ? { marker_unconsumed: true } : {}),
     },
-    apiKey,
+    sessionId: input.session_id,
     timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+    cacheOnly: true,
     headers: correlationHeaders(process.env),
+    shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
   });
 }
 

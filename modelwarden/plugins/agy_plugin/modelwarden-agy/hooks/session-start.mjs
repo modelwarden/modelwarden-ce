@@ -14,7 +14,7 @@ import {
   effectiveOfflineMode,
   log,
   prepareRequest,
-  request,
+  requestWithFailover,
   resolveAttribution,
   resolveSettings,
   writeHookBudget,
@@ -61,7 +61,13 @@ async function main() {
   let healthy = false;
   let detail = "";
   try {
-    const response = await request("GET", target, { timeoutMs: HEALTH_TIMEOUT_MS });
+    const { response } = await requestWithFailover(settings, "GET", "/health", {
+      sessionId: attribution?.sessionId,
+      conversationId: input?.conversationId,
+      timeoutMs: HEALTH_TIMEOUT_MS,
+      withAuth: false,
+      target,
+    });
     healthy = response.status === 200;
     detail = healthy ? "" : `HTTP ${response.status}`;
     if (healthy && attribution) {

@@ -92,13 +92,12 @@ import {
   readHookBudget,
   reportOffline,
   readTranscriptContext,
-  request,
+  requestWithFailover,
   resolveSettings,
   sanitizeLabel,
   sweepAskMarkers,
   unreachableKind,
   validHookBudget,
-  withSoftRestartRetry,
   writeAskMarker,
   writeJson,
 } from "./common.mjs";
@@ -187,20 +186,22 @@ function optionalString(value) {
 class KeyError extends Error {}
 
 async function send(settings, target, payload, refresh, headers, deadline) {
-  if (reportOffline("claude-code", payload.session_id)) return { skipped: true };
-  let apiKey;
-  try {
-    apiKey = await obtainClientKey(settings, { refresh, target });
-  } catch (error) {
-    throw new KeyError(error.message);
-  }
-  if (reportOffline("claude-code", payload.session_id)) return { skipped: true };
-  // One deadline for the whole hook: a retry gets only what is left of it, and
-  // each request tells the proxy so (it only ever answers sooner because of it).
-  const timeoutMs = deadline - Date.now();
-  if (timeoutMs <= 0) throw new Error("no time was left within the hook's deadline");
-  payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
-  return request("POST", target, { body: payload, apiKey, timeoutMs, headers });
+  return requestWithFailover(settings, "POST", "/v1/hooks/tool-call", {
+    buildBody: (timeoutMs) => {
+      payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
+      return payload;
+    },
+    sessionId: payload.session_id,
+    deadline,
+    headers,
+    target: target?.cap ?? target,
+    pinnedEndpointIndex: refresh ? target?.endpointIndex : undefined,
+    refresh,
+    retry401: false,
+    softRestartRetry: !refresh,
+    shouldContinue: () => !reportOffline("claude-code", payload.session_id),
+    onKeyError: (error) => new KeyError(error.message),
+  });
 }
 
 /** This check's verdict T ({sessionId, budget}), kept after the answer. */
@@ -277,23 +278,21 @@ async function main() {
 
   const extraHeaders = correlationHeaders(process.env);
   let response;
+  let activeBaseUrl = settings.baseUrl;
   let retried = false;
   try {
-    response = await withSoftRestartRetry(
-      async () => await send(settings, target, payload, false, extraHeaders, deadline),
-      {
-        deadline,
-        env: process.env,
-        shouldContinue: () => !reportOffline("claude-code", input.session_id),
-      },
-    );
-    if (response.skipped) return;
+    let result = await send(settings, target, payload, false, extraHeaders, deadline);
+    if (result.skipped) return;
+    response = result.response;
+    activeBaseUrl = result.endpoint?.baseUrl ?? settings.baseUrl;
     if (reportOffline("claude-code", input.session_id)) return;
-    if (response.status === 401 && settings.keySource.kind === "helper") {
+    if (response.status === 401 && (result.keyKind ?? settings.keySource.kind) === "helper") {
       log("the proxy rejected the helper's client key; running client_key_helper again");
       retried = true;
-      response = await send(settings, target, payload, true, extraHeaders, deadline);
-      if (response.skipped) return;
+      const pinned = { cap: result.target, endpointIndex: result.endpointIndex };
+      result = await send(settings, pinned, payload, true, extraHeaders, deadline);
+      if (result.skipped) return;
+      response = result.response;
     }
   } catch (error) {
     if (reportOffline("claude-code", input.session_id)) return;
@@ -303,12 +302,12 @@ async function main() {
       // The proxy answered the first request (HTTP 401), so a failed retry is
       // no sign that it is offline: the plain fail policy applies, never the
       // Offline note.
-      fail(settings, `ModelWarden at ${displayProxyAddress(settings)} did not answer the retry with a new client key: ${describeNetworkError(error)}`);
+      fail(settings, `ModelWarden at ${displayProxyAddress(settings, activeBaseUrl)} did not answer the retry with a new client key: ${describeNetworkError(error)}`);
     } else {
       const kind = unreachableKind(error);
       fail(
         settings,
-        `ModelWarden at ${displayProxyAddress(settings)} is unreachable: ${describeNetworkError(error)}`,
+        `ModelWarden at ${displayProxyAddress(settings, activeBaseUrl)} is unreachable: ${describeNetworkError(error)}`,
         kind === undefined ? undefined : { sessionId: input.session_id, kind },
       );
     }
@@ -324,7 +323,7 @@ async function main() {
   }
   if (response.status === 401) {
     const hint = settings.keySource.hint ?? "check the plugin's client_api_key or client_key_helper";
-    fail(settings, `ModelWarden at ${displayProxyAddress(settings)} rejected the client key (HTTP 401); ${hint}`);
+    fail(settings, `ModelWarden at ${displayProxyAddress(settings, activeBaseUrl)} rejected the client key (HTTP 401); ${hint}`);
     return;
   }
   if (response.status !== 200) {
@@ -344,7 +343,7 @@ async function main() {
   received = { sessionId: input.session_id, budget: verdict?.hook_budget_ms, kept };
   // `details` is optional (older proxies send none): without it the dialog shows
   // the verdict's `reason` exactly as before.
-  const { summary, link } = explainDetails(verdict?.details, settings.baseUrl);
+  const { summary, link } = explainDetails(verdict?.details, activeBaseUrl);
   const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
   const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";

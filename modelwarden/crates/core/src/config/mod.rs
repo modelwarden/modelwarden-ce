@@ -98,8 +98,9 @@ pub use self::provider_schedules::{
     validate_cron_expression,
 };
 pub use self::proxy::{
-    DashboardConfig, DashboardOnboardingConfig, MODELS_DEV_REFRESH_HOURS_MAX,
-    MODELS_DEV_REFRESH_HOURS_MIN, ProxyConfig, ProxyTlsConfig, dashboard_allowed_host_error,
+    ClientDiscoveryConfig, ClientDiscoveryEndpoint, DashboardConfig, DashboardOnboardingConfig,
+    MODELS_DEV_REFRESH_HOURS_MAX, MODELS_DEV_REFRESH_HOURS_MIN, ProxyConfig, ProxyTlsConfig,
+    dashboard_allowed_host_error,
 };
 pub use self::rate_limit::RateLimitSettings;
 pub use self::read_lists::{
@@ -1130,6 +1131,7 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.proxy.model_discovery_interval_secs < 10 {
         errors.push("proxy.model_discovery_interval_secs must be at least 10".into());
     }
+    errors.extend(config.proxy.client_discovery.validate());
     if config.audit_chain.enabled {
         let key_path = &config.audit_chain.signing_key_path;
         if (!key_path.is_empty() && key_path.trim().is_empty()) || key_path.contains('\0') {
