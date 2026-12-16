@@ -17,9 +17,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
@@ -71,6 +72,10 @@ pub const HEADER_PEER_TIMESTAMP: &str = "x-mw-peer-timestamp";
 pub const HEADER_PEER_NONCE: &str = "x-mw-peer-nonce";
 pub const HEADER_PEER_SIGNATURE: &str = "x-mw-peer-signature";
 pub const HEADER_PEER_SCOPES: &str = "x-mw-peer-scopes";
+pub const HEADER_PEER_VERSION: &str = "x-mw-peer-version";
+pub const HEADER_PEER_TOPOLOGY: &str = "x-mw-peer-topology";
+pub const HEADER_PEER_DIGEST: &str = "x-mw-peer-digest";
+pub const HEADER_PEER_PREV_NODE: &str = "x-mw-peer-prev-node";
 pub const HEADER_PAIR_TIMESTAMP: &str = "x-mw-pair-timestamp";
 pub const HEADER_PAIR_NONCE: &str = "x-mw-pair-nonce";
 pub const HEADER_PAIR_SIGNATURE: &str = "x-mw-pair-signature";
@@ -81,6 +86,15 @@ pub const PATH_PEER_CONFIG_SYNC: &str = "/v1/peers/config-sync";
 pub const PATH_PEER_CONFIG_BUNDLE: &str = "/v1/peers/config-bundle";
 pub const PATH_PEER_CONFIG_FORWARD: &str = "/v1/peers/config-forward";
 pub const PATH_PEER_PAIR: &str = "/v1/peers/pair";
+pub const PATH_PEER_REGISTER_RECIPROCAL: &str = "/v1/peers/register-reciprocal";
+pub const PATH_PEER_UNPAIR: &str = "/v1/peers/unpair";
+
+/// Threshold (seconds) after which an inbound-only peer without a heartbeat is
+/// considered offline (`4 * HEALTH_PROBE_INTERVAL`).
+pub const INBOUND_HEARTBEAT_HEALTHY_SECS: u64 = 20;
+/// Minimum interval (seconds) between timestamp-only `peer-cluster-state.json`
+/// flushes from periodic inbound heartbeats.
+const INBOUND_DISK_PERSIST_DEBOUNCE_SECS: u64 = 300;
 
 /// Validity window (in seconds) of a one-time `mwpair_...` pairing token (10 minutes).
 pub const PAIRING_TOKEN_TTL_SECS: u64 = 600;
@@ -272,6 +286,8 @@ pub struct CreatedPairingToken {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerPairEnrollRequest {
     pub sender_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_version: Option<String>,
     pub cluster_shared_secret: String,
     pub requested_topology: PeerSyncTopology,
     pub scopes: PeerSyncScopes,
@@ -279,6 +295,22 @@ pub struct PeerPairEnrollRequest {
     pub initial_bundle: Option<PortableConfigBundle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_bundle_digest: Option<String>,
+}
+
+fn default_reciprocal_priority() -> u32 {
+    2
+}
+
+/// Wire request body for `POST /v1/peers/register-reciprocal` (authenticated by
+/// cluster HMAC after `pair_with_code` commits on a non-loopback sender).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerReciprocalRegisterRequest {
+    pub sender_node_id: String,
+    pub sender_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_cert_sha256: Option<String>,
+    #[serde(default = "default_reciprocal_priority")]
+    pub priority: u32,
 }
 
 /// Wire response body for `POST /v1/peers/pair`.
@@ -444,6 +476,8 @@ pub struct PeerClusterRuntime {
     config_file_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     sync_state: Mutex<PeerSyncState>,
+    last_inbound_state_persist_secs: Mutex<u64>,
+    last_advertised_node_id: Mutex<Option<String>>,
     replay_cache: Mutex<NonceReplayCache>,
     pairing_tokens: Mutex<PairingTokenStore>,
     health: RwLock<HashMap<String, PeerLiveHealth>>,
@@ -473,6 +507,8 @@ impl PeerClusterRuntime {
             config_file_path,
             state_path,
             sync_state: Mutex::new(initial_state),
+            last_inbound_state_persist_secs: Mutex::new(0),
+            last_advertised_node_id: Mutex::new(None),
             replay_cache: Mutex::new(NonceReplayCache::default()),
             pairing_tokens: Mutex::new(PairingTokenStore::default()),
             health: RwLock::new(HashMap::new()),
@@ -482,7 +518,9 @@ impl PeerClusterRuntime {
     }
 
     /// Resolve this node's effective cluster identifier: configured
-    /// `proxy.peer_cluster.node_id` if non-empty, else sanitized `"{host}-{port}"`.
+    /// `proxy.peer_cluster.node_id` if non-empty, else sanitized OS hostname
+    /// (`<hostname>` on default port `3758`, `<hostname>-<port>` on non-default
+    /// ports) when bound to loopback/wildcard, else sanitized `"{host}-{port}"`.
     pub fn effective_node_id(&self, config: &ModelWardenConfig) -> String {
         if let Some(configured) = config
             .proxy
@@ -493,6 +531,12 @@ impl PeerClusterRuntime {
             .filter(|id| !id.is_empty() && is_valid_peer_node_id(id))
         {
             return configured.to_string();
+        }
+        let raw_host = config.proxy.host.trim();
+        if (is_loopback_host(raw_host) || is_wildcard_host(raw_host))
+            && let Some(hostname) = detect_os_hostname()
+        {
+            return format_hostname_node_id(&hostname, config.proxy.port);
         }
         sanitize_node_id(&format!("{}-{}", config.proxy.host, config.proxy.port))
     }
@@ -544,6 +588,75 @@ impl PeerClusterRuntime {
             );
         }
         result
+    }
+
+    /// Record authenticated inbound peer heartbeat/activity in memory and
+    /// persist to `peer-cluster-state.json` immediately on metadata changes or
+    /// at most once per `INBOUND_DISK_PERSIST_DEBOUNCE_SECS` on steady polls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_inbound_activity(
+        &self,
+        node_id: &str,
+        prev_node_id: Option<&str>,
+        remote_version: Option<String>,
+        remote_topology: Option<PeerSyncTopology>,
+        in_sync: Option<bool>,
+        over_tls: bool,
+        now_secs: u64,
+        force_persist: bool,
+    ) {
+        let snapshot_bytes = {
+            let mut guard = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
+            let renamed = prev_node_id
+                .filter(|prev| *prev != node_id && is_valid_peer_node_id(prev))
+                .is_some_and(|prev| guard.rename_inbound_peer(prev, node_id));
+            let changed = guard.upsert_inbound_peer(
+                node_id.to_string(),
+                remote_version,
+                remote_topology,
+                in_sync,
+                over_tls,
+                now_secs,
+            );
+            let should_persist = if self.state_path.is_none() {
+                false
+            } else if force_persist || renamed || changed {
+                let mut last_flush = self
+                    .last_inbound_state_persist_secs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *last_flush = now_secs;
+                true
+            } else {
+                let mut last_flush = self
+                    .last_inbound_state_persist_secs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if now_secs.saturating_sub(*last_flush) >= INBOUND_DISK_PERSIST_DEBOUNCE_SECS {
+                    *last_flush = now_secs;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_persist {
+                serde_json::to_vec_pretty(&*guard).ok().map(|mut b| {
+                    b.push(b'\n');
+                    b
+                })
+            } else {
+                None
+            }
+        };
+        if let (Some(path), Some(bytes)) = (self.state_path.as_deref(), snapshot_bytes)
+            && let Err(error) = write_protected_file_sync(path, &bytes)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to persist inbound peer state to peer-cluster-state.json"
+            );
+        }
     }
 
     fn resolve_secret_path(&self, cluster: &PeerClusterConfig) -> Option<PathBuf> {
@@ -774,10 +887,21 @@ impl PeerClusterRuntime {
         };
 
         let local_node_id = self.effective_node_id(&local_cfg);
+        let prev_advertised_node_id = {
+            let guard = self
+                .last_advertised_node_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|prev| prev.as_str() != local_node_id.as_str())
+                .cloned()
+        };
         let pqc_enabled = local_cfg.proxy.tls.post_quantum_key_exchange;
         let futures = cluster.peers.iter().map(|peer| {
             let secret = secret.clone();
             let local_node_id = local_node_id.clone();
+            let prev_advertised = prev_advertised_node_id.clone();
             let local_cfg_ref = &local_cfg;
             async move {
                 let clean_base = peer.base_url.trim().trim_end_matches('/').to_string();
@@ -808,7 +932,17 @@ impl PeerClusterRuntime {
                     probe_scopes.provider_credentials = false;
                 }
                 let scopes_hdr = encode_scopes_header(&probe_scopes);
-                let extra_headers = [(HEADER_PEER_SCOPES, scopes_hdr.as_str())];
+                let local_probe_digest = portable_digest(local_cfg_ref, &probe_scopes);
+                let topology_hdr = local_cfg_ref.proxy.peer_cluster.sync_topology.as_str();
+                let mut extra_headers: Vec<(&str, &str)> = vec![
+                    (HEADER_PEER_SCOPES, scopes_hdr.as_str()),
+                    (HEADER_PEER_VERSION, env!("CARGO_PKG_VERSION")),
+                    (HEADER_PEER_TOPOLOGY, topology_hdr),
+                    (HEADER_PEER_DIGEST, local_probe_digest.as_str()),
+                ];
+                if let Some(ref prev_id) = prev_advertised {
+                    extra_headers.push((HEADER_PEER_PREV_NODE, prev_id.as_str()));
+                }
                 let response = self
                     .send_signed_request_with_headers(
                         peer,
@@ -983,6 +1117,14 @@ impl PeerClusterRuntime {
                     }
                 });
             }
+        }
+
+        if detailed.iter().any(|(h, _)| h.healthy) {
+            let mut last_id = self
+                .last_advertised_node_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *last_id = Some(local_node_id);
         }
 
         let mut map = self.health.write().unwrap_or_else(|e| e.into_inner());
@@ -1212,6 +1354,131 @@ fn sanitize_node_id(raw: &str) -> String {
         sanitized.push_str("mw-node");
     }
     sanitized
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_wildcard_host(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.is_empty()
+        || trimmed == "0.0.0.0"
+        || trimmed == "::"
+        || trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
+}
+
+fn format_hostname_node_id(hostname: &str, port: u16) -> String {
+    if port == 3758 {
+        return sanitize_node_id(hostname);
+    }
+    let suffix = format!("-{port}");
+    let max_prefix = 64usize.saturating_sub(suffix.len());
+    let mut prefix: String = sanitize_node_id(hostname)
+        .chars()
+        .take(max_prefix)
+        .collect();
+    if prefix.is_empty() {
+        prefix.push_str("mw-node");
+    }
+    format!("{prefix}{suffix}")
+}
+
+fn detect_os_hostname() -> Option<String> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .or_else(|| std::env::var("HOSTNAME").ok())
+                .or_else(|| std::env::var("COMPUTERNAME").ok())?;
+            let short = raw.trim().split('.').next().unwrap_or("").trim();
+            if short.is_empty() || short.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            let cleaned: String = short
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                        ch
+                    } else {
+                        '-'
+                    }
+                })
+                .take(64)
+                .collect();
+            let trimmed = cleaned.trim_matches(|ch| matches!(ch, '-' | '.' | '_'));
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            is_valid_peer_node_id(trimmed).then(|| trimmed.to_string())
+        })
+        .clone()
+}
+
+fn detect_local_ip_toward(target_base_url: &str) -> Option<IpAddr> {
+    let parsed = reqwest::Url::parse(target_base_url).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    let target_addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let bind_addr = match target_addr.ip() {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(target_addr).ok()?;
+    let local_ip = socket.local_addr().ok()?.ip();
+    if local_ip.is_unspecified() {
+        return None;
+    }
+    if local_ip.is_loopback() && !target_addr.ip().is_loopback() {
+        return None;
+    }
+    Some(local_ip)
+}
+
+fn is_link_local_or_metadata_url(url_str: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url_str) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn parse_topology_str(raw: &str) -> Option<PeerSyncTopology> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(PeerSyncTopology::Off),
+        "primary" => Some(PeerSyncTopology::Primary),
+        "replica" => Some(PeerSyncTopology::Replica),
+        "bidirectional" => Some(PeerSyncTopology::Bidirectional),
+        _ => None,
+    }
+}
+
+fn reciprocal_topology(topology: PeerSyncTopology) -> PeerSyncTopology {
+    match topology {
+        PeerSyncTopology::Primary => PeerSyncTopology::Replica,
+        PeerSyncTopology::Replica => PeerSyncTopology::Primary,
+        PeerSyncTopology::Bidirectional => PeerSyncTopology::Bidirectional,
+        PeerSyncTopology::Off => PeerSyncTopology::Off,
+    }
 }
 
 fn load_peer_ca_certs(path: &Path, peer_id: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -1783,6 +2050,11 @@ pub fn routes() -> Router<AppState> {
         .route(PATH_PEER_CONFIG_BUNDLE, get(handle_peer_config_bundle))
         .route(PATH_PEER_CONFIG_FORWARD, post(handle_peer_config_forward))
         .route(PATH_PEER_PAIR, post(handle_peer_pair))
+        .route(
+            PATH_PEER_REGISTER_RECIPROCAL,
+            post(handle_peer_register_reciprocal),
+        )
+        .route(PATH_PEER_UNPAIR, post(handle_peer_unpair))
 }
 
 fn encode_scopes_header(scopes: &PeerSyncScopes) -> String {
@@ -1843,11 +2115,11 @@ pub async fn handle_peer_status(
     headers: HeaderMap,
     extensions: Extensions,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_peer_request(&state, "GET", PATH_PEER_STATUS, &headers, b"").await
-    {
-        return resp;
-    }
+    let caller_node_id =
+        match authenticate_peer_request(&state, "GET", PATH_PEER_STATUS, &headers, b"").await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
     let inbound_is_tls = request_arrived_over_tls(&state, &extensions);
     let local_cfg = load_authoritative_config(&state).await;
     let node_id = state.peer_cluster.effective_node_id(&local_cfg);
@@ -1861,6 +2133,22 @@ pub async fn handle_peer_status(
         s
     };
     let digest = portable_digest(&local_cfg, &digest_scopes);
+    let caller_version = header_str(&headers, HEADER_PEER_VERSION)
+        .filter(|v| !v.is_empty() && v.len() <= 32)
+        .map(str::to_string);
+    let caller_topology = header_str(&headers, HEADER_PEER_TOPOLOGY).and_then(parse_topology_str);
+    let caller_in_sync = header_str(&headers, HEADER_PEER_DIGEST).map(|d| d == digest.as_str());
+    let caller_prev_node = header_str(&headers, HEADER_PEER_PREV_NODE);
+    state.peer_cluster.record_inbound_activity(
+        &caller_node_id,
+        caller_prev_node,
+        caller_version,
+        caller_topology,
+        caller_in_sync,
+        inbound_is_tls,
+        now_unix_secs(),
+        false,
+    );
     let sync_state = state.peer_cluster.sync_state();
     Json(PeerStatusResponse {
         node_id,
@@ -2075,11 +2363,13 @@ pub async fn handle_peer_config_sync(
     extensions: Extensions,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_peer_request(&state, "POST", PATH_PEER_CONFIG_SYNC, &headers, &body).await
-    {
-        return resp;
-    }
+    let caller_node_id =
+        match authenticate_peer_request(&state, "POST", PATH_PEER_CONFIG_SYNC, &headers, &body)
+            .await
+        {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
     let Ok(payload) = serde_json::from_slice::<PeerConfigSyncRequest>(&body) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -2141,6 +2431,14 @@ pub async fn handle_peer_config_sync(
                     st.last_sync_at_epoch_secs = Some(now_secs);
                     st.last_sync_peer_id = Some(payload.source_node_id.clone());
                 }
+                st.upsert_inbound_peer(
+                    caller_node_id.clone(),
+                    None,
+                    None,
+                    Some(true),
+                    inbound_is_tls,
+                    now_secs,
+                );
                 st.sync_revision
             });
             let responder_node_id = Some(state.peer_cluster.effective_node_id(&local_cfg));
@@ -2189,6 +2487,14 @@ pub async fn handle_peer_config_sync(
                                 now_secs,
                             );
                         }
+                        st.upsert_inbound_peer(
+                            caller_node_id.clone(),
+                            None,
+                            None,
+                            Some(true),
+                            inbound_is_tls,
+                            now_secs,
+                        );
                         st.sync_revision
                     });
                     let responder_node_id =
@@ -2217,11 +2523,18 @@ pub async fn handle_peer_config_bundle(
     headers: HeaderMap,
     extensions: Extensions,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_peer_request(&state, "GET", PATH_PEER_CONFIG_BUNDLE, &headers, b"").await
+    let caller_node_id = match authenticate_peer_request(
+        &state,
+        "GET",
+        PATH_PEER_CONFIG_BUNDLE,
+        &headers,
+        b"",
+    )
+    .await
     {
-        return resp;
-    }
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let inbound_is_tls = request_arrived_over_tls(&state, &extensions);
     let local_cfg = load_authoritative_config(&state).await;
     let node_id = state.peer_cluster.effective_node_id(&local_cfg);
@@ -2231,6 +2544,16 @@ pub async fn handle_peer_config_bundle(
     }
     let bundle = extract_portable_bundle(&local_cfg, &export_scopes);
     let digest = bundle_digest(&bundle);
+    state.peer_cluster.record_inbound_activity(
+        &caller_node_id,
+        None,
+        None,
+        None,
+        None,
+        inbound_is_tls,
+        now_unix_secs(),
+        false,
+    );
     let sync_state = state.peer_cluster.sync_state();
     Json(PeerConfigBundleResponse {
         node_id,
@@ -2646,6 +2969,7 @@ pub async fn handle_peer_pair(
         .scopes
         .intersect(&applied_raw.proxy.peer_cluster.scopes, inbound_is_tls);
     let applied_digest = portable_digest(&applied_raw, &effective_scopes_for_digest);
+    let sender_topology = reciprocal_topology(applied_raw.proxy.peer_cluster.sync_topology);
     let sync_revision = state.peer_cluster.update_sync_state(|st| {
         st.clear_conflict_resolved(
             applied_digest.clone(),
@@ -2653,6 +2977,14 @@ pub async fn handle_peer_pair(
             now_secs,
         );
         st.record_peer_digest(payload.sender_node_id.clone(), applied_digest.clone());
+        st.upsert_inbound_peer(
+            payload.sender_node_id.clone(),
+            payload.sender_version.clone(),
+            Some(sender_topology),
+            Some(true),
+            inbound_is_tls,
+            now_secs,
+        );
         st.sync_revision
     });
 
@@ -2665,6 +2997,357 @@ pub async fn handle_peer_pair(
         sync_revision,
     })
     .into_response()
+}
+
+/// `POST /v1/peers/register-reciprocal` — cluster-authenticated follow-up from
+/// a non-loopback initiator after `pair_with_code` commits.
+pub async fn handle_peer_register_reciprocal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller_node_id = match authenticate_peer_request(
+        &state,
+        "POST",
+        PATH_PEER_REGISTER_RECIPROCAL,
+        &headers,
+        &body,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let Ok(payload) = serde_json::from_slice::<PeerReciprocalRegisterRequest>(&body) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_reciprocal_register",
+            "Malformed reciprocal peer registration JSON payload.",
+        );
+    };
+    if payload.sender_node_id.trim() != caller_node_id {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "reciprocal_node_mismatch",
+            "sender_node_id must match authenticated X-MW-Peer-Node header.",
+        );
+    }
+    let Ok(clean_url) = validate_override_base_url(&payload.sender_base_url) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_sender_base_url",
+            "sender_base_url must be a valid http(s):// origin without path or credentials.",
+        );
+    };
+    if is_link_local_or_metadata_url(&clean_url) {
+        return Json(json!({
+            "ok": true,
+            "registered": false,
+            "reason": "sender_url_disallowed",
+        }))
+        .into_response();
+    }
+    let clean_fp = match payload.sender_cert_sha256.as_deref().map(str::trim) {
+        Some(fp) if !fp.is_empty() => {
+            if !mw_core::config::is_valid_sha256_hex(fp) || !clean_url.starts_with("https://") {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_sender_cert_sha256",
+                    "sender_cert_sha256 must be 64 hex characters and requires https://.",
+                );
+            }
+            Some(fp.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+
+    let local_cfg = load_authoritative_config(&state).await;
+    let local_node_id = state.peer_cluster.effective_node_id(&local_cfg);
+    if caller_node_id == local_node_id {
+        return Json(json!({
+            "ok": true,
+            "registered": false,
+            "reason": "self_node_id",
+        }))
+        .into_response();
+    }
+    let Ok(secret) = state
+        .peer_cluster
+        .load_shared_secret(&local_cfg.proxy.peer_cluster)
+    else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "peer_cluster_secret_unavailable",
+            "Peer cluster shared secret is missing or invalid.",
+        );
+    };
+
+    let pqc_enabled = local_cfg.proxy.tls.post_quantum_key_exchange;
+    let captured_leaf_der = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let tls_cfg = if let Some(ref fp_hex) = clean_fp {
+        let Some(expected) = decode_hex_32(fp_hex) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_sender_cert_sha256",
+                "Invalid SHA-256 fingerprint.",
+            );
+        };
+        match build_pinned_tls_client_config(
+            expected,
+            pqc_enabled,
+            Some(Arc::clone(&captured_leaf_der)),
+        ) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return Json(json!({
+                    "ok": true,
+                    "registered": false,
+                    "reason": "tls_client_init_failed",
+                }))
+                .into_response();
+            }
+        }
+    } else {
+        match mw_core::tls::build_client_config(
+            pqc_enabled,
+            true,
+            &[],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        ) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return Json(json!({
+                    "ok": true,
+                    "registered": false,
+                    "reason": "tls_client_init_failed",
+                }))
+                .into_response();
+            }
+        }
+    };
+    let Ok(probe_client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(1_200))
+        .timeout(PEER_FAST_TIMEOUT)
+        .use_preconfigured_tls(tls_cfg)
+        .build()
+    else {
+        return Json(json!({
+            "ok": true,
+            "registered": false,
+            "reason": "http_client_init_failed",
+        }))
+        .into_response();
+    };
+
+    let ts = now_unix_secs_i64();
+    let nonce = uuid::Uuid::new_v4().as_simple().to_string();
+    let sig = sign_peer_request(secret.as_str(), "GET", PATH_PEER_STATUS, ts, &nonce, b"");
+    let probe_url = format!("{clean_url}{PATH_PEER_STATUS}");
+    let probe_ok = match probe_client
+        .get(&probe_url)
+        .header(HEADER_PEER_NODE, &local_node_id)
+        .header(HEADER_PEER_TIMESTAMP, ts.to_string())
+        .header(HEADER_PEER_NONCE, &nonce)
+        .header(HEADER_PEER_SIGNATURE, sig)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PeerStatusResponse>(&b).ok())
+            .is_some_and(|st| st.node_id == caller_node_id && st.node_id != local_node_id),
+        _ => false,
+    };
+    if !probe_ok {
+        return Json(json!({
+            "ok": true,
+            "registered": false,
+            "reason": "unreachable_from_receiver",
+        }))
+        .into_response();
+    }
+
+    let peer_id = caller_node_id.clone();
+    let saved_ca_path = {
+        let captured = captured_leaf_der
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match (captured, state.config_file_path.as_deref()) {
+            (Some(der), Some(cfg_path)) => save_peer_ca_pem(cfg_path, &peer_id, &der).ok(),
+            _ => None,
+        }
+    };
+    let priority = payload.priority.max(1);
+    {
+        let _write_guard = state.config_write_lock.lock().await;
+        let baseline = load_authoritative_config(&state).await;
+        let mut next_cfg = baseline.clone();
+        let existing_key_file = next_cfg
+            .proxy
+            .peer_cluster
+            .peers
+            .iter()
+            .find(|p| p.id == peer_id || p.base_url.trim().trim_end_matches('/') == clean_url)
+            .and_then(|p| p.client_api_key_file.clone());
+        next_cfg
+            .proxy
+            .peer_cluster
+            .peers
+            .retain(|p| p.id != peer_id && p.base_url.trim().trim_end_matches('/') != clean_url);
+        next_cfg.proxy.peer_cluster.peers.push(PeerNodeConfig {
+            id: peer_id.clone(),
+            base_url: clean_url.clone(),
+            priority,
+            enabled: true,
+            ca_cert_path: saved_ca_path,
+            client_api_key_file: existing_key_file,
+            pinned_cert_sha256: clean_fp,
+        });
+        let all_enabled_tls = next_cfg
+            .proxy
+            .peer_cluster
+            .peers
+            .iter()
+            .filter(|p| p.enabled)
+            .all(PeerNodeConfig::is_tls);
+        if !all_enabled_tls {
+            next_cfg.proxy.peer_cluster.scopes.provider_credentials = false;
+        }
+        if let Err(error) = apply_merged_config_locked(&state, &baseline, next_cfg).await {
+            return error_response(StatusCode::BAD_REQUEST, "reciprocal_apply_failed", &error);
+        }
+    }
+    let _ = state.peer_cluster.probe_all_peers(&state).await;
+    Json(json!({
+        "ok": true,
+        "registered": true,
+        "peer_id": peer_id,
+    }))
+    .into_response()
+}
+
+/// `POST /v1/peers/unpair` — authenticated notification that a paired peer has
+/// removed this node; removes its outbound and inbound records here too.
+pub async fn handle_peer_unpair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller_node_id =
+        match authenticate_peer_request(&state, "POST", PATH_PEER_UNPAIR, &headers, &body).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+    {
+        let _write_guard = state.config_write_lock.lock().await;
+        let baseline = load_authoritative_config(&state).await;
+        let mut next_cfg = baseline.clone();
+        let aliased_local_id = state
+            .peer_cluster
+            .sync_state()
+            .peer_node_aliases
+            .get(&caller_node_id)
+            .cloned();
+        let before = next_cfg.proxy.peer_cluster.peers.len();
+        next_cfg.proxy.peer_cluster.peers.retain(|p| {
+            p.id != caller_node_id && aliased_local_id.as_deref() != Some(p.id.as_str())
+        });
+        if next_cfg.proxy.peer_cluster.peers.len() != before
+            && let Err(error) = apply_merged_config_locked(&state, &baseline, next_cfg).await
+        {
+            return error_response(StatusCode::BAD_REQUEST, "unpair_apply_failed", &error);
+        }
+    }
+    state.peer_cluster.update_sync_state(|st| {
+        st.remove_peer_records(&caller_node_id);
+    });
+    let _ = state.peer_cluster.probe_all_peers(&state).await;
+    Json(json!({
+        "ok": true,
+        "unpaired": true,
+    }))
+    .into_response()
+}
+
+/// Remove a configured outbound peer and/or tracked inbound peer locally, and
+/// best-effort notify any removed outbound peer via signed `POST /v1/peers/unpair`.
+pub async fn remove_peer_and_notify(state: &AppState, peer_id: &str) -> Result<String, String> {
+    let peer_id = peer_id.trim();
+    if peer_id.is_empty() {
+        return Err("peer_id is required to remove a peer.".into());
+    }
+    let (removed_outbound, removed_inbound, secret_opt, local_node_id, pqc_enabled) = {
+        let _write_guard = state.config_write_lock.lock().await;
+        let baseline = load_authoritative_config(state).await;
+        let mut next_cfg = baseline.clone();
+        let local_node_id = state.peer_cluster.effective_node_id(&next_cfg);
+        let pqc_enabled = next_cfg.proxy.tls.post_quantum_key_exchange;
+        let secret_opt = state
+            .peer_cluster
+            .load_shared_secret(&next_cfg.proxy.peer_cluster)
+            .ok();
+        let removed_outbound = next_cfg
+            .proxy
+            .peer_cluster
+            .peers
+            .iter()
+            .position(|p| p.id == peer_id)
+            .map(|idx| next_cfg.proxy.peer_cluster.peers.remove(idx));
+        if removed_outbound.is_some() {
+            let _ = apply_merged_config_locked(state, &baseline, next_cfg).await?;
+        }
+        let removed_inbound = state
+            .peer_cluster
+            .update_sync_state(|st| st.remove_peer_records(peer_id));
+        (
+            removed_outbound,
+            removed_inbound,
+            secret_opt,
+            local_node_id,
+            pqc_enabled,
+        )
+    };
+
+    if removed_outbound.is_none() && !removed_inbound {
+        return Err(format!("Peer '{peer_id}' was not found."));
+    }
+
+    let mut notified_remote = false;
+    if let (Some(peer_node), Some(secret)) = (removed_outbound.as_ref(), secret_opt.as_ref())
+        && let Ok((status, _)) = state
+            .peer_cluster
+            .send_signed_request(
+                peer_node,
+                pqc_enabled,
+                &local_node_id,
+                secret.as_str(),
+                Method::POST,
+                PATH_PEER_UNPAIR,
+                b"{}",
+                Duration::from_secs(2),
+            )
+            .await
+    {
+        notified_remote = status.is_success();
+    }
+
+    let _ = state.peer_cluster.probe_all_peers(state).await;
+    if removed_outbound.is_some() {
+        if notified_remote {
+            Ok(format!("Removed peer '{peer_id}' on both proxies."))
+        } else {
+            Ok(format!("Removed peer '{peer_id}'."))
+        }
+    } else {
+        Ok(format!(
+            "Removed inbound peer '{peer_id}'. Remove this proxy on that peer (or rotate the shared secret) to stop it reconnecting."
+        ))
+    }
 }
 
 /// Pair this proxy (Sender) with another proxy (Receiver) using its one-time
@@ -2812,6 +3495,7 @@ pub async fn pair_with_code(state: &AppState, req: PairWithCodeRequest) -> Resul
 
     let enroll_req = PeerPairEnrollRequest {
         sender_node_id: local_node_id.clone(),
+        sender_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         cluster_shared_secret: cluster_secret.as_str().to_owned(),
         requested_topology: receiver_topology,
         scopes: send_scopes,
@@ -2959,6 +3643,76 @@ pub async fn pair_with_code(state: &AppState, req: PairWithCodeRequest) -> Resul
 
     if sender_topology == PeerSyncTopology::Replica {
         pull_from_peer(state, Some(&peer_id), true).await?;
+    }
+
+    let saved_after_pair = load_authoritative_config(state).await;
+    let sender_bind_host = saved_after_pair.proxy.host.trim();
+    if !is_loopback_host(sender_bind_host) {
+        let sender_host_candidate = if is_wildcard_host(sender_bind_host) {
+            detect_local_ip_toward(&target_base_url).map(|ip| match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            })
+        } else if sender_bind_host.contains(':') && !sender_bind_host.starts_with('[') {
+            Some(format!("[{sender_bind_host}]"))
+        } else {
+            Some(sender_bind_host.to_string())
+        };
+        if let Some(host_str) = sender_host_candidate {
+            let sender_tls_active =
+                state.tls_acceptor_handle().is_some() || saved_after_pair.proxy.tls.enabled;
+            let sender_cert_sha256 = if sender_tls_active {
+                let cert_path_str = saved_after_pair.proxy.tls.cert_path.trim();
+                if cert_path_str.is_empty() {
+                    None
+                } else {
+                    let resolved = state
+                        .peer_cluster
+                        .resolve_peer_path(Path::new(cert_path_str));
+                    load_peer_ca_certs(&resolved, "local-tls")
+                        .ok()
+                        .and_then(|certs| certs.first().map(|leaf| sha256_hex(leaf.as_ref())))
+                }
+            } else {
+                None
+            };
+            let sender_url = format!(
+                "{}://{}:{}",
+                if sender_tls_active { "https" } else { "http" },
+                host_str,
+                saved_after_pair.proxy.port
+            );
+            let reciprocal_req = PeerReciprocalRegisterRequest {
+                sender_node_id: local_node_id.clone(),
+                sender_base_url: sender_url,
+                sender_cert_sha256,
+                priority: if priority == 1 { 1 } else { 2 },
+            };
+            if let Ok(rec_body) = serde_json::to_vec(&reciprocal_req) {
+                let rec_ts = now_unix_secs_i64();
+                let rec_nonce = uuid::Uuid::new_v4().as_simple().to_string();
+                let rec_sig = sign_peer_request(
+                    cluster_secret.as_str(),
+                    "POST",
+                    PATH_PEER_REGISTER_RECIPROCAL,
+                    rec_ts,
+                    &rec_nonce,
+                    &rec_body,
+                );
+                let rec_url = format!("{target_base_url}{PATH_PEER_REGISTER_RECIPROCAL}");
+                let _ = client
+                    .post(&rec_url)
+                    .timeout(Duration::from_secs(2))
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(HEADER_PEER_NODE, &local_node_id)
+                    .header(HEADER_PEER_TIMESTAMP, rec_ts.to_string())
+                    .header(HEADER_PEER_NONCE, &rec_nonce)
+                    .header(HEADER_PEER_SIGNATURE, rec_sig)
+                    .body(rec_body)
+                    .send()
+                    .await;
+            }
+        }
     }
 
     let health = state.peer_cluster.probe_all_peers(state).await;
@@ -3306,6 +4060,12 @@ async fn push_config_to_peers_inner(
         None => cluster.peers.iter().filter(|p| p.enabled).collect(),
     };
     if targets.is_empty() {
+        if peer_id.is_none() && !state.peer_cluster.sync_state().inbound_peers.is_empty() {
+            return Ok(
+                "Connected inbound peer(s) sync automatically on their 5-second heartbeat."
+                    .to_string(),
+            );
+        }
         return Err("No enabled cluster peers configured.".to_string());
     }
 
@@ -3753,6 +4513,8 @@ mod tests {
             PATH_PEER_CONFIG_SYNC,
             PATH_PEER_CONFIG_BUNDLE,
             PATH_PEER_CONFIG_FORWARD,
+            PATH_PEER_REGISTER_RECIPROCAL,
+            PATH_PEER_UNPAIR,
         ];
 
         for case in 0..128 {
@@ -3873,9 +4635,19 @@ mod tests {
         let mut cfg = ModelWardenConfig::default_valid();
         cfg.proxy.host = "::1".into();
         cfg.proxy.port = 3758;
-        let id = rt.effective_node_id(&cfg);
-        assert!(is_valid_peer_node_id(&id), "sanitized id={id:?}");
-        assert!(id.ends_with("-3758"));
+        let id_default = rt.effective_node_id(&cfg);
+        assert!(
+            is_valid_peer_node_id(&id_default),
+            "sanitized id={id_default:?}"
+        );
+        if let Some(host_name) = detect_os_hostname() {
+            assert_eq!(id_default, sanitize_node_id(&host_name));
+        }
+
+        cfg.proxy.port = 3759;
+        let id_alt = rt.effective_node_id(&cfg);
+        assert!(is_valid_peer_node_id(&id_alt), "sanitized id={id_alt:?}");
+        assert!(id_alt.ends_with("-3759"));
 
         cfg.proxy.peer_cluster.node_id = Some("prod-east-01".into());
         assert_eq!(rt.effective_node_id(&cfg), "prod-east-01");

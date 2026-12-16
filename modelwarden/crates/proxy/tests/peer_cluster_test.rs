@@ -2100,6 +2100,7 @@ async fn test_9_cursor_advance_secret_rollback_and_mixed_tls_creds() {
     let bad_digest = bundle_digest(&bad_bundle);
     let bad_req = PeerPairEnrollRequest {
         sender_node_id: "bad-sender".into(),
+        sender_version: None,
         cluster_shared_secret: "replacement-secret-that-must-not-overwrite-disk-999999".into(),
         requested_topology: PeerSyncTopology::Bidirectional,
         scopes: PeerSyncScopes::default(),
@@ -2130,4 +2131,208 @@ async fn test_9_cursor_advance_secret_rollback_and_mixed_tls_creds() {
     proxy_b.stop().await;
     proxy_c.stop().await;
     proxy_d.stop().await;
+}
+
+#[tokio::test]
+async fn test_10_inbound_peer_visibility_reciprocal_lan_pair_hostname_and_mutual_unpair() {
+    use mw_proxy::peer_cluster::remove_peer_and_notify;
+
+    let mut cfg_desktop = ModelWardenConfig::default_valid();
+    cfg_desktop.proxy.peer_cluster.node_id = None;
+    let mut desktop = spawn_peer_proxy(cfg_desktop, None, None).await;
+    let initial_desktop_id = desktop
+        .state
+        .peer_cluster
+        .effective_node_id(&desktop.saved_config().await);
+    assert!(!initial_desktop_id.starts_with("127.0.0.1"));
+
+    let nas_tls = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let mut cfg_nas = ModelWardenConfig::default_valid();
+    cfg_nas.proxy.peer_cluster.node_id = Some("NAS".into());
+    let mut nas = spawn_peer_proxy(cfg_nas, None, Some(nas_tls)).await;
+    let nas_port = nas.saved_config().await.proxy.port;
+    let nas_token = create_pairing_token(&nas.state, Some(&format!("127.0.0.1:{nas_port}")), None)
+        .await
+        .expect("mint pairing code on NAS");
+
+    pair_with_code(
+        &desktop.state,
+        PairWithCodeRequest {
+            pairing_code: nas_token.pairing_code,
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect("loopback desktop -> HTTPS NAS pairing must succeed");
+
+    assert!(nas.saved_config().await.proxy.peer_cluster.peers.is_empty());
+    let nas_state_after_pair = nas.state.peer_cluster.sync_state();
+    let inbound_rec = nas_state_after_pair
+        .inbound_peers
+        .get(&initial_desktop_id)
+        .expect("NAS must immediately record inbound peer on POST /v1/peers/pair");
+    assert_eq!(inbound_rec.last_in_sync, Some(true));
+    assert!(inbound_rec.over_tls);
+
+    desktop
+        .update_config_and_save(|cfg| {
+            cfg.proxy.peer_cluster.node_id = Some("Desktop-Renamed".into());
+        })
+        .await;
+    let _ = desktop
+        .state
+        .peer_cluster
+        .probe_all_peers(&desktop.state)
+        .await;
+    let nas_state_after_rename = nas.state.peer_cluster.sync_state();
+    assert!(
+        !nas_state_after_rename
+            .inbound_peers
+            .contains_key(&initial_desktop_id)
+    );
+    assert_eq!(
+        nas_state_after_rename
+            .inbound_peers
+            .get("Desktop-Renamed")
+            .and_then(|r| r.last_in_sync),
+        Some(true)
+    );
+
+    let remove_msg = remove_peer_and_notify(&desktop.state, "NAS")
+        .await
+        .expect("remove_peer_and_notify must succeed");
+    assert!(remove_msg.contains("both proxies"));
+    assert!(
+        desktop
+            .saved_config()
+            .await
+            .proxy
+            .peer_cluster
+            .peers
+            .is_empty()
+    );
+    assert!(nas.state.peer_cluster.sync_state().inbound_peers.is_empty());
+
+    // In Community Edition listeners remain loopback-only; pair over pinned TLS
+    // and exercise authenticated `POST /v1/peers/register-reciprocal` directly
+    // so reciprocal self-verification, cert pinning, and mutual unpair are covered.
+    use mw_proxy::peer_cluster::{PATH_PEER_REGISTER_RECIPROCAL, PeerReciprocalRegisterRequest};
+
+    let srv_a_tls = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let mut cfg_srv_a = ModelWardenConfig::default_valid();
+    cfg_srv_a.proxy.peer_cluster.node_id = Some("server-alpha".into());
+    let mut srv_a = spawn_peer_proxy(cfg_srv_a, None, Some(srv_a_tls)).await;
+    let srv_a_port = srv_a.saved_config().await.proxy.port;
+    let srv_a_fp =
+        create_pairing_token(&srv_a.state, Some(&format!("127.0.0.1:{srv_a_port}")), None)
+            .await
+            .expect("read server-alpha TLS fingerprint")
+            .cert_sha256
+            .expect("server-alpha cert fingerprint");
+
+    let srv_b_tls = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let mut cfg_srv_b = ModelWardenConfig::default_valid();
+    cfg_srv_b.proxy.peer_cluster.node_id = Some("server-beta".into());
+    let mut srv_b = spawn_peer_proxy(cfg_srv_b, None, Some(srv_b_tls)).await;
+    let srv_b_port = srv_b.saved_config().await.proxy.port;
+    let srv_b_token =
+        create_pairing_token(&srv_b.state, Some(&format!("127.0.0.1:{srv_b_port}")), None)
+            .await
+            .expect("mint pairing code on Server B");
+
+    pair_with_code(
+        &srv_a.state,
+        PairWithCodeRequest {
+            pairing_code: srv_b_token.pairing_code,
+            priority: 1,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect("server-alpha -> server-beta pairing must succeed");
+
+    let cluster_secret = std::fs::read_to_string(srv_a.dir().join(PEER_CLUSTER_SECRET_FILE))
+        .expect("read shared cluster secret");
+    let rec_req = PeerReciprocalRegisterRequest {
+        sender_node_id: "server-alpha".into(),
+        sender_base_url: srv_a.base_url.clone(),
+        sender_cert_sha256: Some(srv_a_fp),
+        priority: 1,
+    };
+    let rec_body = serde_json::to_vec(&rec_req).unwrap();
+    let rec_ts = now_secs_i64();
+    let rec_nonce = "ce-reciprocal-nonce-1";
+    let rec_sig = sign_peer_request(
+        cluster_secret.trim(),
+        "POST",
+        PATH_PEER_REGISTER_RECIPROCAL,
+        rec_ts,
+        rec_nonce,
+        &rec_body,
+    );
+    let rec_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let rec_resp = rec_client
+        .post(format!(
+            "{}{}",
+            srv_b.base_url, PATH_PEER_REGISTER_RECIPROCAL
+        ))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(HEADER_PEER_NODE, "server-alpha")
+        .header(HEADER_PEER_TIMESTAMP, rec_ts.to_string())
+        .header(HEADER_PEER_NONCE, rec_nonce)
+        .header(HEADER_PEER_SIGNATURE, rec_sig)
+        .body(rec_body)
+        .send()
+        .await
+        .expect("send reciprocal registration");
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+
+    let b_after_mutual = srv_b.saved_config().await;
+    assert_eq!(b_after_mutual.proxy.peer_cluster.peers.len(), 1);
+    let rec_peer = &b_after_mutual.proxy.peer_cluster.peers[0];
+    assert_eq!(rec_peer.id, "server-alpha");
+    assert_eq!(rec_peer.priority, 1);
+    assert!(rec_peer.pinned_cert_sha256.is_some());
+    assert!(rec_peer.ca_cert_path.as_ref().is_some_and(|p| p.exists()));
+    let b_health = srv_b.state.peer_cluster.probe_all_peers(&srv_b.state).await;
+    assert_eq!(b_health.len(), 1);
+    assert!(b_health[0].healthy);
+    assert_eq!(b_health[0].in_sync, Some(true));
+
+    let _ = remove_peer_and_notify(&srv_a.state, "server-beta")
+        .await
+        .expect("mutual unpair on LAN servers");
+    assert!(
+        srv_a
+            .saved_config()
+            .await
+            .proxy
+            .peer_cluster
+            .peers
+            .is_empty()
+    );
+    assert!(
+        srv_b
+            .saved_config()
+            .await
+            .proxy
+            .peer_cluster
+            .peers
+            .is_empty()
+    );
+
+    desktop.stop().await;
+    nas.stop().await;
+    srv_a.stop().await;
+    srv_b.stop().await;
 }

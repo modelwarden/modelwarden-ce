@@ -1151,6 +1151,29 @@ pub enum PeerConflictResolution {
     AcceptRemote,
 }
 
+/// Maximum number of inbound-paired peer records retained in `PeerSyncState`
+/// so rotating peer headers cannot grow `peer-cluster-state.json` unboundedly.
+pub const MAX_TRACKED_INBOUND_PEERS: usize = 32;
+
+/// Persisted/live record of a paired peer that dials into this node (for example,
+/// a loopback-bound workstation `127.0.0.1:3758` reverse-polling a LAN/NAS proxy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundPeerRecord {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_topology: Option<PeerSyncTopology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_in_sync: Option<bool>,
+    #[serde(default)]
+    pub last_seen_epoch_secs: u64,
+    #[serde(default)]
+    pub paired_at_epoch_secs: u64,
+    #[serde(default)]
+    pub over_tls: bool,
+}
+
 /// Persisted synchronization cursor and conflict state for a cluster node.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerSyncState {
@@ -1165,6 +1188,10 @@ pub struct PeerSyncState {
     /// same peer cursor even when `peer.id != remote.node_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_node_aliases: BTreeMap<String, String>,
+    /// Authenticated peers that dial into this proxy (capped at
+    /// `MAX_TRACKED_INBOUND_PEERS` by oldest `last_seen_epoch_secs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inbound_peers: BTreeMap<String, InboundPeerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at_epoch_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1260,6 +1287,153 @@ impl PeerSyncState {
         now_epoch_secs: u64,
     ) {
         self.record_sync_applied(resolved_digest, peer_id, now_epoch_secs);
+    }
+
+    /// Record or refresh an authenticated inbound peer while bounding
+    /// `inbound_peers` to `MAX_TRACKED_INBOUND_PEERS`. Returns `true` if a new
+    /// peer was inserted or non-timestamp metadata changed.
+    pub fn upsert_inbound_peer(
+        &mut self,
+        node_id: impl Into<String>,
+        remote_version: Option<String>,
+        remote_topology: Option<PeerSyncTopology>,
+        last_in_sync: Option<bool>,
+        over_tls: bool,
+        now_epoch_secs: u64,
+    ) -> bool {
+        let id = node_id.into();
+        if !is_valid_peer_node_id(&id) {
+            return false;
+        }
+        if let Some(existing) = self.inbound_peers.get_mut(&id) {
+            let mut changed = false;
+            if let Some(ver) = remote_version
+                && existing.remote_version.as_deref() != Some(ver.as_str())
+            {
+                existing.remote_version = Some(ver);
+                changed = true;
+            }
+            if let Some(top) = remote_topology
+                && existing.remote_topology != Some(top)
+            {
+                existing.remote_topology = Some(top);
+                changed = true;
+            }
+            if let Some(in_sync) = last_in_sync
+                && existing.last_in_sync != Some(in_sync)
+            {
+                existing.last_in_sync = Some(in_sync);
+                changed = true;
+            }
+            if existing.over_tls != over_tls {
+                existing.over_tls = over_tls;
+                changed = true;
+            }
+            existing.last_seen_epoch_secs = existing.last_seen_epoch_secs.max(now_epoch_secs);
+            if existing.paired_at_epoch_secs == 0 {
+                existing.paired_at_epoch_secs = now_epoch_secs;
+                changed = true;
+            }
+            return changed;
+        }
+
+        if self.inbound_peers.len() >= MAX_TRACKED_INBOUND_PEERS
+            && let Some(oldest_key) = self
+                .inbound_peers
+                .iter()
+                .min_by_key(|(k, v)| (v.last_seen_epoch_secs, k.as_str()))
+                .map(|(k, _)| k.clone())
+        {
+            self.inbound_peers.remove(&oldest_key);
+        }
+
+        self.inbound_peers.insert(
+            id.clone(),
+            InboundPeerRecord {
+                node_id: id,
+                remote_version,
+                remote_topology,
+                last_in_sync,
+                last_seen_epoch_secs: now_epoch_secs,
+                paired_at_epoch_secs: now_epoch_secs,
+                over_tls,
+            },
+        );
+        true
+    }
+
+    /// Migrate inbound peer metadata and sync cursor when a connected peer
+    /// changes its configured `node_id`.
+    pub fn rename_inbound_peer(&mut self, prev_node_id: &str, new_node_id: &str) -> bool {
+        if prev_node_id.is_empty()
+            || prev_node_id == new_node_id
+            || !is_valid_peer_node_id(prev_node_id)
+            || !is_valid_peer_node_id(new_node_id)
+        {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(mut old_rec) = self.inbound_peers.remove(prev_node_id) {
+            changed = true;
+            if let Some(target) = self.inbound_peers.get_mut(new_node_id) {
+                if old_rec.paired_at_epoch_secs > 0
+                    && (target.paired_at_epoch_secs == 0
+                        || old_rec.paired_at_epoch_secs < target.paired_at_epoch_secs)
+                {
+                    target.paired_at_epoch_secs = old_rec.paired_at_epoch_secs;
+                }
+            } else {
+                old_rec.node_id = new_node_id.to_string();
+                self.inbound_peers.insert(new_node_id.to_string(), old_rec);
+            }
+        }
+        if let Some(digest) = self.peer_synced_digests.remove(prev_node_id) {
+            changed = true;
+            self.peer_synced_digests
+                .entry(new_node_id.to_string())
+                .or_insert(digest);
+        }
+        if let Some(alias) = self.peer_node_aliases.remove(prev_node_id) {
+            changed = true;
+            if alias != new_node_id {
+                self.peer_node_aliases
+                    .insert(new_node_id.to_string(), alias);
+            }
+        }
+        changed
+    }
+
+    /// Remove inbound tracking, sync digests, and aliases associated with `peer_id`.
+    pub fn remove_peer_records(&mut self, peer_id: &str) -> bool {
+        if peer_id.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+        let mut related_ids = vec![peer_id.to_string()];
+        if let Some(aliased_local) = self.peer_node_aliases.remove(peer_id) {
+            removed = true;
+            related_ids.push(aliased_local);
+        }
+        let matching_remote_keys: Vec<String> = self
+            .peer_node_aliases
+            .iter()
+            .filter(|(_, v)| v.as_str() == peer_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching_remote_keys {
+            self.peer_node_aliases.remove(&key);
+            removed = true;
+            related_ids.push(key);
+        }
+        for id in related_ids {
+            if self.inbound_peers.remove(&id).is_some() {
+                removed = true;
+            }
+            if self.peer_synced_digests.remove(&id).is_some() {
+                removed = true;
+            }
+        }
+        removed
     }
 }
 
@@ -2530,5 +2704,82 @@ mod tests {
                 "malformed payload must fail decode: {bad_json}"
             );
         }
+    }
+
+    #[test]
+    fn inbound_peer_records_bound_rename_and_remove() {
+        let mut st = PeerSyncState::default();
+        assert!(st.upsert_inbound_peer(
+            "workstation-a",
+            Some("0.4.0".into()),
+            Some(PeerSyncTopology::Bidirectional),
+            Some(true),
+            true,
+            1_000,
+        ));
+        assert!(!st.upsert_inbound_peer(
+            "workstation-a",
+            Some("0.4.0".into()),
+            Some(PeerSyncTopology::Bidirectional),
+            Some(true),
+            true,
+            1_005,
+        ));
+        assert_eq!(
+            st.inbound_peers["workstation-a"].paired_at_epoch_secs,
+            1_000
+        );
+        assert_eq!(
+            st.inbound_peers["workstation-a"].last_seen_epoch_secs,
+            1_005
+        );
+
+        assert!(st.upsert_inbound_peer(
+            "workstation-a",
+            Some("0.4.0".into()),
+            Some(PeerSyncTopology::Bidirectional),
+            Some(false),
+            true,
+            1_010,
+        ));
+        st.record_peer_digest("workstation-a", "digest-1");
+
+        assert!(st.rename_inbound_peer("workstation-a", "desktop-renamed"));
+        assert!(!st.inbound_peers.contains_key("workstation-a"));
+        assert_eq!(
+            st.inbound_peers["desktop-renamed"].paired_at_epoch_secs,
+            1_000
+        );
+        assert_eq!(
+            st.peer_synced_digests
+                .get("desktop-renamed")
+                .map(String::as_str),
+            Some("digest-1")
+        );
+
+        let encoded = serde_json::to_string(&st).expect("serialize sync state");
+        let decoded: PeerSyncState = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.inbound_peers, st.inbound_peers);
+
+        for i in 0..(MAX_TRACKED_INBOUND_PEERS + 5) {
+            st.upsert_inbound_peer(
+                format!("peer-{i:02}"),
+                Some("0.4.0".into()),
+                Some(PeerSyncTopology::Bidirectional),
+                Some(true),
+                false,
+                2_000 + i as u64,
+            );
+        }
+        assert_eq!(st.inbound_peers.len(), MAX_TRACKED_INBOUND_PEERS);
+        assert!(!st.inbound_peers.contains_key("desktop-renamed"));
+
+        st.record_peer_alias("peer-36", "local-slot-36");
+        st.record_peer_digest("peer-36", "d36");
+        assert!(st.remove_peer_records("peer-36"));
+        assert!(!st.inbound_peers.contains_key("peer-36"));
+        assert!(!st.peer_synced_digests.contains_key("peer-36"));
+        assert!(!st.peer_synced_digests.contains_key("local-slot-36"));
+        assert!(!st.peer_node_aliases.contains_key("peer-36"));
     }
 }

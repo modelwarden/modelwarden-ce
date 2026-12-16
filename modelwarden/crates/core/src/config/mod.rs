@@ -75,13 +75,13 @@ pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
 };
 pub use self::peer_cluster::{
-    InboundSyncOutcome, PEER_CLUSTER_SECRET_FILE, PEER_CLUSTER_STATE_FILE,
-    PEER_PAIRING_CODE_MAX_LEN, PEER_PAIRING_CODE_PREFIX, PEER_SYNC_OWNER_ONLY_ROWS,
-    PeerClusterConfig, PeerConflictResolution, PeerNodeConfig, PeerPairingTokenPayload,
-    PeerSyncScopes, PeerSyncState, PeerSyncTopology, PortableConfigBundle, PortableRoutesProviders,
-    PortableSafetyJudge, bundle_digest, evaluate_inbound_sync, extract_portable_bundle,
-    generate_peer_hex_secret, is_valid_peer_node_id, is_valid_sha256_hex, merge_portable_bundle,
-    portable_digest,
+    InboundPeerRecord, InboundSyncOutcome, MAX_TRACKED_INBOUND_PEERS, PEER_CLUSTER_SECRET_FILE,
+    PEER_CLUSTER_STATE_FILE, PEER_PAIRING_CODE_MAX_LEN, PEER_PAIRING_CODE_PREFIX,
+    PEER_SYNC_OWNER_ONLY_ROWS, PeerClusterConfig, PeerConflictResolution, PeerNodeConfig,
+    PeerPairingTokenPayload, PeerSyncScopes, PeerSyncState, PeerSyncTopology, PortableConfigBundle,
+    PortableRoutesProviders, PortableSafetyJudge, bundle_digest, evaluate_inbound_sync,
+    extract_portable_bundle, generate_peer_hex_secret, is_valid_peer_node_id, is_valid_sha256_hex,
+    merge_portable_bundle, portable_digest,
 };
 pub use self::pricing::PricingConfig;
 pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
