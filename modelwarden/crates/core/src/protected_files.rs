@@ -119,6 +119,9 @@ impl ProtectedFiles {
         set.add_secret(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_STATE_FILE));
         set.add_secret(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_KEY_FILE));
         set.add_file(&ledger_dir.join(crate::self_protection::SELF_PROTECTION_LOCK_FILE));
+        // Peer-cluster shared secret and sync state sidecar beside discovery_dir.
+        set.add_secret(&ledger_dir.join(crate::config::PEER_CLUSTER_SECRET_FILE));
+        set.add_secret(&ledger_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
         set
     }
 
@@ -154,6 +157,9 @@ impl ProtectedFiles {
             set.add_secret_dir(&directory.join("secrets"));
             set.add_secret(&directory.join("tls").join("key.pem"));
             set.add_secret(&directory.join(".audit-chain-signing-key"));
+            // Peer-cluster shared secret and sync state sidecar beside discovery dir.
+            set.add_secret(&directory.join(crate::config::PEER_CLUSTER_SECRET_FILE));
+            set.add_secret(&directory.join(crate::config::PEER_CLUSTER_STATE_FILE));
         }
         // Discovery can contain an inline client key in legacy installs.
         set.add_secret(discovery_file);
@@ -196,6 +202,18 @@ impl ProtectedFiles {
             };
             self.add_secret(&resolved);
         }
+        let cluster_secret = config.proxy.peer_cluster.effective_secret_path(config_dir);
+        self.add_secret(&cluster_secret);
+        for peer in &config.proxy.peer_cluster.peers {
+            if let Some(key_file) = &peer.client_api_key_file {
+                let resolved = if key_file.is_absolute() {
+                    key_file.clone()
+                } else {
+                    config_dir.join(key_file)
+                };
+                self.add_secret(&resolved);
+            }
+        }
         self
     }
 
@@ -217,6 +235,8 @@ impl ProtectedFiles {
         self.add_secret_dir(&config_dir.join("secrets"));
         self.add_secret(&config_dir.join("tls").join("key.pem"));
         self.add_secret(&config_dir.join(".audit-chain-signing-key"));
+        self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_SECRET_FILE));
+        self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
         self.add_file(&config_dir.join("license-state.json"));
         self.add_file(&config_dir.join("license-state.last-good.json"));
         self.add_file(&config_dir.join("license-state.corrupt.json"));
@@ -282,6 +302,12 @@ impl ProtectedFiles {
     /// one. It holds a path, so reading it stays allowed.
     pub fn with_discovery_pin(mut self, path: &Path) -> Self {
         self.add_file(path);
+        self
+    }
+
+    /// Protect a custom peer-cluster shared secret file from reads and writes.
+    pub fn with_peer_cluster_secret(&mut self, path: &Path) -> &mut Self {
+        self.add_secret(path);
         self
     }
 
@@ -1414,5 +1440,49 @@ mod tests {
         // Multi-byte UTF-8 paths after verbatim prefix must never panic on ASCII slicing.
         assert!(!set.is_protected(r"\\?\éééééé\notes.txt"));
         assert!(!set.is_protected(r"\\?\中文路径\notes.txt"));
+    }
+
+    #[test]
+    fn both_sets_protect_peer_cluster_secret_and_state_as_secrets() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let secret = root.join(crate::config::PEER_CLUSTER_SECRET_FILE);
+        let state = root.join(crate::config::PEER_CLUSTER_STATE_FILE);
+        let mut install =
+            ProtectedFiles::for_install(&root.join("config.json"), &root.join("client.json"), None);
+        let owner = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None);
+        for set in [&install, &owner] {
+            assert!(set.is_secret(&secret.to_string_lossy()));
+            assert!(set.is_protected(&secret.to_string_lossy()));
+            assert!(set.is_secret(&state.to_string_lossy()));
+            assert!(set.is_protected(&state.to_string_lossy()));
+        }
+
+        // Custom secret path via helper
+        let custom_secret = root.join("custom-cluster.secret");
+        install.with_peer_cluster_secret(&custom_secret);
+        assert!(install.is_secret(&custom_secret.to_string_lossy()));
+        assert!(install.is_protected(&custom_secret.to_string_lossy()));
+
+        // Custom shared_secret_file and peer client_api_key_file via with_config_anchored_secrets
+        let mut cfg = crate::config::ModelWardenConfig::default_valid();
+        let anchored_secret = root.join("vault").join("cluster.secret");
+        let peer_key = root.join("vault").join("peer-a.key");
+        cfg.proxy.peer_cluster.shared_secret_file = Some(anchored_secret.clone());
+        cfg.proxy
+            .peer_cluster
+            .peers
+            .push(crate::config::PeerNodeConfig {
+                id: "peer-a".into(),
+                base_url: "https://peer-a.example.test:3758".into(),
+                priority: 2,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: Some(peer_key.clone()),
+            });
+        let anchored = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None)
+            .with_config_anchored_secrets(&root.join("config.json"), &cfg);
+        assert!(anchored.is_secret(&anchored_secret.to_string_lossy()));
+        assert!(anchored.is_secret(&peer_key.to_string_lossy()));
     }
 }

@@ -1613,13 +1613,16 @@ fn is_listed_plugin_file(path: &str) -> bool {
 }
 
 /// The discovery file the plugins read for the proxy's address and key
-/// (`client.json` in this platform's `modelwarden` folder) and the plugins'
-/// endpoint cooldown state (`endpoint-health.json`). Agents must not tamper
-/// with either (GW-1).
+/// (`client.json` in this platform's `modelwarden` folder), the plugins'
+/// endpoint cooldown state (`endpoint-health.json`), and the peer-cluster
+/// shared secret and sync state sidecars (`peer-cluster.secret`,
+/// `peer-cluster-state.json`). Agents must not tamper with any of them (GW-1).
 fn is_discovery_file(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
     lower.ends_with("/modelwarden/client.json")
         || lower.ends_with("/modelwarden/endpoint-health.json")
+        || lower.ends_with("/modelwarden/peer-cluster.secret")
+        || lower.ends_with("/modelwarden/peer-cluster-state.json")
 }
 
 /// The global OpenCode configuration (user or managed) or pi's global
@@ -4333,6 +4336,8 @@ const INSTALL_FILE_NAMES: &[&str] = &[
     ".env",
     "client.json",
     "endpoint-health.json",
+    "peer-cluster.secret",
+    "peer-cluster-state.json",
 ];
 
 /// The name prefixes of a plugin's own files and folders, wherever a user
@@ -5671,6 +5676,8 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             format!("{HOME}/Library/Application Support/modelwarden/client.json"),
             "/var/tmp/mw-audit-example/custom/discovery/client.json".to_string(),
             "/var/tmp/mw-audit-example/custom/discovery/endpoint-health.json".to_string(),
+            "/var/tmp/mw-audit-example/custom/discovery/peer-cluster.secret".to_string(),
+            "/var/tmp/mw-audit-example/custom/discovery/peer-cluster-state.json".to_string(),
             // review #16073: a launcher wrapper first on `PATH` (pi's, and
             // each other agent's, with a Windows extension), the system
             // config folder, the macOS start-up files, and the system shell
@@ -5938,5 +5945,41 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             },
             false
         ));
+    }
+
+    #[test]
+    fn peer_cluster_secret_and_state_tampering_is_blocked() {
+        for filename in ["peer-cluster.secret", "peer-cluster-state.json"] {
+            assert!(
+                agent_plugin_switch_off(
+                    &bash(&format!("rm -f {HOME}/.config/modelwarden/{filename}")),
+                    true
+                ),
+                "shell delete of {filename} must be hard-blocked"
+            );
+            assert!(
+                agent_plugin_switch_off(
+                    &bash(&format!("echo x > {HOME}/.config/modelwarden/{filename}")),
+                    true
+                ),
+                "shell overwrite of {filename} must be hard-blocked"
+            );
+            assert!(
+                agent_plugin_switch_off(
+                    &ToolCall {
+                        provider: "anthropic".into(),
+                        call_id: format!("edit-{filename}"),
+                        name: "Write".into(),
+                        arguments: json!({
+                            "file_path": format!("{HOME}/.config/modelwarden/{filename}"),
+                            "content": "{}"
+                        }),
+                        index: None,
+                    },
+                    true
+                ),
+                "editor write of {filename} must be hard-blocked"
+            );
+        }
     }
 }

@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use mw_core::config::ModelWardenConfig;
 use serde::{Deserialize, Serialize};
@@ -109,11 +109,28 @@ struct StoreFile {
     entries: Vec<(String, StoredGoal)>,
 }
 
+/// Mutation emitted when a local session goal is created, updated, or cleared
+/// (used by peer-cluster runtime session replication without echo loops).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalMutation {
+    Upsert {
+        scope: String,
+        goal_text: String,
+        now_secs: u64,
+    },
+    Clear {
+        scope: String,
+    },
+}
+
+type GoalChangeCallback = Arc<dyn Fn(GoalMutation) + Send + Sync>;
+
 pub struct SessionGoalStore {
     inner: Mutex<State>,
     file: Option<PathBuf>,
     write_lock: Mutex<()>,
     idle_ttl_secs: u64,
+    on_change: RwLock<Option<GoalChangeCallback>>,
 }
 
 impl Default for SessionGoalStore {
@@ -129,6 +146,25 @@ impl SessionGoalStore {
             file: None,
             write_lock: Mutex::new(()),
             idle_ttl_secs: DEFAULT_IDLE_TTL_SECS,
+            on_change: RwLock::new(None),
+        }
+    }
+
+    pub fn set_on_change(&self, callback: GoalChangeCallback) {
+        *self
+            .on_change
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
+    }
+
+    fn notify_change(&self, mutation: GoalMutation) {
+        let cb = self
+            .on_change
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(callback) = cb {
+            callback(mutation);
         }
     }
 
@@ -174,6 +210,7 @@ impl SessionGoalStore {
             file: Some(file),
             write_lock: Mutex::new(()),
             idle_ttl_secs: DEFAULT_IDLE_TTL_SECS,
+            on_change: RwLock::new(None),
         }
     }
 
@@ -284,14 +321,91 @@ impl SessionGoalStore {
                 ignored_sentinels: VecDeque::new(),
             };
             let out = entry.rendered_goal();
-            state.by_scope.insert(scope, entry);
+            state.by_scope.insert(scope.clone(), entry);
             out
         };
         self.persist();
+        self.notify_change(GoalMutation::Upsert {
+            scope,
+            goal_text: rendered.clone(),
+            now_secs,
+        });
         Some(rendered)
     }
 
-    /// Explicitly clear a session goal (`DELETE /v1/hooks/session-goal` or Dashboard).
+    /// Apply a goal replicated from a cluster peer without triggering another
+    /// outbound peer broadcast.
+    pub fn apply_replicated_goal(&self, scope: &str, goal_text: &str, now_secs: u64) -> bool {
+        let clean_scope = scope.trim();
+        if clean_scope.is_empty() || clean_scope.chars().count() > MAX_KEY_CHARS * 2 {
+            return false;
+        }
+        let suffix = format!("\n{CUT_NOTE}");
+        let stripped = goal_text
+            .trim()
+            .strip_suffix(&suffix)
+            .unwrap_or(goal_text.trim())
+            .trim();
+        if stripped.is_empty() {
+            return false;
+        }
+        let (bounded, cut) = truncate_goal(stripped);
+        let was_cut = cut || goal_text.trim().ends_with(&suffix);
+        if bounded.trim().is_empty() {
+            return false;
+        }
+        let (client, session_id) = if let Some(sid) = clean_scope.strip_prefix("proxy-session/") {
+            ("proxy", sid)
+        } else if let Some((c, s)) = clean_scope.split_once(':') {
+            (c, s)
+        } else {
+            ("peer", clean_scope)
+        };
+        let hash = sha256_hex(&bounded);
+        {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.tick = state.tick.saturating_add(1);
+            let tick = state.tick;
+            evict_if_full(&mut state, clean_scope);
+            state.by_scope.insert(
+                clean_scope.to_string(),
+                StoredGoal {
+                    client: client.chars().take(MAX_KEY_CHARS).collect(),
+                    session_id: session_id.chars().take(MAX_KEY_CHARS).collect(),
+                    goal: bounded,
+                    goal_hash: hash,
+                    cut: was_cut,
+                    set_at: now_secs,
+                    last_seen_at: now_secs,
+                    used: tick,
+                    ignored_sentinels: VecDeque::new(),
+                },
+            );
+        }
+        self.persist();
+        true
+    }
+
+    /// Clear a session goal replicated from a cluster peer without triggering
+    /// another outbound peer broadcast.
+    pub fn clear_replicated_scope(&self, scope: &str) -> bool {
+        let removed = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.by_scope.remove(scope).is_some()
+        };
+        if removed {
+            self.persist();
+        }
+        removed
+    }
+
+    /// Explicitly clear a session goal (`DELETE /v1/hooks/session-goal`).
     pub fn clear_scope(&self, scope: &str) -> bool {
         let removed = {
             let mut state = self
@@ -302,6 +416,9 @@ impl SessionGoalStore {
         };
         if removed {
             self.persist();
+            self.notify_change(GoalMutation::Clear {
+                scope: scope.to_string(),
+            });
         }
         removed
     }
@@ -578,6 +695,17 @@ impl SessionGoalStore {
 
         if changed {
             self.persist();
+            if let Some(ref rendered) = result {
+                self.notify_change(GoalMutation::Upsert {
+                    scope: scope.to_string(),
+                    goal_text: rendered.clone(),
+                    now_secs,
+                });
+            } else {
+                self.notify_change(GoalMutation::Clear {
+                    scope: scope.to_string(),
+                });
+            }
         }
         result
     }

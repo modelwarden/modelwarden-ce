@@ -999,7 +999,10 @@ fn serving_session_cookie_policy(
     acceptor: Option<&TlsAcceptor>,
 ) -> axum::Router {
     if acceptor.is_some() {
-        app.layer(axum::middleware::map_response(
+        app.layer(axum::Extension(
+            mw_proxy::peer_cluster::InboundTlsTransport(true),
+        ))
+        .layer(axum::middleware::map_response(
             mw_proxy::secure_session_cookie,
         ))
     } else {

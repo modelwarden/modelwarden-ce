@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use super::defaults::*;
+use super::peer_cluster::PeerClusterConfig;
 
 /// Operator-owned guide state, independent of runtime protection and traffic.
 /// Omitted state preserves the Home view of existing installations.
@@ -272,6 +273,9 @@ pub struct ProxyConfig {
     /// Code hook plugin). Omitted means enabled beside the active config.
     #[serde(default, skip_serializing_if = "ClientDiscoveryConfig::is_default")]
     pub client_discovery: ClientDiscoveryConfig,
+    /// Multi-proxy peer cluster coordination and configurable config sync.
+    #[serde(default, skip_serializing_if = "PeerClusterConfig::is_default")]
+    pub peer_cluster: PeerClusterConfig,
     /// Opt-in: emit `X-ModelWarden-Estimated-Cost-Usd` header on successful LLM responses.
     /// Off by default so proxy headers remain minimal unless explicitly enabled.
     #[serde(default)]
@@ -437,6 +441,7 @@ impl Default for ProxyConfig {
             native_thinking_budgets: false,
             prefer_native_thinking_on_failover: false,
             client_discovery: ClientDiscoveryConfig::default(),
+            peer_cluster: PeerClusterConfig::default(),
             expose_cost_headers: false,
             session_modes: SessionModesConfig::default(),
         }

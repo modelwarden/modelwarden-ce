@@ -85,7 +85,7 @@ pub struct AppState {
     /// The paths each session's allowed calls wrote, for the judge (P1).
     pub(crate) session_files: Arc<crate::session_files::SessionFiles>,
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
-    pub(crate) session_goals: Arc<crate::session_goal::SessionGoalStore>,
+    pub session_goals: Arc<crate::session_goal::SessionGoalStore>,
     /// Proxy-verified per-session execution ledger (files read/edited, tests,
     /// completed-task retirement, ongoing owner stops, and context telemetry).
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
@@ -177,6 +177,8 @@ pub struct AppState {
     pub session_denial_tracker: Arc<mw_core::SessionDenialTracker>,
     /// Live-reloadable TLS acceptor attached by `main.rs` when `proxy.tls.enabled` is true.
     pub tls_acceptor: Arc<std::sync::RwLock<Option<crate::tls_listener::DynamicTlsAcceptor>>>,
+    /// Multi-proxy peer cluster coordination and portable config sync runtime.
+    pub peer_cluster: Arc<crate::peer_cluster::PeerClusterRuntime>,
 }
 
 impl AppState {
@@ -236,6 +238,7 @@ pub(crate) fn pipeline_template_parts(
         file_leases: Some(state.file_leases.clone()),
         repeat_floor: state.repeat_floor.clone(),
         extension_runner: Some(state.extension_runner.clone()),
+        peer_cluster: Some(state.peer_cluster.clone()),
     }
 }
 
@@ -858,6 +861,9 @@ fn build_router_inner(
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
     let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
     let file_leases = Arc::new(mw_core::file_leases::FileLeaseStore::new());
+    let peer_cluster = Arc::new(crate::peer_cluster::PeerClusterRuntime::new(
+        config_file_path.clone(),
+    ));
     let session_goals = Arc::new(
         config_file_path
             .as_deref()
@@ -869,6 +875,31 @@ fn build_router_inner(
             })
             .unwrap_or_default(),
     );
+    {
+        let weak_config = Arc::downgrade(&config);
+        let weak_peer_cluster = Arc::downgrade(&peer_cluster);
+        session_goals.set_on_change(Arc::new(move |mutation| {
+            if let (Some(cfg_lock), Some(peer_rt)) =
+                (weak_config.upgrade(), weak_peer_cluster.upgrade())
+            {
+                let event = match mutation {
+                    crate::session_goal::GoalMutation::Upsert {
+                        scope,
+                        goal_text,
+                        now_secs,
+                    } => crate::peer_cluster::PeerSessionEvent::GoalUpsert {
+                        scope,
+                        goal_text,
+                        now_secs,
+                    },
+                    crate::session_goal::GoalMutation::Clear { scope } => {
+                        crate::peer_cluster::PeerSessionEvent::GoalClear { scope }
+                    }
+                };
+                peer_rt.broadcast_session_event_from_config_lock(cfg_lock, event);
+            }
+        }));
+    }
     let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     // The engine template every request pipeline is built from.
     let pipeline_templates = crate::pipeline::template::PipelineTemplates::new(
@@ -891,6 +922,7 @@ fn build_router_inner(
                 file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
+                peer_cluster: Some(peer_cluster.clone()),
             },
             Arc::default(),
             0,
@@ -1055,6 +1087,7 @@ fn build_router_inner(
         route_provider_discovery_snapshots: discovery.snapshots.clone(),
         session_denial_tracker: Arc::new(mw_core::SessionDenialTracker::default()),
         tls_acceptor: Arc::new(std::sync::RwLock::new(None)),
+        peer_cluster: peer_cluster.clone(),
     };
     if operator_auth_ready && client_key_ready {
         // Resolve this from the same Free effective view used by later refreshes.
@@ -1249,6 +1282,7 @@ fn build_router_inner(
 
     let router = Router::new()
         .merge(model_routes)
+        .merge(crate::peer_cluster::routes())
         .route("/v1/models", get(handle_list_models))
         .route(
             ServedEndpoint::HookToolCall.key(),
@@ -1325,6 +1359,9 @@ fn build_router_inner(
             )
         })
     };
+
+    crate::peer_cluster::spawn_health_prober(state.clone());
+    crate::peer_cluster::spawn_approval_pre_grant_replicator(state.clone());
 
     RouterBuildResult {
         client_discovery: crate::client_discovery::ClientDiscoveryGuard::new(
@@ -1499,7 +1536,35 @@ pub(crate) fn config_write_state(
     let session_files = Arc::new(crate::session_files::SessionFiles::default());
     let session_ledger = Arc::new(mw_core::session_ledger::SessionLedgerStore::new());
     let file_leases = Arc::new(mw_core::file_leases::FileLeaseStore::new());
+    let peer_cluster = Arc::new(crate::peer_cluster::PeerClusterRuntime::new(Some(
+        config_file_path.clone(),
+    )));
     let session_goals = Arc::new(crate::session_goal::SessionGoalStore::default());
+    {
+        let weak_config = Arc::downgrade(&config);
+        let weak_peer_cluster = Arc::downgrade(&peer_cluster);
+        session_goals.set_on_change(Arc::new(move |mutation| {
+            if let (Some(cfg_lock), Some(peer_rt)) =
+                (weak_config.upgrade(), weak_peer_cluster.upgrade())
+            {
+                let event = match mutation {
+                    crate::session_goal::GoalMutation::Upsert {
+                        scope,
+                        goal_text,
+                        now_secs,
+                    } => crate::peer_cluster::PeerSessionEvent::GoalUpsert {
+                        scope,
+                        goal_text,
+                        now_secs,
+                    },
+                    crate::session_goal::GoalMutation::Clear { scope } => {
+                        crate::peer_cluster::PeerSessionEvent::GoalClear { scope }
+                    }
+                };
+                peer_rt.broadcast_session_event_from_config_lock(cfg_lock, event);
+            }
+        }));
+    }
     let repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>> = None;
     let trace_store = Arc::new(RwLock::new({
         let mut store = mw_core::observability::trace::TraceStore::new();
@@ -1563,6 +1628,7 @@ pub(crate) fn config_write_state(
                 file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
                 extension_runner: Some(extension_runner.clone()),
+                peer_cluster: Some(peer_cluster.clone()),
                 ..Default::default()
             },
             Arc::default(),
@@ -1692,6 +1758,7 @@ pub(crate) fn config_write_state(
         route_provider_discovery_snapshots: discovery.snapshots.clone(),
         session_denial_tracker: Arc::new(mw_core::SessionDenialTracker::default()),
         tls_acceptor: Arc::new(std::sync::RwLock::new(None)),
+        peer_cluster,
     }
 }
 

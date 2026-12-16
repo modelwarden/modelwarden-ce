@@ -103,6 +103,8 @@ pub(crate) struct TemplateParts {
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     /// Shared hot-reloadable out-of-process server-side extension runner.
     pub(crate) extension_runner: Option<Arc<crate::extensions::ExtensionRunner>>,
+    /// Peer-cluster runtime for low-latency file-lease replication.
+    pub(crate) peer_cluster: Option<Arc<crate::peer_cluster::PeerClusterRuntime>>,
 }
 
 /// One configuration's engine and shared state.
@@ -202,6 +204,7 @@ impl PipelineTemplate {
         pipeline.file_leases = self.parts.file_leases.clone();
         pipeline.repeat_floor = self.parts.repeat_floor.clone();
         pipeline.extension_runner = self.parts.extension_runner.clone();
+        pipeline.peer_cluster = self.parts.peer_cluster.clone();
         if let Some(store) = &self.parts.error_store {
             pipeline = pipeline.with_error_store(Arc::clone(store));
         }
@@ -242,6 +245,7 @@ impl TemplateParts {
             file_leases: Some(state.file_leases.clone()),
             repeat_floor: state.repeat_floor.clone(),
             extension_runner: Some(state.extension_runner.clone()),
+            peer_cluster: Some(state.peer_cluster.clone()),
             ..Self::default()
         }
     }

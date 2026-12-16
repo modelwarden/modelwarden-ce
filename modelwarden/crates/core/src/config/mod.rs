@@ -22,6 +22,7 @@ pub mod legacy_keys;
 pub mod mcp_gateway;
 mod model_aliases;
 pub mod output_leakage;
+pub mod peer_cluster;
 mod pricing;
 mod prompt_caching;
 mod provider;
@@ -72,6 +73,13 @@ pub use self::mcp_gateway::{
 };
 pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
+};
+pub use self::peer_cluster::{
+    InboundSyncOutcome, PEER_CLUSTER_SECRET_FILE, PEER_CLUSTER_STATE_FILE,
+    PEER_SYNC_OWNER_ONLY_ROWS, PeerClusterConfig, PeerConflictResolution, PeerNodeConfig,
+    PeerSyncScopes, PeerSyncState, PeerSyncTopology, PortableConfigBundle, PortableRoutesProviders,
+    PortableSafetyJudge, bundle_digest, evaluate_inbound_sync, extract_portable_bundle,
+    is_valid_peer_node_id, merge_portable_bundle, portable_digest,
 };
 pub use self::pricing::PricingConfig;
 pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
@@ -1132,6 +1140,7 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
         errors.push("proxy.model_discovery_interval_secs must be at least 10".into());
     }
     errors.extend(config.proxy.client_discovery.validate());
+    errors.extend(config.proxy.peer_cluster.validate());
     if config.audit_chain.enabled {
         let key_path = &config.audit_chain.signing_key_path;
         if (!key_path.is_empty() && key_path.trim().is_empty()) || key_path.contains('\0') {

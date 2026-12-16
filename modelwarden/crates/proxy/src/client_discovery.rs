@@ -247,6 +247,10 @@ fn client_base_url(listen_host: &str, port: u16, tls: bool) -> String {
     format!("{scheme}://{host}:{port}")
 }
 
+fn normalize_discovery_url(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
+}
+
 fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
     let primary_url = identity.bound_base_url.clone().unwrap_or_else(|| {
         client_base_url(
@@ -256,14 +260,28 @@ fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
         )
     });
     let primary_key = client_key_location(config);
-    let mut endpoints =
-        Vec::with_capacity(1 + config.proxy.client_discovery.failover_endpoints.len());
+    let peer_cluster = &config.proxy.peer_cluster;
+    let include_peers = peer_cluster.enabled && peer_cluster.auto_publish_client_discovery;
+    let extra_peer_cap = if include_peers {
+        peer_cluster.peers.len()
+    } else {
+        0
+    };
+    let mut endpoints = Vec::with_capacity(
+        1 + config.proxy.client_discovery.failover_endpoints.len() + extra_peer_cap,
+    );
+    let mut seen_urls = std::collections::HashSet::new();
+    seen_urls.insert(normalize_discovery_url(&primary_url).to_string());
     endpoints.push(json!({
         "base_url": &primary_url,
         "priority": 1,
         "client_key": &primary_key,
     }));
     for endpoint in &config.proxy.client_discovery.failover_endpoints {
+        let normalized = normalize_discovery_url(&endpoint.base_url);
+        if normalized.is_empty() || !seen_urls.insert(normalized.to_string()) {
+            continue;
+        }
         let mut entry = serde_json::Map::new();
         entry.insert("base_url".into(), json!(endpoint.base_url));
         entry.insert("priority".into(), json!(endpoint.priority));
@@ -277,6 +295,30 @@ fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
             );
         }
         endpoints.push(Value::Object(entry));
+    }
+    if include_peers {
+        for peer in &peer_cluster.peers {
+            if !peer.enabled {
+                continue;
+            }
+            let normalized = normalize_discovery_url(&peer.base_url);
+            if normalized.is_empty() || !seen_urls.insert(normalized.to_string()) {
+                continue;
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("base_url".into(), json!(normalized));
+            entry.insert("priority".into(), json!(peer.priority));
+            if let Some(ca_cert_path) = &peer.ca_cert_path {
+                entry.insert("ca_cert_path".into(), json!(ca_cert_path));
+            }
+            if let Some(api_key_file) = &peer.client_api_key_file {
+                entry.insert(
+                    "client_key".into(),
+                    json!({"kind": "file", "path": api_key_file}),
+                );
+            }
+            endpoints.push(Value::Object(entry));
+        }
     }
     let document = json!({
         "version": DISCOVERY_VERSION,
@@ -537,5 +579,140 @@ mod failover_endpoints_tests {
         );
         assert!(endpoints[2].get("ca_cert_path").is_none());
         assert!(endpoints[2].get("client_key").is_none());
+    }
+
+    #[test]
+    fn peer_cluster_auto_publish_appends_priority_peers_and_deduplicates() {
+        use mw_core::config::PeerNodeConfig;
+
+        let directory = private_test_tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let peer_key_file = directory.path().join("peer-lb.key");
+        let secret_sentinel = "mw-peer-cluster-key-never-copy-inline";
+        write_sensitive_file_sync(&peer_key_file, secret_sentinel.as_bytes()).unwrap();
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.proxy.port = 3758;
+        config.proxy.client_discovery.failover_endpoints = vec![ClientDiscoveryEndpoint {
+            base_url: "https://manual-standby.example.test:3758".into(),
+            priority: 2,
+            ca_cert_path: None,
+            api_key_file: None,
+        }];
+        config.proxy.peer_cluster.enabled = true;
+        config.proxy.peer_cluster.auto_publish_client_discovery = true;
+        config.proxy.peer_cluster.peers = vec![
+            // Duplicate of primary with trailing slash -> must be deduplicated
+            PeerNodeConfig {
+                id: "dup-primary".into(),
+                base_url: "http://127.0.0.1:3758/".into(),
+                priority: 1,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+            },
+            // Duplicate of manual failover with trailing slash -> must be deduplicated
+            PeerNodeConfig {
+                id: "dup-manual".into(),
+                base_url: "https://manual-standby.example.test:3758/".into(),
+                priority: 2,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+            },
+            // Priority-1 load-balanced peer
+            PeerNodeConfig {
+                id: "peer-lb-1".into(),
+                base_url: "https://peer-lb.example.test:3758/".into(),
+                priority: 1,
+                enabled: true,
+                ca_cert_path: Some(PathBuf::from("/etc/modelwarden/cluster-ca.pem")),
+                client_api_key_file: Some(peer_key_file.clone()),
+            },
+            // Priority-2 standby peer
+            PeerNodeConfig {
+                id: "peer-standby-2".into(),
+                base_url: "http://127.0.0.1:3760".into(),
+                priority: 2,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+            },
+            // Disabled peer -> must be omitted
+            PeerNodeConfig {
+                id: "peer-disabled".into(),
+                base_url: "http://127.0.0.1:3761".into(),
+                priority: 2,
+                enabled: false,
+                ca_cert_path: None,
+                client_api_key_file: None,
+            },
+        ];
+
+        let discovery = ClientDiscovery::default();
+        discovery.start(&config_path, &config);
+
+        let path = directory.path().join(CLIENT_DISCOVERY_FILE_NAME);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret_sentinel));
+        let document: Value = serde_json::from_str(&raw).unwrap();
+        let endpoints = document["endpoints"].as_array().expect("endpoints array");
+        assert_eq!(endpoints.len(), 4);
+        assert_eq!(endpoints[0]["base_url"], "http://127.0.0.1:3758");
+        assert_eq!(endpoints[0]["priority"], 1);
+        assert_eq!(
+            endpoints[1]["base_url"],
+            "https://manual-standby.example.test:3758"
+        );
+        assert_eq!(endpoints[1]["priority"], 2);
+        assert_eq!(
+            endpoints[2],
+            json!({
+                "base_url": "https://peer-lb.example.test:3758",
+                "priority": 1,
+                "ca_cert_path": "/etc/modelwarden/cluster-ca.pem",
+                "client_key": {"kind": "file", "path": peer_key_file},
+            })
+        );
+        assert_eq!(
+            endpoints[3],
+            json!({
+                "base_url": "http://127.0.0.1:3760",
+                "priority": 2,
+            })
+        );
+    }
+
+    #[test]
+    fn peer_cluster_endpoints_omitted_when_auto_publish_or_cluster_disabled() {
+        use mw_core::config::PeerNodeConfig;
+
+        let directory = private_test_tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.proxy.peer_cluster.enabled = true;
+        config.proxy.peer_cluster.auto_publish_client_discovery = false;
+        config.proxy.peer_cluster.peers = vec![PeerNodeConfig {
+            id: "peer-b".into(),
+            base_url: "http://127.0.0.1:3760".into(),
+            priority: 1,
+            enabled: true,
+            ca_cert_path: None,
+            client_api_key_file: None,
+        }];
+
+        let discovery = ClientDiscovery::default();
+        discovery.start(&config_path, &config);
+        let path = directory.path().join(CLIENT_DISCOVERY_FILE_NAME);
+        let doc1: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc1["endpoints"].as_array().unwrap().len(), 1);
+
+        // Now turn auto_publish on but peer_cluster.enabled off -> still omitted
+        config.proxy.peer_cluster.enabled = false;
+        config.proxy.peer_cluster.auto_publish_client_discovery = true;
+        discovery.refresh(&config);
+        let doc2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc2["endpoints"].as_array().unwrap().len(), 1);
     }
 }

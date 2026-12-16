@@ -14,6 +14,26 @@ pub type SharedBehavioralDetector = Arc<std::sync::Mutex<BehavioralDetector>>;
 pub(crate) const FILE_LEASE_GUARD_EXTENSION: &str = "file_lease_guard";
 pub(crate) const FILE_LEASE_WARNING_HEADER: &str = "x-modelwarden-file-lease-warning";
 
+fn committed_lease_paths(outcome: &mw_core::file_leases::FileLeaseAcquireOutcome) -> Vec<String> {
+    match outcome {
+        mw_core::file_leases::FileLeaseAcquireOutcome::Acquired {
+            acquired,
+            refreshed,
+        }
+        | mw_core::file_leases::FileLeaseAcquireOutcome::Conflict {
+            acquired,
+            refreshed,
+            ..
+        } => {
+            let mut paths = Vec::with_capacity(acquired.len() + refreshed.len());
+            paths.extend(acquired.iter().cloned());
+            paths.extend(refreshed.iter().cloned());
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn file_lease_warning_for_evaluations(evaluations: &[Evaluation]) -> Option<String> {
     evaluations.iter().rev().find_map(|eval| {
         eval.extension_annotations.iter().rev().find_map(|ann| {
@@ -212,6 +232,7 @@ pub struct SafetyPipeline<
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
     pub(crate) file_leases: Option<Arc<mw_core::file_leases::FileLeaseStore>>,
+    pub(crate) peer_cluster: Option<Arc<crate::peer_cluster::PeerClusterRuntime>>,
     /// Explicit hook client label for session-goal scoping (`None` on proxy-only `/v1/*`).
     session_goal_client: Option<String>,
     /// True when this evaluation is executing on behalf of a subagent (`agent_id` present);
@@ -823,6 +844,7 @@ impl SafetyPipeline {
             session_goals: None,
             session_ledger: None,
             file_leases: None,
+            peer_cluster: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -899,6 +921,7 @@ impl SafetyPipeline {
             session_goals: None,
             session_ledger: None,
             file_leases: None,
+            peer_cluster: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -975,6 +998,7 @@ impl SafetyPipeline {
             session_goals: None,
             session_ledger: None,
             file_leases: None,
+            peer_cluster: None,
             session_goal_client: None,
             is_subagent: false,
             repeat_floor: None,
@@ -5098,18 +5122,34 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         } else {
             config.file_leases.mode
         };
+        let client_label = self.effective_lease_client_label();
         let cwd_str = self
             .effective_lease_cwd()
             .map(|p| p.to_string_lossy().into_owned());
-        let _ = store.acquire_or_check(AcquireLeaseRequest {
+        let ttl_ms = config.file_leases.ttl_ms();
+        let outcome = store.acquire_or_check(AcquireLeaseRequest {
             session_id: clean_sid,
-            client: self.effective_lease_client_label(),
+            client: client_label,
             cwd: cwd_str.as_deref(),
             paths: &all_paths,
             mode: effective_mode,
-            ttl_ms: config.file_leases.ttl_ms(),
+            ttl_ms,
             now_epoch_ms: now_epoch_ms(),
         });
+        if let Some(peer_cluster) = self.peer_cluster.as_ref() {
+            let committed_paths = committed_lease_paths(&outcome);
+            if !committed_paths.is_empty() {
+                peer_cluster.broadcast_session_event_with_config(
+                    config,
+                    crate::peer_cluster::PeerSessionEvent::FileLeaseAcquire {
+                        session_id: clean_sid.to_string(),
+                        harness: client_label.unwrap_or_default().to_string(),
+                        paths: committed_paths,
+                        ttl_ms,
+                    },
+                );
+            }
+        }
     }
 
     fn apply_file_lease_guard(
@@ -5165,17 +5205,33 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
 
         let commit = !self.is_deferred_lease_evaluation(tool_call)
             && matches!(evaluation.final_action, FinalAction::Allow);
+        let ttl_ms = config.file_leases.ttl_ms();
         let req = AcquireLeaseRequest {
             session_id: clean_sid,
             client: client_label,
             cwd: cwd_str.as_deref(),
             paths: &paths,
             mode: effective_mode,
-            ttl_ms: config.file_leases.ttl_ms(),
+            ttl_ms,
             now_epoch_ms: now_epoch_ms(),
         };
         let outcome = if commit {
-            store.acquire_or_check(req)
+            let outcome = store.acquire_or_check(req);
+            if let Some(peer_cluster) = self.peer_cluster.as_ref() {
+                let committed_paths = committed_lease_paths(&outcome);
+                if !committed_paths.is_empty() {
+                    peer_cluster.broadcast_session_event_with_config(
+                        config,
+                        crate::peer_cluster::PeerSessionEvent::FileLeaseAcquire {
+                            session_id: clean_sid.to_string(),
+                            harness: client_label.unwrap_or_default().to_string(),
+                            paths: committed_paths,
+                            ttl_ms,
+                        },
+                    );
+                }
+            }
+            outcome
         } else {
             store.check_conflicts(req)
         };

@@ -5785,8 +5785,12 @@ async fn apply_config_candidate_inner(
                 effective
             };
             drop(allocation_publication);
-            crate::config_application::finish_config_publication(&apply_state, &effective_candidate)
-                .await;
+            crate::config_application::finish_config_publication(
+                &apply_state,
+                &effective_candidate,
+                &candidate,
+            )
+            .await;
             #[cfg(test)]
             if adopted_pending_write {
                 run_pending_post_publication_test_hook(&config_file_path);

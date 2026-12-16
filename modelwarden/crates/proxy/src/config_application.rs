@@ -431,12 +431,16 @@ pub(crate) async fn prepare(
         }
         drop(config);
         drop(publication);
-        finish_config_publication(&state, &effective).await;
+        finish_config_publication(&state, &effective, &candidate).await;
         Ok(effective)
     }))
 }
 
-pub(crate) async fn finish_config_publication(state: &AppState, effective: &ModelWardenConfig) {
+pub(crate) async fn finish_config_publication(
+    state: &AppState,
+    effective: &ModelWardenConfig,
+    raw_config: &ModelWardenConfig,
+) {
     #[cfg(test)]
     if let Ok(barrier) = BEFORE_CONFIG_OBSERVERS.try_with(Arc::clone) {
         barrier.wait().await;
@@ -502,6 +506,28 @@ pub(crate) async fn finish_config_publication(state: &AppState, effective: &Mode
         .set_redact_keys(effective.redact_keys.clone());
     state.audit_store.set_redact_keys(&effective.redact_keys);
     state.config_version.fetch_add(1, Ordering::Relaxed);
+    spawn_peer_config_sync_if_enabled(state, raw_config);
+}
+
+fn spawn_peer_config_sync_if_enabled(state: &AppState, raw_config: &ModelWardenConfig) {
+    if state.peer_cluster.is_outbound_suppressed() {
+        return;
+    }
+    let cluster = &raw_config.proxy.peer_cluster;
+    if !cluster.enabled
+        || cluster.sync_topology == mw_core::config::PeerSyncTopology::Off
+        || !cluster.peers.iter().any(|p| p.enabled)
+    {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let peer_state = state.clone();
+    let raw_owned = raw_config.clone();
+    handle.spawn(async move {
+        crate::peer_cluster::on_local_config_committed(&peer_state, &raw_owned).await;
+    });
 }
 
 #[cfg(test)]

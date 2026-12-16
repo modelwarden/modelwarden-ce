@@ -275,6 +275,13 @@ pub(crate) async fn handle_hook_session_mode(
                 }
             };
         if ended {
+            crate::peer_cluster::broadcast_session_event(
+                &state,
+                crate::peer_cluster::PeerSessionEvent::SessionModeEnd {
+                    harness: request.client.clone(),
+                    session_id: session_id.clone(),
+                },
+            );
             record(
                 &state,
                 &config,
@@ -332,6 +339,15 @@ pub(crate) async fn handle_hook_session_mode(
     .unwrap_or_else(|_| Err(SetError::Persist("ledger worker could not complete".into())));
     match set_result {
         Ok(entry) => {
+            crate::peer_cluster::broadcast_session_event(
+                &state,
+                crate::peer_cluster::PeerSessionEvent::SessionModeSet {
+                    harness: entry.harness.clone(),
+                    session_id: entry.session_id.clone(),
+                    mode: entry.mode.as_str().to_string(),
+                    until_epoch_secs: entry.expires_at,
+                },
+            );
             let action = format!("session_mode_set:{}", mode.as_str());
             record(
                 &state,
@@ -646,6 +662,13 @@ impl crate::operator_api::session_modes::SessionModesControl for ProxySessionMod
             if !ended {
                 return false;
             }
+            crate::peer_cluster::broadcast_session_event(
+                &self.state,
+                crate::peer_cluster::PeerSessionEvent::SessionModeEnd {
+                    harness: harness.to_string(),
+                    session_id: session_id.to_string(),
+                },
+            );
             let config = crate::free_config::effective_config(&*self.state.config.read().await);
             record(
                 &self.state,

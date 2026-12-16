@@ -93,6 +93,7 @@ mod operator_session;
 pub mod output_leakage;
 mod owner_only;
 pub mod package_paths;
+pub mod peer_cluster;
 pub mod pipeline;
 pub mod platform_shutdown;
 pub mod prompt_caching;

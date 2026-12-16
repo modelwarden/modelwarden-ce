@@ -428,9 +428,17 @@ pub(crate) async fn handle_hook_stop(
     // Release all active cross-harness file-edit leases held by this session
     // whenever the session cleanly stops, regardless of whether completion_guard
     // is enabled or opt-out.
-    state
+    let released_leases = state
         .file_leases
         .release_session(&session_id, mw_core::file_leases::now_epoch_ms());
+    if released_leases > 0 {
+        crate::peer_cluster::broadcast_session_event(
+            &state,
+            crate::peer_cluster::PeerSessionEvent::FileLeaseReleaseSession {
+                session_id: session_id.clone(),
+            },
+        );
+    }
 
     let stop_ext_enabled = config.extensions.enabled
         && config
